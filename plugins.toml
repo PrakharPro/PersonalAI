@@ -89,6 +89,7 @@ weight_rrf = 0.6
 weight_recency = 0.2
 weight_importance = 0.2
 default_limit = 5
+max_vec_distance = 0.88   # Cosine distance gate (1 - cos_sim <= 0.88; calibrated for isotropic potion-base-8M)
 embedder_backend = "auto"   # "auto" (model2vec -> hash fallback), "model2vec", or "hash"
 embedder_model = "minishlab/potion-base-8M"
 embedder_dim = 256

@@ -39,10 +39,20 @@ DEFAULT_UNTRUSTED_BLOCKED_CATEGORIES: tuple[str, ...] = (
     "persona",
     "rules",
 )
+DEFAULT_MAX_VEC_DISTANCE: float = 0.88
 _HARD_PROTECTED_CATEGORIES: frozenset[str] = frozenset({"preferences", "goals", "habits"})
 _VALID_FOCUS_STATUSES: frozenset[str] = frozenset({"completed", "cancelled"})
 _SQLITE_VEC_MAX_K = 4096
 _WORD_RE = re.compile(r"\w+", flags=re.UNICODE)
+
+
+def _validate_max_vec_distance(value: Any) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"max_vec_distance must be a finite float in [0.0, 2.0], got {value!r}")
+    val = float(value)
+    if not math.isfinite(val) or not (0.0 <= val <= 2.0):
+        raise ValueError(f"max_vec_distance must be a finite float in [0.0, 2.0], got {value!r}")
+    return val
 
 
 class ProvenanceError(ValueError):
@@ -358,6 +368,9 @@ class MemoryStore:
         self._weight_recency = float(cfg.get("weight_recency", 0.2))
         self._weight_importance = float(cfg.get("weight_importance", 0.2))
         self._default_limit = max(1, int(cfg.get("default_limit", 5)))
+        self._max_vec_distance = _validate_max_vec_distance(
+            cfg.get("max_vec_distance", DEFAULT_MAX_VEC_DISTANCE)
+        )
 
         raw_blocked = cfg.get("untrusted_blocked_categories", DEFAULT_UNTRUSTED_BLOCKED_CATEGORIES)
         if isinstance(raw_blocked, str):
@@ -384,6 +397,10 @@ class MemoryStore:
     @property
     def embedder(self) -> Embedder:
         return self._embedder
+
+    @property
+    def max_vec_distance(self) -> float:
+        return self._max_vec_distance
 
     def _is_untrusted_blocked(self, category: str) -> bool:
         return (
@@ -794,8 +811,14 @@ class MemoryStore:
         include_history: bool = False,
         touch_accessed: bool = True,
         now: float | None = None,
+        max_vec_distance: float | None = None,
     ) -> list[MemorySearchResult]:
         eff_limit = self._default_limit if limit is None else int(limit)
+        eff_max_vec_distance = (
+            self._max_vec_distance
+            if max_vec_distance is None
+            else _validate_max_vec_distance(max_vec_distance)
+        )
         cat_list = _normalize_categories_filter(categories)
         if not str(query).strip() or eff_limit <= 0 or cat_list == []:
             return []
@@ -815,7 +838,10 @@ class MemoryStore:
 
         fts_ranks: dict[int, int] = {}
         vec_ranks: dict[int, int] = {}
-        q_vec_bytes = sqlite_vec.serialize_float32(self._embedder.embed(str(query)))
+        q_vec = self._embedder.embed(str(query))
+        q_norm_sq = sum(float(v) * float(v) for v in q_vec)
+        has_valid_q_vec = bool(q_vec) and math.isfinite(q_norm_sq) and q_norm_sq > 1e-12
+        q_vec_bytes = sqlite_vec.serialize_float32(q_vec) if has_valid_q_vec else None
 
         with self._lock:
             conn = self._require_conn()
@@ -833,37 +859,53 @@ class MemoryStore:
                 fts_rows = conn.execute(fts_sql, [fts_expr, *filter_params, fts_pool]).fetchall()
                 fts_ranks = {int(r["id"]): idx for idx, r in enumerate(fts_rows, start=1)}
 
-            total_vec_rows = int(conn.execute("SELECT COUNT(*) FROM vec_memories").fetchone()[0])
-            if total_vec_rows > 0:
-                target_vec_hits = max(eff_limit * 10, 80)
-                k = min(target_vec_hits, total_vec_rows, _SQLITE_VEC_MAX_K)
-                knn_sql = (
-                    f"SELECT v.memory_id AS id, v.distance AS distance "
-                    f"FROM vec_memories v "
-                    f"JOIN memories m ON m.id = v.memory_id "
-                    f"WHERE v.embedding MATCH ? AND k = ? AND {filter_sql} "
-                    f"ORDER BY v.distance ASC"
-                )
-                vec_rows = conn.execute(knn_sql, [q_vec_bytes, k, *filter_params]).fetchall()
-
-                max_knn_k = min(total_vec_rows, _SQLITE_VEC_MAX_K)
-                while len(vec_rows) < eff_limit and k < max_knn_k:
-                    k = min(k * 4, max_knn_k)
+            if has_valid_q_vec and q_vec_bytes is not None:
+                total_vec_rows = int(conn.execute("SELECT COUNT(*) FROM vec_memories").fetchone()[0])
+                if total_vec_rows > 0:
+                    target_vec_hits = max(eff_limit * 10, 80)
+                    k = min(target_vec_hits, total_vec_rows, _SQLITE_VEC_MAX_K)
+                    knn_sql = (
+                        f"SELECT v.memory_id AS id, v.distance AS distance "
+                        f"FROM vec_memories v "
+                        f"JOIN memories m ON m.id = v.memory_id "
+                        f"WHERE v.embedding MATCH ? AND k = ? AND {filter_sql} "
+                        f"ORDER BY v.distance ASC"
+                    )
                     vec_rows = conn.execute(knn_sql, [q_vec_bytes, k, *filter_params]).fetchall()
 
-                if len(vec_rows) < eff_limit and (total_vec_rows > k or eff_limit > _SQLITE_VEC_MAX_K):
-                    fallback_sql = (
-                        f"SELECT m.id AS id, vec_distance_cosine(v.embedding, ?) AS distance "
-                        f"FROM memories m "
-                        f"JOIN vec_memories v ON v.memory_id = m.id "
-                        f"WHERE {filter_sql} "
-                        f"ORDER BY distance ASC LIMIT ?"
-                    )
-                    vec_rows = conn.execute(
-                        fallback_sql, [q_vec_bytes, *filter_params, max(target_vec_hits, eff_limit)]
-                    ).fetchall()
+                    max_knn_k = min(total_vec_rows, _SQLITE_VEC_MAX_K)
+                    while (
+                        len(vec_rows) < eff_limit
+                        and k < max_knn_k
+                        and not (vec_rows and float(vec_rows[-1]["distance"]) > eff_max_vec_distance)
+                    ):
+                        k = min(k * 4, max_knn_k)
+                        vec_rows = conn.execute(knn_sql, [q_vec_bytes, k, *filter_params]).fetchall()
 
-                vec_ranks = {int(r["id"]): idx for idx, r in enumerate(vec_rows, start=1)}
+                    if (
+                        len(vec_rows) < eff_limit
+                        and not (vec_rows and float(vec_rows[-1]["distance"]) > eff_max_vec_distance)
+                        and (total_vec_rows > k or eff_limit > _SQLITE_VEC_MAX_K)
+                    ):
+                        fallback_sql = (
+                            f"SELECT m.id AS id, vec_distance_cosine(v.embedding, ?) AS distance "
+                            f"FROM memories m "
+                            f"JOIN vec_memories v ON v.memory_id = m.id "
+                            f"WHERE {filter_sql} "
+                            f"ORDER BY distance ASC LIMIT ?"
+                        )
+                        vec_rows = conn.execute(
+                            fallback_sql, [q_vec_bytes, *filter_params, max(target_vec_hits, eff_limit)]
+                        ).fetchall()
+
+                    filtered_vec_rows = [
+                        r
+                        for r in vec_rows
+                        if r["distance"] is not None
+                        and math.isfinite(float(r["distance"]))
+                        and float(r["distance"]) <= eff_max_vec_distance
+                    ]
+                    vec_ranks = {int(r["id"]): idx for idx, r in enumerate(filtered_vec_rows, start=1)}
 
             candidate_ids = list(dict.fromkeys([*fts_ranks.keys(), *vec_ranks.keys()]))
             if not candidate_ids:

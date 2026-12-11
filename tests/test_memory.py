@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Sequence
@@ -598,13 +599,19 @@ def test_query_latency_under_15ms_at_scale_and_escalation(tmp_path: Path) -> Non
                 """
             )
         escalated = store.retrieve_on_demand(
-            "clock skew anomalies",
+            "time zone offset",
             categories="running_jokes",
             limit=5,
             touch_accessed=False,
         )
         assert len(escalated) == 5
-        assert all(r.memory.category == "running_jokes" and not r.memory.is_deleted for r in escalated)
+        assert all(
+            r.memory.category == "running_jokes"
+            and not r.memory.is_deleted
+            and r.fts_rank is None
+            and r.vec_rank is not None
+            for r in escalated
+        )
     finally:
         store.close()
 
@@ -952,3 +959,106 @@ def test_overlay_rss_isolation_and_tray_viewer_subprocess(tmp_path: Path, monkey
         overlay._terminate_viewer()
         overlay._tray.hide()
         overlay.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. Cosine Distance Relevance Gate & FTS5 Independence
+# ---------------------------------------------------------------------------
+
+
+def test_vec_distance_gate_rejects_gibberish_and_unrelated_keeps_semantic(tmp_path: Path) -> None:
+    embedder = create_embedder("auto", local_files_only=True)
+    if not isinstance(embedder, Model2VecEmbedder):
+        pytest.skip("Model2Vec weights not cached locally; skipping potion-base-8M calibration regression test.")
+
+    with (PROJECT_ROOT / "plugins.toml").open("rb") as fh:
+        memory_cfg = tomllib.load(fh)["memory"]
+
+    store = MemoryStore(db_path=tmp_path / "gate.db", embedder=embedder, config=memory_cfg)
+    store.initialize()
+    try:
+        assert store.max_vec_distance == pytest.approx(0.88)
+        study_mem = store.add_memory(
+            category="goals",
+            content="Working through a course module and tend to drift onto YouTube",
+            provenance="user_explicit",
+            importance=7,
+        )
+
+        assert store.retrieve_on_demand("kbdbsdc", touch_accessed=False) == []
+        assert store.retrieve_on_demand("sourdough bread recipe", touch_accessed=False) == []
+
+        hits = store.retrieve_on_demand("procrastinating on lectures", touch_accessed=False)
+        assert len(hits) == 1
+        assert hits[0].memory.id == study_mem.id
+        assert hits[0].fts_rank is None
+        assert hits[0].vec_rank == 1
+    finally:
+        store.close()
+
+
+def test_fts5_independent_of_vec_gate_and_zero_norm_skips_vector(tmp_path: Path) -> None:
+    class _OrthogonalAndZeroStubEmbedder:
+        def __init__(self, dim: int = 256) -> None:
+            self._dim = dim
+
+        @property
+        def name(self) -> str:
+            return "stub-orth-zero-256"
+
+        @property
+        def dim(self) -> int:
+            return self._dim
+
+        def embed(self, text: str) -> list[float]:
+            vec = [0.0] * self._dim
+            if "zero_norm" in text:
+                return vec
+            if "ERR_4291" in text and "Exact error code" in text:
+                vec[0] = 1.0
+                return vec
+            # Orthogonal unit vector (cosine distance = 1.0 > max_vec_distance)
+            vec[1] = 1.0
+            return vec
+
+        def embed_batch(self, texts: Sequence[str]) -> list[list[float]]:
+            return [self.embed(t) for t in texts]
+
+    with pytest.raises(ValueError, match="max_vec_distance"):
+        MemoryStore(db_path=tmp_path / "bad1.db", embedder=_OrthogonalAndZeroStubEmbedder(), config={"max_vec_distance": -0.1})
+    with pytest.raises(ValueError, match="max_vec_distance"):
+        MemoryStore(db_path=tmp_path / "bad2.db", embedder=_OrthogonalAndZeroStubEmbedder(), config={"max_vec_distance": 2.5})
+
+    store = MemoryStore(
+        db_path=tmp_path / "fts_indep.db",
+        embedder=_OrthogonalAndZeroStubEmbedder(),
+        config={"max_vec_distance": 0.88},
+    )
+    store.initialize()
+    try:
+        err_mem = store.add_memory(
+            category="session_logs",
+            content="Exact error code ERR_4291 on reconnect",
+            provenance="system_observed",
+            importance=6,
+        )
+
+        # Orthogonal vector distance = 1.0 (> 0.88), yet FTS5 still matches independently
+        fts_hits = store.retrieve_on_demand("ERR_4291", touch_accessed=False)
+        assert len(fts_hits) == 1
+        assert fts_hits[0].memory.id == err_mem.id
+        assert fts_hits[0].fts_rank == 1
+        assert fts_hits[0].vec_rank is None
+
+        # Neither FTS5 nor filtered sqlite-vec matches -> []
+        assert store.retrieve_on_demand("unrelated_no_match", touch_accessed=False) == []
+
+        # Zero-norm query vector skips vector branch cleanly; FTS5 still works when tokens match
+        assert store.retrieve_on_demand("zero_norm_unmatched", touch_accessed=False) == []
+        zero_fts = store.retrieve_on_demand("zero_norm ERR_4291", touch_accessed=False)
+        assert len(zero_fts) == 1
+        assert zero_fts[0].memory.id == err_mem.id
+        assert zero_fts[0].fts_rank == 1
+        assert zero_fts[0].vec_rank is None
+    finally:
+        store.close()
