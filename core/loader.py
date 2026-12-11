@@ -44,6 +44,9 @@ class PluginContext:
     global_config: dict[str, Any]
     stop_event: asyncio.Event
     logger: logging.Logger
+    state: Any = None
+    gate: Any = None
+    dialogue: Any = None
 
 
 @dataclass(slots=True)
@@ -137,11 +140,18 @@ class PluginLoader:
         config_path: Path | str,
         plugins_root: Path | str,
         stop_event: asyncio.Event | None = None,
+        *,
+        state: Any = None,
+        gate: Any = None,
+        dialogue: Any = None,
     ) -> None:
         self.bus = bus
         self.config_path = Path(config_path)
         self.plugins_root = Path(plugins_root)
         self.stop_event = stop_event if stop_event is not None else asyncio.Event()
+        self.state = state
+        self.gate = gate
+        self.dialogue = dialogue
         self.global_config: dict[str, Any] = self._load_config()
         self.loaded_plugins: dict[str, _LoadedPlugin] = {}
         self.start_order: list[str] = []
@@ -222,6 +232,9 @@ class PluginLoader:
             global_config=self.global_config,
             stop_event=self.stop_event,
             logger=logging.getLogger(f"plugins.{spec.kind}s.{spec.name}"),
+            state=self.state,
+            gate=self.gate,
+            dialogue=self.dialogue,
         )
         entry = _LoadedPlugin(spec=spec)
 

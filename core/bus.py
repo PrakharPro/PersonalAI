@@ -90,22 +90,93 @@ class EventBus:
     def _matching_subs(self, topic: str) -> list[_Subscription]:
         return [sub for sub in self._subs if fnmatch.fnmatchcase(topic, sub.pattern)]
 
+    def _spawn_task(self, coro: Awaitable[Any], *, name: str) -> asyncio.Task[Any]:
+        loop = self._loop
+        if loop is None:
+            loop = asyncio.get_running_loop()
+            self._loop = loop
+        task = loop.create_task(coro, name=name)  # type: ignore[arg-type]
+        self._inflight.add(task)
+        task.add_done_callback(self._inflight.discard)
+        return task
+
     def emit_nowait(self, event: Event) -> int:
-        """Schedule matching handlers as isolated tasks on the bound running loop."""
+        """Schedule matching handlers as isolated tasks, completing CRITICAL handlers first."""
         loop = self._loop
         if loop is None:
             loop = asyncio.get_running_loop()
             self._loop = loop
 
         matches = self._matching_subs(event.topic)
-        for sub in matches:
-            task = loop.create_task(
+        if not matches:
+            return 0
+
+        critical_subs = [sub for sub in matches if sub.priority <= Priority.CRITICAL]
+        other_subs = [sub for sub in matches if sub.priority > Priority.CRITICAL]
+
+        async_critical_coros: list[Awaitable[Any]] = []
+        for sub in critical_subs:
+            if inspect.iscoroutinefunction(sub.handler):
+                async_critical_coros.append(self._run_isolated(sub, event))
+            else:
+                try:
+                    res = sub.handler(event)
+                except Exception:
+                    self.error_count += 1
+                    logger.exception(
+                        "Crash-isolated subscriber '%s' failed handling topic '%s'",
+                        sub.name,
+                        event.topic,
+                    )
+                else:
+                    if inspect.isawaitable(res):
+                        async_critical_coros.append(
+                            self._await_isolated(sub, event, res)
+                        )
+
+        if async_critical_coros:
+            self._spawn_task(
+                self._dispatch_after_critical(event, async_critical_coros, other_subs),
+                name=f"bus:critical_gate:{event.topic}",
+            )
+        else:
+            for sub in other_subs:
+                self._spawn_task(
+                    self._run_isolated(sub, event),
+                    name=f"bus:{sub.name}:{event.topic}",
+                )
+        return len(matches)
+
+    async def _await_isolated(
+        self,
+        sub: _Subscription,
+        event: Event,
+        awaitable: Awaitable[Any],
+    ) -> None:
+        try:
+            await awaitable
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self.error_count += 1
+            logger.exception(
+                "Crash-isolated subscriber '%s' failed handling topic '%s'",
+                sub.name,
+                event.topic,
+            )
+
+    async def _dispatch_after_critical(
+        self,
+        event: Event,
+        critical_coros: list[Awaitable[Any]],
+        other_subs: list[_Subscription],
+    ) -> None:
+        await asyncio.gather(*critical_coros, return_exceptions=True)
+        for sub in other_subs:
+            self._spawn_task(
                 self._run_isolated(sub, event),
                 name=f"bus:{sub.name}:{event.topic}",
             )
-            self._inflight.add(task)
-            task.add_done_callback(self._inflight.discard)
-        return len(matches)
 
     async def publish(self, event: Event) -> int:
         """Bind the running loop if needed and dispatch matching handlers."""
@@ -140,14 +211,33 @@ class EventBus:
             )
 
     async def drain(self, timeout: float = 2.0) -> None:
-        """Wait up to timeout seconds for currently in-flight handler tasks to complete."""
-        if not self._inflight:
-            return
-        pending = list(self._inflight)
-        done, not_done = await asyncio.wait(pending, timeout=timeout)
-        del done
-        if not_done:
-            logger.warning("%d event bus task(s) did not finish within %.2fs", len(not_done), timeout)
+        """Wait up to timeout seconds for all in-flight and cascading handler tasks."""
+        loop = self._loop
+        if loop is not None:
+            deadline = loop.time() + max(0.0, timeout)
+        else:
+            deadline = time.monotonic() + max(0.0, timeout)
+
+        while self._inflight:
+            now = loop.time() if loop is not None else time.monotonic()
+            remaining = deadline - now
+            if remaining <= 0:
+                logger.warning(
+                    "%d event bus task(s) did not finish within %.2fs",
+                    len(self._inflight),
+                    timeout,
+                )
+                return
+            pending = list(self._inflight)
+            done, not_done = await asyncio.wait(pending, timeout=remaining)
+            del done
+            if not_done:
+                logger.warning(
+                    "%d event bus task(s) did not finish within %.2fs",
+                    len(not_done),
+                    timeout,
+                )
+                return
 
     async def shutdown(self, timeout: float = 2.0) -> None:
         """Drain in-flight tasks, then cancel and await any stragglers."""

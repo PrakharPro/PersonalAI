@@ -11,6 +11,7 @@ from core.bus import Event, EventBus
 from core.loader import PluginContext
 from plugins.senses._win32 import (
     CHILDID_SELF,
+    EVENT_OBJECT_NAMECHANGE,
     EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND,
     OBJID_WINDOW,
@@ -41,15 +42,18 @@ class _FakeHookThread:
         callback: Any,
         *,
         location_callback: Any = None,
+        namechange_callback: Any = None,
         name: str = "",
     ) -> None:
         self.events = tuple(events)
         self.callback = callback
         self.location_callback = location_callback
+        self.namechange_callback = namechange_callback
         self.name = name
         self.started = False
         self.stopped = False
         self.location_tid_history: list[int] = []
+        self.namechange_tid_history: list[int] = []
 
     def start(self) -> None:
         self.started = True
@@ -59,6 +63,9 @@ class _FakeHookThread:
 
     def set_location_hook_thread(self, tid: int) -> None:
         self.location_tid_history.append(tid)
+
+    def set_namechange_hook_thread(self, tid: int) -> None:
+        self.namechange_tid_history.append(tid)
 
 
 def _make_ctx(bus: EventBus, config: dict[str, Any] | None = None) -> PluginContext:
@@ -295,9 +302,69 @@ def test_real_win_event_hook_thread_clean_start_stop() -> None:
         events=(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND),
         callback=lambda ev, *_args: received.append(ev),
         location_callback=lambda ev, *_args: received.append(ev),
+        namechange_callback=lambda ev, *_args: received.append(ev),
         name="smoke-hook",
     )
     thread.start(timeout=2.0)
     thread.set_location_hook_thread(0)
+    thread.set_namechange_hook_thread(0)
     thread.stop(timeout=2.0)
     assert thread._thread is None
+
+
+async def test_win32_window_tracks_foreground_tab_title_changes_via_scoped_namechange() -> None:
+    bus = EventBus()
+    received: list[Event] = []
+    bus.subscribe("sense.window.changed", lambda ev: received.append(ev))
+
+    current_hwnd = 100
+    windows = {
+        100: WindowInfo(100, 1000, 111, "Code.exe", "main.py", "Chrome_WidgetWin_1"),
+        200: WindowInfo(200, 2000, 222, "chrome.exe", "Docs - Google Chrome", "Chrome_WidgetWin_1"),
+    }
+
+    sense = Win32WindowSense(
+        hook_factory=_FakeHookThread,
+        window_info_provider=lambda hwnd: windows.get(hwnd),
+        foreground_hwnd_provider=lambda: current_hwnd,
+    )
+    await sense.start(_make_ctx(bus, {"debounce_ms": 40, "emit_initial": True}))
+    await bus.drain()
+
+    hook: _FakeHookThread = sense._hook_thread
+    assert hook.namechange_tid_history == [111]
+    assert len(received) == 1
+
+    # Switch foreground to Chrome -> namechange hook re-scopes strictly to Chrome's tid 222
+    current_hwnd = 200
+    hook.callback(EVENT_SYSTEM_FOREGROUND, 200, OBJID_WINDOW, CHILDID_SELF, 222, 1)
+    await asyncio.sleep(0.08)
+    await bus.drain()
+    assert hook.namechange_tid_history == [111, 222]
+    assert len(received) == 2
+    assert received[-1].payload["title"] == "Docs - Google Chrome"
+
+    # Non-window / child-element / background-HWND NAMECHANGE events must be ignored
+    windows[200] = WindowInfo(200, 2000, 222, "chrome.exe", "Lo-Fi - YouTube - Google Chrome", "Chrome_WidgetWin_1")
+    hook.namechange_callback(EVENT_OBJECT_NAMECHANGE, 200, -4, CHILDID_SELF, 222, 2)  # OBJID_CLIENT != OBJID_WINDOW
+    hook.namechange_callback(EVENT_OBJECT_NAMECHANGE, 200, OBJID_WINDOW, 1, 222, 3)  # child != 0
+    hook.namechange_callback(EVENT_OBJECT_NAMECHANGE, 100, OBJID_WINDOW, CHILDID_SELF, 111, 4)  # background HWND
+    await asyncio.sleep(0.08)
+    await bus.drain()
+    assert len(received) == 2
+
+    # Foreground HWND top-level NAMECHANGE (tab switch to YouTube) emits debounced sense.window.changed
+    hook.namechange_callback(EVENT_OBJECT_NAMECHANGE, 200, OBJID_WINDOW, CHILDID_SELF, 222, 5)
+    await asyncio.sleep(0.08)
+    await bus.drain()
+    assert len(received) == 3
+    assert received[-1].payload["process"] == "chrome.exe"
+    assert received[-1].payload["title"] == "Lo-Fi - YouTube - Google Chrome"
+
+    # Duplicate NAMECHANGE with identical title is deduplicated
+    hook.namechange_callback(EVENT_OBJECT_NAMECHANGE, 200, OBJID_WINDOW, CHILDID_SELF, 222, 6)
+    await asyncio.sleep(0.08)
+    await bus.drain()
+    assert len(received) == 3
+
+    await sense.stop()

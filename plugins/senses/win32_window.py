@@ -8,8 +8,10 @@ from typing import Any, Callable
 from core.bus import Event, Priority
 from core.loader import PluginContext, sense
 from plugins.senses._win32 import (
+    CHILDID_SELF,
     EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND,
+    OBJID_WINDOW,
     WinEventHookThread,
     WindowInfo,
     get_foreground_hwnd,
@@ -41,6 +43,7 @@ class Win32WindowSense:
         self._emit_initial: bool = True
         self._debounce_handle: asyncio.TimerHandle | None = None
         self._last_emitted: tuple[int, str, str] | None = None
+        self._scoped_namechange_tid: int = -1
         self._own_pid: int = os.getpid()
 
     async def start(self, ctx: PluginContext) -> None:
@@ -49,26 +52,45 @@ class Win32WindowSense:
         self._debounce_ms = int(ctx.config.get("debounce_ms", 120))
         self._emit_initial = bool(ctx.config.get("emit_initial", True))
         self._last_emitted = None
+        self._scoped_namechange_tid = -1
 
         self._hook_thread = self._hook_factory(
             events=(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND),
             callback=self._on_win_event,
+            namechange_callback=self._on_name_change_event,
             name="sense-win32-window",
         )
         self._hook_thread.start()
 
-        if self._emit_initial:
-            hwnd = self._foreground_hwnd_provider()
-            if hwnd:
+        hwnd = self._foreground_hwnd_provider()
+        if hwnd:
+            if self._emit_initial:
                 self._emit_window(hwnd)
+            else:
+                info = self._window_info_provider(hwnd)
+                if info is not None and info.pid != self._own_pid and info.title != OVERLAY_WINDOW_TITLE:
+                    self._set_namechange_tid(info.tid)
+                else:
+                    self._set_namechange_tid(0)
 
     async def stop(self) -> None:
         if self._debounce_handle is not None:
             self._debounce_handle.cancel()
             self._debounce_handle = None
+        self._scoped_namechange_tid = -1
         if self._hook_thread is not None:
             self._hook_thread.stop()
             self._hook_thread = None
+
+    def _set_namechange_tid(self, target_tid: int) -> None:
+        if self._hook_thread is None:
+            return
+        tid = max(0, int(target_tid))
+        if tid != self._scoped_namechange_tid:
+            self._scoped_namechange_tid = tid
+            setter = getattr(self._hook_thread, "set_namechange_hook_thread", None)
+            if callable(setter):
+                setter(tid)
 
     def _on_win_event(
         self,
@@ -80,6 +102,28 @@ class Win32WindowSense:
         event_time: int,
     ) -> None:
         del event, id_object, id_child, thread_id, event_time
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._schedule_debounced, int(hwnd))
+        except RuntimeError:
+            pass
+
+    def _on_name_change_event(
+        self,
+        event: int,
+        hwnd: int,
+        id_object: int,
+        id_child: int,
+        thread_id: int,
+        event_time: int,
+    ) -> None:
+        del event, thread_id, event_time
+        if id_object != OBJID_WINDOW or id_child != CHILDID_SELF:
+            return
+        if not hwnd or hwnd != self._foreground_hwnd_provider():
+            return
         loop = self._loop
         if loop is None or loop.is_closed():
             return
@@ -103,12 +147,17 @@ class Win32WindowSense:
             return
         target_hwnd = self._foreground_hwnd_provider() or hwnd
         if not target_hwnd:
+            self._set_namechange_tid(0)
             return
         info = self._window_info_provider(target_hwnd)
         if info is None:
+            self._set_namechange_tid(0)
             return
         if info.pid == self._own_pid or info.title == OVERLAY_WINDOW_TITLE:
+            self._set_namechange_tid(0)
             return
+
+        self._set_namechange_tid(info.tid)
 
         fingerprint = (info.hwnd, info.process, info.title)
         if fingerprint == self._last_emitted:

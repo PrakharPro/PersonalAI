@@ -13,8 +13,10 @@ from ui.protocol import (
     decode_message,
     encode_message,
     is_valid_pose,
+    msg_clear_bubble,
     msg_set_pose,
     msg_set_visibility,
+    msg_show_bubble,
     msg_shutdown,
     msg_sync,
 )
@@ -35,7 +37,9 @@ class AvatarWsReaction:
         self._pose: str = "chill"
         self._fullscreen_hidden: bool = False
         self._manual_hidden: bool = False
+        self._bubble_active: bool = False
         self._transition_ms: int = 220
+        self._default_bubble_duration_ms: int = 5500
 
     @property
     def visible(self) -> bool:
@@ -56,6 +60,7 @@ class AvatarWsReaction:
         default_pose = str(app_cfg.get("default_pose", "chill"))
         self._pose = default_pose if is_valid_pose(default_pose) else "chill"
         self._transition_ms = int(overlay_cfg.get("transition_ms", 220))
+        self._default_bubble_duration_ms = int(overlay_cfg.get("bubble_duration_ms", 5500))
 
         host = str(ctx.config.get("host", ws_cfg.get("host", "127.0.0.1")))
         port = int(ctx.config.get("port", ws_cfg.get("port", 8765)))
@@ -95,6 +100,30 @@ class AvatarWsReaction:
                 priority=Priority.HIGH,
                 name="avatar_ws.visibility_set",
             ),
+            ctx.bus.subscribe(
+                "avatar.bubble.show",
+                self._on_bubble_show,
+                priority=Priority.NORMAL,
+                name="avatar_ws.bubble_show",
+            ),
+            ctx.bus.subscribe(
+                "avatar.bubble.clear",
+                self._on_bubble_clear,
+                priority=Priority.HIGH,
+                name="avatar_ws.bubble_clear",
+            ),
+            ctx.bus.subscribe(
+                "state.contract.*",
+                self._on_state_sync,
+                priority=Priority.NORMAL,
+                name="avatar_ws.contract_sync",
+            ),
+            ctx.bus.subscribe(
+                "state.snark_lock.set",
+                self._on_state_sync,
+                priority=Priority.NORMAL,
+                name="avatar_ws.snark_lock_sync",
+            ),
         ]
         logger.info("Avatar WebSocket server listening on ws://%s:%d", host, self.bound_port)
 
@@ -113,6 +142,16 @@ class AvatarWsReaction:
 
         self._clients.clear()
 
+    def _state_sync_kwargs(self) -> dict[str, Any]:
+        state = self._ctx.state if self._ctx is not None else None
+        if state is None:
+            return {}
+        contract = state.active_contract.to_dict() if state.active_contract is not None else None
+        return {
+            "snark_locked": bool(state.snark_locked),
+            "active_contract": contract,
+        }
+
     async def _handle_client(self, ws: ServerConnection) -> None:
         self._clients.add(ws)
         try:
@@ -121,6 +160,7 @@ class AvatarWsReaction:
                 visible=self.visible,
                 suspend_render=not self.visible,
                 reason="initial",
+                **self._state_sync_kwargs(),
             )
             await ws.send(encode_message(initial))
 
@@ -161,6 +201,98 @@ class AvatarWsReaction:
                         priority=Priority.NORMAL,
                     )
                 )
+        elif msg_type == "set_contract":
+            if bool(msg.get("clear", False)):
+                completed = bool(msg.get("completed", False))
+                state = self._ctx.state
+                prev_goal = (
+                    state.active_contract.goal
+                    if state is not None and state.active_contract is not None
+                    else ""
+                )
+                await self._ctx.bus.publish(
+                    Event(
+                        topic="state.contract.cleared",
+                        payload={"completed": completed, "goal": prev_goal},
+                        source="avatar_ws",
+                        priority=Priority.HIGH,
+                    )
+                )
+                if completed:
+                    goal_l = prev_goal.lower()
+                    tags: list[str] = []
+                    if any(tok in goal_l for tok in ("code", "coding", "dev", "build", "debug")):
+                        tags.append("coding")
+                    elif any(tok in goal_l for tok in ("study", "read", "course", "research", "write")):
+                        tags.append("study")
+                    await self._ctx.bus.publish(
+                        Event(
+                            topic="reaction.intent",
+                            payload={
+                                "rule_id": "focus_contract",
+                                "category": "contract_complete",
+                                "pose": "hype",
+                                "mood": "hype",
+                                "delay_seconds": 0.4,
+                                "priority": Priority.HIGH,
+                                "tags": tags,
+                                "context": {"goal": prev_goal or "that session"},
+                                "user_triggered": True,
+                                "require_breakpoint": False,
+                            },
+                            source="avatar_ws",
+                            priority=Priority.HIGH,
+                        )
+                    )
+            else:
+                goal = str(msg.get("goal", "")).strip() or "Focus Session"
+                keywords = msg.get("keywords", [])
+                processes = msg.get("processes", [])
+                await self._ctx.bus.publish(
+                    Event(
+                        topic="state.contract.set",
+                        payload={
+                            "goal": goal,
+                            "keywords": list(keywords) if isinstance(keywords, list) else [],
+                            "processes": list(processes) if isinstance(processes, list) else [],
+                        },
+                        source="avatar_ws",
+                        priority=Priority.HIGH,
+                    )
+                )
+        elif msg_type == "toggle_snark_lock":
+            raw_locked = msg.get("locked")
+            state = self._ctx.state
+            if raw_locked is None:
+                locked = not bool(state.snark_locked) if state is not None else True
+            else:
+                locked = bool(raw_locked)
+            await self._ctx.bus.publish(
+                Event(
+                    topic="state.snark_lock.set",
+                    payload={"locked": locked, "reason": str(msg.get("reason", "user_toggle"))},
+                    source="avatar_ws",
+                    priority=Priority.HIGH,
+                )
+            )
+        elif msg_type == "trigger_test_bubble":
+            await self._ctx.bus.publish(
+                Event(
+                    topic="reaction.intent",
+                    payload={
+                        "rule_id": "tray_test",
+                        "category": "idle_return",
+                        "pose": "side_eye",
+                        "mood": "side_eye",
+                        "delay_seconds": 0.7,
+                        "priority": Priority.HIGH,
+                        "user_triggered": True,
+                        "require_breakpoint": False,
+                    },
+                    source="avatar_ws",
+                    priority=Priority.HIGH,
+                )
+            )
         elif msg_type == "quit_app":
             logger.info("Received quit_app request from overlay")
             await self._ctx.bus.publish(
@@ -195,6 +327,9 @@ class AvatarWsReaction:
                 reason="fullscreen_entered",
             )
         )
+        if self._bubble_active:
+            self._bubble_active = False
+            await self._broadcast(msg_clear_bubble(reason="fullscreen_entered"))
 
     async def _on_fullscreen_exited(self, event: Event) -> None:
         del event
@@ -224,5 +359,44 @@ class AvatarWsReaction:
                 visible=self.visible,
                 suspend_render=not self.visible,
                 reason=str(event.payload.get("reason", "manual")),
+            )
+        )
+        if not self.visible and self._bubble_active:
+            self._bubble_active = False
+            await self._broadcast(msg_clear_bubble(reason="visibility_hidden"))
+
+    async def _on_bubble_show(self, event: Event) -> None:
+        if self._fullscreen_hidden or self._manual_hidden:
+            return
+        p = event.payload
+        pose = p.get("pose")
+        if isinstance(pose, str) and is_valid_pose(pose):
+            self._pose = pose
+        else:
+            pose = None
+        self._bubble_active = True
+        await self._broadcast(
+            msg_show_bubble(
+                text=str(p.get("text", "")),
+                pose=pose,
+                delay_seconds=float(p.get("delay_seconds", 0.0)),
+                duration_ms=int(p.get("duration_ms", self._default_bubble_duration_ms)),
+                mood=str(p["mood"]) if p.get("mood") else None,
+            )
+        )
+
+    async def _on_bubble_clear(self, event: Event) -> None:
+        self._bubble_active = False
+        await self._broadcast(msg_clear_bubble(reason=str(event.payload.get("reason", ""))))
+
+    async def _on_state_sync(self, event: Event) -> None:
+        del event
+        await self._broadcast(
+            msg_sync(
+                pose=self._pose,
+                visible=self.visible,
+                suspend_render=not self.visible,
+                reason="state_sync",
+                **self._state_sync_kwargs(),
             )
         )

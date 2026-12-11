@@ -8,6 +8,7 @@ import struct
 import threading
 
 _WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+DEFAULT_MAX_FRAME_SIZE = 1_048_576  # 1 MiB safety cap for 64-bit length frames
 
 
 class WsClosed(Exception):
@@ -36,13 +37,33 @@ def _parse_ws_url(url: str) -> tuple[str, int, str]:
 class LiteWebSocketClient:
     """Zero-bloat stdlib RFC-6455 loopback WebSocket client for the overlay process."""
 
-    def __init__(self, url: str, open_timeout: float = 5.0) -> None:
+    def __init__(
+        self,
+        url: str,
+        open_timeout: float = 5.0,
+        *,
+        max_frame_size: int = DEFAULT_MAX_FRAME_SIZE,
+    ) -> None:
         self._host, self._port, self._path = _parse_ws_url(url)
         self._open_timeout = float(open_timeout)
+        self._max_frame_size = max(1024, int(max_frame_size))
         self._sock: socket.socket | None = None
         self._buf = bytearray()
         self._send_lock = threading.Lock()
         self._closed = False
+
+    @classmethod
+    def from_socket(
+        cls,
+        sock: socket.socket,
+        *,
+        max_frame_size: int = DEFAULT_MAX_FRAME_SIZE,
+    ) -> LiteWebSocketClient:
+        """Attach directly to an already-connected socket (used in framing unit tests)."""
+        client = cls("ws://127.0.0.1:80/", max_frame_size=max_frame_size)
+        client._sock = sock
+        client._closed = False
+        return client
 
     def __enter__(self) -> LiteWebSocketClient:
         self.connect()
@@ -91,7 +112,8 @@ class LiteWebSocketClient:
         del self._buf[: header_end + 4]
 
         lines = raw_headers.split("\r\n")
-        if not lines or "101" not in lines[0]:
+        status_parts = lines[0].split(None, 2) if lines else []
+        if len(status_parts) < 2 or status_parts[1] != "101":
             self.close()
             raise ConnectionError(f"WebSocket handshake rejected: {lines[0] if lines else ''}")
 
@@ -108,13 +130,20 @@ class LiteWebSocketClient:
         # Switch to blocking recv for 0% idle CPU.
         sock.settimeout(None)
 
-    def _recv_exact(self, n: int) -> bytes:
+    def recv_exact(self, n: int) -> bytes:
+        """Read exactly n bytes from the internal buffer/socket or raise WsClosed."""
+        if n < 0:
+            raise ValueError(f"recv_exact requires non-negative length, got {n}")
+        if n == 0:
+            return b""
         sock = self._sock
         if sock is None or self._closed:
             raise WsClosed("Socket closed")
         while len(self._buf) < n:
+            need = n - len(self._buf)
+            read_size = min(max(4096, need), 65536)
             try:
-                chunk = sock.recv(4096)
+                chunk = sock.recv(read_size)
             except OSError as exc:
                 raise WsClosed(str(exc)) from exc
             if not chunk:
@@ -123,6 +152,9 @@ class LiteWebSocketClient:
         out = bytes(self._buf[:n])
         del self._buf[:n]
         return out
+
+    def _recv_exact(self, n: int) -> bytes:
+        return self.recv_exact(n)
 
     def _send_frame(self, opcode: int, payload: bytes) -> None:
         sock = self._sock
@@ -158,20 +190,30 @@ class LiteWebSocketClient:
     def recv_text(self) -> str:
         fragments: list[bytes] = []
         collecting = False
+        total_len = 0
         while True:
-            b1, b2 = self._recv_exact(2)
+            b1, b2 = self.recv_exact(2)
             fin = bool(b1 & 0x80)
             opcode = b1 & 0x0F
             masked = bool(b2 & 0x80)
             length = b2 & 0x7F
 
             if length == 126:
-                (length,) = struct.unpack("!H", self._recv_exact(2))
+                (length,) = struct.unpack("!H", self.recv_exact(2))
             elif length == 127:
-                (length,) = struct.unpack("!Q", self._recv_exact(8))
+                (length,) = struct.unpack("!Q", self.recv_exact(8))
 
-            mask_key = self._recv_exact(4) if masked else b""
-            payload = self._recv_exact(length) if length else b""
+            is_control = bool(opcode & 0x08)
+            if is_control:
+                if not fin or length > 125:
+                    self.close()
+                    raise WsClosed(f"Invalid control frame (fin={fin}, len={length})")
+            elif length > self._max_frame_size or total_len + length > self._max_frame_size:
+                self.close()
+                raise WsClosed(f"WebSocket frame exceeds max size ({self._max_frame_size} bytes)")
+
+            mask_key = self.recv_exact(4) if masked else b""
+            payload = self.recv_exact(length) if length else b""
             if masked and payload:
                 payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
 
@@ -192,17 +234,34 @@ class LiteWebSocketClient:
                 raise WsClosed("Server sent CLOSE frame")
 
             if opcode == 0x1:
-                if fin and not collecting:
+                if collecting:
+                    self.close()
+                    raise WsClosed("Unexpected text frame during fragmented message")
+                if fin:
                     return payload.decode("utf-8")
                 fragments = [payload]
+                total_len = len(payload)
                 collecting = True
-            elif opcode == 0x0 and collecting:
+            elif opcode == 0x0:
+                if not collecting:
+                    self.close()
+                    raise WsClosed("Unexpected continuation frame")
                 fragments.append(payload)
+                total_len += len(payload)
                 if fin:
                     return b"".join(fragments).decode("utf-8")
-            else:
-                if fin and opcode == 0x2:
+            elif opcode == 0x2:
+                if collecting:
+                    self.close()
+                    raise WsClosed("Unexpected binary frame during fragmented message")
+                if fin:
                     return payload.decode("utf-8")
+                fragments = [payload]
+                total_len = len(payload)
+                collecting = True
+            else:
+                self.close()
+                raise WsClosed(f"Unsupported WebSocket opcode 0x{opcode:X}")
 
     def close(self) -> None:
         if self._closed:
@@ -210,6 +269,10 @@ class LiteWebSocketClient:
         self._closed = True
         sock = self._sock
         if sock is not None:
+            try:
+                sock.settimeout(0.2)
+            except Exception:
+                pass
             try:
                 # Best-effort masked close frame without holding up teardown.
                 mask_key = os.urandom(4)

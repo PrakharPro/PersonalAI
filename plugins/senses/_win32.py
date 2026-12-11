@@ -15,16 +15,18 @@ logger = logging.getLogger(__name__)
 EVENT_SYSTEM_FOREGROUND = 0x0003
 EVENT_SYSTEM_MINIMIZEEND = 0x0017
 EVENT_OBJECT_LOCATIONCHANGE = 0x800B
+EVENT_OBJECT_NAMECHANGE = 0x800C
 
 WINEVENT_OUTOFCONTEXT = 0x0000
 WINEVENT_SKIPOWNPROCESS = 0x0002
 
-OBJID_WINDOW = 0
-CHILDID_SELF = 0
+OBJID_WINDOW = 0x0000
+CHILDID_SELF = 0x0000
 
 PM_NOREMOVE = 0x0000
 WM_QUIT = 0x0012
 WM_APP_SET_LOCATION_THREAD = 0x8001
+WM_APP_SET_NAMECHANGE_THREAD = 0x8002
 
 # SHQueryUserNotificationState constants
 QUNS_NOT_PRESENT = 1
@@ -460,11 +462,13 @@ class WinEventHookThread:
         callback: WinEventCallback,
         *,
         location_callback: WinEventCallback | None = None,
+        namechange_callback: WinEventCallback | None = None,
         name: str = "win32-event-hook",
     ) -> None:
         self._events = tuple(events)
         self._callback = callback
         self._location_callback = location_callback
+        self._namechange_callback = namechange_callback
         self._name = name
         self._ready = threading.Event()
         self._thread: threading.Thread | None = None
@@ -472,9 +476,12 @@ class WinEventHookThread:
         self._start_error: BaseException | None = None
         self._proc: object | None = None
         self._loc_proc: object | None = None
+        self._name_proc: object | None = None
         self._hooks: list[int] = []
         self._location_hook: int = 0
         self._location_tid: int = 0
+        self._namechange_hook: int = 0
+        self._namechange_tid: int = 0
         self._stopping = False
 
     def start(self, timeout: float = 3.0) -> None:
@@ -501,6 +508,19 @@ class WinEventHookThread:
         user32.PostThreadMessageW(
             DWORD(self._tid),
             UINT(WM_APP_SET_LOCATION_THREAD),
+            wt.WPARAM(int(tid)),
+            wt.LPARAM(0),
+        )
+
+    def set_namechange_hook_thread(self, tid: int) -> None:
+        """Dynamically scope EVENT_OBJECT_NAMECHANGE to a specific foreground tid (or 0 to unhook)."""
+        if sys.platform != "win32" or user32 is None:
+            return
+        if self._stopping or self._tid == 0 or self._namechange_callback is None:
+            return
+        user32.PostThreadMessageW(
+            DWORD(self._tid),
+            UINT(WM_APP_SET_NAMECHANGE_THREAD),
             wt.WPARAM(int(tid)),
             wt.LPARAM(0),
         )
@@ -534,6 +554,27 @@ class WinEventHookThread:
             if hook:
                 self._location_hook = int(hook)
                 self._location_tid = target_tid
+
+    def _apply_namechange_thread_on_hook_thread(self, target_tid: int) -> None:
+        if target_tid == self._namechange_tid:
+            return
+        if self._namechange_hook:
+            user32.UnhookWinEvent(HWINEVENTHOOK(self._namechange_hook))
+            self._namechange_hook = 0
+        self._namechange_tid = 0
+        if target_tid > 0 and self._name_proc is not None:
+            hook = user32.SetWinEventHook(
+                DWORD(EVENT_OBJECT_NAMECHANGE),
+                DWORD(EVENT_OBJECT_NAMECHANGE),
+                None,
+                self._name_proc,
+                DWORD(0),
+                DWORD(target_tid),
+                DWORD(WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS),
+            )
+            if hook:
+                self._namechange_hook = int(hook)
+                self._namechange_tid = target_tid
 
     def _run(self) -> None:
         msg = wt.MSG()
@@ -573,6 +614,22 @@ class WinEventHookThread:
 
                 self._loc_proc = WINEVENTPROC(_loc_trampoline)
 
+            if self._namechange_callback is not None:
+                def _name_trampoline(_hook: int, event: int, hwnd: int, id_obj: int, id_child: int, tid: int, ev_time: int) -> None:
+                    try:
+                        self._namechange_callback(
+                            int(event),
+                            int(hwnd) if hwnd else 0,
+                            int(id_obj),
+                            int(id_child),
+                            int(tid),
+                            int(ev_time),
+                        )
+                    except Exception:
+                        logger.exception("Unhandled exception inside WinEvent namechange callback (%s)", self._name)
+
+                self._name_proc = WINEVENTPROC(_name_trampoline)
+
             for ev in self._events:
                 hook = user32.SetWinEventHook(
                     DWORD(ev),
@@ -603,6 +660,9 @@ class WinEventHookThread:
                 if not msg.hWnd and msg.message == WM_APP_SET_LOCATION_THREAD:
                     self._apply_location_thread_on_hook_thread(int(msg.wParam))
                     continue
+                if not msg.hWnd and msg.message == WM_APP_SET_NAMECHANGE_THREAD:
+                    self._apply_namechange_thread_on_hook_thread(int(msg.wParam))
+                    continue
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
         finally:
@@ -624,5 +684,13 @@ class WinEventHookThread:
                 pass
             self._location_hook = 0
         self._location_tid = 0
+        if self._namechange_hook:
+            try:
+                user32.UnhookWinEvent(HWINEVENTHOOK(self._namechange_hook))
+            except Exception:
+                pass
+            self._namechange_hook = 0
+        self._namechange_tid = 0
         self._proc = None
         self._loc_proc = None
+        self._name_proc = None

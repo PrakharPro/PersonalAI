@@ -104,3 +104,35 @@ async def test_shutdown_cancels_hanging_tasks() -> None:
 
     await bus.shutdown(timeout=0.05)
     assert len(bus._inflight) == 0
+
+
+async def test_critical_handlers_complete_before_normal_rules() -> None:
+    bus = EventBus()
+    state_log: list[str] = []
+    observed_flag: list[bool] = []
+    flag = {"ready": False}
+
+    def sync_critical(ev: Event) -> None:
+        del ev
+        flag["ready"] = True
+        state_log.append("sync_critical")
+
+    async def async_critical(ev: Event) -> None:
+        del ev
+        await asyncio.sleep(0.02)
+        state_log.append("async_critical_done")
+
+    async def normal_rule(ev: Event) -> None:
+        del ev
+        observed_flag.append(flag["ready"])
+        state_log.append("normal_rule")
+
+    bus.subscribe("sense.*", normal_rule, priority=Priority.NORMAL, name="rule")
+    bus.subscribe("sense.*", sync_critical, priority=Priority.CRITICAL, name="state_sync")
+    bus.subscribe("sense.*", async_critical, priority=Priority.CRITICAL, name="state_async")
+
+    await bus.publish(Event(topic="sense.window.changed"))
+    await bus.drain()
+
+    assert observed_flag == [True]
+    assert state_log == ["sync_critical", "async_critical_done", "normal_rule"]

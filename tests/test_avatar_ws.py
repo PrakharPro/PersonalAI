@@ -156,3 +156,158 @@ async def test_ws_lite_ping_pong_keepalive() -> None:
     finally:
         await reaction.stop()
         await bus.shutdown()
+
+
+def _build_server_frame(opcode: int, payload: bytes, *, fin: bool = True) -> bytes:
+    b1 = (0x80 if fin else 0x00) | (opcode & 0x0F)
+    length = len(payload)
+    if length < 126:
+        header = bytes([b1, length])
+    elif length < 65536:
+        header = bytes([b1, 126]) + length.to_bytes(2, "big")
+    else:
+        header = bytes([b1, 127]) + length.to_bytes(8, "big")
+    return header + payload
+
+
+def test_ws_lite_extended_126_127_chunked_and_fragmented_utf8() -> None:
+    import socket
+    import threading
+
+    # 1. Extended 126 length (> 125 bytes) + UTF-8 punctuation over socketpair with 1-3 byte chunking
+    s_srv, s_cli = socket.socketpair()
+    client = LiteWebSocketClient.from_socket(s_cli)
+    msg_126 = "Deadpan roommate note — testing extended 126-byte payload… " + ("x" * 240)
+    raw_126 = msg_126.encode("utf-8")
+    assert 126 <= len(raw_126) < 65536
+    frame_126 = _build_server_frame(0x1, raw_126, fin=True)
+
+    # 2. Fragmented frame splitting a multi-byte UTF-8 em-dash ("—", b"\xe2\x80\x94") across frames + interleaved PING
+    utf8_split = "Hello — world".encode("utf-8")
+    cut = utf8_split.index(b"\xe2") + 1
+    frag1 = _build_server_frame(0x1, utf8_split[:cut], fin=False)
+    ping_frame = _build_server_frame(0x9, b"hb", fin=True)
+    frag2 = _build_server_frame(0x0, utf8_split[cut:], fin=True)
+
+    # 3. 64-bit extended 127 length (>= 65536 bytes)
+    msg_127 = "A" * 66000
+    frame_127 = _build_server_frame(0x1, msg_127.encode("utf-8"), fin=True)
+
+    received_pings: list[bytes] = []
+
+    def _writer() -> None:
+        try:
+            # Drip frame_126 in tiny 1-3 byte chunks to stress recv_exact()
+            pos = 0
+            step = 1
+            while pos < len(frame_126):
+                s_srv.sendall(frame_126[pos : pos + step])
+                pos += step
+                step = (step % 3) + 1
+
+            # Send fragmented UTF-8 with an interleaved PING
+            s_srv.sendall(frag1)
+            s_srv.sendall(ping_frame)
+            s_srv.sendall(frag2)
+
+            # Read PONG reply from client (masked 6-byte frame for "hb")
+            pong_hdr = s_srv.recv(2)
+            assert (pong_hdr[0] & 0x0F) == 0xA
+            pong_len = pong_hdr[1] & 0x7F
+            mask = s_srv.recv(4)
+            masked_body = s_srv.recv(pong_len)
+            received_pings.append(bytes(b ^ mask[i & 3] for i, b in enumerate(masked_body)))
+
+            # Send 64-bit 127 frame
+            s_srv.sendall(frame_127)
+        finally:
+            s_srv.close()
+
+    t = threading.Thread(target=_writer, daemon=True)
+    t.start()
+    try:
+        assert client.recv_text() == msg_126
+        assert client.recv_text() == "Hello — world"
+        assert client.recv_text() == msg_127
+        t.join(timeout=2.0)
+        assert received_pings == [b"hb"]
+    finally:
+        client.close()
+
+
+async def test_avatar_ws_phase2_bubbles_contract_and_snark_lock() -> None:
+    import logging
+    from core.dialogue import DialogueEngine
+    from core.gate import InterruptionGate
+    from core.state import CompanionState
+
+    bus = EventBus()
+    bus.bind_loop(asyncio.get_running_loop())
+    state = CompanionState()
+    state.attach(bus)
+    dialogue = DialogueEngine.from_file(Path(__file__).resolve().parent.parent / "data" / "dialogue_pool.json")
+    gate = InterruptionGate(bus=bus, state=state, dialogue=dialogue, config={"debounce_window_s": 0.0})
+    await gate.start()
+
+    reaction = AvatarWsReaction()
+    ctx = PluginContext(
+        bus=bus,
+        config={"host": "127.0.0.1", "port": 0},
+        global_config={"app": {"default_pose": "chill"}, "overlay": {"transition_ms": 220, "bubble_duration_ms": 4000}},
+        stop_event=asyncio.Event(),
+        logger=logging.getLogger("test.avatar_ws_p2"),
+        state=state,
+        gate=gate,
+        dialogue=dialogue,
+    )
+    await reaction.start(ctx)
+    port = reaction.bound_port
+
+    try:
+        from websockets.asyncio.client import connect as async_connect
+
+        async with async_connect(f"ws://127.0.0.1:{port}", proxy=None) as ws:
+            sync0 = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
+            assert sync0["type"] == "sync"
+            assert sync0["snark_locked"] is False
+            assert sync0["active_contract"] is None
+
+            # Start contract via client message
+            await ws.send(encode_message({"type": "set_contract", "goal": "Coding Session", "keywords": ["code"], "processes": ["code.exe"]}))
+            sync1 = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
+            assert sync1["type"] == "sync"
+            assert sync1["active_contract"]["goal"] == "Coding Session"
+
+            # Complete contract -> sync cleared + hype celebration bubble!
+            await ws.send(encode_message({"type": "set_contract", "clear": True, "completed": True}))
+            msgs = [json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0)) for _ in range(2)]
+            types = {m["type"] for m in msgs}
+            assert types == {"sync", "show_bubble"}
+            bubble = [m for m in msgs if m["type"] == "show_bubble"][0]
+            assert bubble["pose"] == "hype"
+            assert bubble["mood"] == "hype"
+            assert len(bubble["text"]) > 0
+
+            # Toggle snark lock on -> grounded pose + clear_bubble + sync
+            await ws.send(encode_message({"type": "toggle_snark_lock", "locked": True}))
+            lock_msgs = [json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0)) for _ in range(3)]
+            assert any(m["type"] == "set_pose" and m["pose"] == "grounded" for m in lock_msgs)
+            assert any(m["type"] == "clear_bubble" for m in lock_msgs)
+            assert any(m["type"] == "sync" and m["snark_locked"] is True for m in lock_msgs)
+
+            # Fullscreen entered while bubble is active emits visibility then clear_bubble
+            await bus.publish(Event(topic="avatar.bubble.show", payload={"text": "Still here — testing UTF-8…", "pose": "chill"}))
+            show_msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
+            assert show_msg["type"] == "show_bubble"
+            assert "—" in show_msg["text"]
+
+            await bus.publish(Event(topic="sense.fullscreen.entered", priority=Priority.CRITICAL))
+            vis_msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
+            clr_msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
+            assert vis_msg["type"] == "set_visibility" and vis_msg["visible"] is False
+            assert clr_msg["type"] == "clear_bubble"
+    finally:
+        await reaction.stop()
+        await gate.stop()
+        state.detach()
+        await bus.shutdown()

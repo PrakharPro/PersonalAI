@@ -39,3 +39,43 @@ margin_bottom = 0
 transition_ms = 220
 transition_fps = 30
 click_through_mode = "alpha"   # "alpha" (clickable sprite) or "full"
+bubble_max_width = 240
+bubble_duration_ms = 5500
+bubble_fade_in_ms = 160
+bubble_fade_out_ms = 240
+bubble_gap_px = 8
+
+[dialogue]
+pool_path = "data/dialogue_pool.json"
+
+[gate]
+debounce_window_s = 1.5
+silence_floor_s = 180.0
+breakpoint_window_grace_s = 5.0
+typing_pause_s = 2.0
+breakpoint_recheck_s = 3.0
+breakpoint_max_defer_s = 30.0
+max_distraction_strikes = 2
+strike_backoff_s = 3000.0
+default_bubble_duration_ms = 5500
+
+[rules.distraction_drift]
+enabled = true
+grace_period_s = 10.0
+strike2_delay_s = 120.0
+self_correct_pose = "copilot"
+distraction_keywords = ["youtube", "reddit", "x.com", " / x", "twitter", "twitch", "netflix", "tiktok", "instagram"]
+distraction_processes = []
+
+[rules.late_night]
+enabled = true
+bedtime_hour = 1
+bedtime_minute = 0
+morning_cutoff_hour = 5
+checkin_interval_s = 1800.0
+startup_grace_s = 15.0
+
+[rules.idle_return]
+enabled = true
+min_idle_seconds = 300.0
+long_idle_seconds = 900.0

@@ -24,8 +24,8 @@ def is_valid_pose(pose: str) -> bool:
 
 
 def encode_message(msg: Mapping[str, Any]) -> str:
-    """Serialize a protocol message dict into compact JSON."""
-    return json.dumps(msg, separators=(",", ":"))
+    """Serialize a protocol message dict into compact UTF-8 JSON."""
+    return json.dumps(msg, separators=(",", ":"), ensure_ascii=False)
 
 
 def decode_message(raw: str | bytes) -> dict[str, Any] | None:
@@ -50,9 +50,11 @@ def msg_sync(
     visible: bool,
     suspend_render: bool,
     reason: str = "initial",
+    snark_locked: bool | None = None,
+    active_contract: dict[str, Any] | None = None,
     ts: float | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "type": "sync",
         "pose": pose,
         "visible": bool(visible),
@@ -60,6 +62,11 @@ def msg_sync(
         "reason": reason,
         "ts": time.time() if ts is None else ts,
     }
+    if snark_locked is not None:
+        payload["snark_locked"] = bool(snark_locked)
+    if active_contract is not None or snark_locked is not None:
+        payload["active_contract"] = active_contract
+    return payload
 
 
 def msg_set_pose(
@@ -127,5 +134,74 @@ def msg_request_pose(pose: str, ts: float | None = None) -> dict[str, Any]:
 def msg_quit_app(ts: float | None = None) -> dict[str, Any]:
     return {
         "type": "quit_app",
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_show_bubble(
+    *,
+    text: str,
+    pose: str | None = None,
+    delay_seconds: float = 0.0,
+    duration_ms: int = 5500,
+    mood: str | None = None,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "show_bubble",
+        "text": str(text),
+        "pose": pose,
+        "delay_seconds": max(0.0, float(delay_seconds)),
+        "duration_ms": max(500, int(duration_ms)),
+        "mood": mood,
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_clear_bubble(*, reason: str = "", ts: float | None = None) -> dict[str, Any]:
+    return {
+        "type": "clear_bubble",
+        "reason": reason,
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_set_contract(
+    *,
+    goal: str = "",
+    keywords: list[str] | tuple[str, ...] = (),
+    processes: list[str] | tuple[str, ...] = (),
+    clear: bool = False,
+    completed: bool = False,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "set_contract",
+        "goal": str(goal),
+        "keywords": [str(k) for k in keywords],
+        "processes": [str(p) for p in processes],
+        "clear": bool(clear),
+        "completed": bool(completed),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_toggle_snark_lock(
+    *,
+    locked: bool | None = None,
+    reason: str = "user_toggle",
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "toggle_snark_lock",
+        "locked": None if locked is None else bool(locked),
+        "reason": reason,
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_trigger_test_bubble(*, ts: float | None = None) -> dict[str, Any]:
+    return {
+        "type": "trigger_test_bubble",
         "ts": time.time() if ts is None else ts,
     }

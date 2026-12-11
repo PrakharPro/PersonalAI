@@ -15,7 +15,10 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from core.bus import Event, EventBus, Priority
+from core.dialogue import DialogueEngine
+from core.gate import InterruptionGate
 from core.loader import PluginLoader
+from core.state import CompanionState
 from plugins.senses._win32 import enable_per_monitor_dpi_awareness
 
 logger = logging.getLogger("desktop_friend.main")
@@ -50,6 +53,9 @@ async def run_backend(
     cfg = _load_config(config_path)
     app_cfg = cfg.get("app", {})
     ws_cfg = cfg.get("ws", {})
+    dialogue_cfg = cfg.get("dialogue", {})
+    gate_cfg = cfg.get("gate", {})
+    overlay_cfg = cfg.get("overlay", {})
 
     level_name = log_level_override or str(app_cfg.get("log_level", "INFO"))
     _configure_logging(level_name)
@@ -93,15 +99,33 @@ async def run_backend(
     signal.signal(signal.SIGINT, _signal_handler)
     signal.signal(signal.SIGTERM, _signal_handler)
 
+    state = CompanionState(default_mood=str(app_cfg.get("default_pose", "chill")))
+    state.attach(bus)
+
+    pool_rel = Path(str(dialogue_cfg.get("pool_path", "data/dialogue_pool.json")))
+    pool_path = pool_rel if pool_rel.is_absolute() else (PROJECT_ROOT / pool_rel)
+    dialogue = DialogueEngine.from_file(pool_path)
+    gate = InterruptionGate(
+        bus=bus,
+        state=state,
+        dialogue=dialogue,
+        config=gate_cfg,
+        overlay_config=overlay_cfg,
+    )
+
     loader = PluginLoader(
         bus=bus,
         config_path=config_path,
         plugins_root=PROJECT_ROOT / "plugins",
         stop_event=stop_event,
+        state=state,
+        gate=gate,
+        dialogue=dialogue,
     )
 
     overlay_proc: subprocess.Popen[bytes] | None = None
     try:
+        await gate.start()
         started = await loader.start_all()
         logger.info("Loaded plugins: %s", ", ".join(started) if started else "(none)")
 
@@ -135,6 +159,8 @@ async def run_backend(
 
         await bus.publish(Event(topic="system.stopping", source="main", priority=Priority.HIGH))
         await loader.stop_all()
+        await gate.stop()
+        state.detach()
         await bus.shutdown(timeout=2.0)
 
         if overlay_proc is not None and overlay_proc.poll() is None:
