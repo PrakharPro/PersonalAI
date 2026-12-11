@@ -69,6 +69,7 @@ _UNTRUSTED_EVENT_SOURCES = frozenset(
         "late_night",
         "idle_return",
         "ambient_senses",
+        "media_sense",
         "external",
     }
 )

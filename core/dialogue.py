@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from core.state import CompanionState
 
 GROUNDED_SAFE_CATEGORIES: frozenset[str] = frozenset(
-    {"grounded_support", "rewind_frustration_grounded"}
+    {"grounded_support", "rewind_frustration_grounded", "debug_spiral_help"}
 )
 
 
@@ -28,6 +28,14 @@ class _SafeFormatDict(dict[str, Any]):
             return "your focus session"
         if key == "app":
             return "that window"
+        if key == "title":
+            return "that track"
+        if key == "edge":
+            return "here"
+        if key == "minutes":
+            return "a while"
+        if key == "play_count":
+            return "a few"
         return ""
 
 

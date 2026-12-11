@@ -28,12 +28,15 @@ def _clean_short(text: Any, *, max_len: int = 120) -> str:
         "sense.browser.tab_count",
         "sense.system.high_load",
         "sense.external.event",
+        "sense.media.track_repeated",
+        "sense.avatar.poked",
+        "sense.avatar.moved",
     ),
     priority=Priority.LOW,
-    description="Routes ambient battery, tab hoarding, system load, and external events through InterruptionGate",
+    description="Routes ambient battery, tab hoarding, load, media repeat, avatar touch, and external events",
 )
 class AmbientSensesRule:
-    """Breakpoint-gated, cooldown-protected router for Phase 5 drop-in senses."""
+    """Breakpoint-gated, cooldown-protected router for ambient and physical senses."""
 
     def __init__(self) -> None:
         self._ctx: PluginContext | None = None
@@ -42,6 +45,9 @@ class AmbientSensesRule:
         self._battery_cooldown_s: float = 1800.0
         self._load_cooldown_s: float = 900.0
         self._external_cooldown_s: float = 30.0
+        self._media_repeat_cooldown_s: float = 1800.0
+        self._poke_cooldown_s: float = 2.5
+        self._move_cooldown_s: float = 8.0
         self._allow_external_bubbles: bool = True
 
     async def start(self, ctx: PluginContext) -> None:
@@ -52,6 +58,9 @@ class AmbientSensesRule:
         self._battery_cooldown_s = max(0.0, float(cfg.get("battery_cooldown_s", 1800.0)))
         self._load_cooldown_s = max(0.0, float(cfg.get("load_cooldown_s", 900.0)))
         self._external_cooldown_s = max(0.0, float(cfg.get("external_cooldown_s", 30.0)))
+        self._media_repeat_cooldown_s = max(0.0, float(cfg.get("media_repeat_cooldown_s", 1800.0)))
+        self._poke_cooldown_s = max(0.0, float(cfg.get("poke_cooldown_s", 2.5)))
+        self._move_cooldown_s = max(0.0, float(cfg.get("move_cooldown_s", 8.0)))
         self._allow_external_bubbles = bool(cfg.get("allow_external_bubbles", True))
 
     async def stop(self) -> None:
@@ -180,5 +189,77 @@ class AmbientSensesRule:
                     priority=Priority.LOW,
                     require_breakpoint=True,
                     preserve_text_when_grounded=False,
+                )
+            )
+            return
+
+        if topic == "sense.media.track_repeated":
+            if state.has_fact("ambient.media_repeat.cooldown"):
+                return
+            if self._media_repeat_cooldown_s > 0.0:
+                state.set_fact("ambient.media_repeat.cooldown", True, ttl_s=self._media_repeat_cooldown_s)
+            title = _clean_short(p.get("title", ""), max_len=60) or "that track"
+            artist = _clean_short(p.get("artist", ""), max_len=40)
+            play_count = max(2, int(p.get("play_count", 3) or 3))
+            self._emit_intent(
+                ReactionIntent(
+                    rule_id="ambient_senses",
+                    category="track_repeated",
+                    pose="chill",
+                    mood="chill",
+                    priority=Priority.LOW,
+                    context={"title": title, "artist": artist, "play_count": play_count},
+                    require_breakpoint=True,
+                    allow_silent_glance=True,
+                )
+            )
+            return
+
+        if topic == "sense.avatar.poked":
+            if state.has_fact("ambient.poke.cooldown"):
+                return
+            if self._poke_cooldown_s > 0.0:
+                state.set_fact("ambient.poke.cooldown", True, ttl_s=self._poke_cooldown_s)
+            poke_count = max(1, int(p.get("poke_count", 3) or 3))
+            if poke_count >= 6:
+                tier_tag = "poke_max"
+                pose = "exasperated"
+            elif poke_count >= 4:
+                tier_tag = "poke_medium"
+                pose = "side_eye"
+            else:
+                tier_tag = "poke_mild"
+                pose = "side_eye"
+            self._emit_intent(
+                ReactionIntent(
+                    rule_id="ambient_senses",
+                    category="poke_escalate",
+                    pose=pose,
+                    mood=pose,
+                    priority=Priority.HIGH,
+                    tags=(tier_tag,),
+                    context={"poke_count": poke_count},
+                    user_triggered=True,
+                    require_breakpoint=False,
+                )
+            )
+            return
+
+        if topic == "sense.avatar.moved":
+            if state.has_fact("ambient.move.cooldown"):
+                return
+            if self._move_cooldown_s > 0.0:
+                state.set_fact("ambient.move.cooldown", True, ttl_s=self._move_cooldown_s)
+            edge = _clean_short(p.get("edge", "here"), max_len=24) or "here"
+            self._emit_intent(
+                ReactionIntent(
+                    rule_id="ambient_senses",
+                    category="avatar_dropped",
+                    pose="chill",
+                    mood="chill",
+                    priority=Priority.NORMAL,
+                    context={"edge": edge},
+                    user_triggered=True,
+                    require_breakpoint=False,
                 )
             )

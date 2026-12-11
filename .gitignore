@@ -12,3 +12,6 @@ data/*.db-journal
 .env
 .env.*
 data/native_host/
+data/overlay_prefs.json
+data/presence_state.json
+

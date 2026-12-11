@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -14,6 +15,23 @@ from plugins.senses._win32 import get_idle_seconds
 from ui.protocol import is_valid_pose
 
 logger = logging.getLogger(__name__)
+
+
+def apply_jitter(
+    base_seconds: float,
+    jitter_ratio: float = 0.20,
+    *,
+    rng: random.Random | None = None,
+    min_seconds: float = 0.05,
+) -> float:
+    """Return base_seconds jittered uniformly within +/- jitter_ratio."""
+    base = max(0.0, float(base_seconds))
+    ratio = max(0.0, min(0.95, float(jitter_ratio)))
+    if base <= 0.0 or ratio <= 0.0:
+        return base
+    r = rng if rng is not None else random
+    factor = 1.0 + r.uniform(-ratio, ratio)
+    return max(min_seconds, base * factor)
 
 
 @dataclass(slots=True)
@@ -38,6 +56,8 @@ class ReactionIntent:
     require_breakpoint: bool = True
     bypass_breakpoint: bool = False
     preserve_text_when_grounded: bool = False
+    allow_silent_glance: bool = False
+    glance_pose: str | None = None
     created_ts: float = 0.0
 
     def to_payload(self) -> dict[str, Any]:
@@ -60,6 +80,8 @@ class ReactionIntent:
             "require_breakpoint": bool(self.require_breakpoint),
             "bypass_breakpoint": bool(self.bypass_breakpoint),
             "preserve_text_when_grounded": bool(self.preserve_text_when_grounded),
+            "allow_silent_glance": bool(self.allow_silent_glance),
+            "glance_pose": self.glance_pose,
             "created_ts": float(self.created_ts),
         }
 
@@ -96,6 +118,8 @@ class ReactionIntent:
             require_breakpoint=bool(payload.get("require_breakpoint", True)),
             bypass_breakpoint=bool(payload.get("bypass_breakpoint", False)),
             preserve_text_when_grounded=bool(payload.get("preserve_text_when_grounded", False)),
+            allow_silent_glance=bool(payload.get("allow_silent_glance", False)),
+            glance_pose=str(payload["glance_pose"]) if payload.get("glance_pose") else None,
             created_ts=created_ts,
         )
 
@@ -113,12 +137,14 @@ class InterruptionGate:
         overlay_config: Mapping[str, Any] | None = None,
         clock: Callable[[], float] = time.monotonic,
         idle_provider: Callable[[], float] = get_idle_seconds,
+        rng: random.Random | None = None,
     ) -> None:
         self.bus = bus
         self.state = state
         self.dialogue = dialogue
         self._clock = clock
         self._idle_provider = idle_provider
+        self._rng = rng or random.Random()
 
         cfg = dict(config or {})
         ov_cfg = dict(overlay_config or {})
@@ -131,6 +157,13 @@ class InterruptionGate:
         self.breakpoint_max_defer_s: float = max(0.0, float(cfg.get("breakpoint_max_defer_s", 30.0)))
         self.max_distraction_strikes: int = max(1, int(cfg.get("max_distraction_strikes", 2)))
         self.strike_backoff_s: float = max(0.0, float(cfg.get("strike_backoff_s", 3000.0)))
+        self.jitter_ratio: float = max(0.0, min(0.5, float(cfg.get("jitter_ratio", 0.0))))
+        self.silent_glance_chance: float = max(0.0, min(1.0, float(cfg.get("silent_glance_chance", 0.0))))
+        self.silent_glance_min_s: float = max(0.05, float(cfg.get("silent_glance_min_s", 8.0)))
+        self.silent_glance_max_s: float = max(
+            self.silent_glance_min_s,
+            float(cfg.get("silent_glance_max_s", 12.0)),
+        )
         self.default_bubble_duration_ms: int = max(
             500,
             int(cfg.get("default_bubble_duration_ms", ov_cfg.get("bubble_duration_ms", 5500))),
@@ -143,6 +176,9 @@ class InterruptionGate:
         self._deferred_intent: ReactionIntent | None = None
         self._deferred_deadline: float = 0.0
         self._defer_timer: asyncio.TimerHandle | None = None
+        self._glance_revert_timer: asyncio.TimerHandle | None = None
+        self._glance_pose_active: str | None = None
+        self._glance_baseline_pose: str | None = None
 
         self._last_bubble_ts: float | None = None
         self._bubble_may_be_active: bool = False
@@ -150,6 +186,7 @@ class InterruptionGate:
         self.stats: dict[str, int] = {
             "emitted_bubbles": 0,
             "emitted_visual": 0,
+            "emitted_silent_glance": 0,
             "dropped_fullscreen": 0,
             "dropped_cooldown": 0,
             "merged_debounce": 0,
@@ -160,7 +197,11 @@ class InterruptionGate:
 
     @property
     def has_active_timers(self) -> bool:
-        return self._debounce_timer is not None or self._defer_timer is not None
+        return (
+            self._debounce_timer is not None
+            or self._defer_timer is not None
+            or self._glance_revert_timer is not None
+        )
 
     async def start(self) -> None:
         self._loop = asyncio.get_running_loop()
@@ -209,9 +250,17 @@ class InterruptionGate:
             self._defer_timer.cancel()
             self._defer_timer = None
 
+    def _cancel_glance_timer(self) -> None:
+        if self._glance_revert_timer is not None:
+            self._glance_revert_timer.cancel()
+            self._glance_revert_timer = None
+        self._glance_pose_active = None
+        self._glance_baseline_pose = None
+
     def _cancel_all_timers(self) -> None:
         self._cancel_debounce_timer()
         self._cancel_defer_timer()
+        self._cancel_glance_timer()
 
     def submit(self, intent: ReactionIntent) -> None:
         """Accept a candidate reaction intent and apply gatekeeper rules."""
@@ -250,7 +299,13 @@ class InterruptionGate:
         self._pending_intents.append(intent)
         if self._debounce_timer is None:
             loop = self._ensure_loop()
-            self._debounce_timer = loop.call_later(self.debounce_window_s, self._flush_debounce)
+            debounce_s = apply_jitter(
+                self.debounce_window_s,
+                self.jitter_ratio,
+                rng=self._rng,
+                min_seconds=0.05,
+            )
+            self._debounce_timer = loop.call_later(debounce_s, self._flush_debounce)
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         if self._loop is None:
@@ -391,10 +446,46 @@ class InterruptionGate:
             return
         self._schedule_defer_recheck(now)
 
+    def _on_glance_revert(self) -> None:
+        self._glance_revert_timer = None
+        glance_pose = self._glance_pose_active
+        baseline = self._glance_baseline_pose
+        self._glance_pose_active = None
+        self._glance_baseline_pose = None
+        if not baseline or not glance_pose:
+            return
+        if self.state.fullscreen_active or self.state.snark_locked or self.state.frustration_active:
+            return
+        if self.state.mood != glance_pose:
+            return
+        if not is_valid_pose(baseline):
+            baseline = "chill"
+        self.state.set_mood(baseline)
+        self.bus.emit_nowait(
+            Event(
+                topic="avatar.pose.set",
+                payload={"pose": baseline, "reason": "silent_glance_revert"},
+                source="gate",
+                priority=Priority.LOW,
+            )
+        )
+
+    def _should_take_silent_glance(self, intent: ReactionIntent) -> bool:
+        if self.silent_glance_chance <= 0.0:
+            return False
+        if intent.user_triggered or intent.visual_only or intent.is_distraction_nudge:
+            return False
+        if intent.priority < Priority.LOW and not intent.allow_silent_glance:
+            return False
+        if intent.text and not intent.allow_silent_glance:
+            return False
+        return self._rng.random() < self.silent_glance_chance
+
     def _emit_intent(self, intent: ReactionIntent, now: float) -> None:
         snark_locked = self.state.snark_locked or self.state.frustration_active
 
         if intent.visual_only:
+            self._cancel_glance_timer()
             pose = intent.pose or self.state.mood or "chill"
             if snark_locked and pose in ("side_eye", "exasperated"):
                 pose = "grounded"
@@ -411,6 +502,43 @@ class InterruptionGate:
                     priority=Priority.NORMAL,
                 )
             )
+            return
+
+        if self._should_take_silent_glance(intent):
+            baseline = (
+                self._glance_baseline_pose
+                if self._glance_baseline_pose
+                else (self.state.mood or "chill")
+            )
+            self._cancel_glance_timer()
+            glance_pose = intent.glance_pose or (
+                "side_eye" if intent.pose in (None, "", "chill") else intent.pose
+            )
+            if snark_locked and glance_pose in ("side_eye", "exasperated"):
+                glance_pose = "grounded"
+            if not is_valid_pose(glance_pose):
+                glance_pose = "side_eye"
+            self.state.set_mood(glance_pose)
+            self.dialogue.mark_rule_emitted(intent.rule_id, now=now)
+            self.stats["emitted_visual"] += 1
+            self.stats["emitted_silent_glance"] += 1
+            self.bus.emit_nowait(
+                Event(
+                    topic="avatar.pose.set",
+                    payload={"pose": glance_pose, "reason": f"silent_glance:{intent.rule_id}"},
+                    source="gate",
+                    priority=Priority.LOW,
+                )
+            )
+            hold_s = (
+                self.silent_glance_min_s
+                if self.silent_glance_max_s <= self.silent_glance_min_s
+                else self._rng.uniform(self.silent_glance_min_s, self.silent_glance_max_s)
+            )
+            self._glance_pose_active = glance_pose
+            self._glance_baseline_pose = baseline if is_valid_pose(baseline) else "chill"
+            loop = self._ensure_loop()
+            self._glance_revert_timer = loop.call_later(hold_s, self._on_glance_revert)
             return
 
         # Enforce global silence floor on routine proactive bubbles.
@@ -496,6 +624,13 @@ class InterruptionGate:
         if not is_valid_pose(mood):
             mood = pose
 
+        if self.jitter_ratio > 0.0 and not intent.user_triggered and delay_seconds > 0.0:
+            delay_seconds = round(
+                apply_jitter(delay_seconds, self.jitter_ratio, rng=self._rng, min_seconds=0.05),
+                3,
+            )
+
+        self._cancel_glance_timer()
         duration_ms = intent.duration_ms if intent.duration_ms is not None else self.default_bubble_duration_ms
         # User-triggered bubbles (test bubble, contract complete) must not consume the proactive silence floor.
         if not intent.user_triggered:

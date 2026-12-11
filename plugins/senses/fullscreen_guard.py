@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -167,10 +168,12 @@ class FullscreenGuardSense:
         hook_factory: Callable[..., Any] | None = None,
         snapshot_provider: Callable[[int], FullscreenSnapshot] = capture_live_snapshot,
         foreground_hwnd_provider: Callable[[], int] = get_foreground_hwnd,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._hook_factory = hook_factory or WinEventHookThread
         self._snapshot_provider = snapshot_provider
         self._foreground_hwnd_provider = foreground_hwnd_provider
+        self._clock = clock
         self._ctx: PluginContext | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._hook_thread: Any = None
@@ -185,6 +188,8 @@ class FullscreenGuardSense:
 
         self._fullscreen_active: bool = False
         self._active_process: str = ""
+        self._active_title: str = ""
+        self._entered_ts: float = 0.0
         self._scoped_location_tid: int = -1
 
     async def start(self, ctx: PluginContext) -> None:
@@ -196,6 +201,8 @@ class FullscreenGuardSense:
         self._bounds_tolerance_px = int(ctx.config.get("bounds_tolerance_px", 2))
         self._fullscreen_active = False
         self._active_process = ""
+        self._active_title = ""
+        self._entered_ts = 0.0
         self._scoped_location_tid = -1
 
         # Strictly hook only FOREGROUND and MINIMIZEEND globally;
@@ -305,6 +312,8 @@ class FullscreenGuardSense:
         if decision.is_fullscreen and not self._fullscreen_active:
             self._fullscreen_active = True
             self._active_process = snapshot.process
+            self._active_title = snapshot.title
+            self._entered_ts = self._clock()
             self._start_watchdog()
             self._ctx.bus.emit_nowait(
                 Event(
@@ -323,8 +332,13 @@ class FullscreenGuardSense:
             )
         elif not decision.is_fullscreen and self._fullscreen_active:
             prev_process = self._active_process
+            prev_title = self._active_title
+            entered_ts = self._entered_ts
+            duration_s = round(max(0.0, self._clock() - entered_ts), 3) if entered_ts > 0.0 else 0.0
             self._fullscreen_active = False
             self._active_process = ""
+            self._active_title = ""
+            self._entered_ts = 0.0
             if self._watchdog_task is not None and not self._watchdog_task.done():
                 self._watchdog_task.cancel()
             self._watchdog_task = None
@@ -333,6 +347,8 @@ class FullscreenGuardSense:
                     topic="sense.fullscreen.exited",
                     payload={
                         "previous_process": prev_process,
+                        "previous_title": prev_title,
+                        "duration_s": duration_s,
                         "quns_state": snapshot.quns_state,
                     },
                     source="fullscreen_guard",

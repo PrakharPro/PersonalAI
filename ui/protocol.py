@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 VALID_POSES: tuple[str, ...] = (
@@ -15,6 +15,13 @@ VALID_POSES: tuple[str, ...] = (
     "sleepy",
 )
 
+VALID_PROPS: tuple[str, ...] = (
+    "headphones",
+    "coffee",
+    "notebook",
+    "zzz",
+)
+
 OVERLAY_WINDOW_TITLE = "DesktopFriendOverlay"
 QUICK_REPLY_WINDOW_TITLE = "DesktopFriendQuickReply"
 COMPANION_WINDOW_TITLES: frozenset[str] = frozenset({OVERLAY_WINDOW_TITLE, QUICK_REPLY_WINDOW_TITLE})
@@ -23,6 +30,17 @@ COMPANION_WINDOW_TITLES: frozenset[str] = frozenset({OVERLAY_WINDOW_TITLE, QUICK
 def is_valid_pose(pose: str) -> bool:
     """Return True if pose is one of the 7 supported sprite poses."""
     return pose in VALID_POSES
+
+
+def is_valid_prop(prop: str) -> bool:
+    """Return True if prop is one of the supported silent overlay props."""
+    return prop in VALID_PROPS
+
+
+def normalize_props(props: Iterable[str]) -> list[str]:
+    """Return deduplicated valid props ordered in canonical draw order."""
+    requested = {str(p).strip().lower() for p in props if str(p).strip()}
+    return [prop for prop in VALID_PROPS if prop in requested]
 
 
 def encode_message(msg: Mapping[str, Any]) -> str:
@@ -55,6 +73,7 @@ def msg_sync(
     snark_locked: bool | None = None,
     active_contract: dict[str, Any] | None = None,
     privacy_mode: bool | None = None,
+    props: list[str] | tuple[str, ...] | None = None,
     ts: float | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
@@ -71,7 +90,21 @@ def msg_sync(
         payload["active_contract"] = active_contract
     if privacy_mode is not None:
         payload["privacy_mode"] = bool(privacy_mode)
+    if props is not None:
+        payload["props"] = normalize_props(props)
     return payload
+
+
+def msg_set_props(
+    props: list[str] | tuple[str, ...],
+    *,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "set_props",
+        "props": normalize_props(props),
+        "ts": time.time() if ts is None else ts,
+    }
 
 
 def msg_set_pose(
@@ -236,5 +269,37 @@ def msg_toggle_privacy_mode(
         "type": "toggle_privacy_mode",
         "enabled": None if enabled is None else bool(enabled),
         "reason": reason,
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_avatar_moved(
+    *,
+    x: int,
+    y: int,
+    edge: str = "",
+    offset_x: int = 0,
+    offset_y: int = 0,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "avatar_moved",
+        "x": int(x),
+        "y": int(y),
+        "edge": str(edge),
+        "offset_x": int(offset_x),
+        "offset_y": int(offset_y),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_avatar_poked(
+    *,
+    poke_count: int,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "avatar_poked",
+        "poke_count": max(1, int(poke_count)),
         "ts": time.time() if ts is None else ts,
     }

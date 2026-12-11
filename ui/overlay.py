@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
+from collections.abc import Iterable
 import ctypes
 import ctypes.wintypes as wt
 import gc
+import json
 import math
 import os
+import random
 import subprocess
 import sys
 import threading
@@ -41,6 +45,8 @@ from ui.protocol import (
     encode_message,
     is_valid_pose,
     msg_avatar_clicked,
+    msg_avatar_moved,
+    msg_avatar_poked,
     msg_hello,
     msg_quick_reply,
     msg_quit_app,
@@ -49,10 +55,89 @@ from ui.protocol import (
     msg_toggle_privacy_mode,
     msg_toggle_snark_lock,
     msg_trigger_test_bubble,
+    normalize_props,
 )
 from ui.ws_lite import LiteWebSocketClient, WsClosed
 
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+DEFAULT_PREFS_PATH = PROJECT_ROOT / "data" / "overlay_prefs.json"
+
+_DRAG_THRESHOLD_PX = 8
+_POKE_WINDOW_S = 4.0
+_POKE_THRESHOLD = 3
+
+
+def play_micro_sfx(
+    name: str,
+    *,
+    enabled: bool = True,
+    assets_dir: Path | None = None,
+) -> bool:
+    """Play a soft local .wav cue asynchronously via stdlib winsound (0 MB idle overhead)."""
+    if not enabled or sys.platform != "win32":
+        return False
+    wav_path = (assets_dir or ASSETS_DIR) / "sfx" / f"{name}.wav"
+    if not wav_path.is_file():
+        return False
+    try:
+        import winsound
+
+        flags = winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT
+        return bool(winsound.PlaySound(str(wav_path), flags))
+    except Exception:
+        return False
+
+
+def classify_edge(
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    avail_rect: tuple[int, int, int, int],
+    *,
+    margin: int = 48,
+) -> str:
+    """Classify which screen edge/corner the avatar is resting near."""
+    vx, vy, vw, vh = avail_rect
+    left = x <= vx + margin
+    right = (x + w) >= (vx + vw - margin)
+    top = y <= vy + margin
+    bottom = (y + h) >= (vy + vh - margin)
+    if top and left:
+        return "top-left"
+    if top and right:
+        return "top-right"
+    if bottom and left:
+        return "bottom-left"
+    if bottom and right:
+        return "bottom-right"
+    if left:
+        return "left"
+    if right:
+        return "right"
+    if top:
+        return "top"
+    if bottom:
+        return "bottom"
+    return "center"
+
+
+def _load_overlay_prefs(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_overlay_prefs(path: Path, data: dict[str, Any]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except Exception:
+        pass
 
 _GWL_EXSTYLE = -20
 _WS_EX_TRANSPARENT = 0x00000020
@@ -228,6 +313,7 @@ class WsClientWorker(QObject):
     disconnected = Signal()
     sync_received = Signal(dict)
     pose_received = Signal(dict)
+    props_received = Signal(dict)
     visibility_received = Signal(dict)
     bubble_show_received = Signal(dict)
     bubble_clear_received = Signal(dict)
@@ -298,6 +384,8 @@ class WsClientWorker(QObject):
                             self.sync_received.emit(msg)
                         elif mtype == "set_pose":
                             self.pose_received.emit(msg)
+                        elif mtype == "set_props":
+                            self.props_received.emit(msg)
                         elif mtype == "set_visibility":
                             self.visibility_received.emit(msg)
                         elif mtype == "show_bubble":
@@ -697,10 +785,17 @@ class AvatarOverlay(QWidget):
         bubble_gap_px: int = 8,
         quick_reply_hotkey: str = "ctrl+alt+space",
         quick_reply_width: int = 310,
+        blink_enabled: bool = True,
+        blink_min_interval_ms: int = 5000,
+        blink_max_interval_ms: int = 10000,
+        blink_duration_ms: int = 130,
+        sfx_enabled: bool = True,
+        prefs_path: Path | None = None,
     ) -> None:
         super().__init__(None)
         self._ws_worker = ws_worker
         self._config_path = Path(config_path).resolve() if config_path is not None else (PROJECT_ROOT / "plugins.toml")
+        self._prefs_path = Path(prefs_path).resolve() if prefs_path is not None else DEFAULT_PREFS_PATH
         self._viewer_proc: subprocess.Popen[bytes] | None = None
         self._logical_size = max(48, int(logical_size))
         self._margin_right = int(margin_right)
@@ -728,6 +823,32 @@ class AvatarOverlay(QWidget):
         self._hotkey_registered = False
         self._hotkey_id = 0xDF01
 
+        prefs = _load_overlay_prefs(self._prefs_path)
+        raw_offset = prefs.get("custom_offset")
+        self._custom_offset: tuple[int, int] | None = (
+            (int(raw_offset[0]), int(raw_offset[1]))
+            if isinstance(raw_offset, (list, tuple)) and len(raw_offset) == 2
+            else None
+        )
+        self._sfx_enabled: bool = bool(prefs.get("sfx_enabled", sfx_enabled))
+
+        self._blink_enabled = bool(blink_enabled)
+        self._blink_min_ms = max(500, int(blink_min_interval_ms))
+        self._blink_max_ms = max(self._blink_min_ms, int(blink_max_interval_ms))
+        self._blink_duration_ms = max(50, int(blink_duration_ms))
+        self._is_blinking = False
+
+        self._active_props: list[str] = []
+        self._prop_pixmaps: dict[str, QPixmap] = {}
+
+        self._press_global_pos: QPoint | None = None
+        self._press_window_pos: QPoint | None = None
+        self._last_drag_x: int = 0
+        self._dragging: bool = False
+        self._drag_tilt_deg: float = 0.0
+        self._drag_visual_pixmap: QPixmap | None = None
+        self._poke_timestamps: deque[float] = deque(maxlen=16)
+
         self._bubble: SpeechBubbleWindow | None = None
         self._pending_bubble: tuple[str, str, int] | None = None
         self._bubble_delay_timer = QTimer(self)
@@ -747,6 +868,7 @@ class AvatarOverlay(QWidget):
         self.setFixedSize(self._logical_size, self._logical_size)
 
         self._current_pixmap = self._load_pose_pixmap(self._pose)
+        self._blink_pixmap: QPixmap | None = self._load_blink_pixmap(self._pose)
         self._prev_pixmap: QPixmap | None = None
         self._next_pixmap: QPixmap | None = None
         self._anim_progress = 1.0
@@ -757,6 +879,14 @@ class AvatarOverlay(QWidget):
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(interval_ms)
         self._anim_timer.timeout.connect(self._on_anim_tick)
+
+        self._blink_wait_timer = QTimer(self)
+        self._blink_wait_timer.setSingleShot(True)
+        self._blink_wait_timer.timeout.connect(self._on_blink_start)
+
+        self._blink_close_timer = QTimer(self)
+        self._blink_close_timer.setSingleShot(True)
+        self._blink_close_timer.timeout.connect(self._on_blink_end)
 
         self._screen_connected: Any = None
         self._connect_screen_signals()
@@ -769,6 +899,7 @@ class AvatarOverlay(QWidget):
         self._ws_worker.disconnected.connect(self._on_ws_disconnected)
         self._ws_worker.sync_received.connect(self._on_sync_msg)
         self._ws_worker.pose_received.connect(self._on_pose_msg)
+        self._ws_worker.props_received.connect(self._on_props_msg)
         self._ws_worker.visibility_received.connect(self._on_visibility_msg)
         self._ws_worker.bubble_show_received.connect(self._on_bubble_show_msg)
         self._ws_worker.bubble_clear_received.connect(self._on_bubble_clear_msg)
@@ -788,6 +919,44 @@ class AvatarOverlay(QWidget):
             p.end()
         pm.setDevicePixelRatio(2.0)
         return pm
+
+    def _load_blink_pixmap(self, pose: str) -> QPixmap | None:
+        path = ASSETS_DIR / f"{pose}_blink.png"
+        if not path.is_file():
+            return None
+        pm = QPixmap(str(path))
+        if pm.isNull():
+            return None
+        pm.setDevicePixelRatio(2.0)
+        return pm
+
+    def _load_prop_pixmap(self, prop: str) -> QPixmap | None:
+        path = ASSETS_DIR / "props" / f"{prop}.png"
+        if not path.is_file():
+            return None
+        pm = QPixmap(str(path))
+        if pm.isNull():
+            return None
+        pm.setDevicePixelRatio(2.0)
+        return pm
+
+    def _load_drag_pixmap(self) -> QPixmap:
+        surprised_path = ASSETS_DIR / "surprised.png"
+        if surprised_path.is_file():
+            pm = QPixmap(str(surprised_path))
+            if not pm.isNull():
+                pm.setDevicePixelRatio(2.0)
+                return pm
+        return self._load_pose_pixmap("exasperated")
+
+    def _save_prefs(self) -> None:
+        _save_overlay_prefs(
+            self._prefs_path,
+            {
+                "custom_offset": list(self._custom_offset) if self._custom_offset is not None else None,
+                "sfx_enabled": bool(self._sfx_enabled),
+            },
+        )
 
     def _connect_screen_signals(self) -> None:
         app = QGuiApplication.instance()
@@ -821,17 +990,32 @@ class AvatarOverlay(QWidget):
         return (g.x(), g.y(), g.width(), g.height())
 
     def reanchor(self, _rect: QRect | None = None) -> None:
-        screen = QGuiApplication.primaryScreen()
+        screen = self.screen() or QGuiApplication.primaryScreen()
         if screen is None:
             return
         avail = screen.availableGeometry()
-        x = avail.right() - self.width() + 1 - self._margin_right
-        y = avail.bottom() - self.height() + 1 - self._margin_bottom
+        if self._custom_offset is not None:
+            ox, oy = self._custom_offset
+            raw_x = avail.x() + ox
+            raw_y = avail.y() + oy
+            max_x = max(avail.left(), avail.right() - self.width() + 1)
+            max_y = max(avail.top(), avail.bottom() - self.height() + 1)
+            x = max(avail.left(), min(raw_x, max_x))
+            y = max(avail.top(), min(raw_y, max_y))
+        else:
+            x = avail.right() - self.width() + 1 - self._margin_right
+            y = avail.bottom() - self.height() + 1 - self._margin_bottom
         self.move(x, y)
         if self._bubble is not None and self._bubble.isVisible():
             self._bubble.reposition(self._avatar_rect_tuple(), self._screen_available_rect())
         if self._quick_reply is not None and self._quick_reply.isVisible():
             self._quick_reply.reposition(self._avatar_rect_tuple(), self._screen_available_rect())
+
+    def reset_position(self) -> None:
+        """Snap avatar back to the default bottom-right anchor and clear saved offset."""
+        self._custom_offset = None
+        self._save_prefs()
+        self.reanchor()
 
     def _ensure_win32_styles(self) -> None:
         _apply_overlay_ex_styles(
@@ -862,8 +1046,10 @@ class AvatarOverlay(QWidget):
         super().showEvent(event)
         self._ensure_win32_styles()
         self._register_hotkey()
+        self._schedule_next_blink()
 
     def closeEvent(self, event: Any) -> None:
+        self._pause_blinking()
         self._unregister_hotkey()
         super().closeEvent(event)
 
@@ -886,6 +1072,49 @@ class AvatarOverlay(QWidget):
             self._alpha_action.setChecked(self._click_through_mode == "alpha")
             self._full_action.setChecked(self._click_through_mode == "full")
 
+    def _pause_blinking(self) -> None:
+        self._blink_wait_timer.stop()
+        self._blink_close_timer.stop()
+        if self._is_blinking:
+            self._is_blinking = False
+            if self.isVisible():
+                self.update()
+
+    def _schedule_next_blink(self) -> None:
+        self._blink_wait_timer.stop()
+        if (
+            not self._blink_enabled
+            or self._fullscreen_hidden
+            or self._manual_hidden
+            or self._dragging
+            or not self.isVisible()
+            or self._blink_pixmap is None
+        ):
+            return
+        wait_ms = random.randint(self._blink_min_ms, self._blink_max_ms)
+        self._blink_wait_timer.start(wait_ms)
+
+    def _on_blink_start(self) -> None:
+        if (
+            not self._blink_enabled
+            or self._fullscreen_hidden
+            or self._manual_hidden
+            or self._dragging
+            or not self.isVisible()
+            or self._blink_pixmap is None
+        ):
+            self._is_blinking = False
+            return
+        self._is_blinking = True
+        self.update()
+        self._blink_close_timer.start(self._blink_duration_ms)
+
+    def _on_blink_end(self) -> None:
+        self._is_blinking = False
+        if self.isVisible():
+            self.update()
+        self._schedule_next_blink()
+
     def set_pose(self, pose: str, transition_ms: int | None = None) -> None:
         if not is_valid_pose(pose):
             return
@@ -895,7 +1124,9 @@ class AvatarOverlay(QWidget):
         if pose in getattr(self, "_pose_actions", {}):
             self._pose_actions[pose].setChecked(True)
 
+        self._pause_blinking()
         target_pm = self._load_pose_pixmap(pose)
+        self._blink_pixmap = self._load_blink_pixmap(pose)
         dur_ms = self._default_transition_ms if transition_ms is None else max(0, int(transition_ms))
         if dur_ms <= 0 or not self.isVisible():
             self._anim_timer.stop()
@@ -905,6 +1136,7 @@ class AvatarOverlay(QWidget):
             self._current_pixmap = target_pm
             if self.isVisible():
                 self.update()
+            self._schedule_next_blink()
             return
 
         self._prev_pixmap = self._current_pixmap
@@ -914,20 +1146,47 @@ class AvatarOverlay(QWidget):
         self._anim_duration_s = dur_ms / 1000.0
         if not self._anim_timer.isActive():
             self._anim_timer.start()
+        self._schedule_next_blink()
+
+    def set_props(self, props: Iterable[str]) -> None:
+        """Update active layered prop PNGs, keeping only currently active props in RAM."""
+        normalized = normalize_props(props)
+        if normalized == self._active_props:
+            return
+        self._active_props = normalized
+        keep = set(normalized)
+        for existing in list(self._prop_pixmaps):
+            if existing not in keep:
+                del self._prop_pixmaps[existing]
+        for prop in normalized:
+            if prop not in self._prop_pixmaps:
+                pm = self._load_prop_pixmap(prop)
+                if pm is not None:
+                    self._prop_pixmaps[prop] = pm
+        if self.isVisible():
+            self.update()
 
     def reload_sprites(self) -> None:
-        """Clear Qt pixmap cache and reload ui/assets/*.png live without restarting."""
+        """Clear Qt pixmap cache and reload ui/assets/*.png (including blinks & props) live."""
         QPixmapCache.clear()
         self._anim_timer.stop()
+        self._pause_blinking()
         self._prev_pixmap = None
         self._next_pixmap = None
         self._anim_progress = 1.0
         self._current_pixmap = self._load_pose_pixmap(self._pose)
+        self._blink_pixmap = self._load_blink_pixmap(self._pose)
+        self._prop_pixmaps.clear()
+        for prop in self._active_props:
+            pm = self._load_prop_pixmap(prop)
+            if pm is not None:
+                self._prop_pixmaps[prop] = pm
         icon_path = ASSETS_DIR / "chill.png"
         if icon_path.exists():
             self._tray.setIcon(QIcon(str(icon_path)))
         if self.isVisible():
             self.update()
+        self._schedule_next_blink()
 
     def _on_anim_tick(self) -> None:
         elapsed = time.monotonic() - self._anim_start_ts
@@ -944,11 +1203,29 @@ class AvatarOverlay(QWidget):
         self._anim_progress = 1.0 - (1.0 - raw_t) ** 3
         self.update()
 
+    def _draw_active_props(self, painter: QPainter, target: QRect) -> None:
+        for prop in self._active_props:
+            pm = self._prop_pixmaps.get(prop)
+            if pm is not None:
+                painter.drawPixmap(target, pm)
+
     def paintEvent(self, event: Any) -> None:
         del event
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         target = QRect(0, 0, self.width(), self.height())
+
+        if self._dragging and self._drag_visual_pixmap is not None:
+            painter.save()
+            cx = self.width() / 2.0
+            cy = self.height() / 2.0
+            painter.translate(cx, cy)
+            painter.rotate(self._drag_tilt_deg)
+            painter.translate(-cx, -cy)
+            painter.drawPixmap(target, self._drag_visual_pixmap)
+            self._draw_active_props(painter, target)
+            painter.restore()
+            return
 
         if self._prev_pixmap is not None and self._next_pixmap is not None and self._anim_progress < 1.0:
             p = self._anim_progress
@@ -956,13 +1233,22 @@ class AvatarOverlay(QWidget):
             painter.setOpacity(1.0 - p)
             painter.drawPixmap(target, self._prev_pixmap)
             painter.setOpacity(p)
-            painter.drawPixmap(target.translated(0, settle_y), self._next_pixmap)
+            shifted = target.translated(0, settle_y)
+            painter.drawPixmap(shifted, self._next_pixmap)
+            self._draw_active_props(painter, shifted)
         else:
-            painter.drawPixmap(target, self._current_pixmap)
+            base_pm = (
+                self._blink_pixmap
+                if (self._is_blinking and self._blink_pixmap is not None)
+                else self._current_pixmap
+            )
+            painter.drawPixmap(target, base_pm)
+            self._draw_active_props(painter, target)
 
     def apply_visibility(self, *, visible: bool, suspend_render: bool) -> None:
         if not visible or suspend_render:
             self._anim_timer.stop()
+            self._pause_blinking()
             self._clear_bubble()
             if self._quick_reply is not None and self._quick_reply.isVisible():
                 self._quick_reply.hide()
@@ -977,14 +1263,18 @@ class AvatarOverlay(QWidget):
                 self.show()
             # Re-ensure WS_EX_NOACTIVATE and WS_EX_TRANSPARENT after restore.
             self._ensure_win32_styles()
+            self._schedule_next_blink()
 
     def mousePressEvent(self, event: Any) -> None:
         if self._click_through_mode == "full":
             event.ignore()
             return
         if event.button() == Qt.MouseButton.LeftButton:
-            self._ws_worker.send(msg_avatar_clicked("left"))
-            self.toggle_quick_reply()
+            gpos = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else self.pos()
+            self._press_global_pos = gpos
+            self._press_window_pos = self.pos()
+            self._last_drag_x = gpos.x()
+            self._dragging = False
             event.accept()
         elif event.button() == Qt.MouseButton.RightButton:
             self._ws_worker.send(msg_avatar_clicked("right"))
@@ -993,6 +1283,112 @@ class AvatarOverlay(QWidget):
             event.accept()
         else:
             super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: Any) -> None:
+        if self._click_through_mode == "full":
+            event.ignore()
+            return
+        if (
+            self._press_global_pos is None
+            or self._press_window_pos is None
+            or not (event.buttons() & Qt.MouseButton.LeftButton)
+        ):
+            super().mouseMoveEvent(event)
+            return
+
+        gpos = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else self._press_global_pos
+        dx_total = gpos.x() - self._press_global_pos.x()
+        dy_total = gpos.y() - self._press_global_pos.y()
+        if not self._dragging:
+            if (dx_total * dx_total + dy_total * dy_total) <= (_DRAG_THRESHOLD_PX * _DRAG_THRESHOLD_PX):
+                event.accept()
+                return
+            self._dragging = True
+            self._pause_blinking()
+            self._drag_visual_pixmap = self._load_drag_pixmap()
+            self._drag_tilt_deg = -6.0
+            if self._quick_reply is not None and self._quick_reply.isVisible():
+                self._quick_reply.dismiss()
+
+        screen = QGuiApplication.screenAt(gpos) or self.screen() or QGuiApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            vx, vy, vw, vh = avail.x(), avail.y(), avail.width(), avail.height()
+        else:
+            vx, vy, vw, vh = self._screen_available_rect()
+
+        raw_x = self._press_window_pos.x() + dx_total
+        raw_y = self._press_window_pos.y() + dy_total
+        max_x = max(vx, vx + vw - self.width())
+        max_y = max(vy, vy + vh - self.height())
+        nx = max(vx, min(raw_x, max_x))
+        ny = max(vy, min(raw_y, max_y))
+
+        step_dx = gpos.x() - self._last_drag_x
+        self._last_drag_x = gpos.x()
+        if step_dx != 0:
+            self._drag_tilt_deg = max(-10.0, min(10.0, float(step_dx) * 0.8))
+
+        self.move(nx, ny)
+        if self._bubble is not None and self._bubble.isVisible():
+            self._bubble.reposition(self._avatar_rect_tuple(), (vx, vy, vw, vh))
+        self.update()
+        event.accept()
+
+    def mouseReleaseEvent(self, event: Any) -> None:
+        if self._click_through_mode == "full":
+            event.ignore()
+            return
+        if event.button() != Qt.MouseButton.LeftButton or self._press_global_pos is None:
+            super().mouseReleaseEvent(event)
+            return
+
+        was_dragging = self._dragging
+        self._press_global_pos = None
+        self._press_window_pos = None
+        self._dragging = False
+        self._drag_tilt_deg = 0.0
+        self._drag_visual_pixmap = None
+
+        if was_dragging:
+            self._ensure_win32_styles()
+            avail = self._screen_available_rect()
+            ox = self.x() - avail[0]
+            oy = self.y() - avail[1]
+            self._custom_offset = (ox, oy)
+            self._save_prefs()
+            edge = classify_edge(self.x(), self.y(), self.width(), self.height(), avail)
+            play_micro_sfx("drop", enabled=self._sfx_enabled, assets_dir=ASSETS_DIR)
+            self._ws_worker.send(
+                msg_avatar_moved(
+                    x=self.x(),
+                    y=self.y(),
+                    edge=edge,
+                    offset_x=ox,
+                    offset_y=oy,
+                )
+            )
+            self.update()
+            self._schedule_next_blink()
+            event.accept()
+            return
+
+        now = time.monotonic()
+        while self._poke_timestamps and (now - self._poke_timestamps[0]) > _POKE_WINDOW_S:
+            self._poke_timestamps.popleft()
+        self._poke_timestamps.append(now)
+
+        if len(self._poke_timestamps) >= _POKE_THRESHOLD:
+            if self._quick_reply is not None and self._quick_reply.isVisible():
+                self._quick_reply.dismiss()
+            play_micro_sfx("poke", enabled=self._sfx_enabled, assets_dir=ASSETS_DIR)
+            self._ws_worker.send(msg_avatar_poked(poke_count=len(self._poke_timestamps)))
+            event.accept()
+            return
+
+        self._ws_worker.send(msg_avatar_clicked("left"))
+        self.toggle_quick_reply()
+        event.accept()
 
     def _create_tray_icon(self) -> QSystemTrayIcon:
         icon_path = ASSETS_DIR / "chill.png"
@@ -1078,6 +1474,15 @@ class AvatarOverlay(QWidget):
         self._privacy_mode_action.triggered.connect(self._on_toggle_privacy_mode)
         menu.addAction(self._privacy_mode_action)
 
+        self._mute_sfx_action = QAction("Mute Micro-SFX", menu, checkable=True)
+        self._mute_sfx_action.setChecked(not self._sfx_enabled)
+        self._mute_sfx_action.triggered.connect(self._on_toggle_mute_sfx)
+        menu.addAction(self._mute_sfx_action)
+
+        self._reset_pos_action = QAction("Reset Avatar Position", menu)
+        self._reset_pos_action.triggered.connect(self.reset_position)
+        menu.addAction(self._reset_pos_action)
+
         self._test_bubble_action = QAction("Trigger Test Bubble", menu)
         self._test_bubble_action.triggered.connect(self._on_trigger_test_bubble)
         menu.addAction(self._test_bubble_action)
@@ -1141,6 +1546,10 @@ class AvatarOverlay(QWidget):
         self._privacy_mode = bool(checked)
         self._ws_worker.send(msg_toggle_privacy_mode(enabled=self._privacy_mode, reason="tray_toggle"))
 
+    def _on_toggle_mute_sfx(self, checked: bool) -> None:
+        self._sfx_enabled = not bool(checked)
+        self._save_prefs()
+
     def _on_trigger_test_bubble(self) -> None:
         if not self._ws_worker.send(msg_trigger_test_bubble()):
             self._on_bubble_show_msg(
@@ -1187,6 +1596,8 @@ class AvatarOverlay(QWidget):
             contract = msg["active_contract"]
             goal = str(contract.get("goal", "")) if isinstance(contract, dict) else ""
             self._update_focus_menu_state(goal or None)
+        if "props" in msg and isinstance(msg["props"], list):
+            self.set_props(msg["props"])
         visible = bool(msg.get("visible", True))
         suspend = bool(msg.get("suspend_render", not visible))
         self._fullscreen_hidden = not visible
@@ -1199,6 +1610,11 @@ class AvatarOverlay(QWidget):
         pose = str(msg.get("pose", ""))
         transition_ms = msg.get("transition_ms", self._default_transition_ms)
         self.set_pose(pose, transition_ms=int(transition_ms))
+
+    def _on_props_msg(self, msg: dict[str, Any]) -> None:
+        raw = msg.get("props", [])
+        if isinstance(raw, list):
+            self.set_props(raw)
 
     def _on_visibility_msg(self, msg: dict[str, Any]) -> None:
         visible = bool(msg.get("visible", True))
@@ -1290,6 +1706,7 @@ class AvatarOverlay(QWidget):
         text, mood, duration_ms = pending
         self.reanchor()
         bubble = self._ensure_bubble()
+        play_micro_sfx("pop", enabled=self._sfx_enabled, assets_dir=ASSETS_DIR)
         bubble.show_message(
             text=text,
             mood=mood,
@@ -1343,6 +1760,7 @@ class AvatarOverlay(QWidget):
     def _shutdown_local(self) -> None:
         self._unregister_hotkey()
         self._anim_timer.stop()
+        self._pause_blinking()
         self._clear_bubble()
         if self._quick_reply is not None and self._quick_reply.isVisible():
             self._quick_reply.hide()
@@ -1400,6 +1818,11 @@ def main(argv: list[str] | None = None) -> int:
         bubble_gap_px=int(overlay_cfg.get("bubble_gap_px", 8)),
         quick_reply_hotkey=str(overlay_cfg.get("quick_reply_hotkey", "ctrl+alt+space")),
         quick_reply_width=int(overlay_cfg.get("quick_reply_width", 310)),
+        blink_enabled=bool(overlay_cfg.get("blink_enabled", True)),
+        blink_min_interval_ms=int(overlay_cfg.get("blink_min_interval_ms", 5000)),
+        blink_max_interval_ms=int(overlay_cfg.get("blink_max_interval_ms", 10000)),
+        blink_duration_ms=int(overlay_cfg.get("blink_duration_ms", 130)),
+        sfx_enabled=bool(overlay_cfg.get("sfx_enabled", True)),
     )
     overlay.show()
     gc.collect()

@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 from collections.abc import Iterable
 from typing import Any
 
 from core.bus import Event, Priority
-from core.gate import ReactionIntent
+from core.gate import ReactionIntent, apply_jitter
 from core.loader import PluginContext, rule
 from core.state import CompanionState, FocusContract
 
@@ -85,12 +86,14 @@ def classify_window(
 class DistractionDriftRule:
     """Detects drifting to distraction apps/sites during an active focus contract."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, rng: random.Random | None = None) -> None:
+        self._rng = rng or random.Random()
         self._ctx: PluginContext | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
 
         self._grace_period_s: float = 90.0
         self._strike2_delay_s: float = 120.0
+        self._jitter_ratio: float = 0.0
         self._self_correct_pose: str = "copilot"
         self._distraction_keywords: tuple[str, ...] = DEFAULT_DISTRACTION_KEYWORDS
         self._distraction_processes: tuple[str, ...] = DEFAULT_DISTRACTION_PROCESSES
@@ -109,6 +112,10 @@ class DistractionDriftRule:
         cfg = ctx.config
         self._grace_period_s = max(0.05, float(cfg.get("grace_period_s", 90.0)))
         self._strike2_delay_s = max(0.05, float(cfg.get("strike2_delay_s", 120.0)))
+        if "jitter_ratio" in cfg:
+            self._jitter_ratio = max(0.0, min(0.5, float(cfg["jitter_ratio"])))
+        else:
+            self._jitter_ratio = 0.20 if self._grace_period_s >= 1.0 else 0.0
         self._self_correct_pose = str(cfg.get("self_correct_pose", "copilot"))
 
         raw_kw = cfg.get("distraction_keywords", DEFAULT_DISTRACTION_KEYWORDS)
@@ -201,7 +208,8 @@ class DistractionDriftRule:
                 return
             if self._grace_handle is None and not self._strike1_sent:
                 loop = self._loop or asyncio.get_running_loop()
-                self._grace_handle = loop.call_later(self._grace_period_s, self._on_grace_expired)
+                grace_s = apply_jitter(self._grace_period_s, self._jitter_ratio, rng=self._rng)
+                self._grace_handle = loop.call_later(grace_s, self._on_grace_expired)
             return
 
         # Returned to an on-task or neutral window.
@@ -261,7 +269,8 @@ class DistractionDriftRule:
 
         if self._strike2_handle is None and not self._strike2_sent:
             loop = self._loop or asyncio.get_running_loop()
-            self._strike2_handle = loop.call_later(self._strike2_delay_s, self._on_strike2_expired)
+            delay2_s = apply_jitter(self._strike2_delay_s, self._jitter_ratio, rng=self._rng)
+            self._strike2_handle = loop.call_later(delay2_s, self._on_strike2_expired)
 
     def _on_strike2_expired(self) -> None:
         self._strike2_handle = None

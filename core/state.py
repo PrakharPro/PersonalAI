@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from core.bus import Event, EventBus, Priority
-from ui.protocol import is_valid_pose
+from ui.protocol import is_valid_pose, is_valid_prop, normalize_props
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +87,7 @@ class CompanionState:
         self.ignored_strikes: int = 0
         self.cooldown_until: float = 0.0
         self.last_window_change_ts: float = 0.0
+        self.active_props: set[str] = set()
         self.window_history: deque[WindowTransition] = deque(maxlen=max(1, int(max_transitions)))
         self._max_facts = max(16, int(max_facts))
         self._facts: dict[str, FactEntry] = {}
@@ -150,6 +151,18 @@ class CompanionState:
                 priority=Priority.CRITICAL,
                 name="state.privacy_mode_set",
             ),
+            bus.subscribe(
+                "avatar.prop.set",
+                self._on_prop_set,
+                priority=Priority.CRITICAL,
+                name="state.prop_set",
+            ),
+            bus.subscribe(
+                "avatar.props.set",
+                self._on_props_set,
+                priority=Priority.CRITICAL,
+                name="state.props_set",
+            ),
         ]
 
     def detach(self) -> None:
@@ -161,6 +174,27 @@ class CompanionState:
         if not is_valid_pose(mood):
             return False
         self.mood = mood
+        return True
+
+    def set_prop(self, prop: str, enabled: bool) -> bool:
+        name = str(prop).strip().lower()
+        if not is_valid_prop(name):
+            return False
+        if enabled:
+            if name in self.active_props:
+                return False
+            self.active_props.add(name)
+            return True
+        if name not in self.active_props:
+            return False
+        self.active_props.remove(name)
+        return True
+
+    def set_props(self, props: Iterable[str]) -> bool:
+        normalized = set(normalize_props(props))
+        if normalized == self.active_props:
+            return False
+        self.active_props = normalized
         return True
 
     def set_contract(
@@ -347,3 +381,13 @@ class CompanionState:
 
     def _on_privacy_mode_set(self, event: Event) -> None:
         self.set_privacy_mode(bool(event.payload.get("enabled", False)))
+
+    def _on_prop_set(self, event: Event) -> None:
+        prop = str(event.payload.get("prop", ""))
+        enabled = bool(event.payload.get("enabled", False))
+        self.set_prop(prop, enabled)
+
+    def _on_props_set(self, event: Event) -> None:
+        raw = event.payload.get("props", ())
+        if isinstance(raw, Iterable) and not isinstance(raw, (str, bytes)):
+            self.set_props(raw)

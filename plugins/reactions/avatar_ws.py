@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Iterable
 from typing import Any, Callable
 
 from websockets.asyncio.server import Server, ServerConnection, serve
@@ -13,12 +14,15 @@ from ui.protocol import (
     decode_message,
     encode_message,
     is_valid_pose,
+    is_valid_prop,
     msg_clear_bubble,
     msg_set_pose,
+    msg_set_props,
     msg_set_visibility,
     msg_show_bubble,
     msg_shutdown,
     msg_sync,
+    normalize_props,
 )
 
 logger = logging.getLogger(__name__)
@@ -35,6 +39,7 @@ class AvatarWsReaction:
         self._unsubscribers: list[Callable[[], None]] = []
 
         self._pose: str = "chill"
+        self._props: set[str] = set()
         self._fullscreen_hidden: bool = False
         self._manual_hidden: bool = False
         self._bubble_active: bool = False
@@ -59,6 +64,8 @@ class AvatarWsReaction:
 
         default_pose = str(app_cfg.get("default_pose", "chill"))
         self._pose = default_pose if is_valid_pose(default_pose) else "chill"
+        state = ctx.state
+        self._props = set(normalize_props(getattr(state, "active_props", ()))) if state is not None else set()
         self._transition_ms = int(overlay_cfg.get("transition_ms", 220))
         self._default_bubble_duration_ms = int(overlay_cfg.get("bubble_duration_ms", 5500))
 
@@ -93,6 +100,18 @@ class AvatarWsReaction:
                 self._on_pose_set,
                 priority=Priority.NORMAL,
                 name="avatar_ws.pose_set",
+            ),
+            ctx.bus.subscribe(
+                "avatar.prop.set",
+                self._on_prop_set,
+                priority=Priority.NORMAL,
+                name="avatar_ws.prop_set",
+            ),
+            ctx.bus.subscribe(
+                "avatar.props.set",
+                self._on_props_set,
+                priority=Priority.NORMAL,
+                name="avatar_ws.props_set",
             ),
             ctx.bus.subscribe(
                 "avatar.visibility.set",
@@ -150,13 +169,15 @@ class AvatarWsReaction:
 
     def _state_sync_kwargs(self) -> dict[str, Any]:
         state = self._ctx.state if self._ctx is not None else None
+        props = normalize_props(self._props)
         if state is None:
-            return {}
+            return {"props": props}
         contract = state.active_contract.to_dict() if state.active_contract is not None else None
         return {
             "snark_locked": bool(state.snark_locked),
             "active_contract": contract,
             "privacy_mode": bool(getattr(state, "privacy_mode", False)),
+            "props": props,
         }
 
     async def _handle_client(self, ws: ServerConnection) -> None:
@@ -193,6 +214,32 @@ class AvatarWsReaction:
                 Event(
                     topic="sense.avatar.clicked",
                     payload={"button": button},
+                    source="avatar_ws",
+                    priority=Priority.NORMAL,
+                )
+            )
+        elif msg_type == "avatar_moved":
+            await self._ctx.bus.publish(
+                Event(
+                    topic="sense.avatar.moved",
+                    payload={
+                        "x": int(msg.get("x", 0) or 0),
+                        "y": int(msg.get("y", 0) or 0),
+                        "edge": str(msg.get("edge", "")),
+                        "offset_x": int(msg.get("offset_x", 0) or 0),
+                        "offset_y": int(msg.get("offset_y", 0) or 0),
+                    },
+                    source="avatar_ws",
+                    priority=Priority.NORMAL,
+                )
+            )
+        elif msg_type == "avatar_poked":
+            await self._ctx.bus.publish(
+                Event(
+                    topic="sense.avatar.poked",
+                    payload={
+                        "poke_count": max(1, int(msg.get("poke_count", 1) or 1)),
+                    },
                     source="avatar_ws",
                     priority=Priority.NORMAL,
                 )
@@ -388,6 +435,32 @@ class AvatarWsReaction:
         self._pose = pose
         transition_ms = int(event.payload.get("transition_ms", self._transition_ms))
         await self._broadcast(msg_set_pose(pose=pose, transition_ms=transition_ms))
+
+    async def _on_prop_set(self, event: Event) -> None:
+        prop = str(event.payload.get("prop", "")).strip().lower()
+        if not is_valid_prop(prop):
+            logger.warning("Ignoring invalid prop %r", prop)
+            return
+        enabled = bool(event.payload.get("enabled", False))
+        next_props = set(self._props)
+        if enabled:
+            next_props.add(prop)
+        else:
+            next_props.discard(prop)
+        if next_props == self._props:
+            return
+        self._props = next_props
+        await self._broadcast(msg_set_props(normalize_props(self._props)))
+
+    async def _on_props_set(self, event: Event) -> None:
+        raw = event.payload.get("props", ())
+        if not isinstance(raw, Iterable) or isinstance(raw, (str, bytes)):
+            return
+        next_props = set(normalize_props(raw))
+        if next_props == self._props:
+            return
+        self._props = next_props
+        await self._broadcast(msg_set_props(normalize_props(self._props)))
 
     async def _on_visibility_set(self, event: Event) -> None:
         visible = bool(event.payload.get("visible", True))

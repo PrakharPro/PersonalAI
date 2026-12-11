@@ -46,6 +46,11 @@ bubble_fade_out_ms = 240
 bubble_gap_px = 8
 quick_reply_hotkey = "ctrl+alt+space"
 quick_reply_width = 310
+blink_enabled = true
+blink_min_interval_ms = 5000
+blink_max_interval_ms = 10000
+blink_duration_ms = 130
+sfx_enabled = true
 
 [dialogue]
 pool_path = "data/dialogue_pool.json"
@@ -59,12 +64,17 @@ breakpoint_recheck_s = 3.0
 breakpoint_max_defer_s = 30.0
 max_distraction_strikes = 2
 strike_backoff_s = 3000.0
+jitter_ratio = 0.20
+silent_glance_chance = 0.35
+silent_glance_min_s = 8.0
+silent_glance_max_s = 12.0
 default_bubble_duration_ms = 5500
 
 [rules.distraction_drift]
 enabled = true
 grace_period_s = 10.0
 strike2_delay_s = 120.0
+jitter_ratio = 0.20
 self_correct_pose = "copilot"
 distraction_keywords = ["youtube", "reddit", "x.com", " / x", "twitter", "twitch", "netflix", "tiktok", "instagram"]
 distraction_processes = []
@@ -81,6 +91,10 @@ startup_grace_s = 15.0
 enabled = true
 min_idle_seconds = 300.0
 long_idle_seconds = 900.0
+long_away_seconds = 1800.0
+new_day_seconds = 21600.0
+persist_interval_s = 60.0
+state_path = "data/presence_state.json"
 
 [memory]
 enabled = true
@@ -210,4 +224,40 @@ tab_cooldown_s = 1800.0
 battery_cooldown_s = 1800.0
 load_cooldown_s = 900.0
 external_cooldown_s = 30.0
+media_repeat_cooldown_s = 1800.0
+poke_cooldown_s = 2.5
+move_cooldown_s = 8.0
 allow_external_bubbles = true
+
+[senses.media_sense]
+enabled = true
+coalesce_ms = 250
+repeat_threshold = 3
+repeat_window_s = 3600.0
+repeat_cooldown_s = 1800.0
+min_replay_gap_s = 20.0
+
+[rules.post_fullscreen]
+enabled = true
+settle_min_s = 4.0
+settle_max_s = 8.0
+long_session_s = 1800.0
+short_session_min_s = 120.0
+short_session_max_s = 600.0
+cooldown_s = 1200.0
+
+[rules.debug_spiral]
+enabled = true
+window_s = 120.0
+min_alternations = 8
+cooldown_s = 1800.0
+
+[rules.inner_life]
+enabled = true
+morning_start_hour = 5
+morning_end_hour = 11
+morning_coffee_duration_s = 2700.0
+zzz_idle_min_s = 60.0
+ambient_shift_min_s = 900.0
+ambient_shift_max_s = 1500.0
+jitter_ratio = 0.20
