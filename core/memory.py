@@ -1,0 +1,1046 @@
+from __future__ import annotations
+
+import hashlib
+import inspect
+import logging
+import math
+import os
+import re
+import sqlite3
+import threading
+import time
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+
+import sqlite_vec
+
+logger = logging.getLogger(__name__)
+
+MEMORY_CATEGORIES: tuple[str, ...] = (
+    "goals",
+    "habits",
+    "preferences",
+    "running_jokes",
+    "session_logs",
+)
+MEMORY_PROVENANCES: tuple[str, ...] = (
+    "user_explicit",
+    "system_observed",
+    "assistant_inferred",
+    "external_untrusted",
+)
+DEFAULT_UNTRUSTED_BLOCKED_CATEGORIES: tuple[str, ...] = (
+    "preferences",
+    "goals",
+    "habits",
+    "persona",
+    "rules",
+)
+_HARD_PROTECTED_CATEGORIES: frozenset[str] = frozenset({"preferences", "goals", "habits"})
+_VALID_FOCUS_STATUSES: frozenset[str] = frozenset({"completed", "cancelled"})
+_SQLITE_VEC_MAX_K = 4096
+_WORD_RE = re.compile(r"\w+", flags=re.UNICODE)
+
+
+class ProvenanceError(ValueError):
+    """Raised when an untrusted provenance attempts to write into a protected category."""
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryRecord:
+    id: int
+    category: str
+    content: str
+    provenance: str
+    importance: int
+    created_at: float
+    last_accessed_at: float
+    valid_from: float
+    valid_to: float | None
+    superseded_by: int | None
+    is_deleted: bool
+
+
+@dataclass(frozen=True, slots=True)
+class MemorySearchResult:
+    memory: MemoryRecord
+    score: float
+    rrf_score: float
+    recency_score: float
+    importance_score: float
+    fts_rank: int | None = None
+    vec_rank: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FocusSessionRecord:
+    id: int
+    goal: str
+    started_at: float
+    ended_at: float | None
+    status: str
+    distraction_count: int
+    notes: str
+
+
+@dataclass(frozen=True, slots=True)
+class RollingSummary:
+    days: int
+    completed_sessions: int
+    cancelled_sessions: int
+    total_focus_minutes: float
+    total_distractions: int
+
+
+@runtime_checkable
+class Embedder(Protocol):
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def dim(self) -> int: ...
+
+    def embed(self, text: str) -> list[float]: ...
+
+    def embed_batch(self, texts: Sequence[str]) -> list[list[float]]: ...
+
+
+def _l2_normalize(values: Iterable[float], dim: int) -> list[float]:
+    vec = [float(v) for v in values]
+    if len(vec) != dim:
+        raise ValueError(f"Expected vector of length {dim}, got {len(vec)}")
+    norm = math.sqrt(sum(v * v for v in vec))
+    if norm <= 1e-12:
+        return [0.0] * dim
+    inv = 1.0 / norm
+    return [v * inv for v in vec]
+
+
+class HashingEmbedder:
+    """Deterministic stdlib-only signed char-3gram + word projection embedder."""
+
+    def __init__(self, dim: int = 256) -> None:
+        dim_int = int(dim)
+        if dim_int <= 0:
+            raise ValueError(f"dim must be positive, got {dim}")
+        self._dim = dim_int
+
+    @property
+    def name(self) -> str:
+        return "hashing"
+
+    @property
+    def dim(self) -> int:
+        return self._dim
+
+    def _project_feature(self, vec: list[float], feature: str, weight: float) -> None:
+        digest = hashlib.blake2b(feature.encode("utf-8"), digest_size=8).digest()
+        h = int.from_bytes(digest, "little", signed=False)
+        idx = h % self._dim
+        sign = 1.0 if ((h >> 63) & 1) == 0 else -1.0
+        vec[idx] += sign * weight
+
+    def embed(self, text: str) -> list[float]:
+        normalized = " ".join(str(text).lower().split())
+        if not normalized:
+            return [0.0] * self._dim
+
+        vec = [0.0] * self._dim
+        words = _WORD_RE.findall(normalized)
+        for word in words:
+            self._project_feature(vec, f"w:{word}", 1.5)
+            padded = f" {word} "
+            for i in range(len(padded) - 2):
+                self._project_feature(vec, f"wc3:{padded[i : i + 3]}", 0.75)
+
+        stream = f" {normalized} "
+        for i in range(len(stream) - 2):
+            self._project_feature(vec, f"c3:{stream[i : i + 3]}", 1.0)
+
+        return _l2_normalize(vec, self._dim)
+
+    def embed_batch(self, texts: Sequence[str]) -> list[list[float]]:
+        return [self.embed(text) for text in texts]
+
+
+class Model2VecEmbedder:
+    """CPU-only Model2Vec static embedder with eager loading and L2 normalization."""
+
+    def __init__(
+        self,
+        model_name: str = "minishlab/potion-base-8M",
+        dim: int = 256,
+        *,
+        local_files_only: bool = False,
+    ) -> None:
+        dim_int = int(dim)
+        if dim_int <= 0:
+            raise ValueError(f"dim must be positive, got {dim}")
+        self._model_name = str(model_name).strip() or "minishlab/potion-base-8M"
+        self._dim = dim_int
+        self._local_files_only = bool(local_files_only)
+        self._lock = threading.Lock()
+        self._model: Any = None
+        self.warm_up()
+
+    @property
+    def name(self) -> str:
+        return f"model2vec:{self._model_name}"
+
+    @property
+    def dim(self) -> int:
+        return self._dim
+
+    def _load_static_model(self) -> Any:
+        from model2vec import StaticModel
+
+        local_candidate = Path(self._model_name)
+        if local_candidate.exists():
+            return StaticModel.from_pretrained(str(local_candidate))
+
+        try:
+            params = inspect.signature(StaticModel.from_pretrained).parameters
+        except (TypeError, ValueError):
+            params = {}
+
+        if "local_files_only" in params:
+            try:
+                return StaticModel.from_pretrained(self._model_name, local_files_only=True)
+            except Exception:
+                if self._local_files_only:
+                    raise
+                os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+                return StaticModel.from_pretrained(self._model_name)
+
+        cached_path: Path | None = None
+        try:
+            from model2vec.persistence.persistence import maybe_get_cached_model_path
+
+            cached_path = maybe_get_cached_model_path(self._model_name)
+        except Exception:
+            cached_path = None
+
+        if cached_path is not None and cached_path.exists():
+            try:
+                return StaticModel.from_pretrained(str(cached_path))
+            except Exception:
+                if self._local_files_only:
+                    raise
+
+        if self._local_files_only:
+            raise FileNotFoundError(
+                f"Model {self._model_name!r} is not cached locally and local_files_only=True."
+            )
+
+        os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+        if "force_download" in params:
+            return StaticModel.from_pretrained(self._model_name, force_download=False)
+        return StaticModel.from_pretrained(self._model_name)
+
+    def warm_up(self) -> None:
+        with self._lock:
+            if self._model is not None:
+                return
+            model = self._load_static_model()
+            sample = model.encode(["warmup"])
+            rows = sample.tolist() if hasattr(sample, "tolist") else [list(r) for r in sample]
+            if not rows:
+                raise RuntimeError(f"Model {self._model_name!r} returned empty embedding output.")
+            actual_dim = len(rows[0])
+            if actual_dim != self._dim:
+                raise ValueError(
+                    f"Model {self._model_name!r} returned dimension {actual_dim}, expected {self._dim}."
+                )
+            self._model = model
+
+    def embed(self, text: str) -> list[float]:
+        return self.embed_batch([text])[0]
+
+    def embed_batch(self, texts: Sequence[str]) -> list[list[float]]:
+        items = [str(t) for t in texts]
+        if not items:
+            return []
+        with self._lock:
+            if self._model is None:
+                self.warm_up()
+            encoded = self._model.encode(items)
+        rows = encoded.tolist() if hasattr(encoded, "tolist") else [list(r) for r in encoded]
+        return [_l2_normalize(row, self._dim) for row in rows]
+
+
+def create_embedder(
+    backend: str = "auto",
+    *,
+    model_name: str = "minishlab/potion-base-8M",
+    dim: int = 256,
+    local_files_only: bool = False,
+) -> Embedder:
+    mode = str(backend).strip().lower()
+    if mode == "hash":
+        return HashingEmbedder(dim=dim)
+    if mode == "model2vec":
+        return Model2VecEmbedder(model_name=model_name, dim=dim, local_files_only=local_files_only)
+    if mode == "auto":
+        try:
+            return Model2VecEmbedder(model_name=model_name, dim=dim, local_files_only=local_files_only)
+        except Exception as exc:
+            logger.warning(
+                "Model2Vec embedder unavailable (%s); falling back to HashingEmbedder(dim=%d).",
+                exc,
+                dim,
+            )
+            return HashingEmbedder(dim=dim)
+    raise ValueError(f"Unknown embedder backend: {backend!r}")
+
+
+def _normalize_category(category: str) -> str:
+    return str(category).strip().lower()
+
+
+def _normalize_categories_filter(categories: Sequence[str] | str | None) -> list[str] | None:
+    if categories is None:
+        return None
+    if isinstance(categories, str):
+        norm = _normalize_category(categories)
+        return [norm] if norm else []
+    return [norm for norm in (_normalize_category(c) for c in categories) if norm]
+
+
+def _row_to_memory_record(row: sqlite3.Row) -> MemoryRecord:
+    return MemoryRecord(
+        id=int(row["id"]),
+        category=str(row["category"]),
+        content=str(row["content"]),
+        provenance=str(row["provenance"]),
+        importance=int(row["importance"]),
+        created_at=float(row["created_at"]),
+        last_accessed_at=float(row["last_accessed_at"]),
+        valid_from=float(row["valid_from"]),
+        valid_to=float(row["valid_to"]) if row["valid_to"] is not None else None,
+        superseded_by=int(row["superseded_by"]) if row["superseded_by"] is not None else None,
+        is_deleted=bool(row["is_deleted"]),
+    )
+
+
+def _row_to_focus_session(row: sqlite3.Row) -> FocusSessionRecord:
+    return FocusSessionRecord(
+        id=int(row["id"]),
+        goal=str(row["goal"]),
+        started_at=float(row["started_at"]),
+        ended_at=float(row["ended_at"]) if row["ended_at"] is not None else None,
+        status=str(row["status"]),
+        distraction_count=int(row["distraction_count"]),
+        notes=str(row["notes"]),
+    )
+
+
+class MemoryStore:
+    """Thread-safe, WAL SQLite + FTS5 + sqlite-vec hybrid memory store."""
+
+    def __init__(
+        self,
+        db_path: Path | str = "data/memory.db",
+        *,
+        embedder: Embedder | None = None,
+        config: Mapping[str, Any] | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.db_path: Path | str = ":memory:" if str(db_path) == ":memory:" else Path(db_path)
+        self._clock = clock
+        cfg = dict(config or {})
+
+        self._rrf_k = max(1, int(cfg.get("rrf_k", 60)))
+        self._recency_decay = float(cfg.get("recency_decay", 0.995))
+        self._weight_rrf = float(cfg.get("weight_rrf", 0.6))
+        self._weight_recency = float(cfg.get("weight_recency", 0.2))
+        self._weight_importance = float(cfg.get("weight_importance", 0.2))
+        self._default_limit = max(1, int(cfg.get("default_limit", 5)))
+
+        raw_blocked = cfg.get("untrusted_blocked_categories", DEFAULT_UNTRUSTED_BLOCKED_CATEGORIES)
+        if isinstance(raw_blocked, str):
+            configured_blocked = {_normalize_category(raw_blocked)}
+        else:
+            configured_blocked = {_normalize_category(c) for c in raw_blocked if _normalize_category(c)}
+        self.untrusted_blocked_categories: frozenset[str] = frozenset(
+            configured_blocked | _HARD_PROTECTED_CATEGORIES
+        )
+
+        if embedder is not None:
+            self._embedder: Embedder = embedder
+        else:
+            self._embedder = create_embedder(
+                backend=str(cfg.get("embedder_backend", "auto")),
+                model_name=str(cfg.get("embedder_model", "minishlab/potion-base-8M")),
+                dim=int(cfg.get("embedder_dim", 256)),
+                local_files_only=bool(cfg.get("local_files_only", False)),
+            )
+
+        self._lock = threading.RLock()
+        self._conn: sqlite3.Connection | None = None
+
+    @property
+    def embedder(self) -> Embedder:
+        return self._embedder
+
+    def _is_untrusted_blocked(self, category: str) -> bool:
+        return (
+            category in self.untrusted_blocked_categories
+            or category in _HARD_PROTECTED_CATEGORIES
+            or category.startswith(("persona", "rule"))
+        )
+
+    def _validate_provenance_and_category(self, category: str, provenance: str) -> tuple[str, str]:
+        cat = _normalize_category(category)
+        prov = str(provenance).strip().lower()
+        if prov not in MEMORY_PROVENANCES:
+            raise ValueError(f"Invalid memory provenance: {provenance!r}")
+        if prov == "external_untrusted" and self._is_untrusted_blocked(cat):
+            raise ProvenanceError(
+                f"Provenance 'external_untrusted' is blocked from writing to category {cat!r}."
+            )
+        if cat not in MEMORY_CATEGORIES:
+            raise ValueError(f"Unknown memory category: {category!r}")
+        return cat, prov
+
+    def _open_connection(self) -> sqlite3.Connection:
+        if isinstance(self.db_path, Path):
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=5.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.enable_load_extension(True)
+        try:
+            sqlite_vec.load(conn)
+        finally:
+            conn.enable_load_extension(False)
+
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        return conn
+
+    def _require_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise RuntimeError("MemoryStore is not initialized; call initialize() first.")
+        return self._conn
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            conn = self._require_conn()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except BaseException:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            else:
+                conn.execute("COMMIT")
+
+    def initialize(self) -> None:
+        with self._lock:
+            opened_here = self._conn is None
+            if opened_here:
+                self._conn = self._open_connection()
+
+            dim = int(self._embedder.dim)
+            ddl_statements = (
+                """
+                CREATE TABLE IF NOT EXISTS memory_meta (
+                    key   TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS memories (
+                    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                    category         TEXT NOT NULL,
+                    content          TEXT NOT NULL,
+                    provenance       TEXT NOT NULL CHECK (provenance IN ('user_explicit', 'system_observed', 'assistant_inferred', 'external_untrusted')),
+                    importance       INTEGER NOT NULL DEFAULT 5 CHECK (importance BETWEEN 1 AND 10),
+                    created_at       REAL NOT NULL,
+                    last_accessed_at REAL NOT NULL,
+                    valid_from       REAL NOT NULL,
+                    valid_to         REAL NULL,
+                    superseded_by    INTEGER NULL REFERENCES memories(id) ON DELETE SET NULL,
+                    is_deleted       INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0, 1))
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_memories_active
+                    ON memories(is_deleted, valid_to, category)
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_memories_created
+                    ON memories(created_at DESC)
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS focus_sessions (
+                    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                    goal              TEXT NOT NULL,
+                    started_at        REAL NOT NULL,
+                    ended_at          REAL NULL,
+                    status            TEXT NOT NULL CHECK (status IN ('completed', 'cancelled')),
+                    distraction_count INTEGER NOT NULL DEFAULT 0 CHECK (distraction_count >= 0),
+                    notes             TEXT NOT NULL DEFAULT ''
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_focus_sessions_status_ended
+                    ON focus_sessions(status, ended_at DESC)
+                """,
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                    content,
+                    category UNINDEXED,
+                    content='memories',
+                    content_rowid='id',
+                    tokenize='unicode61'
+                )
+                """,
+                """
+                CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+                    INSERT INTO memories_fts(rowid, content, category)
+                    VALUES (new.id, new.content, new.category);
+                END
+                """,
+                """
+                CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+                    INSERT INTO memories_fts(memories_fts, rowid, content, category)
+                    VALUES ('delete', old.id, old.content, old.category);
+                END
+                """,
+                """
+                CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE OF content, category ON memories BEGIN
+                    INSERT INTO memories_fts(memories_fts, rowid, content, category)
+                    VALUES ('delete', old.id, old.content, old.category);
+                    INSERT INTO memories_fts(rowid, content, category)
+                    VALUES (new.id, new.content, new.category);
+                END
+                """,
+                f"""
+                CREATE VIRTUAL TABLE IF NOT EXISTS vec_memories USING vec0(
+                    memory_id INTEGER PRIMARY KEY,
+                    embedding float[{dim}] distance_metric=cosine
+                )
+                """,
+            )
+            try:
+                with self._write_tx() as conn:
+                    for stmt in ddl_statements:
+                        conn.execute(stmt)
+
+                    meta = {
+                        str(r["key"]): str(r["value"])
+                        for r in conn.execute("SELECT key, value FROM memory_meta").fetchall()
+                    }
+                    if "embedder_dim" in meta:
+                        stored_dim = int(meta["embedder_dim"])
+                        if stored_dim != dim:
+                            raise ValueError(
+                                f"Database embedder_dim ({stored_dim}) does not match active embedder dim ({dim})."
+                            )
+                    else:
+                        conn.execute(
+                            "INSERT INTO memory_meta(key, value) VALUES ('embedder_dim', ?)",
+                            (str(dim),),
+                        )
+
+                    if "embedder_name" in meta:
+                        stored_name = meta["embedder_name"]
+                        if stored_name != self._embedder.name:
+                            logger.warning(
+                                "Database embedder_name %r differs from active embedder %r (dim=%d); "
+                                "call reindex_embeddings() to rebuild vectors if needed.",
+                                stored_name,
+                                self._embedder.name,
+                                dim,
+                            )
+                    else:
+                        conn.execute(
+                            "INSERT INTO memory_meta(key, value) VALUES ('embedder_name', ?)",
+                            (self._embedder.name,),
+                        )
+
+                    conn.execute(
+                        "INSERT OR IGNORE INTO memory_meta(key, value) VALUES ('schema_version', '1')"
+                    )
+            except BaseException:
+                if opened_here:
+                    self.close()
+                raise
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+    def pragma_status(self) -> dict[str, Any]:
+        with self._lock:
+            conn = self._require_conn()
+            return {
+                "journal_mode": str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower(),
+                "synchronous": int(conn.execute("PRAGMA synchronous").fetchone()[0]),
+                "foreign_keys": int(conn.execute("PRAGMA foreign_keys").fetchone()[0]),
+                "busy_timeout": int(conn.execute("PRAGMA busy_timeout").fetchone()[0]),
+                "temp_store": int(conn.execute("PRAGMA temp_store").fetchone()[0]),
+            }
+
+    def reindex_embeddings(self) -> int:
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute("SELECT id, content FROM memories ORDER BY id ASC").fetchall()
+        ids = [int(r["id"]) for r in rows]
+        contents = [str(r["content"]) for r in rows]
+        vectors = self._embedder.embed_batch(contents) if contents else []
+
+        with self._write_tx() as conn:
+            conn.execute("DELETE FROM vec_memories")
+            for mem_id, vec in zip(ids, vectors, strict=True):
+                conn.execute(
+                    "INSERT INTO vec_memories(memory_id, embedding) VALUES (?, ?)",
+                    (mem_id, sqlite_vec.serialize_float32(vec)),
+                )
+            conn.execute(
+                "INSERT OR REPLACE INTO memory_meta(key, value) VALUES ('embedder_name', ?)",
+                (self._embedder.name,),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO memory_meta(key, value) VALUES ('embedder_dim', ?)",
+                (str(self._embedder.dim),),
+            )
+        return len(ids)
+
+    def add_memory(
+        self,
+        category: str,
+        content: str,
+        *,
+        provenance: str = "user_explicit",
+        importance: int = 5,
+        now: float | None = None,
+    ) -> MemoryRecord:
+        clean_content = str(content).strip()
+        if not clean_content:
+            raise ValueError("Memory content must not be empty.")
+        if isinstance(importance, bool) or not isinstance(importance, int) or not (1 <= importance <= 10):
+            raise ValueError(f"importance must be an integer between 1 and 10, got {importance!r}")
+
+        cat, prov = self._validate_provenance_and_category(category, provenance)
+        ts = float(self._clock() if now is None else now)
+        vec = self._embedder.embed(clean_content)
+        serialized_vec = sqlite_vec.serialize_float32(vec)
+
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO memories (
+                    category, content, provenance, importance,
+                    created_at, last_accessed_at, valid_from, valid_to,
+                    superseded_by, is_deleted
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0)
+                """,
+                (cat, clean_content, prov, importance, ts, ts, ts),
+            )
+            mem_id = int(cur.lastrowid)
+            conn.execute(
+                "INSERT INTO vec_memories(memory_id, embedding) VALUES (?, ?)",
+                (mem_id, serialized_vec),
+            )
+            row = conn.execute("SELECT * FROM memories WHERE id = ?", (mem_id,)).fetchone()
+        return _row_to_memory_record(row)
+
+    def get_memory(self, memory_id: int) -> MemoryRecord | None:
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute("SELECT * FROM memories WHERE id = ?", (int(memory_id),)).fetchone()
+        return _row_to_memory_record(row) if row is not None else None
+
+    def list_memories(
+        self,
+        *,
+        categories: Sequence[str] | str | None = None,
+        include_history: bool = False,
+        include_deleted: bool = False,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[MemoryRecord]:
+        cat_list = _normalize_categories_filter(categories)
+        if cat_list == [] or int(limit) <= 0:
+            return []
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if not include_deleted:
+            clauses.append("is_deleted = 0")
+        if not include_history:
+            clauses.append("valid_to IS NULL")
+        if cat_list is not None:
+            placeholders = ",".join("?" for _ in cat_list)
+            clauses.append(f"category IN ({placeholders})")
+            params.extend(cat_list)
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = (
+            f"SELECT * FROM memories {where_sql} "
+            "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+        )
+        params.extend([int(limit), max(0, int(offset))])
+
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(sql, params).fetchall()
+        return [_row_to_memory_record(r) for r in rows]
+
+    def supersede_memory(
+        self,
+        old_id: int,
+        new_content: str,
+        *,
+        provenance: str = "user_explicit",
+        importance: int | None = None,
+        now: float | None = None,
+    ) -> MemoryRecord:
+        clean_content = str(new_content).strip()
+        if not clean_content:
+            raise ValueError("Replacement memory content must not be empty.")
+        if importance is not None and (
+            isinstance(importance, bool) or not isinstance(importance, int) or not (1 <= importance <= 10)
+        ):
+            raise ValueError(f"importance must be an integer between 1 and 10, got {importance!r}")
+
+        ts = float(self._clock() if now is None else now)
+        vec = self._embedder.embed(clean_content)
+        serialized_vec = sqlite_vec.serialize_float32(vec)
+
+        with self._write_tx() as conn:
+            old_row = conn.execute("SELECT * FROM memories WHERE id = ?", (int(old_id),)).fetchone()
+            if old_row is None:
+                raise LookupError(f"Memory {old_id} not found.")
+            old = _row_to_memory_record(old_row)
+            if old.is_deleted:
+                raise ValueError(f"Cannot supersede deleted memory {old_id}.")
+            if old.valid_to is not None:
+                raise ValueError(
+                    f"Memory {old_id} has already been superseded (valid_to={old.valid_to})."
+                )
+
+            cat, prov = self._validate_provenance_and_category(old.category, provenance)
+            eff_importance = old.importance if importance is None else importance
+
+            cur = conn.execute(
+                """
+                INSERT INTO memories (
+                    category, content, provenance, importance,
+                    created_at, last_accessed_at, valid_from, valid_to,
+                    superseded_by, is_deleted
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0)
+                """,
+                (cat, clean_content, prov, eff_importance, ts, ts, ts),
+            )
+            new_id = int(cur.lastrowid)
+            conn.execute(
+                "INSERT INTO vec_memories(memory_id, embedding) VALUES (?, ?)",
+                (new_id, serialized_vec),
+            )
+            conn.execute(
+                "UPDATE memories SET valid_to = ?, superseded_by = ? WHERE id = ?",
+                (ts, new_id, old.id),
+            )
+            new_row = conn.execute("SELECT * FROM memories WHERE id = ?", (new_id,)).fetchone()
+        return _row_to_memory_record(new_row)
+
+    def forget_memory(self, memory_id: int, *, now: float | None = None) -> bool:
+        ts = float(self._clock() if now is None else now)
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE memories
+                SET is_deleted = 1, valid_to = COALESCE(valid_to, ?)
+                WHERE id = ? AND is_deleted = 0
+                """,
+                (ts, int(memory_id)),
+            )
+            return cur.rowcount > 0
+
+    def purge_memory(self, memory_id: int) -> bool:
+        mid = int(memory_id)
+        with self._write_tx() as conn:
+            conn.execute("DELETE FROM vec_memories WHERE memory_id = ?", (mid,))
+            cur = conn.execute("DELETE FROM memories WHERE id = ?", (mid,))
+            return cur.rowcount > 0
+
+    def retrieve_on_demand(
+        self,
+        query: str,
+        *,
+        categories: Sequence[str] | str | None = None,
+        limit: int | None = None,
+        include_history: bool = False,
+        touch_accessed: bool = True,
+        now: float | None = None,
+    ) -> list[MemorySearchResult]:
+        eff_limit = self._default_limit if limit is None else int(limit)
+        cat_list = _normalize_categories_filter(categories)
+        if not str(query).strip() or eff_limit <= 0 or cat_list == []:
+            return []
+
+        ts = float(self._clock() if now is None else now)
+        tokens = _WORD_RE.findall(str(query))
+
+        filter_clauses = ["m.is_deleted = 0"]
+        filter_params: list[Any] = []
+        if not include_history:
+            filter_clauses.append("m.valid_to IS NULL")
+        if cat_list is not None:
+            placeholders = ",".join("?" for _ in cat_list)
+            filter_clauses.append(f"m.category IN ({placeholders})")
+            filter_params.extend(cat_list)
+        filter_sql = " AND ".join(filter_clauses)
+
+        fts_ranks: dict[int, int] = {}
+        vec_ranks: dict[int, int] = {}
+        q_vec_bytes = sqlite_vec.serialize_float32(self._embedder.embed(str(query)))
+
+        with self._lock:
+            conn = self._require_conn()
+
+            if tokens:
+                fts_expr = " OR ".join(f'"{tok}"' for tok in tokens)
+                fts_pool = max(eff_limit * 6, 40)
+                fts_sql = (
+                    f"SELECT m.id, bm25(memories_fts) AS bm25_score "
+                    f"FROM memories_fts "
+                    f"JOIN memories m ON m.id = memories_fts.rowid "
+                    f"WHERE memories_fts MATCH ? AND {filter_sql} "
+                    f"ORDER BY bm25_score ASC, m.id DESC LIMIT ?"
+                )
+                fts_rows = conn.execute(fts_sql, [fts_expr, *filter_params, fts_pool]).fetchall()
+                fts_ranks = {int(r["id"]): idx for idx, r in enumerate(fts_rows, start=1)}
+
+            total_vec_rows = int(conn.execute("SELECT COUNT(*) FROM vec_memories").fetchone()[0])
+            if total_vec_rows > 0:
+                target_vec_hits = max(eff_limit * 10, 80)
+                k = min(target_vec_hits, total_vec_rows, _SQLITE_VEC_MAX_K)
+                knn_sql = (
+                    f"SELECT v.memory_id AS id, v.distance AS distance "
+                    f"FROM vec_memories v "
+                    f"JOIN memories m ON m.id = v.memory_id "
+                    f"WHERE v.embedding MATCH ? AND k = ? AND {filter_sql} "
+                    f"ORDER BY v.distance ASC"
+                )
+                vec_rows = conn.execute(knn_sql, [q_vec_bytes, k, *filter_params]).fetchall()
+
+                max_knn_k = min(total_vec_rows, _SQLITE_VEC_MAX_K)
+                while len(vec_rows) < eff_limit and k < max_knn_k:
+                    k = min(k * 4, max_knn_k)
+                    vec_rows = conn.execute(knn_sql, [q_vec_bytes, k, *filter_params]).fetchall()
+
+                if len(vec_rows) < eff_limit and (total_vec_rows > k or eff_limit > _SQLITE_VEC_MAX_K):
+                    fallback_sql = (
+                        f"SELECT m.id AS id, vec_distance_cosine(v.embedding, ?) AS distance "
+                        f"FROM memories m "
+                        f"JOIN vec_memories v ON v.memory_id = m.id "
+                        f"WHERE {filter_sql} "
+                        f"ORDER BY distance ASC LIMIT ?"
+                    )
+                    vec_rows = conn.execute(
+                        fallback_sql, [q_vec_bytes, *filter_params, max(target_vec_hits, eff_limit)]
+                    ).fetchall()
+
+                vec_ranks = {int(r["id"]): idx for idx, r in enumerate(vec_rows, start=1)}
+
+            candidate_ids = list(dict.fromkeys([*fts_ranks.keys(), *vec_ranks.keys()]))
+            if not candidate_ids:
+                return []
+
+            rows_by_id: dict[int, MemoryRecord] = {}
+            chunk_size = 500
+            for start in range(0, len(candidate_ids), chunk_size):
+                chunk = candidate_ids[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                fetched = conn.execute(
+                    f"SELECT * FROM memories WHERE id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for row in fetched:
+                    rec = _row_to_memory_record(row)
+                    rows_by_id[rec.id] = rec
+
+        max_rrf = 2.0 / (self._rrf_k + 1.0)
+        scored: list[MemorySearchResult] = []
+        for mid in candidate_ids:
+            rec = rows_by_id.get(mid)
+            if rec is None:
+                continue
+            fts_rank = fts_ranks.get(mid)
+            vec_rank = vec_ranks.get(mid)
+            rrf_raw = (
+                (1.0 / (self._rrf_k + fts_rank) if fts_rank is not None else 0.0)
+                + (1.0 / (self._rrf_k + vec_rank) if vec_rank is not None else 0.0)
+            )
+            rrf_score = rrf_raw / max_rrf if max_rrf > 0.0 else 0.0
+            hours = max(0.0, (ts - rec.last_accessed_at) / 3600.0)
+            recency_score = self._recency_decay ** hours
+            importance_score = (max(1, min(10, rec.importance)) - 1) / 9.0
+            final_score = (
+                self._weight_rrf * rrf_score
+                + self._weight_recency * recency_score
+                + self._weight_importance * importance_score
+            )
+            scored.append(
+                MemorySearchResult(
+                    memory=rec,
+                    score=final_score,
+                    rrf_score=rrf_score,
+                    recency_score=recency_score,
+                    importance_score=importance_score,
+                    fts_rank=fts_rank,
+                    vec_rank=vec_rank,
+                )
+            )
+
+        scored.sort(
+            key=lambda item: (
+                item.score,
+                item.rrf_score,
+                item.memory.created_at,
+                item.memory.id,
+            ),
+            reverse=True,
+        )
+        top_results = scored[:eff_limit]
+
+        if touch_accessed and top_results:
+            hit_ids = [item.memory.id for item in top_results]
+            placeholders = ",".join("?" for _ in hit_ids)
+            with self._write_tx() as conn:
+                conn.execute(
+                    f"UPDATE memories SET last_accessed_at = ? WHERE id IN ({placeholders})",
+                    [ts, *hit_ids],
+                )
+            top_results = [
+                replace(item, memory=replace(item.memory, last_accessed_at=ts))
+                for item in top_results
+            ]
+
+        return top_results
+
+    def record_focus_session(
+        self,
+        *,
+        goal: str,
+        started_at: float,
+        ended_at: float | None,
+        status: str,
+        distraction_count: int = 0,
+        notes: str = "",
+    ) -> FocusSessionRecord:
+        clean_goal = str(goal).strip() or "Focus Session"
+        clean_status = str(status).strip().lower()
+        if clean_status not in _VALID_FOCUS_STATUSES:
+            raise ValueError(f"Invalid focus session status: {status!r}")
+        if int(distraction_count) < 0:
+            raise ValueError(f"distraction_count must be >= 0, got {distraction_count}")
+
+        started = float(started_at)
+        ended = float(ended_at) if ended_at is not None else None
+        distractions = int(distraction_count)
+        clean_notes = str(notes)
+
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO focus_sessions (
+                    goal, started_at, ended_at, status, distraction_count, notes
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (clean_goal, started, ended, clean_status, distractions, clean_notes),
+            )
+            sid = int(cur.lastrowid)
+            row = conn.execute("SELECT * FROM focus_sessions WHERE id = ?", (sid,)).fetchone()
+        return _row_to_focus_session(row)
+
+    def list_focus_sessions(
+        self,
+        *,
+        days: int | None = None,
+        limit: int = 100,
+        now: float | None = None,
+    ) -> list[FocusSessionRecord]:
+        if int(limit) <= 0:
+            return []
+
+        params: list[Any] = []
+        where_sql = ""
+        if days is not None:
+            ts = float(self._clock() if now is None else now)
+            cutoff = ts - max(0, int(days)) * 86400.0
+            where_sql = "WHERE COALESCE(ended_at, started_at) >= ?"
+            params.append(cutoff)
+
+        sql = (
+            f"SELECT * FROM focus_sessions {where_sql} "
+            "ORDER BY COALESCE(ended_at, started_at) DESC, id DESC LIMIT ?"
+        )
+        params.append(int(limit))
+
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(sql, params).fetchall()
+        return [_row_to_focus_session(r) for r in rows]
+
+    def get_rolling_summary(self, days: int = 7, *, now: float | None = None) -> RollingSummary:
+        days_int = max(1, int(days))
+        ts = float(self._clock() if now is None else now)
+        cutoff = ts - days_int * 86400.0
+
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(
+                """
+                SELECT started_at, ended_at, status, distraction_count
+                FROM focus_sessions
+                WHERE COALESCE(ended_at, started_at) >= ?
+                """,
+                (cutoff,),
+            ).fetchall()
+
+        completed = 0
+        cancelled = 0
+        total_minutes = 0.0
+        total_distractions = 0
+
+        for row in rows:
+            status = str(row["status"])
+            total_distractions += int(row["distraction_count"])
+            if status == "completed":
+                completed += 1
+                if row["ended_at"] is not None:
+                    total_minutes += max(0.0, (float(row["ended_at"]) - float(row["started_at"])) / 60.0)
+            elif status == "cancelled":
+                cancelled += 1
+
+        return RollingSummary(
+            days=days_int,
+            completed_sessions=completed,
+            cancelled_sessions=cancelled,
+            total_focus_minutes=total_minutes,
+            total_distractions=total_distractions,
+        )

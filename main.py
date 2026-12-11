@@ -56,6 +56,7 @@ async def run_backend(
     dialogue_cfg = cfg.get("dialogue", {})
     gate_cfg = cfg.get("gate", {})
     overlay_cfg = cfg.get("overlay", {})
+    memory_cfg = cfg.get("memory", {})
 
     level_name = log_level_override or str(app_cfg.get("log_level", "INFO"))
     _configure_logging(level_name)
@@ -113,6 +114,14 @@ async def run_backend(
         overlay_config=overlay_cfg,
     )
 
+    memory_store: Any = None
+    if bool(memory_cfg.get("enabled", True)):
+        from core.memory import MemoryStore
+
+        db_rel = Path(str(memory_cfg.get("db_path", "data/memory.db")))
+        db_path = db_rel if db_rel.is_absolute() else (PROJECT_ROOT / db_rel)
+        memory_store = MemoryStore(db_path=db_path, config=memory_cfg)
+
     loader = PluginLoader(
         bus=bus,
         config_path=config_path,
@@ -121,10 +130,13 @@ async def run_backend(
         state=state,
         gate=gate,
         dialogue=dialogue,
+        memory=memory_store,
     )
 
     overlay_proc: subprocess.Popen[bytes] | None = None
     try:
+        if memory_store is not None:
+            await asyncio.to_thread(memory_store.initialize)
         await gate.start()
         started = await loader.start_all()
         logger.info("Loaded plugins: %s", ", ".join(started) if started else "(none)")
@@ -162,6 +174,8 @@ async def run_backend(
         await gate.stop()
         state.detach()
         await bus.shutdown(timeout=2.0)
+        if memory_store is not None:
+            await asyncio.to_thread(memory_store.close)
 
         if overlay_proc is not None and overlay_proc.poll() is None:
             try:

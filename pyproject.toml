@@ -10,6 +10,8 @@ requires-python = ">=3.12"
 dependencies = [
     "PySide6-Essentials>=6.8,<7",
     "websockets>=14.0,<18",
+    "sqlite-vec>=0.1.6,<0.2",
+    "model2vec>=0.6,<1.0",
 ]
 
 [project.optional-dependencies]

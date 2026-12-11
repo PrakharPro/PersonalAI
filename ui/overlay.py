@@ -6,6 +6,7 @@ import ctypes.wintypes as wt
 import gc
 import math
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -613,6 +614,7 @@ class AvatarOverlay(QWidget):
         self,
         *,
         ws_worker: WsClientWorker,
+        config_path: Path | None = None,
         logical_size: int = 128,
         margin_right: int = 16,
         margin_bottom: int = 0,
@@ -628,6 +630,8 @@ class AvatarOverlay(QWidget):
     ) -> None:
         super().__init__(None)
         self._ws_worker = ws_worker
+        self._config_path = Path(config_path).resolve() if config_path is not None else (PROJECT_ROOT / "plugins.toml")
+        self._viewer_proc: subprocess.Popen[bytes] | None = None
         self._logical_size = max(48, int(logical_size))
         self._margin_right = int(margin_right)
         self._margin_bottom = int(margin_bottom)
@@ -937,6 +941,10 @@ class AvatarOverlay(QWidget):
         self._test_bubble_action = QAction("Trigger Test Bubble", menu)
         self._test_bubble_action.triggered.connect(self._on_trigger_test_bubble)
         menu.addAction(self._test_bubble_action)
+
+        self._memory_viewer_action = QAction("View / Edit Memories...", menu)
+        self._memory_viewer_action.triggered.connect(self._on_open_memory_viewer)
+        menu.addAction(self._memory_viewer_action)
         menu.addSeparator()
 
         quit_action = QAction("Quit", menu)
@@ -1113,6 +1121,31 @@ class AvatarOverlay(QWidget):
         del msg
         self._clear_bubble()
 
+    def _on_open_memory_viewer(self) -> None:
+        if self._viewer_proc is not None and self._viewer_proc.poll() is None:
+            return
+        cmd = [
+            sys.executable,
+            str(PROJECT_ROOT / "ui" / "memory_viewer.py"),
+            "--config",
+            str(self._config_path),
+        ]
+        self._viewer_proc = subprocess.Popen(cmd, cwd=str(PROJECT_ROOT))
+
+    def _terminate_viewer(self) -> None:
+        if self._viewer_proc is not None:
+            if self._viewer_proc.poll() is None:
+                self._viewer_proc.terminate()
+                try:
+                    self._viewer_proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    self._viewer_proc.kill()
+                    try:
+                        self._viewer_proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+            self._viewer_proc = None
+
     def _on_shutdown_msg(self) -> None:
         self._shutdown_local()
 
@@ -1129,6 +1162,7 @@ class AvatarOverlay(QWidget):
     def _shutdown_local(self) -> None:
         self._anim_timer.stop()
         self._clear_bubble()
+        self._terminate_viewer()
         self._ws_worker.stop(timeout=1.0)
         self._tray.hide()
         self.hide()
@@ -1151,7 +1185,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pose", default=None, help="Initial pose")
     args = parser.parse_args(argv)
 
-    cfg = _load_overlay_config(Path(args.config))
+    config_path = Path(args.config).resolve()
+    cfg = _load_overlay_config(config_path)
     app_cfg = cfg.get("app", {})
     ws_cfg = cfg.get("ws", {})
     overlay_cfg = cfg.get("overlay", {})
@@ -1166,6 +1201,7 @@ def main(argv: list[str] | None = None) -> int:
     worker = WsClientWorker(ws_url=ws_url, initial_pose=initial_pose)
     overlay = AvatarOverlay(
         ws_worker=worker,
+        config_path=config_path,
         logical_size=int(overlay_cfg.get("logical_size", 128)),
         margin_right=int(overlay_cfg.get("margin_right", 16)),
         margin_bottom=int(overlay_cfg.get("margin_bottom", 0)),
@@ -1186,6 +1222,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return int(app.exec())
     finally:
+        overlay._terminate_viewer()
         worker.stop()
 
 

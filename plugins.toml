@@ -79,3 +79,21 @@ startup_grace_s = 15.0
 enabled = true
 min_idle_seconds = 300.0
 long_idle_seconds = 900.0
+
+[memory]
+enabled = true
+db_path = "data/memory.db"
+rrf_k = 60
+recency_decay = 0.995
+weight_rrf = 0.6
+weight_recency = 0.2
+weight_importance = 0.2
+default_limit = 5
+embedder_backend = "auto"   # "auto" (model2vec -> hash fallback), "model2vec", or "hash"
+embedder_model = "minishlab/potion-base-8M"
+embedder_dim = 256
+untrusted_blocked_categories = ["preferences", "goals", "habits", "persona", "rules"]
+
+[rules.memory_recorder]
+enabled = true
+log_session_memories = true

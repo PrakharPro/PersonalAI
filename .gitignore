@@ -5,3 +5,7 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.db-journal
