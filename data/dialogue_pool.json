@@ -1013,7 +1013,7 @@
       "weight": 1.0,
       "cooldown_s": 30,
       "snark_safe": true,
-      "text": "Settled in over here. Say the word if you want me moved back."
+      "text": "Settled in at {edge}. Say the word if you want me moved back."
     },
     {
       "id": "drop_eg_03",
@@ -1026,7 +1026,7 @@
       "weight": 1.0,
       "cooldown_s": 30,
       "snark_safe": true,
-      "text": "New corner claimed. Staying out of your cursor's way."
+      "text": "New corner at {edge} claimed. Staying out of your cursor's way."
     },
     {
       "id": "pgl_game_01",

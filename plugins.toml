@@ -139,9 +139,22 @@ privacy_mode = false
 vision_max_dimension = 1280
 vision_jpeg_quality = 75
 vision_max_bytes = 350000
+max_autonomous_quips_per_day = 5
+autonomous_quip_probability = 0.5
+autonomous_timeout_s = 3.5
+autonomous_memory_limit = 2
 
 [rules.brain_chat]
 enabled = true
+
+[rules.episodic_recall]
+enabled = true
+min_active_seconds = 1200.0
+min_focus_sessions = 1
+min_chat_turns = 3
+digest_idle_seconds = 600.0
+morning_settle_seconds = 60.0
+llm_timeout_s = 3.5
 
 [senses.browser_bridge]
 enabled = true

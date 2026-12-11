@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import json
 import logging
 import math
 import os
@@ -12,6 +13,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -40,10 +42,45 @@ DEFAULT_UNTRUSTED_BLOCKED_CATEGORIES: tuple[str, ...] = (
     "rules",
 )
 DEFAULT_MAX_VEC_DISTANCE: float = 0.88
+FAMILIARITY_TIERS: tuple[str, ...] = ("new", "settled", "old_roommate")
+COMPANION_STAT_KEYS: tuple[str, ...] = (
+    "days_active",
+    "sessions_completed",
+    "distractions_caught",
+    "late_nights_shared",
+    "total_chats",
+)
 _HARD_PROTECTED_CATEGORIES: frozenset[str] = frozenset({"preferences", "goals", "habits"})
 _VALID_FOCUS_STATUSES: frozenset[str] = frozenset({"completed", "cancelled"})
 _SQLITE_VEC_MAX_K = 4096
 _WORD_RE = re.compile(r"\w+", flags=re.UNICODE)
+
+
+def compute_familiarity_tier(days_active: int) -> str:
+    """Compute familiarity tier from cumulative active days (never resets on missed days)."""
+    days = max(0, int(days_active))
+    if days < 7:
+        return "new"
+    if days < 30:
+        return "settled"
+    return "old_roommate"
+
+
+def _serialize_metadata(metadata: Mapping[str, Any] | str | None) -> str:
+    if metadata is None:
+        return "{}"
+    if isinstance(metadata, Mapping):
+        return json.dumps(dict(metadata), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+    stripped = str(metadata).strip()
+    if not stripped:
+        return "{}"
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, Mapping):
+            return json.dumps(dict(parsed), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        pass
+    return json.dumps({"raw": stripped}, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
 
 
 def _validate_max_vec_distance(value: Any) -> float:
@@ -72,6 +109,45 @@ class MemoryRecord:
     valid_to: float | None
     superseded_by: int | None
     is_deleted: bool
+    pending_followup: int = 0
+    metadata: str = "{}"
+
+
+@dataclass(frozen=True, slots=True)
+class CompanionStats:
+    """Cumulative non-punitive familiarity counters persisted in memory_meta."""
+
+    days_active: int = 0
+    sessions_completed: int = 0
+    distractions_caught: int = 0
+    late_nights_shared: int = 0
+    total_chats: int = 0
+
+    @property
+    def familiarity_tier(self) -> str:
+        return compute_familiarity_tier(self.days_active)
+
+    def to_context_line(self) -> str:
+        return format_familiarity_context(self)
+
+
+def format_familiarity_context(stats: CompanionStats) -> str:
+    """Format a compact single-line familiarity cue with zero streak/guilt framing."""
+    tier = stats.familiarity_tier
+    if tier == "new":
+        tone_cue = "polite_dry_understated"
+    elif tier == "settled":
+        tone_cue = "familiar_dry_rapport"
+    else:
+        tone_cue = "comfortable_shared_history_banter"
+    return (
+        f"tier={tier} (days_active={stats.days_active}, "
+        f"sessions_completed={stats.sessions_completed}, "
+        f"distractions_caught={stats.distractions_caught}, "
+        f"late_nights_shared={stats.late_nights_shared}, "
+        f"total_chats={stats.total_chats}; "
+        f"tone={tone_cue}, zero_streak_guilt)"
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -320,6 +396,7 @@ def _normalize_categories_filter(categories: Sequence[str] | str | None) -> list
 
 
 def _row_to_memory_record(row: sqlite3.Row) -> MemoryRecord:
+    keys = row.keys()
     return MemoryRecord(
         id=int(row["id"]),
         category=str(row["category"]),
@@ -332,6 +409,16 @@ def _row_to_memory_record(row: sqlite3.Row) -> MemoryRecord:
         valid_to=float(row["valid_to"]) if row["valid_to"] is not None else None,
         superseded_by=int(row["superseded_by"]) if row["superseded_by"] is not None else None,
         is_deleted=bool(row["is_deleted"]),
+        pending_followup=(
+            int(row["pending_followup"])
+            if "pending_followup" in keys and row["pending_followup"] is not None
+            else 0
+        ),
+        metadata=(
+            str(row["metadata"])
+            if "metadata" in keys and row["metadata"] is not None
+            else "{}"
+        ),
     )
 
 
@@ -492,7 +579,9 @@ class MemoryStore:
                     valid_from       REAL NOT NULL,
                     valid_to         REAL NULL,
                     superseded_by    INTEGER NULL REFERENCES memories(id) ON DELETE SET NULL,
-                    is_deleted       INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0, 1))
+                    is_deleted       INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0, 1)),
+                    pending_followup INTEGER NOT NULL DEFAULT 0 CHECK (pending_followup IN (0, 1)),
+                    metadata         TEXT NOT NULL DEFAULT '{}'
                 )
                 """,
                 """
@@ -563,6 +652,25 @@ class MemoryStore:
                         str(r["key"]): str(r["value"])
                         for r in conn.execute("SELECT key, value FROM memory_meta").fetchall()
                     }
+                    # Clean schema migration for Phase 3/4/5/6A databases.
+                    mem_cols = {
+                        str(r["name"])
+                        for r in conn.execute("PRAGMA table_info(memories)").fetchall()
+                    }
+                    if "pending_followup" not in mem_cols:
+                        conn.execute(
+                            "ALTER TABLE memories ADD COLUMN pending_followup "
+                            "INTEGER NOT NULL DEFAULT 0 CHECK (pending_followup IN (0, 1))"
+                        )
+                    if "metadata" not in mem_cols:
+                        conn.execute(
+                            "ALTER TABLE memories ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}'"
+                        )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_memories_pending_followup "
+                        "ON memories(pending_followup, is_deleted, valid_to, created_at DESC)"
+                    )
+
                     if "embedder_dim" in meta:
                         stored_dim = int(meta["embedder_dim"])
                         if stored_dim != dim:
@@ -591,8 +699,34 @@ class MemoryStore:
                             (self._embedder.name,),
                         )
 
+                    if "sessions_completed" not in meta:
+                        completed_cnt = int(
+                            conn.execute(
+                                "SELECT COUNT(*) FROM focus_sessions WHERE status = 'completed'"
+                            ).fetchone()[0]
+                        )
+                        conn.execute(
+                            "INSERT INTO memory_meta(key, value) VALUES ('sessions_completed', ?)",
+                            (str(completed_cnt),),
+                        )
+                    if "distractions_caught" not in meta:
+                        distract_sum = int(
+                            conn.execute(
+                                "SELECT COALESCE(SUM(distraction_count), 0) FROM focus_sessions"
+                            ).fetchone()[0]
+                        )
+                        conn.execute(
+                            "INSERT INTO memory_meta(key, value) VALUES ('distractions_caught', ?)",
+                            (str(distract_sum),),
+                        )
+                    for stat_key in ("days_active", "late_nights_shared", "total_chats"):
+                        conn.execute(
+                            "INSERT OR IGNORE INTO memory_meta(key, value) VALUES (?, '0')",
+                            (stat_key,),
+                        )
+
                     conn.execute(
-                        "INSERT OR IGNORE INTO memory_meta(key, value) VALUES ('schema_version', '1')"
+                        "INSERT OR REPLACE INTO memory_meta(key, value) VALUES ('schema_version', '2')"
                     )
             except BaseException:
                 if opened_here:
@@ -649,6 +783,8 @@ class MemoryStore:
         provenance: str = "user_explicit",
         importance: int = 5,
         now: float | None = None,
+        pending_followup: int | bool = 0,
+        metadata: Mapping[str, Any] | str | None = None,
     ) -> MemoryRecord:
         clean_content = str(content).strip()
         if not clean_content:
@@ -658,6 +794,8 @@ class MemoryStore:
 
         cat, prov = self._validate_provenance_and_category(category, provenance)
         ts = float(self._clock() if now is None else now)
+        pending_int = 1 if bool(pending_followup) else 0
+        meta_json = _serialize_metadata(metadata)
         vec = self._embedder.embed(clean_content)
         serialized_vec = sqlite_vec.serialize_float32(vec)
 
@@ -667,11 +805,11 @@ class MemoryStore:
                 INSERT INTO memories (
                     category, content, provenance, importance,
                     created_at, last_accessed_at, valid_from, valid_to,
-                    superseded_by, is_deleted
+                    superseded_by, is_deleted, pending_followup, metadata
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0)
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?, ?)
                 """,
-                (cat, clean_content, prov, importance, ts, ts, ts),
+                (cat, clean_content, prov, importance, ts, ts, ts, pending_int, meta_json),
             )
             mem_id = int(cur.lastrowid)
             conn.execute(
@@ -813,7 +951,7 @@ class MemoryStore:
                 (new_id, serialized_vec),
             )
             conn.execute(
-                "UPDATE memories SET valid_to = ?, superseded_by = ? WHERE id = ?",
+                "UPDATE memories SET valid_to = ?, superseded_by = ?, pending_followup = 0 WHERE id = ?",
                 (ts, new_id, old.id),
             )
             new_row = conn.execute("SELECT * FROM memories WHERE id = ?", (new_id,)).fetchone()
@@ -825,12 +963,155 @@ class MemoryStore:
             cur = conn.execute(
                 """
                 UPDATE memories
-                SET is_deleted = 1, valid_to = COALESCE(valid_to, ?)
+                SET is_deleted = 1, valid_to = COALESCE(valid_to, ?), pending_followup = 0
                 WHERE id = ? AND is_deleted = 0
                 """,
                 (ts, int(memory_id)),
             )
             return cur.rowcount > 0
+
+    def list_pending_followups(self, *, limit: int = 10) -> list[MemoryRecord]:
+        if int(limit) <= 0:
+            return []
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(
+                """
+                SELECT * FROM memories
+                WHERE pending_followup = 1 AND is_deleted = 0 AND valid_to IS NULL
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+        return [_row_to_memory_record(r) for r in rows]
+
+    def clear_pending_followup(self, memory_id: int) -> bool:
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                "UPDATE memories SET pending_followup = 0 WHERE id = ? AND pending_followup = 1",
+                (int(memory_id),),
+            )
+            return cur.rowcount > 0
+
+    def get_meta(self, key: str, default: str | None = None) -> str | None:
+        clean_key = str(key).strip()
+        if not clean_key:
+            return default
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute(
+                "SELECT value FROM memory_meta WHERE key = ?",
+                (clean_key,),
+            ).fetchone()
+        return str(row["value"]) if row is not None else default
+
+    def set_meta(self, key: str, value: str) -> None:
+        clean_key = str(key).strip()
+        if not clean_key:
+            raise ValueError("Metadata key must not be empty.")
+        with self._write_tx() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO memory_meta(key, value) VALUES (?, ?)",
+                (clean_key, str(value)),
+            )
+
+    def _read_companion_stats_conn(self, conn: sqlite3.Connection) -> CompanionStats:
+        placeholders = ",".join("?" for _ in COMPANION_STAT_KEYS)
+        rows = conn.execute(
+            f"SELECT key, value FROM memory_meta WHERE key IN ({placeholders})",
+            COMPANION_STAT_KEYS,
+        ).fetchall()
+        values: dict[str, int] = {}
+        for row in rows:
+            try:
+                values[str(row["key"])] = max(0, int(row["value"]))
+            except (TypeError, ValueError):
+                values[str(row["key"])] = 0
+        return CompanionStats(
+            days_active=values.get("days_active", 0),
+            sessions_completed=values.get("sessions_completed", 0),
+            distractions_caught=values.get("distractions_caught", 0),
+            late_nights_shared=values.get("late_nights_shared", 0),
+            total_chats=values.get("total_chats", 0),
+        )
+
+    def get_companion_stats(self) -> CompanionStats:
+        with self._lock:
+            conn = self._require_conn()
+            return self._read_companion_stats_conn(conn)
+
+    def _increment_stat_conn(self, conn: sqlite3.Connection, key: str, delta: int) -> int:
+        row = conn.execute("SELECT value FROM memory_meta WHERE key = ?", (key,)).fetchone()
+        try:
+            current = max(0, int(row["value"])) if row is not None else 0
+        except (TypeError, ValueError):
+            current = 0
+        updated = current + delta
+        conn.execute(
+            "INSERT OR REPLACE INTO memory_meta(key, value) VALUES (?, ?)",
+            (key, str(updated)),
+        )
+        return updated
+
+    def increment_companion_stat(self, key: str, delta: int = 1) -> int:
+        clean_key = str(key).strip()
+        if clean_key not in COMPANION_STAT_KEYS:
+            raise ValueError(f"Unknown companion stat key: {key!r}")
+        if isinstance(delta, bool) or not isinstance(delta, int) or delta < 0:
+            raise ValueError(f"delta must be a non-negative integer, got {delta!r}")
+        with self._write_tx() as conn:
+            return self._increment_stat_conn(conn, clean_key, delta)
+
+    def _resolve_date_str(self, date_str: str | None, now: float | None) -> str:
+        if date_str is not None and str(date_str).strip():
+            return str(date_str).strip()
+        ts = float(self._clock() if now is None else now)
+        return datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+
+    def _record_active_day_conn(self, conn: sqlite3.Connection, day: str) -> None:
+        row = conn.execute(
+            "SELECT value FROM memory_meta WHERE key = 'last_active_date'"
+        ).fetchone()
+        prev_day = str(row["value"]) if row is not None else ""
+        if prev_day != day:
+            conn.execute(
+                "INSERT OR REPLACE INTO memory_meta(key, value) VALUES ('last_active_date', ?)",
+                (day,),
+            )
+            self._increment_stat_conn(conn, "days_active", 1)
+
+    def record_active_day(
+        self,
+        date_str: str | None = None,
+        *,
+        now: float | None = None,
+    ) -> CompanionStats:
+        day = self._resolve_date_str(date_str, now)
+        with self._write_tx() as conn:
+            self._record_active_day_conn(conn, day)
+            return self._read_companion_stats_conn(conn)
+
+    def record_late_night_shared(
+        self,
+        date_str: str | None = None,
+        *,
+        now: float | None = None,
+    ) -> CompanionStats:
+        day = self._resolve_date_str(date_str, now)
+        with self._write_tx() as conn:
+            self._record_active_day_conn(conn, day)
+            row = conn.execute(
+                "SELECT value FROM memory_meta WHERE key = 'last_late_night_date'"
+            ).fetchone()
+            prev_day = str(row["value"]) if row is not None else ""
+            if prev_day != day:
+                conn.execute(
+                    "INSERT OR REPLACE INTO memory_meta(key, value) VALUES ('last_late_night_date', ?)",
+                    (day,),
+                )
+                self._increment_stat_conn(conn, "late_nights_shared", 1)
+            return self._read_companion_stats_conn(conn)
 
     def purge_memory(self, memory_id: int) -> bool:
         mid = int(memory_id)
@@ -1053,6 +1334,10 @@ class MemoryStore:
                 (clean_goal, started, ended, clean_status, distractions, clean_notes),
             )
             sid = int(cur.lastrowid)
+            if clean_status == "completed":
+                self._increment_stat_conn(conn, "sessions_completed", 1)
+            if distractions > 0:
+                self._increment_stat_conn(conn, "distractions_caught", distractions)
             row = conn.execute("SELECT * FROM focus_sessions WHERE id = ?", (sid,)).fetchone()
         return _row_to_focus_session(row)
 

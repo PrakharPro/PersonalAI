@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -162,6 +163,10 @@ class BrainConfig:
     vision_max_dimension: int = 1280
     vision_jpeg_quality: int = 75
     vision_max_bytes: int = 350_000
+    max_autonomous_quips_per_day: int = 5
+    autonomous_quip_probability: float = 0.5
+    autonomous_timeout_s: float = 3.5
+    autonomous_memory_limit: int = 2
 
     @classmethod
     def from_mapping(cls, cfg: Mapping[str, Any] | None) -> BrainConfig:
@@ -192,6 +197,10 @@ class BrainConfig:
             vision_max_dimension=max(64, int(raw.get("vision_max_dimension", 1280))),
             vision_jpeg_quality=max(1, min(95, int(raw.get("vision_jpeg_quality", 75)))),
             vision_max_bytes=max(1024, int(raw.get("vision_max_bytes", 350_000))),
+            max_autonomous_quips_per_day=max(0, int(raw.get("max_autonomous_quips_per_day", 5))),
+            autonomous_quip_probability=max(0.0, min(1.0, float(raw.get("autonomous_quip_probability", 0.5)))),
+            autonomous_timeout_s=max(0.05, float(raw.get("autonomous_timeout_s", 3.5))),
+            autonomous_memory_limit=max(0, min(4, int(raw.get("autonomous_memory_limit", 2)))),
         )
 
 
@@ -212,6 +221,7 @@ class BrainContext:
     contract_keywords: tuple[str, ...] = ()
     active_memory_inventory: tuple[str, ...] | None = None
     actions_allowed: bool = False
+    familiarity_summary: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -592,6 +602,9 @@ class HybridBrain:
         self._api_key: str = os.environ.get(self.config.api_key_env, "").strip()
         self._history: deque[tuple[str, str]] = deque(maxlen=self.config.max_history_turns)
         self._turn_count: int = 0
+        self._autonomous_budget_date: str = ""
+        self._autonomous_quips_used: int = 0
+        self._autonomous_inflight: int = 0
         self.stats: dict[str, int] = {
             "requests": 0,
             "deepseek_calls": 0,
@@ -602,6 +615,12 @@ class HybridBrain:
             "prompt_tokens": 0,
             "completion_tokens": 0,
             "cache_hit_tokens": 0,
+            "autonomous_requests": 0,
+            "autonomous_successes": 0,
+            "autonomous_timeouts": 0,
+            "autonomous_fallbacks": 0,
+            "autonomous_blocked_actions": 0,
+            "episodic_requests": 0,
         }
 
     def __repr__(self) -> str:
@@ -652,6 +671,46 @@ class HybridBrain:
             prev_user, _ = self._history[-1]
             self._history[-1] = (prev_user, clean)
 
+    def _current_date_str(self) -> str:
+        return self._now_dt_provider().strftime("%Y-%m-%d")
+
+    def autonomous_quips_used_today(self, *, memory: Any | None = None) -> int:
+        today = self._current_date_str()
+        if self._autonomous_budget_date != today:
+            self._autonomous_budget_date = today
+            self._autonomous_quips_used = 0
+        used = self._autonomous_quips_used
+        if memory is not None:
+            try:
+                if memory.get_meta("autonomous_quips_date") == today:
+                    raw_used = memory.get_meta("autonomous_quips_used", "0")
+                    used = max(used, max(0, int(raw_used or 0)))
+                    self._autonomous_quips_used = used
+            except Exception:
+                pass
+        return used
+
+    def autonomous_quips_remaining(self, *, memory: Any | None = None) -> int:
+        used = self.autonomous_quips_used_today(memory=memory)
+        cap = max(0, int(self.config.max_autonomous_quips_per_day))
+        return max(0, cap - used - self._autonomous_inflight)
+
+    def can_attempt_autonomous_quip(
+        self,
+        *,
+        state_privacy_mode: bool = False,
+        memory: Any | None = None,
+    ) -> tuple[bool, str]:
+        if not self.config.enabled:
+            return False, "disabled"
+        if self._privacy_mode or bool(state_privacy_mode):
+            return False, "privacy_mode"
+        if not self._resolve_api_key():
+            return False, "no_api_key"
+        if self.autonomous_quips_remaining(memory=memory) <= 0:
+            return False, "budget_exhausted"
+        return True, "ok"
+
     def build_messages(
         self,
         user_text: str,
@@ -660,6 +719,7 @@ class HybridBrain:
         mode: str = "banter",
         image_b64: str | None = None,
         include_reanchor: bool = False,
+        include_history: bool = True,
     ) -> list[dict[str, Any]]:
         """Assemble messages with immutable STATIC_SYSTEM_PROMPT at index 0 for KV caching."""
         ctx = context or BrainContext()
@@ -685,6 +745,10 @@ class HybridBrain:
         privacy = bool(ctx.privacy_mode or self._privacy_mode)
         actions_allowed = bool(ctx.actions_allowed)
         summary_line = ctx.rolling_summary.strip() or "none"
+        fam_line = (
+            " ".join(ctx.familiarity_summary.split())
+            or "tier=new (days_active=0; tone=polite_dry_understated, zero_streak_guilt)"
+        )
 
         if ctx.retrieved_memories:
             mem_block = "\n".join(f"- {str(m).strip()}" for m in ctx.retrieved_memories if str(m).strip())
@@ -704,6 +768,7 @@ class HybridBrain:
                 f"actions_allowed={str(actions_allowed).lower()}"
             ),
             f"rolling_7d_summary: {summary_line}",
+            f"familiarity: {fam_line}",
             "retrieved_memories:",
             mem_block,
         ]
@@ -731,9 +796,10 @@ class HybridBrain:
         dynamic_user_text = "\n".join(lines)
 
         messages: list[dict[str, Any]] = [{"role": "system", "content": STATIC_SYSTEM_PROMPT}]
-        for prev_user, prev_assistant in self._history:
-            messages.append({"role": "user", "content": prev_user})
-            messages.append({"role": "assistant", "content": prev_assistant})
+        if include_history:
+            for prev_user, prev_assistant in self._history:
+                messages.append({"role": "user", "content": prev_user})
+                messages.append({"role": "assistant", "content": prev_assistant})
 
         if image_b64:
             messages.append(
@@ -759,16 +825,28 @@ class HybridBrain:
         mode: str,
         api_key: str,
         min_max_tokens: int = 0,
+        timeout_override_s: float | None = None,
+        effort_override: str | None = None,
+        max_tokens_override: int | None = None,
     ) -> tuple[str, int, int, int]:
         is_tutor = mode == "tutor"
         effort = (
-            self.config.tutor_reasoning_effort if is_tutor else self.config.banter_reasoning_effort
+            effort_override
+            if effort_override is not None
+            else (self.config.tutor_reasoning_effort if is_tutor else self.config.banter_reasoning_effort)
         )
-        max_tokens = max(
-            int(min_max_tokens),
-            self.config.tutor_max_tokens if is_tutor else self.config.banter_max_tokens,
+        if max_tokens_override is not None:
+            max_tokens = max(16, int(max_tokens_override))
+        else:
+            max_tokens = max(
+                int(min_max_tokens),
+                self.config.tutor_max_tokens if is_tutor else self.config.banter_max_tokens,
+            )
+        timeout_s = (
+            max(0.05, float(timeout_override_s))
+            if timeout_override_s is not None
+            else (self.config.tutor_timeout_s if is_tutor else self.config.timeout_s)
         )
-        timeout_s = self.config.tutor_timeout_s if is_tutor else self.config.timeout_s
 
         base_payload: dict[str, Any] = {
             "model": self.config.deepseek_model,
@@ -981,3 +1059,215 @@ class HybridBrain:
             model="local_fallback",
             used_vision=False,
         )
+
+    @staticmethod
+    def _sanitize_untrusted_context(context: BrainContext | None) -> BrainContext:
+        base = context or BrainContext()
+        return BrainContext(
+            local_time_str=base.local_time_str,
+            active_window_process=base.active_window_process,
+            active_window_title=base.active_window_title,
+            contract_goal=base.contract_goal,
+            snark_locked=base.snark_locked,
+            frustration_active=base.frustration_active,
+            late_night=base.late_night,
+            rolling_summary=base.rolling_summary,
+            retrieved_memories=base.retrieved_memories,
+            privacy_mode=base.privacy_mode,
+            contract_keywords=base.contract_keywords,
+            active_memory_inventory=None,
+            actions_allowed=False,
+            familiarity_summary=base.familiarity_summary,
+        )
+
+    async def generate_autonomous_quip(
+        self,
+        prompt_text: str,
+        *,
+        context: BrainContext | None = None,
+        memory: Any | None = None,
+        timeout_s: float | None = None,
+    ) -> BrainResponse | None:
+        """Generate a sparse, read-only autonomous banter quip with a strict timeout & daily cap."""
+        ctx = self._sanitize_untrusted_context(context)
+        can_ok, _reason = self.can_attempt_autonomous_quip(
+            state_privacy_mode=ctx.privacy_mode,
+            memory=memory,
+        )
+        if not can_ok:
+            self.stats["autonomous_fallbacks"] += 1
+            return None
+
+        api_key = self._resolve_api_key()
+        if not api_key:
+            self.stats["autonomous_fallbacks"] += 1
+            return None
+
+        eff_timeout = max(
+            0.05,
+            float(self.config.autonomous_timeout_s if timeout_s is None else timeout_s),
+        )
+        messages = self.build_messages(
+            prompt_text,
+            context=ctx,
+            mode="banter",
+            include_history=False,
+        )
+        self._autonomous_inflight += 1
+        self.stats["autonomous_requests"] += 1
+        try:
+            raw_text, p_tok, c_tok, hit_tok = await asyncio.wait_for(
+                self._call_deepseek(
+                    messages,
+                    mode="banter",
+                    api_key=api_key,
+                    timeout_override_s=eff_timeout,
+                    effort_override="none",
+                    max_tokens_override=min(192, self.config.banter_max_tokens),
+                ),
+                timeout=eff_timeout,
+            )
+            parsed = parse_brain_response(
+                raw_text,
+                snark_locked=bool(ctx.snark_locked),
+                frustration_active=bool(ctx.frustration_active),
+            )
+            if parsed["actions"]:
+                self.stats["autonomous_blocked_actions"] += len(parsed["actions"])
+                logger.warning(
+                    "Blocked %d action(s) emitted during autonomous quip turn.",
+                    len(parsed["actions"]),
+                )
+
+            today = self._current_date_str()
+            if self._autonomous_budget_date != today:
+                self._autonomous_budget_date = today
+                self._autonomous_quips_used = 0
+            self._autonomous_quips_used += 1
+            if memory is not None:
+                try:
+                    def _persist_budget() -> None:
+                        memory.set_meta("autonomous_quips_date", today)
+                        memory.set_meta("autonomous_quips_used", str(self._autonomous_quips_used))
+
+                    await asyncio.to_thread(_persist_budget)
+                except Exception:
+                    logger.debug("Failed persisting autonomous quip counter", exc_info=True)
+
+            self.stats["autonomous_successes"] += 1
+            return BrainResponse(
+                mood=parsed["mood"],
+                delay_seconds=parsed["delay_seconds"],
+                bubble=parsed["bubble"],
+                follow_up_mode="none",
+                memory_candidate=None,
+                provider="deepseek",
+                model=self.config.deepseek_model,
+                used_vision=False,
+                cache_hit_tokens=hit_tok,
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                raw_text=raw_text,
+                actions=(),
+                action_parse_errors=(),
+            )
+        except (TimeoutError, httpx.TimeoutException):
+            self.stats["autonomous_timeouts"] += 1
+            self.stats["autonomous_fallbacks"] += 1
+            self.stats["deepseek_failures"] += 1
+            logger.warning("Autonomous quip timed out after %.2fs; using local fallback.", eff_timeout)
+            return None
+        except Exception as exc:
+            self.stats["autonomous_fallbacks"] += 1
+            self.stats["deepseek_failures"] += 1
+            logger.warning(
+                "Autonomous quip failed (%s); using local fallback.",
+                self._scrub_secret(str(exc)),
+            )
+            return None
+        finally:
+            self._autonomous_inflight = max(0, self._autonomous_inflight - 1)
+
+    async def generate_episodic_text(
+        self,
+        prompt_text: str,
+        *,
+        context: BrainContext | None = None,
+        timeout_s: float = 3.5,
+        max_tokens: int = 180,
+    ) -> BrainResponse | None:
+        """Low-cost non-action DeepSeek call for episodic digest & morning recall phrasing."""
+        ctx = self._sanitize_untrusted_context(context)
+        if not self.config.enabled or self._privacy_mode or ctx.privacy_mode:
+            return None
+        api_key = self._resolve_api_key()
+        if not api_key:
+            return None
+
+        eff_timeout = max(0.05, float(timeout_s))
+        messages = self.build_messages(
+            prompt_text,
+            context=ctx,
+            mode="banter",
+            include_history=False,
+        )
+        self.stats["episodic_requests"] += 1
+        try:
+            raw_text, p_tok, c_tok, hit_tok = await asyncio.wait_for(
+                self._call_deepseek(
+                    messages,
+                    mode="banter",
+                    api_key=api_key,
+                    timeout_override_s=eff_timeout,
+                    effort_override="none",
+                    max_tokens_override=max_tokens,
+                ),
+                timeout=eff_timeout,
+            )
+            normalized_raw = raw_text
+            parsed_obj = _parse_json_object(raw_text)
+            if parsed_obj is not None and not any(
+                parsed_obj.get(k) is not None for k in ("bubble", "text", "response")
+            ):
+                alt_val = (
+                    parsed_obj.get("note")
+                    if parsed_obj.get("note") is not None
+                    else (
+                        parsed_obj.get("digest")
+                        if parsed_obj.get("digest") is not None
+                        else parsed_obj.get("summary")
+                    )
+                )
+                if alt_val is not None:
+                    remapped = dict(parsed_obj)
+                    remapped["bubble"] = alt_val
+                    normalized_raw = json.dumps(remapped)
+
+            parsed = parse_brain_response(
+                normalized_raw,
+                snark_locked=bool(ctx.snark_locked),
+                frustration_active=bool(ctx.frustration_active),
+            )
+            return BrainResponse(
+                mood=parsed["mood"],
+                delay_seconds=parsed["delay_seconds"],
+                bubble=parsed["bubble"],
+                follow_up_mode="none",
+                memory_candidate=None,
+                provider="deepseek",
+                model=self.config.deepseek_model,
+                used_vision=False,
+                cache_hit_tokens=hit_tok,
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                raw_text=raw_text,
+                actions=(),
+                action_parse_errors=(),
+            )
+        except Exception as exc:
+            self.stats["deepseek_failures"] += 1
+            logger.warning(
+                "Episodic LLM request failed (%s); falling back cleanly.",
+                self._scrub_secret(str(exc)),
+            )
+            return None

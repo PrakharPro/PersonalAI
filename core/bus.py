@@ -90,15 +90,20 @@ class EventBus:
     def _matching_subs(self, topic: str) -> list[_Subscription]:
         return [sub for sub in self._subs if fnmatch.fnmatchcase(topic, sub.pattern)]
 
+    def track_task(self, task: asyncio.Task[Any]) -> asyncio.Task[Any]:
+        """Register an externally created task so drain() and shutdown() wait for it."""
+        if not task.done():
+            self._inflight.add(task)
+            task.add_done_callback(self._inflight.discard)
+        return task
+
     def _spawn_task(self, coro: Awaitable[Any], *, name: str) -> asyncio.Task[Any]:
         loop = self._loop
         if loop is None:
             loop = asyncio.get_running_loop()
             self._loop = loop
         task = loop.create_task(coro, name=name)  # type: ignore[arg-type]
-        self._inflight.add(task)
-        task.add_done_callback(self._inflight.discard)
-        return task
+        return self.track_task(task)
 
     def emit_nowait(self, event: Event) -> int:
         """Schedule matching handlers as isolated tasks, completing CRITICAL handlers first."""

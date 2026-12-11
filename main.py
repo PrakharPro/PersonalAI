@@ -131,6 +131,8 @@ async def run_backend(
         brain = HybridBrain(brain_cfg)
         state.set_privacy_mode(brain.privacy_mode)
 
+    gate.attach_intelligence(brain=brain, memory=memory_store)
+
     loader = PluginLoader(
         bus=bus,
         config_path=config_path,

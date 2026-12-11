@@ -436,6 +436,23 @@ class BrainChatRule:
             return
         provenance = _resolve_event_provenance(event)
         is_trusted_user = provenance == "user_explicit"
+        if (
+            is_trusted_user
+            and event.topic == "user.quick_reply"
+            and self._ctx.memory is not None
+        ):
+            mem_store = self._ctx.memory
+            today_str = self._now_dt_provider().strftime("%Y-%m-%d")
+
+            def _record_chat_stats() -> None:
+                mem_store.record_active_day(today_str)
+                mem_store.increment_companion_stat("total_chats", 1)
+
+            try:
+                await asyncio.to_thread(_record_chat_stats)
+            except Exception:
+                logger.debug("Failed recording trusted chat familiarity stats", exc_info=True)
+
         include_vision_flag = bool(event.payload.get("include_vision", False))
         classified = classify_quick_reply(text, include_vision_flag)
 
@@ -875,12 +892,16 @@ class BrainChatRule:
 
             is_mgmt_turn = bool(allow_actions and is_memory_management_intent(clean_text))
             rolling_summary = ""
+            familiarity_summary = ""
             retrieved_memories: tuple[str, ...] = ()
             active_memory_inventory: tuple[str, ...] | None = None
             if ctx.memory is not None:
                 try:
                     summary_obj = await asyncio.to_thread(ctx.memory.get_rolling_summary, 7)
                     rolling_summary = _format_rolling_summary(summary_obj)
+                    if hasattr(ctx.memory, "get_companion_stats"):
+                        stats_obj = await asyncio.to_thread(ctx.memory.get_companion_stats)
+                        familiarity_summary = stats_obj.to_context_line()
                     mem_limit = int(brain.config.memory_retrieval_limit)
                     if mem_limit > 0:
                         hits = await asyncio.to_thread(
@@ -923,6 +944,7 @@ class BrainChatRule:
                 contract_keywords=active_contract.target_keywords if active_contract is not None else (),
                 active_memory_inventory=active_memory_inventory,
                 actions_allowed=allow_actions,
+                familiarity_summary=familiarity_summary,
             )
 
             resp = await brain.respond(
