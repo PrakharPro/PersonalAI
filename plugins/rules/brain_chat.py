@@ -3,9 +3,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from core.brain import BrainContext
@@ -74,7 +74,7 @@ _UNTRUSTED_EVENT_SOURCES = frozenset(
     }
 )
 _UNBACKED_MUTATION_RE = re.compile(
-    r"\b(?:cleared|wiped|deleted|removed|forgotten|forgot|updated|saved|added|reset|cancelled|canceled|completed|locked|unlocked|enabled|disabled)\b"
+    r"\b(?:cleared|wiped|deleted|removed|forgotten|forgot|updated|saved|added|reset|cancelled|canceled|completed|locked|unlocked|enabled|disabled|restored|undid|brought back)\b"
     r".{0,48}\b(?:memor(?:y|ies)|goal(?:s)?|habit(?:s)?|preference(?:s)?|joke(?:s)?|session|contract|focus|snark|privacy)\b",
     flags=re.IGNORECASE,
 )
@@ -82,6 +82,22 @@ _UNBACKED_NEGATION_RE = re.compile(
     r"\b(?:no|none|nothing|already|empty|haven't|have not|didn't|did not|couldn't|could not|can't|cannot|not)\b",
     flags=re.IGNORECASE,
 )
+_ACTIVITY_WORD_RE = re.compile(
+    r"\b(?:yesterday|earlier|history|activity|logs?|helped|deleted|removed|undo|restored?)\b",
+    flags=re.IGNORECASE,
+)
+_ACTIVITY_PHRASE_RE = re.compile(
+    r"\b(?:what did you|what did we|what have you|what have we|bring back|last time|"
+    r"did you (?:change|delete|remove|forget|clear|save|add|help|restore))\b",
+    flags=re.IGNORECASE,
+)
+_BASE64_DATA_URI_RE = re.compile(
+    r"data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+",
+    flags=re.IGNORECASE,
+)
+_LONG_BASE64_RE = re.compile(r"[A-Za-z0-9+/]{64,}={0,2}")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 
 def is_memory_management_intent(text: str) -> bool:
@@ -90,6 +106,47 @@ def is_memory_management_intent(text: str) -> bool:
     if not raw:
         return False
     return bool(_MGMT_WORD_RE.search(raw) or _MGMT_PHRASE_RE.search(raw))
+
+
+def is_activity_log_intent(text: str) -> bool:
+    """Return True when user text asks about past actions, help history, or undo/restore."""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    return bool(_ACTIVITY_WORD_RE.search(raw) or _ACTIVITY_PHRASE_RE.search(raw))
+
+
+def _sanitize_activity_text(text: Any, *, max_len: int = 200) -> str:
+    raw = str(text or "")
+    raw = _BASE64_DATA_URI_RE.sub("[image]", raw)
+    raw = _LONG_BASE64_RE.sub("[omitted]", raw)
+    raw = _HTML_TAG_RE.sub(" ", raw)
+    cleaned = " ".join(_CTRL_RE.sub(" ", raw).split())
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 3].rstrip() + "..."
+    return cleaned
+
+
+def _format_activity_entry(entry: Mapping[str, Any]) -> str:
+    raw_ts = str(entry.get("created_at", "")).strip()
+    ts_str = raw_ts
+    if raw_ts:
+        try:
+            iso_norm = raw_ts[:-1] + "+00:00" if raw_ts.endswith("Z") else raw_ts
+            dt = datetime.fromisoformat(iso_norm)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            ts_str = dt.astimezone().strftime("%Y-%m-%d %H:%M")
+        except ValueError:
+            ts_str = raw_ts
+    act = str(entry.get("action_type", "")).strip() or "unknown"
+    src = str(entry.get("trigger_source", "")).strip() or "system"
+    summary = _sanitize_activity_text(entry.get("summary", ""), max_len=240)
+    raw_ids = entry.get("target_ids")
+    ids = [int(x) for x in raw_ids if not isinstance(x, bool) and int(x) > 0] if isinstance(raw_ids, list) else []
+    if ids:
+        return f"{ts_str} | {act} | ids={ids} | {summary} [{src}]"
+    return f"{ts_str} | {act} | {summary} [{src}]"
 
 
 def _resolve_event_provenance(event: Event) -> str:
@@ -120,25 +177,38 @@ class ActionExecutionReport:
     added_count: int = 0
     deleted_count: int = 0
     updated_count: int = 0
+    restored_count: int = 0
     state_changes: int = 0
     errors: list[str] = field(default_factory=list)
     added_keys: set[tuple[str, str]] = field(default_factory=set)
 
     @property
     def succeeded_count(self) -> int:
-        return self.added_count + self.deleted_count + self.updated_count + self.state_changes
+        return (
+            self.added_count
+            + self.deleted_count
+            + self.updated_count
+            + self.restored_count
+            + self.state_changes
+        )
+
+
+def _forget_active_memory_record(memory: Any, mem_id: int) -> Any | None:
+    rec = memory.get_memory(mem_id)
+    if rec is None or rec.is_deleted or rec.valid_to is not None:
+        return None
+    if bool(memory.forget_memory(mem_id)):
+        return rec
+    return None
 
 
 def _forget_active_memory(memory: Any, mem_id: int) -> bool:
-    rec = memory.get_memory(mem_id)
-    if rec is None or rec.is_deleted or rec.valid_to is not None:
-        return False
-    return bool(memory.forget_memory(mem_id))
+    return _forget_active_memory_record(memory, mem_id) is not None
 
 
-def _soft_clear_category(memory: Any, category: str) -> int:
+def _soft_clear_category_ids(memory: Any, category: str) -> list[int]:
     cat_filter = None if category == "all" else [category]
-    deleted = 0
+    deleted_ids: list[int] = []
     while True:
         rows = memory.list_memories(
             categories=cat_filter,
@@ -151,11 +221,21 @@ def _soft_clear_category(memory: Any, category: str) -> int:
         batch_deleted = 0
         for row in rows:
             if memory.forget_memory(row.id):
+                deleted_ids.append(int(row.id))
                 batch_deleted += 1
-        deleted += batch_deleted
         if batch_deleted == 0:
             break
-    return deleted
+    return deleted_ids
+
+
+def _soft_clear_category(memory: Any, category: str) -> int:
+    return len(_soft_clear_category_ids(memory, category))
+
+
+def _restore_memory_record(memory: Any, mem_id: int) -> Any | None:
+    if not bool(memory.restore_memory(mem_id)):
+        return None
+    return memory.get_memory(mem_id)
 
 
 def _claims_unbacked_mutation(bubble: str) -> bool:
@@ -371,6 +451,31 @@ class BrainChatRule:
         state = self._ctx.state
         return state if isinstance(state, CompanionState) else None
 
+    async def _log_activity(
+        self,
+        memory: Any,
+        action_type: str,
+        summary: str,
+        *,
+        target_ids: list[int] | None = None,
+        trigger_source: str = "user_chat",
+    ) -> None:
+        if memory is None or not hasattr(memory, "log_activity"):
+            return
+        clean_summary = _sanitize_activity_text(summary, max_len=240)
+        if not clean_summary:
+            return
+        try:
+            await asyncio.to_thread(
+                memory.log_activity,
+                action_type,
+                clean_summary,
+                target_ids=target_ids,
+                trigger_source=trigger_source,
+            )
+        except Exception:
+            logger.debug("Failed logging activity %s", action_type, exc_info=True)
+
     def _emit_reply_intent(
         self,
         *,
@@ -479,6 +584,12 @@ class BrainChatRule:
                         priority=Priority.HIGH,
                     )
                 )
+                await self._log_activity(
+                    self._ctx.memory,
+                    "snark_lock",
+                    "Disabled snark lock (normal mode)",
+                    trigger_source="user_chat",
+                )
                 self._emit_reply_intent(
                     text="Snark lock off. Fair warning.",
                     pose="side_eye",
@@ -501,6 +612,12 @@ class BrainChatRule:
                         priority=Priority.HIGH,
                     )
                 )
+                await self._log_activity(
+                    self._ctx.memory,
+                    "contract_set",
+                    f"Set focus contract: {_sanitize_activity_text(goal, max_len=140)}",
+                    trigger_source="user_chat",
+                )
                 self._emit_reply_intent(
                     text=f"Locked in: {goal}.",
                     pose="grounded" if snark_locked_now else "copilot",
@@ -518,6 +635,12 @@ class BrainChatRule:
                             priority=Priority.HIGH,
                         )
                     )
+                    await self._log_activity(
+                        self._ctx.memory,
+                        "contract_complete",
+                        f"Completed focus contract: {_sanitize_activity_text(goal, max_len=140)}",
+                        trigger_source="user_chat",
+                    )
                     self._emit_reply_intent(
                         text=f"Session wrapped: {goal}.",
                         pose="grounded" if snark_locked_now else "hype",
@@ -532,11 +655,8 @@ class BrainChatRule:
                 )
 
             if classified.kind == "focus_cancel":
-                goal = (
-                    state.active_contract.goal
-                    if (state is not None and state.active_contract is not None)
-                    else ""
-                )
+                has_active_contract = state is not None and state.active_contract is not None
+                goal = state.active_contract.goal if has_active_contract else ""
                 self._ctx.bus.emit_nowait(
                     Event(
                         topic="state.contract.cleared",
@@ -545,6 +665,13 @@ class BrainChatRule:
                         priority=Priority.HIGH,
                     )
                 )
+                if has_active_contract:
+                    await self._log_activity(
+                        self._ctx.memory,
+                        "contract_cancel",
+                        f"Cancelled focus contract: {_sanitize_activity_text(goal, max_len=140)}",
+                        trigger_source="user_chat",
+                    )
                 self._emit_reply_intent(
                     text="Focus contract cleared.",
                     pose="grounded" if snark_locked_now else "chill",
@@ -562,6 +689,12 @@ class BrainChatRule:
                         priority=Priority.HIGH,
                     )
                 )
+                await self._log_activity(
+                    self._ctx.memory,
+                    "privacy_mode",
+                    "Enabled privacy mode (local Ollama only)",
+                    trigger_source="user_chat",
+                )
                 self._emit_reply_intent(
                     text="Privacy mode on (local Ollama only).",
                     pose="grounded" if snark_locked_now else "chill",
@@ -578,6 +711,12 @@ class BrainChatRule:
                         source="brain_chat",
                         priority=Priority.HIGH,
                     )
+                )
+                await self._log_activity(
+                    self._ctx.memory,
+                    "privacy_mode",
+                    "Disabled privacy mode (cloud enabled)",
+                    trigger_source="user_chat",
                 )
                 self._emit_reply_intent(
                     text="Privacy mode off (cloud enabled).",
@@ -600,7 +739,7 @@ class BrainChatRule:
                     )
                     return
                 try:
-                    await asyncio.to_thread(
+                    rec = await asyncio.to_thread(
                         self._ctx.memory.add_memory,
                         category="preferences",
                         content=fact,
@@ -614,6 +753,13 @@ class BrainChatRule:
                         pose="grounded" if snark_locked_now else "chill",
                     )
                     return
+                await self._log_activity(
+                    self._ctx.memory,
+                    "memory_add",
+                    f"Saved preferences memory #{rec.id}: {_sanitize_activity_text(fact, max_len=140)}",
+                    target_ids=[int(rec.id)],
+                    trigger_source="user_chat",
+                )
                 self._emit_reply_intent(
                     text=f"Noted: {fact}",
                     pose="grounded" if snark_locked_now else "chill",
@@ -630,6 +776,12 @@ class BrainChatRule:
                         source="brain_chat",
                         priority=Priority.HIGH,
                     )
+                )
+                await self._log_activity(
+                    self._ctx.memory,
+                    "snark_lock",
+                    "Enabled snark lock (0% snark grounded mode)",
+                    trigger_source="user_chat",
                 )
 
         mode = classified.mode
@@ -699,19 +851,35 @@ class BrainChatRule:
                 else:
                     report.added_count += 1
                     report.added_keys.add((rec.category, rec.content.strip().lower()))
+                    short_content = _sanitize_activity_text(rec.content, max_len=140)
+                    await self._log_activity(
+                        ctx.memory,
+                        "memory_add",
+                        f"Added {rec.category} memory #{rec.id}: {short_content}",
+                        target_ids=[int(rec.id)],
+                        trigger_source="user_chat",
+                    )
             elif action_type == "memory_forget":
                 if ctx.memory is None:
                     report.errors.append("Memory store is unavailable.")
                     continue
                 mem_id = int(action["id"])
                 try:
-                    deleted = await asyncio.to_thread(_forget_active_memory, ctx.memory, mem_id)
+                    forgotten = await asyncio.to_thread(_forget_active_memory_record, ctx.memory, mem_id)
                 except Exception:
                     logger.warning("Failed executing memory_forget action id=%s", mem_id, exc_info=True)
                     report.errors.append(f"Failed to forget memory id {mem_id}.")
                 else:
-                    if deleted:
+                    if forgotten is not None:
                         report.deleted_count += 1
+                        short_content = _sanitize_activity_text(forgotten.content, max_len=140)
+                        await self._log_activity(
+                            ctx.memory,
+                            "memory_forget",
+                            f"Forgot {forgotten.category} memory #{mem_id}: {short_content}",
+                            target_ids=[mem_id],
+                            trigger_source="user_chat",
+                        )
                     else:
                         report.errors.append(f"No active memory found with id {mem_id}.")
             elif action_type == "memory_clear_category":
@@ -720,13 +888,21 @@ class BrainChatRule:
                     continue
                 category = str(action["category"])
                 try:
-                    cleared = await asyncio.to_thread(_soft_clear_category, ctx.memory, category)
+                    cleared_ids = await asyncio.to_thread(_soft_clear_category_ids, ctx.memory, category)
                 except Exception:
                     logger.warning("Failed executing memory_clear_category=%s", category, exc_info=True)
                     report.errors.append(f"Failed to clear {category}.")
                 else:
-                    if cleared > 0:
-                        report.deleted_count += cleared
+                    if cleared_ids:
+                        report.deleted_count += len(cleared_ids)
+                        cat_label = "memories" if category == "all" else f"{category} memories"
+                        await self._log_activity(
+                            ctx.memory,
+                            "memory_clear_category",
+                            f"Cleared {len(cleared_ids)} {cat_label}",
+                            target_ids=cleared_ids,
+                            trigger_source="user_chat",
+                        )
                     elif category == "all":
                         report.errors.append("No active memories found to clear.")
                     else:
@@ -754,12 +930,44 @@ class BrainChatRule:
                 else:
                     report.updated_count += 1
                     report.added_keys.add((rec.category, rec.content.strip().lower()))
+                    short_content = _sanitize_activity_text(rec.content, max_len=130)
+                    await self._log_activity(
+                        ctx.memory,
+                        "memory_supersede",
+                        f"Updated {rec.category} memory #{mem_id} -> #{rec.id}: {short_content}",
+                        target_ids=[mem_id, int(rec.id)],
+                        trigger_source="user_chat",
+                    )
+            elif action_type == "memory_restore":
+                if ctx.memory is None:
+                    report.errors.append("Memory store is unavailable.")
+                    continue
+                mem_id = int(action["id"])
+                try:
+                    restored = await asyncio.to_thread(_restore_memory_record, ctx.memory, mem_id)
+                except Exception:
+                    logger.warning("Failed executing memory_restore id=%s", mem_id, exc_info=True)
+                    report.errors.append(f"Failed to restore memory id {mem_id}.")
+                else:
+                    if restored is not None:
+                        report.restored_count += 1
+                        short_content = _sanitize_activity_text(restored.content, max_len=140)
+                        await self._log_activity(
+                            ctx.memory,
+                            "memory_restore",
+                            f"Restored {restored.category} memory #{mem_id}: {short_content}",
+                            target_ids=[mem_id],
+                            trigger_source="user_chat",
+                        )
+                    else:
+                        report.errors.append(f"No restorable deleted memory found with id {mem_id}.")
             elif action_type == "contract_set":
+                goal_text = str(action["goal"])
                 ctx.bus.emit_nowait(
                     Event(
                         topic="state.contract.set",
                         payload={
-                            "goal": str(action["goal"]),
+                            "goal": goal_text,
                             "keywords": list(action.get("keywords", ())),
                             "processes": list(action.get("processes", ())),
                         },
@@ -768,32 +976,52 @@ class BrainChatRule:
                     )
                 )
                 report.state_changes += 1
+                await self._log_activity(
+                    ctx.memory,
+                    "contract_set",
+                    f"Set focus contract: {_sanitize_activity_text(goal_text, max_len=140)}",
+                    trigger_source="user_chat",
+                )
             elif action_type == "contract_complete":
                 if state is None or state.active_contract is None:
                     report.errors.append("No active focus contract to complete.")
                     continue
+                goal_text = state.active_contract.goal
                 ctx.bus.emit_nowait(
                     Event(
                         topic="state.contract.cleared",
-                        payload={"completed": True, "goal": state.active_contract.goal},
+                        payload={"completed": True, "goal": goal_text},
                         source="brain_chat",
                         priority=Priority.HIGH,
                     )
                 )
                 report.state_changes += 1
+                await self._log_activity(
+                    ctx.memory,
+                    "contract_complete",
+                    f"Completed focus contract: {_sanitize_activity_text(goal_text, max_len=140)}",
+                    trigger_source="user_chat",
+                )
             elif action_type == "contract_cancel":
                 if state is None or state.active_contract is None:
                     report.errors.append("No active focus contract to cancel.")
                     continue
+                goal_text = state.active_contract.goal
                 ctx.bus.emit_nowait(
                     Event(
                         topic="state.contract.cleared",
-                        payload={"completed": False, "goal": state.active_contract.goal},
+                        payload={"completed": False, "goal": goal_text},
                         source="brain_chat",
                         priority=Priority.HIGH,
                     )
                 )
                 report.state_changes += 1
+                await self._log_activity(
+                    ctx.memory,
+                    "contract_cancel",
+                    f"Cancelled focus contract: {_sanitize_activity_text(goal_text, max_len=140)}",
+                    trigger_source="user_chat",
+                )
             elif action_type == "snark_lock_set":
                 locked = bool(action["locked"])
                 if state is not None:
@@ -818,6 +1046,12 @@ class BrainChatRule:
                         )
                     )
                 report.state_changes += 1
+                await self._log_activity(
+                    ctx.memory,
+                    "snark_lock",
+                    "Enabled snark lock (0% snark mode)" if locked else "Disabled snark lock (normal mode)",
+                    trigger_source="user_chat",
+                )
             elif action_type == "privacy_mode_set":
                 enabled = bool(action["enabled"])
                 if ctx.brain is not None:
@@ -833,6 +1067,12 @@ class BrainChatRule:
                     )
                 )
                 report.state_changes += 1
+                await self._log_activity(
+                    ctx.memory,
+                    "privacy_mode",
+                    "Enabled privacy mode (local Ollama only)" if enabled else "Disabled privacy mode (cloud enabled)",
+                    trigger_source="user_chat",
+                )
         return report
 
     async def _run_brain_turn(
@@ -891,10 +1131,12 @@ class BrainChatRule:
                 return
 
             is_mgmt_turn = bool(allow_actions and is_memory_management_intent(clean_text))
+            is_activity_turn = bool(allow_actions and is_activity_log_intent(clean_text))
             rolling_summary = ""
             familiarity_summary = ""
             retrieved_memories: tuple[str, ...] = ()
             active_memory_inventory: tuple[str, ...] | None = None
+            activity_log: tuple[str, ...] | None = None
             if ctx.memory is not None:
                 try:
                     summary_obj = await asyncio.to_thread(ctx.memory.get_rolling_summary, 7)
@@ -919,6 +1161,13 @@ class BrainChatRule:
                             f"id={mid} [{cat}] {' '.join(content.split())}"
                             for mid, cat, content in compact_rows
                         )
+                    if is_activity_turn and hasattr(ctx.memory, "get_activity_log"):
+                        activity_rows = await asyncio.to_thread(
+                            ctx.memory.get_activity_log,
+                            since_hours=72,
+                            limit=20,
+                        )
+                        activity_log = tuple(_format_activity_entry(r) for r in activity_rows)
                 except Exception:
                     logger.warning("On-demand memory retrieval failed", exc_info=True)
 
@@ -945,6 +1194,7 @@ class BrainChatRule:
                 active_memory_inventory=active_memory_inventory,
                 actions_allowed=allow_actions,
                 familiarity_summary=familiarity_summary,
+                activity_log=activity_log,
             )
 
             resp = await brain.respond(
@@ -988,7 +1238,7 @@ class BrainChatRule:
                         final_bubble = f"{resp.bubble} (Note: {err_text})"
                     brain.replace_last_assistant_reply(final_bubble)
                 elif (
-                    is_mgmt_turn
+                    (is_mgmt_turn or is_activity_turn)
                     and report.attempted == 0
                     and resp.memory_candidate is None
                     and _claims_unbacked_mutation(resp.bubble)
@@ -1006,7 +1256,7 @@ class BrainChatRule:
                 cand_content = str(resp.memory_candidate["content"]).strip()
                 if (cand_cat, cand_content.lower()) not in added_keys:
                     try:
-                        await asyncio.to_thread(
+                        cand_rec = await asyncio.to_thread(
                             ctx.memory.add_memory,
                             category=cand_cat,
                             content=cand_content,
@@ -1015,6 +1265,43 @@ class BrainChatRule:
                         )
                     except Exception:
                         logger.warning("Failed persisting inferred memory candidate", exc_info=True)
+                    else:
+                        short_cand = _sanitize_activity_text(cand_rec.content, max_len=140)
+                        await self._log_activity(
+                            ctx.memory,
+                            "memory_add",
+                            f"Inferred and saved {cand_rec.category} memory #{cand_rec.id}: {short_cand}",
+                            target_ids=[int(cand_rec.id)],
+                            trigger_source="user_chat",
+                        )
+
+            if (
+                ctx.memory is not None
+                and allow_actions
+                and provenance == "user_explicit"
+                and resp.provider != "local_fallback"
+                and (resp.used_vision or mode == "tutor")
+            ):
+                req_snip = _sanitize_activity_text(clean_text, max_len=90)
+                reply_snip = _sanitize_activity_text(final_bubble, max_len=90)
+                if resp.used_vision:
+                    help_type = "vision_help"
+                    help_prefix = "Vision help"
+                else:
+                    help_type = "tutor_help"
+                    help_prefix = "Tutor help"
+                if req_snip and reply_snip:
+                    help_summary = f"{help_prefix}: {req_snip} — {reply_snip}"
+                elif req_snip:
+                    help_summary = f"{help_prefix}: {req_snip}"
+                else:
+                    help_summary = f"{help_prefix}: {reply_snip}"
+                await self._log_activity(
+                    ctx.memory,
+                    help_type,
+                    _sanitize_activity_text(help_summary, max_len=200),
+                    trigger_source="user_chat",
+                )
 
             state_final = self._state()
             locked_after = bool(

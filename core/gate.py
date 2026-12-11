@@ -996,6 +996,20 @@ class InterruptionGate:
                     priority=Priority.NORMAL,
                 )
             )
+            if self.memory is not None and hasattr(self.memory, "log_activity"):
+                quip_snippet = " ".join(str(resp.bubble).split())
+                if len(quip_snippet) > 140:
+                    quip_snippet = quip_snippet[:137].rstrip() + "..."
+                summary = f"Autonomous quip [{category}]: {quip_snippet}"
+                try:
+                    await asyncio.to_thread(
+                        self.memory.log_activity,
+                        "autonomous_quip",
+                        summary,
+                        trigger_source="proactive_rule",
+                    )
+                except Exception:
+                    logger.debug("Failed logging autonomous_quip activity", exc_info=True)
             return
 
         self.stats["autonomous_local_fallbacks"] += 1

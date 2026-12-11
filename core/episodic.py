@@ -190,7 +190,7 @@ class EpisodicEngine:
         *,
         today_str: str,
         now_wall: float,
-    ) -> tuple[list[str], list[str], str]:
+    ) -> tuple[list[str], list[str], list[str], str]:
         session_lines: list[str] = []
         for sess in self._today_focus_sessions(memory, today_str=today_str, now_wall=now_wall):
             start_ts = float(sess.started_at)
@@ -219,13 +219,26 @@ class EpisodicEngine:
             if len(memory_lines) >= 8:
                 break
 
+        activity_lines: list[str] = []
+        if hasattr(memory, "get_activity_log"):
+            try:
+                for row in memory.get_activity_log(since_hours=24, limit=12, now=now_wall):
+                    act_type = _clean_text(row.get("action_type", ""), max_len=40) or "activity"
+                    summary = _clean_text(row.get("summary", ""), max_len=160)
+                    if summary:
+                        activity_lines.append(f"[{act_type}] {summary}")
+                    if len(activity_lines) >= 10:
+                        break
+            except Exception:
+                logger.debug("Failed gathering 24h activity log for episodic digest", exc_info=True)
+
         fam_line = ""
         try:
             fam_line = memory.get_companion_stats().to_context_line()
         except Exception:
             fam_line = ""
 
-        return session_lines, memory_lines, fam_line
+        return session_lines, memory_lines, activity_lines, fam_line
 
     async def maybe_generate_daily_digest(
         self,
@@ -263,22 +276,23 @@ class EpisodicEngine:
                 return None
 
             now_wall = float(self._wall_clock())
-            session_lines, memory_lines, fam_line = await asyncio.to_thread(
+            session_lines, memory_lines, activity_lines, fam_line = await asyncio.to_thread(
                 self._gather_trusted_digest_inputs,
                 memory,
                 today_str=today_str,
                 now_wall=now_wall,
             )
             chat_lines = list(self._trusted_chats_today)[-8:]
-            if not session_lines and not memory_lines and not chat_lines:
+            if not session_lines and not memory_lines and not chat_lines and not activity_lines:
                 return None
 
             prompt = (
                 f"End-of-day episodic summary for {today_str}.\n"
                 f"Trusted focus sessions: {json.dumps(session_lines, ensure_ascii=True)}\n"
                 f"Trusted session/goal notes: {json.dumps(memory_lines, ensure_ascii=True)}\n"
+                f"Trusted assistant activity (last 24h): {json.dumps(activity_lines, ensure_ascii=True)}\n"
                 f"Trusted user chats: {json.dumps(chat_lines, ensure_ascii=True)}\n"
-                "Distill today's main task, win, or unfinished thread into 1 concise plain-English "
+                "Distill today's main task, debugging/tutoring help, win, or unfinished thread into 1 concise plain-English "
                 "episodic note (<= 180 chars) inside \"bubble\" so tomorrow morning you can ask a brief, "
                 "casual roommate follow-up. Set \"memory_candidate\": null and \"actions\": []."
             )

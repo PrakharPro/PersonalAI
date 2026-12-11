@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -54,6 +54,116 @@ _HARD_PROTECTED_CATEGORIES: frozenset[str] = frozenset({"preferences", "goals", 
 _VALID_FOCUS_STATUSES: frozenset[str] = frozenset({"completed", "cancelled"})
 _SQLITE_VEC_MAX_K = 4096
 _WORD_RE = re.compile(r"\w+", flags=re.UNICODE)
+
+ACTIVITY_ACTION_TYPES: tuple[str, ...] = (
+    "memory_add",
+    "memory_forget",
+    "memory_clear_category",
+    "memory_supersede",
+    "memory_restore",
+    "contract_set",
+    "contract_complete",
+    "contract_cancel",
+    "tutor_help",
+    "vision_help",
+    "quiz_asked",
+    "snark_lock",
+    "privacy_mode",
+    "autonomous_quip",
+)
+ACTIVITY_TRIGGER_SOURCES: tuple[str, ...] = (
+    "user_chat",
+    "study_copilot",
+    "proactive_rule",
+    "system",
+)
+DEFAULT_ACTIVITY_LOG_MAX_ROWS: int = 500
+_ACTIVITY_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _to_utc_datetime(
+    value: float | int | datetime | str | None,
+    clock: Callable[[], float],
+) -> datetime:
+    if value is None:
+        return datetime.fromtimestamp(float(clock()), tz=timezone.utc)
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid timestamp value: {value!r}")
+    if isinstance(value, (int, float)):
+        val = float(value)
+        if not math.isfinite(val):
+            raise ValueError(f"Timestamp must be finite, got {value!r}")
+        return datetime.fromtimestamp(val, tz=timezone.utc)
+    if isinstance(value, datetime):
+        return datetime.fromtimestamp(value.timestamp(), tz=timezone.utc)
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise ValueError("Timestamp string must not be empty.")
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        parsed = datetime.fromisoformat(raw)
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    raise ValueError(f"Unsupported timestamp value: {value!r}")
+
+
+def _format_utc_iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _normalize_activity_summary(summary: str, *, max_len: int = 240) -> str:
+    cleaned = " ".join(_ACTIVITY_CTRL_RE.sub(" ", str(summary or "")).split())
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 3].rstrip() + "..."
+    return cleaned
+
+
+def _normalize_target_ids(target_ids: Sequence[int] | Iterable[int] | None) -> list[int] | None:
+    if target_ids is None:
+        return None
+    if isinstance(target_ids, (str, bytes, Mapping)):
+        raise ValueError(f"target_ids must be a sequence of positive integers, got {target_ids!r}")
+    seen: set[int] = set()
+    normalized: list[int] = []
+    for raw_id in target_ids:
+        if isinstance(raw_id, bool):
+            raise ValueError(f"target_ids must contain positive integers, got {raw_id!r}")
+        try:
+            int_id = int(raw_id)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"target_ids must contain positive integers, got {raw_id!r}") from exc
+        if int_id <= 0:
+            raise ValueError(f"target_ids must contain positive integers, got {raw_id!r}")
+        if int_id not in seen:
+            seen.add(int_id)
+            normalized.append(int_id)
+    return normalized or None
+
+
+def _row_to_activity_dict(row: sqlite3.Row) -> dict[str, Any]:
+    raw_targets = row["target_ids"]
+    parsed_ids: list[int] = []
+    if raw_targets:
+        try:
+            loaded = json.loads(str(raw_targets))
+            if isinstance(loaded, list):
+                parsed_ids = [
+                    int(item)
+                    for item in loaded
+                    if not isinstance(item, bool) and int(item) > 0
+                ]
+        except (json.JSONDecodeError, TypeError, ValueError):
+            parsed_ids = []
+    return {
+        "id": int(row["id"]),
+        "created_at": str(row["created_at"]),
+        "action_type": str(row["action_type"]),
+        "summary": str(row["summary"]),
+        "target_ids": parsed_ids,
+        "trigger_source": str(row["trigger_source"]),
+    }
 
 
 def compute_familiarity_tier(days_active: int) -> str:
@@ -458,6 +568,10 @@ class MemoryStore:
         self._max_vec_distance = _validate_max_vec_distance(
             cfg.get("max_vec_distance", DEFAULT_MAX_VEC_DISTANCE)
         )
+        raw_max_rows = cfg.get("activity_log_max_rows", DEFAULT_ACTIVITY_LOG_MAX_ROWS)
+        if isinstance(raw_max_rows, bool):
+            raise ValueError(f"activity_log_max_rows must be a positive integer, got {raw_max_rows!r}")
+        self._activity_log_max_rows = max(1, int(raw_max_rows))
 
         raw_blocked = cfg.get("untrusted_blocked_categories", DEFAULT_UNTRUSTED_BLOCKED_CATEGORIES)
         if isinstance(raw_blocked, str):
@@ -488,6 +602,10 @@ class MemoryStore:
     @property
     def max_vec_distance(self) -> float:
         return self._max_vec_distance
+
+    @property
+    def activity_log_max_rows(self) -> int:
+        return self._activity_log_max_rows
 
     def _is_untrusted_blocked(self, category: str) -> bool:
         return (
@@ -606,6 +724,32 @@ class MemoryStore:
                 """
                 CREATE INDEX IF NOT EXISTS idx_focus_sessions_status_ended
                     ON focus_sessions(status, ended_at DESC)
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS assistant_activity_log (
+                    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at     TEXT NOT NULL,
+                    action_type    TEXT NOT NULL CHECK (action_type IN (
+                        'memory_add', 'memory_forget', 'memory_clear_category',
+                        'memory_supersede', 'memory_restore',
+                        'contract_set', 'contract_complete', 'contract_cancel',
+                        'tutor_help', 'vision_help', 'quiz_asked',
+                        'snark_lock', 'privacy_mode', 'autonomous_quip'
+                    )),
+                    summary        TEXT NOT NULL,
+                    target_ids     TEXT NULL,
+                    trigger_source TEXT NOT NULL CHECK (trigger_source IN (
+                        'user_chat', 'study_copilot', 'proactive_rule', 'system'
+                    ))
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_activity_log_created
+                    ON assistant_activity_log(created_at DESC)
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_activity_log_action_type
+                    ON assistant_activity_log(action_type, created_at DESC)
                 """,
                 """
                 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
@@ -969,6 +1113,153 @@ class MemoryStore:
                 (ts, int(memory_id)),
             )
             return cur.rowcount > 0
+
+    def restore_memory(self, memory_id: int) -> bool:
+        mid = int(memory_id)
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute(
+                "SELECT id, category, content, is_deleted, superseded_by FROM memories WHERE id = ?",
+                (mid,),
+            ).fetchone()
+        if row is None or int(row["is_deleted"]) != 1 or row["superseded_by"] is not None:
+            return False
+
+        cached_content = str(row["content"])
+        serialized_vec = sqlite_vec.serialize_float32(self._embedder.embed(cached_content))
+
+        with self._write_tx() as conn:
+            cur_row = conn.execute(
+                "SELECT id, category, content, is_deleted, superseded_by FROM memories WHERE id = ?",
+                (mid,),
+            ).fetchone()
+            if cur_row is None or int(cur_row["is_deleted"]) != 1 or cur_row["superseded_by"] is not None:
+                return False
+
+            cur_content = str(cur_row["content"])
+            cur_category = str(cur_row["category"])
+            if cur_content != cached_content:
+                serialized_vec = sqlite_vec.serialize_float32(self._embedder.embed(cur_content))
+
+            # Updating content/category alongside is_deleted/valid_to fires memories_au to re-sync FTS5 cleanly.
+            cur = conn.execute(
+                """
+                UPDATE memories
+                SET is_deleted = 0, valid_to = NULL, content = ?, category = ?
+                WHERE id = ? AND is_deleted = 1 AND superseded_by IS NULL
+                """,
+                (cur_content, cur_category, mid),
+            )
+            if cur.rowcount <= 0:
+                return False
+            conn.execute("DELETE FROM vec_memories WHERE memory_id = ?", (mid,))
+            conn.execute(
+                "INSERT INTO vec_memories(memory_id, embedding) VALUES (?, ?)",
+                (mid, serialized_vec),
+            )
+            return True
+
+    def log_activity(
+        self,
+        action_type: str,
+        summary: str,
+        *,
+        target_ids: Sequence[int] | None = None,
+        trigger_source: str = "user_chat",
+        now: float | int | datetime | str | None = None,
+    ) -> int:
+        act = str(action_type).strip().lower()
+        if act not in ACTIVITY_ACTION_TYPES:
+            raise ValueError(f"Unknown activity action_type: {action_type!r}")
+        src = str(trigger_source).strip().lower()
+        if src not in ACTIVITY_TRIGGER_SOURCES:
+            raise ValueError(f"Unknown activity trigger_source: {trigger_source!r}")
+        clean_summary = _normalize_activity_summary(summary, max_len=240)
+        if not clean_summary:
+            raise ValueError("Activity summary must not be empty.")
+
+        norm_ids = _normalize_target_ids(target_ids)
+        target_json = json.dumps(norm_ids, separators=(",", ":")) if norm_ids is not None else None
+        created_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO assistant_activity_log (
+                    created_at, action_type, summary, target_ids, trigger_source
+                )
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (created_iso, act, clean_summary, target_json, src),
+            )
+            row_id = int(cur.lastrowid)
+            conn.execute(
+                """
+                DELETE FROM assistant_activity_log
+                WHERE id NOT IN (
+                    SELECT id FROM assistant_activity_log
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?
+                )
+                """,
+                (self._activity_log_max_rows,),
+            )
+        return row_id
+
+    def get_activity_log(
+        self,
+        *,
+        since_hours: float | None = None,
+        days: float | int | None = None,
+        action_types: Sequence[str] | str | None = None,
+        limit: int = 20,
+        now: float | int | datetime | str | None = None,
+    ) -> list[dict[str, Any]]:
+        eff_limit = int(limit)
+        if eff_limit <= 0:
+            return []
+
+        if action_types is None:
+            act_list: list[str] | None = None
+        elif isinstance(action_types, str):
+            norm = action_types.strip().lower()
+            act_list = [norm] if norm else []
+        else:
+            act_list = [str(a).strip().lower() for a in action_types if str(a).strip()]
+        if act_list == []:
+            return []
+
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        cutoffs: list[datetime] = []
+        if since_hours is not None or days is not None:
+            now_utc = _to_utc_datetime(now, self._clock)
+            if since_hours is not None:
+                cutoffs.append(now_utc - timedelta(hours=max(0.0, float(since_hours))))
+            if days is not None:
+                cutoffs.append(now_utc - timedelta(days=max(0.0, float(days))))
+        if cutoffs:
+            clauses.append("created_at >= ?")
+            params.append(_format_utc_iso(max(cutoffs)))
+
+        if act_list is not None:
+            placeholders = ",".join("?" for _ in act_list)
+            clauses.append(f"action_type IN ({placeholders})")
+            params.extend(act_list)
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = (
+            f"SELECT id, created_at, action_type, summary, target_ids, trigger_source "
+            f"FROM assistant_activity_log {where_sql} "
+            "ORDER BY created_at DESC, id DESC LIMIT ?"
+        )
+        params.append(eff_limit)
+
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(sql, params).fetchall()
+        return [_row_to_activity_dict(r) for r in rows]
 
     def list_pending_followups(self, *, limit: int = 10) -> list[MemoryRecord]:
         if int(limit) <= 0:

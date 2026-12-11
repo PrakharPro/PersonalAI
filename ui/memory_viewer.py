@@ -3,7 +3,8 @@ from __future__ import annotations
 import argparse
 import sys
 import tomllib
-from datetime import datetime
+from collections.abc import Mapping
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSpinBox,
+    QStackedWidget,
     QTabBar,
     QTableWidget,
     QTableWidgetItem,
@@ -39,6 +41,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.memory import (
+    ACTIVITY_ACTION_TYPES,
     MEMORY_CATEGORIES,
     MemoryRecord,
     MemoryStore,
@@ -68,6 +71,25 @@ _PROVENANCE_COLORS: dict[str, tuple[str, str]] = {
     "system_observed": ("#5FA5E1", "#1A2B3D"),
     "assistant_inferred": ("#D7A85A", "#362B1A"),
     "external_untrusted": ("#D76E5F", "#3B1E1B"),
+}
+
+ACTIVITY_LOG_TAB_KEY = "__activity_log__"
+_RESTORABLE_ACTION_TYPES: frozenset[str] = frozenset({"memory_forget", "memory_clear_category"})
+_ACTION_TYPE_COLORS: dict[str, tuple[str, str]] = {
+    "memory_add": ("#69C391", "#1B3326"),
+    "memory_forget": ("#D76E5F", "#3B1E1B"),
+    "memory_clear_category": ("#E08A79", "#3B1E1B"),
+    "memory_supersede": ("#D7A85A", "#362B1A"),
+    "memory_restore": ("#6CD4B5", "#19332D"),
+    "contract_set": ("#5FA5E1", "#1A2B3D"),
+    "contract_complete": ("#69C391", "#1B3326"),
+    "contract_cancel": ("#C78D75", "#35241E"),
+    "tutor_help": ("#83B8F2", "#1A2B3D"),
+    "vision_help": ("#A495EE", "#26213F"),
+    "quiz_asked": ("#6BC6D6", "#183036"),
+    "snark_lock": ("#D7A85A", "#362B1A"),
+    "privacy_mode": ("#A9B4C4", "#252932"),
+    "autonomous_quip": ("#C39BD3", "#2D2136"),
 }
 
 _DARK_SLATE_STYLESHEET = """
@@ -191,6 +213,20 @@ def _format_timestamp(ts: float) -> str:
         return "—"
 
 
+def _format_iso_timestamp(iso_str: str) -> str:
+    raw = str(iso_str or "").strip()
+    if not raw:
+        return "—"
+    try:
+        norm = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        dt = datetime.fromisoformat(norm)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone().strftime("%Y-%m-%d %H:%M")
+    except (OSError, OverflowError, ValueError):
+        return "—"
+
+
 def _format_rolling_summary(summary: RollingSummary) -> str:
     sessions = int(summary.completed_sessions)
     sess_word = "session" if sessions == 1 else "sessions"
@@ -299,6 +335,7 @@ class MemoryViewerWindow(QMainWindow):
         self._owns_store = bool(owns_store)
         self._store_closed = False
         self._row_records: list[MemoryRecord] = []
+        self._activity_rows: list[dict[str, Any]] = []
 
         self.setWindowTitle("Desktop Friend — Memory Viewer")
         self.resize(920, 600)
@@ -331,34 +368,45 @@ class MemoryViewerWindow(QMainWindow):
         banner_layout.addWidget(self.refresh_button)
         root.addWidget(banner)
 
-        # 2. Category Filter Tabs
+        # 2. Category + Activity Log Tabs
         self.category_tabs = QTabBar(self)
         self.category_tabs.setExpanding(False)
         for label, cat_key in CATEGORY_TABS:
             idx = self.category_tabs.addTab(label)
             self.category_tabs.setTabData(idx, cat_key)
+        act_idx = self.category_tabs.addTab("Activity Log")
+        self.category_tabs.setTabData(act_idx, ACTIVITY_LOG_TAB_KEY)
         self.category_tabs.currentChanged.connect(self._on_tab_changed)
         root.addWidget(self.category_tabs)
+
+        self._view_stack = QStackedWidget(self)
+        root.addWidget(self._view_stack, 1)
+
+        # Page 0: Memories View
+        self._memories_page = QWidget(self._view_stack)
+        mem_layout = QVBoxLayout(self._memories_page)
+        mem_layout.setContentsMargins(0, 0, 0, 0)
+        mem_layout.setSpacing(10)
 
         # 3. Live Hybrid Search + Superseded History Toggle
         search_row = QHBoxLayout()
         search_row.setSpacing(8)
 
-        self.search_input = QLineEdit(self)
+        self.search_input = QLineEdit(self._memories_page)
         self.search_input.setPlaceholderText("Search memories (hybrid FTS5 + semantic vector)...")
         self.search_input.setClearButtonEnabled(True)
         self.search_input.textChanged.connect(self._on_search_text_changed)
         self.search_input.returnPressed.connect(self._on_search_submitted)
         search_row.addWidget(self.search_input, 1)
 
-        self.search_button = QPushButton("Search", self)
+        self.search_button = QPushButton("Search", self._memories_page)
         self.search_button.clicked.connect(self._on_search_submitted)
         search_row.addWidget(self.search_button)
 
-        self.history_checkbox = QCheckBox("Show Superseded History", self)
+        self.history_checkbox = QCheckBox("Show Superseded History", self._memories_page)
         self.history_checkbox.toggled.connect(self._on_history_toggled)
         search_row.addWidget(self.history_checkbox)
-        root.addLayout(search_row)
+        mem_layout.addLayout(search_row)
 
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
@@ -366,7 +414,7 @@ class MemoryViewerWindow(QMainWindow):
         self._search_timer.timeout.connect(self.refresh)
 
         # 4. Plain-English Memory Table
-        self.memory_table = QTableWidget(0, 6, self)
+        self.memory_table = QTableWidget(0, 6, self._memories_page)
         self.memory_table.setHorizontalHeaderLabels(
             ["Content", "Category", "Provenance", "Importance", "Timestamp", "Status"]
         )
@@ -384,52 +432,136 @@ class MemoryViewerWindow(QMainWindow):
 
         self.memory_table.itemSelectionChanged.connect(self._update_action_buttons)
         self.memory_table.itemDoubleClicked.connect(self._on_row_double_clicked)
-        root.addWidget(self.memory_table, 1)
+        mem_layout.addWidget(self.memory_table, 1)
 
         # 5. CRUD Action Bar
         actions_row = QHBoxLayout()
         actions_row.setSpacing(8)
 
-        self.add_button = QPushButton("Add Memory", self)
+        self.add_button = QPushButton("Add Memory", self._memories_page)
         self.add_button.setObjectName("PrimaryButton")
         self.add_button.clicked.connect(self._on_add_clicked)
         actions_row.addWidget(self.add_button)
 
-        self.edit_button = QPushButton("Edit / Supersede", self)
+        self.edit_button = QPushButton("Edit / Supersede", self._memories_page)
         self.edit_button.clicked.connect(self._on_edit_clicked)
         actions_row.addWidget(self.edit_button)
 
-        self.forget_button = QPushButton("Forget", self)
+        self.forget_button = QPushButton("Forget", self._memories_page)
         self.forget_button.clicked.connect(self._on_forget_clicked)
         actions_row.addWidget(self.forget_button)
 
-        self.purge_button = QPushButton("Purge Permanently", self)
+        self.purge_button = QPushButton("Purge Permanently", self._memories_page)
         self.purge_button.setObjectName("DangerButton")
         self.purge_button.clicked.connect(self._on_purge_clicked)
         actions_row.addWidget(self.purge_button)
 
         actions_row.addStretch(1)
-        self.count_label = QLabel("0 memories", self)
+        self.count_label = QLabel("0 memories", self._memories_page)
         self.count_label.setObjectName("CountLabel")
         actions_row.addWidget(self.count_label)
-        root.addLayout(actions_row)
+        mem_layout.addLayout(actions_row)
+
+        self._view_stack.addWidget(self._memories_page)
+
+        # Page 1: Assistant Activity Log View
+        self._activity_page = QWidget(self._view_stack)
+        act_layout = QVBoxLayout(self._activity_page)
+        act_layout.setContentsMargins(0, 0, 0, 0)
+        act_layout.setSpacing(10)
+
+        act_filter_row = QHBoxLayout()
+        act_filter_row.setSpacing(8)
+        act_filter_row.addWidget(QLabel("Action:", self._activity_page))
+        self.activity_filter_combo = QComboBox(self._activity_page)
+        self.activity_filter_combo.addItem("All Actions", None)
+        for act_type in ACTIVITY_ACTION_TYPES:
+            self.activity_filter_combo.addItem(act_type, act_type)
+        self.activity_filter_combo.currentIndexChanged.connect(lambda _idx: self.refresh_activity_log())
+        act_filter_row.addWidget(self.activity_filter_combo)
+
+        act_filter_row.addWidget(QLabel("Window:", self._activity_page))
+        self.activity_window_combo = QComboBox(self._activity_page)
+        self.activity_window_combo.addItem("All Time", None)
+        self.activity_window_combo.addItem("Last 24h", 24)
+        self.activity_window_combo.addItem("Last 72h", 72)
+        self.activity_window_combo.addItem("Last 7 days", 168)
+        self.activity_window_combo.currentIndexChanged.connect(lambda _idx: self.refresh_activity_log())
+        act_filter_row.addWidget(self.activity_window_combo)
+        act_filter_row.addStretch(1)
+        act_layout.addLayout(act_filter_row)
+
+        self.activity_table = QTableWidget(0, 4, self._activity_page)
+        self.activity_table.setHorizontalHeaderLabels(
+            ["Timestamp", "Action", "Summary", "Source"]
+        )
+        self.activity_table.setAlternatingRowColors(True)
+        self.activity_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.activity_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.activity_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.activity_table.verticalHeader().setVisible(False)
+        self.activity_table.setWordWrap(True)
+
+        act_header = self.activity_table.horizontalHeader()
+        act_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        act_header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        act_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        act_header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+
+        self.activity_table.itemSelectionChanged.connect(self._update_activity_buttons)
+        act_layout.addWidget(self.activity_table, 1)
+
+        act_actions_row = QHBoxLayout()
+        act_actions_row.setSpacing(8)
+        self.restore_button = QPushButton("Restore Deleted Memory", self._activity_page)
+        self.restore_button.setObjectName("PrimaryButton")
+        self.restore_button.setEnabled(False)
+        self.restore_button.clicked.connect(self._on_restore_clicked)
+        act_actions_row.addWidget(self.restore_button)
+        act_actions_row.addStretch(1)
+        self.activity_count_label = QLabel("0 entries", self._activity_page)
+        self.activity_count_label.setObjectName("CountLabel")
+        act_actions_row.addWidget(self.activity_count_label)
+        act_layout.addLayout(act_actions_row)
+
+        self._view_stack.addWidget(self._activity_page)
 
         self.refresh()
 
     # ------------------------------------------------------------------
     # Filtering / Query State Helpers
     # ------------------------------------------------------------------
+    def is_activity_log_view(self) -> bool:
+        idx = self.category_tabs.currentIndex()
+        if idx < 0:
+            return False
+        return self.category_tabs.tabData(idx) == ACTIVITY_LOG_TAB_KEY
+
+    def show_activity_log(self) -> None:
+        for idx in range(self.category_tabs.count()):
+            if self.category_tabs.tabData(idx) == ACTIVITY_LOG_TAB_KEY:
+                if self.category_tabs.currentIndex() != idx:
+                    self.category_tabs.setCurrentIndex(idx)
+                else:
+                    self.refresh()
+                return
+
     def selected_category(self) -> str | None:
         idx = self.category_tabs.currentIndex()
         if idx < 0:
             return None
         data = self.category_tabs.tabData(idx)
-        return str(data) if data is not None else None
+        if data is None or data == ACTIVITY_LOG_TAB_KEY:
+            return None
+        return str(data)
 
     def set_category_filter(self, category: str | None) -> None:
         target = category.strip().lower() if isinstance(category, str) else None
         for idx in range(self.category_tabs.count()):
-            if self.category_tabs.tabData(idx) == target:
+            tab_data = self.category_tabs.tabData(idx)
+            if tab_data == ACTIVITY_LOG_TAB_KEY:
+                continue
+            if tab_data == target:
                 if self.category_tabs.currentIndex() != idx:
                     self.category_tabs.setCurrentIndex(idx)
                 else:
@@ -477,6 +609,7 @@ class MemoryViewerWindow(QMainWindow):
     # Refresh & Table Rendering
     # ------------------------------------------------------------------
     def refresh(self) -> list[MemoryRecord]:
+        self._view_stack.setCurrentIndex(1 if self.is_activity_log_view() else 0)
         prev_selected_id = self.selected_memory().id if self.selected_memory() is not None else None
 
         summary = self._store.get_rolling_summary(days=7)
@@ -508,7 +641,151 @@ class MemoryViewerWindow(QMainWindow):
         if prev_selected_id is not None:
             self.select_memory_by_id(prev_selected_id)
         self._update_action_buttons()
+        self.refresh_activity_log()
         return list(records)
+
+    def displayed_activities(self) -> list[dict[str, Any]]:
+        return list(self._activity_rows)
+
+    def selected_activity(self) -> dict[str, Any] | None:
+        row = self.activity_table.currentRow()
+        if 0 <= row < len(self._activity_rows):
+            return self._activity_rows[row]
+        return None
+
+    def select_activity_by_id(self, activity_id: int) -> bool:
+        for row, entry in enumerate(self._activity_rows):
+            if int(entry["id"]) == int(activity_id):
+                self.activity_table.selectRow(row)
+                self._update_activity_buttons()
+                return True
+        return False
+
+    def _entry_restorable_ids(self, entry: Mapping[str, Any] | None) -> list[int]:
+        if entry is None:
+            return []
+        if str(entry.get("action_type", "")) not in _RESTORABLE_ACTION_TYPES:
+            return []
+        raw_ids = entry.get("target_ids")
+        if not isinstance(raw_ids, list):
+            return []
+        restorable: list[int] = []
+        for raw_id in raw_ids:
+            if isinstance(raw_id, bool):
+                continue
+            try:
+                mid = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            if mid <= 0:
+                continue
+            rec = self._store.get_memory(mid)
+            if rec is not None and rec.is_deleted and rec.superseded_by is None:
+                restorable.append(mid)
+        return restorable
+
+    def _update_activity_buttons(self) -> None:
+        entry = self.selected_activity()
+        self.restore_button.setEnabled(bool(self._entry_restorable_ids(entry)))
+
+    def refresh_activity_log(self) -> list[dict[str, Any]]:
+        prev_selected_id = (
+            int(self.selected_activity()["id"])
+            if self.selected_activity() is not None
+            else None
+        )
+        act_filter = self.activity_filter_combo.currentData()
+        win_hours = self.activity_window_combo.currentData()
+        entries = self._store.get_activity_log(
+            since_hours=float(win_hours) if win_hours is not None else None,
+            action_types=[str(act_filter)] if act_filter else None,
+            limit=200,
+        )
+        self._populate_activity_table(entries)
+        if prev_selected_id is not None:
+            self.select_activity_by_id(prev_selected_id)
+        self._update_activity_buttons()
+        return list(entries)
+
+    def _populate_activity_table(self, entries: list[dict[str, Any]]) -> None:
+        self._activity_rows = list(entries)
+        self.activity_table.setRowCount(len(entries))
+
+        for row, entry in enumerate(entries):
+            raw_ts = str(entry.get("created_at", ""))
+            ts_item = QTableWidgetItem(_format_iso_timestamp(raw_ts))
+            ts_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            ts_item.setToolTip(raw_ts)
+            ts_item.setData(Qt.ItemDataRole.UserRole, int(entry["id"]))
+
+            action_type = str(entry.get("action_type", ""))
+            act_item = QTableWidgetItem(action_type)
+            act_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            fg_hex, bg_hex = _ACTION_TYPE_COLORS.get(action_type, ("#CBD3E1", "#252932"))
+            act_item.setForeground(QColor(fg_hex))
+            act_item.setBackground(QColor(bg_hex))
+
+            summary = str(entry.get("summary", ""))
+            target_ids = entry.get("target_ids") or []
+            sum_item = QTableWidgetItem(summary)
+            tooltip = f"{summary}\nAffected IDs: {target_ids}" if target_ids else summary
+            sum_item.setToolTip(tooltip)
+
+            source = str(entry.get("trigger_source", ""))
+            src_item = QTableWidgetItem(source)
+            src_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            for col, item in enumerate((ts_item, act_item, sum_item, src_item)):
+                self.activity_table.setItem(row, col, item)
+
+        self.activity_table.resizeRowsToContents()
+        count = len(entries)
+        self.activity_count_label.setText(f"{count} {'entry' if count == 1 else 'entries'}")
+
+    def restore_activity_entry(self, activity_id: int | None = None) -> list[int]:
+        entry: dict[str, Any] | None
+        if activity_id is None:
+            entry = self.selected_activity()
+        else:
+            entry = next(
+                (item for item in self._activity_rows if int(item["id"]) == int(activity_id)),
+                None,
+            )
+        restorable_ids = self._entry_restorable_ids(entry)
+        if not restorable_ids:
+            return []
+
+        restored_ids: list[int] = []
+        for mid in restorable_ids:
+            if self._store.restore_memory(mid):
+                restored_ids.append(mid)
+
+        if restored_ids:
+            if len(restored_ids) == 1:
+                rec = self._store.get_memory(restored_ids[0])
+                snippet = rec.content if rec is not None else ""
+                if len(snippet) > 120:
+                    snippet = snippet[:117].rstrip() + "..."
+                msg = f"Restored memory #{restored_ids[0]} from Activity Log: {snippet}".strip()
+            else:
+                msg = f"Restored {len(restored_ids)} memories from Activity Log"
+            self._store.log_activity(
+                "memory_restore",
+                msg,
+                target_ids=restored_ids,
+                trigger_source="system",
+            )
+            self.refresh()
+            self.memories_changed.emit()
+            self.status_message.emit(
+                f"Restored memory #{restored_ids[0]}"
+                if len(restored_ids) == 1
+                else f"Restored {len(restored_ids)} memories"
+            )
+        return restored_ids
+
+    def _on_restore_clicked(self) -> None:
+        self.restore_activity_entry()
 
     def _populate_table(self, records: list[MemoryRecord]) -> None:
         self._row_records = list(records)

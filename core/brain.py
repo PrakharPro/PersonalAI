@@ -42,6 +42,7 @@ VALID_ACTION_TYPES: Final[tuple[str, ...]] = (
     "memory_forget",
     "memory_clear_category",
     "memory_supersede",
+    "memory_restore",
     "contract_set",
     "contract_complete",
     "contract_cancel",
@@ -86,15 +87,18 @@ STATIC_SYSTEM_PROMPT: Final[str] = (
     "Set \"memory_candidate\" to null unless the user reveals a genuinely durable goal, habit, preference, or running joke.\n"
     "\"actions\" is optional (default []) and executed ONLY when actions_allowed=true in [DYNAMIC CONTEXT].\n"
     "Action Rules:\n"
-    "- NEVER claim you added, updated, forgot, cleared, or changed a memory, goal, focus contract, snark lock, or privacy mode "
+    "- NEVER claim you added, updated, forgot, cleared, restored, or changed a memory, goal, focus contract, snark lock, or privacy mode "
     "unless you emit the corresponding action object in \"actions\".\n"
     "- NEVER guess or invent memory IDs; only reference numeric IDs explicitly shown in [DYNAMIC CONTEXT] "
-    "(active_memory_inventory or retrieved_memories). If no matching active item is shown, say so honestly instead of claiming it was modified or deleted.\n"
+    "(active_memory_inventory, retrieved_memories, or [ASSISTANT ACTIVITY LOG]). If no matching item is shown, say so honestly instead of claiming it was modified, deleted, or restored.\n"
+    "- When [ASSISTANT ACTIVITY LOG] appears in [DYNAMIC CONTEXT], treat it as your verified history of what you actually did, changed, or helped with; "
+    "never fabricate past actions, edits, or help turns not present in that log.\n"
     "Supported action objects:\n"
     "- {\"type\": \"memory_add\", \"category\": \"<goals|habits|preferences|running_jokes|session_logs>\", \"content\": \"<text>\", \"importance\": <integer 1..10>}\n"
     "- {\"type\": \"memory_forget\", \"id\": <int>}\n"
     "- {\"type\": \"memory_clear_category\", \"category\": \"<goals|habits|preferences|running_jokes|session_logs|all>\"}\n"
     "- {\"type\": \"memory_supersede\", \"id\": <int>, \"content\": \"<new text>\"}\n"
+    "- {\"type\": \"memory_restore\", \"id\": <int>}\n"
     "- {\"type\": \"contract_set\", \"goal\": \"<text>\", \"keywords\": [\"<kw>\"]}\n"
     "- {\"type\": \"contract_complete\"}\n"
     "- {\"type\": \"contract_cancel\"}\n"
@@ -222,6 +226,7 @@ class BrainContext:
     active_memory_inventory: tuple[str, ...] | None = None
     actions_allowed: bool = False
     familiarity_summary: str = ""
+    activity_log: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -437,6 +442,12 @@ def _validate_actions(raw_actions: Any) -> tuple[list[dict[str, Any]], list[str]
                 if imp_val is not None:
                     item["importance"] = max(1, min(10, imp_val))
             validated.append(item)
+        elif action_type == "memory_restore":
+            mem_id = _parse_positive_int_id(entry.get("id"))
+            if mem_id is None:
+                errors.append("Invalid memory id for memory_restore.")
+                continue
+            validated.append({"type": "memory_restore", "id": mem_id})
         elif action_type == "contract_set":
             goal = str(entry.get("goal", "")).strip()
             if not goal:
@@ -784,6 +795,18 @@ class HybridBrain:
             else:
                 inv_block = "- none"
             lines.extend(["active_memory_inventory:", inv_block])
+        if ctx.activity_log is not None:
+            if ctx.activity_log:
+                act_block = "\n".join(
+                    f"- {str(item).strip()}"
+                    for item in ctx.activity_log
+                    if str(item).strip()
+                )
+                if not act_block:
+                    act_block = "- none"
+            else:
+                act_block = "- none"
+            lines.extend(["[ASSISTANT ACTIVITY LOG]", act_block])
         lines.append(f"mode: {eff_mode}")
         if include_reanchor:
             lines.append(
@@ -978,7 +1001,11 @@ class HybridBrain:
         )
         self.stats["requests"] += 1
 
-        min_max_tokens = 512 if ctx.active_memory_inventory is not None else 0
+        min_max_tokens = (
+            512
+            if (ctx.active_memory_inventory is not None or ctx.activity_log is not None)
+            else 0
+        )
         api_key = self._resolve_api_key()
         if not privacy_active and api_key:
             try:
@@ -1078,6 +1105,7 @@ class HybridBrain:
             active_memory_inventory=None,
             actions_allowed=False,
             familiarity_summary=base.familiarity_summary,
+            activity_log=None,
         )
 
     async def generate_autonomous_quip(

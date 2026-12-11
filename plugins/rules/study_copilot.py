@@ -11,6 +11,7 @@ from core.bus import Event, Priority
 from core.gate import ReactionIntent
 from core.loader import PluginContext, rule
 from core.state import CompanionState, FocusContract
+from plugins.rules.brain_chat import _resolve_event_provenance, _sanitize_activity_text
 
 logger = logging.getLogger(__name__)
 
@@ -391,6 +392,8 @@ class StudyCopilotRule:
             return
 
         if topic == "user.quick_reply" and state is not None:
+            if _resolve_event_provenance(event) != "user_explicit":
+                return
             pending = state.get_fact("study.pending_quiz")
             if not isinstance(pending, Mapping):
                 return
@@ -423,6 +426,20 @@ class StudyCopilotRule:
                         priority=Priority.HIGH,
                     )
                 )
+                memory = self._ctx.memory
+                if memory is not None and hasattr(memory, "log_activity"):
+                    safe_goal = _sanitize_activity_text(goal, max_len=80) or "current study session"
+                    safe_title = _sanitize_activity_text(title, max_len=80) or "study video"
+                    summary = f"Asked active recall quiz on '{safe_goal}' ({safe_title})"
+                    try:
+                        await asyncio.to_thread(
+                            memory.log_activity,
+                            "quiz_asked",
+                            summary,
+                            trigger_source="study_copilot",
+                        )
+                    except Exception:
+                        logger.debug("Failed logging quiz_asked activity", exc_info=True)
                 return
 
             if low in _NEGATIVE_REPLIES:

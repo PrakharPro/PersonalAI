@@ -110,6 +110,7 @@ embedder_backend = "auto"   # "auto" (model2vec -> hash fallback), "model2vec", 
 embedder_model = "minishlab/potion-base-8M"
 embedder_dim = 256
 untrusted_blocked_categories = ["preferences", "goals", "habits", "persona", "rules"]
+activity_log_max_rows = 500
 
 [rules.memory_recorder]
 enabled = true
