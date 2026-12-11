@@ -6,7 +6,7 @@ import math
 import os
 import re
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -24,6 +24,28 @@ VALID_MEMORY_CANDIDATE_CATEGORIES: Final[tuple[str, ...]] = (
     "habits",
     "preferences",
     "running_jokes",
+)
+VALID_ACTION_MEMORY_CATEGORIES: Final[tuple[str, ...]] = (
+    "goals",
+    "habits",
+    "preferences",
+    "running_jokes",
+    "session_logs",
+)
+VALID_CLEAR_CATEGORIES: Final[tuple[str, ...]] = (
+    *VALID_ACTION_MEMORY_CATEGORIES,
+    "all",
+)
+VALID_ACTION_TYPES: Final[tuple[str, ...]] = (
+    "memory_add",
+    "memory_forget",
+    "memory_clear_category",
+    "memory_supersede",
+    "contract_set",
+    "contract_complete",
+    "contract_cancel",
+    "snark_lock_set",
+    "privacy_mode_set",
 )
 
 STATIC_SYSTEM_PROMPT: Final[str] = (
@@ -57,9 +79,26 @@ STATIC_SYSTEM_PROMPT: Final[str] = (
     "  \"bubble\": \"<concise reply text>\",\n"
     "  \"follow_up_mode\": \"<none|banter|tutor|checkin>\",\n"
     "  \"memory_candidate\": null | {\"category\": \"<goals|habits|preferences|running_jokes>\", "
-    "\"content\": \"<short durable fact>\", \"importance\": <integer 1..10>}\n"
+    "\"content\": \"<short durable fact>\", \"importance\": <integer 1..10>},\n"
+    "  \"actions\": []\n"
     "}\n"
-    "Set \"memory_candidate\" to null unless the user reveals a genuinely durable goal, habit, preference, or running joke."
+    "Set \"memory_candidate\" to null unless the user reveals a genuinely durable goal, habit, preference, or running joke.\n"
+    "\"actions\" is optional (default []) and executed ONLY when actions_allowed=true in [DYNAMIC CONTEXT].\n"
+    "Action Rules:\n"
+    "- NEVER claim you added, updated, forgot, cleared, or changed a memory, goal, focus contract, snark lock, or privacy mode "
+    "unless you emit the corresponding action object in \"actions\".\n"
+    "- NEVER guess or invent memory IDs; only reference numeric IDs explicitly shown in [DYNAMIC CONTEXT] "
+    "(active_memory_inventory or retrieved_memories). If no matching active item is shown, say so honestly instead of claiming it was modified or deleted.\n"
+    "Supported action objects:\n"
+    "- {\"type\": \"memory_add\", \"category\": \"<goals|habits|preferences|running_jokes|session_logs>\", \"content\": \"<text>\", \"importance\": <integer 1..10>}\n"
+    "- {\"type\": \"memory_forget\", \"id\": <int>}\n"
+    "- {\"type\": \"memory_clear_category\", \"category\": \"<goals|habits|preferences|running_jokes|session_logs|all>\"}\n"
+    "- {\"type\": \"memory_supersede\", \"id\": <int>, \"content\": \"<new text>\"}\n"
+    "- {\"type\": \"contract_set\", \"goal\": \"<text>\", \"keywords\": [\"<kw>\"]}\n"
+    "- {\"type\": \"contract_complete\"}\n"
+    "- {\"type\": \"contract_cancel\"}\n"
+    "- {\"type\": \"snark_lock_set\", \"locked\": true|false}\n"
+    "- {\"type\": \"privacy_mode_set\", \"enabled\": true|false}"
 )
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", flags=re.IGNORECASE)
@@ -170,6 +209,9 @@ class BrainContext:
     rolling_summary: str = ""
     retrieved_memories: tuple[str, ...] = ()
     privacy_mode: bool = False
+    contract_keywords: tuple[str, ...] = ()
+    active_memory_inventory: tuple[str, ...] | None = None
+    actions_allowed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,6 +230,8 @@ class BrainResponse:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     raw_text: str = ""
+    actions: tuple[dict[str, Any], ...] = ()
+    action_parse_errors: tuple[str, ...] = ()
 
 
 def _extract_balanced_json_dict(text: str) -> dict[str, Any] | None:
@@ -279,6 +323,147 @@ def _validate_memory_candidate(raw_cand: Any) -> dict[str, Any] | None:
     }
 
 
+def _parse_positive_int_id(raw_val: Any) -> int | None:
+    if isinstance(raw_val, bool):
+        return None
+    if isinstance(raw_val, int):
+        return raw_val if raw_val > 0 else None
+    if isinstance(raw_val, str):
+        stripped = raw_val.strip()
+        if stripped.isdigit():
+            val = int(stripped)
+            return val if val > 0 else None
+    return None
+
+
+def _normalize_string_list(raw_val: Any) -> list[str]:
+    if isinstance(raw_val, Iterable) and not isinstance(raw_val, (str, bytes, Mapping)):
+        return [str(item).strip() for item in raw_val if str(item).strip()]
+    return []
+
+
+def _parse_importance(raw_imp: Any, *, default: int = 5) -> int:
+    if isinstance(raw_imp, bool):
+        return default
+    try:
+        importance = int(raw_imp)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(10, importance))
+
+
+def _validate_actions(raw_actions: Any) -> tuple[list[dict[str, Any]], list[str]]:
+    if raw_actions is None:
+        return [], []
+    if isinstance(raw_actions, Mapping) and "type" in raw_actions:
+        entries: list[Any] = [raw_actions]
+    elif isinstance(raw_actions, list):
+        entries = raw_actions
+    else:
+        return [], ["Invalid actions payload (expected a list)."]
+
+    validated: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            errors.append("Invalid action entry (expected object).")
+            continue
+
+        action_type = str(entry.get("type", "")).strip().lower()
+        if action_type == "memory_add":
+            category = str(entry.get("category", "")).strip().lower()
+            if category not in VALID_ACTION_MEMORY_CATEGORIES:
+                errors.append(f"Invalid category {entry.get('category')!r} for memory_add.")
+                continue
+            content = str(entry.get("content", "")).strip()
+            if not content:
+                errors.append("Empty content for memory_add.")
+                continue
+            importance = _parse_importance(entry.get("importance", 5), default=5)
+            validated.append(
+                {
+                    "type": "memory_add",
+                    "category": category,
+                    "content": content,
+                    "importance": importance,
+                }
+            )
+        elif action_type == "memory_forget":
+            mem_id = _parse_positive_int_id(entry.get("id"))
+            if mem_id is None:
+                errors.append("Invalid memory id for memory_forget.")
+                continue
+            validated.append({"type": "memory_forget", "id": mem_id})
+        elif action_type == "memory_clear_category":
+            category = str(entry.get("category", "")).strip().lower()
+            if category not in VALID_CLEAR_CATEGORIES:
+                errors.append(f"Invalid category {entry.get('category')!r} for memory_clear_category.")
+                continue
+            validated.append({"type": "memory_clear_category", "category": category})
+        elif action_type == "memory_supersede":
+            mem_id = _parse_positive_int_id(entry.get("id"))
+            if mem_id is None:
+                errors.append("Invalid memory id for memory_supersede.")
+                continue
+            content = str(entry.get("content", "")).strip()
+            if not content:
+                errors.append("Empty content for memory_supersede.")
+                continue
+            item: dict[str, Any] = {
+                "type": "memory_supersede",
+                "id": mem_id,
+                "content": content,
+            }
+            if (
+                "importance" in entry
+                and entry.get("importance") is not None
+                and not isinstance(entry.get("importance"), bool)
+            ):
+                try:
+                    imp_val = int(entry["importance"])
+                except (TypeError, ValueError):
+                    imp_val = None
+                if imp_val is not None:
+                    item["importance"] = max(1, min(10, imp_val))
+            validated.append(item)
+        elif action_type == "contract_set":
+            goal = str(entry.get("goal", "")).strip()
+            if not goal:
+                errors.append("Empty goal for contract_set.")
+                continue
+            keywords = _normalize_string_list(entry.get("keywords", ()))
+            processes = _normalize_string_list(entry.get("processes", ()))
+            validated.append(
+                {
+                    "type": "contract_set",
+                    "goal": goal,
+                    "keywords": keywords,
+                    "processes": processes,
+                }
+            )
+        elif action_type == "contract_complete":
+            validated.append({"type": "contract_complete"})
+        elif action_type == "contract_cancel":
+            validated.append({"type": "contract_cancel"})
+        elif action_type == "snark_lock_set":
+            raw_locked = entry.get("locked")
+            if not isinstance(raw_locked, bool):
+                errors.append("Invalid locked flag for snark_lock_set.")
+                continue
+            validated.append({"type": "snark_lock_set", "locked": raw_locked})
+        elif action_type == "privacy_mode_set":
+            raw_enabled = entry.get("enabled")
+            if not isinstance(raw_enabled, bool):
+                errors.append("Invalid enabled flag for privacy_mode_set.")
+                continue
+            validated.append({"type": "privacy_mode_set", "enabled": raw_enabled})
+        else:
+            errors.append(f"Unsupported action type {action_type!r}.")
+
+    return validated, errors
+
+
 def parse_brain_response(
     raw_text: str,
     *,
@@ -324,12 +509,15 @@ def parse_brain_response(
         follow_up_mode = raw_follow if raw_follow in VALID_FOLLOW_UP_MODES else "none"
 
         memory_candidate = _validate_memory_candidate(parsed.get("memory_candidate"))
+        actions, action_parse_errors = _validate_actions(parsed.get("actions"))
         return {
             "mood": mood,
             "delay_seconds": delay_seconds,
             "bubble": bubble,
             "follow_up_mode": follow_up_mode,
             "memory_candidate": memory_candidate,
+            "actions": actions,
+            "action_parse_errors": action_parse_errors,
         }
 
     # Plain-text graceful fallback when model emits non-JSON non-empty text.
@@ -342,6 +530,8 @@ def parse_brain_response(
         "bubble": plain,
         "follow_up_mode": "none",
         "memory_candidate": None,
+        "actions": [],
+        "action_parse_errors": [],
     }
 
 
@@ -456,6 +646,12 @@ class HybridBrain:
         self._history.clear()
         self._turn_count = 0
 
+    def replace_last_assistant_reply(self, bubble: str) -> None:
+        clean = str(bubble).strip()
+        if clean and self._history:
+            prev_user, _ = self._history[-1]
+            self._history[-1] = (prev_user, clean)
+
     def build_messages(
         self,
         user_text: str,
@@ -477,11 +673,17 @@ class HybridBrain:
         else:
             window_line = "none"
 
-        contract_line = ctx.contract_goal.strip() if ctx.contract_goal else "none"
+        if ctx.contract_goal:
+            goal = ctx.contract_goal.strip()
+            keywords = [str(k).strip() for k in ctx.contract_keywords if str(k).strip()]
+            contract_line = f"{goal} (keywords: {', '.join(keywords)})" if keywords else goal
+        else:
+            contract_line = "none"
         snark_locked = bool(ctx.snark_locked)
         frustration = bool(ctx.frustration_active)
         late_night = bool(ctx.late_night)
         privacy = bool(ctx.privacy_mode or self._privacy_mode)
+        actions_allowed = bool(ctx.actions_allowed)
         summary_line = ctx.rolling_summary.strip() or "none"
 
         if ctx.retrieved_memories:
@@ -498,18 +700,32 @@ class HybridBrain:
                 f"flags: snark_locked={str(snark_locked).lower()}, "
                 f"frustration_active={str(frustration).lower()}, "
                 f"late_night={str(late_night).lower()}, "
-                f"privacy_mode={str(privacy).lower()}"
+                f"privacy_mode={str(privacy).lower()}, "
+                f"actions_allowed={str(actions_allowed).lower()}"
             ),
             f"rolling_7d_summary: {summary_line}",
             "retrieved_memories:",
             mem_block,
-            f"mode: {eff_mode}",
         ]
+        if ctx.active_memory_inventory is not None:
+            if ctx.active_memory_inventory:
+                inv_block = "\n".join(
+                    f"- {str(item).strip()}"
+                    for item in ctx.active_memory_inventory
+                    if str(item).strip()
+                )
+                if not inv_block:
+                    inv_block = "- none"
+            else:
+                inv_block = "- none"
+            lines.extend(["active_memory_inventory:", inv_block])
+        lines.append(f"mode: {eff_mode}")
         if include_reanchor:
             lines.append(
                 "[PERSONA RE-ANCHOR] Stay candid, dry, anti-sycophantic, and concise. "
                 "Output one JSON object only. If snark_locked=true or frustration_active=true, "
-                "use 0% sarcasm and mood=\"grounded\"."
+                "use 0% sarcasm and mood=\"grounded\". "
+                "Never claim memory/state changes without emitting actions."
             )
         lines.append(f"User: {str(user_text).strip()}")
         dynamic_user_text = "\n".join(lines)
@@ -542,12 +758,16 @@ class HybridBrain:
         *,
         mode: str,
         api_key: str,
+        min_max_tokens: int = 0,
     ) -> tuple[str, int, int, int]:
         is_tutor = mode == "tutor"
         effort = (
             self.config.tutor_reasoning_effort if is_tutor else self.config.banter_reasoning_effort
         )
-        max_tokens = self.config.tutor_max_tokens if is_tutor else self.config.banter_max_tokens
+        max_tokens = max(
+            int(min_max_tokens),
+            self.config.tutor_max_tokens if is_tutor else self.config.banter_max_tokens,
+        )
         timeout_s = self.config.tutor_timeout_s if is_tutor else self.config.timeout_s
 
         base_payload: dict[str, Any] = {
@@ -680,6 +900,7 @@ class HybridBrain:
         )
         self.stats["requests"] += 1
 
+        min_max_tokens = 512 if ctx.active_memory_inventory is not None else 0
         api_key = self._resolve_api_key()
         if not privacy_active and api_key:
             try:
@@ -687,6 +908,7 @@ class HybridBrain:
                     messages,
                     mode=eff_mode,
                     api_key=api_key,
+                    min_max_tokens=min_max_tokens,
                 )
                 parsed = parse_brain_response(
                     raw_text,
@@ -708,6 +930,8 @@ class HybridBrain:
                     prompt_tokens=p_tok,
                     completion_tokens=c_tok,
                     raw_text=raw_text,
+                    actions=tuple(parsed["actions"]),
+                    action_parse_errors=tuple(parsed["action_parse_errors"]),
                 )
             except Exception as exc:
                 self.stats["deepseek_failures"] += 1
@@ -732,6 +956,8 @@ class HybridBrain:
                 model=self.config.ollama_model,
                 used_vision=bool(image_b64 and self.config.ollama_supports_vision),
                 raw_text=raw_text,
+                actions=tuple(parsed["actions"]),
+                action_parse_errors=tuple(parsed["action_parse_errors"]),
             )
         except Exception as exc:
             self.stats["ollama_failures"] += 1

@@ -723,6 +723,43 @@ class MemoryStore:
             rows = conn.execute(sql, params).fetchall()
         return [_row_to_memory_record(r) for r in rows]
 
+    def list_active_compact(
+        self,
+        limit: int = 30,
+        *,
+        categories: Sequence[str] | str | None = None,
+    ) -> list[tuple[int, str, str]]:
+        """Return active (id, category, content) rows prioritized for management turns."""
+        cat_list = _normalize_categories_filter(categories)
+        if cat_list == [] or int(limit) <= 0:
+            return []
+
+        clauses = ["is_deleted = 0", "valid_to IS NULL"]
+        params: list[Any] = []
+        if cat_list is not None:
+            placeholders = ",".join("?" for _ in cat_list)
+            clauses.append(f"category IN ({placeholders})")
+            params.extend(cat_list)
+
+        where_sql = " AND ".join(clauses)
+        sql = (
+            f"SELECT id, category, content FROM memories WHERE {where_sql} "
+            "ORDER BY "
+            "CASE category "
+            "WHEN 'goals' THEN 0 "
+            "WHEN 'habits' THEN 1 "
+            "WHEN 'preferences' THEN 2 "
+            "WHEN 'running_jokes' THEN 3 "
+            "ELSE 4 END ASC, "
+            "created_at DESC, id DESC LIMIT ?"
+        )
+        params.append(int(limit))
+
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(sql, params).fetchall()
+        return [(int(r["id"]), str(r["category"]), str(r["content"])) for r in rows]
+
     def supersede_memory(
         self,
         old_id: int,

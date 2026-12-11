@@ -289,7 +289,11 @@ class AvatarWsReaction:
                 await self._ctx.bus.publish(
                     Event(
                         topic="user.quick_reply",
-                        payload={"text": text, "include_vision": include_vision},
+                        payload={
+                            "text": text,
+                            "include_vision": include_vision,
+                            "provenance": "user_explicit",
+                        },
                         source="avatar_ws",
                         priority=Priority.HIGH,
                     )
