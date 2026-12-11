@@ -14,4 +14,6 @@ data/*.db-journal
 data/native_host/
 data/overlay_prefs.json
 data/presence_state.json
+data/raw_sprites/
+data/sprite_qc_sheet.png
 

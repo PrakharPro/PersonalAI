@@ -8,8 +8,8 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLineEdit, QPushButton, QWidg
 
 from ui.protocol import QUICK_REPLY_WINDOW_TITLE
 
-_DEFAULT_PLACEHOLDER = "Ask or nudge... ('rough day', 'focus: ...', 'explain this')"
-_PRIVACY_PLACEHOLDER = "Local Ollama only — ask or nudge..."
+_DEFAULT_PLACEHOLDER = "Ask or nudge..."
+_PRIVACY_PLACEHOLDER = "Local Ollama only..."
 
 
 def clamp_quick_reply_position(
@@ -78,6 +78,7 @@ class QuickReplyBar(QWidget):
         self._input = QLineEdit(self._container)
         self._input.setObjectName("QuickReplyInput")
         self._input.setPlaceholderText(_DEFAULT_PLACEHOLDER)
+        self._input.setToolTip("Shortcuts: 'rough day', 'focus: ...', 'explain this'")
         self._input.returnPressed.connect(self._on_submit)
         self._input.installEventFilter(self)
 

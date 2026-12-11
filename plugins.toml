@@ -33,7 +33,7 @@ ping_interval_s = 30.0
 ping_timeout_s = 10.0
 
 [overlay]
-logical_size = 128
+logical_size = 156
 margin_right = 16
 margin_bottom = 0
 transition_ms = 220
