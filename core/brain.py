@@ -49,6 +49,13 @@ VALID_ACTION_TYPES: Final[tuple[str, ...]] = (
     "snark_lock_set",
     "privacy_mode_set",
 )
+VALID_LOOKUP_TYPES: Final[tuple[str, ...]] = (
+    "activity_log",
+    "active_memories",
+    "recent_events",
+)
+_LOOKUP_ACTION_RE = re.compile(r"^[a-z0-9_]{1,40}$")
+_UNPROMPTED_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 STATIC_SYSTEM_PROMPT: Final[str] = (
     "You are Desktop Friend, a candid, competent, deadpan roommate living on the user's desktop.\n"
@@ -82,7 +89,8 @@ STATIC_SYSTEM_PROMPT: Final[str] = (
     "  \"follow_up_mode\": \"<none|banter|tutor|checkin>\",\n"
     "  \"memory_candidate\": null | {\"category\": \"<goals|habits|preferences|running_jokes>\", "
     "\"content\": \"<short durable fact>\", \"importance\": <integer 1..10>},\n"
-    "  \"actions\": []\n"
+    "  \"actions\": [],\n"
+    "  \"lookup\": null\n"
     "}\n"
     "Set \"memory_candidate\" to null unless the user reveals a genuinely durable goal, habit, preference, or running joke.\n"
     "\"actions\" is optional (default []) and executed ONLY when actions_allowed=true in [DYNAMIC CONTEXT].\n"
@@ -90,9 +98,13 @@ STATIC_SYSTEM_PROMPT: Final[str] = (
     "- NEVER claim you added, updated, forgot, cleared, restored, or changed a memory, goal, focus contract, snark lock, or privacy mode "
     "unless you emit the corresponding action object in \"actions\".\n"
     "- NEVER guess or invent memory IDs; only reference numeric IDs explicitly shown in [DYNAMIC CONTEXT] "
-    "(active_memory_inventory, retrieved_memories, or [ASSISTANT ACTIVITY LOG]). If no matching item is shown, say so honestly instead of claiming it was modified, deleted, or restored.\n"
-    "- When [ASSISTANT ACTIVITY LOG] appears in [DYNAMIC CONTEXT], treat it as your verified history of what you actually did, changed, or helped with; "
-    "never fabricate past actions, edits, or help turns not present in that log.\n"
+    "(active_memory_inventory, retrieved_memories, [ASSISTANT ACTIVITY LOG], [RECENT SELF LOG], or [SELF LOOKUP RESULT]). "
+    "If no matching item is shown, say so honestly instead of claiming it was modified, deleted, or restored.\n"
+    "- When [ASSISTANT ACTIVITY LOG], [RECENT SELF LOG], [UNPROMPTED SELF LOG], or [SELF LOOKUP RESULT] appears in [DYNAMIC CONTEXT], "
+    "treat it as your verified history of what you actually did, changed, or helped with; "
+    "never fabricate past actions, edits, or help turns not present in those logs.\n"
+    "- When the user naturally states they are starting focused work or study in chat (e.g. 'gonna grind DSA for an hour', 'working on shaders now'), "
+    "emit {\"type\": \"contract_set\", \"goal\": \"...\", \"keywords\": [...]} directly without requiring a 'focus:' prefix.\n"
     "Supported action objects:\n"
     "- {\"type\": \"memory_add\", \"category\": \"<goals|habits|preferences|running_jokes|session_logs>\", \"content\": \"<text>\", \"importance\": <integer 1..10>}\n"
     "- {\"type\": \"memory_forget\", \"id\": <int>}\n"
@@ -103,7 +115,16 @@ STATIC_SYSTEM_PROMPT: Final[str] = (
     "- {\"type\": \"contract_complete\"}\n"
     "- {\"type\": \"contract_cancel\"}\n"
     "- {\"type\": \"snark_lock_set\", \"locked\": true|false}\n"
-    "- {\"type\": \"privacy_mode_set\", \"enabled\": true|false}"
+    "- {\"type\": \"privacy_mode_set\", \"enabled\": true|false}\n"
+    "Self-Lookup Rules:\n"
+    "- \"lookup\" is optional (default null) and allowed ONLY when lookup_allowed=true in [DYNAMIC CONTEXT] (never on autonomous/untrusted turns).\n"
+    "- If [RECENT SELF LOG] is not enough to answer honestly about past actions, saved memories, or recent system milestones, "
+    "emit \"lookup\" (with \"bubble\": \"\" and \"actions\": []) to inspect SQLite or the event ring buffer directly "
+    "instead of guessing from the window title bar or asking the user to open a window.\n"
+    "- Supported read-only \"lookup\" objects:\n"
+    "  - {\"type\": \"activity_log\", \"days\": 7, \"action_type\": null, \"limit\": 25}\n"
+    "  - {\"type\": \"active_memories\", \"category\": null, \"limit\": 30}\n"
+    "  - {\"type\": \"recent_events\", \"limit\": 15}"
 )
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", flags=re.IGNORECASE)
@@ -171,6 +192,7 @@ class BrainConfig:
     autonomous_quip_probability: float = 0.5
     autonomous_timeout_s: float = 3.5
     autonomous_memory_limit: int = 2
+    max_daily_lookup_hops: int = 50
 
     @classmethod
     def from_mapping(cls, cfg: Mapping[str, Any] | None) -> BrainConfig:
@@ -205,6 +227,7 @@ class BrainConfig:
             autonomous_quip_probability=max(0.0, min(1.0, float(raw.get("autonomous_quip_probability", 0.5)))),
             autonomous_timeout_s=max(0.05, float(raw.get("autonomous_timeout_s", 3.5))),
             autonomous_memory_limit=max(0, min(4, int(raw.get("autonomous_memory_limit", 2)))),
+            max_daily_lookup_hops=max(0, int(raw.get("max_daily_lookup_hops", 50))),
         )
 
 
@@ -227,6 +250,10 @@ class BrainContext:
     actions_allowed: bool = False
     familiarity_summary: str = ""
     activity_log: tuple[str, ...] | None = None
+    recent_self_log: tuple[str, ...] | None = None
+    unprompted_self_log: tuple[str, ...] | None = None
+    self_lookup_result: tuple[str, ...] | None = None
+    lookup_allowed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,6 +274,7 @@ class BrainResponse:
     raw_text: str = ""
     actions: tuple[dict[str, Any], ...] = ()
     action_parse_errors: tuple[str, ...] = ()
+    lookup: dict[str, Any] | None = None
 
 
 def _extract_balanced_json_dict(text: str) -> dict[str, Any] | None:
@@ -485,12 +513,78 @@ def _validate_actions(raw_actions: Any) -> tuple[list[dict[str, Any]], list[str]
     return validated, errors
 
 
+def _parse_bounded_int(
+    raw_val: Any,
+    *,
+    default: int,
+    minimum: int,
+    maximum: int,
+) -> int:
+    if isinstance(raw_val, bool):
+        return default
+    try:
+        val = int(raw_val)
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, val))
+
+
+def _validate_lookup(raw_lookup: Any) -> dict[str, Any] | None:
+    if not isinstance(raw_lookup, Mapping):
+        return None
+    lookup_type = str(raw_lookup.get("type", "")).strip().lower()
+    if lookup_type not in VALID_LOOKUP_TYPES:
+        return None
+
+    if lookup_type == "activity_log":
+        days = _parse_bounded_int(raw_lookup.get("days", 7), default=7, minimum=1, maximum=30)
+        limit = _parse_bounded_int(raw_lookup.get("limit", 25), default=25, minimum=1, maximum=50)
+        raw_act = raw_lookup.get("action_type")
+        action_type: str | None = None
+        if raw_act is not None and not isinstance(raw_act, bool):
+            act_str = str(raw_act).strip().lower()
+            if act_str and act_str != "all":
+                if not _LOOKUP_ACTION_RE.fullmatch(act_str):
+                    return None
+                action_type = act_str
+        return {
+            "type": "activity_log",
+            "days": days,
+            "action_type": action_type,
+            "limit": limit,
+        }
+
+    if lookup_type == "active_memories":
+        limit = _parse_bounded_int(raw_lookup.get("limit", 30), default=30, minimum=1, maximum=50)
+        raw_cat = raw_lookup.get("category")
+        category: str | None = None
+        if raw_cat is not None and not isinstance(raw_cat, bool):
+            cat_str = str(raw_cat).strip().lower()
+            if cat_str and cat_str != "all":
+                if cat_str not in VALID_ACTION_MEMORY_CATEGORIES:
+                    return None
+                category = cat_str
+        return {
+            "type": "active_memories",
+            "category": category,
+            "limit": limit,
+        }
+
+    # recent_events
+    limit = _parse_bounded_int(raw_lookup.get("limit", 15), default=15, minimum=1, maximum=20)
+    return {
+        "type": "recent_events",
+        "limit": limit,
+    }
+
+
 def parse_brain_response(
     raw_text: str,
     *,
     snark_locked: bool = False,
     frustration_active: bool = False,
     default_mood: str = "chill",
+    allow_lookup: bool = False,
 ) -> dict[str, Any]:
     """Parse and validate LLM JSON output, with graceful plain-text fallback."""
     text = str(raw_text or "").strip()
@@ -504,11 +598,15 @@ def parse_brain_response(
 
     parsed = _parse_json_object(text)
     if parsed is not None:
+        raw_lookup = parsed.get("lookup")
+        validated_lookup = _validate_lookup(raw_lookup) if allow_lookup else None
+        lookup_blocked = bool((not allow_lookup) and raw_lookup is not None)
+
         raw_bubble = parsed.get("bubble")
         if raw_bubble is None:
             raw_bubble = parsed.get("text") if parsed.get("text") is not None else parsed.get("response")
         bubble = str(raw_bubble).strip() if raw_bubble is not None else ""
-        if not bubble:
+        if not bubble and validated_lookup is None:
             raise ValueError("Brain JSON response missing non-empty 'bubble'")
 
         raw_mood = str(parsed.get("mood", safe_default_mood)).strip().lower()
@@ -529,8 +627,13 @@ def parse_brain_response(
         raw_follow = str(parsed.get("follow_up_mode", "none")).strip().lower()
         follow_up_mode = raw_follow if raw_follow in VALID_FOLLOW_UP_MODES else "none"
 
-        memory_candidate = _validate_memory_candidate(parsed.get("memory_candidate"))
-        actions, action_parse_errors = _validate_actions(parsed.get("actions"))
+        if validated_lookup is not None and not bubble:
+            memory_candidate = None
+            actions: list[dict[str, Any]] = []
+            action_parse_errors: list[str] = []
+        else:
+            memory_candidate = _validate_memory_candidate(parsed.get("memory_candidate"))
+            actions, action_parse_errors = _validate_actions(parsed.get("actions"))
         return {
             "mood": mood,
             "delay_seconds": delay_seconds,
@@ -539,6 +642,8 @@ def parse_brain_response(
             "memory_candidate": memory_candidate,
             "actions": actions,
             "action_parse_errors": action_parse_errors,
+            "lookup": validated_lookup,
+            "lookup_blocked": lookup_blocked,
         }
 
     # Plain-text graceful fallback when model emits non-JSON non-empty text.
@@ -553,6 +658,8 @@ def parse_brain_response(
         "memory_candidate": None,
         "actions": [],
         "action_parse_errors": [],
+        "lookup": None,
+        "lookup_blocked": False,
     }
 
 
@@ -616,6 +723,8 @@ class HybridBrain:
         self._autonomous_budget_date: str = ""
         self._autonomous_quips_used: int = 0
         self._autonomous_inflight: int = 0
+        self._lookup_budget_date: str = ""
+        self._lookup_hops_used: int = 0
         self.stats: dict[str, int] = {
             "requests": 0,
             "deepseek_calls": 0,
@@ -632,6 +741,8 @@ class HybridBrain:
             "autonomous_fallbacks": 0,
             "autonomous_blocked_actions": 0,
             "episodic_requests": 0,
+            "lookup_hops": 0,
+            "blocked_lookups": 0,
         }
 
     def __repr__(self) -> str:
@@ -706,6 +817,25 @@ class HybridBrain:
         cap = max(0, int(self.config.max_autonomous_quips_per_day))
         return max(0, cap - used - self._autonomous_inflight)
 
+    def lookup_hops_used_today(self) -> int:
+        today = self._current_date_str()
+        if self._lookup_budget_date != today:
+            self._lookup_budget_date = today
+            self._lookup_hops_used = 0
+        return self._lookup_hops_used
+
+    def lookup_hops_remaining(self) -> int:
+        used = self.lookup_hops_used_today()
+        cap = max(0, int(self.config.max_daily_lookup_hops))
+        return max(0, cap - used)
+
+    def consume_lookup_hop(self) -> bool:
+        if self.lookup_hops_remaining() <= 0:
+            return False
+        self._lookup_hops_used += 1
+        self.stats["lookup_hops"] += 1
+        return True
+
     def can_attempt_autonomous_quip(
         self,
         *,
@@ -776,7 +906,8 @@ class HybridBrain:
                 f"frustration_active={str(frustration).lower()}, "
                 f"late_night={str(late_night).lower()}, "
                 f"privacy_mode={str(privacy).lower()}, "
-                f"actions_allowed={str(actions_allowed).lower()}"
+                f"actions_allowed={str(actions_allowed).lower()}, "
+                f"lookup_allowed={str(bool(ctx.lookup_allowed)).lower()}"
             ),
             f"rolling_7d_summary: {summary_line}",
             f"familiarity: {fam_line}",
@@ -807,6 +938,42 @@ class HybridBrain:
             else:
                 act_block = "- none"
             lines.extend(["[ASSISTANT ACTIVITY LOG]", act_block])
+        if ctx.recent_self_log is not None:
+            if ctx.recent_self_log:
+                recent_block = "\n".join(
+                    f"- {str(item).strip()}"
+                    for item in ctx.recent_self_log
+                    if str(item).strip()
+                )
+                if not recent_block:
+                    recent_block = "- none"
+            else:
+                recent_block = "- none"
+            lines.extend(["[RECENT SELF LOG]", recent_block])
+        if ctx.unprompted_self_log is not None:
+            if ctx.unprompted_self_log:
+                unprompted_block = "\n".join(
+                    f"- {str(item).strip()}"
+                    for item in ctx.unprompted_self_log
+                    if str(item).strip()
+                )
+                if not unprompted_block:
+                    unprompted_block = "- none"
+            else:
+                unprompted_block = "- none"
+            lines.extend(["[UNPROMPTED SELF LOG]", unprompted_block])
+        if ctx.self_lookup_result is not None:
+            if ctx.self_lookup_result:
+                lookup_block = "\n".join(
+                    f"- {str(item).strip()}"
+                    for item in ctx.self_lookup_result
+                    if str(item).strip()
+                )
+                if not lookup_block:
+                    lookup_block = "- none"
+            else:
+                lookup_block = "- none"
+            lines.extend(["[SELF LOOKUP RESULT]", lookup_block])
         lines.append(f"mode: {eff_mode}")
         if include_reanchor:
             lines.append(
@@ -1001,9 +1168,14 @@ class HybridBrain:
         )
         self.stats["requests"] += 1
 
+        allow_lookup = bool(ctx.lookup_allowed)
         min_max_tokens = (
             512
-            if (ctx.active_memory_inventory is not None or ctx.activity_log is not None)
+            if (
+                ctx.active_memory_inventory is not None
+                or ctx.activity_log is not None
+                or ctx.self_lookup_result is not None
+            )
             else 0
         )
         api_key = self._resolve_api_key()
@@ -1019,9 +1191,13 @@ class HybridBrain:
                     raw_text,
                     snark_locked=snark_locked,
                     frustration_active=frustration_active,
+                    allow_lookup=allow_lookup,
                 )
-                self._history.append((str(user_text).strip(), parsed["bubble"]))
-                self._turn_count += 1
+                if parsed["lookup_blocked"]:
+                    self.stats["blocked_lookups"] += 1
+                if parsed["bubble"] and parsed["lookup"] is None:
+                    self._history.append((str(user_text).strip(), parsed["bubble"]))
+                    self._turn_count += 1
                 return BrainResponse(
                     mood=parsed["mood"],
                     delay_seconds=parsed["delay_seconds"],
@@ -1037,6 +1213,7 @@ class HybridBrain:
                     raw_text=raw_text,
                     actions=tuple(parsed["actions"]),
                     action_parse_errors=tuple(parsed["action_parse_errors"]),
+                    lookup=parsed["lookup"],
                 )
             except Exception as exc:
                 self.stats["deepseek_failures"] += 1
@@ -1048,9 +1225,13 @@ class HybridBrain:
                 raw_text,
                 snark_locked=snark_locked,
                 frustration_active=frustration_active,
+                allow_lookup=allow_lookup,
             )
-            self._history.append((str(user_text).strip(), parsed["bubble"]))
-            self._turn_count += 1
+            if parsed["lookup_blocked"]:
+                self.stats["blocked_lookups"] += 1
+            if parsed["bubble"] and parsed["lookup"] is None:
+                self._history.append((str(user_text).strip(), parsed["bubble"]))
+                self._turn_count += 1
             return BrainResponse(
                 mood=parsed["mood"],
                 delay_seconds=parsed["delay_seconds"],
@@ -1063,6 +1244,7 @@ class HybridBrain:
                 raw_text=raw_text,
                 actions=tuple(parsed["actions"]),
                 action_parse_errors=tuple(parsed["action_parse_errors"]),
+                lookup=parsed["lookup"],
             )
         except Exception as exc:
             self.stats["ollama_failures"] += 1
@@ -1090,6 +1272,16 @@ class HybridBrain:
     @staticmethod
     def _sanitize_untrusted_context(context: BrainContext | None) -> BrainContext:
         base = context or BrainContext()
+        unprompted: tuple[str, ...] | None = None
+        if base.unprompted_self_log is not None:
+            cleaned_lines: list[str] = []
+            for raw_item in base.unprompted_self_log:
+                clean = " ".join(_UNPROMPTED_CTRL_RE.sub(" ", str(raw_item or "")).split())
+                if clean:
+                    cleaned_lines.append(clean[:240])
+                if len(cleaned_lines) >= 20:
+                    break
+            unprompted = tuple(cleaned_lines)
         return BrainContext(
             local_time_str=base.local_time_str,
             active_window_process=base.active_window_process,
@@ -1106,6 +1298,10 @@ class HybridBrain:
             actions_allowed=False,
             familiarity_summary=base.familiarity_summary,
             activity_log=None,
+            recent_self_log=None,
+            unprompted_self_log=unprompted,
+            self_lookup_result=None,
+            lookup_allowed=False,
         )
 
     async def generate_autonomous_quip(
@@ -1159,7 +1355,11 @@ class HybridBrain:
                 raw_text,
                 snark_locked=bool(ctx.snark_locked),
                 frustration_active=bool(ctx.frustration_active),
+                allow_lookup=False,
             )
+            if parsed["lookup_blocked"]:
+                self.stats["blocked_lookups"] += 1
+                logger.warning("Blocked lookup emitted during autonomous quip turn.")
             if parsed["actions"]:
                 self.stats["autonomous_blocked_actions"] += len(parsed["actions"])
                 logger.warning(
@@ -1275,7 +1475,10 @@ class HybridBrain:
                 normalized_raw,
                 snark_locked=bool(ctx.snark_locked),
                 frustration_active=bool(ctx.frustration_active),
+                allow_lookup=False,
             )
+            if parsed["lookup_blocked"]:
+                self.stats["blocked_lookups"] += 1
             return BrainResponse(
                 mood=parsed["mood"],
                 delay_seconds=parsed["delay_seconds"],

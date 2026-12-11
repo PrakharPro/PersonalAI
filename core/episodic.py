@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Any
 
 from core.brain import BrainContext
-from core.memory import MemoryRecord, MemoryStore
+from core.memory import MemoryRecord, MemoryStore, fetch_unprompted_self_log
 from core.state import CompanionState
 from ui.protocol import is_valid_pose
 
@@ -376,10 +376,24 @@ class EpisodicEngine:
             )
 
             fam_line = ""
+            unprompted_self_log: tuple[str, ...] = ()
+            now_wall = float(self._wall_clock())
             try:
-                fam_line = await asyncio.to_thread(lambda: memory.get_companion_stats().to_context_line())
+                def _gather_callback_context() -> tuple[str, tuple[str, ...]]:
+                    fam = memory.get_companion_stats().to_context_line()
+                    ulog = fetch_unprompted_self_log(
+                        memory,
+                        hours=48.0,
+                        activity_limit=10,
+                        session_limit=5,
+                        now=now_wall,
+                    )
+                    return fam, ulog
+
+                fam_line, unprompted_self_log = await asyncio.to_thread(_gather_callback_context)
             except Exception:
                 fam_line = ""
+                unprompted_self_log = ()
 
             text = ""
             pose = "grounded" if snark_locked else "chill"
@@ -388,7 +402,8 @@ class EpisodicEngine:
                     f"Morning recall callback on {today_str}. "
                     f"Yesterday's episodic note: {_clean_text(rec.content, max_len=200)!r}. "
                     "Ask 1 brief, casual, non-nagging roommate follow-up (<= 150 chars) checking how "
-                    "that task turned out. Set \"memory_candidate\": null and \"actions\": []."
+                    "that task turned out. Ground any extra detail strictly in [UNPROMPTED SELF LOG]. "
+                    "Set \"memory_candidate\": null, \"actions\": [], and \"lookup\": null."
                 )
                 brain_ctx = BrainContext(
                     local_time_str=self._now_dt_provider().strftime("%Y-%m-%d %H:%M (%A)"),
@@ -399,6 +414,8 @@ class EpisodicEngine:
                     actions_allowed=False,
                     active_memory_inventory=None,
                     familiarity_summary=fam_line,
+                    unprompted_self_log=unprompted_self_log,
+                    lookup_allowed=False,
                 )
                 resp = await brain.generate_episodic_text(
                     prompt,

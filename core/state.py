@@ -18,6 +18,8 @@ class FocusContract:
     target_keywords: tuple[str, ...] = ()
     target_processes: tuple[str, ...] = ()
     started_ts: float = 0.0
+    inferred: bool = False
+    source: str = "user"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -25,6 +27,8 @@ class FocusContract:
             "keywords": list(self.target_keywords),
             "processes": list(self.target_processes),
             "started_ts": self.started_ts,
+            "inferred": self.inferred,
+            "source": self.source,
         }
 
     @classmethod
@@ -35,11 +39,15 @@ class FocusContract:
         keywords = tuple(str(k).strip().lower() for k in raw_kw if str(k).strip()) if isinstance(raw_kw, Iterable) and not isinstance(raw_kw, (str, bytes)) else ()
         processes = tuple(str(p).strip().lower() for p in raw_proc if str(p).strip()) if isinstance(raw_proc, Iterable) and not isinstance(raw_proc, (str, bytes)) else ()
         ts_val = float(data["started_ts"]) if "started_ts" in data else (time.monotonic() if started_ts is None else float(started_ts))
+        inferred = bool(data.get("inferred", False))
+        source = str(data.get("source", "user") or "user").strip() or "user"
         return cls(
             goal=goal,
             target_keywords=keywords,
             target_processes=processes,
             started_ts=ts_val,
+            inferred=inferred,
+            source=source,
         )
 
 
@@ -92,10 +100,13 @@ class CompanionState:
         self._max_facts = max(16, int(max_facts))
         self._facts: dict[str, FactEntry] = {}
         self._unsubscribers: list[Callable[[], None]] = []
+        self._bus: EventBus | None = None
+        self._local_system_events: deque[dict[str, str]] = deque(maxlen=20)
 
     def attach(self, bus: EventBus) -> None:
         """Subscribe synchronous CRITICAL handlers so state updates before rules read it."""
         self.detach()
+        self._bus = bus
         self._unsubscribers = [
             bus.subscribe(
                 "sense.fullscreen.entered",
@@ -169,6 +180,16 @@ class CompanionState:
         for unsub in self._unsubscribers:
             unsub()
         self._unsubscribers.clear()
+        self._bus = None
+
+    def get_recent_system_events(self, limit: int = 10) -> list[dict[str, str]]:
+        """Return up to `limit` sanitized recent system milestone events from the attached EventBus."""
+        eff_limit = max(0, min(20, int(limit)))
+        if eff_limit <= 0:
+            return []
+        if self._bus is not None and hasattr(self._bus, "get_recent_system_events"):
+            return self._bus.get_recent_system_events(limit=eff_limit)
+        return [dict(item) for item in list(self._local_system_events)[-eff_limit:]]
 
     def set_mood(self, mood: str) -> bool:
         if not is_valid_pose(mood):
@@ -203,12 +224,16 @@ class CompanionState:
         *,
         keywords: Iterable[str] = (),
         processes: Iterable[str] = (),
+        inferred: bool = False,
+        source: str = "user",
     ) -> FocusContract:
         contract = FocusContract(
             goal=str(goal).strip() or "Focus Session",
             target_keywords=tuple(str(k).strip().lower() for k in keywords if str(k).strip()),
             target_processes=tuple(str(p).strip().lower() for p in processes if str(p).strip()),
             started_ts=self._clock(),
+            inferred=bool(inferred),
+            source=str(source or "user").strip() or "user",
         )
         self.active_contract = contract
         self.ignored_strikes = 0
@@ -366,6 +391,8 @@ class CompanionState:
             str(p.get("goal", "Focus Session")),
             keywords=p.get("keywords", p.get("target_keywords", ())),
             processes=p.get("processes", p.get("target_processes", ())),
+            inferred=bool(p.get("inferred", False)),
+            source=str(p.get("source", "user") or "user"),
         )
 
     def _on_contract_cleared(self, event: Event) -> None:

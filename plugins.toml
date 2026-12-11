@@ -79,6 +79,25 @@ self_correct_pose = "copilot"
 distraction_keywords = ["youtube", "reddit", "x.com", " / x", "twitter", "twitch", "netflix", "tiktok", "instagram"]
 distraction_processes = []
 
+[rules.auto_focus]
+enabled = true
+mode = "soft_auto"
+sustained_minutes = 12
+brief_lookup_grace_s = 90
+dismiss_cooldown_minutes = 90
+grace_multiplier = 1.25
+trusted_work_apps = [
+    "code.exe",
+    "devenv.exe",
+    "godot*.exe",
+    "blender.exe",
+    "windowsterminal.exe",
+    "antigravity*.exe",
+    "pycharm64.exe",
+    "obsidian.exe",
+    "cursor.exe",
+]
+
 [rules.late_night]
 enabled = true
 bedtime_hour = 1

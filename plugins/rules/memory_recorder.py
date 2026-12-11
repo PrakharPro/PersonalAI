@@ -18,6 +18,7 @@ class _ActiveFocusSession:
     goal: str
     started_at: float
     distraction_count: int = 0
+    inferred: bool = False
 
 
 def _build_session_note(
@@ -72,6 +73,7 @@ class MemoryRecorderRule:
                 ended_at=now,
                 status="cancelled",
                 distraction_count=session.distraction_count,
+                inferred=session.inferred,
             )
 
         while self._pending_tasks:
@@ -90,8 +92,9 @@ class MemoryRecorderRule:
         ended_at: float,
         status: str,
         distraction_count: int,
+        inferred: bool = False,
     ) -> asyncio.Task[None]:
-        log_memories = self._log_session_memories
+        log_memories = self._log_session_memories and not inferred
 
         async def _runner() -> None:
             notes = _build_session_note(
@@ -164,7 +167,13 @@ class MemoryRecorderRule:
             now = self._wall_clock()
             prev = self._active_session
             goal = str(event.payload.get("goal") or "").strip() or "Focus Session"
-            self._active_session = _ActiveFocusSession(goal=goal, started_at=now, distraction_count=0)
+            inferred = bool(event.payload.get("inferred", False))
+            self._active_session = _ActiveFocusSession(
+                goal=goal,
+                started_at=now,
+                distraction_count=0,
+                inferred=inferred,
+            )
             if prev is not None:
                 task = self._spawn_persist(
                     memory=memory,
@@ -173,6 +182,7 @@ class MemoryRecorderRule:
                     ended_at=now,
                     status="cancelled",
                     distraction_count=prev.distraction_count,
+                    inferred=prev.inferred,
                 )
                 await task
             return
@@ -190,10 +200,12 @@ class MemoryRecorderRule:
                 goal = str(event.payload.get("goal") or "").strip() or "Focus Session"
                 started_at = now
                 distraction_count = 0
+                inferred = bool(event.payload.get("inferred", False))
             else:
                 goal = session.goal
                 started_at = session.started_at
                 distraction_count = session.distraction_count
+                inferred = session.inferred or bool(event.payload.get("inferred", False))
             status = "completed" if bool(event.payload.get("completed")) else "cancelled"
             task = self._spawn_persist(
                 memory=memory,
@@ -202,6 +214,7 @@ class MemoryRecorderRule:
                 ended_at=now,
                 status=status,
                 distraction_count=distraction_count,
+                inferred=inferred,
             )
             await task
             return
@@ -218,5 +231,6 @@ class MemoryRecorderRule:
                     ended_at=now,
                     status="cancelled",
                     distraction_count=session.distraction_count,
+                    inferred=session.inferred,
                 )
                 await task

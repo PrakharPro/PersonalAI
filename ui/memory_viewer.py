@@ -84,6 +84,8 @@ _ACTION_TYPE_COLORS: dict[str, tuple[str, str]] = {
     "contract_set": ("#5FA5E1", "#1A2B3D"),
     "contract_complete": ("#69C391", "#1B3326"),
     "contract_cancel": ("#C78D75", "#35241E"),
+    "contract_auto_set": ("#6BC6D6", "#183036"),
+    "contract_auto_dismissed": ("#A9B4C4", "#252932"),
     "tutor_help": ("#83B8F2", "#1A2B3D"),
     "vision_help": ("#A495EE", "#26213F"),
     "quiz_asked": ("#6BC6D6", "#183036"),

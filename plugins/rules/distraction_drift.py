@@ -93,6 +93,7 @@ class DistractionDriftRule:
 
         self._grace_period_s: float = 90.0
         self._strike2_delay_s: float = 120.0
+        self._inferred_grace_multiplier: float = 1.25
         self._jitter_ratio: float = 0.0
         self._self_correct_pose: str = "copilot"
         self._distraction_keywords: tuple[str, ...] = DEFAULT_DISTRACTION_KEYWORDS
@@ -112,6 +113,11 @@ class DistractionDriftRule:
         cfg = ctx.config
         self._grace_period_s = max(0.05, float(cfg.get("grace_period_s", 90.0)))
         self._strike2_delay_s = max(0.05, float(cfg.get("strike2_delay_s", 120.0)))
+        auto_focus_cfg = ctx.global_config.get("rules", {}).get("auto_focus", {})
+        self._inferred_grace_multiplier = max(
+            1.0,
+            float(cfg.get("inferred_grace_multiplier", auto_focus_cfg.get("grace_multiplier", 1.25))),
+        )
         if "jitter_ratio" in cfg:
             self._jitter_ratio = max(0.0, min(0.5, float(cfg["jitter_ratio"])))
         else:
@@ -208,7 +214,10 @@ class DistractionDriftRule:
                 return
             if self._grace_handle is None and not self._strike1_sent:
                 loop = self._loop or asyncio.get_running_loop()
-                grace_s = apply_jitter(self._grace_period_s, self._jitter_ratio, rng=self._rng)
+                base_grace_s = self._grace_period_s
+                if state.active_contract.inferred:
+                    base_grace_s *= self._inferred_grace_multiplier
+                grace_s = apply_jitter(base_grace_s, self._jitter_ratio, rng=self._rng)
                 self._grace_handle = loop.call_later(grace_s, self._on_grace_expired)
             return
 

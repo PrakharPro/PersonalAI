@@ -8,10 +8,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from core.brain import BrainContext
+from core.brain import BrainContext, BrainResponse
 from core.bus import Event, Priority
 from core.gate import ReactionIntent
 from core.loader import PluginContext, rule
+from core.memory import format_activity_micro_entry
 from core.state import CompanionState
 from core.vision import capture_screen_on_demand
 
@@ -43,6 +44,16 @@ _FOCUS_PREFIXES: tuple[str, ...] = (
 )
 _FOCUS_DONE_EXACT = frozenset({"done", "done focusing", "finished", "contract done"})
 _FOCUS_CANCEL_EXACT = frozenset({"cancel focus", "stop focus", "clear contract"})
+_FOCUS_DISMISS_EXACT = frozenset(
+    {
+        "not focusing",
+        "just browsing",
+        "chill, not working",
+        "chill not working",
+        "not working",
+    }
+)
+MAX_LOOKUP_HOPS: int = 1
 _PRIVACY_ON_EXACT = frozenset({"/privacy on", "privacy mode", "offline mode"})
 _PRIVACY_OFF_EXACT = frozenset({"/privacy off", "cloud mode"})
 _REMEMBER_PREFIXES: tuple[str, ...] = ("remember:", "remember that ")
@@ -357,6 +368,15 @@ def classify_quick_reply(
             clean_text=raw,
         )
 
+    low_norm = " ".join(low.rstrip(".!?").split())
+    if low_norm in _FOCUS_DISMISS_EXACT:
+        return QuickReplyClassification(
+            kind="focus_dismiss",
+            mode="banter",
+            needs_vision=False,
+            clean_text=raw,
+        )
+
     if low in _PRIVACY_ON_EXACT:
         return QuickReplyClassification(
             kind="privacy_on",
@@ -532,6 +552,8 @@ class BrainChatRule:
         if event.topic == "user.quick_reply" and state is not None:
             if state.get_fact("study.quiz_consumed_ts") == event.ts:
                 return
+            if state.get_fact("auto_focus.reply_consumed_ts") == event.ts:
+                return
 
         if state is not None and state.fullscreen_active:
             return
@@ -657,10 +679,19 @@ class BrainChatRule:
             if classified.kind == "focus_cancel":
                 has_active_contract = state is not None and state.active_contract is not None
                 goal = state.active_contract.goal if has_active_contract else ""
+                was_inferred = bool(state.active_contract.inferred) if has_active_contract else False
+                clear_payload: dict[str, Any] = {"completed": False, "goal": goal}
+                if was_inferred:
+                    clear_payload["dismissed"] = True
+                    clear_payload["inferred"] = True
+                    if state is not None:
+                        auto_cfg = self._ctx.global_config.get("rules", {}).get("auto_focus", {})
+                        cooldown_min = float(auto_cfg.get("dismiss_cooldown_minutes", 90.0))
+                        state.set_fact("auto_focus.dismiss_cooldown", True, ttl_s=max(0.0, cooldown_min * 60.0))
                 self._ctx.bus.emit_nowait(
                     Event(
                         topic="state.contract.cleared",
-                        payload={"completed": False, "goal": goal},
+                        payload=clear_payload,
                         source="brain_chat",
                         priority=Priority.HIGH,
                     )
@@ -668,12 +699,60 @@ class BrainChatRule:
                 if has_active_contract:
                     await self._log_activity(
                         self._ctx.memory,
-                        "contract_cancel",
-                        f"Cancelled focus contract: {_sanitize_activity_text(goal, max_len=140)}",
+                        "contract_auto_dismissed" if was_inferred else "contract_cancel",
+                        (
+                            f"Dismissed auto-focus session: {_sanitize_activity_text(goal, max_len=140)}"
+                            if was_inferred
+                            else f"Cancelled focus contract: {_sanitize_activity_text(goal, max_len=140)}"
+                        ),
                         trigger_source="user_chat",
                     )
                 self._emit_reply_intent(
                     text="Focus contract cleared.",
+                    pose="grounded" if snark_locked_now else "chill",
+                )
+                return
+
+            if classified.kind == "focus_dismiss":
+                auto_cfg = self._ctx.global_config.get("rules", {}).get("auto_focus", {})
+                cooldown_min = float(auto_cfg.get("dismiss_cooldown_minutes", 90.0))
+                cooldown_s = max(0.0, cooldown_min * 60.0)
+                has_active_contract = state is not None and state.active_contract is not None
+                goal = state.active_contract.goal if has_active_contract else ""
+                was_inferred = bool(state.active_contract.inferred) if has_active_contract else False
+                if state is not None:
+                    state.delete_fact("auto_focus.pending_offer")
+                    state.set_fact("auto_focus.dismiss_cooldown", True, ttl_s=cooldown_s)
+                if has_active_contract:
+                    self._ctx.bus.emit_nowait(
+                        Event(
+                            topic="state.contract.cleared",
+                            payload={
+                                "completed": False,
+                                "goal": goal,
+                                "dismissed": True,
+                                "inferred": was_inferred,
+                            },
+                            source="brain_chat",
+                            priority=Priority.HIGH,
+                        )
+                    )
+                await self._log_activity(
+                    self._ctx.memory,
+                    "contract_auto_dismissed",
+                    (
+                        f"Dismissed auto-focus session: {_sanitize_activity_text(goal, max_len=140)}"
+                        if goal
+                        else "Dismissed auto-focus (user not focusing)"
+                    ),
+                    trigger_source="user_chat",
+                )
+                self._emit_reply_intent(
+                    text=(
+                        "No problem—cleared that and I'll back off for a bit."
+                        if has_active_contract
+                        else "Got it—staying hands-off on focus sessions for a while."
+                    ),
                     pose="grounded" if snark_locked_now else "chill",
                 )
                 return
@@ -811,6 +890,7 @@ class BrainChatRule:
                 needs_vision=classified.needs_vision,
                 provenance=provenance,
                 allow_actions=is_trusted_user,
+                is_user_reply=(event.topic == "user.quick_reply"),
             ),
             name=f"brain_chat:turn:{gen}",
         )
@@ -1075,6 +1155,71 @@ class BrainChatRule:
                 )
         return report
 
+    async def _execute_readonly_lookup(
+        self,
+        *,
+        ctx: PluginContext,
+        state: CompanionState | None,
+        lookup: Mapping[str, Any],
+    ) -> tuple[str, ...]:
+        ltype = str(lookup.get("type", "")).strip().lower()
+        try:
+            if ltype == "activity_log":
+                if ctx.memory is None or not hasattr(ctx.memory, "get_activity_log"):
+                    return ("activity_log unavailable",)
+                days = int(lookup.get("days", 7))
+                limit = int(lookup.get("limit", 25))
+                raw_act = lookup.get("action_type")
+                act_types = [str(raw_act)] if raw_act else None
+                rows = await asyncio.to_thread(
+                    ctx.memory.get_activity_log,
+                    days=days,
+                    action_types=act_types,
+                    limit=limit,
+                )
+                if not rows:
+                    return ("no matching activity_log entries",)
+                return tuple(format_activity_micro_entry(r) for r in rows)
+
+            if ltype == "active_memories":
+                if ctx.memory is None or not hasattr(ctx.memory, "list_active_compact"):
+                    return ("memory store unavailable",)
+                limit = int(lookup.get("limit", 30))
+                raw_cat = lookup.get("category")
+                categories = str(raw_cat) if raw_cat else None
+                compact_rows = await asyncio.to_thread(
+                    ctx.memory.list_active_compact,
+                    limit,
+                    categories=categories,
+                )
+                if not compact_rows:
+                    return ("no active memories found",)
+                return tuple(
+                    f"id={mid} [{cat}] {_sanitize_activity_text(content, max_len=160)}"
+                    for mid, cat, content in compact_rows
+                )
+
+            if ltype == "recent_events":
+                limit = int(lookup.get("limit", 15))
+                if state is not None and hasattr(state, "get_recent_system_events"):
+                    events = state.get_recent_system_events(limit=limit)
+                elif hasattr(ctx.bus, "get_recent_system_events"):
+                    events = ctx.bus.get_recent_system_events(limit=limit)
+                else:
+                    events = []
+                if not events:
+                    return ("no recent system events",)
+                return tuple(
+                    f"{ev.get('timestamp', '')} | {ev.get('event_name', '')} | "
+                    f"{_sanitize_activity_text(ev.get('summary', ''), max_len=140)}"
+                    for ev in events
+                )
+        except Exception:
+            logger.warning("Read-only self-lookup failed for type=%s", ltype, exc_info=True)
+            return ("lookup failed: unavailable",)
+
+        return ("unsupported lookup type",)
+
     async def _run_brain_turn(
         self,
         *,
@@ -1084,6 +1229,7 @@ class BrainChatRule:
         needs_vision: bool,
         provenance: str = "user_explicit",
         allow_actions: bool = True,
+        is_user_reply: bool = False,
     ) -> None:
         try:
             ctx = self._ctx
@@ -1130,6 +1276,7 @@ class BrainChatRule:
             if gen != self._generation or self._ctx is None:
                 return
 
+            trusted_user_turn = bool(allow_actions and provenance == "user_explicit" and is_user_reply)
             is_mgmt_turn = bool(allow_actions and is_memory_management_intent(clean_text))
             is_activity_turn = bool(allow_actions and is_activity_log_intent(clean_text))
             rolling_summary = ""
@@ -1137,6 +1284,7 @@ class BrainChatRule:
             retrieved_memories: tuple[str, ...] = ()
             active_memory_inventory: tuple[str, ...] | None = None
             activity_log: tuple[str, ...] | None = None
+            recent_self_log: tuple[str, ...] | None = None
             if ctx.memory is not None:
                 try:
                     summary_obj = await asyncio.to_thread(ctx.memory.get_rolling_summary, 7)
@@ -1168,6 +1316,12 @@ class BrainChatRule:
                             limit=20,
                         )
                         activity_log = tuple(_format_activity_entry(r) for r in activity_rows)
+                    if trusted_user_turn and hasattr(ctx.memory, "get_activity_log"):
+                        micro_rows = await asyncio.to_thread(
+                            ctx.memory.get_activity_log,
+                            limit=5,
+                        )
+                        recent_self_log = tuple(format_activity_micro_entry(r) for r in micro_rows)
                 except Exception:
                     logger.warning("On-demand memory retrieval failed", exc_info=True)
 
@@ -1195,6 +1349,8 @@ class BrainChatRule:
                 actions_allowed=allow_actions,
                 familiarity_summary=familiarity_summary,
                 activity_log=activity_log,
+                recent_self_log=recent_self_log,
+                lookup_allowed=trusted_user_turn,
             )
 
             resp = await brain.respond(
@@ -1206,6 +1362,84 @@ class BrainChatRule:
 
             if gen != self._generation or self._ctx is None:
                 return
+
+            if getattr(resp, "lookup", None) is not None:
+                if not trusted_user_turn:
+                    logger.warning(
+                        "Blocked lookup from non-user/untrusted origin (provenance=%s)",
+                        provenance,
+                    )
+                    if not str(resp.bubble).strip():
+                        return
+                else:
+                    can_hop = brain.consume_lookup_hop() if hasattr(brain, "consume_lookup_hop") else True
+                    if not can_hop:
+                        if not str(resp.bubble).strip():
+                            resp = BrainResponse(
+                                mood="grounded" if snark_locked else "chill",
+                                delay_seconds=0.2,
+                                bubble="Hit my daily self-lookup cap—check the Memory Viewer or ask again tomorrow.",
+                                follow_up_mode="none",
+                                provider="local_fallback",
+                                model="local_fallback",
+                            )
+                    else:
+                        state_mid = self._state()
+                        lookup_lines = await self._execute_readonly_lookup(
+                            ctx=ctx,
+                            state=state_mid,
+                            lookup=resp.lookup,
+                        )
+                        if gen != self._generation or self._ctx is None:
+                            return
+                        hop1_ctx = BrainContext(
+                            local_time_str=brain_ctx.local_time_str,
+                            active_window_process=brain_ctx.active_window_process,
+                            active_window_title=brain_ctx.active_window_title,
+                            contract_goal=brain_ctx.contract_goal,
+                            snark_locked=brain_ctx.snark_locked,
+                            frustration_active=brain_ctx.frustration_active,
+                            late_night=brain_ctx.late_night,
+                            rolling_summary=brain_ctx.rolling_summary,
+                            retrieved_memories=brain_ctx.retrieved_memories,
+                            privacy_mode=brain_ctx.privacy_mode,
+                            contract_keywords=brain_ctx.contract_keywords,
+                            active_memory_inventory=brain_ctx.active_memory_inventory,
+                            actions_allowed=brain_ctx.actions_allowed,
+                            familiarity_summary=brain_ctx.familiarity_summary,
+                            activity_log=brain_ctx.activity_log,
+                            recent_self_log=brain_ctx.recent_self_log,
+                            self_lookup_result=lookup_lines,
+                            lookup_allowed=False,
+                        )
+                        try:
+                            resp = await brain.respond(
+                                clean_text,
+                                context=hop1_ctx,
+                                mode=mode,
+                                image_b64=image_b64,
+                            )
+                        except Exception:
+                            logger.warning("Hop-1 self-lookup follow-up failed", exc_info=True)
+                            resp = BrainResponse(
+                                mood="grounded" if snark_locked else "chill",
+                                delay_seconds=0.2,
+                                bubble="Couldn't finish checking my logs right now—try again in a moment.",
+                                follow_up_mode="none",
+                                provider="local_fallback",
+                                model="local_fallback",
+                            )
+                        if gen != self._generation or self._ctx is None:
+                            return
+                        if not str(resp.bubble).strip():
+                            resp = BrainResponse(
+                                mood="grounded" if snark_locked else "chill",
+                                delay_seconds=0.2,
+                                bubble="Checked my logs, nothing clear matched that.",
+                                follow_up_mode="none",
+                                provider=resp.provider,
+                                model=resp.model,
+                            )
 
             state_after = self._state()
             if state_after is not None and state_after.fullscreen_active:

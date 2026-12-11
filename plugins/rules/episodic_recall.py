@@ -7,16 +7,83 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
+from core.brain import BrainContext
 from core.bus import Event, Priority
 from core.episodic import EpisodicEngine
 from core.gate import ReactionIntent
 from core.loader import PluginContext, rule
+from core.memory import fetch_unprompted_self_log
 from core.state import CompanionState
 from plugins.rules.brain_chat import _resolve_event_provenance
 from plugins.rules.late_night import is_late_night_time
 from plugins.senses._win32 import get_idle_seconds
+from ui.protocol import is_valid_pose
 
 logger = logging.getLogger(__name__)
+
+_MEANINGFUL_SELF_CHECK_TYPES: frozenset[str] = frozenset(
+    {
+        "tutor_help",
+        "vision_help",
+        "memory_add",
+        "memory_forget",
+        "memory_clear_category",
+        "memory_supersede",
+        "memory_restore",
+        "contract_cancel",
+        "contract_auto_set",
+        "contract_set",
+    }
+)
+
+
+def _inspect_local_self_check_candidates(
+    memory: Any,
+    *,
+    now_wall: float,
+) -> tuple[bool, tuple[str, ...]]:
+    """Inspect 24h activity log & focus sessions locally (0 tokens) before any LLM call."""
+    if memory is None:
+        return False, ()
+    meaningful = False
+    if hasattr(memory, "get_activity_log"):
+        try:
+            recent_acts = memory.get_activity_log(since_hours=24, limit=15, now=now_wall)
+            if any(
+                str(row.get("action_type", "")).strip().lower() in _MEANINGFUL_SELF_CHECK_TYPES
+                for row in recent_acts
+            ):
+                meaningful = True
+        except Exception:
+            logger.debug("Local self-check activity_log inspection failed", exc_info=True)
+
+    if not meaningful and hasattr(memory, "list_focus_sessions"):
+        try:
+            cutoff = now_wall - 86400.0
+            sessions = memory.list_focus_sessions(days=1, limit=10, now=now_wall)
+            for sess in sessions:
+                ref_ts = float(sess.ended_at if sess.ended_at is not None else sess.started_at)
+                if ref_ts < cutoff:
+                    continue
+                if sess.status == "cancelled" or sess.ended_at is None:
+                    meaningful = True
+                    break
+        except Exception:
+            logger.debug("Local self-check focus_sessions inspection failed", exc_info=True)
+
+    if not meaningful:
+        return False, ()
+
+    log_lines = fetch_unprompted_self_log(
+        memory,
+        hours=48.0,
+        activity_limit=10,
+        session_limit=5,
+        now=now_wall,
+    )
+    if not log_lines:
+        return False, ()
+    return True, log_lines
 
 
 @rule(
@@ -60,6 +127,11 @@ class EpisodicRecallRule:
         self._morning_checked_date: str = ""
         self._morning_timer: asyncio.TimerHandle | None = None
         self._pending_tasks: set[asyncio.Task[Any]] = set()
+        self._self_check_away_seconds: float = 1800.0
+        self._self_check_cooldown_seconds: float = 14400.0
+        self._self_check_armed: bool = False
+        self._last_self_check_wall_ts: float = 0.0
+        self._self_check_lock: asyncio.Lock = asyncio.Lock()
 
     @property
     def engine(self) -> EpisodicEngine | None:
@@ -78,6 +150,11 @@ class EpisodicRecallRule:
         self._recorded_active_date = ""
         self._recorded_late_night_date = ""
         self._morning_checked_date = ""
+        self._self_check_away_seconds = max(60.0, float(ctx.config.get("self_check_away_seconds", 1800.0)))
+        self._self_check_cooldown_seconds = max(0.0, float(ctx.config.get("self_check_cooldown_seconds", 14400.0)))
+        self._self_check_armed = False
+        self._last_self_check_wall_ts = 0.0
+        self._self_check_lock = asyncio.Lock()
         self._cancel_morning_timer()
 
     async def stop(self) -> None:
@@ -259,6 +336,152 @@ class EpisodicRecallRule:
             )
         )
 
+    async def _maybe_run_unprompted_self_check(self) -> None:
+        async with self._self_check_lock:
+            ctx = self._ctx
+            engine = self._engine
+            if (
+                not self._self_check_armed
+                or ctx is None
+                or engine is None
+                or ctx.memory is None
+                or not engine.config.enabled
+            ):
+                return
+
+            state = self._state()
+            if state is not None and (state.fullscreen_active or state.is_in_cooldown()):
+                return
+
+            today_str = self._now_dt_provider().strftime("%Y-%m-%d")
+            now_wall = float(self._wall_clock())
+            memory = ctx.memory
+
+            def _check_gates_and_log() -> tuple[str, tuple[str, ...]]:
+                if self._morning_checked_date == today_str:
+                    return "morning_fired", ()
+                if memory.get_meta("last_morning_callback_date") == today_str:
+                    return "morning_fired", ()
+                if engine.find_pending_morning_note(memory, today_str=today_str) is not None:
+                    return "morning_pending", ()
+
+                last_ts = self._last_self_check_wall_ts
+                raw_meta_ts = memory.get_meta("last_self_check_ts")
+                if raw_meta_ts:
+                    try:
+                        last_ts = max(last_ts, float(raw_meta_ts))
+                    except (TypeError, ValueError):
+                        pass
+                if last_ts > 0.0 and (now_wall - last_ts) < self._self_check_cooldown_seconds:
+                    return "cooldown", ()
+
+                meaningful, lines = _inspect_local_self_check_candidates(memory, now_wall=now_wall)
+                if not meaningful:
+                    return "empty", ()
+                return "ok", lines
+
+            gate_status, log_lines = await asyncio.to_thread(_check_gates_and_log)
+            if gate_status != "ok" or self._ctx is None:
+                self._self_check_armed = False
+                return
+
+            self._self_check_armed = False
+            brain = ctx.brain
+            if brain is None:
+                return
+            can_ok, _reason = brain.can_attempt_autonomous_quip(
+                state_privacy_mode=bool(state and state.privacy_mode),
+                memory=memory,
+            )
+            if not can_ok:
+                return
+
+            snark_locked = bool(state and (state.snark_locked or state.frustration_active))
+            fam_line = ""
+            try:
+                fam_line = await asyncio.to_thread(lambda: memory.get_companion_stats().to_context_line())
+            except Exception:
+                fam_line = ""
+
+            cur_win = state.current_window if state is not None else None
+            active_contract = state.active_contract if state is not None else None
+            brain_ctx = BrainContext(
+                local_time_str=self._now_dt_provider().strftime("%Y-%m-%d %H:%M (%A)"),
+                active_window_process=cur_win.process if cur_win is not None else "",
+                active_window_title=cur_win.title if cur_win is not None else "",
+                contract_goal=active_contract.goal if active_contract is not None else None,
+                snark_locked=snark_locked,
+                frustration_active=bool(state and state.frustration_active),
+                privacy_mode=bool(state and state.privacy_mode),
+                contract_keywords=active_contract.target_keywords if active_contract is not None else (),
+                actions_allowed=False,
+                familiarity_summary=fam_line,
+                unprompted_self_log=log_lines,
+                lookup_allowed=False,
+            )
+            prompt = (
+                "Unprompted self-check after boot or return. "
+                "Using ONLY the verified entries in [UNPROMPTED SELF LOG], offer 1 brief, casual roommate follow-up "
+                "(<= 140 chars) on a recent unfinished/cancelled focus session, debugging help, or memory update. "
+                "NEVER invent events not listed in [UNPROMPTED SELF LOG]. "
+                "Set \"memory_candidate\": null, \"actions\": [], and \"lookup\": null."
+            )
+            resp = await brain.generate_autonomous_quip(
+                prompt,
+                context=brain_ctx,
+                memory=memory,
+                timeout_s=engine.config.llm_timeout_s,
+            )
+            if resp is None or not str(resp.bubble).strip() or self._ctx is None:
+                return
+
+            state_after = self._state()
+            if state_after is not None and state_after.fullscreen_active:
+                return
+
+            self._last_self_check_wall_ts = now_wall
+            clean_bubble = " ".join(str(resp.bubble).split())
+            if len(clean_bubble) > 180:
+                clean_bubble = clean_bubble[:177].rstrip() + "..."
+            pose = "grounded" if snark_locked else (resp.mood if is_valid_pose(resp.mood) else "chill")
+
+            def _record_check() -> None:
+                memory.set_meta("last_self_check_ts", str(now_wall))
+                if hasattr(memory, "log_activity"):
+                    snip = clean_bubble[:137].rstrip() + "..." if len(clean_bubble) > 140 else clean_bubble
+                    memory.log_activity(
+                        "autonomous_quip",
+                        f"Unprompted self-check: {snip}",
+                        trigger_source="proactive_rule",
+                        now=now_wall,
+                    )
+
+            try:
+                await asyncio.to_thread(_record_check)
+            except Exception:
+                logger.debug("Failed persisting unprompted self-check metadata", exc_info=True)
+
+            intent = ReactionIntent(
+                rule_id="episodic_recall",
+                category="self_log_followup",
+                pose=pose,
+                mood=pose,
+                text=clean_bubble,
+                delay_seconds=0.5,
+                priority=Priority.LOW,
+                require_breakpoint=True,
+                allow_silent_glance=False,
+                preserve_text_when_grounded=True,
+            )
+            self._ctx.bus.emit_nowait(
+                Event(
+                    topic="reaction.intent",
+                    payload=intent.to_payload(),
+                    source="episodic_recall",
+                    priority=Priority.LOW,
+                )
+            )
+
     async def _run_digest(self) -> None:
         ctx = self._ctx
         engine = self._engine
@@ -298,7 +521,13 @@ class EpisodicRecallRule:
             self._session_date = today_str
             self._engine.record_activity()
             self._record_daily_familiarity(now_dt=now_dt, state=state)
+            self._self_check_armed = True
             self._spawn_tracked(self._arm_morning_timer_if_pending(), name="episodic_recall:boot_arm")
+            if state is None or not state.fullscreen_active:
+                self._spawn_tracked(
+                    self._maybe_run_unprompted_self_check(),
+                    name="episodic_recall:boot_self_check",
+                )
             return
 
         if topic == "system.stopping":
@@ -317,6 +546,17 @@ class EpisodicRecallRule:
         if topic == "sense.idle.resumed":
             self._engine.record_idle_resumed()
             self._record_daily_familiarity(now_dt=now_dt, state=state)
+            away_s = max(
+                float(event.payload.get("was_idle_seconds", 0.0) or 0.0),
+                float(event.payload.get("reached_threshold", 0.0) or 0.0),
+            )
+            if away_s >= self._self_check_away_seconds:
+                self._self_check_armed = True
+                if state is None or not state.fullscreen_active:
+                    self._spawn_tracked(
+                        self._maybe_run_unprompted_self_check(),
+                        name="episodic_recall:idle_self_check",
+                    )
             if (self._clock() - self._boot_or_return_ts) >= self._engine.config.morning_settle_seconds:
                 self._spawn_tracked(
                     self._maybe_emit_morning_callback(),
@@ -327,6 +567,11 @@ class EpisodicRecallRule:
         if topic in ("sense.window.changed", "sense.fullscreen.exited"):
             self._engine.record_activity()
             self._record_daily_familiarity(now_dt=now_dt, state=state)
+            if self._self_check_armed and (state is None or not state.fullscreen_active):
+                self._spawn_tracked(
+                    self._maybe_run_unprompted_self_check(),
+                    name="episodic_recall:breakpoint_self_check",
+                )
             if (self._clock() - self._boot_or_return_ts) >= self._engine.config.morning_settle_seconds:
                 self._spawn_tracked(
                     self._maybe_emit_morning_callback(),

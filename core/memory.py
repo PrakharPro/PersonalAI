@@ -64,6 +64,8 @@ ACTIVITY_ACTION_TYPES: tuple[str, ...] = (
     "contract_set",
     "contract_complete",
     "contract_cancel",
+    "contract_auto_set",
+    "contract_auto_dismissed",
     "tutor_help",
     "vision_help",
     "quiz_asked",
@@ -79,6 +81,9 @@ ACTIVITY_TRIGGER_SOURCES: tuple[str, ...] = (
 )
 DEFAULT_ACTIVITY_LOG_MAX_ROWS: int = 500
 _ACTIVITY_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_LOG_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_LOG_DATA_URI_RE = re.compile(r"data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+", flags=re.IGNORECASE)
+_LOG_BASE64_RE = re.compile(r"[A-Za-z0-9+/]{64,}={0,2}")
 
 
 def _to_utc_datetime(
@@ -164,6 +169,101 @@ def _row_to_activity_dict(row: sqlite3.Row) -> dict[str, Any]:
         "target_ids": parsed_ids,
         "trigger_source": str(row["trigger_source"]),
     }
+
+
+def _sanitize_log_line(value: Any, *, max_len: int = 160) -> str:
+    raw = str(value or "")
+    raw = _LOG_DATA_URI_RE.sub("[image]", raw)
+    raw = _LOG_BASE64_RE.sub("[omitted]", raw)
+    raw = _LOG_HTML_TAG_RE.sub(" ", raw)
+    cleaned = " ".join(_ACTIVITY_CTRL_RE.sub(" ", raw).split())
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 3].rstrip() + "..."
+    return cleaned
+
+
+def _format_local_hhmm(raw_ts: Any) -> str:
+    text = str(raw_ts or "").strip()
+    if not text:
+        return "unknown"
+    try:
+        iso_norm = text[:-1] + "+00:00" if text.endswith("Z") else text
+        dt = datetime.fromisoformat(iso_norm)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone().strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return text
+
+
+def format_activity_micro_entry(entry: Mapping[str, Any], *, max_summary_len: int = 160) -> str:
+    """Format an activity log row into compact `timestamp | action_type | summary | ids` form."""
+    ts_str = _format_local_hhmm(entry.get("created_at", ""))
+    act = str(entry.get("action_type", "")).strip() or "unknown"
+    summary = _sanitize_log_line(entry.get("summary", ""), max_len=max_summary_len) or "(empty)"
+    raw_ids = entry.get("target_ids")
+    ids = (
+        [int(x) for x in raw_ids if not isinstance(x, bool) and int(x) > 0]
+        if isinstance(raw_ids, list)
+        else []
+    )
+    return f"{ts_str} | {act} | {summary} | ids={ids}"
+
+
+def fetch_unprompted_self_log(
+    memory: Any,
+    *,
+    hours: float = 48.0,
+    activity_limit: int = 10,
+    session_limit: int = 5,
+    now: float | None = None,
+) -> tuple[str, ...]:
+    """Read-only helper returning recent activity log rows and focus sessions within `hours`."""
+    if memory is None:
+        return ()
+    eff_hours = max(1.0, float(hours))
+    eff_now = float(time.time() if now is None else now)
+    cutoff = eff_now - eff_hours * 3600.0
+    lines: list[str] = []
+
+    if hasattr(memory, "get_activity_log"):
+        try:
+            rows = memory.get_activity_log(
+                since_hours=eff_hours,
+                limit=max(0, int(activity_limit)),
+                now=eff_now,
+            )
+            for row in rows:
+                line = f"activity: {format_activity_micro_entry(row, max_summary_len=140)}"
+                lines.append(_sanitize_log_line(line, max_len=220))
+        except Exception:
+            logger.debug("Failed reading activity log for unprompted self-log", exc_info=True)
+
+    if hasattr(memory, "list_focus_sessions"):
+        try:
+            days_arg = max(1, int(math.ceil(eff_hours / 24.0)))
+            sessions = memory.list_focus_sessions(
+                days=days_arg,
+                limit=max(0, int(session_limit)),
+                now=eff_now,
+            )
+            for sess in sessions:
+                ref_ts = float(sess.ended_at if sess.ended_at is not None else sess.started_at)
+                if ref_ts < cutoff:
+                    continue
+                ts_str = datetime.fromtimestamp(ref_ts).strftime("%Y-%m-%d %H:%M")
+                end_ts = float(sess.ended_at if sess.ended_at is not None else eff_now)
+                mins = max(0.0, (end_ts - float(sess.started_at)) / 60.0)
+                goal = _sanitize_log_line(sess.goal, max_len=80) or "Focus Session"
+                line = (
+                    f"focus_session: {ts_str} | {sess.status} | {goal} "
+                    f"({mins:.0f}m, {int(sess.distraction_count)} distractions)"
+                )
+                lines.append(_sanitize_log_line(line, max_len=220))
+        except Exception:
+            logger.debug("Failed reading focus sessions for unprompted self-log", exc_info=True)
+
+    return tuple(lines)
 
 
 def compute_familiarity_tier(days_active: int) -> str:
@@ -733,6 +833,7 @@ class MemoryStore:
                         'memory_add', 'memory_forget', 'memory_clear_category',
                         'memory_supersede', 'memory_restore',
                         'contract_set', 'contract_complete', 'contract_cancel',
+                        'contract_auto_set', 'contract_auto_dismissed',
                         'tutor_help', 'vision_help', 'quiz_asked',
                         'snark_lock', 'privacy_mode', 'autonomous_quip'
                     )),
@@ -814,6 +915,56 @@ class MemoryStore:
                         "CREATE INDEX IF NOT EXISTS idx_memories_pending_followup "
                         "ON memories(pending_followup, is_deleted, valid_to, created_at DESC)"
                     )
+
+                    act_tbl_row = conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'assistant_activity_log'"
+                    ).fetchone()
+                    act_sql = str(act_tbl_row["sql"] or "") if act_tbl_row is not None else ""
+                    if (
+                        "contract_auto_set" not in act_sql
+                        or "contract_auto_dismissed" not in act_sql
+                    ):
+                        conn.execute("DROP TABLE IF EXISTS assistant_activity_log_new")
+                        conn.execute(
+                            """
+                            CREATE TABLE assistant_activity_log_new (
+                                id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                                created_at     TEXT NOT NULL,
+                                action_type    TEXT NOT NULL CHECK (action_type IN (
+                                    'memory_add', 'memory_forget', 'memory_clear_category',
+                                    'memory_supersede', 'memory_restore',
+                                    'contract_set', 'contract_complete', 'contract_cancel',
+                                    'contract_auto_set', 'contract_auto_dismissed',
+                                    'tutor_help', 'vision_help', 'quiz_asked',
+                                    'snark_lock', 'privacy_mode', 'autonomous_quip'
+                                )),
+                                summary        TEXT NOT NULL,
+                                target_ids     TEXT NULL,
+                                trigger_source TEXT NOT NULL CHECK (trigger_source IN (
+                                    'user_chat', 'study_copilot', 'proactive_rule', 'system'
+                                ))
+                            )
+                            """
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO assistant_activity_log_new (
+                                id, created_at, action_type, summary, target_ids, trigger_source
+                            )
+                            SELECT id, created_at, action_type, summary, target_ids, trigger_source
+                            FROM assistant_activity_log
+                            """
+                        )
+                        conn.execute("DROP TABLE assistant_activity_log")
+                        conn.execute("ALTER TABLE assistant_activity_log_new RENAME TO assistant_activity_log")
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS idx_activity_log_created "
+                            "ON assistant_activity_log(created_at DESC)"
+                        )
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS idx_activity_log_action_type "
+                            "ON assistant_activity_log(action_type, created_at DESC)"
+                        )
 
                     if "embedder_dim" in meta:
                         stored_dim = int(meta["embedder_dim"])
@@ -1447,6 +1598,7 @@ class MemoryStore:
 
         fts_ranks: dict[int, int] = {}
         vec_ranks: dict[int, int] = {}
+        meta_by_id: dict[int, tuple[int, float, float]] = {}
         q_vec = self._embedder.embed(str(query))
         q_norm_sq = sum(float(v) * float(v) for v in q_vec)
         has_valid_q_vec = bool(q_vec) and math.isfinite(q_norm_sq) and q_norm_sq > 1e-12
@@ -1459,22 +1611,34 @@ class MemoryStore:
                 fts_expr = " OR ".join(f'"{tok}"' for tok in tokens)
                 fts_pool = max(eff_limit * 6, 40)
                 fts_sql = (
-                    f"SELECT m.id, bm25(memories_fts) AS bm25_score "
+                    f"SELECT m.id, bm25(memories_fts) AS bm25_score, "
+                    f"m.importance, m.last_accessed_at, m.created_at "
                     f"FROM memories_fts "
                     f"JOIN memories m ON m.id = memories_fts.rowid "
                     f"WHERE memories_fts MATCH ? AND {filter_sql} "
                     f"ORDER BY bm25_score ASC, m.id DESC LIMIT ?"
                 )
                 fts_rows = conn.execute(fts_sql, [fts_expr, *filter_params, fts_pool]).fetchall()
-                fts_ranks = {int(r["id"]): idx for idx, r in enumerate(fts_rows, start=1)}
+                for idx, r in enumerate(fts_rows, start=1):
+                    mid = int(r["id"])
+                    fts_ranks[mid] = idx
+                    meta_by_id[mid] = (
+                        int(r["importance"]),
+                        float(r["last_accessed_at"]),
+                        float(r["created_at"]),
+                    )
 
             if has_valid_q_vec and q_vec_bytes is not None:
-                total_vec_rows = int(conn.execute("SELECT COUNT(*) FROM vec_memories").fetchone()[0])
+                try:
+                    total_vec_rows = int(conn.execute("SELECT COUNT(*) FROM vec_memories_rowids").fetchone()[0])
+                except sqlite3.OperationalError:
+                    total_vec_rows = int(conn.execute("SELECT COUNT(*) FROM vec_memories").fetchone()[0])
                 if total_vec_rows > 0:
                     target_vec_hits = max(eff_limit * 10, 80)
                     k = min(target_vec_hits, total_vec_rows, _SQLITE_VEC_MAX_K)
                     knn_sql = (
-                        f"SELECT v.memory_id AS id, v.distance AS distance "
+                        f"SELECT v.memory_id AS id, v.distance AS distance, "
+                        f"m.importance, m.last_accessed_at, m.created_at "
                         f"FROM vec_memories v "
                         f"JOIN memories m ON m.id = v.memory_id "
                         f"WHERE v.embedding MATCH ? AND k = ? AND {filter_sql} "
@@ -1497,7 +1661,8 @@ class MemoryStore:
                         and (total_vec_rows > k or eff_limit > _SQLITE_VEC_MAX_K)
                     ):
                         fallback_sql = (
-                            f"SELECT m.id AS id, vec_distance_cosine(v.embedding, ?) AS distance "
+                            f"SELECT m.id AS id, vec_distance_cosine(v.embedding, ?) AS distance, "
+                            f"m.importance, m.last_accessed_at, m.created_at "
                             f"FROM memories m "
                             f"JOIN vec_memories v ON v.memory_id = m.id "
                             f"WHERE {filter_sql} "
@@ -1514,16 +1679,73 @@ class MemoryStore:
                         and math.isfinite(float(r["distance"]))
                         and float(r["distance"]) <= eff_max_vec_distance
                     ]
-                    vec_ranks = {int(r["id"]): idx for idx, r in enumerate(filtered_vec_rows, start=1)}
+                    for idx, r in enumerate(filtered_vec_rows, start=1):
+                        mid = int(r["id"])
+                        vec_ranks[mid] = idx
+                        meta_by_id.setdefault(
+                            mid,
+                            (
+                                int(r["importance"]),
+                                float(r["last_accessed_at"]),
+                                float(r["created_at"]),
+                            ),
+                        )
 
             candidate_ids = list(dict.fromkeys([*fts_ranks.keys(), *vec_ranks.keys()]))
             if not candidate_ids:
                 return []
 
+            max_rrf = 2.0 / (self._rrf_k + 1.0)
+            scored_meta: list[tuple[int, float, float, float, float, int | None, int | None, float]] = []
+            for mid in candidate_ids:
+                meta = meta_by_id.get(mid)
+                if meta is None:
+                    continue
+                importance, last_accessed_at, created_at = meta
+                fts_rank = fts_ranks.get(mid)
+                vec_rank = vec_ranks.get(mid)
+                rrf_raw = (
+                    (1.0 / (self._rrf_k + fts_rank) if fts_rank is not None else 0.0)
+                    + (1.0 / (self._rrf_k + vec_rank) if vec_rank is not None else 0.0)
+                )
+                rrf_score = rrf_raw / max_rrf if max_rrf > 0.0 else 0.0
+                hours = max(0.0, (ts - last_accessed_at) / 3600.0)
+                recency_score = self._recency_decay ** hours
+                importance_score = (max(1, min(10, importance)) - 1) / 9.0
+                final_score = (
+                    self._weight_rrf * rrf_score
+                    + self._weight_recency * recency_score
+                    + self._weight_importance * importance_score
+                )
+                scored_meta.append(
+                    (
+                        mid,
+                        final_score,
+                        rrf_score,
+                        recency_score,
+                        importance_score,
+                        fts_rank,
+                        vec_rank,
+                        created_at,
+                    )
+                )
+
+            scored_meta.sort(
+                key=lambda item: (
+                    item[1],
+                    item[2],
+                    item[7],
+                    item[0],
+                ),
+                reverse=True,
+            )
+            top_scored = scored_meta[:eff_limit]
+            top_ids = [item[0] for item in top_scored]
+
             rows_by_id: dict[int, MemoryRecord] = {}
             chunk_size = 500
-            for start in range(0, len(candidate_ids), chunk_size):
-                chunk = candidate_ids[start : start + chunk_size]
+            for start in range(0, len(top_ids), chunk_size):
+                chunk = top_ids[start : start + chunk_size]
                 placeholders = ",".join("?" for _ in chunk)
                 fetched = conn.execute(
                     f"SELECT * FROM memories WHERE id IN ({placeholders})",
@@ -1533,28 +1755,21 @@ class MemoryStore:
                     rec = _row_to_memory_record(row)
                     rows_by_id[rec.id] = rec
 
-        max_rrf = 2.0 / (self._rrf_k + 1.0)
-        scored: list[MemorySearchResult] = []
-        for mid in candidate_ids:
+        top_results: list[MemorySearchResult] = []
+        for (
+            mid,
+            final_score,
+            rrf_score,
+            recency_score,
+            importance_score,
+            fts_rank,
+            vec_rank,
+            _created_at,
+        ) in top_scored:
             rec = rows_by_id.get(mid)
             if rec is None:
                 continue
-            fts_rank = fts_ranks.get(mid)
-            vec_rank = vec_ranks.get(mid)
-            rrf_raw = (
-                (1.0 / (self._rrf_k + fts_rank) if fts_rank is not None else 0.0)
-                + (1.0 / (self._rrf_k + vec_rank) if vec_rank is not None else 0.0)
-            )
-            rrf_score = rrf_raw / max_rrf if max_rrf > 0.0 else 0.0
-            hours = max(0.0, (ts - rec.last_accessed_at) / 3600.0)
-            recency_score = self._recency_decay ** hours
-            importance_score = (max(1, min(10, rec.importance)) - 1) / 9.0
-            final_score = (
-                self._weight_rrf * rrf_score
-                + self._weight_recency * recency_score
-                + self._weight_importance * importance_score
-            )
-            scored.append(
+            top_results.append(
                 MemorySearchResult(
                     memory=rec,
                     score=final_score,
@@ -1565,17 +1780,6 @@ class MemoryStore:
                     vec_rank=vec_rank,
                 )
             )
-
-        scored.sort(
-            key=lambda item: (
-                item.score,
-                item.rrf_score,
-                item.memory.created_at,
-                item.memory.id,
-            ),
-            reverse=True,
-        )
-        top_results = scored[:eff_limit]
 
         if touch_accessed and top_results:
             hit_ids = [item.memory.id for item in top_results]
