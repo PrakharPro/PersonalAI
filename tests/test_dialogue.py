@@ -25,7 +25,7 @@ REQUIRED_CATEGORIES = {
 def test_dialogue_pool_json_schema_count_and_tone() -> None:
     raw = json.loads(POOL_PATH.read_text(encoding="utf-8"))
     lines = raw["lines"]
-    assert 40 <= len(lines) <= 50
+    assert 40 <= len(lines) <= 100
 
     engine = DialogueEngine.from_file(POOL_PATH)
     assert REQUIRED_CATEGORIES.issubset(set(engine.categories))

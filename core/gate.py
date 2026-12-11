@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from core.bus import Event, EventBus, Priority
-from core.dialogue import DialogueEngine
+from core.dialogue import GROUNDED_SAFE_CATEGORIES, DialogueEngine
 from core.state import CompanionState
 from plugins.senses._win32 import get_idle_seconds
 from ui.protocol import is_valid_pose
@@ -457,7 +457,8 @@ class InterruptionGate:
 
         # Snark / frustration lockout: 0% sarcasm guarantee
         if snark_locked:
-            category = "grounded_support"
+            if category not in GROUNDED_SAFE_CATEGORIES:
+                category = "grounded_support"
             pose = "grounded"
             mood = "grounded"
             if not intent.preserve_text_when_grounded:

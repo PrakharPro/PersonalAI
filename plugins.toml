@@ -128,3 +128,86 @@ vision_max_bytes = 350000
 
 [rules.brain_chat]
 enabled = true
+
+[senses.browser_bridge]
+enabled = true
+host = "127.0.0.1"
+port = 8766
+max_line_bytes = 32768
+
+[senses.battery_sense]
+enabled = true
+check_interval_s = 60.0
+low_threshold_pct = 20
+reset_hysteresis_pct = 25
+
+[senses.system_load]
+enabled = true
+sample_interval_s = 30.0
+cpu_threshold_pct = 90.0
+cpu_consecutive_samples = 3
+ram_threshold_pct = 90.0
+cooldown_s = 900.0
+
+[senses.external_webhook]
+enabled = false
+host = "127.0.0.1"
+port = 8767
+token_env = "DESKTOP_FRIEND_WEBHOOK_TOKEN"
+max_body_bytes = 16384
+
+[rules.study_copilot]
+enabled = true
+rewind_cooldown_s = 300.0
+frustration_reset_s = 900.0
+long_pause_s = 45.0
+quiz_offer_cooldown_s = 600.0
+quiz_offer_ttl_s = 180.0
+quiz_include_vision = false
+study_domains = [
+    "coursera.org",
+    "edx.org",
+    "udemy.com",
+    "khanacademy.org",
+    "mit.edu",
+    "ocw.mit.edu",
+    "nptel.ac.in",
+    "udacity.com",
+    "fast.ai",
+    "deeplearning.ai",
+]
+study_keywords = [
+    "lecture",
+    "course",
+    "tutorial",
+    "lesson",
+    "module",
+    "chapter",
+    "mit ",
+    "cs50",
+    "stanford",
+    "algorithm",
+    "calculus",
+    "linear algebra",
+    "machine learning",
+    "neural",
+    "compiler",
+    "operating system",
+    "databases",
+    "quantum",
+    "biology",
+    "physics",
+    "chemistry",
+    "seminar",
+    "workshop",
+    "bootcamp",
+]
+
+[rules.ambient_senses]
+enabled = true
+tab_threshold = 25
+tab_cooldown_s = 1800.0
+battery_cooldown_s = 1800.0
+load_cooldown_s = 900.0
+external_cooldown_s = 30.0
+allow_external_bubbles = true

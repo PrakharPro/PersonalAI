@@ -15,6 +15,10 @@ from ui.protocol import is_valid_pose
 if TYPE_CHECKING:
     from core.state import CompanionState
 
+GROUNDED_SAFE_CATEGORIES: frozenset[str] = frozenset(
+    {"grounded_support", "rewind_frustration_grounded"}
+)
+
 
 class _SafeFormatDict(dict[str, Any]):
     """Forgiving format mapping so missing template placeholders degrade cleanly."""
@@ -111,7 +115,9 @@ class UtilityScorer:
         if state.active_contract is not None and category.startswith("distraction_"):
             base += 10.0
 
-        effective_category = "grounded_support" if (state.snark_locked or state.frustration_active) else category
+        effective_category = (
+            category if category in GROUNDED_SAFE_CATEGORIES else "grounded_support"
+        ) if (state.snark_locked or state.frustration_active) else category
         if not getattr(intent, "visual_only", False) and effective_category:
             if dialogue.has_unseen_specific(
                 effective_category,
@@ -257,7 +263,9 @@ class DialogueEngine:
     ) -> SelectedDialogue | None:
         """Select a line using Hades-style tier exhaustion and per-line cooldowns."""
         current = self._clock() if now is None else float(now)
-        effective_category = "grounded_support" if snark_locked else category
+        effective_category = (
+            category if category in GROUNDED_SAFE_CATEGORIES else "grounded_support"
+        ) if snark_locked else category
         pool = self._eligible_lines(effective_category, snark_locked=snark_locked)
         if not pool and snark_locked:
             pool = self._eligible_lines("grounded_support", snark_locked=True)

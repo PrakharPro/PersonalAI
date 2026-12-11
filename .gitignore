@@ -11,3 +11,4 @@ data/*.db-shm
 data/*.db-journal
 .env
 .env.*
+data/native_host/

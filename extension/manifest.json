@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Desktop Friend Browser Bridge",
+  "version": "0.1.0",
+  "description": "Privacy-respecting local study & tab bridge for Desktop Friend.",
+  "permissions": [
+    "nativeMessaging",
+    "tabs",
+    "storage",
+    "alarms"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content_video.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}

@@ -86,6 +86,28 @@ class WindowInfo:
     class_name: str
 
 
+@dataclass(frozen=True, slots=True)
+class PowerStatus:
+    ac_online: bool | None
+    battery_percent: int | None
+    has_battery: bool
+    charging: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SystemCpuTimes:
+    idle: int
+    kernel: int
+    user: int
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryStatus:
+    percent_used: float
+    total_mb: float
+    avail_mb: float
+
+
 if sys.platform == "win32":
     LONG_PTR = ctypes.c_ssize_t
     HANDLE = ctypes.c_void_p
@@ -130,6 +152,35 @@ if sys.platform == "win32":
         _fields_ = [
             ("cbSize", UINT),
             ("dwTime", DWORD),
+        ]
+
+    class SYSTEM_POWER_STATUS(ctypes.Structure):
+        _fields_ = [
+            ("ACLineStatus", ctypes.c_ubyte),
+            ("BatteryFlag", ctypes.c_ubyte),
+            ("BatteryLifePercent", ctypes.c_ubyte),
+            ("SystemStatusFlag", ctypes.c_ubyte),
+            ("BatteryLifeTime", DWORD),
+            ("BatteryFullLifeTime", DWORD),
+        ]
+
+    class FILETIME(ctypes.Structure):
+        _fields_ = [
+            ("dwLowDateTime", DWORD),
+            ("dwHighDateTime", DWORD),
+        ]
+
+    class MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", DWORD),
+            ("dwMemoryLoad", DWORD),
+            ("ullTotalPhys", ctypes.c_uint64),
+            ("ullAvailPhys", ctypes.c_uint64),
+            ("ullTotalPageFile", ctypes.c_uint64),
+            ("ullAvailPageFile", ctypes.c_uint64),
+            ("ullTotalVirtual", ctypes.c_uint64),
+            ("ullAvailVirtual", ctypes.c_uint64),
+            ("ullAvailExtendedVirtual", ctypes.c_uint64),
         ]
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -243,6 +294,19 @@ if sys.platform == "win32":
 
     kernel32.CloseHandle.argtypes = [HANDLE]
     kernel32.CloseHandle.restype = BOOL
+
+    kernel32.GetSystemPowerStatus.argtypes = [ctypes.POINTER(SYSTEM_POWER_STATUS)]
+    kernel32.GetSystemPowerStatus.restype = BOOL
+
+    kernel32.GetSystemTimes.argtypes = [
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+    ]
+    kernel32.GetSystemTimes.restype = BOOL
+
+    kernel32.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(MEMORYSTATUSEX)]
+    kernel32.GlobalMemoryStatusEx.restype = BOOL
 
     shell32.SHQueryUserNotificationState.argtypes = [ctypes.POINTER(INT)]
     shell32.SHQueryUserNotificationState.restype = ctypes.c_long
@@ -423,6 +487,74 @@ def get_idle_seconds() -> float:
     now_ms = int(kernel32.GetTickCount())
     elapsed_ms = (now_ms - int(lii.dwTime)) & 0xFFFFFFFF
     return elapsed_ms / 1000.0
+
+
+def get_system_power_status() -> PowerStatus | None:
+    """Query Win32 GetSystemPowerStatus without importing psutil."""
+    if sys.platform != "win32" or kernel32 is None:
+        return None
+    sps = SYSTEM_POWER_STATUS()
+    if not kernel32.GetSystemPowerStatus(ctypes.byref(sps)):
+        return None
+    has_battery = not bool(sps.BatteryFlag & 128) and sps.BatteryLifePercent != 255
+    ac_online = True if sps.ACLineStatus == 1 else (False if sps.ACLineStatus == 0 else None)
+    battery_percent = int(sps.BatteryLifePercent) if 0 <= sps.BatteryLifePercent <= 100 else None
+    charging = bool(sps.BatteryFlag & 8)
+    return PowerStatus(
+        ac_online=ac_online,
+        battery_percent=battery_percent,
+        has_battery=has_battery,
+        charging=charging,
+    )
+
+
+def _filetime_to_int(ft: FILETIME) -> int:
+    return (int(ft.dwHighDateTime) << 32) | int(ft.dwLowDateTime)
+
+
+def get_system_cpu_times() -> SystemCpuTimes | None:
+    """Query Win32 GetSystemTimes counters in 100ns ticks."""
+    if sys.platform != "win32" or kernel32 is None:
+        return None
+    idle_ft = FILETIME()
+    kernel_ft = FILETIME()
+    user_ft = FILETIME()
+    if not kernel32.GetSystemTimes(
+        ctypes.byref(idle_ft),
+        ctypes.byref(kernel_ft),
+        ctypes.byref(user_ft),
+    ):
+        return None
+    return SystemCpuTimes(
+        idle=_filetime_to_int(idle_ft),
+        kernel=_filetime_to_int(kernel_ft),
+        user=_filetime_to_int(user_ft),
+    )
+
+
+def compute_cpu_percent(prev: SystemCpuTimes, curr: SystemCpuTimes) -> float:
+    """Compute system-wide CPU % between two GetSystemTimes snapshots (kernel includes idle)."""
+    total = (curr.kernel - prev.kernel) + (curr.user - prev.user)
+    if total <= 0:
+        return 0.0
+    idle_delta = max(0, curr.idle - prev.idle)
+    busy = max(0, total - idle_delta)
+    return max(0.0, min(100.0, (busy / total) * 100.0))
+
+
+def get_system_memory_status() -> MemoryStatus | None:
+    """Query Win32 GlobalMemoryStatusEx without importing psutil."""
+    if sys.platform != "win32" or kernel32 is None:
+        return None
+    ms = MEMORYSTATUSEX()
+    ms.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+    if not kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+        return None
+    return MemoryStatus(
+        percent_used=float(ms.dwMemoryLoad),
+        total_mb=ms.ullTotalPhys / (1024.0 * 1024.0),
+        avail_mb=ms.ullAvailPhys / (1024.0 * 1024.0),
+    )
 
 
 def apply_overlay_ex_styles(hwnd: int, *, click_through_full: bool) -> bool:

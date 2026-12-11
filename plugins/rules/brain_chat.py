@@ -307,6 +307,10 @@ class BrainChatRule:
             return
 
         state = self._state()
+        if event.topic == "user.quick_reply" and state is not None:
+            if state.get_fact("study.quiz_consumed_ts") == event.ts:
+                return
+
         if state is not None and state.fullscreen_active:
             return
 
@@ -321,10 +325,19 @@ class BrainChatRule:
         if classified.kind == "unlock_snark":
             if state is not None:
                 state.set_snark_lock(False, reason="user_quick_reply")
+                state.set_frustration(False)
             self._ctx.bus.emit_nowait(
                 Event(
                     topic="state.snark_lock.set",
                     payload={"locked": False, "reason": "user_quick_reply"},
+                    source="brain_chat",
+                    priority=Priority.HIGH,
+                )
+            )
+            self._ctx.bus.emit_nowait(
+                Event(
+                    topic="state.frustration.set",
+                    payload={"active": False, "reason": "user_quick_reply"},
                     source="brain_chat",
                     priority=Priority.HIGH,
                 )

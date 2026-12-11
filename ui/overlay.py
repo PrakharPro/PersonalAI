@@ -915,6 +915,20 @@ class AvatarOverlay(QWidget):
         if not self._anim_timer.isActive():
             self._anim_timer.start()
 
+    def reload_sprites(self) -> None:
+        """Clear Qt pixmap cache and reload ui/assets/*.png live without restarting."""
+        QPixmapCache.clear()
+        self._anim_timer.stop()
+        self._prev_pixmap = None
+        self._next_pixmap = None
+        self._anim_progress = 1.0
+        self._current_pixmap = self._load_pose_pixmap(self._pose)
+        icon_path = ASSETS_DIR / "chill.png"
+        if icon_path.exists():
+            self._tray.setIcon(QIcon(str(icon_path)))
+        if self.isVisible():
+            self.update()
+
     def _on_anim_tick(self) -> None:
         elapsed = time.monotonic() - self._anim_start_ts
         raw_t = min(1.0, elapsed / max(0.001, self._anim_duration_s))
@@ -1071,6 +1085,10 @@ class AvatarOverlay(QWidget):
         self._memory_viewer_action = QAction("View / Edit Memories...", menu)
         self._memory_viewer_action.triggered.connect(self._on_open_memory_viewer)
         menu.addAction(self._memory_viewer_action)
+
+        self._reload_sprites_action = QAction("Reload Sprites", menu)
+        self._reload_sprites_action.triggered.connect(self.reload_sprites)
+        menu.addAction(self._reload_sprites_action)
         menu.addSeparator()
 
         quit_action = QAction("Quit", menu)
