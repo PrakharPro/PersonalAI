@@ -48,6 +48,7 @@ class PluginContext:
     gate: Any = None
     dialogue: Any = None
     memory: Any = None
+    brain: Any = None
 
 
 @dataclass(slots=True)
@@ -146,6 +147,7 @@ class PluginLoader:
         gate: Any = None,
         dialogue: Any = None,
         memory: Any = None,
+        brain: Any = None,
     ) -> None:
         self.bus = bus
         self.config_path = Path(config_path)
@@ -155,6 +157,7 @@ class PluginLoader:
         self.gate = gate
         self.dialogue = dialogue
         self.memory = memory
+        self.brain = brain
         self.global_config: dict[str, Any] = self._load_config()
         self.loaded_plugins: dict[str, _LoadedPlugin] = {}
         self.start_order: list[str] = []
@@ -239,6 +242,7 @@ class PluginLoader:
             gate=self.gate,
             dialogue=self.dialogue,
             memory=self.memory,
+            brain=self.brain,
         )
         entry = _LoadedPlugin(spec=spec)
 

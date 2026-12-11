@@ -72,11 +72,13 @@ class CompanionState:
         *,
         clock: Callable[[], float] = time.monotonic,
         default_mood: str = "chill",
+        privacy_mode: bool = False,
         max_transitions: int = 64,
         max_facts: int = 256,
     ) -> None:
         self._clock = clock
         self.mood: str = default_mood if is_valid_pose(default_mood) else "chill"
+        self.privacy_mode: bool = bool(privacy_mode)
         self.fullscreen_active: bool = False
         self.snark_locked: bool = False
         self.snark_lock_reason: str = ""
@@ -142,6 +144,12 @@ class CompanionState:
                 priority=Priority.CRITICAL,
                 name="state.frustration_set",
             ),
+            bus.subscribe(
+                "state.privacy_mode.set",
+                self._on_privacy_mode_set,
+                priority=Priority.CRITICAL,
+                name="state.privacy_mode_set",
+            ),
         ]
 
     def detach(self) -> None:
@@ -192,6 +200,9 @@ class CompanionState:
         self.frustration_active = bool(active)
         if self.frustration_active and self.mood in ("side_eye", "exasperated"):
             self.mood = "grounded"
+
+    def set_privacy_mode(self, enabled: bool) -> None:
+        self.privacy_mode = bool(enabled)
 
     def is_in_cooldown(self, now: float | None = None) -> bool:
         current = self._clock() if now is None else float(now)
@@ -333,3 +344,6 @@ class CompanionState:
 
     def _on_frustration_set(self, event: Event) -> None:
         self.set_frustration(bool(event.payload.get("active", False)))
+
+    def _on_privacy_mode_set(self, event: Event) -> None:
+        self.set_privacy_mode(bool(event.payload.get("enabled", False)))

@@ -27,7 +27,7 @@ from plugins.senses._win32 import (
     is_window_visible_uncloaked,
     query_user_notification_state,
 )
-from ui.protocol import OVERLAY_WINDOW_TITLE
+from ui.protocol import COMPANION_WINDOW_TITLES
 
 logger = logging.getLogger(__name__)
 
@@ -73,13 +73,13 @@ def evaluate_fullscreen_state(
         if snapshot.hwnd == 0 or (
             not snapshot.is_shell_or_desktop
             and snapshot.pid != snapshot.own_pid
-            and snapshot.title != OVERLAY_WINDOW_TITLE
+            and snapshot.title not in COMPANION_WINDOW_TITLES
         ):
             return FullscreenDecision(True, "quns_busy")
 
     if snapshot.hwnd == 0:
         return FullscreenDecision(False, "no_foreground_window")
-    if snapshot.pid == snapshot.own_pid or snapshot.title == OVERLAY_WINDOW_TITLE:
+    if snapshot.pid == snapshot.own_pid or snapshot.title in COMPANION_WINDOW_TITLES:
         return FullscreenDecision(False, "own_window")
     if snapshot.is_shell_or_desktop:
         return FullscreenDecision(False, "shell_or_desktop")
@@ -280,7 +280,7 @@ class FullscreenGuardSense:
             snapshot.hwnd == 0
             or snapshot.is_shell_or_desktop
             or snapshot.pid == snapshot.own_pid
-            or snapshot.title == OVERLAY_WINDOW_TITLE
+            or snapshot.title in COMPANION_WINDOW_TITLES
         ):
             target_tid = 0
         else:

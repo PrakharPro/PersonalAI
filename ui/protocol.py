@@ -16,6 +16,8 @@ VALID_POSES: tuple[str, ...] = (
 )
 
 OVERLAY_WINDOW_TITLE = "DesktopFriendOverlay"
+QUICK_REPLY_WINDOW_TITLE = "DesktopFriendQuickReply"
+COMPANION_WINDOW_TITLES: frozenset[str] = frozenset({OVERLAY_WINDOW_TITLE, QUICK_REPLY_WINDOW_TITLE})
 
 
 def is_valid_pose(pose: str) -> bool:
@@ -52,6 +54,7 @@ def msg_sync(
     reason: str = "initial",
     snark_locked: bool | None = None,
     active_contract: dict[str, Any] | None = None,
+    privacy_mode: bool | None = None,
     ts: float | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
@@ -66,6 +69,8 @@ def msg_sync(
         payload["snark_locked"] = bool(snark_locked)
     if active_contract is not None or snark_locked is not None:
         payload["active_contract"] = active_contract
+    if privacy_mode is not None:
+        payload["privacy_mode"] = bool(privacy_mode)
     return payload
 
 
@@ -203,5 +208,33 @@ def msg_toggle_snark_lock(
 def msg_trigger_test_bubble(*, ts: float | None = None) -> dict[str, Any]:
     return {
         "type": "trigger_test_bubble",
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_quick_reply(
+    *,
+    text: str,
+    include_vision: bool = False,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "quick_reply",
+        "text": str(text),
+        "include_vision": bool(include_vision),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_toggle_privacy_mode(
+    *,
+    enabled: bool | None = None,
+    reason: str = "user_toggle",
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "toggle_privacy_mode",
+        "enabled": None if enabled is None else bool(enabled),
+        "reason": reason,
         "ts": time.time() if ts is None else ts,
     }

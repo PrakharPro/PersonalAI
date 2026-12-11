@@ -42,9 +42,11 @@ from ui.protocol import (
     is_valid_pose,
     msg_avatar_clicked,
     msg_hello,
+    msg_quick_reply,
     msg_quit_app,
     msg_request_pose,
     msg_set_contract,
+    msg_toggle_privacy_mode,
     msg_toggle_snark_lock,
     msg_trigger_test_bubble,
 )
@@ -61,6 +63,68 @@ _SWP_NOMOVE = 0x0002
 _SWP_NOZORDER = 0x0004
 _SWP_NOACTIVATE = 0x0010
 _SWP_FRAMECHANGED = 0x0020
+
+_MOD_ALT = 0x0001
+_MOD_CONTROL = 0x0002
+_MOD_SHIFT = 0x0004
+_MOD_WIN = 0x0008
+_MOD_NOREPEAT = 0x4000
+_WM_HOTKEY = 0x0312
+
+_MODIFIER_TOKENS: dict[str, int] = {
+    "alt": _MOD_ALT,
+    "ctrl": _MOD_CONTROL,
+    "control": _MOD_CONTROL,
+    "shift": _MOD_SHIFT,
+    "win": _MOD_WIN,
+}
+
+_SPECIAL_VK_CODES: dict[str, int] = {
+    "space": 0x20,
+    "tab": 0x09,
+    "enter": 0x0D,
+    "return": 0x0D,
+    "grave": 0xC0,
+    "~": 0xC0,
+    "`": 0xC0,
+}
+
+
+def parse_win32_hotkey(spec: str) -> tuple[int, int] | None:
+    """Parse a hotkey spec like 'ctrl+alt+space' into (modifiers | MOD_NOREPEAT, vk_code)."""
+    raw = str(spec or "").strip().lower()
+    if not raw or raw in {"none", "off", "disabled"}:
+        return None
+    parts = [part.strip() for part in raw.split("+") if part.strip()]
+    if not parts:
+        return None
+
+    modifiers = 0
+    vk_code: int | None = None
+    for token in parts:
+        if token in _MODIFIER_TOKENS:
+            modifiers |= _MODIFIER_TOKENS[token]
+            continue
+        if vk_code is not None:
+            return None
+        if token in _SPECIAL_VK_CODES:
+            vk_code = _SPECIAL_VK_CODES[token]
+        elif len(token) == 1 and "a" <= token <= "z":
+            vk_code = ord(token.upper())
+        elif len(token) == 1 and "0" <= token <= "9":
+            vk_code = ord(token)
+        elif token.startswith("f") and token[1:].isdigit():
+            fn = int(token[1:])
+            if 1 <= fn <= 12:
+                vk_code = 0x70 + (fn - 1)
+            else:
+                return None
+        else:
+            return None
+
+    if modifiers == 0 or vk_code is None:
+        return None
+    return (modifiers | _MOD_NOREPEAT, vk_code)
 
 if sys.platform == "win32":
     _user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -123,6 +187,10 @@ if sys.platform == "win32":
     _gdi32.SetTextColor.restype = wt.COLORREF
     _user32.DrawTextW.argtypes = [wt.HDC, wt.LPCWSTR, ctypes.c_int, ctypes.POINTER(wt.RECT), wt.UINT]
     _user32.DrawTextW.restype = ctypes.c_int
+    _user32.RegisterHotKey.argtypes = [_HWND, ctypes.c_int, wt.UINT, wt.UINT]
+    _user32.RegisterHotKey.restype = wt.BOOL
+    _user32.UnregisterHotKey.argtypes = [_HWND, ctypes.c_int]
+    _user32.UnregisterHotKey.restype = wt.BOOL
 else:  # pragma: no cover
     _user32 = None
     _gdi32 = None
@@ -627,6 +695,8 @@ class AvatarOverlay(QWidget):
         bubble_fade_in_ms: int = 160,
         bubble_fade_out_ms: int = 240,
         bubble_gap_px: int = 8,
+        quick_reply_hotkey: str = "ctrl+alt+space",
+        quick_reply_width: int = 310,
     ) -> None:
         super().__init__(None)
         self._ws_worker = ws_worker
@@ -650,7 +720,13 @@ class AvatarOverlay(QWidget):
         self._fullscreen_hidden = False
         self._quitting = False
         self._snark_locked = False
+        self._privacy_mode = False
         self._active_contract_goal: str | None = None
+        self._quick_reply_hotkey = str(quick_reply_hotkey)
+        self._quick_reply_width = max(240, int(quick_reply_width))
+        self._quick_reply: Any = None
+        self._hotkey_registered = False
+        self._hotkey_id = 0xDF01
 
         self._bubble: SpeechBubbleWindow | None = None
         self._pending_bubble: tuple[str, str, int] | None = None
@@ -754,6 +830,8 @@ class AvatarOverlay(QWidget):
         self.move(x, y)
         if self._bubble is not None and self._bubble.isVisible():
             self._bubble.reposition(self._avatar_rect_tuple(), self._screen_available_rect())
+        if self._quick_reply is not None and self._quick_reply.isVisible():
+            self._quick_reply.reposition(self._avatar_rect_tuple(), self._screen_available_rect())
 
     def _ensure_win32_styles(self) -> None:
         _apply_overlay_ex_styles(
@@ -761,9 +839,45 @@ class AvatarOverlay(QWidget):
             click_through_full=(self._click_through_mode == "full"),
         )
 
+    def _register_hotkey(self) -> None:
+        if self._hotkey_registered or sys.platform != "win32" or _user32 is None:
+            return
+        parsed = parse_win32_hotkey(self._quick_reply_hotkey)
+        if parsed is None:
+            return
+        mods, vk = parsed
+        hwnd = int(self.winId())
+        if hwnd and _user32.RegisterHotKey(ctypes.c_void_p(hwnd), self._hotkey_id, mods, vk):
+            self._hotkey_registered = True
+
+    def _unregister_hotkey(self) -> None:
+        if not self._hotkey_registered or sys.platform != "win32" or _user32 is None:
+            return
+        hwnd = int(self.winId())
+        if hwnd:
+            _user32.UnregisterHotKey(ctypes.c_void_p(hwnd), self._hotkey_id)
+        self._hotkey_registered = False
+
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
         self._ensure_win32_styles()
+        self._register_hotkey()
+
+    def closeEvent(self, event: Any) -> None:
+        self._unregister_hotkey()
+        super().closeEvent(event)
+
+    def nativeEvent(self, eventType: Any, message: Any) -> tuple[bool, int]:
+        if sys.platform == "win32" and eventType == b"windows_generic_MSG" and message is not None:
+            try:
+                win_msg = wt.MSG.from_address(int(message))
+                if win_msg.message == _WM_HOTKEY and int(win_msg.wParam) == self._hotkey_id:
+                    if not self._fullscreen_hidden and not self._manual_hidden:
+                        self.toggle_quick_reply()
+                    return True, 0
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)
 
     def set_click_through_mode(self, mode: str) -> None:
         self._click_through_mode = "full" if mode == "full" else "alpha"
@@ -836,6 +950,8 @@ class AvatarOverlay(QWidget):
         if not visible or suspend_render:
             self._anim_timer.stop()
             self._clear_bubble()
+            if self._quick_reply is not None and self._quick_reply.isVisible():
+                self._quick_reply.hide()
             self._prev_pixmap = None
             self._next_pixmap = None
             self._anim_progress = 1.0
@@ -854,6 +970,7 @@ class AvatarOverlay(QWidget):
             return
         if event.button() == Qt.MouseButton.LeftButton:
             self._ws_worker.send(msg_avatar_clicked("left"))
+            self.toggle_quick_reply()
             event.accept()
         elif event.button() == Qt.MouseButton.RightButton:
             self._ws_worker.send(msg_avatar_clicked("right"))
@@ -874,6 +991,10 @@ class AvatarOverlay(QWidget):
         self._status_action.setEnabled(False)
         menu.addAction(self._status_action)
         menu.addSeparator()
+
+        self._quick_reply_action = QAction("Quick Reply...", menu)
+        self._quick_reply_action.triggered.connect(self.open_quick_reply)
+        menu.addAction(self._quick_reply_action)
 
         pose_menu = menu.addMenu("Pose")
         pose_group = QActionGroup(pose_menu)
@@ -938,6 +1059,11 @@ class AvatarOverlay(QWidget):
         self._snark_lock_action.triggered.connect(self._on_toggle_snark_lock)
         menu.addAction(self._snark_lock_action)
 
+        self._privacy_mode_action = QAction("Privacy Mode (Local Ollama Only)", menu, checkable=True)
+        self._privacy_mode_action.setChecked(self._privacy_mode)
+        self._privacy_mode_action.triggered.connect(self._on_toggle_privacy_mode)
+        menu.addAction(self._privacy_mode_action)
+
         self._test_bubble_action = QAction("Trigger Test Bubble", menu)
         self._test_bubble_action.triggered.connect(self._on_trigger_test_bubble)
         menu.addAction(self._test_bubble_action)
@@ -993,6 +1119,10 @@ class AvatarOverlay(QWidget):
             self.set_pose("grounded")
         self._ws_worker.send(msg_toggle_snark_lock(locked=self._snark_locked, reason="tray_toggle"))
 
+    def _on_toggle_privacy_mode(self, checked: bool) -> None:
+        self._privacy_mode = bool(checked)
+        self._ws_worker.send(msg_toggle_privacy_mode(enabled=self._privacy_mode, reason="tray_toggle"))
+
     def _on_trigger_test_bubble(self) -> None:
         if not self._ws_worker.send(msg_trigger_test_bubble()):
             self._on_bubble_show_msg(
@@ -1032,6 +1162,9 @@ class AvatarOverlay(QWidget):
         if "snark_locked" in msg:
             self._snark_locked = bool(msg["snark_locked"])
             self._snark_lock_action.setChecked(self._snark_locked)
+        if "privacy_mode" in msg:
+            self._privacy_mode = bool(msg["privacy_mode"])
+            self._privacy_mode_action.setChecked(self._privacy_mode)
         if "active_contract" in msg:
             contract = msg["active_contract"]
             goal = str(contract.get("goal", "")) if isinstance(contract, dict) else ""
@@ -1061,6 +1194,36 @@ class AvatarOverlay(QWidget):
             visible=visible and not self._manual_hidden,
             suspend_render=suspend or self._manual_hidden,
         )
+
+    def _ensure_quick_reply(self) -> Any:
+        if self._quick_reply is None:
+            from ui.quick_reply import QuickReplyBar
+
+            bar = QuickReplyBar(width=self._quick_reply_width, gap_px=self._bubble_gap_px)
+            bar.submitted.connect(self._on_quick_reply_submitted)
+            self._quick_reply = bar
+        return self._quick_reply
+
+    def _on_quick_reply_submitted(self, text: str, include_vision: bool) -> None:
+        self._ws_worker.send(msg_quick_reply(text=text, include_vision=include_vision))
+
+    def open_quick_reply(self) -> None:
+        if self._fullscreen_hidden or self._manual_hidden:
+            return
+        self.reanchor()
+        bar = self._ensure_quick_reply()
+        bar.show_anchored(
+            self._avatar_rect_tuple(),
+            self._screen_available_rect(),
+            privacy_mode=self._privacy_mode,
+            snark_locked=self._snark_locked,
+        )
+
+    def toggle_quick_reply(self) -> None:
+        if self._quick_reply is not None and self._quick_reply.isVisible():
+            self._quick_reply.dismiss()
+            return
+        self.open_quick_reply()
 
     def _ensure_bubble(self) -> SpeechBubbleWindow:
         if self._bubble is None:
@@ -1160,8 +1323,11 @@ class AvatarOverlay(QWidget):
             self._shutdown_local()
 
     def _shutdown_local(self) -> None:
+        self._unregister_hotkey()
         self._anim_timer.stop()
         self._clear_bubble()
+        if self._quick_reply is not None and self._quick_reply.isVisible():
+            self._quick_reply.hide()
         self._terminate_viewer()
         self._ws_worker.stop(timeout=1.0)
         self._tray.hide()
@@ -1214,6 +1380,8 @@ def main(argv: list[str] | None = None) -> int:
         bubble_fade_in_ms=int(overlay_cfg.get("bubble_fade_in_ms", 160)),
         bubble_fade_out_ms=int(overlay_cfg.get("bubble_fade_out_ms", 240)),
         bubble_gap_px=int(overlay_cfg.get("bubble_gap_px", 8)),
+        quick_reply_hotkey=str(overlay_cfg.get("quick_reply_hotkey", "ctrl+alt+space")),
+        quick_reply_width=int(overlay_cfg.get("quick_reply_width", 310)),
     )
     overlay.show()
     gc.collect()

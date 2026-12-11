@@ -17,7 +17,7 @@ from plugins.senses._win32 import (
     get_foreground_hwnd,
     get_window_info,
 )
-from ui.protocol import OVERLAY_WINDOW_TITLE
+from ui.protocol import COMPANION_WINDOW_TITLES
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +68,7 @@ class Win32WindowSense:
                 self._emit_window(hwnd)
             else:
                 info = self._window_info_provider(hwnd)
-                if info is not None and info.pid != self._own_pid and info.title != OVERLAY_WINDOW_TITLE:
+                if info is not None and info.pid != self._own_pid and info.title not in COMPANION_WINDOW_TITLES:
                     self._set_namechange_tid(info.tid)
                 else:
                     self._set_namechange_tid(0)
@@ -153,7 +153,7 @@ class Win32WindowSense:
         if info is None:
             self._set_namechange_tid(0)
             return
-        if info.pid == self._own_pid or info.title == OVERLAY_WINDOW_TITLE:
+        if info.pid == self._own_pid or info.title in COMPANION_WINDOW_TITLES:
             self._set_namechange_tid(0)
             return
 

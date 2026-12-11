@@ -37,6 +37,7 @@ class ReactionIntent:
     strike: int = 0
     require_breakpoint: bool = True
     bypass_breakpoint: bool = False
+    preserve_text_when_grounded: bool = False
     created_ts: float = 0.0
 
     def to_payload(self) -> dict[str, Any]:
@@ -58,6 +59,7 @@ class ReactionIntent:
             "strike": int(self.strike),
             "require_breakpoint": bool(self.require_breakpoint),
             "bypass_breakpoint": bool(self.bypass_breakpoint),
+            "preserve_text_when_grounded": bool(self.preserve_text_when_grounded),
             "created_ts": float(self.created_ts),
         }
 
@@ -93,6 +95,7 @@ class ReactionIntent:
             strike=int(payload.get("strike", 0)),
             require_breakpoint=bool(payload.get("require_breakpoint", True)),
             bypass_breakpoint=bool(payload.get("bypass_breakpoint", False)),
+            preserve_text_when_grounded=bool(payload.get("preserve_text_when_grounded", False)),
             created_ts=created_ts,
         )
 
@@ -457,7 +460,8 @@ class InterruptionGate:
             category = "grounded_support"
             pose = "grounded"
             mood = "grounded"
-            explicit_text = None
+            if not intent.preserve_text_when_grounded:
+                explicit_text = None
 
         selected = None
         line_id = ""

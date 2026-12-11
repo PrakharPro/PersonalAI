@@ -124,6 +124,12 @@ class AvatarWsReaction:
                 priority=Priority.NORMAL,
                 name="avatar_ws.snark_lock_sync",
             ),
+            ctx.bus.subscribe(
+                "state.privacy_mode.set",
+                self._on_state_sync,
+                priority=Priority.NORMAL,
+                name="avatar_ws.privacy_mode_sync",
+            ),
         ]
         logger.info("Avatar WebSocket server listening on ws://%s:%d", host, self.bound_port)
 
@@ -150,6 +156,7 @@ class AvatarWsReaction:
         return {
             "snark_locked": bool(state.snark_locked),
             "active_contract": contract,
+            "privacy_mode": bool(getattr(state, "privacy_mode", False)),
         }
 
     async def _handle_client(self, ws: ServerConnection) -> None:
@@ -271,6 +278,33 @@ class AvatarWsReaction:
                 Event(
                     topic="state.snark_lock.set",
                     payload={"locked": locked, "reason": str(msg.get("reason", "user_toggle"))},
+                    source="avatar_ws",
+                    priority=Priority.HIGH,
+                )
+            )
+        elif msg_type == "quick_reply":
+            text = str(msg.get("text", "")).strip()
+            include_vision = bool(msg.get("include_vision", False))
+            if text:
+                await self._ctx.bus.publish(
+                    Event(
+                        topic="user.quick_reply",
+                        payload={"text": text, "include_vision": include_vision},
+                        source="avatar_ws",
+                        priority=Priority.HIGH,
+                    )
+                )
+        elif msg_type == "toggle_privacy_mode":
+            raw_enabled = msg.get("enabled")
+            state = self._ctx.state
+            if raw_enabled is None:
+                enabled = not bool(getattr(state, "privacy_mode", False)) if state is not None else True
+            else:
+                enabled = bool(raw_enabled)
+            await self._ctx.bus.publish(
+                Event(
+                    topic="state.privacy_mode.set",
+                    payload={"enabled": enabled, "reason": str(msg.get("reason", "user_toggle"))},
                     source="avatar_ws",
                     priority=Priority.HIGH,
                 )

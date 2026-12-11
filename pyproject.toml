@@ -12,6 +12,8 @@ dependencies = [
     "websockets>=14.0,<18",
     "sqlite-vec>=0.1.6,<0.2",
     "model2vec>=0.6,<1.0",
+    "httpx>=0.27,<1.0",
+    "pillow>=11.0",
 ]
 
 [project.optional-dependencies]

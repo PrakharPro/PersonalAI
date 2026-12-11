@@ -44,6 +44,8 @@ bubble_duration_ms = 5500
 bubble_fade_in_ms = 160
 bubble_fade_out_ms = 240
 bubble_gap_px = 8
+quick_reply_hotkey = "ctrl+alt+space"
+quick_reply_width = 310
 
 [dialogue]
 pool_path = "data/dialogue_pool.json"
@@ -98,3 +100,31 @@ untrusted_blocked_categories = ["preferences", "goals", "habits", "persona", "ru
 [rules.memory_recorder]
 enabled = true
 log_session_memories = true
+
+[brain]
+enabled = true
+deepseek_base_url = "https://api.deepseek.com/v1/chat/completions"
+deepseek_model = "deepseek-flash"
+api_key_env = "DEEPSEEK_API_KEY"
+banter_reasoning_effort = "none"
+tutor_reasoning_effort = "high"
+banter_temperature = 0.7
+banter_max_tokens = 256
+tutor_max_tokens = 1024
+timeout_s = 20.0
+tutor_timeout_s = 45.0
+max_history_turns = 10
+reanchor_every_turns = 6
+memory_retrieval_limit = 4
+ollama_base_url = "http://127.0.0.1:11434"
+ollama_model = "phi4-mini"
+ollama_keep_alive = "2m"
+ollama_timeout_s = 25.0
+ollama_supports_vision = false
+privacy_mode = false
+vision_max_dimension = 1280
+vision_jpeg_quality = 75
+vision_max_bytes = 350000
+
+[rules.brain_chat]
+enabled = true

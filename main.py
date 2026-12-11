@@ -57,6 +57,7 @@ async def run_backend(
     gate_cfg = cfg.get("gate", {})
     overlay_cfg = cfg.get("overlay", {})
     memory_cfg = cfg.get("memory", {})
+    brain_cfg = cfg.get("brain", {})
 
     level_name = log_level_override or str(app_cfg.get("log_level", "INFO"))
     _configure_logging(level_name)
@@ -122,6 +123,14 @@ async def run_backend(
         db_path = db_rel if db_rel.is_absolute() else (PROJECT_ROOT / db_rel)
         memory_store = MemoryStore(db_path=db_path, config=memory_cfg)
 
+    brain: Any = None
+    if bool(brain_cfg.get("enabled", True)):
+        from core.brain import HybridBrain, load_dotenv
+
+        load_dotenv(PROJECT_ROOT / ".env")
+        brain = HybridBrain(brain_cfg)
+        state.set_privacy_mode(brain.privacy_mode)
+
     loader = PluginLoader(
         bus=bus,
         config_path=config_path,
@@ -131,6 +140,7 @@ async def run_backend(
         gate=gate,
         dialogue=dialogue,
         memory=memory_store,
+        brain=brain,
     )
 
     overlay_proc: subprocess.Popen[bytes] | None = None
@@ -174,6 +184,8 @@ async def run_backend(
         await gate.stop()
         state.detach()
         await bus.shutdown(timeout=2.0)
+        if brain is not None:
+            await brain.close()
         if memory_store is not None:
             await asyncio.to_thread(memory_store.close)
 
