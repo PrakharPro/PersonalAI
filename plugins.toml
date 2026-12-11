@@ -1,0 +1,41 @@
+[app]
+log_level = "INFO"
+auto_launch_overlay = true
+default_pose = "chill"
+
+[ws]
+host = "127.0.0.1"
+port = 8765
+
+[senses.win32_window]
+enabled = true
+debounce_ms = 120
+emit_initial = true
+
+[senses.fullscreen_guard]
+enabled = true
+location_coalesce_ms = 50
+primary_monitor_only = false
+hidden_watchdog_s = 1.0
+bounds_tolerance_px = 2
+
+[senses.idle_hook]
+enabled = true
+thresholds_s = [60, 300, 600]
+wake_check_interval_s = 2.0
+active_reset_s = 5.0
+
+[reactions.avatar_ws]
+enabled = true
+host = "127.0.0.1"
+port = 8765
+ping_interval_s = 30.0
+ping_timeout_s = 10.0
+
+[overlay]
+logical_size = 128
+margin_right = 16
+margin_bottom = 0
+transition_ms = 220
+transition_fps = 30
+click_through_mode = "alpha"   # "alpha" (clickable sprite) or "full"

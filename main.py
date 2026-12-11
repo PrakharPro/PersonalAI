@@ -1,0 +1,179 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import signal
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+from typing import Any
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from core.bus import Event, EventBus, Priority
+from core.loader import PluginLoader
+from plugins.senses._win32 import enable_per_monitor_dpi_awareness
+
+logger = logging.getLogger("desktop_friend.main")
+
+
+def _load_config(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    with path.open("rb") as fh:
+        return tomllib.load(fh)
+
+
+def _configure_logging(level_name: str) -> None:
+    level = getattr(logging, level_name.upper(), logging.INFO)
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+
+async def run_backend(
+    *,
+    config_path: Path,
+    no_overlay: bool = False,
+    debug_events: bool = False,
+    log_level_override: str | None = None,
+) -> int:
+    if sys.platform == "win32":
+        enable_per_monitor_dpi_awareness()
+
+    cfg = _load_config(config_path)
+    app_cfg = cfg.get("app", {})
+    ws_cfg = cfg.get("ws", {})
+
+    level_name = log_level_override or str(app_cfg.get("log_level", "INFO"))
+    _configure_logging(level_name)
+
+    stop_event = asyncio.Event()
+    bus = EventBus()
+    loop = asyncio.get_running_loop()
+    bus.bind_loop(loop)
+
+    if debug_events:
+        def _log_event(ev: Event) -> None:
+            logger.info(
+                "EVENT topic=%s source=%s priority=%s payload=%s",
+                ev.topic,
+                ev.source,
+                ev.priority,
+                ev.payload,
+            )
+
+        bus.subscribe("*", _log_event, priority=Priority.LOW, name="main.debug_events")
+
+    def _on_quit_requested(ev: Event) -> None:
+        logger.info("Shutdown requested via bus (%s)", ev.payload)
+        stop_event.set()
+
+    bus.subscribe(
+        "system.quit_requested",
+        _on_quit_requested,
+        priority=Priority.CRITICAL,
+        name="main.quit_requested",
+    )
+
+    def _signal_handler(_signum: int, _frame: Any) -> None:
+        try:
+            loop.call_soon_threadsafe(stop_event.set)
+        except RuntimeError:
+            pass
+
+    previous_sigint = signal.getsignal(signal.SIGINT)
+    previous_sigterm = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGINT, _signal_handler)
+    signal.signal(signal.SIGTERM, _signal_handler)
+
+    loader = PluginLoader(
+        bus=bus,
+        config_path=config_path,
+        plugins_root=PROJECT_ROOT / "plugins",
+        stop_event=stop_event,
+    )
+
+    overlay_proc: subprocess.Popen[bytes] | None = None
+    try:
+        started = await loader.start_all()
+        logger.info("Loaded plugins: %s", ", ".join(started) if started else "(none)")
+
+        auto_launch = bool(app_cfg.get("auto_launch_overlay", True))
+        if auto_launch and not no_overlay:
+            ws_host = str(ws_cfg.get("host", "127.0.0.1"))
+            ws_port = int(ws_cfg.get("port", 8765))
+            avatar_reaction = loader.loaded_plugins.get("reaction.avatar_ws")
+            if avatar_reaction is not None and avatar_reaction.instance is not None:
+                bound_port = getattr(avatar_reaction.instance, "bound_port", 0)
+                if bound_port:
+                    ws_port = int(bound_port)
+
+            cmd = [
+                sys.executable,
+                str(PROJECT_ROOT / "ui" / "overlay.py"),
+                "--ws-url",
+                f"ws://{ws_host}:{ws_port}",
+                "--config",
+                str(config_path),
+            ]
+            overlay_proc = subprocess.Popen(cmd, cwd=str(PROJECT_ROOT))
+            logger.info("Launched detached overlay process (pid=%d)", overlay_proc.pid)
+
+        await bus.publish(Event(topic="system.started", source="main", priority=Priority.HIGH))
+        await stop_event.wait()
+        return 0
+    finally:
+        signal.signal(signal.SIGINT, previous_sigint)
+        signal.signal(signal.SIGTERM, previous_sigterm)
+
+        await bus.publish(Event(topic="system.stopping", source="main", priority=Priority.HIGH))
+        await loader.stop_all()
+        await bus.shutdown(timeout=2.0)
+
+        if overlay_proc is not None and overlay_proc.poll() is None:
+            try:
+                overlay_proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                overlay_proc.terminate()
+                try:
+                    overlay_proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    overlay_proc.kill()
+                    overlay_proc.wait(timeout=1.0)
+        logger.info("Desktop Friend shut down cleanly")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Desktop Friend Phase 1 Runtime")
+    parser.add_argument(
+        "--config",
+        default=str(PROJECT_ROOT / "plugins.toml"),
+        help="Path to plugins.toml",
+    )
+    parser.add_argument("--no-overlay", action="store_true", help="Do not auto-launch ui/overlay.py")
+    parser.add_argument("--debug-events", action="store_true", help="Log all EventBus events")
+    parser.add_argument("--log-level", default=None, help="Override log level (e.g. DEBUG, INFO)")
+    args = parser.parse_args(argv)
+
+    try:
+        return asyncio.run(
+            run_backend(
+                config_path=Path(args.config).resolve(),
+                no_overlay=args.no_overlay,
+                debug_events=args.debug_events,
+                log_level_override=args.log_level,
+            )
+        )
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

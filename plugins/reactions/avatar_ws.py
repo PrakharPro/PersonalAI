@@ -1,0 +1,228 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any, Callable
+
+from websockets.asyncio.server import Server, ServerConnection, serve
+from websockets.exceptions import ConnectionClosed
+
+from core.bus import Event, Priority
+from core.loader import PluginContext, reaction
+from ui.protocol import (
+    decode_message,
+    encode_message,
+    is_valid_pose,
+    msg_set_pose,
+    msg_set_visibility,
+    msg_shutdown,
+    msg_sync,
+)
+
+logger = logging.getLogger(__name__)
+
+
+@reaction("avatar_ws", description="Loopback WebSocket bridge for the detached PySide6 overlay")
+class AvatarWsReaction:
+    """Authoritative overlay state broadcaster over ws://127.0.0.1:8765."""
+
+    def __init__(self) -> None:
+        self._ctx: PluginContext | None = None
+        self._server: Server | None = None
+        self._clients: set[ServerConnection] = set()
+        self._unsubscribers: list[Callable[[], None]] = []
+
+        self._pose: str = "chill"
+        self._fullscreen_hidden: bool = False
+        self._manual_hidden: bool = False
+        self._transition_ms: int = 220
+
+    @property
+    def visible(self) -> bool:
+        return not (self._fullscreen_hidden or self._manual_hidden)
+
+    @property
+    def bound_port(self) -> int:
+        if self._server is None or not self._server.sockets:
+            return 0
+        return int(self._server.sockets[0].getsockname()[1])
+
+    async def start(self, ctx: PluginContext) -> None:
+        self._ctx = ctx
+        app_cfg = ctx.global_config.get("app", {})
+        overlay_cfg = ctx.global_config.get("overlay", {})
+        ws_cfg = ctx.global_config.get("ws", {})
+
+        default_pose = str(app_cfg.get("default_pose", "chill"))
+        self._pose = default_pose if is_valid_pose(default_pose) else "chill"
+        self._transition_ms = int(overlay_cfg.get("transition_ms", 220))
+
+        host = str(ctx.config.get("host", ws_cfg.get("host", "127.0.0.1")))
+        port = int(ctx.config.get("port", ws_cfg.get("port", 8765)))
+        ping_interval = float(ctx.config.get("ping_interval_s", 30.0))
+        ping_timeout = float(ctx.config.get("ping_timeout_s", 10.0))
+
+        self._server = await serve(
+            self._handle_client,
+            host,
+            port,
+            ping_interval=ping_interval,
+            ping_timeout=ping_timeout,
+        )
+
+        self._unsubscribers = [
+            ctx.bus.subscribe(
+                "sense.fullscreen.entered",
+                self._on_fullscreen_entered,
+                priority=Priority.CRITICAL,
+                name="avatar_ws.fullscreen_entered",
+            ),
+            ctx.bus.subscribe(
+                "sense.fullscreen.exited",
+                self._on_fullscreen_exited,
+                priority=Priority.HIGH,
+                name="avatar_ws.fullscreen_exited",
+            ),
+            ctx.bus.subscribe(
+                "avatar.pose.set",
+                self._on_pose_set,
+                priority=Priority.NORMAL,
+                name="avatar_ws.pose_set",
+            ),
+            ctx.bus.subscribe(
+                "avatar.visibility.set",
+                self._on_visibility_set,
+                priority=Priority.HIGH,
+                name="avatar_ws.visibility_set",
+            ),
+        ]
+        logger.info("Avatar WebSocket server listening on ws://%s:%d", host, self.bound_port)
+
+    async def stop(self) -> None:
+        for unsub in self._unsubscribers:
+            unsub()
+        self._unsubscribers.clear()
+
+        if self._clients:
+            await self._broadcast(msg_shutdown())
+
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+
+        self._clients.clear()
+
+    async def _handle_client(self, ws: ServerConnection) -> None:
+        self._clients.add(ws)
+        try:
+            initial = msg_sync(
+                pose=self._pose,
+                visible=self.visible,
+                suspend_render=not self.visible,
+                reason="initial",
+            )
+            await ws.send(encode_message(initial))
+
+            async for raw in ws:
+                msg = decode_message(raw)
+                if msg is None:
+                    continue
+                await self._dispatch_client_msg(msg)
+        except ConnectionClosed:
+            pass
+        finally:
+            self._clients.discard(ws)
+
+    async def _dispatch_client_msg(self, msg: dict[str, Any]) -> None:
+        if self._ctx is None:
+            return
+        msg_type = msg.get("type")
+        if msg_type == "hello":
+            logger.info("Overlay connected (pid=%s, pose=%s)", msg.get("pid"), msg.get("pose"))
+        elif msg_type == "avatar_clicked":
+            button = str(msg.get("button", "left"))
+            await self._ctx.bus.publish(
+                Event(
+                    topic="sense.avatar.clicked",
+                    payload={"button": button},
+                    source="avatar_ws",
+                    priority=Priority.NORMAL,
+                )
+            )
+        elif msg_type == "request_pose":
+            pose = str(msg.get("pose", ""))
+            if is_valid_pose(pose):
+                await self._ctx.bus.publish(
+                    Event(
+                        topic="avatar.pose.set",
+                        payload={"pose": pose},
+                        source="avatar_ws",
+                        priority=Priority.NORMAL,
+                    )
+                )
+        elif msg_type == "quit_app":
+            logger.info("Received quit_app request from overlay")
+            await self._ctx.bus.publish(
+                Event(
+                    topic="system.quit_requested",
+                    payload={"reason": "tray_quit"},
+                    source="avatar_ws",
+                    priority=Priority.CRITICAL,
+                )
+            )
+
+    async def _broadcast(self, payload: dict[str, Any]) -> None:
+        if not self._clients:
+            return
+        encoded = encode_message(payload)
+        clients = list(self._clients)
+        results = await asyncio.gather(
+            *(client.send(encoded) for client in clients),
+            return_exceptions=True,
+        )
+        for client, res in zip(clients, results):
+            if isinstance(res, Exception):
+                self._clients.discard(client)
+
+    async def _on_fullscreen_entered(self, event: Event) -> None:
+        del event
+        self._fullscreen_hidden = True
+        await self._broadcast(
+            msg_set_visibility(
+                visible=False,
+                suspend_render=True,
+                reason="fullscreen_entered",
+            )
+        )
+
+    async def _on_fullscreen_exited(self, event: Event) -> None:
+        del event
+        self._fullscreen_hidden = False
+        await self._broadcast(
+            msg_set_visibility(
+                visible=self.visible,
+                suspend_render=not self.visible,
+                reason="fullscreen_exited",
+            )
+        )
+
+    async def _on_pose_set(self, event: Event) -> None:
+        pose = str(event.payload.get("pose", ""))
+        if not is_valid_pose(pose):
+            logger.warning("Ignoring invalid pose %r", pose)
+            return
+        self._pose = pose
+        transition_ms = int(event.payload.get("transition_ms", self._transition_ms))
+        await self._broadcast(msg_set_pose(pose=pose, transition_ms=transition_ms))
+
+    async def _on_visibility_set(self, event: Event) -> None:
+        visible = bool(event.payload.get("visible", True))
+        self._manual_hidden = not visible
+        await self._broadcast(
+            msg_set_visibility(
+                visible=self.visible,
+                suspend_render=not self.visible,
+                reason=str(event.payload.get("reason", "manual")),
+            )
+        )

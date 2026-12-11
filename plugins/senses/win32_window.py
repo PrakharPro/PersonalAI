@@ -1,0 +1,131 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+from typing import Any, Callable
+
+from core.bus import Event, Priority
+from core.loader import PluginContext, sense
+from plugins.senses._win32 import (
+    EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND,
+    WinEventHookThread,
+    WindowInfo,
+    get_foreground_hwnd,
+    get_window_info,
+)
+from ui.protocol import OVERLAY_WINDOW_TITLE
+
+logger = logging.getLogger(__name__)
+
+
+@sense("win32_window", description="Debounced foreground & minimize-restore window switcher sense")
+class Win32WindowSense:
+    """Publishes sense.window.changed when the foreground window switches or restores."""
+
+    def __init__(
+        self,
+        *,
+        hook_factory: Callable[..., Any] | None = None,
+        window_info_provider: Callable[[int], WindowInfo | None] = get_window_info,
+        foreground_hwnd_provider: Callable[[], int] = get_foreground_hwnd,
+    ) -> None:
+        self._hook_factory = hook_factory or WinEventHookThread
+        self._window_info_provider = window_info_provider
+        self._foreground_hwnd_provider = foreground_hwnd_provider
+        self._ctx: PluginContext | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._hook_thread: Any = None
+        self._debounce_ms: int = 120
+        self._emit_initial: bool = True
+        self._debounce_handle: asyncio.TimerHandle | None = None
+        self._last_emitted: tuple[int, str, str] | None = None
+        self._own_pid: int = os.getpid()
+
+    async def start(self, ctx: PluginContext) -> None:
+        self._ctx = ctx
+        self._loop = asyncio.get_running_loop()
+        self._debounce_ms = int(ctx.config.get("debounce_ms", 120))
+        self._emit_initial = bool(ctx.config.get("emit_initial", True))
+        self._last_emitted = None
+
+        self._hook_thread = self._hook_factory(
+            events=(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND),
+            callback=self._on_win_event,
+            name="sense-win32-window",
+        )
+        self._hook_thread.start()
+
+        if self._emit_initial:
+            hwnd = self._foreground_hwnd_provider()
+            if hwnd:
+                self._emit_window(hwnd)
+
+    async def stop(self) -> None:
+        if self._debounce_handle is not None:
+            self._debounce_handle.cancel()
+            self._debounce_handle = None
+        if self._hook_thread is not None:
+            self._hook_thread.stop()
+            self._hook_thread = None
+
+    def _on_win_event(
+        self,
+        event: int,
+        hwnd: int,
+        id_object: int,
+        id_child: int,
+        thread_id: int,
+        event_time: int,
+    ) -> None:
+        del event, id_object, id_child, thread_id, event_time
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._schedule_debounced, int(hwnd))
+        except RuntimeError:
+            pass
+
+    def _schedule_debounced(self, hwnd: int) -> None:
+        if self._debounce_handle is not None:
+            self._debounce_handle.cancel()
+            self._debounce_handle = None
+        if self._loop is None:
+            return
+        delay = max(0.0, self._debounce_ms / 1000.0)
+        self._debounce_handle = self._loop.call_later(delay, self._emit_window, hwnd)
+
+    def _emit_window(self, hwnd: int) -> None:
+        self._debounce_handle = None
+        if self._ctx is None:
+            return
+        target_hwnd = self._foreground_hwnd_provider() or hwnd
+        if not target_hwnd:
+            return
+        info = self._window_info_provider(target_hwnd)
+        if info is None:
+            return
+        if info.pid == self._own_pid or info.title == OVERLAY_WINDOW_TITLE:
+            return
+
+        fingerprint = (info.hwnd, info.process, info.title)
+        if fingerprint == self._last_emitted:
+            return
+        self._last_emitted = fingerprint
+
+        self._ctx.bus.emit_nowait(
+            Event(
+                topic="sense.window.changed",
+                payload={
+                    "hwnd": info.hwnd,
+                    "pid": info.pid,
+                    "process": info.process,
+                    "title": info.title,
+                    "class_name": info.class_name,
+                },
+                source="win32_window",
+                priority=Priority.NORMAL,
+            )
+        )

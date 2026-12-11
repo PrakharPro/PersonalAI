@@ -1,0 +1,335 @@
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import inspect
+import logging
+import sys
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Literal
+
+from core.bus import Event, EventBus, Priority
+
+logger = logging.getLogger(__name__)
+
+PluginKind = Literal["sense", "rule", "reaction"]
+
+_KIND_DIR_MAP: tuple[tuple[PluginKind, str, str], ...] = (
+    ("reaction", "reactions", "reactions"),
+    ("rule", "rules", "rules"),
+    ("sense", "senses", "senses"),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PluginSpec:
+    """Metadata attached to plugin classes or async functions by decorators."""
+
+    kind: PluginKind
+    name: str
+    target: Any
+    subscribes: tuple[str, ...] = ()
+    priority: int = Priority.NORMAL
+    description: str = ""
+
+
+@dataclass(slots=True)
+class PluginContext:
+    """Runtime context passed to plugins on start."""
+
+    bus: EventBus
+    config: dict[str, Any]
+    global_config: dict[str, Any]
+    stop_event: asyncio.Event
+    logger: logging.Logger
+
+
+@dataclass(slots=True)
+class _LoadedPlugin:
+    spec: PluginSpec
+    instance: Any = None
+    unsubscribers: list[Callable[[], None]] = field(default_factory=list)
+    tasks: list[asyncio.Task[Any]] = field(default_factory=list)
+
+
+def _attach_spec(
+    target: Any,
+    kind: PluginKind,
+    name: str,
+    *,
+    subscribes: tuple[str, ...] | list[str] = (),
+    priority: int = Priority.NORMAL,
+    description: str = "",
+) -> Any:
+    spec = PluginSpec(
+        kind=kind,
+        name=name,
+        target=target,
+        subscribes=tuple(subscribes),
+        priority=int(priority),
+        description=description,
+    )
+    setattr(target, "_plugin_spec", spec)
+    return target
+
+
+def sense(name: str, *, description: str = "") -> Callable[[Any], Any]:
+    """Mark a class or async function as a Sense plugin."""
+
+    def decorator(target: Any) -> Any:
+        return _attach_spec(target, "sense", name, description=description)
+
+    return decorator
+
+
+def rule(
+    name: str,
+    *,
+    subscribes: tuple[str, ...] | list[str] = (),
+    priority: int = Priority.NORMAL,
+    description: str = "",
+) -> Callable[[Any], Any]:
+    """Mark a class or async function as a Rule plugin."""
+
+    def decorator(target: Any) -> Any:
+        return _attach_spec(
+            target,
+            "rule",
+            name,
+            subscribes=subscribes,
+            priority=priority,
+            description=description,
+        )
+
+    return decorator
+
+
+def reaction(
+    name: str,
+    *,
+    subscribes: tuple[str, ...] | list[str] = (),
+    priority: int = Priority.NORMAL,
+    description: str = "",
+) -> Callable[[Any], Any]:
+    """Mark a class or async function as a Reaction plugin."""
+
+    def decorator(target: Any) -> Any:
+        return _attach_spec(
+            target,
+            "reaction",
+            name,
+            subscribes=subscribes,
+            priority=priority,
+            description=description,
+        )
+
+    return decorator
+
+
+class PluginLoader:
+    """Discovers, configures, starts, and cleanly stops decorated plugins."""
+
+    def __init__(
+        self,
+        bus: EventBus,
+        config_path: Path | str,
+        plugins_root: Path | str,
+        stop_event: asyncio.Event | None = None,
+    ) -> None:
+        self.bus = bus
+        self.config_path = Path(config_path)
+        self.plugins_root = Path(plugins_root)
+        self.stop_event = stop_event if stop_event is not None else asyncio.Event()
+        self.global_config: dict[str, Any] = self._load_config()
+        self.loaded_plugins: dict[str, _LoadedPlugin] = {}
+        self.start_order: list[str] = []
+        self.stop_order: list[str] = []
+        self.load_errors: list[str] = []
+
+    def _load_config(self) -> dict[str, Any]:
+        if not self.config_path.exists():
+            logger.warning("Config file %s not found; using empty defaults", self.config_path)
+            return {}
+        with self.config_path.open("rb") as fh:
+            return tomllib.load(fh)
+
+    def _plugin_config(self, kind: PluginKind, name: str) -> dict[str, Any]:
+        section_name = f"{kind}s"
+        section = self.global_config.get(section_name, {})
+        if isinstance(section, dict):
+            cfg = section.get(name, {})
+            if isinstance(cfg, dict):
+                return dict(cfg)
+        return {}
+
+    def _import_module(self, kind_dir: str, file_path: Path) -> Any:
+        module_name = f"_df_plugins_{kind_dir}_{file_path.stem}"
+        workspace_root = self.plugins_root.parent
+        try:
+            rel = file_path.resolve().relative_to(workspace_root.resolve())
+            if rel.parts[0] == "plugins":
+                module_name = ".".join(rel.with_suffix("").parts)
+        except ValueError:
+            pass
+
+        spec = importlib.util.spec_from_file_location(module_name, file_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Could not create module spec for {file_path}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+        return module
+
+    def _discover_specs(self, kind: PluginKind, kind_dir: str) -> list[PluginSpec]:
+        directory = self.plugins_root / kind_dir
+        if not directory.is_dir():
+            return []
+
+        found: list[PluginSpec] = []
+        for file_path in sorted(directory.glob("*.py")):
+            if file_path.name.startswith("_"):
+                continue
+            try:
+                module = self._import_module(kind_dir, file_path)
+            except Exception as exc:
+                msg = f"Failed importing {file_path}: {exc}"
+                self.load_errors.append(msg)
+                logger.exception(msg)
+                continue
+
+            for _, obj in inspect.getmembers(module):
+                plugin_spec = getattr(obj, "_plugin_spec", None)
+                if isinstance(plugin_spec, PluginSpec) and plugin_spec.kind == kind:
+                    found.append(plugin_spec)
+        return found
+
+    async def _start_spec(self, spec: PluginSpec) -> None:
+        cfg = self._plugin_config(spec.kind, spec.name)
+        if not cfg.get("enabled", True):
+            logger.info("Skipping disabled %s plugin '%s'", spec.kind, spec.name)
+            return
+
+        key = f"{spec.kind}.{spec.name}"
+        if key in self.loaded_plugins:
+            logger.warning("Duplicate plugin '%s' ignored", key)
+            return
+
+        ctx = PluginContext(
+            bus=self.bus,
+            config=cfg,
+            global_config=self.global_config,
+            stop_event=self.stop_event,
+            logger=logging.getLogger(f"plugins.{spec.kind}s.{spec.name}"),
+        )
+        entry = _LoadedPlugin(spec=spec)
+
+        try:
+            if inspect.isclass(spec.target):
+                instance = spec.target()
+                entry.instance = instance
+                start_fn = getattr(instance, "start", None)
+                if callable(start_fn):
+                    res = start_fn(ctx)
+                    if inspect.isawaitable(res):
+                        await res
+                for pattern in spec.subscribes:
+                    handler = getattr(instance, "on_event", None) or getattr(instance, "handle", None)
+                    if callable(handler):
+                        unsub = self.bus.subscribe(
+                            pattern,
+                            handler,
+                            priority=spec.priority,
+                            name=key,
+                        )
+                        entry.unsubscribers.append(unsub)
+            elif callable(spec.target):
+                fn = spec.target
+                if spec.subscribes:
+                    param_count = len(inspect.signature(fn).parameters)
+
+                    async def _dispatch(event: Event, _fn: Any = fn, _ctx: PluginContext = ctx) -> Any:
+                        if param_count >= 2:
+                            res = _fn(event, _ctx)
+                        else:
+                            res = _fn(event)
+                        if inspect.isawaitable(res):
+                            return await res
+                        return res
+
+                    for pattern in spec.subscribes:
+                        entry.unsubscribers.append(
+                            self.bus.subscribe(pattern, _dispatch, priority=spec.priority, name=key)
+                        )
+                else:
+                    async def _run_bg(_fn: Any = fn, _ctx: PluginContext = ctx) -> None:
+                        try:
+                            res = _fn(_ctx)
+                            if inspect.isawaitable(res):
+                                await res
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            logger.exception("Background plugin function '%s' crashed", key)
+
+                    task = asyncio.create_task(_run_bg(), name=f"plugin:{key}")
+                    entry.tasks.append(task)
+            else:
+                raise TypeError(f"Unsupported plugin target for {key}: {spec.target!r}")
+        except Exception as exc:
+            for unsub in entry.unsubscribers:
+                unsub()
+            for task in entry.tasks:
+                task.cancel()
+            msg = f"Failed starting {key}: {exc}"
+            self.load_errors.append(msg)
+            logger.exception(msg)
+            return
+
+        self.loaded_plugins[key] = entry
+        self.start_order.append(key)
+        logger.info("Started %s plugin '%s'", spec.kind, spec.name)
+
+    async def start_all(self) -> list[str]:
+        """Discover and start enabled plugins in dependency order: reactions -> rules -> senses."""
+        self.global_config = self._load_config()
+        for kind, kind_dir, _ in _KIND_DIR_MAP:
+            specs = self._discover_specs(kind, kind_dir)
+            for spec in specs:
+                await self._start_spec(spec)
+        return list(self.start_order)
+
+    async def stop_all(self) -> None:
+        """Stop all loaded plugins in reverse order: senses -> rules -> reactions."""
+        self.stop_order.clear()
+        for key in reversed(list(self.start_order)):
+            entry = self.loaded_plugins.get(key)
+            if entry is None:
+                continue
+
+            for unsub in entry.unsubscribers:
+                try:
+                    unsub()
+                except Exception:
+                    logger.exception("Error unsubscribing '%s'", key)
+
+            for task in entry.tasks:
+                task.cancel()
+            if entry.tasks:
+                await asyncio.gather(*entry.tasks, return_exceptions=True)
+
+            if entry.instance is not None:
+                stop_fn = getattr(entry.instance, "stop", None)
+                if callable(stop_fn):
+                    try:
+                        res = stop_fn()
+                        if inspect.isawaitable(res):
+                            await res
+                    except Exception:
+                        logger.exception("Error stopping plugin '%s'", key)
+
+            self.stop_order.append(key)
+            logger.info("Stopped %s plugin '%s'", entry.spec.kind, entry.spec.name)
+
+        self.loaded_plugins.clear()
