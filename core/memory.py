@@ -104,6 +104,14 @@ VALID_RSI_STATUSES: tuple[str, ...] = (
     "rolled_back",
 )
 _RSI_UNSET: Any = object()
+_RSI_QUOTA_ELIGIBLE_SQL: str = (
+    "NOT ("
+    "status = 'failed' "
+    "AND (agy_conversation_id IS NULL OR TRIM(agy_conversation_id) = '') "
+    "AND (worktree_path IS NULL OR TRIM(worktree_path) = '') "
+    "AND (transcript_json IS NULL OR TRIM(transcript_json) IN ('', '[]'))"
+    ")"
+)
 DEFAULT_ACTIVITY_LOG_MAX_ROWS: int = 500
 DEFAULT_CHAT_HISTORY_MAX_ROWS: int = 200
 VALID_CHAT_ROLES: tuple[str, ...] = ("user", "assistant", "system")
@@ -2896,6 +2904,11 @@ class MemoryStore:
             rows = conn.execute(sql, params).fetchall()
         return [self._row_to_rsi_run_dict(r) for r in rows]
 
+    def delete_rsi_run(self, run_id: int) -> bool:
+        with self._write_tx() as conn:
+            cur = conn.execute("DELETE FROM rsi_runs WHERE id = ?", (int(run_id),))
+        return cur.rowcount > 0
+
     def count_rsi_runs_today(
         self,
         *,
@@ -2903,7 +2916,7 @@ class MemoryStore:
         now_utc: datetime | None = None,
     ) -> int:
         day_prefix = _to_utc_datetime(now_utc, self._clock).strftime("%Y-%m-%d")
-        clauses = ["created_at LIKE ?"]
+        clauses = ["created_at LIKE ?", _RSI_QUOTA_ELIGIBLE_SQL]
         params: list[Any] = [f"{day_prefix}%"]
         if trigger_source is not None:
             src = str(trigger_source).strip().lower()
@@ -2921,7 +2934,7 @@ class MemoryStore:
         return int(row[0]) if row is not None else 0
 
     def latest_rsi_run_time(self, *, trigger_source: str | None = None) -> str | None:
-        clauses: list[str] = []
+        clauses: list[str] = [_RSI_QUOTA_ELIGIBLE_SQL]
         params: list[Any] = []
         if trigger_source is not None:
             src = str(trigger_source).strip().lower()

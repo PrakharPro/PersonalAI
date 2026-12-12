@@ -135,6 +135,7 @@ class BackgroundWorker:
         self._wake_event = asyncio.Event()
         self._stop_requested = False
         self._task: asyncio.Task[None] | None = None
+        self._rsi_backoff_until_utc: datetime | None = None
         self.stats: dict[str, int] = {
             "jobs_completed": 0,
             "jobs_failed": 0,
@@ -224,6 +225,8 @@ class BackgroundWorker:
             return False
         if not bool(getattr(rsi_cfg, "auto_diagnose_offpeak", False)):
             return False
+        if self._rsi_backoff_until_utc is not None and now_utc < self._rsi_backoff_until_utc:
+            return False
         if orch.is_busy():
             return False
         allowed, _reason = await orch.check_budget_and_cooldown(
@@ -232,7 +235,17 @@ class BackgroundWorker:
         )
         if not allowed:
             return False
-        await orch.run_upgrade(trigger_source="self_diagnosis")
+        res = await orch.run_upgrade(trigger_source="self_diagnosis")
+        if isinstance(res, Mapping):
+            if res.get("no_upgrade_needed"):
+                cooldown_m = max(0, int(getattr(rsi_cfg, "cooldown_minutes", 180)))
+                backoff_s = max(float(self.config.outage_backoff_s), float(cooldown_m * 60) if cooldown_m > 0 else 1800.0)
+                self._rsi_backoff_until_utc = now_utc + timedelta(seconds=backoff_s)
+            elif not res.get("ok"):
+                backoff_s = max(60.0, float(self.config.outage_backoff_s))
+                self._rsi_backoff_until_utc = now_utc + timedelta(seconds=backoff_s)
+            else:
+                self._rsi_backoff_until_utc = None
         return True
 
     async def _execute_claimed_job(self, job: Mapping[str, Any], *, now_utc: datetime) -> None:
@@ -422,6 +435,11 @@ class BackgroundWorker:
                         cd_until = latest_dt + timedelta(minutes=cooldown_m)
                         if cd_until > next_rsi_dt:
                             next_rsi_dt = next_offpeak_utc(cd_until, holidays=getattr(rsi_cfg, "offpeak_holidays", ()))
+                if self._rsi_backoff_until_utc is not None and self._rsi_backoff_until_utc > next_rsi_dt:
+                    next_rsi_dt = next_offpeak_utc(
+                        self._rsi_backoff_until_utc,
+                        holidays=getattr(rsi_cfg, "offpeak_holidays", ()),
+                    )
                 candidates.append(next_rsi_dt)
 
         if not candidates:

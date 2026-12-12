@@ -154,7 +154,16 @@ STATIC_SYSTEM_PROMPT: Final[str] = (
 )
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", flags=re.IGNORECASE)
+_JSON_OPEN_FENCE_RE = re.compile(r"```json[ \t]*(?:\r?\n)?", flags=re.IGNORECASE)
+_OPEN_FENCE_RE = re.compile(r"```(?:[A-Za-z0-9_-]+)?[ \t]*(?:\r?\n)?", flags=re.IGNORECASE)
+_LEADING_FENCE_RE = re.compile(r"^\s*```(?:[A-Za-z0-9_-]+)?[ \t]*(?:\r?\n)?", flags=re.IGNORECASE)
+_TRAILING_FENCE_RE = re.compile(r"(?:\r?\n)?[ \t]*```\s*$")
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+", flags=re.IGNORECASE)
+_DIAG_SECRET_RE = re.compile(r"\b(?:sk|rk|pk|ghp|gho|AIza)[A-Za-z0-9_\-]{8,}\b")
+_JSON_REASONING_MIN_MAX_TOKENS: Final[int] = 4096
+_JSON_RETRY_REMINDER: Final[str] = (
+    "Return ONLY a raw JSON object matching the requested schema. No markdown fences or extra prose."
+)
 
 
 def load_dotenv(path: Path | str) -> int:
@@ -388,8 +397,43 @@ def _extract_balanced_json_dict(text: str) -> dict[str, Any] | None:
     return None
 
 
-def _parse_json_object(text: str) -> dict[str, Any] | None:
+def _strip_outer_markdown_fences(text: str) -> str:
     stripped = text.strip()
+    if not stripped.startswith("```"):
+        return stripped
+    inner = _LEADING_FENCE_RE.sub("", stripped, count=1)
+    inner = _TRAILING_FENCE_RE.sub("", inner, count=1)
+    return inner.strip()
+
+
+def _extract_outermost_json_dict(text: str) -> dict[str, Any] | None:
+    first = text.find("{")
+    last = text.rfind("}")
+    if first == -1 or last <= first:
+        return None
+    try:
+        parsed = json.loads(text[first : last + 1])
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _extract_outermost_fenced_span(text: str) -> str | None:
+    """Return text between the opening markdown fence (preferring ```json) and the last closing fence."""
+    open_match = _JSON_OPEN_FENCE_RE.search(text) or _OPEN_FENCE_RE.search(text)
+    if open_match is None:
+        return None
+    start = open_match.end()
+    close_idx = text.rfind("```")
+    if close_idx <= start:
+        candidate = text[start:].strip()
+        return candidate or None
+    candidate = text[start:close_idx].strip()
+    return candidate or None
+
+
+def _parse_json_object(text: str) -> dict[str, Any] | None:
+    stripped = str(text or "").strip()
     if not stripped:
         return None
 
@@ -400,6 +444,28 @@ def _parse_json_object(text: str) -> dict[str, Any] | None:
     except json.JSONDecodeError:
         pass
 
+    unfenced = _strip_outer_markdown_fences(stripped)
+    if unfenced and unfenced != stripped:
+        try:
+            parsed_unfenced = json.loads(unfenced)
+            if isinstance(parsed_unfenced, dict):
+                return parsed_unfenced
+        except json.JSONDecodeError:
+            outer_unfenced = _extract_outermost_json_dict(unfenced)
+            if outer_unfenced is not None:
+                return outer_unfenced
+
+    fenced_span = _extract_outermost_fenced_span(stripped)
+    if fenced_span and fenced_span != stripped:
+        try:
+            parsed_span = json.loads(fenced_span)
+            if isinstance(parsed_span, dict):
+                return parsed_span
+        except json.JSONDecodeError:
+            outer_span = _extract_outermost_json_dict(fenced_span)
+            if outer_span is not None:
+                return outer_span
+
     for match in _FENCE_RE.finditer(stripped):
         inner = match.group(1).strip()
         if not inner:
@@ -409,11 +475,80 @@ def _parse_json_object(text: str) -> dict[str, Any] | None:
             if isinstance(fenced, dict):
                 return fenced
         except json.JSONDecodeError:
+            outer_fenced = _extract_outermost_json_dict(inner)
+            if outer_fenced is not None:
+                return outer_fenced
             balanced = _extract_balanced_json_dict(inner)
             if balanced is not None:
                 return balanced
 
+    outer = _extract_outermost_json_dict(stripped)
+    if outer is not None:
+        return outer
+
     return _extract_balanced_json_dict(stripped)
+
+
+def _extract_message_text(message: Mapping[str, Any]) -> str:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, Mapping) and item.get("type") == "text":
+                parts.append(str(item.get("text", "")))
+        return "\n".join(parts)
+    return str(content or "")
+
+
+def _ensure_json_prompt_mention(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Ensure a system or user message mentions JSON so DeepSeek accepts response_format={'type': 'json_object'}."""
+    copied = [dict(m) for m in messages]
+    if any(
+        str(m.get("role", "")).strip().lower() in ("system", "user")
+        and "json" in _extract_message_text(m).lower()
+        for m in copied
+    ):
+        return copied
+    if copied and str(copied[0].get("role", "")).strip().lower() == "system":
+        first_content = copied[0].get("content")
+        if isinstance(first_content, str):
+            base = first_content.rstrip()
+            copied[0] = {
+                **copied[0],
+                "content": f"{base}\nRespond with a valid JSON object." if base else "Respond with a valid JSON object.",
+            }
+            return copied
+        if isinstance(first_content, list):
+            copied[0] = {
+                **copied[0],
+                "content": [*first_content, {"type": "text", "text": "Respond with a valid JSON object."}],
+            }
+            return copied
+    return [{"role": "system", "content": "Respond with a valid JSON object."}, *copied]
+
+
+def _with_json_only_retry_reminder(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Append an explicit raw-JSON reminder without breaking strict user/assistant role alternation."""
+    copied = [dict(m) for m in messages]
+    if copied and str(copied[-1].get("role", "")).strip().lower() == "user":
+        last_content = copied[-1].get("content")
+        if isinstance(last_content, str):
+            base = last_content.rstrip()
+            copied[-1] = {
+                **copied[-1],
+                "content": f"{base}\n\n{_JSON_RETRY_REMINDER}" if base else _JSON_RETRY_REMINDER,
+            }
+            return copied
+        if isinstance(last_content, list):
+            copied[-1] = {
+                **copied[-1],
+                "content": [*last_content, {"type": "text", "text": _JSON_RETRY_REMINDER}],
+            }
+            return copied
+    copied.append({"role": "user", "content": _JSON_RETRY_REMINDER})
+    return copied
 
 
 def _validate_memory_candidate(raw_cand: Any) -> dict[str, Any] | None:
@@ -749,6 +884,8 @@ def parse_brain_response(
 
 
 def _extract_choice_message(data: Mapping[str, Any]) -> tuple[str, list[dict[str, Any]], str | None]:
+    if not isinstance(data, Mapping):
+        return "", [], None
     choices = data.get("choices")
     if not isinstance(choices, list) or not choices:
         return "", [], None
@@ -807,7 +944,25 @@ def _extract_choice_content(data: Mapping[str, Any]) -> str:
     return text
 
 
+def _extract_choice_finish_reason(data: Mapping[str, Any]) -> str:
+    if not isinstance(data, Mapping):
+        return "invalid_response"
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return "missing_choices"
+    first = choices[0]
+    if not isinstance(first, Mapping):
+        return "invalid_choice"
+    raw = first.get("finish_reason")
+    if raw is None:
+        return "unknown"
+    reason = str(raw).strip()
+    return reason or "unknown"
+
+
 def _extract_usage_tokens(data: Mapping[str, Any]) -> tuple[int, int, int]:
+    if not isinstance(data, Mapping):
+        return 0, 0, 0
     usage = data.get("usage")
     if not isinstance(usage, Mapping):
         return 0, 0, 0
@@ -1625,6 +1780,18 @@ class HybridBrain:
         )
         return content, p_tok, c_tok, hit_tok
 
+    def _sanitize_diagnostic_preview(self, text: str, *, max_len: int = 120) -> str:
+        scrubbed = self._scrub_secret(str(text or ""))
+        scrubbed = _DIAG_SECRET_RE.sub("[redacted]", scrubbed)
+        clean = " ".join(_UNPROMPTED_CTRL_RE.sub(" ", scrubbed).split())
+        return clean[: max(1, int(max_len))]
+
+    def _format_json_diagnostic(self, *, finish_reason: str | None, content: str) -> str:
+        fr = str(finish_reason or "unknown").strip() or "unknown"
+        raw = str(content or "")
+        preview = self._sanitize_diagnostic_preview(raw, max_len=120)
+        return f"finish_reason={fr}, content_len={len(raw)}, preview={preview!r}"
+
     async def call_deepseek_json(
         self,
         messages: list[dict[str, Any]],
@@ -1639,29 +1806,138 @@ class HybridBrain:
         api_key = self._resolve_api_key()
         if not api_key:
             raise RuntimeError("DeepSeek API key unavailable (Ollama forbidden).")
+
         eff = str(reasoning_effort or "none").strip().lower()
         if eff not in ("none", "low", "medium", "high"):
             eff = "none"
-        raw_text, _tool_calls, _reasoning, p_tok, c_tok, hit_tok = await self._call_deepseek_full(
-            messages,
-            mode="tutor" if eff != "none" else "banter",
-            api_key=api_key,
-            timeout_override_s=max(1.0, float(timeout_s)),
-            effort_override=eff,
-            max_tokens_override=max(64, int(max_tokens)),
-            tools=None,
-            tool_choice="none",
+        eff_timeout = max(1.0, float(timeout_s))
+        requested_max_tokens = max(64, int(max_tokens))
+        attempt1_max_tokens = (
+            max(_JSON_REASONING_MIN_MAX_TOKENS, requested_max_tokens)
+            if eff != "none"
+            else requested_max_tokens
         )
-        parsed = _parse_json_object(raw_text)
-        if parsed is None:
-            raise ValueError("DeepSeek did not return a valid JSON object.")
-        return {
-            "data": parsed,
-            "raw_text": raw_text,
-            "prompt_tokens": p_tok,
-            "completion_tokens": c_tok,
-            "cache_hit_tokens": hit_tok,
+        prepared_messages = _ensure_json_prompt_mention(messages)
+
+        payload1: dict[str, Any] = {
+            "model": self.config.deepseek_model,
+            "messages": prepared_messages,
+            "reasoning_effort": eff,
+            "max_tokens": attempt1_max_tokens,
+            "tool_choice": "none",
+            "response_format": {"type": "json_object"},
         }
+        if eff == "none":
+            payload1["temperature"] = self.config.banter_temperature
+
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        client = self._get_client()
+        total_p_tok = 0
+        total_c_tok = 0
+        total_hit_tok = 0
+
+        data1: dict[str, Any] | None = None
+        finish_reason1: str | None = None
+        try:
+            data1 = await self._post_deepseek_with_retry(
+                client,
+                headers=headers,
+                payload=payload1,
+                timeout_s=eff_timeout,
+            )
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code if exc.response is not None else 0
+            if status_code == 400 and eff != "none":
+                err_body = exc.response.text if exc.response is not None else str(exc)
+                err_preview = self._sanitize_diagnostic_preview(err_body, max_len=120)
+                logger.warning(
+                    "DeepSeek HTTP 400 with response_format=json_object and reasoning_effort=%r "
+                    "(preview=%r); retrying once with reasoning_effort='none'.",
+                    eff,
+                    err_preview,
+                )
+            else:
+                raise
+
+        if data1 is not None:
+            content1, _tool_calls1, _reasoning1 = _extract_choice_message(data1)
+            finish_reason1 = _extract_choice_finish_reason(data1)
+            p1, c1, h1 = _extract_usage_tokens(data1)
+            self.stats["prompt_tokens"] += p1
+            self.stats["completion_tokens"] += c1
+            self.stats["cache_hit_tokens"] += h1
+            total_p_tok += p1
+            total_c_tok += c1
+            total_hit_tok += h1
+
+            clean1 = content1.strip()
+            parsed1 = _parse_json_object(clean1)
+            if parsed1 is not None:
+                return {
+                    "data": parsed1,
+                    "raw_text": clean1,
+                    "prompt_tokens": total_p_tok,
+                    "completion_tokens": total_c_tok,
+                    "cache_hit_tokens": total_hit_tok,
+                }
+
+            diag1 = self._format_json_diagnostic(finish_reason=finish_reason1, content=content1)
+            logger.warning(
+                "DeepSeek JSON response invalid on attempt 1 (reasoning_effort=%r, %s); "
+                "retrying once with reasoning_effort='none'.",
+                eff,
+                diag1,
+            )
+
+        retry_messages = _with_json_only_retry_reminder(prepared_messages)
+        retry_max_tokens = (
+            max(requested_max_tokens, min(4096, max(2048, requested_max_tokens * 2)))
+            if finish_reason1 == "length"
+            else max(1200, requested_max_tokens)
+        )
+        payload2: dict[str, Any] = {
+            "model": self.config.deepseek_model,
+            "messages": retry_messages,
+            "reasoning_effort": "none",
+            "max_tokens": retry_max_tokens,
+            "temperature": self.config.banter_temperature,
+            "tool_choice": "none",
+            "response_format": {"type": "json_object"},
+        }
+        data2 = await self._post_deepseek_with_retry(
+            client,
+            headers=headers,
+            payload=payload2,
+            timeout_s=eff_timeout,
+        )
+        content2, _tool_calls2, _reasoning2 = _extract_choice_message(data2)
+        finish_reason2 = _extract_choice_finish_reason(data2)
+        p2, c2, h2 = _extract_usage_tokens(data2)
+        self.stats["prompt_tokens"] += p2
+        self.stats["completion_tokens"] += c2
+        self.stats["cache_hit_tokens"] += h2
+        total_p_tok += p2
+        total_c_tok += c2
+        total_hit_tok += h2
+
+        clean2 = content2.strip()
+        parsed2 = _parse_json_object(clean2)
+        if parsed2 is not None:
+            return {
+                "data": parsed2,
+                "raw_text": clean2,
+                "prompt_tokens": total_p_tok,
+                "completion_tokens": total_c_tok,
+                "cache_hit_tokens": total_hit_tok,
+            }
+
+        diag2 = self._format_json_diagnostic(finish_reason=finish_reason2, content=content2)
+        err_msg = f"DeepSeek did not return a valid JSON object ({diag2})."
+        logger.warning("DeepSeek JSON call failed after retry: %s", err_msg)
+        raise ValueError(err_msg)
 
     def _to_ollama_messages(
         self,

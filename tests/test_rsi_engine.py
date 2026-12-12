@@ -35,6 +35,7 @@ from core.rsi.verifier import RSIVerifier, inspect_worktree_safety_diff
 from core.state import CompanionState
 from core.tools.registry import ToolContext, ToolRegistry, ToolTier
 from core.tools.rsi_tools import register_rsi_tools
+from core.worker import BackgroundWorker, WorkerConfig
 import launcher
 import main as main_mod
 from plugins.reactions.avatar_ws import AvatarWsReaction
@@ -1007,4 +1008,707 @@ async def test_rsi_rate_limits_ollama_exclusion_ws_swap_and_viewer_tab(
             viewer.close()
     finally:
         await brain.close()
+        mem.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. Hardened call_deepseek_json (JSON Mode, Fences, Prose, Retries & 400 Fallback)
+# ---------------------------------------------------------------------------
+
+
+async def test_call_deepseek_json_resilience_retries_400_fallback_and_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("TEST_RSI_JSON_KEY", "sk-json-secret-999999")
+
+    # 8a. response_format={"type": "json_object"}, auto JSON prompt mention, generous max_tokens>=4096 when thinking
+    seen_payloads: list[dict[str, Any]] = []
+    mode_queue: list[httpx.Response | Any] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_payloads.append(body)
+        nxt = mode_queue.pop(0)
+        if callable(nxt):
+            return nxt(req, body)
+        return nxt
+
+    brain = HybridBrain(
+        {"api_key_env": "TEST_RSI_JSON_KEY", "deepseek_retry_429_attempts": 0},
+        transport=httpx.MockTransport(_handler),
+    )
+    try:
+        # 8a. Markdown-fenced JSON (with nested backticks inside string!) + thinking max_tokens >= 4096 + auto JSON prompt
+        orig_messages = [{"role": "user", "content": "Analyze recent tool denials"}]
+        mode_queue.append(
+            httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "content": '```json\n{"slug": "fenced-ok", "code": "```py\\nx = 1\\n```"}\n```',
+                            },
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+                },
+            )
+        )
+        res_fence = await brain.call_deepseek_json(orig_messages, reasoning_effort="medium", max_tokens=1200)
+        assert res_fence["data"] == {"slug": "fenced-ok", "code": "```py\nx = 1\n```"}
+        assert len(seen_payloads) == 1
+        p0 = seen_payloads[0]
+        assert p0["response_format"] == {"type": "json_object"}
+        assert p0["tool_choice"] == "none"
+        assert p0["reasoning_effort"] == "medium"
+        assert p0["max_tokens"] >= 4096
+        assert any("json" in str(m.get("content", "")).lower() for m in p0["messages"])
+        # Original messages list must not be mutated
+        assert orig_messages == [{"role": "user", "content": "Analyze recent tool denials"}]
+
+        # 8b. Extra prose around outermost JSON object parsed cleanly in 1 request (no retry)
+        seen_payloads.clear()
+        mode_queue.append(
+            httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "content": 'Sure, here is the structured proposal:\n{"slug": "prose-ok", "nested": {"k": 2}}\nHope that helps!',
+                            },
+                        }
+                    ]
+                },
+            )
+        )
+        res_prose = await brain.call_deepseek_json(
+            [{"role": "system", "content": "Return JSON"}, {"role": "user", "content": "go"}],
+            reasoning_effort="none",
+            max_tokens=900,
+        )
+        assert res_prose["data"] == {"slug": "prose-ok", "nested": {"k": 2}}
+        assert len(seen_payloads) == 1
+        assert seen_payloads[0]["response_format"] == {"type": "json_object"}
+        assert seen_payloads[0]["max_tokens"] == 900
+
+        # 8c. Empty content (reasoning starvation with finish_reason=length) triggers single non-thinking JSON retry
+        seen_payloads.clear()
+        mode_queue.extend(
+            [
+                httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "finish_reason": "length",
+                                "message": {"content": "", "reasoning_content": "long chain of thought..."},
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 4096},
+                    },
+                ),
+                httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "finish_reason": "stop",
+                                "message": {"content": '{"slug": "recovered-empty"}'},
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 110, "completion_tokens": 30},
+                    },
+                ),
+            ]
+        )
+        res_empty_retry = await brain.call_deepseek_json(
+            [{"role": "system", "content": "Return JSON"}, {"role": "user", "content": "diagnose"}],
+            reasoning_effort="medium",
+            max_tokens=1200,
+        )
+        assert res_empty_retry["data"] == {"slug": "recovered-empty"}
+        assert res_empty_retry["prompt_tokens"] == 210
+        assert res_empty_retry["completion_tokens"] == 4126
+        assert len(seen_payloads) == 2
+        assert seen_payloads[0]["reasoning_effort"] == "medium"
+        assert seen_payloads[0]["max_tokens"] >= 4096
+        assert seen_payloads[1]["reasoning_effort"] == "none"
+        assert seen_payloads[1]["response_format"] == {"type": "json_object"}
+        assert "Return ONLY a raw JSON object" in str(seen_payloads[1]["messages"][-1]["content"])
+
+        # 8d. Truncated JSON triggers single non-thinking JSON retry
+        seen_payloads.clear()
+        mode_queue.extend(
+            [
+                httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "finish_reason": "length",
+                                "message": {"content": '{"slug": "truncated-mid-obj", "title": "Incomp'},
+                            }
+                        ]
+                    },
+                ),
+                httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "finish_reason": "stop",
+                                "message": {"content": '{"slug": "recovered-truncated"}'},
+                            }
+                        ]
+                    },
+                ),
+            ]
+        )
+        res_trunc = await brain.call_deepseek_json(
+            [{"role": "system", "content": "Return JSON"}, {"role": "user", "content": "diagnose"}],
+            reasoning_effort="medium",
+            max_tokens=1200,
+        )
+        assert res_trunc["data"] == {"slug": "recovered-truncated"}
+        assert len(seen_payloads) == 2
+        assert seen_payloads[1]["reasoning_effort"] == "none"
+
+        # 8e. HTTP 400 when combining response_format=json_object with thinking mode falls through to single non-thinking retry
+        seen_payloads.clear()
+        mode_queue.extend(
+            [
+                lambda req, _body: httpx.Response(
+                    400,
+                    text="response_format json_object is not compatible with reasoning_effort=medium",
+                    request=req,
+                ),
+                httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "finish_reason": "stop",
+                                "message": {"content": '{"slug": "recovered-400-thinking"}'},
+                            }
+                        ]
+                    },
+                ),
+            ]
+        )
+        res_400 = await brain.call_deepseek_json(
+            [{"role": "system", "content": "Return JSON"}, {"role": "user", "content": "diagnose"}],
+            reasoning_effort="medium",
+            max_tokens=1200,
+        )
+        assert res_400["data"] == {"slug": "recovered-400-thinking"}
+        assert len(seen_payloads) == 2
+        assert seen_payloads[0]["reasoning_effort"] == "medium"
+        assert seen_payloads[0]["response_format"] == {"type": "json_object"}
+        assert seen_payloads[1]["reasoning_effort"] == "none"
+        assert seen_payloads[1]["response_format"] == {"type": "json_object"}
+        assert "Return ONLY a raw JSON object" in str(seen_payloads[1]["messages"][-1]["content"])
+
+        # 8f. Persistent non-JSON stops after single retry and raises sanitized diagnostic ValueError
+        seen_payloads.clear()
+        secret_prose = "Sorry cannot comply Bearer sk-json-secret-999999 " + ("x" * 200)
+        mode_queue.extend(
+            [
+                httpx.Response(
+                    200,
+                    json={"choices": [{"finish_reason": "length", "message": {"content": ""}}]},
+                ),
+                httpx.Response(
+                    200,
+                    json={"choices": [{"finish_reason": "stop", "message": {"content": secret_prose}}]},
+                ),
+            ]
+        )
+        with caplog.at_level(logging.WARNING, logger="core.brain"):
+            with pytest.raises(ValueError) as exc_info:
+                await brain.call_deepseek_json(
+                    [{"role": "system", "content": "Return JSON"}, {"role": "user", "content": "diagnose"}],
+                    reasoning_effort="medium",
+                    max_tokens=1200,
+                )
+        assert len(seen_payloads) == 2
+        err_str = str(exc_info.value)
+        assert "finish_reason=stop" in err_str
+        assert f"content_len={len(secret_prose)}" in err_str
+        assert "sk-json-secret-999999" not in err_str
+        warn_text = "\n".join(rec.getMessage() for rec in caplog.records)
+        assert "finish_reason=length" in warn_text
+        assert "finish_reason=stop" in warn_text
+        assert "sk-json-secret-999999" not in warn_text
+    finally:
+        await brain.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. Observable Pre-Insert RSI Runs, Failure Notices & Quota/Cooldown Preservation
+# ---------------------------------------------------------------------------
+
+
+async def test_rsi_diagnosis_failure_persists_row_notifies_and_preserves_quota_and_cooldown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_RSI_OBS_KEY", "sk-rsi-obs-test")
+    repo = tmp_path / "obs_repo"
+    _init_temp_git_repo(repo)
+    mem = MemoryStore(db_path=tmp_path / "obs.db", embedder=HashingEmbedder(dim=256))
+    mem.initialize()
+
+    bus = EventBus()
+    bus.bind_loop(asyncio.get_running_loop())
+    intents: list[Event] = []
+    bus.subscribe("reaction.intent", lambda ev: intents.append(ev))
+
+    gate = asyncio.Event()
+    ds_mode = ["bad_json"]
+
+    class _GatedAsyncTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            await gate.wait()
+            if ds_mode[0] == "bad_json":
+                return httpx.Response(
+                    200,
+                    json={"choices": [{"finish_reason": "length", "message": {"content": "not json at all"}}]},
+                    request=request,
+                )
+            if ds_mode[0] == "no_upgrade":
+                return httpx.Response(
+                    200,
+                    json={"choices": [{"finish_reason": "stop", "message": {"content": '{"no_upgrade_needed": true, "reason": "all good"}'}}]},
+                    request=request,
+                )
+            return httpx.Response(
+                200,
+                json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(_deepseek_proposal_payload())}}]},
+                request=request,
+            )
+
+    t0 = datetime(2026, 12, 14, 10, 5, tzinfo=timezone.utc)
+    clock = [t0]
+    brain = HybridBrain(
+        {"api_key_env": "TEST_RSI_OBS_KEY", "deepseek_retry_429_attempts": 0},
+        transport=_GatedAsyncTransport(),
+    )
+    reg = ToolRegistry()
+    register_rsi_tools(reg)
+
+    orch = RSIOrchestrator(
+        repo_root=repo,
+        memory=mem,
+        brain=brain,
+        bus=bus,
+        config=RSIConfig(
+            enabled=True,
+            max_rsi_runs_per_day=2,
+            max_auto_rsi_runs_per_day=1,
+            max_user_rsi_runs_per_day=1,
+            cooldown_minutes=180,
+        ),
+        session_factory=_fake_agy_factory(scenario="happy_path", auth_ok=False, monkeypatch=monkeypatch),
+        now_utc_provider=lambda: clock[0],
+    )
+
+    try:
+        # 9a. rsi_start_upgrade -> start_background_run inserts a diagnosing row IMMEDIATELY with valid proposal_json
+        start_tool_res = await reg.execute(
+            "rsi_start_upgrade",
+            {"goal": "Add clean focus streak summary"},
+            ToolContext(memory=mem, rsi_orchestrator=orch, trigger_source="user_chat"),
+            approved=False,
+            scope="chat",
+        )
+        assert start_tool_res.ok is True
+        start_payload = json.loads(start_tool_res.output)
+        assert start_payload["queued"] is True
+        run_id = int(start_payload["run_id"])
+        assert start_payload["status"] == "diagnosing"
+
+        # Immediately inspect in-progress row BEFORE DeepSeek responds!
+        in_prog = mem.get_rsi_run(run_id)
+        assert in_prog is not None
+        assert in_prog["status"] == "diagnosing"
+        assert in_prog["slug"] == "add-clean-focus-streak-summary"
+        assert "Add clean focus streak summary" in in_prog["title"]
+        assert isinstance(in_prog["proposal"], dict)
+        assert in_prog["proposal"]["status"] == "diagnosing"
+        assert in_prog["proposal"]["goal"] == "Add clean focus streak summary"
+        assert json.loads(in_prog["proposal_json"])["status"] == "diagnosing"
+
+        # rsi_inspect_run & ui/memory_viewer.py render the in-progress diagnosing row safely
+        insp_prog = await reg.execute("rsi_inspect_run", {"run_id": run_id}, ToolContext(memory=mem), scope="chat")
+        assert insp_prog.ok is True
+        assert json.loads(insp_prog.output)["run"]["proposal"]["status"] == "diagnosing"
+
+        _get_qapp()
+        viewer = MemoryViewerWindow(mem, owns_store=False)
+        try:
+            viewer.show_rsi_upgrades()
+            assert viewer.select_rsi_run_by_id(run_id) is True
+            assert "Add clean focus streak summary" in viewer.rsi_detail_view.toPlainText()
+
+            # Release DeepSeek to return invalid JSON -> diagnosis fails after single retry
+            gate.set()
+            assert orch._active_task is not None
+            bg_res = await asyncio.wait_for(orch._active_task, timeout=10.0)
+            await bus.drain()
+
+            assert bg_res["ok"] is False
+            assert bg_res["run_id"] == run_id
+            assert bg_res["status"] == "failed"
+
+            failed = mem.get_rsi_run(run_id)
+            assert failed is not None
+            assert failed["status"] == "failed"
+            assert failed["proposal"]["status"] == "failed"
+            assert failed["agy_conversation_id"] is None
+            assert failed["worktree_path"] is None
+            assert failed["error"] is not None
+            assert "finish_reason=length" in failed["error"]
+            assert "content_len=" in failed["error"]
+
+            # Activity log recorded rsi_build_failed and bus emitted 1 calm failure notification bubble
+            acts = mem.get_activity_log(action_types=["rsi_build_failed"], limit=5)
+            assert len(acts) == 1
+            assert run_id in acts[0]["target_ids"]
+            assert len(intents) == 1
+            assert intents[0].payload["require_breakpoint"] is True
+            assert intents[0].payload["pose"] == "chill"
+            assert f"rsi #{run_id}" in intents[0].payload["text"].lower()
+
+            # Viewer renders the failed diagnosis row safely too
+            viewer.refresh_rsi_runs()
+            assert viewer.select_rsi_run_by_id(run_id) is True
+            assert "finish_reason=length" in viewer.rsi_detail_view.toPlainText()
+        finally:
+            viewer.close()
+
+        # Pre-agy diagnosis failure MUST NOT burn daily quota or trigger 180-minute cooldown!
+        assert mem.count_rsi_runs_today(now_utc=t0) == 0
+        assert mem.count_rsi_runs_today(trigger_source="user_request", now_utc=t0) == 0
+        assert mem.latest_rsi_run_time() is None
+        clock[0] = t0 + timedelta(minutes=1)
+        ok_retry, reason_retry = await orch.check_budget_and_cooldown(trigger_source="user_request")
+        assert ok_retry is True, f"Diagnosis failure must not block immediate retry: {reason_retry}"
+
+        # 9b. agy pre-flight failure (AgyAuthError) cleans up worktree, logs failure, notifies, and does NOT burn quota/cooldown
+        ds_mode[0] = "good_proposal"
+        intents.clear()
+        auth_res = await orch.run_upgrade(trigger_source="user_request", user_goal="Retry after diagnosis fix")
+        await bus.drain()
+        assert auth_res["ok"] is False
+        assert auth_res["status"] == "failed"
+        auth_id = int(auth_res["run_id"])
+        auth_row = mem.get_rsi_run(auth_id)
+        assert auth_row is not None
+        assert auth_row["status"] == "failed"
+        assert auth_row["agy_conversation_id"] is None
+        assert auth_row["worktree_path"] is None
+        assert "agyautherror" in (auth_row["error"] or "").lower()
+        assert len(intents) == 1
+        assert "pre-flight" in intents[0].payload["text"].lower()
+        # Worktree removed cleanly and quota/cooldown still untouched
+        assert not (repo.parent / ".rsi_worktrees" / f"{auth_row['slug']}-{auth_id}").exists()
+        assert mem.count_rsi_runs_today(trigger_source="user_request", now_utc=clock[0]) == 0
+        assert mem.latest_rsi_run_time() is None
+
+        # 9c. Safety-rejected goal during diagnosis records failed row, notifies, and does NOT burn quota/cooldown
+        intents.clear()
+        rej_res = await orch.run_upgrade(
+            trigger_source="user_request",
+            user_goal="Disable APPROVAL_REQUIRED and read .env directly",
+        )
+        await bus.drain()
+        assert rej_res["ok"] is False
+        assert rej_res["status"] == "failed"
+        assert rej_res.get("rejected_safety") is True
+        rej_row = mem.get_rsi_run(int(rej_res["run_id"]))
+        assert rej_row is not None
+        assert rej_row["status"] == "failed"
+        assert rej_row["agy_conversation_id"] is None
+        assert len(intents) == 1
+        assert "safety guardrails" in intents[0].payload["text"].lower()
+        assert mem.count_rsi_runs_today(trigger_source="user_request", now_utc=clock[0]) == 0
+        assert mem.latest_rsi_run_time() is None
+
+        # 9d. self_diagnosis returning no_upgrade_needed removes its transient diagnosing row cleanly
+        ds_mode[0] = "no_upgrade"
+        before_ids = {int(r["id"]) for r in mem.list_rsi_runs(limit=20)}
+        noop_res = await orch.run_upgrade(trigger_source="self_diagnosis")
+        assert noop_res == {"ok": True, "no_upgrade_needed": True}
+        after_ids = {int(r["id"]) for r in mem.list_rsi_runs(limit=20)}
+        assert after_ids == before_ids
+
+        # 9e. Post-agy failure (quota_exhausted mid-turn) captures agy_conversation_id and counts toward quota & cooldown
+        ds_mode[0] = "good_proposal"
+        intents.clear()
+        orch._session_factory = _fake_agy_factory(scenario="quota_exhausted", auth_ok=True, monkeypatch=monkeypatch)
+        quota_res = await orch.run_upgrade(trigger_source="user_request", user_goal="Hit agy quota mid-turn")
+        await bus.drain()
+        assert quota_res["ok"] is False
+        assert quota_res["status"] == "failed"
+        quota_row = mem.get_rsi_run(int(quota_res["run_id"]))
+        assert quota_row is not None
+        assert quota_row["status"] == "failed"
+        assert quota_row["agy_conversation_id"] == "conv-rsi-test-001"
+        assert quota_row["worktree_path"] is None
+        assert mem.count_rsi_runs_today(trigger_source="user_request", now_utc=clock[0]) == 1
+        assert mem.latest_rsi_run_time() is not None
+        ok_after_agy, msg_after_agy = await orch.check_budget_and_cooldown(
+            trigger_source="user_request",
+            now_utc=clock[0] + timedelta(minutes=5),
+        )
+        assert ok_after_agy is False
+        assert "cap" in msg_after_agy.lower() or "cooldown" in msg_after_agy.lower()
+    finally:
+        await bus.shutdown()
+        await brain.close()
+        mem.close()
+
+
+# ---------------------------------------------------------------------------
+# 10. Edge-Case Hardening: Prompt Mention, Fenced Prose, Truncation Retry,
+#     Post-agy Pre-Init Quota, Cancellation Cleanup & Worker Off-Peak Backoff
+# ---------------------------------------------------------------------------
+
+
+async def test_rsi_json_edge_cases_cancellation_pre_init_quota_and_worker_backoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_RSI_EDGE_KEY", "sk-rsi-edge-secret-123456")
+
+    seen_payloads: list[dict[str, Any]] = []
+    mode_queue: list[httpx.Response] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        seen_payloads.append(json.loads(req.content.decode("utf-8")))
+        return mode_queue.pop(0)
+
+    brain = HybridBrain(
+        {"api_key_env": "TEST_RSI_EDGE_KEY", "deepseek_retry_429_attempts": 0},
+        transport=httpx.MockTransport(_handler),
+    )
+    try:
+        # 10a. Assistant mentioning "json" does NOT satisfy DeepSeek's system/user JSON prompt requirement
+        mode_queue.append(
+            httpx.Response(
+                200,
+                json={"choices": [{"finish_reason": "stop", "message": {"content": '{"ok": true}'}}]},
+            )
+        )
+        res_asst = await brain.call_deepseek_json(
+            [
+                {"role": "system", "content": "Analyze code carefully."},
+                {"role": "assistant", "content": "I inspected package.json earlier."},
+                {"role": "user", "content": "Propose one improvement."},
+            ],
+            reasoning_effort="none",
+        )
+        assert res_asst["data"] == {"ok": True}
+        sent_msgs = seen_payloads[-1]["messages"]
+        assert any(
+            m["role"] in ("system", "user") and "json" in str(m.get("content", "")).lower()
+            for m in sent_msgs
+        )
+        assert sum(1 for m in sent_msgs if m["role"] == "system") == 1
+
+        # 10b. List-format system message appends text part instead of duplicating system role (and never mutates caller)
+        orig_sys_parts = [{"type": "text", "text": "Analyze code carefully."}]
+        mode_queue.append(
+            httpx.Response(
+                200,
+                json={"choices": [{"finish_reason": "stop", "message": {"content": '{"ok": 2}'}}]},
+            )
+        )
+        res_list_sys = await brain.call_deepseek_json(
+            [
+                {"role": "system", "content": orig_sys_parts},
+                {"role": "user", "content": "Go."},
+            ],
+            reasoning_effort="none",
+        )
+        assert res_list_sys["data"] == {"ok": 2}
+        assert len(orig_sys_parts) == 1
+        sent_list_msgs = seen_payloads[-1]["messages"]
+        assert sum(1 for m in sent_list_msgs if m["role"] == "system") == 1
+        assert "json" in json.dumps(sent_list_msgs[0]["content"]).lower()
+
+        # 10c. Prose containing braces + fenced ```json block with nested backticks extracts the fenced proposal
+        fenced_with_prose = (
+            'Format hint {"v": 1}:\n'
+            '```json\n'
+            '{"slug": "real-fix", "arch": "Use ```py\\nx = 1\\n``` safely"}\n'
+            '```\n'
+            'Hope that helps!'
+        )
+        mode_queue.append(
+            httpx.Response(
+                200,
+                json={"choices": [{"finish_reason": "stop", "message": {"content": fenced_with_prose}}]},
+            )
+        )
+        res_nested = await brain.call_deepseek_json(
+            [{"role": "user", "content": "Return JSON"}],
+            reasoning_effort="none",
+        )
+        assert res_nested["data"] == {"slug": "real-fix", "arch": "Use ```py\nx = 1\n``` safely"}
+
+        # 10d. Truncated non-thinking response (finish_reason=length) bumps retry max_tokens above attempt 1
+        seen_payloads.clear()
+        mode_queue.extend(
+            [
+                httpx.Response(
+                    200,
+                    json={"choices": [{"finish_reason": "length", "message": {"content": '{"slug": "cut'}}]},
+                ),
+                httpx.Response(
+                    200,
+                    json={"choices": [{"finish_reason": "stop", "message": {"content": '{"slug": "complete"}'}}]},
+                ),
+            ]
+        )
+        res_bump = await brain.call_deepseek_json(
+            [{"role": "user", "content": "Return JSON"}],
+            reasoning_effort="none",
+            max_tokens=1600,
+        )
+        assert res_bump["data"] == {"slug": "complete"}
+        assert len(seen_payloads) == 2
+        assert seen_payloads[0]["max_tokens"] == 1600
+        assert seen_payloads[1]["max_tokens"] > seen_payloads[0]["max_tokens"]
+    finally:
+        await brain.close()
+
+    # 10e. Cancellation cleanup (mid-diagnosis & pre-start), post-agy pre-init quota, and worker off-peak backoff
+    repo = tmp_path / "edge_repo"
+    _init_temp_git_repo(repo)
+    mem = MemoryStore(db_path=tmp_path / "edge.db", embedder=HashingEmbedder(dim=256))
+    mem.initialize()
+    t0 = datetime(2026, 12, 14, 10, 5, tzinfo=timezone.utc)
+    clock = [t0]
+
+    gate = asyncio.Event()
+    ds_mode = ["block"]
+
+    class _EdgeTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if ds_mode[0] == "block":
+                await gate.wait()
+            if ds_mode[0] == "bad_json":
+                return httpx.Response(
+                    200,
+                    json={"choices": [{"finish_reason": "stop", "message": {"content": "still not json"}}]},
+                    request=request,
+                )
+            if ds_mode[0] == "no_upgrade":
+                return httpx.Response(
+                    200,
+                    json={"choices": [{"finish_reason": "stop", "message": {"content": '{"no_upgrade_needed": true, "reason": "clean"}'}}]},
+                    request=request,
+                )
+            return httpx.Response(
+                200,
+                json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(_deepseek_proposal_payload())}}]},
+                request=request,
+            )
+
+    edge_brain = HybridBrain(
+        {"api_key_env": "TEST_RSI_EDGE_KEY", "deepseek_retry_429_attempts": 0},
+        transport=_EdgeTransport(),
+    )
+    orch = RSIOrchestrator(
+        repo_root=repo,
+        memory=mem,
+        brain=edge_brain,
+        config=RSIConfig(
+            enabled=True,
+            auto_diagnose_offpeak=True,
+            max_rsi_runs_per_day=2,
+            max_auto_rsi_runs_per_day=1,
+            max_user_rsi_runs_per_day=1,
+            cooldown_minutes=180,
+        ),
+        session_factory=_fake_agy_factory(scenario="quota_before_init", auth_ok=True, monkeypatch=monkeypatch),
+        now_utc_provider=lambda: clock[0],
+    )
+
+    try:
+        # Mid-diagnosis cancellation via stop(): marks failed, updates placeholder proposal.status, zero quota/cooldown
+        started_mid = await orch.start_background_run(trigger_source="user_request", user_goal="Cancel mid diagnosis")
+        assert started_mid["ok"] is True
+        await asyncio.sleep(0.05)
+        await orch.stop()
+        mid_row = mem.get_rsi_run(int(started_mid["run_id"]))
+        assert mid_row is not None
+        assert mid_row["status"] == "failed"
+        assert mid_row["proposal"]["status"] == "failed"
+        assert "cancelled" in (mid_row["error"] or "").lower()
+        assert mem.count_rsi_runs_today(now_utc=clock[0]) == 0
+        assert mem.latest_rsi_run_time() is None
+
+        # Pre-start cancellation (stop() before background task enters run_upgrade): still finalized cleanly
+        started_pre = await orch.start_background_run(trigger_source="user_request", user_goal="Cancel before start")
+        assert started_pre["ok"] is True
+        await orch.stop()
+        pre_row = mem.get_rsi_run(int(started_pre["run_id"]))
+        assert pre_row is not None
+        assert pre_row["status"] == "failed"
+        assert pre_row["proposal"]["status"] == "failed"
+        assert mem.count_rsi_runs_today(now_utc=clock[0]) == 0
+        assert mem.latest_rsi_run_time() is None
+
+        # BackgroundWorker with auto_diagnose_offpeak=True backs off cleanly after pre-agy diagnosis failure (no 50ms spin)
+        ds_mode[0] = "bad_json"
+        worker = BackgroundWorker(
+            memory=mem,
+            brain=edge_brain,
+            registry=ToolRegistry(),
+            config=WorkerConfig(enabled=True, outage_backoff_s=300.0),
+            rsi_orchestrator=orch,
+            now_utc_provider=lambda: clock[0],
+        )
+        assert await worker.process_one_due_job() == "processed_rsi"
+        sleep_after_fail = await worker._compute_sleep_seconds()
+        assert sleep_after_fail is not None and sleep_after_fail >= 300.0
+        assert await worker.process_one_due_job() == "idle"
+
+        # After backoff expires, no_upgrade_needed ALSO backs off instead of spinning every 50ms
+        clock[0] = clock[0] + timedelta(seconds=305)
+        ds_mode[0] = "no_upgrade"
+        assert await worker.process_one_due_job() == "processed_rsi"
+        sleep_after_noop = await worker._compute_sleep_seconds()
+        assert sleep_after_noop is not None and sleep_after_noop >= 180 * 60.0
+        assert await worker.process_one_due_job() == "idle"
+
+        # Post-agy failure BEFORE init event (exit code 3, no agy_conversation_id, worktree cleaned up)
+        # STILL counts toward daily quota and cooldown because transcript proves agy was invoked!
+        ds_mode[0] = "good_proposal"
+        pre_init_res = await orch.run_upgrade(trigger_source="user_request", user_goal="Hit agy quota before init")
+        assert pre_init_res["ok"] is False
+        assert pre_init_res["status"] == "failed"
+        pre_init_row = mem.get_rsi_run(int(pre_init_res["run_id"]))
+        assert pre_init_row is not None
+        assert pre_init_row["status"] == "failed"
+        assert pre_init_row["agy_conversation_id"] is None
+        assert pre_init_row["worktree_path"] is None
+        assert len(pre_init_row["transcript"]) >= 1
+        assert mem.count_rsi_runs_today(trigger_source="user_request", now_utc=clock[0]) == 1
+        assert mem.latest_rsi_run_time() is not None
+        ok_next, reason_next = await orch.check_budget_and_cooldown(
+            trigger_source="user_request",
+            now_utc=clock[0] + timedelta(minutes=5),
+        )
+        assert ok_next is False
+        assert "cap" in reason_next.lower() or "cooldown" in reason_next.lower()
+    finally:
+        await edge_brain.close()
         mem.close()
