@@ -15,10 +15,10 @@ _DATA_URI_RE = re.compile(r"data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+", f
 _LONG_B64_RE = re.compile(r"[A-Za-z0-9+/]{80,}={0,2}")
 
 _SECRET_BASENAME_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^\.env(?:\..+)?$", flags=re.IGNORECASE),
-    re.compile(r"^id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?$", flags=re.IGNORECASE),
+    re.compile(r"^\.env.*$", flags=re.IGNORECASE),
+    re.compile(r".*id_(?:rsa|dsa|ecdsa|ed25519).*", flags=re.IGNORECASE),
     re.compile(r".*\.(?:pem|key|p12|pfx|kdbx|keystore)$", flags=re.IGNORECASE),
-    re.compile(r".*(?:secret|secrets|credential|credentials|oauth|api_?token|private_?key).*", flags=re.IGNORECASE),
+    re.compile(r".*(?:secret|credential|oauth|token|private_?key).*", flags=re.IGNORECASE),
 )
 
 
@@ -42,7 +42,10 @@ def sanitize_rsi_text(text: Any, *, max_len: int = 4000, single_line: bool = Fal
 
 def is_forbidden_secret_path(rel_path: str) -> bool:
     """Return True if `rel_path` targets secrets/.env/keys, git internals, or escapes repo."""
-    raw = str(rel_path or "").strip()
+    raw_in = str(rel_path or "")
+    if "\x00" in raw_in:
+        return True
+    raw = raw_in.strip()
     if not raw:
         return True
     norm = raw.replace("\\", "/")
