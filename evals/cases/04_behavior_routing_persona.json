@@ -35,6 +35,16 @@
       "id": "beh_07_self_inspect_live_status_tool",
       "kind": "self_inspect_live_status",
       "description": "Live status query invokes self_inspect tool and reports accurate live toggles/budgets without secrets."
+    },
+    {
+      "id": "beh_08_empty_completion_hard_failure",
+      "kind": "worker_empty_completion_hard_fail",
+      "description": "R3: empty completion with finish_reason=stop fails immediately in one step as EMPTY_COMPLETION and never derives transport_error from provider != deepseek."
+    },
+    {
+      "id": "beh_09_status_truthfulness_and_self_log",
+      "kind": "status_truthfulness_and_self_log",
+      "description": "R2: detects unbacked status claims and truncation misattribution, reflects tool failures, and preserves recent tool_denied / tool_call err entries."
     }
   ]
 }

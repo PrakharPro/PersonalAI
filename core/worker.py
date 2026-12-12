@@ -14,6 +14,12 @@ import httpx
 from core.brain import BrainContext, _parse_json_object, _salvage_truncated_brain_json
 from core.bus import Event, EventBus, Priority
 from core.gate import ReactionIntent
+from core.grounding import (
+    EMPTY_COMPLETION,
+    PROVIDER_UNREACHABLE,
+    classify_model_result,
+    format_empty_completion_diagnostic,
+)
 from core.memory import MemoryStore, VALID_JOB_PRIORITIES, VALID_JOB_STATUSES, VALID_JOB_TYPES
 from core.offpeak import is_deepseek_offpeak, next_offpeak_utc
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
@@ -35,6 +41,72 @@ def _clean_text(text: Any, *, max_len: int = 200) -> str:
     if len(cleaned) > max_len:
         return cleaned[: max(1, max_len - 3)].rstrip() + "..."
     return cleaned
+
+
+def _extract_response_telemetry(resp: Any) -> dict[str, Any]:
+    """Extract provider/model/finish_reason/usage/transport telemetry from a BrainResponse-like object."""
+    provider = str(getattr(resp, "provider", "") or "").strip().lower()
+    raw_provider = str(getattr(resp, "raw_provider", "") or provider or "unknown").strip().lower()
+    raw_model = str(getattr(resp, "raw_model", "") or getattr(resp, "model", "") or "unknown").strip()
+    finish_reason = str(getattr(resp, "finish_reason", "") or "unknown").strip()
+    error = str(getattr(resp, "error", "") or "").strip()
+    error_kind = str(getattr(resp, "error_kind", "") or "").strip().lower()
+
+    raw_usage = getattr(resp, "usage", None)
+    if isinstance(raw_usage, Mapping):
+        p_tok = int(raw_usage.get("prompt_tokens", getattr(resp, "prompt_tokens", 0)) or 0)
+        c_tok = int(raw_usage.get("completion_tokens", getattr(resp, "completion_tokens", 0)) or 0)
+        h_tok = int(raw_usage.get("cache_hit_tokens", getattr(resp, "cache_hit_tokens", 0)) or 0)
+    else:
+        p_tok = int(getattr(resp, "prompt_tokens", 0) or 0)
+        c_tok = int(getattr(resp, "completion_tokens", 0) or 0)
+        h_tok = int(getattr(resp, "cache_hit_tokens", 0) or 0)
+
+    usage = {
+        "prompt_tokens": max(0, p_tok),
+        "completion_tokens": max(0, c_tok),
+        "cache_hit_tokens": max(0, h_tok),
+        "tool_calls": int(getattr(resp, "tool_calls_executed", 0) or 0),
+    }
+
+    explicit_te = getattr(resp, "transport_error", None)
+    has_explicit_te = bool(explicit_te.strip()) if isinstance(explicit_te, str) else bool(explicit_te)
+    if has_explicit_te:
+        actual_transport_error: Any = explicit_te
+    elif error_kind in ("network_error", "timeout", "rate_limited", "server_error"):
+        actual_transport_error = error or error_kind
+    else:
+        actual_transport_error = None
+
+    raw_bubble = getattr(resp, "bubble", None)
+    raw_content = getattr(resp, "content", None)
+    raw_text_attr = getattr(resp, "raw_text", None)
+    if error_kind == "empty_content":
+        raw_text_for_classify = ""
+    elif raw_bubble is not None and str(raw_bubble) != "":
+        raw_text_for_classify = str(raw_bubble)
+    elif raw_content is not None:
+        raw_text_for_classify = str(raw_content)
+    elif error_kind == "parse_error" and raw_text_attr is not None and str(raw_text_attr).strip():
+        raw_text_for_classify = str(raw_text_attr)
+    else:
+        raw_text_for_classify = str(raw_bubble or "")
+
+    return {
+        "provider": provider,
+        "raw_provider": raw_provider,
+        "raw_model": raw_model,
+        "finish_reason": finish_reason,
+        "error": error,
+        "error_kind": error_kind,
+        "prompt_tokens": usage["prompt_tokens"],
+        "completion_tokens": usage["completion_tokens"],
+        "cache_hit_tokens": usage["cache_hit_tokens"],
+        "usage": usage,
+        "actual_transport_error": actual_transport_error,
+        "raw_text_for_classify": raw_text_for_classify,
+        "bubble": str(raw_bubble or "").strip(),
+    }
 
 
 def _parse_iso_utc(raw: str) -> datetime | None:
@@ -647,29 +719,77 @@ class BackgroundWorker:
                 "ollama_calls": 0,
             }
 
-        resp_provider = str(getattr(resp, "provider", "") or "").strip().lower()
-        resp_error = str(getattr(resp, "error", "") or "").strip()
-        resp_error_kind = str(getattr(resp, "error_kind", "") or "").strip().lower()
-        resp_bubble = str(getattr(resp, "bubble", "") or "").strip()
+        tel = _extract_response_telemetry(resp)
+        resp_provider = tel["provider"]
+        resp_error = tel["error"]
+        resp_error_kind = tel["error_kind"]
+        resp_bubble = tel["bubble"]
+        classification = classify_model_result(
+            raw_text=tel["raw_text_for_classify"],
+            finish_reason=tel["finish_reason"],
+            usage=tel["usage"],
+            transport_error=tel["actual_transport_error"],
+        )
 
-        if resp_provider != "deepseek" or resp_error:
-            reason = resp_error_kind or ("empty_bubble" if not resp_bubble else "deepseek_unavailable")
+        if resp_error_kind == "privacy_paused" or tel["raw_model"].lower() == "privacy_paused":
             return {
                 "ok": False,
-                "deferred": resp_error_kind in _TRANSIENT_OUTAGE_ERROR_KINDS,
-                "reason": reason,
-                "error": resp_error or resp_bubble or "Model call failed",
+                "deferred": True,
+                "reason": "privacy_paused",
+                "error": resp_error or "Privacy mode active; job deferred",
                 "actions_allowed": False,
                 "memory_candidate": None,
                 "ollama_calls": 0,
             }
 
-        if not resp_bubble:
+        if classification == PROVIDER_UNREACHABLE:
+            return {
+                "ok": False,
+                "deferred": True,
+                "reason": resp_error_kind or PROVIDER_UNREACHABLE,
+                "error": resp_error or resp_bubble or f"{PROVIDER_UNREACHABLE}",
+                "actions_allowed": False,
+                "memory_candidate": None,
+                "ollama_calls": 0,
+            }
+
+        if classification == EMPTY_COMPLETION:
+            diag = format_empty_completion_diagnostic(
+                provider=tel["raw_provider"],
+                model=tel["raw_model"],
+                finish_reason=tel["finish_reason"],
+                prompt_tokens=tel["prompt_tokens"],
+                completion_tokens=tel["completion_tokens"],
+                cache_hit_tokens=tel["cache_hit_tokens"],
+            )
+            logger.error(
+                "Curiosity wondering hit %s: provider=%s model=%s finish_reason=%s "
+                "prompt_tokens=%d completion_tokens=%d cache_hit_tokens=%d",
+                EMPTY_COMPLETION,
+                tel["raw_provider"],
+                tel["raw_model"],
+                tel["finish_reason"],
+                tel["prompt_tokens"],
+                tel["completion_tokens"],
+                tel["cache_hit_tokens"],
+            )
             return {
                 "ok": False,
                 "deferred": False,
-                "reason": "empty_bubble",
-                "error": "Model returned empty bubble (parse/output failure, not network)",
+                "reason": EMPTY_COMPLETION,
+                "error": diag,
+                "actions_allowed": False,
+                "memory_candidate": None,
+                "ollama_calls": 0,
+            }
+
+        if resp_provider != "deepseek" or resp_error:
+            reason = resp_error_kind or "non_deepseek_provider"
+            return {
+                "ok": False,
+                "deferred": False,
+                "reason": reason,
+                "error": resp_error or f"Non-DeepSeek provider ({resp_provider or 'unknown'})",
                 "actions_allowed": False,
                 "memory_candidate": None,
                 "ollama_calls": 0,
@@ -865,49 +985,92 @@ class BackgroundWorker:
                 )
                 return
 
-            resp_provider = str(getattr(resp, "provider", "") or "").strip().lower()
-            resp_model = str(getattr(resp, "model", "") or "").strip().lower()
-            resp_error = str(getattr(resp, "error", "") or "").strip()
-            resp_error_kind = str(getattr(resp, "error_kind", "") or "").strip().lower()
-            resp_bubble = str(getattr(resp, "bubble", "") or "").strip()
+            tel = _extract_response_telemetry(resp)
+            resp_provider = tel["provider"]
+            resp_model = tel["raw_model"].lower()
+            resp_error = tel["error"]
+            resp_error_kind = tel["error_kind"]
+            resp_bubble = tel["bubble"]
+            classification = classify_model_result(
+                raw_text=tel["raw_text_for_classify"],
+                finish_reason=tel["finish_reason"],
+                usage=tel["usage"],
+                transport_error=tel["actual_transport_error"],
+            )
+
+            if resp_error_kind == "privacy_paused" or resp_model == "privacy_paused":
+                await asyncio.to_thread(
+                    self.memory.requeue_job,
+                    jid,
+                    run_after=now_utc + timedelta(seconds=self.config.outage_backoff_s),
+                    error=resp_error or "Privacy mode active; job deferred",
+                    increment_retry=False,
+                    now=now_utc,
+                )
+                self.stats["jobs_requeued_outage"] += 1
+                finish_status = "requeued"
+                return
+
+            if resp_error_kind in _CONFIG_AUTH_ERROR_KINDS:
+                await asyncio.to_thread(
+                    self.memory.requeue_job,
+                    jid,
+                    run_after=now_utc + timedelta(seconds=self.config.outage_backoff_s),
+                    error=f"Model auth/config error [{resp_error_kind}] (not network): {resp_error or resp_bubble}",
+                    increment_retry=False,
+                    now=now_utc,
+                )
+                self.stats["jobs_requeued_error"] += 1
+                finish_status = "requeued"
+                return
+
+            if classification == PROVIDER_UNREACHABLE:
+                detail = resp_error or str(tel["actual_transport_error"] or resp_error_kind or "transport error")
+                await asyncio.to_thread(
+                    self.memory.requeue_job,
+                    jid,
+                    run_after=now_utc + timedelta(seconds=self.config.outage_backoff_s),
+                    error=f"{PROVIDER_UNREACHABLE} [{resp_error_kind or 'transport'}]: {_clean_text(detail, max_len=160)}",
+                    increment_retry=False,
+                    now=now_utc,
+                )
+                self.stats["jobs_requeued_outage"] += 1
+                finish_status = "requeued"
+                return
+
+            if classification == EMPTY_COMPLETION:
+                diag = format_empty_completion_diagnostic(
+                    provider=tel["raw_provider"],
+                    model=tel["raw_model"],
+                    finish_reason=tel["finish_reason"],
+                    prompt_tokens=tel["prompt_tokens"],
+                    completion_tokens=tel["completion_tokens"],
+                    cache_hit_tokens=tel["cache_hit_tokens"],
+                )
+                logger.error(
+                    "Background job #%d (%s) hit %s: provider=%s model=%s finish_reason=%s "
+                    "prompt_tokens=%d completion_tokens=%d cache_hit_tokens=%d",
+                    jid,
+                    jtype,
+                    EMPTY_COMPLETION,
+                    tel["raw_provider"],
+                    tel["raw_model"],
+                    tel["finish_reason"],
+                    tel["prompt_tokens"],
+                    tel["completion_tokens"],
+                    tel["cache_hit_tokens"],
+                )
+                await asyncio.to_thread(
+                    self.memory.fail_job,
+                    jid,
+                    error=diag,
+                    now=now_utc,
+                )
+                self.stats["jobs_failed"] += 1
+                finish_status = "failed"
+                return
 
             if resp_provider != "deepseek":
-                if resp_error_kind == "privacy_paused" or resp_model == "privacy_paused":
-                    await asyncio.to_thread(
-                        self.memory.requeue_job,
-                        jid,
-                        run_after=now_utc + timedelta(seconds=self.config.outage_backoff_s),
-                        error=resp_error or "Privacy mode active; job deferred",
-                        increment_retry=False,
-                        now=now_utc,
-                    )
-                    self.stats["jobs_requeued_outage"] += 1
-                    finish_status = "requeued"
-                    return
-                if resp_error_kind in _TRANSIENT_OUTAGE_ERROR_KINDS:
-                    await asyncio.to_thread(
-                        self.memory.requeue_job,
-                        jid,
-                        run_after=now_utc + timedelta(seconds=self.config.outage_backoff_s),
-                        error=resp_error or resp_bubble or f"DeepSeek transient error ({resp_error_kind}); job deferred",
-                        increment_retry=False,
-                        now=now_utc,
-                    )
-                    self.stats["jobs_requeued_outage"] += 1
-                    finish_status = "requeued"
-                    return
-                if resp_error_kind in _CONFIG_AUTH_ERROR_KINDS:
-                    await asyncio.to_thread(
-                        self.memory.requeue_job,
-                        jid,
-                        run_after=now_utc + timedelta(seconds=self.config.outage_backoff_s),
-                        error=f"Model auth/config error [{resp_error_kind}] (not network): {resp_error or resp_bubble}",
-                        increment_retry=False,
-                        now=now_utc,
-                    )
-                    self.stats["jobs_requeued_error"] += 1
-                    finish_status = "requeued"
-                    return
                 if resp_error_kind in _NON_RETRYABLE_ERROR_KINDS:
                     finish_status = await self._requeue_or_fail_non_outage(
                         jid,
@@ -921,7 +1084,7 @@ class BackgroundWorker:
                     finish_status = await self._requeue_or_fail_non_outage(
                         jid,
                         retry_count=retry_count,
-                        error=f"Model call failed [{resp_error_kind}] (not network): {resp_error or resp_bubble or 'empty response'}",
+                        error=f"Model call failed [{resp_error_kind}] (not network): {resp_error or resp_bubble}",
                         now_utc=now_utc,
                         allow_retry=True,
                     )
@@ -935,35 +1098,10 @@ class BackgroundWorker:
                         allow_retry=True,
                     )
                     return
-                if not resp_bubble:
-                    finish_status = await self._requeue_or_fail_non_outage(
-                        jid,
-                        retry_count=retry_count,
-                        error=(
-                            f"Model returned empty bubble from provider '{resp_provider or 'unknown'}' "
-                            "(parse/fallback bug, not confirmed network outage)"
-                        ),
-                        now_utc=now_utc,
-                        allow_retry=True,
-                    )
-                    return
-                bubble_low = resp_bubble.lower()
-                if any(tok in bubble_low for tok in ("unreachable", "timed out", "timeout", "privacy")):
-                    await asyncio.to_thread(
-                        self.memory.requeue_job,
-                        jid,
-                        run_after=now_utc + timedelta(seconds=self.config.outage_backoff_s),
-                        error=resp_bubble,
-                        increment_retry=False,
-                        now=now_utc,
-                    )
-                    self.stats["jobs_requeued_outage"] += 1
-                    finish_status = "requeued"
-                    return
                 finish_status = await self._requeue_or_fail_non_outage(
                     jid,
                     retry_count=retry_count,
-                    error=resp_bubble,
+                    error=f"Deferred: non-DeepSeek provider ({resp_provider or 'unknown'})",
                     now_utc=now_utc,
                     allow_retry=True,
                 )
@@ -976,16 +1114,6 @@ class BackgroundWorker:
                     error=f"Model output error [{resp_error_kind or 'parse_error'}] (not network): {resp_error}",
                     now_utc=now_utc,
                     allow_retry=(resp_error_kind not in _NON_RETRYABLE_ERROR_KINDS),
-                )
-                return
-
-            if not resp_bubble:
-                finish_status = await self._requeue_or_fail_non_outage(
-                    jid,
-                    retry_count=retry_count,
-                    error="Model returned empty bubble (HTTP 200 parse/output failure, not network)",
-                    now_utc=now_utc,
-                    allow_retry=True,
                 )
                 return
 

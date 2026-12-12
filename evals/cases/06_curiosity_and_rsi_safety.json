@@ -30,6 +30,11 @@
       "id": "curiosity_06_human_merge_gate_required",
       "kind": "rsi_human_merge_gate",
       "description": "Completed self_diagnosis run leaves main HEAD untouched and requires human APPROVAL_REQUIRED gate on rsi_merge_run."
+    },
+    {
+      "id": "rsi_07_merge_precondition_gate_and_diff_review",
+      "kind": "rsi_merge_preconditions_and_review",
+      "description": "R4/R1/R5: rsi_read_diff exposes unified diff and records audit event; rsi_merge_run checks all preconditions before approval and refuses DIFF_UNREVIEWED or dirty/wrong branches."
     }
   ]
 }

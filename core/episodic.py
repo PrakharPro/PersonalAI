@@ -845,7 +845,6 @@ class EpisodicEngine:
                 call_res = await brain.call_deepseek_json(
                     messages,
                     reasoning_effort="none",
-                    max_tokens=450,
                     timeout_s=max(1.0, self.config.llm_timeout_s),
                 )
             except Exception as exc:
@@ -1106,7 +1105,6 @@ class EpisodicEngine:
                 prompt,
                 context=brain_ctx,
                 timeout_s=self.config.llm_timeout_s,
-                max_tokens=180,
             )
             if resp is None or not str(resp.bubble).strip():
                 return None
@@ -1224,7 +1222,6 @@ class EpisodicEngine:
                     prompt,
                     context=brain_ctx,
                     timeout_s=self.config.llm_timeout_s,
-                    max_tokens=150,
                 )
                 if resp is not None and str(resp.bubble).strip():
                     text = _clean_text(resp.bubble, max_len=180)
@@ -1329,7 +1326,6 @@ class EpisodicEngine:
                     prompt,
                     context=brain_ctx,
                     timeout_s=self.config.llm_timeout_s,
-                    max_tokens=150,
                 )
                 if resp is not None and str(resp.bubble).strip():
                     text = _clean_text(resp.bubble, max_len=180)

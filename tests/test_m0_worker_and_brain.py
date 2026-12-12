@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
+import tomllib
 from typing import Any
 
 import httpx
@@ -553,23 +554,20 @@ async def test_worker_error_masking_and_classification(
         assert "DeepSeek unreachable" not in r400["error"]
         assert ollama_calls[0] == 0
 
-        # 2. HTTP 200 empty content -> bounded retry (increment_retry=True), then fails at max_retries
+        # 2. HTTP 200 empty content -> hard failure in ONE step (EMPTY_COMPLETION, never retried/requeued)
         scenario[0] = "empty_200"
+        requeue_err_before = worker.stats["jobs_requeued_error"]
+        requeue_outage_before = worker.stats["jobs_requeued_outage"]
         j_empty = mem.enqueue_job("custom_research_brief", priority="now", now=clock_now[0])
         assert await worker.process_one_due_job() == "processed"
         r_empty_1 = mem.get_job(j_empty["id"])
-        assert r_empty_1["status"] == "queued"
-        assert r_empty_1["retry_count"] == 1
-        assert worker.stats["jobs_requeued_error"] == 1
-        assert worker.stats["jobs_requeued_outage"] == 0
-        assert "empty_content" in r_empty_1["error"]
+        assert r_empty_1["status"] == "failed"
+        assert r_empty_1["retry_count"] == 0
+        assert worker.stats["jobs_requeued_error"] == requeue_err_before
+        assert worker.stats["jobs_requeued_outage"] == requeue_outage_before
+        assert "empty_completion" in r_empty_1["error"].lower()
         assert "not network" in r_empty_1["error"]
         assert "DeepSeek unreachable" not in r_empty_1["error"]
-
-        clock_now[0] = clock_now[0].replace(minute=5)
-        assert await worker.process_one_due_job() == "processed"
-        r_empty_2 = mem.get_job(j_empty["id"])
-        assert r_empty_2["status"] == "failed"
 
         # 3. HTTP 200 JSON missing 'bubble' -> provider="deepseek", error_kind="parse_error", bounded retry/fail
         scenario[0] = "missing_bubble_json"
@@ -687,8 +685,10 @@ async def test_worker_never_masks_empty_bubble_or_none_as_unreachable_and_uses_w
     j_empty_fb = mem.enqueue_job("custom_research_brief", priority="now", now=now_utc)
     assert await worker.process_one_due_job() == "processed"
     r_fb = mem.get_job(j_empty_fb["id"])
+    assert r_fb["status"] == "failed"
+    assert r_fb["retry_count"] == 0
     assert "DeepSeek unreachable" not in r_fb["error"]
-    assert "empty bubble" in r_fb["error"].lower()
+    assert "empty_completion" in r_fb["error"].lower()
     assert worker.stats["jobs_requeued_outage"] == 0
 
     stub.next_resp = None
@@ -1179,3 +1179,201 @@ def test_build_messages_includes_timezone_offset_and_utc_time_without_breaking_p
     dyn2 = m2[-1]["content"]
     assert "local_time: 2026-12-12 15:54 +05:30 (Saturday)" in dyn2
     assert "utc_time: 2026-12-12T10:24:27Z" in dyn2
+
+
+async def test_unlimited_max_tokens_omits_payload_cap_and_preserves_explicit_caps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_M0_UNLIM_KEY", "sk-m0-unlim")
+    cfg = tomllib.loads((PROJECT_ROOT / "plugins.toml").read_text(encoding="utf-8"))
+    brain_toml = cfg["brain"]
+    assert brain_toml["banter_max_tokens"] == -1
+    assert brain_toml["tutor_max_tokens"] == -1
+    assert brain_toml["chat_max_tokens"] == -1
+
+    parsed_toml_cfg = BrainConfig.from_mapping(brain_toml, agent_cfg=cfg.get("agent"))
+    assert parsed_toml_cfg.banter_max_tokens == -1
+    assert parsed_toml_cfg.tutor_max_tokens == -1
+    assert parsed_toml_cfg.chat_max_tokens == -1
+
+    for raw_unlim in (0, -1, -5, "unlimited", "none", "OFF"):
+        c_unlim = BrainConfig.from_mapping(
+            {
+                "banter_max_tokens": raw_unlim,
+                "tutor_max_tokens": raw_unlim,
+                "chat_max_tokens": raw_unlim,
+            }
+        )
+        assert c_unlim.banter_max_tokens == -1
+        assert c_unlim.tutor_max_tokens == -1
+        assert c_unlim.chat_max_tokens == -1
+
+    c_explicit = BrainConfig.from_mapping(
+        {"banter_max_tokens": 256, "tutor_max_tokens": 1024, "chat_max_tokens": 2048}
+    )
+    assert c_explicit.banter_max_tokens == 256
+    assert c_explicit.tutor_max_tokens == 1024
+    assert c_explicit.chat_max_tokens == 2048
+
+    seen_payloads: list[dict[str, Any]] = []
+    tool_step_mode = [False]
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_payloads.append(body)
+        if tool_step_mode[0]:
+            has_tool_msg = any(m.get("role") == "tool" for m in body["messages"])
+            if not has_tool_msg:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "finish_reason": "tool_calls",
+                                "message": {
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_dev_unlim_1",
+                                            "type": "function",
+                                            "function": {"name": "dev_probe_tool", "arguments": "{}"},
+                                        }
+                                    ],
+                                },
+                            }
+                        ]
+                    },
+                )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "mood": "copilot",
+                                    "delay_seconds": 0.1,
+                                    "bubble": "Complete response.",
+                                    "follow_up_mode": "none",
+                                }
+                            )
+                        },
+                    }
+                ]
+            },
+        )
+
+    reg = ToolRegistry()
+
+    async def _dev_probe(_args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
+        return ToolResult(ok=True, output="probe ok", is_dev_tool=True)
+
+    reg.register(
+        ToolSpec(
+            name="dev_probe_tool",
+            description="Synthetic dev inspection tool.",
+            parameters={"type": "object", "properties": {}},
+            tier=ToolTier.READ_ONLY,
+            handler=_dev_probe,
+            source="builtin",
+            is_dev_tool=True,
+            worker_allowed=True,
+        )
+    )
+
+    brain = HybridBrain(
+        BrainConfig(api_key_env="TEST_M0_UNLIM_KEY", debug_reasoning_effort="medium"),
+        transport=httpx.MockTransport(_handler),
+    )
+    try:
+        # 1. respond() on bubble banter, bubble tutor, and chat_window
+        await brain.respond("hey", context=BrainContext(surface="bubble"), mode="banter")
+        await brain.respond("explain", context=BrainContext(surface="bubble"), mode="tutor")
+        await brain.respond("deep dive", context=BrainContext(surface="chat_window"), mode="tutor")
+        assert len(seen_payloads) == 3
+        for p in seen_payloads:
+            assert "max_tokens" not in p
+
+        # 2. respond_with_tools() multi-step dev tool loop (escalates reasoning effort on step > 0)
+        seen_payloads.clear()
+        tool_step_mode[0] = True
+        r_tools = await brain.respond_with_tools(
+            "check repo",
+            context=BrainContext(surface="chat_window"),
+            registry=reg,
+            tool_ctx=ToolContext(brain=brain),
+            mode="banter",
+            is_user_reply=True,
+        )
+        assert r_tools.used_dev_tools is True
+        assert len(seen_payloads) == 2
+        assert seen_payloads[0]["reasoning_effort"] == "none"
+        assert seen_payloads[1]["reasoning_effort"] == "medium"
+        assert "max_tokens" not in seen_payloads[0]
+        assert "max_tokens" not in seen_payloads[1]
+
+        # 3. respond_with_tools() for worker
+        seen_payloads.clear()
+        tool_step_mode[0] = False
+        await brain.respond_with_tools(
+            "audit",
+            context=BrainContext(surface="chat_window"),
+            registry=reg,
+            tool_ctx=ToolContext(brain=brain),
+            mode="tutor",
+            is_user_reply=False,
+            is_worker=True,
+            scope="worker",
+        )
+        assert len(seen_payloads) == 1
+        assert "max_tokens" not in seen_payloads[0]
+
+        # 4. generate_autonomous_quip(), generate_episodic_text(), and call_deepseek_json()
+        seen_payloads.clear()
+        q = await brain.generate_autonomous_quip("quip prompt", context=BrainContext())
+        assert q is not None
+        e = await brain.generate_episodic_text("digest prompt", context=BrainContext())
+        assert e is not None
+        j1 = await brain.call_deepseek_json([{"role": "user", "content": "Return JSON"}], max_tokens=None)
+        j2 = await brain.call_deepseek_json([{"role": "user", "content": "Return JSON"}], max_tokens=-1)
+        assert j1["data"]["bubble"] == "Complete response."
+        assert j2["data"]["bubble"] == "Complete response."
+        assert len(seen_payloads) == 4
+        for p in seen_payloads:
+            assert "max_tokens" not in p
+    finally:
+        await brain.close()
+
+    # 5. Mixed config: banter_max_tokens=256, chat_max_tokens=-1
+    seen_payloads.clear()
+    mixed_brain = HybridBrain(
+        BrainConfig(
+            api_key_env="TEST_M0_UNLIM_KEY",
+            banter_max_tokens=256,
+            tutor_max_tokens=1024,
+            chat_max_tokens=-1,
+        ),
+        transport=httpx.MockTransport(_handler),
+    )
+    try:
+        await mixed_brain.respond("hi", context=BrainContext(surface="bubble"), mode="banter")
+        assert seen_payloads[-1]["max_tokens"] == 256
+
+        await mixed_brain.respond("hi chat", context=BrainContext(surface="chat_window"), mode="banter")
+        assert "max_tokens" not in seen_payloads[-1]
+
+        await mixed_brain.respond_with_tools(
+            "worker job",
+            context=BrainContext(surface="chat_window"),
+            registry=reg,
+            tool_ctx=ToolContext(brain=mixed_brain),
+            mode="tutor",
+            is_user_reply=False,
+            is_worker=True,
+            scope="worker",
+        )
+        assert "max_tokens" not in seen_payloads[-1]
+    finally:
+        await mixed_brain.close()

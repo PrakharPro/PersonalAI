@@ -581,7 +581,14 @@ async def test_rsi_merge_approval_gate_dirty_refusal_and_shortcuts(
     mem.update_rsi_run(
         rid,
         diff_stat=" upgrade_mod.py | 1 +\n 1 file changed, 1 insertion(+)",
-        verification={"safety_diff_ok": True, "pytest_ok": True, "evals_ok": True, "resources_ok": True, "summary": "PASS"},
+        verification={
+            "safety_diff_ok": True,
+            "pytest_ok": True,
+            "evals_ok": True,
+            "resources_ok": True,
+            "all_passed": True,
+            "summary": "PASS",
+        },
     )
 
     bus = EventBus()
@@ -601,8 +608,32 @@ async def test_rsi_merge_approval_gate_dirty_refusal_and_shortcuts(
     register_rsi_tools(reg)
 
     try:
-        # 5a. ToolRegistry enforces APPROVAL_REQUIRED on rsi_merge_run
+        # 5a. Precondition gate blocks merge with DIFF_UNREVIEWED BEFORE consuming approval
         assert reg.resolve_tier("rsi_merge_run", {"run_id": rid}) == ToolTier.APPROVAL_REQUIRED
+        pre_unreviewed = await reg.execute(
+            "rsi_merge_run",
+            {"run_id": rid},
+            ToolContext(memory=mem, rsi_deployer=deployer, bus=bus),
+            approved=False,
+            scope="chat",
+        )
+        assert pre_unreviewed.ok is False and pre_unreviewed.denied is False
+        assert "DIFF_UNREVIEWED" in pre_unreviewed.output
+        assert not (repo / "upgrade_mod.py").exists()
+
+        # 5a-ii. Review diff via rsi_read_diff -> records rsi_diff_reviewed; then unapproved hits APPROVAL_REQUIRED
+        diff_res = await reg.execute(
+            "rsi_read_diff",
+            {"run_id": rid},
+            ToolContext(memory=mem, rsi_deployer=deployer, bus=bus),
+            approved=False,
+            scope="chat",
+        )
+        assert diff_res.ok is True
+        diff_payload = json.loads(diff_res.output)
+        assert "VALUE = 42" in diff_payload["diff"]
+        assert mem.has_rsi_diff_reviewed(rid) is True
+
         unapproved = await reg.execute(
             "rsi_merge_run",
             {"run_id": rid},

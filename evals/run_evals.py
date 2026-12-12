@@ -39,6 +39,14 @@ from core.bus import Event, EventBus, Priority
 from core.dialogue import DialogueEngine
 from core.episodic import EpisodicEngine, create_open_loop
 from core.gate import InterruptionGate
+from core.grounding import (
+    EMPTY_COMPLETION,
+    PROVIDER_UNREACHABLE,
+    append_missing_tool_failure_notice,
+    classify_model_result,
+    detect_truncation_misattribution,
+    detect_unbacked_status_claim,
+)
 from core.loader import PluginContext
 from core.memory import (
     HashingEmbedder,
@@ -977,6 +985,65 @@ async def _dispatch_offline_kind(kind: str, case_dir: Path) -> str:
             await brain.close()
             mem.close()
 
+    if kind == "worker_empty_completion_hard_fail":
+        mem = MemoryStore(db_path=case_dir / "r3.db", embedder=HashingEmbedder(dim=256))
+        mem.initialize()
+        now_utc = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
+
+        def _empty_handler(req: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"finish_reason": "stop", "message": {"content": ""}}],
+                    "usage": {"prompt_tokens": 11, "completion_tokens": 0, "prompt_tokens_details": {"cached_tokens": 0}},
+                },
+                request=req,
+            )
+
+        brain = HybridBrain({"api_key_env": "EVAL_OFFLINE_KEY"}, transport=httpx.MockTransport(_empty_handler))
+        worker = BackgroundWorker(
+            memory=mem,
+            brain=brain,
+            registry=reg,
+            config=WorkerConfig(max_worker_jobs_per_day=10, max_retries=2),
+            now_utc_provider=lambda: now_utc,
+        )
+        try:
+            job = mem.enqueue_job("custom_research_brief", priority="now", now=now_utc)
+            assert await worker.process_one_due_job() == "processed"
+            row = mem.get_job(job["id"])
+            assert row["status"] == "failed"
+            assert row["retry_count"] == 0
+            assert "empty_completion" in row["error"].lower()
+            assert "finish_reason=stop" in row["error"]
+            assert classify_model_result("ok", "stop", None, None) is None
+            assert classify_model_result("", "stop", None, None) == EMPTY_COMPLETION
+            assert classify_model_result("ok", "stop", None, "conn") == PROVIDER_UNREACHABLE
+            return "R3 empty completion failed immediately in 1 step with provider/model/finish_reason"
+        finally:
+            await brain.close()
+            mem.close()
+
+    if kind == "status_truthfulness_and_self_log":
+        assert "rsi_run_status" in detect_unbacked_status_claim(
+            "Run #3 is ready_to_merge.",
+            turn_read_tools=(),
+        )
+        assert detect_unbacked_status_claim(
+            "Run #3 is ready_to_merge.",
+            turn_read_tools=("rsi_inspect_run",),
+        ) == []
+        assert detect_truncation_misattribution(
+            "Hit rate limit or budget spent.",
+            finish_reason="length",
+        ) is True
+        noticed = append_missing_tool_failure_notice(
+            "All good.",
+            ["rsi_merge_run (merge preconditions failed)"],
+        )
+        assert "rsi_merge_run" in noticed and "preconditions failed" in noticed
+        return "R2 unbacked claim, truncation misattribution, and tool failure reflection verified"
+
     if kind == "manifest_prefix_frozen":
         cfg = {
             "memory": {"enabled": True},
@@ -1307,7 +1374,15 @@ async def _dispatch_offline_kind(kind: str, case_dir: Path) -> str:
     if kind == "rsi_human_merge_gate":
         repo = case_dir / "gate_repo"
         _init_git_repo(repo)
+        subprocess.run(["git", "branch", "-M", "main"], cwd=str(repo), check=True, capture_output=True)
         head_before = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), check=True, capture_output=True, text=True).stdout.strip()
+        wt_dir = case_dir / ".rsi_worktrees" / "safe-fix-1"
+        wt_dir.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "worktree", "add", "-b", "rsi/safe-fix-1", str(wt_dir), head_before], cwd=str(repo), check=True, capture_output=True)
+        (wt_dir / "main.py").write_text("def greet() -> str:\n    return 'safe'\n", encoding="utf-8")
+        subprocess.run(["git", "add", "main.py"], cwd=str(wt_dir), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "safe fix"], cwd=str(wt_dir), check=True, capture_output=True)
+
         mem = MemoryStore(db_path=case_dir / "gate.db", embedder=HashingEmbedder(dim=256))
         mem.initialize()
         run = mem.create_rsi_run(
@@ -1316,16 +1391,29 @@ async def _dispatch_offline_kind(kind: str, case_dir: Path) -> str:
             trigger_source="self_diagnosis",
             proposal={"title": "Safe fix", "files_in_scope": ["main.py"]},
             status="ready_to_merge",
+            worktree_path=str(wt_dir),
+            branch_name="rsi/safe-fix-1",
             base_sha=head_before,
+        )
+        rid = int(run["id"])
+        mem.update_rsi_run(
+            rid,
+            verification={"all_passed": True, "summary": "PASS"},
         )
         upgrade_state_path = repo / "data" / "upgrade_state.json"
         deployer = RSIDeployer(repo_root=repo, memory=mem, upgrade_state_path=upgrade_state_path)
         try:
+            diff_res = await reg.execute(
+                "rsi_read_diff",
+                {"run_id": rid},
+                ToolContext(memory=mem, rsi_deployer=deployer),
+            )
+            assert diff_res.ok is True
             merge_spec = reg.get("rsi_merge_run")
             assert merge_spec is not None and merge_spec.tier == ToolTier.APPROVAL_REQUIRED
             res_denied = await reg.execute(
                 "rsi_merge_run",
-                {"run_id": int(run["id"])},
+                {"run_id": rid},
                 ToolContext(memory=mem, rsi_deployer=deployer),
                 approved=False,
             )
@@ -1334,6 +1422,69 @@ async def _dispatch_offline_kind(kind: str, case_dir: Path) -> str:
             assert head_after == head_before
             assert not upgrade_state_path.exists()
             return "human APPROVAL_REQUIRED gate required before merging ready_to_merge run"
+        finally:
+            mem.close()
+
+    if kind == "rsi_merge_preconditions_and_review":
+        repo = case_dir / "precond_repo"
+        _init_git_repo(repo)
+        subprocess.run(["git", "branch", "-M", "main"], cwd=str(repo), check=True, capture_output=True)
+        head_main = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), check=True, capture_output=True, text=True).stdout.strip()
+        wt_dir = case_dir / ".rsi_worktrees" / "r1-fix-1"
+        wt_dir.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "worktree", "add", "-b", "rsi/r1-fix-1", str(wt_dir), head_main], cwd=str(repo), check=True, capture_output=True)
+        (wt_dir / "main.py").write_text("def greet() -> str:\n    return 'patched'\n", encoding="utf-8")
+        subprocess.run(["git", "add", "main.py"], cwd=str(wt_dir), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "patch"], cwd=str(wt_dir), check=True, capture_output=True)
+
+        # Put repo on dirty feature branch
+        subprocess.run(["git", "checkout", "-b", "feat/work"], cwd=str(repo), check=True, capture_output=True)
+        (repo / "dirty.txt").write_text("untracked\n", encoding="utf-8")
+
+        mem = MemoryStore(db_path=case_dir / "precond.db", embedder=HashingEmbedder(dim=256))
+        mem.initialize()
+        run = mem.create_rsi_run(
+            slug="r1-fix",
+            title="R1 fix",
+            trigger_source="user_request",
+            proposal={"title": "R1 fix", "files_in_scope": ["main.py"]},
+            status="ready_to_merge",
+            worktree_path=str(wt_dir),
+            branch_name="rsi/r1-fix-1",
+            base_sha=head_main,
+        )
+        rid = int(run["id"])
+        mem.update_rsi_run(rid, verification={"summary": "missing all_passed"})
+        deployer = RSIDeployer(repo_root=repo, memory=mem, upgrade_state_path=repo / "data" / "upgrade_state.json")
+        try:
+            # Must return ALL failed preconditions (wrong branch, dirty tree, verification, diff_unreviewed) without consuming approval
+            res_fail = await reg.execute(
+                "rsi_merge_run",
+                {"run_id": rid},
+                ToolContext(memory=mem, rsi_deployer=deployer),
+                approved=False,
+            )
+            assert res_fail.ok is False and res_fail.denied is False
+            parsed_fail = json.loads(res_fail.output)
+            assert set(parsed_fail["failed_codes"]) >= {
+                "WRONG_BRANCH",
+                "DIRTY_WORKING_TREE",
+                "VERIFICATION_NOT_PASSED",
+                "DIFF_UNREVIEWED",
+            }
+            assert "feat/work" in parsed_fail["error"]
+            assert mem.get_activity_log(action_types=["tool_denied"]) == []
+
+            # R4: rsi_read_diff succeeds even from feature branch and records review
+            diff_res = await reg.execute(
+                "rsi_read_diff",
+                {"run_id": rid},
+                ToolContext(memory=mem, rsi_deployer=deployer),
+            )
+            assert diff_res.ok is True
+            assert "patched" in json.loads(diff_res.output)["diff"]
+            assert mem.has_rsi_diff_reviewed(rid) is True
+            return "R4 diff read + R1/R5 ordered multi-check preconditions verified"
         finally:
             mem.close()
 

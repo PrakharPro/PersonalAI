@@ -926,7 +926,6 @@ class RSIAnalyzer:
         resp = await self.brain.call_deepseek_json(
             messages,
             reasoning_effort=self.config.analyzer_reasoning_effort,
-            max_tokens=1600,
             timeout_s=60.0,
         )
         self.last_usage = {
@@ -990,7 +989,6 @@ class RSIAnalyzer:
         resp = await self.brain.call_deepseek_json(
             messages,
             reasoning_effort=self.config.analyzer_reasoning_effort,
-            max_tokens=1024,
             timeout_s=60.0,
         )
         self.last_usage = {

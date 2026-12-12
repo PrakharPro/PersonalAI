@@ -29,6 +29,7 @@ _ERROR_LINE_RE = re.compile(
     r"(Traceback \(most recent call last\)|SCRIPT ERROR:|ERROR:|Exception in thread|Caused by:|^\s*File \".*\", line \d+|^\s*\w*(?:Error|Exception):)",
     flags=re.IGNORECASE,
 )
+_RSI_WORKSPACE_ALIAS_RE = re.compile(r"^rsi(?:_run_|:)(\d+)$", flags=re.IGNORECASE)
 
 
 def _clamp_int(val: Any, *, default: int, minimum: int, maximum: int) -> int:
@@ -46,6 +47,67 @@ def _get_workspace_manager(ctx: ToolContext) -> WorkspaceManager:
     if isinstance(mgr, WorkspaceManager):
         return mgr
     return WorkspaceManager.from_global_config(ctx.global_config)
+
+
+async def _resolve_workspace_and_manager(
+    ws_arg: Any,
+    ctx: ToolContext,
+) -> tuple[WorkspaceManager, str | None]:
+    """Resolve workspace manager and alias, supporting `rsi_run_<id>` worktree aliases."""
+    ws_str = str(ws_arg).strip() if ws_arg is not None else ""
+    m = _RSI_WORKSPACE_ALIAS_RE.fullmatch(ws_str) if ws_str else None
+    if not m:
+        return _get_workspace_manager(ctx), (ws_str or None)
+
+    rid = int(m.group(1))
+    mem = getattr(ctx, "memory", None)
+    if mem is None or not hasattr(mem, "get_rsi_run"):
+        raise WorkspaceSecurityError(f"RSI ledger unavailable to resolve workspace {ws_str!r}.")
+    run = await asyncio.to_thread(mem.get_rsi_run, rid)
+    if run is None:
+        raise WorkspaceSecurityError(f"Unknown RSI run #{rid} for workspace {ws_str!r}.")
+
+    raw_wt = str(run.get("worktree_path") or "").strip()
+    if not raw_wt:
+        raise WorkspaceSecurityError(f"RSI run #{rid} has no active worktree path.")
+    wt_path = Path(raw_wt).resolve()
+    if is_reparse_or_junction(wt_path) or not wt_path.is_dir() or not (wt_path / ".git").exists():
+        raise WorkspaceSecurityError(f"RSI run #{rid} worktree path is invalid or missing.")
+
+    repo_root: Path | None = None
+    for attr_name in ("rsi_deployer", "rsi_orchestrator"):
+        obj = getattr(ctx, attr_name, None)
+        rr = getattr(obj, "repo_root", None) if obj is not None else None
+        if rr is not None:
+            repo_root = Path(rr).resolve()
+            break
+    if repo_root is not None:
+        rc, wt_out, _err, timed_out = await _run_exec(["git", "worktree", "list", "--porcelain"], cwd=repo_root)
+        if timed_out or rc != 0:
+            raise WorkspaceSecurityError(f"Failed verifying registered worktrees for RSI #{rid}.")
+        registered_roots: set[Path] = set()
+        for line in wt_out.splitlines():
+            if line.startswith("worktree "):
+                wt_raw = line[len("worktree "):].strip()
+                if wt_raw:
+                    try:
+                        registered_roots.add(Path(wt_raw).resolve())
+                    except OSError:
+                        pass
+        if wt_path not in registered_roots:
+            raise WorkspaceSecurityError(
+                f"RSI run #{rid} worktree {str(wt_path)!r} is not registered in repository worktree list."
+            )
+
+    alias = f"rsi_run_{rid}"
+    base_mgr = _get_workspace_manager(ctx)
+    wt_mgr = WorkspaceManager(
+        {alias: wt_path},
+        default_workspace=alias,
+        log_globs=base_mgr.log_globs,
+        project_root=wt_path,
+    )
+    return wt_mgr, alias
 
 
 async def _run_exec(
@@ -103,16 +165,16 @@ def _filter_git_diff_sensitive(diff_text: str) -> str:
 
 
 async def _handle_dev_git_status_diff(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    mgr = _get_workspace_manager(ctx)
     ws_arg = args.get("workspace")
     path_arg = args.get("path")
     staged = bool(args.get("staged", False))
     max_lines = _clamp_int(args.get("max_lines"), default=200, minimum=10, maximum=400)
 
     try:
+        mgr, eff_ws = await _resolve_workspace_and_manager(ws_arg, ctx)
         if path_arg is not None and str(path_arg).strip():
             alias, root, target = mgr.resolve_safe_path(
-                str(ws_arg) if ws_arg is not None else None,
+                eff_ws,
                 str(path_arg),
                 state=ctx.state,
                 must_exist=False,
@@ -121,7 +183,7 @@ async def _handle_dev_git_status_diff(args: dict[str, Any], ctx: ToolContext) ->
             path_args = ["--", rel_posix]
         else:
             alias, root = mgr.resolve_workspace(
-                str(ws_arg) if ws_arg is not None else None,
+                eff_ws,
                 state=ctx.state,
             )
             path_args = []
@@ -180,15 +242,15 @@ async def _handle_dev_git_status_diff(args: dict[str, Any], ctx: ToolContext) ->
 
 
 async def _handle_dev_git_log(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    mgr = _get_workspace_manager(ctx)
     ws_arg = args.get("workspace")
     path_arg = args.get("path")
     limit = _clamp_int(args.get("limit"), default=10, minimum=1, maximum=50)
 
     try:
+        mgr, eff_ws = await _resolve_workspace_and_manager(ws_arg, ctx)
         if path_arg is not None and str(path_arg).strip():
             alias, root, target = mgr.resolve_safe_path(
-                str(ws_arg) if ws_arg is not None else None,
+                eff_ws,
                 str(path_arg),
                 state=ctx.state,
                 must_exist=False,
@@ -196,7 +258,7 @@ async def _handle_dev_git_log(args: dict[str, Any], ctx: ToolContext) -> ToolRes
             path_args = ["--", target.relative_to(root).as_posix()]
         else:
             alias, root = mgr.resolve_workspace(
-                str(ws_arg) if ws_arg is not None else None,
+                eff_ws,
                 state=ctx.state,
             )
             path_args = []
@@ -222,7 +284,6 @@ async def _handle_dev_git_log(args: dict[str, Any], ctx: ToolContext) -> ToolRes
 
 
 async def _handle_dev_read_file_slice(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    mgr = _get_workspace_manager(ctx)
     ws_arg = args.get("workspace")
     rel_path = str(args.get("rel_path") or "")
     start_line = _clamp_int(args.get("start_line"), default=1, minimum=1, maximum=1_000_000)
@@ -232,8 +293,9 @@ async def _handle_dev_read_file_slice(args: dict[str, Any], ctx: ToolContext) ->
         end_line = start_line + 199
 
     try:
+        mgr, eff_ws = await _resolve_workspace_and_manager(ws_arg, ctx)
         alias, root, target = mgr.resolve_safe_path(
-            str(ws_arg) if ws_arg is not None else None,
+            eff_ws,
             rel_path,
             state=ctx.state,
             must_exist=True,
@@ -327,7 +389,6 @@ def _python_search_code(
 
 
 async def _handle_dev_search_code(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    mgr = _get_workspace_manager(ctx)
     ws_arg = args.get("workspace")
     query = str(args.get("query") or "").strip()
     if not query:
@@ -337,8 +398,9 @@ async def _handle_dev_search_code(args: dict[str, Any], ctx: ToolContext) -> Too
     max_hits = _clamp_int(args.get("max_hits"), default=30, minimum=1, maximum=100)
 
     try:
+        mgr, eff_ws = await _resolve_workspace_and_manager(ws_arg, ctx)
         alias, root = mgr.resolve_workspace(
-            str(ws_arg) if ws_arg is not None else None,
+            eff_ws,
             state=ctx.state,
         )
     except (WorkspaceSecurityError, WorkspaceAmbiguityError) as exc:
@@ -413,22 +475,22 @@ async def _handle_dev_search_code(args: dict[str, Any], ctx: ToolContext) -> Too
 
 
 async def _handle_dev_tail_logs(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    mgr = _get_workspace_manager(ctx)
     ws_arg = args.get("workspace")
     rel_arg = args.get("rel_path")
     lines_limit = _clamp_int(args.get("lines"), default=80, minimum=1, maximum=300)
 
     try:
+        mgr, eff_ws = await _resolve_workspace_and_manager(ws_arg, ctx)
         if rel_arg is not None and str(rel_arg).strip():
             alias, root, target = mgr.resolve_safe_path(
-                str(ws_arg) if ws_arg is not None else None,
+                eff_ws,
                 str(rel_arg),
                 state=ctx.state,
                 must_exist=True,
             )
         else:
             alias, root = mgr.resolve_workspace(
-                str(ws_arg) if ws_arg is not None else None,
+                eff_ws,
                 state=ctx.state,
             )
             candidates: list[Path] = []

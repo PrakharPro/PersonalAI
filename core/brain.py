@@ -20,6 +20,7 @@ from typing import Any, Final
 
 import httpx
 
+from core.grounding import append_missing_tool_failure_notice, detect_truncation_misattribution
 from core.tools.approval import PendingApproval, sanitize_arguments_preview
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolTier
 from ui.protocol import is_valid_pose
@@ -156,7 +157,10 @@ STATIC_SYSTEM_PROMPT: Final[str] = (
     "- For code bugs, test failures, stack traces, logs, or git diffs, ALWAYS prefer zero-vision dev_* inspection tools "
     "(dev_git_status_diff, dev_git_log, dev_read_file_slice, dev_search_code, dev_tail_logs) and dev_run_check over screen_peek; "
     "reserve screen_peek strictly for visual/UI issues.\n"
-    "- Never fabricate tool outputs or claim a blocked or denied tool succeeded."
+    "- Never fabricate tool outputs or claim a blocked or denied tool succeeded.\n"
+    "Status & Error Truthfulness Rules:\n"
+    "- Never claim an RSI run status, git branch, file diff, or tool budget from memory; read current state with tools in the same turn first.\n"
+    "- Report tool failures, precondition failures, denials, and output-limit truncations literally—never substitute 'rate limited' or 'budget spent' for output truncation, and reflect recent tool_denied / tool_call err entries from [RECENT SELF LOG] accurately."
 )
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", flags=re.IGNORECASE)
@@ -167,6 +171,9 @@ _TRAILING_FENCE_RE = re.compile(r"(?:\r?\n)?[ \t]*```\s*$")
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+", flags=re.IGNORECASE)
 _DIAG_SECRET_RE = re.compile(r"\b(?:sk|rk|pk|ghp|gho|AIza)[A-Za-z0-9_\-]{8,}\b")
 _JSON_REASONING_MIN_MAX_TOKENS: Final[int] = 4096
+_UNLIMITED_TOKEN_STRINGS: Final[frozenset[str]] = frozenset(
+    {"unlimited", "inf", "infinity", "none", "no_limit", "nolimit", "off", "disabled"}
+)
 _JSON_RETRY_REMINDER: Final[str] = (
     "Return ONLY a raw JSON object matching the requested schema. No markdown fences or extra prose."
 )
@@ -189,7 +196,7 @@ _EXPLICIT_TOOL_NAME_RE = re.compile(
     r"self_inspect|screen_peek|"
     r"memory_add|memory_list|memory_forget|memory_supersede|memory_restore|memory_clear_category|"
     r"contract_manage|queue_job|list_jobs|read_job_result|cancel_job|"
-    r"rsi_start_upgrade|rsi_list_runs|rsi_merge_run|rsi_reject_run|"
+    r"rsi_start_upgrade|rsi_list_runs|rsi_inspect_run|rsi_read_diff|rsi_merge_run|rsi_reject_run|"
     r"activity_log_read|recent_events_read|browser_navigate|"
     r"mcp[_\w:-]+"
     r")\b",
@@ -216,7 +223,7 @@ _TOOL_DIRECT_PHRASE_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _TRUNCATED_NOTICE_CHAT: Final[str] = (
-    "Response hit the token limit before completing. Try a shorter question or continue in the chat window."
+    "My reply hit the output token limit before completing. Ask me to continue or narrow the request."
 )
 _TRUNCATED_NOTICE_WORKER: Final[str] = (
     "Background job output hit the token limit before completing."
@@ -320,6 +327,24 @@ def load_dotenv(path: Path | str) -> int:
     return loaded
 
 
+def _parse_max_tokens_cap(raw_val: Any, default: int) -> int:
+    """Parse an output token cap; <=0 or unlimited string returns -1 (unlimited)."""
+    if raw_val is None or isinstance(raw_val, bool):
+        return default
+    if isinstance(raw_val, str):
+        cleaned = raw_val.strip().lower()
+        if not cleaned:
+            return default
+        if cleaned in _UNLIMITED_TOKEN_STRINGS:
+            return -1
+        raw_val = cleaned
+    try:
+        val = int(raw_val)
+    except (TypeError, ValueError):
+        return default
+    return -1 if val <= 0 else max(16, val)
+
+
 @dataclass(slots=True)
 class BrainConfig:
     """Configuration for HybridBrain loaded from [brain] in plugins.toml."""
@@ -331,9 +356,9 @@ class BrainConfig:
     banter_reasoning_effort: str = "none"
     tutor_reasoning_effort: str = "high"
     banter_temperature: float = 0.7
-    banter_max_tokens: int = 256
-    tutor_max_tokens: int = 1024
-    chat_max_tokens: int = 2048
+    banter_max_tokens: int = -1
+    tutor_max_tokens: int = -1
+    chat_max_tokens: int = -1
     timeout_s: float = 20.0
     tutor_timeout_s: float = 45.0
     chat_timeout_s: float = 45.0
@@ -389,9 +414,9 @@ class BrainConfig:
             banter_reasoning_effort=str(raw.get("banter_reasoning_effort", "none")).strip() or "none",
             tutor_reasoning_effort=str(raw.get("tutor_reasoning_effort", "high")).strip() or "high",
             banter_temperature=float(raw.get("banter_temperature", 0.7)),
-            banter_max_tokens=max(16, int(raw.get("banter_max_tokens", 256))),
-            tutor_max_tokens=max(16, int(raw.get("tutor_max_tokens", 1024))),
-            chat_max_tokens=max(16, int(raw.get("chat_max_tokens", 2048))),
+            banter_max_tokens=_parse_max_tokens_cap(raw.get("banter_max_tokens"), -1),
+            tutor_max_tokens=_parse_max_tokens_cap(raw.get("tutor_max_tokens"), -1),
+            chat_max_tokens=_parse_max_tokens_cap(raw.get("chat_max_tokens"), -1),
             timeout_s=max(1.0, float(raw.get("timeout_s", 20.0))),
             tutor_timeout_s=max(1.0, float(raw.get("tutor_timeout_s", 45.0))),
             chat_timeout_s=max(1.0, float(raw.get("chat_timeout_s", 45.0))),
@@ -492,6 +517,12 @@ class BrainResponse:
     session_tainted: bool = False
     error: str = ""
     error_kind: str = ""
+    finish_reason: str = ""
+    raw_provider: str = ""
+    raw_model: str = ""
+    transport_error: str = ""
+    turn_tool_failures: tuple[str, ...] = ()
+    turn_read_tools: tuple[str, ...] = ()
 
 
 def _salvage_truncated_brain_json(raw: str) -> str | None:
@@ -1364,6 +1395,7 @@ class HybridBrain:
         self._system_prompt: str = STATIC_SYSTEM_PROMPT
         self._last_finish_reason: str = "unknown"
         self._last_effort_used: str = ""
+        self._last_tokens: tuple[int, int, int] = (0, 0, 0)
         if capability_manifest:
             self.set_static_capability_manifest(capability_manifest)
         self.stats: dict[str, int] = {
@@ -1976,6 +2008,29 @@ class HybridBrain:
                 msg["reasoning_content"] = ""
         return copied
 
+    def _resolve_turn_max_tokens(
+        self,
+        *,
+        mode: str,
+        surface: str,
+        min_max_tokens: int = 0,
+        is_worker: bool = False,
+    ) -> int:
+        if is_worker:
+            chat_cap = int(self.config.chat_max_tokens)
+            return -1 if chat_cap <= 0 else max(4096, chat_cap)
+        if surface == "chat_window":
+            chat_cap = int(self.config.chat_max_tokens)
+            if chat_cap <= 0:
+                return -1
+            base_cap = int(self.config.tutor_max_tokens if mode == "tutor" else self.config.banter_max_tokens)
+            finite_base = base_cap if base_cap > 0 else 0
+            return max(16, int(min_max_tokens), chat_cap, finite_base)
+        base_cap = int(self.config.tutor_max_tokens if mode == "tutor" else self.config.banter_max_tokens)
+        if base_cap <= 0:
+            return -1
+        return max(16, int(min_max_tokens), base_cap)
+
     async def _call_deepseek_full(
         self,
         messages: list[dict[str, Any]],
@@ -1996,13 +2051,15 @@ class HybridBrain:
             if effort_override is not None
             else (self.config.tutor_reasoning_effort if is_tutor else self.config.banter_reasoning_effort)
         )
+        max_tokens: int | None
         if max_tokens_override is not None:
-            max_tokens = max(16, int(max_tokens_override))
+            max_tokens = None if int(max_tokens_override) <= 0 else max(16, int(max_tokens_override))
         else:
-            max_tokens = max(
-                int(min_max_tokens),
-                self.config.tutor_max_tokens if is_tutor else self.config.banter_max_tokens,
-            )
+            base_cap = int(self.config.tutor_max_tokens if is_tutor else self.config.banter_max_tokens)
+            if base_cap <= 0:
+                max_tokens = None
+            else:
+                max_tokens = max(16, int(min_max_tokens), base_cap)
         timeout_s = (
             max(0.05, float(timeout_override_s))
             if timeout_override_s is not None
@@ -2014,8 +2071,9 @@ class HybridBrain:
             "model": self.config.deepseek_model,
             "messages": req_messages,
             "reasoning_effort": effort,
-            "max_tokens": max_tokens,
         }
+        if max_tokens is not None:
+            base_payload["max_tokens"] = max_tokens
         if effort == "none":
             base_payload["temperature"] = self.config.banter_temperature
 
@@ -2032,6 +2090,8 @@ class HybridBrain:
         }
         client = self._get_client()
 
+        self._last_finish_reason = "unknown"
+        self._last_tokens = (0, 0, 0)
         json_modes = (False,) if (has_tools or not allow_json_mode) else (True, False)
         last_finish_reason = "unknown"
         last_reasoning: str | None = None
@@ -2095,16 +2155,27 @@ class HybridBrain:
             if clean_content or tool_calls:
                 self._last_finish_reason = finish_reason
                 self._last_effort_used = effort
+                self._last_tokens = last_tokens
                 return clean_content, tool_calls, reasoning_content, p_tok, c_tok, hit_tok
             if not use_json_mode:
                 break
 
         self._last_finish_reason = last_finish_reason
         self._last_effort_used = effort
+        self._last_tokens = last_tokens
         if last_finish_reason == "length":
             logger.warning("DeepSeek hit token limit (finish_reason=length) with empty visible content.")
             return "", [], last_reasoning, *last_tokens
 
+        logger.warning(
+            "DeepSeek returned empty content (provider=deepseek, model=%s, finish_reason=%s, "
+            "prompt_tokens=%d, completion_tokens=%d, cache_hit_tokens=%d).",
+            self.config.deepseek_model,
+            last_finish_reason,
+            last_tokens[0],
+            last_tokens[1],
+            last_tokens[2],
+        )
         raise ValueError("DeepSeek returned empty content")
 
     async def _call_deepseek(
@@ -2146,7 +2217,7 @@ class HybridBrain:
         messages: list[dict[str, Any]],
         *,
         reasoning_effort: str = "none",
-        max_tokens: int = 1200,
+        max_tokens: int | None = None,
         timeout_s: float = 45.0,
     ) -> dict[str, Any]:
         """Dedicated DeepSeek-only JSON call (tool_choice='none', strictly zero Ollama fallback)."""
@@ -2160,22 +2231,29 @@ class HybridBrain:
         if eff not in ("none", "low", "medium", "high"):
             eff = "none"
         eff_timeout = max(1.0, float(timeout_s))
-        requested_max_tokens = max(64, int(max_tokens))
-        attempt1_max_tokens = (
-            max(_JSON_REASONING_MIN_MAX_TOKENS, requested_max_tokens)
-            if eff != "none"
-            else requested_max_tokens
+        requested_max_tokens: int | None = (
+            None if (max_tokens is None or int(max_tokens) <= 0) else max(64, int(max_tokens))
         )
+        attempt1_max_tokens: int | None
+        if requested_max_tokens is None:
+            attempt1_max_tokens = None
+        else:
+            attempt1_max_tokens = (
+                max(_JSON_REASONING_MIN_MAX_TOKENS, requested_max_tokens)
+                if eff != "none"
+                else requested_max_tokens
+            )
         prepared_messages = _ensure_json_prompt_mention(messages)
 
         payload1: dict[str, Any] = {
             "model": self.config.deepseek_model,
             "messages": prepared_messages,
             "reasoning_effort": eff,
-            "max_tokens": attempt1_max_tokens,
             "tool_choice": "none",
             "response_format": {"type": "json_object"},
         }
+        if attempt1_max_tokens is not None:
+            payload1["max_tokens"] = attempt1_max_tokens
         if eff == "none":
             payload1["temperature"] = self.config.banter_temperature
 
@@ -2242,20 +2320,25 @@ class HybridBrain:
             )
 
         retry_messages = _with_json_only_retry_reminder(prepared_messages)
-        retry_max_tokens = (
-            max(requested_max_tokens, min(4096, max(2048, requested_max_tokens * 2)))
-            if finish_reason1 == "length"
-            else max(1200, requested_max_tokens)
-        )
+        retry_max_tokens: int | None
+        if requested_max_tokens is None:
+            retry_max_tokens = None
+        else:
+            retry_max_tokens = (
+                max(requested_max_tokens, min(4096, max(2048, requested_max_tokens * 2)))
+                if finish_reason1 == "length"
+                else max(1200, requested_max_tokens)
+            )
         payload2: dict[str, Any] = {
             "model": self.config.deepseek_model,
             "messages": retry_messages,
             "reasoning_effort": "none",
-            "max_tokens": retry_max_tokens,
             "temperature": self.config.banter_temperature,
             "tool_choice": "none",
             "response_format": {"type": "json_object"},
         }
+        if retry_max_tokens is not None:
+            payload2["max_tokens"] = retry_max_tokens
         data2 = await self._post_deepseek_with_retry(
             client,
             headers=headers,
@@ -2455,6 +2538,12 @@ class HybridBrain:
         error_kind: str = "",
         error_detail: str = "",
         session_tainted: bool = False,
+        finish_reason: str = "",
+        raw_provider: str = "",
+        raw_model: str = "",
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        cache_hit_tokens: int = 0,
     ) -> BrainResponse:
         self.stats["local_fallbacks"] += 1
         grounded = snark_locked or frustration_active or auto_grounded
@@ -2523,6 +2612,11 @@ class HybridBrain:
         else:
             fallback_bubble = "Brain's unreachable right now (check API key or local Ollama)."
 
+        transport_error = (
+            eff_detail
+            if eff_kind in ("network_error", "timeout", "rate_limited", "server_error")
+            else ""
+        )
         return BrainResponse(
             mood=fallback_mood,
             delay_seconds=0.2,
@@ -2532,9 +2626,16 @@ class HybridBrain:
             provider="local_fallback",
             model=model_label,
             used_vision=False,
+            cache_hit_tokens=max(0, int(cache_hit_tokens or 0)),
+            prompt_tokens=max(0, int(prompt_tokens or 0)),
+            completion_tokens=max(0, int(completion_tokens or 0)),
             session_tainted=bool(session_tainted),
             error=eff_detail,
             error_kind=eff_kind,
+            finish_reason=str(finish_reason or ""),
+            raw_provider=str(raw_provider or ""),
+            raw_model=str(raw_model or ""),
+            transport_error=transport_error,
         )
 
     @staticmethod
@@ -2689,9 +2790,14 @@ class HybridBrain:
         )
         timeout_override_s: float | None = None
         if eff_surface == "chat_window":
-            min_max_tokens = max(min_max_tokens, self.config.chat_max_tokens)
             base_timeout = self.config.tutor_timeout_s if eff_mode == "tutor" else self.config.timeout_s
             timeout_override_s = max(self.config.chat_timeout_s, base_timeout)
+        turn_max_tokens = self._resolve_turn_max_tokens(
+            mode=eff_mode,
+            surface=eff_surface,
+            min_max_tokens=min_max_tokens,
+            is_worker=False,
+        )
         api_key = self._resolve_api_key()
         deepseek_err: Exception | None = None
         if not privacy_active and api_key:
@@ -2703,6 +2809,7 @@ class HybridBrain:
                     min_max_tokens=min_max_tokens,
                     timeout_override_s=timeout_override_s,
                     effort_override=effort_override,
+                    max_tokens_override=turn_max_tokens,
                 )
                 parsed = self._parse_output_with_salvage(
                     raw_text,
@@ -2742,6 +2849,9 @@ class HybridBrain:
                     lookup=eff_lookup,
                     reasoning_effort_used=eff_effort,
                     session_tainted=session_tainted,
+                    finish_reason=self._last_finish_reason,
+                    raw_provider="deepseek",
+                    raw_model=self.config.deepseek_model,
                 )
             except Exception as exc:
                 deepseek_err = exc
@@ -2767,6 +2877,12 @@ class HybridBrain:
                 deepseek_err=deepseek_err,
                 missing_api_key=(not privacy_active and not api_key),
                 session_tainted=session_tainted,
+                finish_reason=self._last_finish_reason if deepseek_err is not None else "",
+                raw_provider="deepseek" if deepseek_err is not None else "",
+                raw_model=self.config.deepseek_model if deepseek_err is not None else "",
+                prompt_tokens=self._last_tokens[0] if deepseek_err is not None else 0,
+                completion_tokens=self._last_tokens[1] if deepseek_err is not None else 0,
+                cache_hit_tokens=self._last_tokens[2] if deepseek_err is not None else 0,
             )
 
         ollama_err: Exception | None = None
@@ -2893,7 +3009,6 @@ class HybridBrain:
         )
         timeout_override_s: float | None = None
         if eff_surface == "chat_window":
-            min_max_tokens = max(min_max_tokens, self.config.chat_max_tokens)
             base_timeout = self.config.tutor_timeout_s if mode == "tutor" else self.config.timeout_s
             timeout_override_s = max(self.config.chat_timeout_s, base_timeout)
         if is_worker:
@@ -2912,6 +3027,8 @@ class HybridBrain:
         total_p_tok = 0
         total_c_tok = 0
         total_hit_tok = 0
+        turn_read_tools: list[str] = []
+        turn_tool_failures: list[str] = []
 
         step0_tool_intent = bool(
             allow_tools
@@ -2954,7 +3071,6 @@ class HybridBrain:
 
         self.stats["tool_loops"] += 1
         eff_tools = openai_tools if (allow_tools and openai_tools) else None
-        worker_max_tokens = max(4096, self.config.chat_max_tokens) if is_worker else None
 
         for step in range(start_step, max_steps + 1):
             budget_exhausted = bool(eff_tools and (step >= max_steps or calls_used >= max_calls))
@@ -2980,14 +3096,21 @@ class HybridBrain:
                 else:
                     step_messages.append({"role": "user", "content": _TOOL_BUDGET_SYNTHESIS_NOTE})
             try:
+                step_min_tokens = max(min_max_tokens, 512 if step > 0 else 0)
+                step_max_tokens = self._resolve_turn_max_tokens(
+                    mode=mode,
+                    surface=eff_surface,
+                    min_max_tokens=step_min_tokens,
+                    is_worker=is_worker,
+                )
                 content, tool_calls, reasoning_content, p_tok, c_tok, hit_tok = await self._call_deepseek_full(
                     step_messages,
                     mode=mode,
                     api_key=api_key,
-                    min_max_tokens=max(min_max_tokens, 512 if step > 0 else 0),
+                    min_max_tokens=step_min_tokens,
                     timeout_override_s=timeout_override_s,
                     effort_override=current_effort,
-                    max_tokens_override=worker_max_tokens,
+                    max_tokens_override=step_max_tokens,
                     tools=step_tools,
                     tool_choice=tool_choice,
                     allow_json_mode=not is_worker,
@@ -3018,6 +3141,12 @@ class HybridBrain:
                         tools_or_vision_blocked=True,
                         deepseek_err=exc,
                         session_tainted=session_tainted,
+                        finish_reason=self._last_finish_reason,
+                        raw_provider="deepseek",
+                        raw_model=self.config.deepseek_model,
+                        prompt_tokens=total_p_tok + self._last_tokens[0],
+                        completion_tokens=total_c_tok + self._last_tokens[1],
+                        cache_hit_tokens=total_hit_tok + self._last_tokens[2],
                     )
                 # Plain interactive step 0 failure with no tools executed -> emergency text-only Ollama
                 ollama_err: Exception | None = None
@@ -3100,7 +3229,25 @@ class HybridBrain:
                         session_tainted=session_tainted,
                         error=f"Worker output parse failure (not network): {self._sanitize_diagnostic_preview(str(pexc), max_len=160)}",
                         error_kind="parse_error",
+                        finish_reason=self._last_finish_reason,
+                        raw_provider="deepseek",
+                        raw_model=self.config.deepseek_model,
+                        turn_tool_failures=tuple(turn_tool_failures),
+                        turn_read_tools=tuple(dict.fromkeys(turn_read_tools)),
                     )
+                if not is_worker:
+                    if self._last_finish_reason == "length" and detect_truncation_misattribution(
+                        parsed["bubble"],
+                        finish_reason="length",
+                        had_rate_limit=False,
+                        had_budget_exhaustion=budget_exhausted,
+                    ):
+                        parsed["bubble"] = f"{parsed['bubble']}\n\n{_TRUNCATED_NOTICE_CHAT}"
+                    if turn_tool_failures:
+                        parsed["bubble"] = append_missing_tool_failure_notice(
+                            parsed["bubble"],
+                            turn_tool_failures,
+                        )
                 if parsed["lookup_blocked"]:
                     self.stats["blocked_lookups"] += 1
                 if parsed["bubble"] and parsed["lookup"] is None:
@@ -3126,6 +3273,11 @@ class HybridBrain:
                     used_dev_tools=used_dev_tools,
                     reasoning_effort_used=current_effort,
                     session_tainted=session_tainted,
+                    finish_reason=self._last_finish_reason,
+                    raw_provider="deepseek",
+                    raw_model=self.config.deepseek_model,
+                    turn_tool_failures=tuple(turn_tool_failures),
+                    turn_read_tools=tuple(dict.fromkeys(turn_read_tools)),
                 )
 
             assistant_msg: dict[str, Any] = {
@@ -3177,6 +3329,16 @@ class HybridBrain:
                 spec_exec = registry.get(tool_name)
                 is_tainted_mutation = bool(session_tainted and spec_exec is not None and spec_exec.mutating)
                 tier = registry.resolve_tier(tool_name, parsed_args)
+                if tier == ToolTier.APPROVAL_REQUIRED and not is_tainted_mutation:
+                    pre_fail = await registry.check_preconditions(tool_name, parsed_args, tool_ctx)
+                    if pre_fail is not None:
+                        calls_used += 1
+                        tools_executed = True
+                        turn_tool_failures.append(f"{tool_name} ({pre_fail.summary or 'precondition failed'})")
+                        tool_msg = {"role": "tool", "tool_call_id": tc_id, "content": pre_fail.output}
+                        messages.append(tool_msg)
+                        step_tool_results.append(tool_msg)
+                        continue
                 if tier == ToolTier.APPROVAL_REQUIRED and scope == "chat" and not is_tainted_mutation:
                     now_mono = self._monotonic_clock()
                     preview = sanitize_arguments_preview(parsed_args)
@@ -3238,6 +3400,12 @@ class HybridBrain:
                     approved=False,
                     scope=scope,  # type: ignore[arg-type]
                 )
+                if result.ok and spec_exec is not None and not spec_exec.mutating:
+                    turn_read_tools.append(tool_name)
+                if not result.ok or result.denied:
+                    turn_tool_failures.append(
+                        f"{tool_name} ({result.summary or ('denied' if result.denied else 'failed')})"
+                    )
                 prov_meta = (
                     str(result.metadata.get("provenance", "")).strip().lower()
                     if isinstance(result.metadata, Mapping)
@@ -3555,6 +3723,11 @@ class HybridBrain:
         self._autonomous_inflight += 1
         self.stats["autonomous_requests"] += 1
         try:
+            quip_max_tokens = (
+                -1
+                if int(self.config.banter_max_tokens) <= 0
+                else min(192, int(self.config.banter_max_tokens))
+            )
             raw_text, p_tok, c_tok, hit_tok = await asyncio.wait_for(
                 self._call_deepseek(
                     messages,
@@ -3562,7 +3735,7 @@ class HybridBrain:
                     api_key=api_key,
                     timeout_override_s=eff_timeout,
                     effort_override="none",
-                    max_tokens_override=min(192, self.config.banter_max_tokens),
+                    max_tokens_override=quip_max_tokens,
                 ),
                 timeout=eff_timeout,
             )
@@ -3638,7 +3811,7 @@ class HybridBrain:
         *,
         context: BrainContext | None = None,
         timeout_s: float = 3.5,
-        max_tokens: int = 180,
+        max_tokens: int | None = None,
     ) -> BrainResponse | None:
         """Low-cost non-action DeepSeek call for episodic digest & morning recall phrasing."""
         ctx = self._sanitize_untrusted_context(context)
@@ -3664,7 +3837,9 @@ class HybridBrain:
                     api_key=api_key,
                     timeout_override_s=eff_timeout,
                     effort_override="none",
-                    max_tokens_override=max_tokens,
+                    max_tokens_override=(
+                        -1 if (max_tokens is None or int(max_tokens) <= 0) else max(16, int(max_tokens))
+                    ),
                 ),
                 timeout=eff_timeout,
             )

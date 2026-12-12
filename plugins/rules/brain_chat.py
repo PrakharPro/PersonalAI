@@ -1609,6 +1609,26 @@ class BrainChatRule:
                             if surface == "chat_window"
                             else "RSI: " + "; ".join(lines[:3])
                         )
+                    if hasattr(self._ctx.memory, "get_activity_log"):
+                        recent_act = await asyncio.to_thread(
+                            self._ctx.memory.get_activity_log,
+                            action_types=("tool_denied", "tool_call"),
+                            since_hours=24,
+                            limit=10,
+                        )
+                        err_entries = [
+                            format_activity_micro_entry(row)
+                            for row in recent_act
+                            if str(row.get("action_type", "")).strip().lower() == "tool_denied"
+                            or " err:" in str(row.get("summary", "")).lower()
+                        ][:3]
+                        if err_entries:
+                            if surface == "chat_window":
+                                msg_text += "\n\nRecent tool failures/denials:\n" + "\n".join(
+                                    f"- {entry}" for entry in err_entries
+                                )
+                            else:
+                                msg_text += " | Errors: " + "; ".join(err_entries[:2])
                 self._emit_reply_intent(
                     text=msg_text,
                     pose="grounded" if snark_locked_now else "chill",
@@ -1628,7 +1648,26 @@ class BrainChatRule:
                         ver = run.get("verification") or {}
                         stat = str(run.get("diff_stat") or "(no diff recorded)").strip()
                         vsum = str(ver.get("summary") or "not verified")
+                        diff_text = ""
+                        deployer = getattr(self._ctx, "rsi_deployer", None)
+                        if (
+                            deployer is not None
+                            and hasattr(deployer, "read_run_diff")
+                            and str(run.get("branch_name") or "").strip()
+                        ):
+                            try:
+                                diff_res = await deployer.read_run_diff(
+                                    rid,
+                                    record_review=True,
+                                    trigger_source="user_chat",
+                                )
+                                stat = str(diff_res.get("diff_stat") or stat).strip()
+                                diff_text = str(diff_res.get("diff") or "").strip()
+                            except Exception:
+                                diff_text = ""
                         body = f"RSI #{rid} ({run['slug']}, {run['status']}) — {run['title']}\nVerification: {vsum}\n{stat}"
+                        if diff_text and surface == "chat_window":
+                            body += f"\n```diff\n{diff_text}\n```"
                         if surface != "chat_window" and len(body) > 220:
                             body = body[:217].rstrip() + "..."
                         msg_text = body
@@ -2965,7 +3004,39 @@ class BrainChatRule:
                             ctx.memory.get_activity_log,
                             limit=5,
                         )
-                        recent_self_log = tuple(format_activity_micro_entry(r) for r in micro_rows)
+                        err_candidates = await asyncio.to_thread(
+                            ctx.memory.get_activity_log,
+                            action_types=("tool_denied", "tool_call"),
+                            since_hours=24,
+                            limit=15,
+                        )
+                        merged_by_id: dict[int, Mapping[str, Any]] = {}
+                        ordered_rows: list[Mapping[str, Any]] = []
+                        for row in micro_rows:
+                            rid_val = row.get("id")
+                            if rid_val is not None:
+                                merged_by_id[int(rid_val)] = row
+                            ordered_rows.append(row)
+                        err_added = 0
+                        for row in err_candidates:
+                            act_name = str(row.get("action_type", "")).strip().lower()
+                            sum_low = str(row.get("summary", "")).lower()
+                            if act_name != "tool_denied" and " err:" not in sum_low:
+                                continue
+                            rid_val = row.get("id")
+                            if rid_val is not None and int(rid_val) in merged_by_id:
+                                continue
+                            if rid_val is not None:
+                                merged_by_id[int(rid_val)] = row
+                            ordered_rows.append(row)
+                            err_added += 1
+                            if err_added >= 3:
+                                break
+                        ordered_rows.sort(
+                            key=lambda r: (str(r.get("created_at", "")), int(r.get("id", 0) or 0)),
+                            reverse=True,
+                        )
+                        recent_self_log = tuple(format_activity_micro_entry(r) for r in ordered_rows[:8])
                 except Exception:
                     logger.warning("On-demand memory retrieval failed", exc_info=True)
 

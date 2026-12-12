@@ -78,6 +78,7 @@ ACTIVITY_ACTION_TYPES: tuple[str, ...] = (
     "background_job_completed",
     "rsi_proposed",
     "rsi_ready_to_merge",
+    "rsi_diff_reviewed",
     "rsi_build_failed",
     "rsi_merged",
     "rsi_rejected",
@@ -1104,7 +1105,7 @@ class MemoryStore:
                         'snark_lock', 'privacy_mode', 'autonomous_quip',
                         'work_state_calibrated',
                         'tool_call', 'tool_denied', 'background_job_completed',
-                        'rsi_proposed', 'rsi_ready_to_merge', 'rsi_build_failed',
+                        'rsi_proposed', 'rsi_ready_to_merge', 'rsi_diff_reviewed', 'rsi_build_failed',
                         'rsi_merged', 'rsi_rejected', 'rsi_rollback'
                     )),
                     summary        TEXT NOT NULL,
@@ -1391,9 +1392,15 @@ class MemoryStore:
                         or "background_job_completed" not in act_sql
                         or "rsi_rollback" not in act_sql
                         or "rsi_ready_to_merge" not in act_sql
+                        or "rsi_diff_reviewed" not in act_sql
                         or "'worker'" not in act_sql
                         or "'rsi'" not in act_sql
                     ):
+                        old_act_cols = {
+                            str(r["name"])
+                            for r in conn.execute("PRAGMA table_info(assistant_activity_log)").fetchall()
+                        }
+                        has_source_trust = "source_trust" in old_act_cols
                         conn.execute("DROP TABLE IF EXISTS assistant_activity_log_new")
                         conn.execute(
                             """
@@ -1409,26 +1416,38 @@ class MemoryStore:
                                     'snark_lock', 'privacy_mode', 'autonomous_quip',
                                     'work_state_calibrated',
                                     'tool_call', 'tool_denied', 'background_job_completed',
-                                    'rsi_proposed', 'rsi_ready_to_merge', 'rsi_build_failed',
+                                    'rsi_proposed', 'rsi_ready_to_merge', 'rsi_diff_reviewed', 'rsi_build_failed',
                                     'rsi_merged', 'rsi_rejected', 'rsi_rollback'
                                 )),
                                 summary        TEXT NOT NULL,
                                 target_ids     TEXT NULL,
                                 trigger_source TEXT NOT NULL CHECK (trigger_source IN (
                                     'user_chat', 'study_copilot', 'proactive_rule', 'system', 'worker', 'rsi'
-                                ))
+                                )),
+                                source_trust   TEXT NOT NULL DEFAULT 'system_observed'
                             )
                             """
                         )
-                        conn.execute(
-                            """
-                            INSERT INTO assistant_activity_log_new (
-                                id, created_at, action_type, summary, target_ids, trigger_source
+                        if has_source_trust:
+                            conn.execute(
+                                """
+                                INSERT INTO assistant_activity_log_new (
+                                    id, created_at, action_type, summary, target_ids, trigger_source, source_trust
+                                )
+                                SELECT id, created_at, action_type, summary, target_ids, trigger_source, source_trust
+                                FROM assistant_activity_log
+                                """
                             )
-                            SELECT id, created_at, action_type, summary, target_ids, trigger_source
-                            FROM assistant_activity_log
-                            """
-                        )
+                        else:
+                            conn.execute(
+                                """
+                                INSERT INTO assistant_activity_log_new (
+                                    id, created_at, action_type, summary, target_ids, trigger_source
+                                )
+                                SELECT id, created_at, action_type, summary, target_ids, trigger_source
+                                FROM assistant_activity_log
+                                """
+                            )
                         conn.execute("DROP TABLE assistant_activity_log")
                         conn.execute("ALTER TABLE assistant_activity_log_new RENAME TO assistant_activity_log")
                         conn.execute(
@@ -3263,6 +3282,40 @@ class MemoryStore:
             conn = self._require_conn()
             row = conn.execute("SELECT * FROM rsi_runs WHERE id = ?", (int(run_id),)).fetchone()
         return self._row_to_rsi_run_dict(row) if row is not None else None
+
+    def has_rsi_diff_reviewed(self, run_id: int) -> bool:
+        """Return True if assistant_activity_log records a diff review keyed to `run_id`."""
+        rid = int(run_id)
+        if rid <= 0:
+            return False
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(
+                """
+                SELECT target_ids
+                FROM assistant_activity_log
+                WHERE action_type = 'rsi_diff_reviewed'
+                ORDER BY created_at DESC, id DESC
+                """
+            ).fetchall()
+        for row in rows:
+            raw_targets = row["target_ids"]
+            if not raw_targets:
+                continue
+            try:
+                parsed = json.loads(str(raw_targets))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if isinstance(parsed, list):
+                for item in parsed:
+                    if isinstance(item, bool):
+                        continue
+                    try:
+                        if int(item) == rid:
+                            return True
+                    except (TypeError, ValueError):
+                        continue
+        return False
 
     def list_rsi_runs(
         self,
