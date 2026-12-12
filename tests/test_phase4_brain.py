@@ -498,6 +498,9 @@ async def test_ollama_fallback_privacy_mode_and_double_failure(
             "api_key_env": "TEST_DF_PHASE4_FB_KEY",
             "ollama_keep_alive": "2m",
             "ollama_model": "phi4-mini",
+            "allow_local_in_privacy_mode": True,
+            "deepseek_retry_429_attempts": 0,
+            "local_fallback_policy": "always",
         },
         transport=httpx.MockTransport(_fallback_handler),
     )
@@ -1448,6 +1451,7 @@ async def test_natural_language_forget_supersede_and_state_actions(
     bus, state, memory, brain, brain_chat, recorder, intents, unsubs = _make_brain_chat_harness(
         tmp_path, handler=_handler, monkeypatch=monkeypatch
     )
+    brain.config.allow_local_in_privacy_mode = True
     unsubs.extend(await _start_harness(bus, state, brain_chat, recorder, memory, brain, tmp_path))
 
     try:

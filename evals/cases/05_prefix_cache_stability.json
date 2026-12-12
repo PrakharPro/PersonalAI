@@ -1,0 +1,25 @@
+{
+  "suite": "prefix_cache_stability",
+  "cases": [
+    {
+      "id": "pfx_01_static_system_prompt_byte_identical",
+      "kind": "system_prompt_identical",
+      "description": "messages[0] STATIC_SYSTEM_PROMPT is byte-identical across changing turns."
+    },
+    {
+      "id": "pfx_02_sorted_tools_byte_identical",
+      "kind": "tools_prefix_identical",
+      "description": "Tool definitions serialize deterministically byte-for-byte across calls."
+    },
+    {
+      "id": "pfx_03_dynamic_context_in_user_tail_only",
+      "kind": "dynamic_tail_only",
+      "description": "Dynamic state and active_workspace appear only in the user message tail."
+    },
+    {
+      "id": "pfx_04_reasoning_content_stripped_from_history",
+      "kind": "reasoning_stripped",
+      "description": "reasoning_content is not leaked into subsequent turns or chat_turns."
+    }
+  ]
+}

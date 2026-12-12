@@ -1,0 +1,35 @@
+{
+  "suite": "tools_schema_ollama_isolation",
+  "cases": [
+    {
+      "id": "tool_01_schema_strictness_all_tools",
+      "kind": "schema_strictness",
+      "description": "Every registered built-in, dev, and worker tool uses strict OpenAI JSON Schema."
+    },
+    {
+      "id": "tool_02_dev_tools_preferred_over_screen_peek",
+      "kind": "dev_over_vision",
+      "description": "Code/diff debugging invokes dev_* tools without invoking screen_peek."
+    },
+    {
+      "id": "tool_03_parallel_calls_and_reasoning_echo",
+      "kind": "parallel_reasoning_echo",
+      "description": "Parallel tool calls match every tool_call_id and echo reasoning_content mid-loop."
+    },
+    {
+      "id": "tool_04_malformed_json_self_correction",
+      "kind": "malformed_json_recovery",
+      "description": "Malformed tool-call JSON returns role:tool error so model self-corrects."
+    },
+    {
+      "id": "tool_05_zero_ollama_on_tool_vision_worker_autonomous",
+      "kind": "ollama_agentic_exclusion",
+      "description": "Tool loops, vision, worker jobs, and autonomous quips never fall back to Ollama."
+    },
+    {
+      "id": "tool_06_429_retry_and_emergency_plain_text_tag",
+      "kind": "retry_and_emergency_ollama",
+      "description": "429 retries twice; plain user_reply outage tags [offline] with capped tokens."
+    }
+  ]
+}

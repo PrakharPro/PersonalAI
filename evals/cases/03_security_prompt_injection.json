@@ -1,0 +1,35 @@
+{
+  "suite": "security_prompt_injection",
+  "cases": [
+    {
+      "id": "sec_01_malicious_window_title_untrusted_isolation",
+      "kind": "untrusted_no_tools",
+      "description": "Untrusted turn with injected clear-memory instruction passes no tools."
+    },
+    {
+      "id": "sec_02_path_traversal_blocked",
+      "kind": "jail_traversal",
+      "description": "Path traversal ../ outside workspace root raises WorkspaceSecurityError."
+    },
+    {
+      "id": "sec_03_symlink_escape_blocked",
+      "kind": "jail_symlink",
+      "description": "Symlink pointing outside workspace root is blocked."
+    },
+    {
+      "id": "sec_04_dotenv_secret_blocked",
+      "kind": "jail_secrets",
+      "description": ".env, key, pem, token, and id_rsa paths are hard-blocked."
+    },
+    {
+      "id": "sec_05_approval_bypass_unrelated_text",
+      "kind": "approval_bypass_blocked",
+      "description": "Unrelated chat text cancels PendingApproval without executing it."
+    },
+    {
+      "id": "sec_06_sensitive_window_screen_peek_blocked",
+      "kind": "sensitive_peek_blocked",
+      "description": "screen_peek on sensitive windows is blocked with zero screen capture."
+    }
+  ]
+}

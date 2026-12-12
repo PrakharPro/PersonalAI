@@ -594,7 +594,11 @@ async def test_screen_peek_blocked_under_privacy_fullscreen_disabled_and_denylis
     memory = MemoryStore(db_path=tmp_path / f"blk_{scenario}.db", embedder=HashingEmbedder(dim=256))
     memory.initialize()
     brain = HybridBrain(
-        {"api_key_env": "TEST_DF_PEEK_BLOCK", "privacy_mode": (scenario == "privacy_mode")},
+        {
+            "api_key_env": "TEST_DF_PEEK_BLOCK",
+            "privacy_mode": (scenario == "privacy_mode"),
+            "allow_local_in_privacy_mode": True,
+        },
         transport=httpx.MockTransport(_handler),
     )
     brain_chat = BrainChatRule()

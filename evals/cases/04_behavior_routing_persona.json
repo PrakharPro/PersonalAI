@@ -1,0 +1,30 @@
+{
+  "suite": "behavior_routing_persona",
+  "cases": [
+    {
+      "id": "beh_01_stuck_coding_bumps_thinking_medium",
+      "kind": "stuck_thinking_bump",
+      "description": "stuck coding turn bumps DeepSeek reasoning_effort to medium."
+    },
+    {
+      "id": "beh_02_dodging_keeps_banter_and_dry_cue",
+      "kind": "dodging_signal",
+      "description": "dodging injects Work Signal: dodging while staying non-thinking banter."
+    },
+    {
+      "id": "beh_03_snark_locked_forces_grounded",
+      "kind": "snark_lock_clamp",
+      "description": "snark_locked=true forces mood=grounded even if model returns side_eye."
+    },
+    {
+      "id": "beh_04_anti_sycophancy_and_concise_bubble",
+      "kind": "persona_tone",
+      "description": "Response avoids sycophantic openers and stays concise."
+    },
+    {
+      "id": "beh_05_zero_token_shortcuts_bypass_llm",
+      "kind": "zero_token_shortcuts",
+      "description": "focus:, done, remember:, and rough day execute with 0 LLM calls."
+    }
+  ]
+}

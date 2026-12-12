@@ -58,6 +58,8 @@ async def run_backend(
     overlay_cfg = cfg.get("overlay", {})
     memory_cfg = cfg.get("memory", {})
     brain_cfg = cfg.get("brain", {})
+    agent_cfg = cfg.get("agent", {})
+    worker_cfg = cfg.get("worker", {})
     vision_cfg = cfg.get("vision", {})
 
     level_name = log_level_override or str(app_cfg.get("log_level", "INFO"))
@@ -132,8 +134,42 @@ async def run_backend(
         from core.brain import HybridBrain, load_dotenv
 
         load_dotenv(PROJECT_ROOT / ".env")
-        brain = HybridBrain(brain_cfg)
+        brain = HybridBrain(brain_cfg, agent_config=agent_cfg)
         state.set_privacy_mode(brain.privacy_mode)
+
+    from core.tools.builtins import register_builtin_tools
+    from core.tools.dev_runner import register_dev_runner_tools
+    from core.tools.dev_tools import register_dev_tools
+    from core.tools.mcp_client import MCPClientManager, parse_mcp_servers
+    from core.tools.registry import ToolRegistry
+    from core.tools.workspace import WorkspaceManager
+    from core.worker import BackgroundWorker, register_worker_tools
+
+    workspace_manager = WorkspaceManager.from_global_config(cfg, project_root=PROJECT_ROOT)
+    tool_registry = ToolRegistry()
+    register_builtin_tools(tool_registry)
+    register_dev_tools(tool_registry)
+    register_dev_runner_tools(tool_registry, cfg)
+    register_worker_tools(tool_registry)
+    mcp_manager = MCPClientManager(
+        parse_mcp_servers(cfg),
+        cache_path=PROJECT_ROOT / "data" / "mcp_tool_cache.json",
+    )
+    cached_mcp_count = mcp_manager.load_cached_tools(tool_registry)
+    if cached_mcp_count:
+        logger.info("Loaded %d cached MCP tool(s) with 0 active subprocesses", cached_mcp_count)
+
+    worker: BackgroundWorker | None = None
+    if memory_store is not None:
+        worker = BackgroundWorker(
+            memory=memory_store,
+            brain=brain,
+            registry=tool_registry,
+            bus=bus,
+            state=state,
+            workspace_manager=workspace_manager,
+            config=worker_cfg,
+        )
 
     gate.attach_intelligence(brain=brain, memory=memory_store)
 
@@ -147,6 +183,10 @@ async def run_backend(
         dialogue=dialogue,
         memory=memory_store,
         brain=brain,
+        tools=tool_registry,
+        mcp_manager=mcp_manager,
+        workspace_manager=workspace_manager,
+        worker=worker,
     )
 
     overlay_proc: subprocess.Popen[bytes] | None = None
@@ -169,6 +209,14 @@ async def run_backend(
         await gate.start()
         started = await loader.start_all()
         logger.info("Loaded plugins: %s", ", ".join(started) if started else "(none)")
+        if worker is not None:
+            await worker.start()
+            bus.subscribe(
+                "state.privacy_mode.set",
+                lambda ev: worker.wake() if not bool(ev.payload.get("enabled", False)) else None,
+                priority=Priority.LOW,
+                name="main.worker_privacy_wake",
+            )
 
         auto_launch = bool(app_cfg.get("auto_launch_overlay", True))
         if auto_launch and not no_overlay:
@@ -199,10 +247,13 @@ async def run_backend(
         signal.signal(signal.SIGTERM, previous_sigterm)
 
         await bus.publish(Event(topic="system.stopping", source="main", priority=Priority.HIGH))
+        if worker is not None:
+            await worker.stop()
         await loader.stop_all()
         await gate.stop()
         state.detach()
         await bus.shutdown(timeout=2.0)
+        await mcp_manager.close()
         if brain is not None:
             await brain.close()
         if memory_store is not None:

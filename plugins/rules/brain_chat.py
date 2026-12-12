@@ -15,6 +15,8 @@ from core.gate import ReactionIntent
 from core.loader import PluginContext, rule
 from core.memory import DEFAULT_CHAT_TURNS_MAX_ROWS, format_activity_micro_entry
 from core.state import CompanionState
+from core.tools.approval import DEFAULT_APPROVAL_TTL_S, PendingApproval, classify_approval_reply
+from core.tools.registry import ToolContext
 from core.vision import DEFAULT_PEEK_DENYLIST, capture_screen_on_demand, check_sensitive_window
 
 logger = logging.getLogger(__name__)
@@ -105,6 +107,41 @@ _PEEK_ON_EXACT = frozenset(
     }
 )
 _REMEMBER_PREFIXES: tuple[str, ...] = ("remember:", "remember that ")
+_REFRESH_MCP_EXACT = frozenset({"refresh mcp tools", "/mcp refresh", "mcp refresh"})
+_WORKSPACES_LIST_EXACT = frozenset({"workspaces", "/workspaces"})
+_WORKSPACE_SET_PREFIXES: tuple[str, ...] = ("workspace ", "/workspace ")
+_JOBS_LIST_EXACT = frozenset({"jobs", "/jobs"})
+_SHOW_JOB_RE = re.compile(r"^(?:show\s+job|/job)\s+#?(\d+)$", flags=re.IGNORECASE)
+_RUN_JOB_NOW_RE = re.compile(r"^run\s+job\s+#?(\d+)\s+now$", flags=re.IGNORECASE)
+_CODING_PROCESS_HINTS: tuple[str, ...] = (
+    "code.exe",
+    "cursor.exe",
+    "pycharm64.exe",
+    "devenv.exe",
+    "godot",
+    "windowsterminal.exe",
+    "wt.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "cmd.exe",
+    "antigravity",
+    "idea64.exe",
+    "webstorm64.exe",
+)
+_CODING_TEXT_KEYWORDS: tuple[str, ...] = (
+    "bug",
+    "error",
+    "traceback",
+    "stack",
+    "test",
+    "fail",
+    "crash",
+    "diff",
+    "git",
+    "code",
+    "fix",
+    "debug",
+)
 
 _MGMT_WORD_RE = re.compile(
     r"\b(?:"
@@ -484,6 +521,60 @@ def classify_quick_reply(
             clean_text=raw,
         )
 
+    if low_norm in _REFRESH_MCP_EXACT:
+        return QuickReplyClassification(
+            kind="refresh_mcp",
+            mode="banter",
+            needs_vision=False,
+            clean_text=raw,
+        )
+
+    if low_norm in _WORKSPACES_LIST_EXACT:
+        return QuickReplyClassification(
+            kind="workspaces_list",
+            mode="banter",
+            needs_vision=False,
+            clean_text=raw,
+        )
+
+    if low_norm in _JOBS_LIST_EXACT:
+        return QuickReplyClassification(
+            kind="jobs_list",
+            mode="banter",
+            needs_vision=False,
+            clean_text=raw,
+        )
+
+    show_job_m = _SHOW_JOB_RE.fullmatch(low_norm)
+    if show_job_m:
+        return QuickReplyClassification(
+            kind="job_show",
+            mode="banter",
+            needs_vision=False,
+            clean_text=raw,
+            argument=show_job_m.group(1),
+        )
+
+    run_job_m = _RUN_JOB_NOW_RE.fullmatch(low_norm)
+    if run_job_m:
+        return QuickReplyClassification(
+            kind="job_run_now",
+            mode="banter",
+            needs_vision=False,
+            clean_text=raw,
+            argument=run_job_m.group(1),
+        )
+
+    matched_ws, ws_alias = _strip_ci_prefix(raw, _WORKSPACE_SET_PREFIXES)
+    if matched_ws:
+        return QuickReplyClassification(
+            kind="workspace_set",
+            mode="banter",
+            needs_vision=False,
+            clean_text=raw,
+            argument=ws_alias,
+        )
+
     matched_remember, memory_fact = _strip_ci_prefix(raw, _REMEMBER_PREFIXES)
     if matched_remember:
         return QuickReplyClassification(
@@ -547,10 +638,12 @@ class BrainChatRule:
         *,
         now_dt_provider: Callable[[], datetime] = datetime.now,
         wall_clock: Callable[[], float] = time.time,
+        clock: Callable[[], float] = time.monotonic,
         state_persist_debounce_s: float = 0.05,
     ) -> None:
         self._now_dt_provider = now_dt_provider
         self._wall_clock = wall_clock
+        self._clock = clock
         self._state_persist_debounce_s = max(0.0, float(state_persist_debounce_s))
         self._ctx: PluginContext | None = None
         self._generation: int = 0
@@ -855,6 +948,8 @@ class BrainChatRule:
             enabled = bool(event.payload.get("enabled", False))
             if self._ctx.brain is not None:
                 self._ctx.brain.set_privacy_mode(enabled)
+            if not enabled and getattr(self._ctx, "worker", None) is not None:
+                self._ctx.worker.wake()
             self._schedule_runtime_state_persist()
             return
 
@@ -938,7 +1033,195 @@ class BrainChatRule:
 
         snark_locked_now = bool(state.snark_locked or state.frustration_active) if state is not None else False
 
+        if is_trusted_user and event.topic == "user.quick_reply" and state is not None:
+            pending = getattr(state, "pending_approval", None)
+            if pending is not None:
+                now_mono = self._clock()
+                decision = classify_approval_reply(text)
+                if pending.is_expired(now_mono):
+                    state.clear_pending_approval()
+                    await self._log_activity(
+                        self._ctx.memory,
+                        "tool_denied",
+                        f"{pending.tool_name} denied: approval expired",
+                        trigger_source="user_chat",
+                    )
+                    if decision == "approve":
+                        self._emit_reply_intent(
+                            text=f"Approval for `{pending.tool_name}` expired—ask again if you still want me to run it.",
+                            pose="grounded" if snark_locked_now else "chill",
+                            surface=surface,
+                        )
+                        return
+                elif decision == "approve":
+                    state.clear_pending_approval()
+                    if self._ctx.brain is not None and self._ctx.tools is not None:
+                        self._generation += 1
+                        gen = self._generation
+                        prev_task = self._active_task
+                        if prev_task is not None and not prev_task.done():
+                            prev_task.cancel()
+                        task = asyncio.create_task(
+                            self._run_approved_tool_turn(
+                                gen=gen,
+                                pending=pending,
+                                surface=surface,
+                            ),
+                            name=f"brain_chat:approve:{gen}",
+                        )
+                        self._active_task = task
+                        return
+                elif decision == "deny":
+                    state.clear_pending_approval()
+                    await self._log_activity(
+                        self._ctx.memory,
+                        "tool_denied",
+                        f"{pending.tool_name} denied by user",
+                        trigger_source="user_chat",
+                    )
+                    self._emit_reply_intent(
+                        text=f"Cancelled `{pending.tool_name}`.",
+                        pose="grounded" if snark_locked_now else "chill",
+                        surface=surface,
+                    )
+                    return
+                else:
+                    state.clear_pending_approval()
+                    await self._log_activity(
+                        self._ctx.memory,
+                        "tool_denied",
+                        f"{pending.tool_name} denied (unrelated reply)",
+                        trigger_source="user_chat",
+                    )
+
         if is_trusted_user:
+            if classified.kind == "jobs_list":
+                if self._ctx.memory is None or not hasattr(self._ctx.memory, "list_jobs"):
+                    msg_text = "Background job queue is unavailable."
+                else:
+                    jobs = await asyncio.to_thread(self._ctx.memory.list_jobs, limit=8)
+                    if not jobs:
+                        msg_text = "No background jobs queued or completed yet."
+                    else:
+                        lines = [
+                            f"#{j['id']} {j['job_type']} [{j['status']}/{j['priority']}]"
+                            + (f" — {j['result_summary']}" if j.get("result_summary") else "")
+                            for j in jobs
+                        ]
+                        msg_text = "Jobs:\n" + "\n".join(lines) if surface == "chat_window" else "Jobs: " + "; ".join(lines[:4])
+                self._emit_reply_intent(
+                    text=msg_text,
+                    pose="grounded" if snark_locked_now else "chill",
+                    surface=surface,
+                )
+                return
+
+            if classified.kind == "job_show":
+                jid = int(classified.argument)
+                if self._ctx.memory is None or not hasattr(self._ctx.memory, "get_job"):
+                    msg_text = "Background job queue is unavailable."
+                else:
+                    job = await asyncio.to_thread(self._ctx.memory.get_job, jid)
+                    if job is None:
+                        msg_text = f"No job found with id #{jid}."
+                    else:
+                        body = job.get("result_markdown") or job.get("result_summary") or job.get("error") or "(pending)"
+                        if surface != "chat_window" and len(body) > 180:
+                            body = body[:177].rstrip() + "..."
+                        msg_text = f"Job #{jid} ({job['job_type']}, {job['status']}):\n{body}"
+                self._emit_reply_intent(
+                    text=msg_text,
+                    pose="grounded" if snark_locked_now else "chill",
+                    surface=surface,
+                )
+                return
+
+            if classified.kind == "job_run_now":
+                jid = int(classified.argument)
+                if self._ctx.memory is None or not hasattr(self._ctx.memory, "promote_job_now"):
+                    msg_text = "Background job queue is unavailable."
+                else:
+                    promoted = await asyncio.to_thread(self._ctx.memory.promote_job_now, jid)
+                    if promoted:
+                        worker_obj = getattr(self._ctx, "worker", None)
+                        if worker_obj is not None and hasattr(worker_obj, "wake"):
+                            worker_obj.wake()
+                        msg_text = f"Promoted job #{jid} to run now."
+                    else:
+                        msg_text = f"Job #{jid} is not queued (cannot promote)."
+                self._emit_reply_intent(
+                    text=msg_text,
+                    pose="grounded" if snark_locked_now else "copilot",
+                    surface=surface,
+                )
+                return
+
+            if classified.kind == "workspaces_list":
+                ws_mgr = getattr(self._ctx, "workspace_manager", None)
+                if ws_mgr is None:
+                    msg_text = "No workspaces configured."
+                else:
+                    all_ws = ws_mgr.list_workspaces()
+                    active_alias, amb_err = ws_mgr.resolve_active_workspace(state)
+                    entries = [f"{a} -> {p}" for a, p in all_ws.items()]
+                    active_label = active_alias or (f"ambiguous ({amb_err})" if amb_err else ws_mgr.default_workspace)
+                    msg_text = f"Workspaces: {'; '.join(entries)} (active: {active_label})."
+                self._emit_reply_intent(
+                    text=msg_text,
+                    pose="grounded" if snark_locked_now else "chill",
+                    surface=surface,
+                )
+                return
+
+            if classified.kind == "workspace_set":
+                ws_mgr = getattr(self._ctx, "workspace_manager", None)
+                alias_arg = classified.argument.strip().lower()
+                if ws_mgr is None:
+                    msg_text = "No workspaces configured."
+                elif not alias_arg:
+                    msg_text = "Specify a workspace alias after 'workspace '."
+                else:
+                    known = ws_mgr.list_workspaces()
+                    if alias_arg not in known:
+                        msg_text = f"Unknown workspace '{alias_arg}'. Available: {', '.join(sorted(known.keys()))}."
+                    else:
+                        if state is not None:
+                            state.active_workspace_override = alias_arg
+                        msg_text = f"Active workspace set to '{alias_arg}'."
+                self._emit_reply_intent(
+                    text=msg_text,
+                    pose="grounded" if snark_locked_now else "copilot",
+                    surface=surface,
+                )
+                return
+
+            if classified.kind == "refresh_mcp":
+                if self._ctx.mcp_manager is None or self._ctx.tools is None:
+                    self._emit_reply_intent(
+                        text="No MCP servers configured.",
+                        pose="grounded" if snark_locked_now else "chill",
+                        surface=surface,
+                    )
+                    return
+                try:
+                    counts = await self._ctx.mcp_manager.refresh_tools(self._ctx.tools)
+                    total_tools = sum(counts.values())
+                    srv_count = len(counts)
+                    msg_text = (
+                        f"Refreshed {total_tools} MCP tool(s) from {srv_count} server(s)."
+                        if srv_count
+                        else "No enabled MCP servers to refresh."
+                    )
+                except Exception as exc:
+                    logger.warning("MCP tool refresh failed: %s", exc)
+                    msg_text = f"MCP refresh failed: {type(exc).__name__}."
+                self._emit_reply_intent(
+                    text=msg_text,
+                    pose="grounded" if snark_locked_now else "chill",
+                    surface=surface,
+                )
+                return
+
             if classified.kind == "unlock_snark":
                 if state is not None:
                     state.set_snark_lock(False, reason="user_quick_reply")
@@ -1171,11 +1454,11 @@ class BrainChatRule:
                 await self._log_activity(
                     self._ctx.memory,
                     "privacy_mode",
-                    "Enabled privacy mode (local Ollama only)",
+                    "Enabled privacy mode (cloud paused)",
                     trigger_source="user_chat",
                 )
                 self._emit_reply_intent(
-                    text="Privacy mode on (local Ollama only).",
+                    text="Privacy mode on (cloud paused; local shortcuts active).",
                     pose="grounded" if snark_locked_now else "chill",
                     surface=surface,
                 )
@@ -1671,6 +1954,299 @@ class BrainChatRule:
 
         return ("unsupported lookup type",)
 
+    def _build_tool_context(self, ctx: PluginContext) -> ToolContext:
+        return ToolContext(
+            bus=ctx.bus,
+            state=self._state(),
+            memory=ctx.memory,
+            brain=ctx.brain,
+            config=ctx.config,
+            global_config=ctx.global_config,
+            workspace_manager=getattr(ctx, "workspace_manager", None),
+            worker=getattr(ctx, "worker", None),
+            mcp_manager=getattr(ctx, "mcp_manager", None),
+            trigger_source="user_chat",
+            allow_screen_peek=self._allow_assistant_peek,
+            peek_denylist=self._peek_denylist,
+            on_memory_mutated=self.invalidate_core_memories_cache,
+        )
+
+    def _build_brain_context_snapshot(
+        self,
+        *,
+        ctx: PluginContext,
+        state: CompanionState | None,
+        privacy_active: bool,
+        allow_actions: bool = True,
+        trusted_user_turn: bool = True,
+        screen_peek_allowed: bool = False,
+        surface: str = "bubble",
+    ) -> BrainContext:
+        cur_win = state.current_window if state is not None else None
+        late_night = bool(state.has_fact("late_night.pose_applied") or state.mood == "sleepy") if state is not None else False
+        active_contract = state.active_contract if state is not None else None
+        work_signal = state.format_work_signal() if state is not None else ""
+        return BrainContext(
+            local_time_str=self._now_dt_provider().strftime("%Y-%m-%d %H:%M (%A)"),
+            active_window_process=cur_win.process if cur_win is not None else "",
+            active_window_title=cur_win.title if cur_win is not None else "",
+            contract_goal=active_contract.goal if active_contract is not None else None,
+            snark_locked=bool(state.snark_locked) if state is not None else False,
+            frustration_active=bool(state.frustration_active) if state is not None else False,
+            late_night=late_night,
+            privacy_mode=privacy_active,
+            contract_keywords=active_contract.target_keywords if active_contract is not None else (),
+            actions_allowed=allow_actions,
+            lookup_allowed=trusted_user_turn,
+            screen_peek_allowed=screen_peek_allowed,
+            work_signal=work_signal,
+            surface=surface,
+        )
+
+    async def _finalize_brain_response(
+        self,
+        *,
+        gen: int,
+        ctx: PluginContext,
+        brain: Any,
+        resp: BrainResponse,
+        clean_text: str,
+        mode: str,
+        needs_vision: bool,
+        provenance: str,
+        allow_actions: bool,
+        trusted_user_turn: bool,
+        is_mgmt_turn: bool,
+        is_activity_turn: bool,
+        eff_surface: str,
+    ) -> None:
+        if gen != self._generation or self._ctx is None:
+            return
+        state_after = self._state()
+        if state_after is not None and state_after.fullscreen_active and eff_surface != "chat_window":
+            return
+
+        if getattr(resp, "pending_approval", None) is not None and state_after is not None:
+            pending = resp.pending_approval
+            now_mono = self._clock()
+            pending.created_ts = now_mono
+            pending.expires_at = now_mono + DEFAULT_APPROVAL_TTL_S
+            pending.needs_vision = needs_vision
+            pending.allow_actions = allow_actions
+            pending.provenance = provenance
+            state_after.set_pending_approval(pending)
+            locked_now = bool(state_after.snark_locked or state_after.frustration_active)
+            self._emit_reply_intent(
+                text=resp.bubble,
+                pose="grounded" if locked_now else resp.mood,
+                delay_seconds=resp.delay_seconds,
+                mood="grounded" if locked_now else resp.mood,
+                surface=eff_surface,
+                provider=resp.provider,
+                model=resp.model,
+                used_vision=resp.used_vision,
+            )
+            return
+
+        final_bubble = resp.bubble
+        added_keys: set[tuple[str, str]] = set()
+
+        if not allow_actions or provenance != "user_explicit":
+            if resp.actions or resp.action_parse_errors:
+                logger.warning(
+                    "Blocked %d action(s) from non-user/untrusted origin (provenance=%s)",
+                    len(resp.actions) + len(resp.action_parse_errors),
+                    provenance,
+                )
+        else:
+            report = await self._execute_actions(
+                ctx=ctx,
+                state=state_after,
+                actions=resp.actions,
+                parse_errors=resp.action_parse_errors,
+            )
+            added_keys = report.added_keys
+            unique_errors = list(dict.fromkeys(err for err in report.errors if err))
+            if unique_errors:
+                err_text = " ".join(unique_errors)
+                if report.succeeded_count == 0:
+                    final_bubble = err_text
+                else:
+                    final_bubble = f"{resp.bubble} (Note: {err_text})"
+                brain.replace_last_assistant_reply(final_bubble)
+            elif (
+                (is_mgmt_turn or is_activity_turn)
+                and report.attempted == 0
+                and getattr(resp, "tool_calls_executed", 0) == 0
+                and resp.memory_candidate is None
+                and _claims_unbacked_mutation(resp.bubble)
+            ):
+                final_bubble = "No changes were applied—no valid update action was emitted."
+                brain.replace_last_assistant_reply(final_bubble)
+
+        if (
+            resp.memory_candidate is not None
+            and ctx.memory is not None
+            and allow_actions
+            and provenance == "user_explicit"
+        ):
+            cand_cat = str(resp.memory_candidate["category"]).strip().lower()
+            cand_content = str(resp.memory_candidate["content"]).strip()
+            if (cand_cat, cand_content.lower()) not in added_keys:
+                try:
+                    cand_rec = await asyncio.to_thread(
+                        ctx.memory.add_memory,
+                        category=cand_cat,
+                        content=cand_content,
+                        provenance="assistant_inferred",
+                        importance=int(resp.memory_candidate["importance"]),
+                    )
+                except Exception:
+                    logger.warning("Failed persisting inferred memory candidate", exc_info=True)
+                else:
+                    short_cand = _sanitize_activity_text(cand_rec.content, max_len=140)
+                    await self._log_activity(
+                        ctx.memory,
+                        "memory_add",
+                        f"Inferred and saved {cand_rec.category} memory #{cand_rec.id}: {short_cand}",
+                        target_ids=[int(cand_rec.id)],
+                        trigger_source="user_chat",
+                    )
+                    self.invalidate_core_memories_cache()
+
+        if (
+            ctx.memory is not None
+            and allow_actions
+            and provenance == "user_explicit"
+            and resp.provider != "local_fallback"
+            and (resp.used_vision or mode == "tutor")
+        ):
+            req_snip = _sanitize_activity_text(clean_text, max_len=90)
+            reply_snip = _sanitize_activity_text(final_bubble, max_len=90)
+            if resp.used_vision:
+                help_type = "vision_help"
+                help_prefix = "Vision help"
+            else:
+                help_type = "tutor_help"
+                help_prefix = "Tutor help"
+            if req_snip and reply_snip:
+                help_summary = f"{help_prefix}: {req_snip} — {reply_snip}"
+            elif req_snip:
+                help_summary = f"{help_prefix}: {req_snip}"
+            else:
+                help_summary = f"{help_prefix}: {reply_snip}"
+            await self._log_activity(
+                ctx.memory,
+                help_type,
+                _sanitize_activity_text(help_summary, max_len=200),
+                trigger_source="user_chat",
+            )
+
+        state_final = self._state()
+        locked_after = bool(
+            state_final is not None and (state_final.snark_locked or state_final.frustration_active)
+        )
+        reply_pose = "grounded" if locked_after else resp.mood
+        reply_mood = "grounded" if locked_after else resp.mood
+
+        if (
+            trusted_user_turn
+            and ctx.memory is not None
+            and hasattr(ctx.memory, "append_chat_turn")
+            and resp.provider != "local_fallback"
+            and str(final_bubble).strip()
+        ):
+            def _persist_turns() -> None:
+                t0 = self._wall_clock()
+                ctx.memory.append_chat_turn(
+                    "user",
+                    clean_text,
+                    used_vision=bool(needs_vision),
+                    max_rows=self._chat_turns_max_rows,
+                    now=t0,
+                )
+                ctx.memory.append_chat_turn(
+                    "assistant",
+                    final_bubble,
+                    pose=reply_pose,
+                    used_vision=bool(resp.used_vision),
+                    max_rows=self._chat_turns_max_rows,
+                    now=t0 + 0.001,
+                )
+
+            try:
+                await asyncio.to_thread(_persist_turns)
+            except Exception:
+                logger.debug("Failed persisting chat turns", exc_info=True)
+
+        self._emit_reply_intent(
+            text=final_bubble,
+            pose=reply_pose,
+            delay_seconds=resp.delay_seconds,
+            mood=reply_mood,
+            surface=eff_surface,
+            provider=resp.provider,
+            model=resp.model,
+            used_vision=resp.used_vision,
+        )
+
+    async def _run_approved_tool_turn(
+        self,
+        *,
+        gen: int,
+        pending: PendingApproval,
+        surface: str,
+    ) -> None:
+        eff_surface = "chat_window" if str(surface).strip().lower() == "chat_window" else "bubble"
+        try:
+            ctx = self._ctx
+            if ctx is None or ctx.brain is None or ctx.tools is None or gen != self._generation:
+                return
+            self._emit_chat_status("thinking", f"Running {pending.tool_name}...")
+            state = self._state()
+            privacy_active = bool(ctx.brain.privacy_mode) or (
+                bool(getattr(state, "privacy_mode", False)) if state is not None else False
+            )
+            brain_ctx = self._build_brain_context_snapshot(
+                ctx=ctx,
+                state=state,
+                privacy_active=privacy_active,
+                allow_actions=True,
+                trusted_user_turn=True,
+                screen_peek_allowed=self._is_screen_peek_enabled(state) and not privacy_active,
+                surface=eff_surface,
+            )
+            resp = await ctx.brain.resume_after_approval(
+                pending,
+                context=brain_ctx,
+                registry=ctx.tools,
+                tool_ctx=self._build_tool_context(ctx),
+                on_tool_start=lambda tname: self._emit_chat_status("thinking", f"Running {tname}..."),
+            )
+            await self._finalize_brain_response(
+                gen=gen,
+                ctx=ctx,
+                brain=ctx.brain,
+                resp=resp,
+                clean_text=pending.user_text,
+                mode=pending.mode,
+                needs_vision=pending.needs_vision,
+                provenance=pending.provenance,
+                allow_actions=pending.allow_actions,
+                trusted_user_turn=True,
+                is_mgmt_turn=is_memory_management_intent(pending.user_text),
+                is_activity_turn=is_activity_log_intent(pending.user_text),
+                eff_surface=eff_surface,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Unhandled error in approved tool turn")
+        finally:
+            if gen == self._generation:
+                self._active_task = None
+                self._emit_chat_status("idle", "")
+
     async def _run_brain_turn(
         self,
         *,
@@ -1810,6 +2386,15 @@ class BrainChatRule:
                 and not privacy_active
                 and not (state is not None and state.fullscreen_active)
             )
+            ws_mgr = getattr(ctx, "workspace_manager", None)
+            workspace_hint = ""
+            if ws_mgr is not None and trusted_user_turn:
+                resolved_ws, amb_err = ws_mgr.resolve_active_workspace(state)
+                if resolved_ws:
+                    workspace_hint = resolved_ws
+                elif amb_err:
+                    workspace_hint = amb_err
+
             brain_ctx = BrainContext(
                 local_time_str=self._now_dt_provider().strftime("%Y-%m-%d %H:%M (%A)"),
                 active_window_process=cur_win.process if cur_win is not None else "",
@@ -1832,14 +2417,48 @@ class BrainChatRule:
                 persistent_goals_prefs=persistent_goals_prefs,
                 work_signal=work_signal,
                 surface=eff_surface,
+                workspace_hint=workspace_hint,
             )
 
-            resp = await brain.respond(
-                clean_text,
-                context=brain_ctx,
-                mode=mode,
-                image_b64=image_b64,
-            )
+            effort_override: str | None = None
+            if state is not None and getattr(state.work_assessment, "label", "") == "stuck":
+                win_proc_low = (cur_win.process if cur_win is not None else "").strip().lower()
+                text_low = clean_text.lower()
+                is_coding_context = (
+                    mode == "tutor"
+                    or any(hint in win_proc_low for hint in _CODING_PROCESS_HINTS)
+                    or any(tok in text_low for tok in _CODING_TEXT_KEYWORDS)
+                )
+                if is_coding_context:
+                    effort_override = getattr(brain.config, "debug_reasoning_effort", "medium")
+
+            tools_registry = getattr(ctx, "tools", None)
+            if tools_registry is not None and hasattr(brain, "respond_with_tools"):
+                resp = await brain.respond_with_tools(
+                    clean_text,
+                    context=brain_ctx,
+                    registry=tools_registry,
+                    tool_ctx=self._build_tool_context(ctx),
+                    mode=mode,
+                    image_b64=image_b64,
+                    allow_tools=trusted_user_turn,
+                    is_user_reply=is_user_reply,
+                    effort_override=effort_override,
+                    on_tool_start=(
+                        (lambda tname: self._emit_chat_status("thinking", f"Running {tname}..."))
+                        if (eff_surface == "chat_window" or is_user_reply)
+                        else None
+                    ),
+                )
+            else:
+                resp = await brain.respond(
+                    clean_text,
+                    context=brain_ctx,
+                    mode=mode,
+                    image_b64=image_b64,
+                    is_user_reply=is_user_reply,
+                    effort_override=effort_override,
+                )
 
             if gen != self._generation or self._ctx is None:
                 return
@@ -1997,149 +2616,20 @@ class BrainChatRule:
                                 model=resp.model,
                             )
 
-            state_after = self._state()
-            if state_after is not None and state_after.fullscreen_active and eff_surface != "chat_window":
-                return
-
-            final_bubble = resp.bubble
-            added_keys: set[tuple[str, str]] = set()
-
-            if not allow_actions or provenance != "user_explicit":
-                if resp.actions or resp.action_parse_errors:
-                    logger.warning(
-                        "Blocked %d action(s) from non-user/untrusted origin (provenance=%s)",
-                        len(resp.actions) + len(resp.action_parse_errors),
-                        provenance,
-                    )
-            else:
-                report = await self._execute_actions(
-                    ctx=ctx,
-                    state=state_after,
-                    actions=resp.actions,
-                    parse_errors=resp.action_parse_errors,
-                )
-                added_keys = report.added_keys
-                unique_errors = list(dict.fromkeys(err for err in report.errors if err))
-                if unique_errors:
-                    err_text = " ".join(unique_errors)
-                    if report.succeeded_count == 0:
-                        final_bubble = err_text
-                    else:
-                        final_bubble = f"{resp.bubble} (Note: {err_text})"
-                    brain.replace_last_assistant_reply(final_bubble)
-                elif (
-                    (is_mgmt_turn or is_activity_turn)
-                    and report.attempted == 0
-                    and resp.memory_candidate is None
-                    and _claims_unbacked_mutation(resp.bubble)
-                ):
-                    final_bubble = "No changes were applied—no valid update action was emitted."
-                    brain.replace_last_assistant_reply(final_bubble)
-
-            if (
-                resp.memory_candidate is not None
-                and ctx.memory is not None
-                and allow_actions
-                and provenance == "user_explicit"
-            ):
-                cand_cat = str(resp.memory_candidate["category"]).strip().lower()
-                cand_content = str(resp.memory_candidate["content"]).strip()
-                if (cand_cat, cand_content.lower()) not in added_keys:
-                    try:
-                        cand_rec = await asyncio.to_thread(
-                            ctx.memory.add_memory,
-                            category=cand_cat,
-                            content=cand_content,
-                            provenance="assistant_inferred",
-                            importance=int(resp.memory_candidate["importance"]),
-                        )
-                    except Exception:
-                        logger.warning("Failed persisting inferred memory candidate", exc_info=True)
-                    else:
-                        short_cand = _sanitize_activity_text(cand_rec.content, max_len=140)
-                        await self._log_activity(
-                            ctx.memory,
-                            "memory_add",
-                            f"Inferred and saved {cand_rec.category} memory #{cand_rec.id}: {short_cand}",
-                            target_ids=[int(cand_rec.id)],
-                            trigger_source="user_chat",
-                        )
-                        self.invalidate_core_memories_cache()
-
-            if (
-                ctx.memory is not None
-                and allow_actions
-                and provenance == "user_explicit"
-                and resp.provider != "local_fallback"
-                and (resp.used_vision or mode == "tutor")
-            ):
-                req_snip = _sanitize_activity_text(clean_text, max_len=90)
-                reply_snip = _sanitize_activity_text(final_bubble, max_len=90)
-                if resp.used_vision:
-                    help_type = "vision_help"
-                    help_prefix = "Vision help"
-                else:
-                    help_type = "tutor_help"
-                    help_prefix = "Tutor help"
-                if req_snip and reply_snip:
-                    help_summary = f"{help_prefix}: {req_snip} — {reply_snip}"
-                elif req_snip:
-                    help_summary = f"{help_prefix}: {req_snip}"
-                else:
-                    help_summary = f"{help_prefix}: {reply_snip}"
-                await self._log_activity(
-                    ctx.memory,
-                    help_type,
-                    _sanitize_activity_text(help_summary, max_len=200),
-                    trigger_source="user_chat",
-                )
-
-            state_final = self._state()
-            locked_after = bool(
-                state_final is not None and (state_final.snark_locked or state_final.frustration_active)
-            )
-            reply_pose = "grounded" if locked_after else resp.mood
-            reply_mood = "grounded" if locked_after else resp.mood
-
-            if (
-                trusted_user_turn
-                and ctx.memory is not None
-                and hasattr(ctx.memory, "append_chat_turn")
-                and resp.provider != "local_fallback"
-                and str(final_bubble).strip()
-            ):
-                def _persist_turns() -> None:
-                    t0 = self._wall_clock()
-                    ctx.memory.append_chat_turn(
-                        "user",
-                        clean_text,
-                        used_vision=bool(needs_vision),
-                        max_rows=self._chat_turns_max_rows,
-                        now=t0,
-                    )
-                    ctx.memory.append_chat_turn(
-                        "assistant",
-                        final_bubble,
-                        pose=reply_pose,
-                        used_vision=bool(resp.used_vision),
-                        max_rows=self._chat_turns_max_rows,
-                        now=t0 + 0.001,
-                    )
-
-                try:
-                    await asyncio.to_thread(_persist_turns)
-                except Exception:
-                    logger.debug("Failed persisting chat turns", exc_info=True)
-
-            self._emit_reply_intent(
-                text=final_bubble,
-                pose=reply_pose,
-                delay_seconds=resp.delay_seconds,
-                mood=reply_mood,
-                surface=eff_surface,
-                provider=resp.provider,
-                model=resp.model,
-                used_vision=resp.used_vision,
+            await self._finalize_brain_response(
+                gen=gen,
+                ctx=ctx,
+                brain=brain,
+                resp=resp,
+                clean_text=clean_text,
+                mode=mode,
+                needs_vision=needs_vision,
+                provenance=provenance,
+                allow_actions=allow_actions,
+                trusted_user_turn=trusted_user_turn,
+                is_mgmt_turn=is_mgmt_turn,
+                is_activity_turn=is_activity_turn,
+                eff_surface=eff_surface,
             )
         except asyncio.CancelledError:
             raise

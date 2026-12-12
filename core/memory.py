@@ -73,18 +73,30 @@ ACTIVITY_ACTION_TYPES: tuple[str, ...] = (
     "privacy_mode",
     "autonomous_quip",
     "work_state_calibrated",
+    "tool_call",
+    "tool_denied",
+    "background_job_completed",
 )
 ACTIVITY_TRIGGER_SOURCES: tuple[str, ...] = (
     "user_chat",
     "study_copilot",
     "proactive_rule",
     "system",
+    "worker",
 )
 DEFAULT_ACTIVITY_LOG_MAX_ROWS: int = 500
 DEFAULT_CHAT_HISTORY_MAX_ROWS: int = 200
 VALID_CHAT_ROLES: tuple[str, ...] = ("user", "assistant", "system")
 DEFAULT_CHAT_TURNS_MAX_ROWS: int = 120
 VALID_CHAT_TURN_ROLES: tuple[str, ...] = ("user", "assistant")
+VALID_JOB_TYPES: tuple[str, ...] = (
+    "repo_diff_audit",
+    "study_notes_quiz",
+    "episodic_digest",
+    "custom_research_brief",
+)
+VALID_JOB_PRIORITIES: tuple[str, ...] = ("now", "offpeak")
+VALID_JOB_STATUSES: tuple[str, ...] = ("queued", "running", "completed", "failed", "cancelled")
 RUNTIME_STATE_META_KEY: str = "runtime_state_v1"
 _ACTIVITY_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _LOG_HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -851,12 +863,13 @@ class MemoryStore:
                         'contract_auto_set', 'contract_auto_dismissed',
                         'tutor_help', 'vision_help', 'quiz_asked',
                         'snark_lock', 'privacy_mode', 'autonomous_quip',
-                        'work_state_calibrated'
+                        'work_state_calibrated',
+                        'tool_call', 'tool_denied', 'background_job_completed'
                     )),
                     summary        TEXT NOT NULL,
                     target_ids     TEXT NULL,
                     trigger_source TEXT NOT NULL CHECK (trigger_source IN (
-                        'user_chat', 'study_copilot', 'proactive_rule', 'system'
+                        'user_chat', 'study_copilot', 'proactive_rule', 'system', 'worker'
                     ))
                 )
                 """,
@@ -935,6 +948,32 @@ class MemoryStore:
                     embedding float[{dim}] distance_metric=cosine
                 )
                 """,
+                """
+                CREATE TABLE IF NOT EXISTS background_jobs (
+                    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at       TEXT NOT NULL,
+                    updated_at       TEXT NOT NULL,
+                    run_after        TEXT NOT NULL,
+                    job_type         TEXT NOT NULL CHECK (job_type IN (
+                        'repo_diff_audit', 'study_notes_quiz', 'episodic_digest', 'custom_research_brief'
+                    )),
+                    priority         TEXT NOT NULL DEFAULT 'offpeak' CHECK (priority IN ('now', 'offpeak')),
+                    status           TEXT NOT NULL DEFAULT 'queued' CHECK (status IN (
+                        'queued', 'running', 'completed', 'failed', 'cancelled'
+                    )),
+                    payload_json     TEXT NOT NULL DEFAULT '{}',
+                    result_summary   TEXT NOT NULL DEFAULT '',
+                    result_markdown  TEXT NOT NULL DEFAULT '',
+                    error            TEXT NOT NULL DEFAULT '',
+                    token_usage_json TEXT NOT NULL DEFAULT '{}',
+                    notified         INTEGER NOT NULL DEFAULT 0 CHECK (notified IN (0, 1)),
+                    retry_count      INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0)
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_background_jobs_status_run_after
+                    ON background_jobs(status, run_after ASC, id ASC)
+                """,
             )
             try:
                 with self._write_tx() as conn:
@@ -972,6 +1011,10 @@ class MemoryStore:
                         "contract_auto_set" not in act_sql
                         or "contract_auto_dismissed" not in act_sql
                         or "work_state_calibrated" not in act_sql
+                        or "tool_call" not in act_sql
+                        or "tool_denied" not in act_sql
+                        or "background_job_completed" not in act_sql
+                        or "'worker'" not in act_sql
                     ):
                         conn.execute("DROP TABLE IF EXISTS assistant_activity_log_new")
                         conn.execute(
@@ -986,12 +1029,13 @@ class MemoryStore:
                                     'contract_auto_set', 'contract_auto_dismissed',
                                     'tutor_help', 'vision_help', 'quiz_asked',
                                     'snark_lock', 'privacy_mode', 'autonomous_quip',
-                                    'work_state_calibrated'
+                                    'work_state_calibrated',
+                                    'tool_call', 'tool_denied', 'background_job_completed'
                                 )),
                                 summary        TEXT NOT NULL,
                                 target_ids     TEXT NULL,
                                 trigger_source TEXT NOT NULL CHECK (trigger_source IN (
-                                    'user_chat', 'study_copilot', 'proactive_rule', 'system'
+                                    'user_chat', 'study_copilot', 'proactive_rule', 'system', 'worker'
                                 ))
                             )
                             """
@@ -2184,3 +2228,318 @@ class MemoryStore:
         except (json.JSONDecodeError, TypeError, ValueError):
             return None
         return dict(parsed) if isinstance(parsed, Mapping) else None
+
+    @staticmethod
+    def _row_to_job_dict(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            payload = json.loads(str(row["payload_json"] or "{}"))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            payload = {}
+        try:
+            token_usage = json.loads(str(row["token_usage_json"] or "{}"))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            token_usage = {}
+        return {
+            "id": int(row["id"]),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+            "run_after": str(row["run_after"]),
+            "job_type": str(row["job_type"]),
+            "priority": str(row["priority"]),
+            "status": str(row["status"]),
+            "payload": payload if isinstance(payload, dict) else {},
+            "payload_json": str(row["payload_json"] or "{}"),
+            "result_summary": str(row["result_summary"] or ""),
+            "result_markdown": str(row["result_markdown"] or ""),
+            "error": str(row["error"] or ""),
+            "token_usage": token_usage if isinstance(token_usage, dict) else {},
+            "token_usage_json": str(row["token_usage_json"] or "{}"),
+            "notified": bool(row["notified"]),
+            "retry_count": int(row["retry_count"] or 0),
+        }
+
+    def enqueue_job(
+        self,
+        job_type: str,
+        *,
+        payload: Mapping[str, Any] | None = None,
+        priority: str = "offpeak",
+        run_after: float | int | datetime | str | None = None,
+        now: float | int | datetime | str | None = None,
+    ) -> dict[str, Any]:
+        jtype = str(job_type).strip().lower()
+        if jtype not in VALID_JOB_TYPES:
+            raise ValueError(f"Invalid job_type: {job_type!r}. Valid: {VALID_JOB_TYPES}")
+        prio = str(priority or "offpeak").strip().lower()
+        if prio not in VALID_JOB_PRIORITIES:
+            raise ValueError(f"Invalid priority: {priority!r}. Valid: {VALID_JOB_PRIORITIES}")
+
+        now_dt = _to_utc_datetime(now, self._clock)
+        now_iso = _format_utc_iso(now_dt)
+        run_after_dt = now_dt if run_after is None else _to_utc_datetime(run_after, self._clock)
+        run_after_iso = _format_utc_iso(run_after_dt)
+        payload_str = json.dumps(dict(payload or {}), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO background_jobs (
+                    created_at, updated_at, run_after, job_type, priority, status, payload_json
+                )
+                VALUES (?, ?, ?, ?, ?, 'queued', ?)
+                """,
+                (now_iso, now_iso, run_after_iso, jtype, prio, payload_str),
+            )
+            jid = int(cur.lastrowid)
+            row = conn.execute("SELECT * FROM background_jobs WHERE id = ?", (jid,)).fetchone()
+        return self._row_to_job_dict(row)
+
+    def get_job(self, job_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute("SELECT * FROM background_jobs WHERE id = ?", (int(job_id),)).fetchone()
+        return self._row_to_job_dict(row) if row is not None else None
+
+    def list_jobs(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        eff_limit = max(0, int(limit))
+        if eff_limit <= 0:
+            return []
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None and str(status).strip() and str(status).strip().lower() != "all":
+            st = str(status).strip().lower()
+            if st not in VALID_JOB_STATUSES:
+                raise ValueError(f"Invalid job status filter: {status!r}")
+            clauses.append("status = ?")
+            params.append(st)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM background_jobs {where_sql} ORDER BY id DESC LIMIT ?"
+        params.append(eff_limit)
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(sql, params).fetchall()
+        return [self._row_to_job_dict(r) for r in rows]
+
+    def claim_next_due_job(
+        self,
+        *,
+        now_utc: datetime | None = None,
+        is_offpeak: bool = True,
+    ) -> dict[str, Any] | None:
+        now_dt = _to_utc_datetime(now_utc, self._clock)
+        now_iso = _format_utc_iso(now_dt)
+        prio_clause = "" if is_offpeak else "AND priority = 'now'"
+        with self._write_tx() as conn:
+            row = conn.execute(
+                f"""
+                SELECT * FROM background_jobs
+                WHERE status = 'queued' AND run_after <= ? {prio_clause}
+                ORDER BY CASE priority WHEN 'now' THEN 0 ELSE 1 END ASC, run_after ASC, id ASC
+                LIMIT 1
+                """,
+                (now_iso,),
+            ).fetchone()
+            if row is None:
+                return None
+            jid = int(row["id"])
+            conn.execute(
+                "UPDATE background_jobs SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'",
+                (now_iso, jid),
+            )
+            updated = conn.execute("SELECT * FROM background_jobs WHERE id = ?", (jid,)).fetchone()
+        return self._row_to_job_dict(updated) if updated is not None else None
+
+    def next_queued_job_time(self) -> tuple[str | None, str | None]:
+        """Return (earliest_now_run_after, earliest_offpeak_run_after) ISO strings for zero-polling sleep."""
+        with self._lock:
+            conn = self._require_conn()
+            now_row = conn.execute(
+                "SELECT MIN(run_after) AS next_ts FROM background_jobs WHERE status = 'queued' AND priority = 'now'"
+            ).fetchone()
+            off_row = conn.execute(
+                "SELECT MIN(run_after) AS next_ts FROM background_jobs WHERE status = 'queued' AND priority = 'offpeak'"
+            ).fetchone()
+        now_ts = str(now_row["next_ts"]) if (now_row is not None and now_row["next_ts"]) else None
+        off_ts = str(off_row["next_ts"]) if (off_row is not None and off_row["next_ts"]) else None
+        return now_ts, off_ts
+
+    def requeue_job(
+        self,
+        job_id: int,
+        *,
+        run_after: float | int | datetime | str,
+        error: str = "",
+        increment_retry: bool = False,
+        now: float | int | datetime | str | None = None,
+    ) -> bool:
+        now_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        run_after_iso = _format_utc_iso(_to_utc_datetime(run_after, self._clock))
+        retry_inc = 1 if increment_retry else 0
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE background_jobs
+                SET status = 'queued',
+                    updated_at = ?,
+                    run_after = ?,
+                    error = ?,
+                    retry_count = retry_count + ?
+                WHERE id = ? AND status IN ('running', 'queued')
+                """,
+                (now_iso, run_after_iso, str(error or ""), retry_inc, int(job_id)),
+            )
+            return cur.rowcount > 0
+
+    def complete_job(
+        self,
+        job_id: int,
+        *,
+        result_summary: str,
+        result_markdown: str,
+        token_usage: Mapping[str, Any] | None = None,
+        now: float | int | datetime | str | None = None,
+    ) -> bool:
+        now_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        usage_json = json.dumps(dict(token_usage or {}), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE background_jobs
+                SET status = 'completed',
+                    updated_at = ?,
+                    result_summary = ?,
+                    result_markdown = ?,
+                    error = '',
+                    token_usage_json = ?
+                WHERE id = ?
+                """,
+                (now_iso, str(result_summary or ""), str(result_markdown or ""), usage_json, int(job_id)),
+            )
+            return cur.rowcount > 0
+
+    def fail_job(
+        self,
+        job_id: int,
+        *,
+        error: str,
+        now: float | int | datetime | str | None = None,
+    ) -> bool:
+        now_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE background_jobs
+                SET status = 'failed', updated_at = ?, error = ?
+                WHERE id = ?
+                """,
+                (now_iso, str(error or "Job failed"), int(job_id)),
+            )
+            return cur.rowcount > 0
+
+    def cancel_job(
+        self,
+        job_id: int,
+        *,
+        now: float | int | datetime | str | None = None,
+    ) -> bool:
+        now_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE background_jobs
+                SET status = 'cancelled', updated_at = ?
+                WHERE id = ? AND status IN ('queued', 'running')
+                """,
+                (now_iso, int(job_id)),
+            )
+            return cur.rowcount > 0
+
+    def promote_job_now(
+        self,
+        job_id: int,
+        *,
+        now: float | int | datetime | str | None = None,
+    ) -> bool:
+        now_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE background_jobs
+                SET priority = 'now', run_after = ?, updated_at = ?
+                WHERE id = ? AND status = 'queued'
+                """,
+                (now_iso, now_iso, int(job_id)),
+            )
+            return cur.rowcount > 0
+
+    def mark_job_notified(self, job_id: int) -> bool:
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                "UPDATE background_jobs SET notified = 1 WHERE id = ? AND notified = 0",
+                (int(job_id),),
+            )
+            return cur.rowcount > 0
+
+    def recover_running_jobs(
+        self,
+        *,
+        max_retries: int = 2,
+        now: float | int | datetime | str | None = None,
+    ) -> tuple[int, int]:
+        now_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        eff_max = max(0, int(max_retries))
+        requeued = 0
+        failed = 0
+        with self._write_tx() as conn:
+            rows = conn.execute(
+                "SELECT id, retry_count FROM background_jobs WHERE status = 'running'"
+            ).fetchall()
+            for row in rows:
+                jid = int(row["id"])
+                retries = int(row["retry_count"] or 0)
+                if retries < eff_max:
+                    conn.execute(
+                        """
+                        UPDATE background_jobs
+                        SET status = 'queued',
+                            updated_at = ?,
+                            run_after = ?,
+                            retry_count = retry_count + 1,
+                            error = 'Recovered after unclean shutdown'
+                        WHERE id = ?
+                        """,
+                        (now_iso, now_iso, jid),
+                    )
+                    requeued += 1
+                else:
+                    conn.execute(
+                        """
+                        UPDATE background_jobs
+                        SET status = 'failed',
+                            updated_at = ?,
+                            error = 'Exceeded max crash recovery retries'
+                        WHERE id = ?
+                        """,
+                        (now_iso, jid),
+                    )
+                    failed += 1
+        return requeued, failed
+
+    def count_jobs_run_today(self, *, now_utc: datetime | None = None) -> int:
+        day_prefix = _to_utc_datetime(now_utc, self._clock).strftime("%Y-%m-%d")
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute(
+                """
+                SELECT COUNT(*) FROM background_jobs
+                WHERE status IN ('running', 'completed', 'failed')
+                  AND updated_at LIKE ?
+                """,
+                (f"{day_prefix}%",),
+            ).fetchone()
+        return int(row[0]) if row is not None else 0

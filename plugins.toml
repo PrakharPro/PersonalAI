@@ -172,6 +172,58 @@ max_autonomous_quips_per_day = 5
 autonomous_quip_probability = 0.5
 autonomous_timeout_s = 3.5
 autonomous_memory_limit = 2
+local_fallback_policy = "emergency_only"
+local_emergency_timeout_s = 10.0
+local_emergency_max_tokens = 120
+allow_local_in_privacy_mode = false
+deepseek_retry_429_attempts = 2
+
+[agent]
+max_tool_steps = 5
+max_tool_calls_per_turn = 10
+debug_reasoning_effort = "medium"
+
+[agent.workspaces]
+default_workspace = "desktop_friend"
+desktop_friend = "."
+log_globs = ["*.log", "logs/*.log"]
+
+[agent.dev_checks.pytest]
+read_only = false
+auto_approve = false
+supports_target = true
+
+[agent.dev_checks.python_syntax]
+read_only = true
+auto_approve = true
+supports_target = true
+
+[agent.dev_checks.git_diff_stat]
+read_only = true
+auto_approve = true
+supports_target = false
+
+[worker]
+enabled = true
+max_worker_jobs_per_day = 10
+max_retries = 2
+max_tool_steps = 4
+outage_backoff_s = 300.0
+offpeak_holidays = []
+
+[mcp]
+servers = []
+# Example [[mcp.servers]] entry:
+# [[mcp.servers]]
+# name = "filesystem"
+# enabled = false
+# transport = "stdio"
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+# default_tier = "APPROVAL_REQUIRED"
+# read_only_tools = ["read_file", "list_directory"]
+# idle_ttl_s = 120
+# timeout_s = 20
 
 [rules.brain_chat]
 enabled = true

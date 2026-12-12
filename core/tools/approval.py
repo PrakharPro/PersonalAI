@@ -1,0 +1,87 @@
+from __future__ import annotations
+
+import json
+import re
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any, Final, Literal
+
+APPROVE_REPLIES: Final[frozenset[str]] = frozenset({"approve", "yes", "run it"})
+DENY_REPLIES: Final[frozenset[str]] = frozenset({"deny", "no", "cancel"})
+DEFAULT_APPROVAL_TTL_S: Final[float] = 90.0
+
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+", flags=re.IGNORECASE)
+_SECRET_KEY_RE = re.compile(r"\b(?:sk|rk|pk)-[A-Za-z0-9_\-]{8,}\b", flags=re.IGNORECASE)
+_LONG_B64_RE = re.compile(r"[A-Za-z0-9+/]{64,}={0,2}")
+_SENSITIVE_KEY_WORDS: Final[tuple[str, ...]] = ("secret", "token", "password", "key", "credential")
+
+
+def sanitize_arguments_preview(args: Mapping[str, Any] | None, *, max_len: int = 160) -> str:
+    """Format tool arguments into a concise, secret-redacted single-line preview."""
+    if not isinstance(args, Mapping) or not args:
+        return "{}"
+    sanitized: dict[str, Any] = {}
+    for raw_k, raw_v in args.items():
+        key = str(raw_k)
+        key_low = key.lower()
+        if any(word in key_low for word in _SENSITIVE_KEY_WORDS):
+            sanitized[key] = "***"
+            continue
+        if isinstance(raw_v, str):
+            cleaned = _BEARER_RE.sub(r"\1***", raw_v)
+            cleaned = _SECRET_KEY_RE.sub("[redacted]", cleaned)
+            cleaned = _LONG_B64_RE.sub("[omitted]", cleaned)
+            cleaned = " ".join(_CTRL_RE.sub(" ", cleaned).split())
+            if len(cleaned) > 80:
+                cleaned = cleaned[:77].rstrip() + "..."
+            sanitized[key] = cleaned
+        else:
+            sanitized[key] = raw_v
+    rendered = json.dumps(sanitized, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+    rendered = " ".join(_CTRL_RE.sub(" ", rendered).split())
+    if len(rendered) > max_len:
+        return rendered[: max(1, max_len - 3)].rstrip() + "..."
+    return rendered
+
+
+def classify_approval_reply(text: str) -> Literal["approve", "deny", "unrelated"]:
+    """Classify an interactive reply strictly for explicit approval or denial."""
+    norm = " ".join(str(text or "").strip().lower().rstrip(".!?").split())
+    if norm in APPROVE_REPLIES:
+        return "approve"
+    if norm in DENY_REPLIES:
+        return "deny"
+    return "unrelated"
+
+
+@dataclass(slots=True)
+class PendingApproval:
+    """Short-lived human-in-the-loop approval gate for a paused tool call."""
+
+    tool_name: str
+    arguments: dict[str, Any]
+    sanitized_preview: str
+    tool_call_id: str
+    created_ts: float
+    expires_at: float
+    continuation_messages: list[dict[str, Any]] = field(default_factory=list)
+    prior_tool_results: list[dict[str, Any]] = field(default_factory=list)
+    remaining_tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    step_index: int = 0
+    calls_used: int = 0
+    user_text: str = ""
+    mode: str = "banter"
+    surface: str = "bubble"
+    reasoning_effort: str = "none"
+    used_vision: bool = False
+    used_dev_tools: bool = False
+    image_b64: str | None = None
+    needs_vision: bool = False
+    allow_actions: bool = True
+    provenance: str = "user_explicit"
+
+    def is_expired(self, now: float | None = None) -> bool:
+        cur = time.monotonic() if now is None else float(now)
+        return cur >= self.expires_at

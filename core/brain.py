@@ -12,7 +12,7 @@ import sys
 import time
 import urllib.parse
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,6 +20,8 @@ from typing import Any, Final
 
 import httpx
 
+from core.tools.approval import PendingApproval, sanitize_arguments_preview
+from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolTier
 from ui.protocol import is_valid_pose
 
 logger = logging.getLogger(__name__)
@@ -142,7 +144,13 @@ STATIC_SYSTEM_PROMPT: Final[str] = (
     "Work Signal Rule:\n"
     "- When 'Work Signal:' appears in [DYNAMIC CONTEXT]: use zero snark plus concrete step-by-step decomposition "
     "or a Screen/Vision offer when 'stuck'; light dry roommate accountability when 'dodging'; "
-    "a brief neutral check when 'unclear'."
+    "a brief neutral check when 'unclear'.\n"
+    "Tool Calling & Dev Co-Pilot Rules:\n"
+    "- When native function tools are available, call them directly to inspect or update state instead of guessing.\n"
+    "- For code bugs, test failures, stack traces, logs, or git diffs, ALWAYS prefer zero-vision dev_* inspection tools "
+    "(dev_git_status_diff, dev_git_log, dev_read_file_slice, dev_search_code, dev_tail_logs) and dev_run_check over screen_peek; "
+    "reserve screen_peek strictly for visual/UI issues.\n"
+    "- Never fabricate tool outputs or claim a blocked or denied tool succeeded."
 )
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", flags=re.IGNORECASE)
@@ -217,10 +225,27 @@ class BrainConfig:
     autonomous_timeout_s: float = 3.5
     autonomous_memory_limit: int = 2
     max_daily_lookup_hops: int = 50
+    local_fallback_policy: str = "emergency_only"
+    local_emergency_timeout_s: float = 10.0
+    local_emergency_max_tokens: int = 120
+    allow_local_in_privacy_mode: bool = False
+    deepseek_retry_429_attempts: int = 2
+    deepseek_retry_backoff_base_s: float = 0.4
+    max_tool_steps: int = 5
+    max_tool_calls_per_turn: int = 10
+    debug_reasoning_effort: str = "medium"
 
     @classmethod
-    def from_mapping(cls, cfg: Mapping[str, Any] | None) -> BrainConfig:
+    def from_mapping(
+        cls,
+        cfg: Mapping[str, Any] | None,
+        *,
+        agent_cfg: Mapping[str, Any] | None = None,
+    ) -> BrainConfig:
         raw = dict(cfg or {})
+        agent = dict(agent_cfg or {})
+        raw_policy = str(raw.get("local_fallback_policy", "emergency_only")).strip().lower()
+        policy = raw_policy if raw_policy in ("emergency_only", "always", "never") else "emergency_only"
         return cls(
             enabled=bool(raw.get("enabled", True)),
             deepseek_base_url=str(raw.get("deepseek_base_url", "https://api.deepseek.com/v1/chat/completions")).strip()
@@ -258,6 +283,16 @@ class BrainConfig:
             autonomous_timeout_s=max(0.05, float(raw.get("autonomous_timeout_s", 3.5))),
             autonomous_memory_limit=max(0, min(4, int(raw.get("autonomous_memory_limit", 2)))),
             max_daily_lookup_hops=max(0, int(raw.get("max_daily_lookup_hops", 50))),
+            local_fallback_policy=policy,
+            local_emergency_timeout_s=max(0.5, float(raw.get("local_emergency_timeout_s", 10.0))),
+            local_emergency_max_tokens=max(16, int(raw.get("local_emergency_max_tokens", 120))),
+            allow_local_in_privacy_mode=bool(raw.get("allow_local_in_privacy_mode", False)),
+            deepseek_retry_429_attempts=max(0, int(raw.get("deepseek_retry_429_attempts", 2))),
+            deepseek_retry_backoff_base_s=max(0.01, float(raw.get("deepseek_retry_backoff_base_s", 0.4))),
+            max_tool_steps=max(1, int(agent.get("max_tool_steps", raw.get("max_tool_steps", 5)))),
+            max_tool_calls_per_turn=max(1, int(agent.get("max_tool_calls_per_turn", raw.get("max_tool_calls_per_turn", 10)))),
+            debug_reasoning_effort=str(agent.get("debug_reasoning_effort", raw.get("debug_reasoning_effort", "medium"))).strip()
+            or "medium",
         )
 
 
@@ -288,6 +323,7 @@ class BrainContext:
     persistent_goals_prefs: tuple[str, ...] | None = None
     work_signal: str = ""
     surface: str = "bubble"
+    workspace_hint: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,6 +345,11 @@ class BrainResponse:
     actions: tuple[dict[str, Any], ...] = ()
     action_parse_errors: tuple[str, ...] = ()
     lookup: dict[str, Any] | None = None
+    pending_approval: Any = None
+    tool_calls_executed: int = 0
+    used_dev_tools: bool = False
+    reasoning_effort_used: str = ""
+    degraded_offline: bool = False
 
 
 def _extract_balanced_json_dict(text: str) -> dict[str, Any] | None:
@@ -707,26 +748,63 @@ def parse_brain_response(
     }
 
 
-def _extract_choice_content(data: Mapping[str, Any]) -> str:
+def _extract_choice_message(data: Mapping[str, Any]) -> tuple[str, list[dict[str, Any]], str | None]:
     choices = data.get("choices")
     if not isinstance(choices, list) or not choices:
-        return ""
+        return "", [], None
     first = choices[0]
     if not isinstance(first, Mapping):
-        return ""
+        return "", [], None
     message = first.get("message")
     if not isinstance(message, Mapping):
-        return ""
-    content = message.get("content")
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
+        return "", [], None
+
+    raw_content = message.get("content")
+    text = ""
+    if isinstance(raw_content, str):
+        text = raw_content
+    elif isinstance(raw_content, list):
         parts: list[str] = []
-        for item in content:
+        for item in raw_content:
             if isinstance(item, Mapping) and item.get("type") == "text":
                 parts.append(str(item.get("text", "")))
-        return "\n".join(p for p in parts if p)
-    return ""
+        text = "\n".join(p for p in parts if p)
+
+    raw_tool_calls = message.get("tool_calls")
+    tool_calls: list[dict[str, Any]] = []
+    if isinstance(raw_tool_calls, list):
+        for idx, tc in enumerate(raw_tool_calls):
+            if not isinstance(tc, Mapping):
+                continue
+            fn = tc.get("function")
+            if not isinstance(fn, Mapping):
+                continue
+            tc_id = str(tc.get("id") or f"call_{idx}")
+            fn_name = str(fn.get("name") or "").strip()
+            raw_args = fn.get("arguments", "{}")
+            if isinstance(raw_args, Mapping):
+                fn_args = json.dumps(dict(raw_args), ensure_ascii=True)
+            else:
+                fn_args = str(raw_args if raw_args is not None else "{}")
+            tool_calls.append(
+                {
+                    "id": tc_id,
+                    "type": str(tc.get("type") or "function"),
+                    "function": {
+                        "name": fn_name,
+                        "arguments": fn_args,
+                    },
+                }
+            )
+
+    raw_reasoning = message.get("reasoning_content")
+    reasoning_content = str(raw_reasoning) if raw_reasoning is not None else None
+    return text, tool_calls, reasoning_content
+
+
+def _extract_choice_content(data: Mapping[str, Any]) -> str:
+    text, _, _ = _extract_choice_message(data)
+    return text
 
 
 def _extract_usage_tokens(data: Mapping[str, Any]) -> tuple[int, int, int]:
@@ -842,18 +920,25 @@ class HybridBrain:
         self,
         config: BrainConfig | Mapping[str, Any] | None = None,
         *,
+        agent_config: Mapping[str, Any] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         now_dt_provider: Callable[[], datetime] = datetime.now,
         ollama_launcher: Callable[[str], Any] | None = None,
         ollama_binary_finder: Callable[[str], str | None] = find_ollama_binary,
+        sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+        monotonic_clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.config: BrainConfig = (
-            config if isinstance(config, BrainConfig) else BrainConfig.from_mapping(config)
+            config
+            if isinstance(config, BrainConfig)
+            else BrainConfig.from_mapping(config, agent_cfg=agent_config)
         )
         self._transport = transport
         self._now_dt_provider = now_dt_provider
         self._ollama_launcher = ollama_launcher
         self._ollama_binary_finder = ollama_binary_finder
+        self._sleep_fn = sleep_fn
+        self._monotonic_clock = monotonic_clock
         self._client: httpx.AsyncClient | None = None
         self._ollama_client: httpx.AsyncClient | None = None
         self._ollama_proc: Any | None = None
@@ -874,10 +959,12 @@ class HybridBrain:
             "requests": 0,
             "deepseek_calls": 0,
             "deepseek_failures": 0,
+            "deepseek_retries": 0,
             "ollama_calls": 0,
             "ollama_failures": 0,
             "ollama_auto_starts": 0,
             "ollama_auto_stops": 0,
+            "ollama_blocked_agentic": 0,
             "local_fallbacks": 0,
             "prompt_tokens": 0,
             "completion_tokens": 0,
@@ -890,6 +977,8 @@ class HybridBrain:
             "episodic_requests": 0,
             "lookup_hops": 0,
             "blocked_lookups": 0,
+            "tool_loops": 0,
+            "tool_calls_executed": 0,
         }
 
     def __repr__(self) -> str:
@@ -1333,6 +1422,10 @@ class HybridBrain:
             else:
                 lookup_block = "- none"
             lines.extend(["[SELF LOOKUP RESULT]", lookup_block])
+        if ctx.workspace_hint:
+            ws_hint = " ".join(_UNPROMPTED_CTRL_RE.sub(" ", str(ctx.workspace_hint)).split())
+            if ws_hint:
+                lines.append(f"active_workspace: {ws_hint}")
         lines.append(f"mode: {eff_mode}")
         eff_surface = "chat_window" if str(ctx.surface).strip().lower() == "chat_window" else "bubble"
         if eff_surface == "chat_window":
@@ -1372,7 +1465,42 @@ class HybridBrain:
             messages.append({"role": "user", "content": dynamic_user_text})
         return messages
 
-    async def _call_deepseek(
+    async def _post_deepseek_with_retry(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        timeout_s: float,
+    ) -> dict[str, Any]:
+        max_retries = max(0, int(self.config.deepseek_retry_429_attempts))
+        base_delay = max(0.01, float(self.config.deepseek_retry_backoff_base_s))
+
+        for attempt in range(max_retries + 1):
+            self.stats["deepseek_calls"] += 1
+            resp = await client.post(
+                self.config.deepseek_base_url,
+                headers=headers,
+                json=payload,
+                timeout=timeout_s,
+            )
+            if resp.status_code in (429, 503) and attempt < max_retries:
+                retry_after = resp.headers.get("Retry-After")
+                delay = base_delay * (2**attempt)
+                if retry_after:
+                    try:
+                        delay = max(0.01, min(2.0, float(retry_after)))
+                    except ValueError:
+                        pass
+                self.stats["deepseek_retries"] += 1
+                await self._sleep_fn(delay)
+                continue
+            resp.raise_for_status()
+            return resp.json()
+
+        raise RuntimeError("DeepSeek retry loop exhausted")
+
+    async def _call_deepseek_full(
         self,
         messages: list[dict[str, Any]],
         *,
@@ -1382,7 +1510,9 @@ class HybridBrain:
         timeout_override_s: float | None = None,
         effort_override: str | None = None,
         max_tokens_override: int | None = None,
-    ) -> tuple[str, int, int, int]:
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+    ) -> tuple[str, list[dict[str, Any]], str | None, int, int, int]:
         is_tutor = mode == "tutor"
         effort = (
             effort_override
@@ -1411,49 +1541,82 @@ class HybridBrain:
         if effort == "none":
             base_payload["temperature"] = self.config.banter_temperature
 
+        has_tools = bool(tools)
+        if has_tools:
+            base_payload["tools"] = tools
+            base_payload["tool_choice"] = tool_choice if tool_choice is not None else "auto"
+        elif tool_choice == "none":
+            base_payload["tool_choice"] = "none"
+
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
         client = self._get_client()
 
-        for use_json_mode in (True, False):
+        json_modes = (False,) if has_tools else (True, False)
+        for use_json_mode in json_modes:
             payload = dict(base_payload)
             if use_json_mode:
                 payload["response_format"] = {"type": "json_object"}
 
-            self.stats["deepseek_calls"] += 1
-            resp = await client.post(
-                self.config.deepseek_base_url,
+            data = await self._post_deepseek_with_retry(
+                client,
                 headers=headers,
-                json=payload,
-                timeout=timeout_s,
+                payload=payload,
+                timeout_s=timeout_s,
             )
-            resp.raise_for_status()
-            data = resp.json()
-            content = _extract_choice_content(data).strip()
+            content, tool_calls, reasoning_content = _extract_choice_message(data)
+            clean_content = content.strip()
             p_tok, c_tok, hit_tok = _extract_usage_tokens(data)
             self.stats["prompt_tokens"] += p_tok
             self.stats["completion_tokens"] += c_tok
             self.stats["cache_hit_tokens"] += hit_tok
 
-            if content:
-                return content, p_tok, c_tok, hit_tok
+            if clean_content or tool_calls:
+                return clean_content, tool_calls, reasoning_content, p_tok, c_tok, hit_tok
             if not use_json_mode:
                 break
 
         raise ValueError("DeepSeek returned empty content")
+
+    async def _call_deepseek(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        mode: str,
+        api_key: str,
+        min_max_tokens: int = 0,
+        timeout_override_s: float | None = None,
+        effort_override: str | None = None,
+        max_tokens_override: int | None = None,
+    ) -> tuple[str, int, int, int]:
+        content, _tool_calls, _reasoning, p_tok, c_tok, hit_tok = await self._call_deepseek_full(
+            messages,
+            mode=mode,
+            api_key=api_key,
+            min_max_tokens=min_max_tokens,
+            timeout_override_s=timeout_override_s,
+            effort_override=effort_override,
+            max_tokens_override=max_tokens_override,
+        )
+        return content, p_tok, c_tok, hit_tok
 
     def _to_ollama_messages(
         self,
         messages: list[dict[str, Any]],
         *,
         image_b64: str | None,
+        strip_tools: bool = True,
     ) -> list[dict[str, Any]]:
         ollama_messages: list[dict[str, Any]] = []
         last_idx = len(messages) - 1
         for idx, msg in enumerate(messages):
             role = str(msg.get("role", "user"))
+            if strip_tools and role == "tool":
+                continue
+            if strip_tools and role == "assistant" and msg.get("tool_calls") and not str(msg.get("content") or "").strip():
+                continue
             content = msg.get("content", "")
             if isinstance(content, list):
                 text_parts = [
@@ -1482,22 +1645,29 @@ class HybridBrain:
         messages: list[dict[str, Any]],
         *,
         image_b64: str | None,
+        emergency: bool = True,
     ) -> str:
         url = f"{self.config.ollama_base_url.rstrip('/')}/api/chat"
-        ollama_messages = self._to_ollama_messages(messages, image_b64=image_b64)
-        payload = {
+        ollama_messages = self._to_ollama_messages(messages, image_b64=image_b64, strip_tools=True)
+        payload: dict[str, Any] = {
             "model": self.config.ollama_model,
             "messages": ollama_messages,
             "stream": False,
             "format": "json",
             "keep_alive": self.config.ollama_keep_alive,
         }
+        if emergency:
+            payload["options"] = {"num_predict": int(self.config.local_emergency_max_tokens)}
+            timeout_s = float(self.config.local_emergency_timeout_s)
+        else:
+            timeout_s = float(self.config.ollama_timeout_s)
+
         self.stats["ollama_calls"] += 1
         client = self._get_ollama_client()
         self._ollama_inflight += 1
         try:
             await self._ensure_ollama_running(client)
-            resp = await client.post(url, json=payload, timeout=self.config.ollama_timeout_s)
+            resp = await client.post(url, json=payload, timeout=timeout_s)
             resp.raise_for_status()
             data = resp.json()
             msg = data.get("message")
@@ -1510,6 +1680,93 @@ class HybridBrain:
             if self._ollama_inflight == 0:
                 self._arm_ollama_idle_shutdown()
 
+    def _should_use_emergency_ollama(
+        self,
+        *,
+        privacy_active: bool,
+        is_interactive_user_reply: bool,
+        image_b64: str | None,
+        tools_required: bool,
+        tools_executed: bool,
+        is_worker: bool,
+    ) -> bool:
+        if is_worker or tools_required or tools_executed or not is_interactive_user_reply:
+            return False
+        if self.config.local_fallback_policy == "never":
+            return False
+        if self.config.local_fallback_policy == "always":
+            if privacy_active:
+                return bool(self.config.allow_local_in_privacy_mode)
+            return True
+        if image_b64 is not None:
+            return False
+        if privacy_active:
+            return bool(self.config.allow_local_in_privacy_mode)
+        return True
+
+    @staticmethod
+    def _tag_offline_bubble(bubble: str) -> str:
+        clean = str(bubble or "").strip()
+        if not clean:
+            return "[offline]"
+        if clean.lower().startswith("[offline]"):
+            return clean
+        return f"[offline] {clean}"
+
+    def _build_local_fallback_response(
+        self,
+        *,
+        snark_locked: bool,
+        frustration_active: bool,
+        privacy_active: bool,
+        tools_or_vision_blocked: bool,
+        ollama_err: Exception | None = None,
+    ) -> BrainResponse:
+        self.stats["local_fallbacks"] += 1
+        grounded = snark_locked or frustration_active
+        fallback_mood = "grounded" if grounded else "chill"
+        model_label = "local_fallback"
+
+        if privacy_active and not self.config.allow_local_in_privacy_mode:
+            model_label = "privacy_paused"
+            fallback_bubble = (
+                "Privacy mode is on—cloud chat is paused. Local shortcuts still work."
+                if not grounded
+                else "Privacy mode is on—cloud chat is paused, I'm still right here with local shortcuts."
+            )
+        elif tools_or_vision_blocked:
+            fallback_bubble = (
+                "I'm right here—DeepSeek is unreachable right now so I can't run tools or vision until it's back."
+                if grounded
+                else "DeepSeek is unreachable right now—can't run tools until it's back."
+            )
+        elif grounded:
+            fallback_bubble = "I'm right here—brain's offline for a second, take one small step."
+        elif isinstance(ollama_err, FileNotFoundError):
+            fallback_bubble = "Local Ollama isn't installed (ollama.exe not found)."
+        elif isinstance(ollama_err, httpx.HTTPStatusError) and ollama_err.response.status_code == 404:
+            fallback_bubble = (
+                f"Ollama model '{self.config.ollama_model}' isn't installed "
+                f"(run: ollama pull {self.config.ollama_model})."
+            )
+        elif isinstance(ollama_err, (httpx.TimeoutException, TimeoutError)):
+            fallback_bubble = f"Local Ollama timed out loading '{self.config.ollama_model}'."
+        elif isinstance(ollama_err, httpx.ConnectError):
+            fallback_bubble = "Local Ollama isn't reachable on 127.0.0.1:11434."
+        else:
+            fallback_bubble = "Brain's unreachable right now (check API key or local Ollama)."
+
+        return BrainResponse(
+            mood=fallback_mood,
+            delay_seconds=0.2,
+            bubble=fallback_bubble,
+            follow_up_mode="none",
+            memory_candidate=None,
+            provider="local_fallback",
+            model=model_label,
+            used_vision=False,
+        )
+
     async def respond(
         self,
         user_text: str,
@@ -1517,8 +1774,11 @@ class HybridBrain:
         context: BrainContext | None = None,
         mode: str = "banter",
         image_b64: str | None = None,
+        is_user_reply: bool = True,
+        tools_required: bool = False,
+        effort_override: str | None = None,
     ) -> BrainResponse:
-        """Generate a validated BrainResponse via DeepSeek, Ollama fallback, or local safety net."""
+        """Generate a validated BrainResponse via DeepSeek, emergency-only Ollama fallback, or local safety net."""
         ctx = context or BrainContext()
         eff_mode = "tutor" if str(mode).strip().lower() == "tutor" else "banter"
         snark_locked = bool(ctx.snark_locked)
@@ -1564,6 +1824,7 @@ class HybridBrain:
                     api_key=api_key,
                     min_max_tokens=min_max_tokens,
                     timeout_override_s=timeout_override_s,
+                    effort_override=effort_override,
                 )
                 parsed = parse_brain_response(
                     raw_text,
@@ -1576,6 +1837,11 @@ class HybridBrain:
                 if parsed["bubble"] and parsed["lookup"] is None:
                     self._history.append((str(user_text).strip(), parsed["bubble"]))
                     self._turn_count += 1
+                eff_effort = (
+                    effort_override
+                    if effort_override is not None
+                    else (self.config.tutor_reasoning_effort if eff_mode == "tutor" else self.config.banter_reasoning_effort)
+                )
                 return BrainResponse(
                     mood=parsed["mood"],
                     delay_seconds=parsed["delay_seconds"],
@@ -1592,14 +1858,33 @@ class HybridBrain:
                     actions=tuple(parsed["actions"]),
                     action_parse_errors=tuple(parsed["action_parse_errors"]),
                     lookup=parsed["lookup"],
+                    reasoning_effort_used=eff_effort,
                 )
             except Exception as exc:
                 self.stats["deepseek_failures"] += 1
-                logger.warning("DeepSeek request failed, falling back to Ollama: %s", self._scrub_secret(str(exc)))
+                logger.warning("DeepSeek request failed: %s", self._scrub_secret(str(exc)))
+
+        if not self._should_use_emergency_ollama(
+            privacy_active=privacy_active,
+            is_interactive_user_reply=is_user_reply,
+            image_b64=image_b64,
+            tools_required=tools_required,
+            tools_executed=False,
+            is_worker=False,
+        ):
+            if image_b64 is not None or tools_required:
+                self.stats["ollama_blocked_agentic"] += 1
+            return self._build_local_fallback_response(
+                snark_locked=snark_locked,
+                frustration_active=frustration_active,
+                privacy_active=privacy_active,
+                tools_or_vision_blocked=(image_b64 is not None or tools_required) and not privacy_active,
+            )
 
         ollama_err: Exception | None = None
         try:
-            raw_text = await self._call_ollama(messages, image_b64=image_b64)
+            is_emergency = self.config.local_fallback_policy == "emergency_only" and not privacy_active
+            raw_text = await self._call_ollama(messages, image_b64=image_b64, emergency=is_emergency)
             parsed = parse_brain_response(
                 raw_text,
                 snark_locked=snark_locked,
@@ -1608,13 +1893,14 @@ class HybridBrain:
             )
             if parsed["lookup_blocked"]:
                 self.stats["blocked_lookups"] += 1
-            if parsed["bubble"] and parsed["lookup"] is None:
-                self._history.append((str(user_text).strip(), parsed["bubble"]))
+            bubble = self._tag_offline_bubble(parsed["bubble"]) if is_emergency else parsed["bubble"]
+            if bubble and parsed["lookup"] is None:
+                self._history.append((str(user_text).strip(), bubble))
                 self._turn_count += 1
             return BrainResponse(
                 mood=parsed["mood"],
                 delay_seconds=parsed["delay_seconds"],
-                bubble=parsed["bubble"],
+                bubble=bubble,
                 follow_up_mode=parsed["follow_up_mode"],
                 memory_candidate=parsed["memory_candidate"],
                 provider="ollama",
@@ -1624,39 +1910,520 @@ class HybridBrain:
                 actions=tuple(parsed["actions"]),
                 action_parse_errors=tuple(parsed["action_parse_errors"]),
                 lookup=parsed["lookup"],
+                degraded_offline=is_emergency,
             )
         except Exception as exc:
             ollama_err = exc
             self.stats["ollama_failures"] += 1
             logger.warning("Ollama fallback failed, using local safety net: %s", self._scrub_secret(str(exc)))
 
-        self.stats["local_fallbacks"] += 1
-        grounded = snark_locked or frustration_active
-        fallback_mood = "grounded" if grounded else "chill"
-        if grounded:
-            fallback_bubble = "I'm right here—brain's offline for a second, take one small step."
-        elif isinstance(ollama_err, FileNotFoundError):
-            fallback_bubble = "Local Ollama isn't installed (ollama.exe not found)."
-        elif isinstance(ollama_err, httpx.HTTPStatusError) and ollama_err.response.status_code == 404:
-            fallback_bubble = (
-                f"Ollama model '{self.config.ollama_model}' isn't installed "
-                f"(run: ollama pull {self.config.ollama_model})."
+        return self._build_local_fallback_response(
+            snark_locked=snark_locked,
+            frustration_active=frustration_active,
+            privacy_active=privacy_active,
+            tools_or_vision_blocked=False,
+            ollama_err=ollama_err,
+        )
+
+    async def _run_tool_loop(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        user_text: str,
+        context: BrainContext,
+        mode: str,
+        registry: ToolRegistry | None,
+        tool_ctx: ToolContext | None,
+        openai_tools: list[dict[str, Any]] | None,
+        allow_tools: bool,
+        is_user_reply: bool,
+        is_worker: bool,
+        scope: str,
+        max_steps: int,
+        max_calls: int,
+        start_step: int,
+        calls_used: int,
+        initial_effort: str,
+        initial_used_vision: bool,
+        initial_used_dev_tools: bool,
+        image_b64: str | None,
+        on_tool_start: Callable[[str], None] | None,
+    ) -> BrainResponse:
+        snark_locked = bool(context.snark_locked)
+        frustration_active = bool(context.frustration_active)
+        privacy_active = bool(self._privacy_mode or context.privacy_mode)
+        eff_surface = "chat_window" if str(context.surface).strip().lower() == "chat_window" else "bubble"
+        allow_lookup = bool(context.lookup_allowed)
+        api_key = self._resolve_api_key()
+
+        min_max_tokens = (
+            512
+            if (
+                context.active_memory_inventory is not None
+                or context.activity_log is not None
+                or context.self_lookup_result is not None
             )
-        elif isinstance(ollama_err, (httpx.TimeoutException, TimeoutError)):
-            fallback_bubble = f"Local Ollama timed out loading '{self.config.ollama_model}'."
-        elif isinstance(ollama_err, httpx.ConnectError):
-            fallback_bubble = "Local Ollama isn't reachable on 127.0.0.1:11434."
-        else:
-            fallback_bubble = "Brain's unreachable right now (check API key or local Ollama)."
-        return BrainResponse(
-            mood=fallback_mood,
-            delay_seconds=0.2,
-            bubble=fallback_bubble,
-            follow_up_mode="none",
-            memory_candidate=None,
-            provider="local_fallback",
-            model="local_fallback",
-            used_vision=False,
+            else 0
+        )
+        timeout_override_s: float | None = None
+        if eff_surface == "chat_window":
+            min_max_tokens = max(min_max_tokens, self.config.chat_max_tokens)
+            base_timeout = self.config.tutor_timeout_s if mode == "tutor" else self.config.timeout_s
+            timeout_override_s = max(self.config.chat_timeout_s, base_timeout)
+
+        current_effort = initial_effort
+        used_vision = initial_used_vision
+        used_dev_tools = initial_used_dev_tools
+        tools_executed = calls_used > 0
+        total_p_tok = 0
+        total_c_tok = 0
+        total_hit_tok = 0
+
+        if privacy_active or not api_key:
+            if not self._should_use_emergency_ollama(
+                privacy_active=privacy_active,
+                is_interactive_user_reply=is_user_reply,
+                image_b64=image_b64,
+                tools_required=False,
+                tools_executed=tools_executed,
+                is_worker=is_worker,
+            ):
+                return self._build_local_fallback_response(
+                    snark_locked=snark_locked,
+                    frustration_active=frustration_active,
+                    privacy_active=privacy_active,
+                    tools_or_vision_blocked=(is_worker or image_b64 is not None) and not privacy_active,
+                )
+            return await self.respond(
+                user_text,
+                context=context,
+                mode=mode,
+                image_b64=image_b64,
+                is_user_reply=is_user_reply,
+                tools_required=False,
+                effort_override=current_effort,
+            )
+
+        self.stats["tool_loops"] += 1
+        eff_tools = openai_tools if (allow_tools and openai_tools) else None
+
+        for step in range(start_step, max_steps + 1):
+            step_tools = eff_tools if (step < max_steps and calls_used < max_calls) else None
+            tool_choice = "auto" if step_tools else ("none" if (not allow_tools and openai_tools) else None)
+            try:
+                content, tool_calls, reasoning_content, p_tok, c_tok, hit_tok = await self._call_deepseek_full(
+                    messages,
+                    mode=mode,
+                    api_key=api_key,
+                    min_max_tokens=max(min_max_tokens, 512 if step > 0 else 0),
+                    timeout_override_s=timeout_override_s,
+                    effort_override=current_effort,
+                    tools=step_tools,
+                    tool_choice=tool_choice,
+                )
+                total_p_tok += p_tok
+                total_c_tok += c_tok
+                total_hit_tok += hit_tok
+            except Exception as exc:
+                self.stats["deepseek_failures"] += 1
+                logger.warning("DeepSeek agent loop failed at step=%d: %s", step, self._scrub_secret(str(exc)))
+                if not self._should_use_emergency_ollama(
+                    privacy_active=privacy_active,
+                    is_interactive_user_reply=is_user_reply,
+                    image_b64=image_b64,
+                    tools_required=(step > 0 or tools_executed),
+                    tools_executed=tools_executed,
+                    is_worker=is_worker,
+                ):
+                    self.stats["ollama_blocked_agentic"] += 1
+                    return self._build_local_fallback_response(
+                        snark_locked=snark_locked,
+                        frustration_active=frustration_active,
+                        privacy_active=privacy_active,
+                        tools_or_vision_blocked=True,
+                    )
+                # Plain interactive step 0 failure with no tools executed -> emergency text-only Ollama
+                ollama_err: Exception | None = None
+                try:
+                    raw_text = await self._call_ollama(messages, image_b64=None, emergency=True)
+                    parsed = parse_brain_response(
+                        raw_text,
+                        snark_locked=snark_locked,
+                        frustration_active=frustration_active,
+                        allow_lookup=False,
+                    )
+                    bubble = self._tag_offline_bubble(parsed["bubble"])
+                    if bubble:
+                        self._history.append((str(user_text).strip(), bubble))
+                        self._turn_count += 1
+                    return BrainResponse(
+                        mood=parsed["mood"],
+                        delay_seconds=parsed["delay_seconds"],
+                        bubble=bubble,
+                        follow_up_mode="none",
+                        provider="ollama",
+                        model=self.config.ollama_model,
+                        raw_text=raw_text,
+                        degraded_offline=True,
+                    )
+                except Exception as oexc:
+                    ollama_err = oexc
+                    self.stats["ollama_failures"] += 1
+                    return self._build_local_fallback_response(
+                        snark_locked=snark_locked,
+                        frustration_active=frustration_active,
+                        privacy_active=privacy_active,
+                        tools_or_vision_blocked=False,
+                        ollama_err=ollama_err,
+                    )
+
+            if not tool_calls or not allow_tools or registry is None or tool_ctx is None or step >= max_steps:
+                parsed = parse_brain_response(
+                    content or "Done.",
+                    snark_locked=snark_locked,
+                    frustration_active=frustration_active,
+                    allow_lookup=allow_lookup and not tools_executed,
+                )
+                if parsed["lookup_blocked"]:
+                    self.stats["blocked_lookups"] += 1
+                if parsed["bubble"] and parsed["lookup"] is None:
+                    self._history.append((str(user_text).strip(), parsed["bubble"]))
+                    self._turn_count += 1
+                return BrainResponse(
+                    mood=parsed["mood"],
+                    delay_seconds=parsed["delay_seconds"],
+                    bubble=parsed["bubble"],
+                    follow_up_mode=parsed["follow_up_mode"],
+                    memory_candidate=parsed["memory_candidate"],
+                    provider="deepseek",
+                    model=self.config.deepseek_model,
+                    used_vision=used_vision,
+                    cache_hit_tokens=total_hit_tok,
+                    prompt_tokens=total_p_tok,
+                    completion_tokens=total_c_tok,
+                    raw_text=content,
+                    actions=tuple(parsed["actions"]),
+                    action_parse_errors=tuple(parsed["action_parse_errors"]),
+                    lookup=parsed["lookup"],
+                    tool_calls_executed=calls_used,
+                    used_dev_tools=used_dev_tools,
+                    reasoning_effort_used=current_effort,
+                )
+
+            assistant_msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": content or "",
+                "tool_calls": tool_calls,
+            }
+            if reasoning_content is not None:
+                assistant_msg["reasoning_content"] = reasoning_content
+            messages.append(assistant_msg)
+
+            pending_images: list[str] = []
+            step_tool_results: list[dict[str, Any]] = []
+            for idx, tc in enumerate(tool_calls):
+                tc_id = str(tc.get("id") or f"call_{step}_{idx}")
+                fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
+                tool_name = str(fn.get("name") or "").strip()
+                raw_args = str(fn.get("arguments") or "{}")
+
+                if calls_used >= max_calls:
+                    err_payload = json.dumps(
+                        {"ok": False, "error": f"Tool call budget ({max_calls}) reached for this turn. Summarize your findings now."}
+                    )
+                    tool_msg = {"role": "tool", "tool_call_id": tc_id, "content": err_payload}
+                    messages.append(tool_msg)
+                    step_tool_results.append(tool_msg)
+                    continue
+
+                try:
+                    parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+                except json.JSONDecodeError as exc:
+                    err_payload = json.dumps(
+                        {"ok": False, "error": f"Malformed JSON arguments ({exc.msg}). Retry with valid JSON object."}
+                    )
+                    tool_msg = {"role": "tool", "tool_call_id": tc_id, "content": err_payload}
+                    messages.append(tool_msg)
+                    step_tool_results.append(tool_msg)
+                    continue
+
+                if not isinstance(parsed_args, dict):
+                    err_payload = json.dumps(
+                        {"ok": False, "error": "Tool arguments must decode to a JSON object."}
+                    )
+                    tool_msg = {"role": "tool", "tool_call_id": tc_id, "content": err_payload}
+                    messages.append(tool_msg)
+                    step_tool_results.append(tool_msg)
+                    continue
+
+                tier = registry.resolve_tier(tool_name, parsed_args)
+                if tier == ToolTier.APPROVAL_REQUIRED and scope == "chat":
+                    now_mono = self._monotonic_clock()
+                    preview = sanitize_arguments_preview(parsed_args)
+                    pending = PendingApproval(
+                        tool_name=tool_name,
+                        arguments=parsed_args,
+                        sanitized_preview=preview,
+                        tool_call_id=tc_id,
+                        created_ts=now_mono,
+                        expires_at=now_mono + 90.0,
+                        continuation_messages=list(messages),
+                        prior_tool_results=list(step_tool_results),
+                        remaining_tool_calls=list(tool_calls[idx + 1 :]),
+                        step_index=step,
+                        calls_used=calls_used,
+                        user_text=user_text,
+                        mode=mode,
+                        surface=eff_surface,
+                        reasoning_effort=current_effort,
+                        used_vision=used_vision,
+                        used_dev_tools=used_dev_tools,
+                        image_b64=image_b64,
+                    )
+                    approval_bubble = (
+                        f"Approval needed to run `{tool_name}` ({preview}). "
+                        "Reply 'approve' to run or 'deny' to cancel (90s)."
+                    )
+                    return BrainResponse(
+                        mood="grounded" if (snark_locked or frustration_active) else "copilot",
+                        delay_seconds=0.1,
+                        bubble=approval_bubble,
+                        follow_up_mode="none",
+                        provider="deepseek",
+                        model=self.config.deepseek_model,
+                        used_vision=used_vision,
+                        cache_hit_tokens=total_hit_tok,
+                        prompt_tokens=total_p_tok,
+                        completion_tokens=total_c_tok,
+                        pending_approval=pending,
+                        tool_calls_executed=calls_used,
+                        used_dev_tools=used_dev_tools,
+                        reasoning_effort_used=current_effort,
+                    )
+
+                if callable(on_tool_start):
+                    try:
+                        on_tool_start(tool_name)
+                    except Exception:
+                        pass
+
+                calls_used += 1
+                tools_executed = True
+                self.stats["tool_calls_executed"] += 1
+                result: ToolResult = await registry.execute(
+                    tool_name,
+                    parsed_args,
+                    tool_ctx,
+                    approved=False,
+                    scope=scope,  # type: ignore[arg-type]
+                )
+                if result.is_dev_tool:
+                    used_dev_tools = True
+                    if current_effort == "none":
+                        current_effort = self.config.debug_reasoning_effort
+                if result.image_b64:
+                    used_vision = True
+                    pending_images.append(result.image_b64)
+
+                tool_msg = {"role": "tool", "tool_call_id": tc_id, "content": result.output}
+                messages.append(tool_msg)
+                step_tool_results.append(tool_msg)
+
+            for img_b64 in pending_images:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "[SCREEN PEEK IMAGE]"},
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
+                        ],
+                    }
+                )
+
+        # Fallback exit if loop bound reached cleanly
+        return self._build_local_fallback_response(
+            snark_locked=snark_locked,
+            frustration_active=frustration_active,
+            privacy_active=privacy_active,
+            tools_or_vision_blocked=True,
+        )
+
+    async def respond_with_tools(
+        self,
+        user_text: str,
+        *,
+        context: BrainContext | None = None,
+        registry: ToolRegistry | None = None,
+        tool_ctx: ToolContext | None = None,
+        mode: str = "banter",
+        image_b64: str | None = None,
+        allow_tools: bool = True,
+        is_user_reply: bool = True,
+        is_worker: bool = False,
+        scope: str = "chat",
+        max_steps: int | None = None,
+        max_calls: int | None = None,
+        effort_override: str | None = None,
+        on_tool_start: Callable[[str], None] | None = None,
+    ) -> BrainResponse:
+        """Run a bounded DeepSeek multi-step tool loop with emergency-only Ollama isolation."""
+        ctx = context or BrainContext()
+        eff_mode = "tutor" if str(mode).strip().lower() == "tutor" else "banter"
+        include_reanchor = (
+            not is_worker
+            and self.config.reanchor_every_turns > 0
+            and self._turn_count > 0
+            and (self._turn_count % self.config.reanchor_every_turns == 0)
+        )
+        messages = self.build_messages(
+            user_text,
+            context=ctx,
+            mode=eff_mode,
+            image_b64=image_b64,
+            include_reanchor=include_reanchor,
+            include_history=not is_worker,
+        )
+        self.stats["requests"] += 1
+
+        eff_effort = (
+            effort_override
+            if effort_override is not None
+            else (self.config.tutor_reasoning_effort if eff_mode == "tutor" else self.config.banter_reasoning_effort)
+        )
+        openai_tools = (
+            registry.get_openai_tools(scope=scope)  # type: ignore[arg-type]
+            if (allow_tools and registry is not None)
+            else None
+        )
+        eff_max_steps = max(1, int(max_steps if max_steps is not None else self.config.max_tool_steps))
+        eff_max_calls = max(1, int(max_calls if max_calls is not None else self.config.max_tool_calls_per_turn))
+
+        return await self._run_tool_loop(
+            messages=messages,
+            user_text=user_text,
+            context=ctx,
+            mode=eff_mode,
+            registry=registry,
+            tool_ctx=tool_ctx,
+            openai_tools=openai_tools,
+            allow_tools=allow_tools,
+            is_user_reply=is_user_reply,
+            is_worker=is_worker,
+            scope=scope,
+            max_steps=eff_max_steps,
+            max_calls=eff_max_calls,
+            start_step=0,
+            calls_used=0,
+            initial_effort=eff_effort,
+            initial_used_vision=bool(image_b64),
+            initial_used_dev_tools=False,
+            image_b64=image_b64,
+            on_tool_start=on_tool_start,
+        )
+
+    async def resume_after_approval(
+        self,
+        pending: PendingApproval,
+        *,
+        context: BrainContext,
+        registry: ToolRegistry,
+        tool_ctx: ToolContext,
+        on_tool_start: Callable[[str], None] | None = None,
+    ) -> BrainResponse:
+        """Execute an approved PendingApproval call, finish remaining step calls, and continue the loop."""
+        messages = list(pending.continuation_messages)
+        calls_used = int(pending.calls_used) + 1
+        self.stats["tool_calls_executed"] += 1
+        if callable(on_tool_start):
+            try:
+                on_tool_start(pending.tool_name)
+            except Exception:
+                pass
+
+        approved_res = await registry.execute(
+            pending.tool_name,
+            pending.arguments,
+            tool_ctx,
+            approved=True,
+            scope="chat",
+        )
+        used_dev_tools = bool(pending.used_dev_tools or approved_res.is_dev_tool)
+        used_vision = bool(pending.used_vision or approved_res.image_b64)
+        current_effort = pending.reasoning_effort or self.config.banter_reasoning_effort
+        if approved_res.is_dev_tool and current_effort == "none":
+            current_effort = self.config.debug_reasoning_effort
+
+        messages.append({"role": "tool", "tool_call_id": pending.tool_call_id, "content": approved_res.output})
+        pending_images: list[str] = [approved_res.image_b64] if approved_res.image_b64 else []
+
+        # Complete any remaining parallel tool_calls from that paused step (auto-executing READ_ONLY ones, denying unapproved APPROVAL_REQUIRED ones).
+        max_calls = int(self.config.max_tool_calls_per_turn)
+        for tc in pending.remaining_tool_calls:
+            tc_id = str(tc.get("id") or "call_rem")
+            fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
+            tname = str(fn.get("name") or "").strip()
+            raw_args = str(fn.get("arguments") or "{}")
+            if calls_used >= max_calls:
+                messages.append({"role": "tool", "tool_call_id": tc_id, "content": json.dumps({"ok": False, "error": "Tool call budget reached."})})
+                continue
+            try:
+                pargs = json.loads(raw_args) if raw_args.strip() else {}
+            except json.JSONDecodeError as exc:
+                messages.append({"role": "tool", "tool_call_id": tc_id, "content": json.dumps({"ok": False, "error": f"Malformed JSON arguments ({exc.msg})."})})
+                continue
+            if not isinstance(pargs, dict):
+                messages.append({"role": "tool", "tool_call_id": tc_id, "content": json.dumps({"ok": False, "error": "Arguments must be a JSON object."})})
+                continue
+            tier = registry.resolve_tier(tname, pargs)
+            if tier == ToolTier.APPROVAL_REQUIRED:
+                await registry.log_denial(tname, tier, "secondary_approval_skipped", tool_ctx)
+                messages.append({"role": "tool", "tool_call_id": tc_id, "content": json.dumps({"ok": False, "error": f"Tool '{tname}' also requires separate approval."})})
+                continue
+            calls_used += 1
+            self.stats["tool_calls_executed"] += 1
+            res = await registry.execute(tname, pargs, tool_ctx, approved=False, scope="chat")
+            if res.is_dev_tool:
+                used_dev_tools = True
+                if current_effort == "none":
+                    current_effort = self.config.debug_reasoning_effort
+            if res.image_b64:
+                used_vision = True
+                pending_images.append(res.image_b64)
+            messages.append({"role": "tool", "tool_call_id": tc_id, "content": res.output})
+
+        for img_b64 in pending_images:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "[SCREEN PEEK IMAGE]"},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
+                    ],
+                }
+            )
+
+        openai_tools = registry.get_openai_tools(scope="chat")
+        return await self._run_tool_loop(
+            messages=messages,
+            user_text=pending.user_text,
+            context=context,
+            mode=pending.mode,
+            registry=registry,
+            tool_ctx=tool_ctx,
+            openai_tools=openai_tools,
+            allow_tools=True,
+            is_user_reply=True,
+            is_worker=False,
+            scope="chat",
+            max_steps=int(self.config.max_tool_steps),
+            max_calls=max_calls,
+            start_step=int(pending.step_index) + 1,
+            calls_used=calls_used,
+            initial_effort=current_effort,
+            initial_used_vision=used_vision,
+            initial_used_dev_tools=used_dev_tools,
+            image_b64=pending.image_b64,
+            on_tool_start=on_tool_start,
         )
 
     @staticmethod

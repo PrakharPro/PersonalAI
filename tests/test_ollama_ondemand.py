@@ -82,6 +82,7 @@ async def test_ollama_not_started_on_init_or_cloud_turn_and_stops_on_idle(
             ollama_idle_shutdown_s=0.08,
             ollama_startup_timeout_s=2.0,
             privacy_mode=False,
+            allow_local_in_privacy_mode=True,
         ),
         transport=httpx.MockTransport(_handler),
         ollama_launcher=_launcher,
@@ -135,7 +136,7 @@ async def test_ollama_stops_on_privacy_exit_and_close_and_reuses_external() -> N
 
     # A. Switching out of privacy mode stops managed Ollama immediately
     brain_a = HybridBrain(
-        BrainConfig(privacy_mode=True, ollama_idle_shutdown_s=60.0),
+        BrainConfig(privacy_mode=True, allow_local_in_privacy_mode=True, ollama_idle_shutdown_s=60.0),
         transport=httpx.MockTransport(_handler),
         ollama_launcher=_launcher,
         ollama_binary_finder=lambda _cfg: "ollama.exe",
@@ -157,7 +158,7 @@ async def test_ollama_stops_on_privacy_exit_and_close_and_reuses_external() -> N
     server_up[0] = False
     launched.clear()
     brain_b = HybridBrain(
-        BrainConfig(privacy_mode=True, ollama_idle_shutdown_s=60.0),
+        BrainConfig(privacy_mode=True, allow_local_in_privacy_mode=True, ollama_idle_shutdown_s=60.0),
         transport=httpx.MockTransport(_handler),
         ollama_launcher=_launcher,
         ollama_binary_finder=lambda _cfg: "ollama.exe",
@@ -173,7 +174,7 @@ async def test_ollama_stops_on_privacy_exit_and_close_and_reuses_external() -> N
     server_up[0] = True
     launched.clear()
     brain_ext = HybridBrain(
-        BrainConfig(privacy_mode=True, ollama_idle_shutdown_s=0.05),
+        BrainConfig(privacy_mode=True, allow_local_in_privacy_mode=True, ollama_idle_shutdown_s=0.05),
         transport=httpx.MockTransport(_handler),
         ollama_launcher=_launcher,
         ollama_binary_finder=lambda _cfg: "ollama.exe",
@@ -211,7 +212,7 @@ async def test_loopback_proxy_bypass_and_diagnostic_fallbacks(
         raise httpx.ConnectError("refused", request=request)
 
     brain_missing = HybridBrain(
-        BrainConfig(privacy_mode=True),
+        BrainConfig(privacy_mode=True, allow_local_in_privacy_mode=True),
         transport=httpx.MockTransport(_down_handler),
         ollama_launcher=lambda _exe: _FakeProc(),
         ollama_binary_finder=lambda _cfg: None,
@@ -230,7 +231,7 @@ async def test_loopback_proxy_bypass_and_diagnostic_fallbacks(
         return httpx.Response(404, json={"error": "model 'phi4-mini' not found"}, request=request)
 
     brain_404 = HybridBrain(
-        BrainConfig(privacy_mode=True, ollama_model="phi4-mini"),
+        BrainConfig(privacy_mode=True, allow_local_in_privacy_mode=True, ollama_model="phi4-mini"),
         transport=httpx.MockTransport(_404_handler),
         ollama_launcher=lambda _exe: _FakeProc(),
         ollama_binary_finder=lambda _cfg: "ollama.exe",
@@ -249,7 +250,7 @@ async def test_loopback_proxy_bypass_and_diagnostic_fallbacks(
         raise httpx.ReadTimeout("timed out", request=request)
 
     brain_to = HybridBrain(
-        BrainConfig(privacy_mode=True, ollama_model="phi4-mini"),
+        BrainConfig(privacy_mode=True, allow_local_in_privacy_mode=True, ollama_model="phi4-mini"),
         transport=httpx.MockTransport(_timeout_handler),
         ollama_launcher=lambda _exe: _FakeProc(),
         ollama_binary_finder=lambda _cfg: "ollama.exe",

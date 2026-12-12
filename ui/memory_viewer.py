@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
 from core.memory import (
     ACTIVITY_ACTION_TYPES,
     MEMORY_CATEGORIES,
+    VALID_JOB_STATUSES,
     MemoryRecord,
     MemoryStore,
     ProvenanceError,
@@ -74,6 +75,14 @@ _PROVENANCE_COLORS: dict[str, tuple[str, str]] = {
 }
 
 ACTIVITY_LOG_TAB_KEY = "__activity_log__"
+BACKGROUND_JOBS_TAB_KEY = "__background_jobs__"
+_JOB_STATUS_COLORS: dict[str, tuple[str, str]] = {
+    "queued": ("#5FA5E1", "#1A2B3D"),
+    "running": ("#D7A85A", "#362B1A"),
+    "completed": ("#69C391", "#1B3326"),
+    "failed": ("#D76E5F", "#3B1E1B"),
+    "cancelled": ("#A9B4C4", "#252932"),
+}
 _RESTORABLE_ACTION_TYPES: frozenset[str] = frozenset({"memory_forget", "memory_clear_category"})
 _ACTION_TYPE_COLORS: dict[str, tuple[str, str]] = {
     "memory_add": ("#69C391", "#1B3326"),
@@ -93,6 +102,9 @@ _ACTION_TYPE_COLORS: dict[str, tuple[str, str]] = {
     "privacy_mode": ("#A9B4C4", "#252932"),
     "autonomous_quip": ("#C39BD3", "#2D2136"),
     "work_state_calibrated": ("#6CD4B5", "#19332D"),
+    "tool_call": ("#6BC6D6", "#183036"),
+    "tool_denied": ("#E08A79", "#3B1E1B"),
+    "background_job_completed": ("#69C391", "#1B3326"),
 }
 
 _DARK_SLATE_STYLESHEET = """
@@ -339,6 +351,7 @@ class MemoryViewerWindow(QMainWindow):
         self._store_closed = False
         self._row_records: list[MemoryRecord] = []
         self._activity_rows: list[dict[str, Any]] = []
+        self._job_rows: list[dict[str, Any]] = []
 
         self.setWindowTitle("Desktop Friend — Memory Viewer")
         self.resize(920, 600)
@@ -379,6 +392,8 @@ class MemoryViewerWindow(QMainWindow):
             self.category_tabs.setTabData(idx, cat_key)
         act_idx = self.category_tabs.addTab("Activity Log")
         self.category_tabs.setTabData(act_idx, ACTIVITY_LOG_TAB_KEY)
+        jobs_idx = self.category_tabs.addTab("Background Jobs")
+        self.category_tabs.setTabData(jobs_idx, BACKGROUND_JOBS_TAB_KEY)
         self.category_tabs.currentChanged.connect(self._on_tab_changed)
         root.addWidget(self.category_tabs)
 
@@ -529,6 +544,72 @@ class MemoryViewerWindow(QMainWindow):
 
         self._view_stack.addWidget(self._activity_page)
 
+        # Page 2: Background Jobs View
+        self._jobs_page = QWidget(self._view_stack)
+        jobs_layout = QVBoxLayout(self._jobs_page)
+        jobs_layout.setContentsMargins(0, 0, 0, 0)
+        jobs_layout.setSpacing(10)
+
+        jobs_filter_row = QHBoxLayout()
+        jobs_filter_row.setSpacing(8)
+        jobs_filter_row.addWidget(QLabel("Status:", self._jobs_page))
+        self.job_status_combo = QComboBox(self._jobs_page)
+        self.job_status_combo.addItem("All Statuses", None)
+        for st in VALID_JOB_STATUSES:
+            self.job_status_combo.addItem(st, st)
+        self.job_status_combo.currentIndexChanged.connect(lambda _idx: self.refresh_jobs())
+        jobs_filter_row.addWidget(self.job_status_combo)
+        jobs_filter_row.addStretch(1)
+        jobs_layout.addLayout(jobs_filter_row)
+
+        self.jobs_table = QTableWidget(0, 5, self._jobs_page)
+        self.jobs_table.setHorizontalHeaderLabels(
+            ["ID", "Type", "Priority", "Status", "Summary"]
+        )
+        self.jobs_table.setAlternatingRowColors(True)
+        self.jobs_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.jobs_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.jobs_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.jobs_table.verticalHeader().setVisible(False)
+        self.jobs_table.setWordWrap(True)
+
+        jobs_header = self.jobs_table.horizontalHeader()
+        jobs_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        jobs_header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        jobs_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        jobs_header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        jobs_header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.jobs_table.itemSelectionChanged.connect(self._on_job_selection_changed)
+        jobs_layout.addWidget(self.jobs_table, 2)
+
+        self.job_detail_view = QPlainTextEdit(self._jobs_page)
+        self.job_detail_view.setReadOnly(True)
+        self.job_detail_view.setPlaceholderText("Select a background job to inspect its output or payload...")
+        self.job_detail_view.setMinimumHeight(110)
+        jobs_layout.addWidget(self.job_detail_view, 1)
+
+        jobs_actions_row = QHBoxLayout()
+        jobs_actions_row.setSpacing(8)
+        self.job_run_now_button = QPushButton("Run Now", self._jobs_page)
+        self.job_run_now_button.setObjectName("PrimaryButton")
+        self.job_run_now_button.setEnabled(False)
+        self.job_run_now_button.clicked.connect(self.promote_selected_job_now)
+        jobs_actions_row.addWidget(self.job_run_now_button)
+
+        self.job_cancel_button = QPushButton("Cancel Job", self._jobs_page)
+        self.job_cancel_button.setObjectName("DangerButton")
+        self.job_cancel_button.setEnabled(False)
+        self.job_cancel_button.clicked.connect(self.cancel_selected_job)
+        jobs_actions_row.addWidget(self.job_cancel_button)
+
+        jobs_actions_row.addStretch(1)
+        self.jobs_count_label = QLabel("0 jobs", self._jobs_page)
+        self.jobs_count_label.setObjectName("CountLabel")
+        jobs_actions_row.addWidget(self.jobs_count_label)
+        jobs_layout.addLayout(jobs_actions_row)
+
+        self._view_stack.addWidget(self._jobs_page)
+
         self.refresh()
 
     # ------------------------------------------------------------------
@@ -540,9 +621,24 @@ class MemoryViewerWindow(QMainWindow):
             return False
         return self.category_tabs.tabData(idx) == ACTIVITY_LOG_TAB_KEY
 
+    def is_jobs_view(self) -> bool:
+        idx = self.category_tabs.currentIndex()
+        if idx < 0:
+            return False
+        return self.category_tabs.tabData(idx) == BACKGROUND_JOBS_TAB_KEY
+
     def show_activity_log(self) -> None:
         for idx in range(self.category_tabs.count()):
             if self.category_tabs.tabData(idx) == ACTIVITY_LOG_TAB_KEY:
+                if self.category_tabs.currentIndex() != idx:
+                    self.category_tabs.setCurrentIndex(idx)
+                else:
+                    self.refresh()
+                return
+
+    def show_background_jobs(self) -> None:
+        for idx in range(self.category_tabs.count()):
+            if self.category_tabs.tabData(idx) == BACKGROUND_JOBS_TAB_KEY:
                 if self.category_tabs.currentIndex() != idx:
                     self.category_tabs.setCurrentIndex(idx)
                 else:
@@ -554,7 +650,7 @@ class MemoryViewerWindow(QMainWindow):
         if idx < 0:
             return None
         data = self.category_tabs.tabData(idx)
-        if data is None or data == ACTIVITY_LOG_TAB_KEY:
+        if data is None or data in (ACTIVITY_LOG_TAB_KEY, BACKGROUND_JOBS_TAB_KEY):
             return None
         return str(data)
 
@@ -562,7 +658,7 @@ class MemoryViewerWindow(QMainWindow):
         target = category.strip().lower() if isinstance(category, str) else None
         for idx in range(self.category_tabs.count()):
             tab_data = self.category_tabs.tabData(idx)
-            if tab_data == ACTIVITY_LOG_TAB_KEY:
+            if tab_data in (ACTIVITY_LOG_TAB_KEY, BACKGROUND_JOBS_TAB_KEY):
                 continue
             if tab_data == target:
                 if self.category_tabs.currentIndex() != idx:
@@ -612,7 +708,12 @@ class MemoryViewerWindow(QMainWindow):
     # Refresh & Table Rendering
     # ------------------------------------------------------------------
     def refresh(self) -> list[MemoryRecord]:
-        self._view_stack.setCurrentIndex(1 if self.is_activity_log_view() else 0)
+        if self.is_jobs_view():
+            self._view_stack.setCurrentIndex(2)
+        elif self.is_activity_log_view():
+            self._view_stack.setCurrentIndex(1)
+        else:
+            self._view_stack.setCurrentIndex(0)
         prev_selected_id = self.selected_memory().id if self.selected_memory() is not None else None
 
         summary = self._store.get_rolling_summary(days=7)
@@ -645,7 +746,112 @@ class MemoryViewerWindow(QMainWindow):
             self.select_memory_by_id(prev_selected_id)
         self._update_action_buttons()
         self.refresh_activity_log()
+        self.refresh_jobs()
         return list(records)
+
+    def displayed_jobs(self) -> list[dict[str, Any]]:
+        return list(self._job_rows)
+
+    def selected_job(self) -> dict[str, Any] | None:
+        row = self.jobs_table.currentRow()
+        if 0 <= row < len(self._job_rows):
+            return self._job_rows[row]
+        return None
+
+    def select_job_by_id(self, job_id: int) -> bool:
+        for row, job in enumerate(self._job_rows):
+            if int(job["id"]) == int(job_id):
+                self.jobs_table.selectRow(row)
+                self._on_job_selection_changed()
+                return True
+        return False
+
+    def refresh_jobs(self) -> list[dict[str, Any]]:
+        if not hasattr(self._store, "list_jobs"):
+            return []
+        prev_id = int(self.selected_job()["id"]) if self.selected_job() is not None else None
+        status_filter = self.job_status_combo.currentData()
+        jobs = self._store.list_jobs(
+            status=str(status_filter) if status_filter else None,
+            limit=100,
+        )
+        self._populate_jobs_table(jobs)
+        if prev_id is not None:
+            self.select_job_by_id(prev_id)
+        self._on_job_selection_changed()
+        return list(jobs)
+
+    def _populate_jobs_table(self, jobs: list[dict[str, Any]]) -> None:
+        self._job_rows = list(jobs)
+        self.jobs_table.setRowCount(len(jobs))
+        for row, job in enumerate(jobs):
+            id_item = QTableWidgetItem(f"#{int(job['id'])}")
+            id_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            type_item = QTableWidgetItem(str(job.get("job_type", "")))
+            type_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            prio_item = QTableWidgetItem(str(job.get("priority", "")))
+            prio_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            st = str(job.get("status", ""))
+            st_item = QTableWidgetItem(st)
+            st_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            fg_hex, bg_hex = _JOB_STATUS_COLORS.get(st, ("#CBD3E1", "#252932"))
+            st_item.setForeground(QColor(fg_hex))
+            st_item.setBackground(QColor(bg_hex))
+
+            summary = str(job.get("result_summary") or job.get("error") or f"run_after={job.get('run_after', '')}")
+            sum_item = QTableWidgetItem(summary)
+            sum_item.setToolTip(summary)
+
+            for col, item in enumerate((id_item, type_item, prio_item, st_item, sum_item)):
+                self.jobs_table.setItem(row, col, item)
+        self.jobs_table.resizeRowsToContents()
+        count = len(jobs)
+        self.jobs_count_label.setText(f"{count} {'job' if count == 1 else 'jobs'}")
+
+    def _on_job_selection_changed(self) -> None:
+        job = self.selected_job()
+        if job is None:
+            self.job_run_now_button.setEnabled(False)
+            self.job_cancel_button.setEnabled(False)
+            self.job_detail_view.setPlainText("")
+            return
+        st = str(job.get("status", ""))
+        self.job_run_now_button.setEnabled(st == "queued" and str(job.get("priority", "")) != "now")
+        self.job_cancel_button.setEnabled(st in ("queued", "running"))
+        detail = (
+            str(job.get("result_markdown") or "").strip()
+            or str(job.get("error") or "").strip()
+            or str(job.get("result_summary") or "").strip()
+            or f"Payload: {job.get('payload_json', '{}')}\nRun after: {job.get('run_after', '')}"
+        )
+        self.job_detail_view.setPlainText(detail)
+
+    def promote_selected_job_now(self) -> bool:
+        job = self.selected_job()
+        if job is None:
+            return False
+        jid = int(job["id"])
+        if self._store.promote_job_now(jid):
+            self.refresh_jobs()
+            self.select_job_by_id(jid)
+            self.status_message.emit(f"Promoted job #{jid} to run now")
+            return True
+        return False
+
+    def cancel_selected_job(self) -> bool:
+        job = self.selected_job()
+        if job is None:
+            return False
+        jid = int(job["id"])
+        if self._store.cancel_job(jid):
+            self.refresh_jobs()
+            self.select_job_by_id(jid)
+            self.status_message.emit(f"Cancelled job #{jid}")
+            return True
+        return False
 
     def displayed_activities(self) -> list[dict[str, Any]]:
         return list(self._activity_rows)

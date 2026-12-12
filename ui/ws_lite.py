@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import os
 import socket
 import struct
@@ -9,6 +8,18 @@ import threading
 
 _WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 DEFAULT_MAX_FRAME_SIZE = 1_048_576  # 1 MiB safety cap for 64-bit length frames
+
+
+def _sha1_digest(data: bytes) -> bytes:
+    """Compute RFC-6455 SHA-1 digest without loading OpenSSL libcrypto (~5 MB RSS)."""
+    try:
+        import _sha1  # type: ignore[import-not-found]
+
+        return _sha1.sha1(data).digest()
+    except ImportError:
+        import hashlib
+
+        return hashlib.sha1(data).digest()
 
 
 class WsClosed(Exception):
@@ -81,7 +92,7 @@ class LiteWebSocketClient:
 
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         expected_accept = base64.b64encode(
-            hashlib.sha1((key + _WS_MAGIC).encode("ascii")).digest()
+            _sha1_digest((key + _WS_MAGIC).encode("ascii"))
         ).decode("ascii")
 
         host_header = f"{self._host}:{self._port}"

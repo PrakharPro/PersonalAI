@@ -128,6 +128,8 @@ class CompanionState:
         self._unsubscribers: list[Callable[[], None]] = []
         self._bus: EventBus | None = None
         self._local_system_events: deque[dict[str, str]] = deque(maxlen=20)
+        self.pending_approval: Any = None
+        self.active_workspace_override: str | None = None
 
     def attach(self, bus: EventBus) -> None:
         """Subscribe synchronous CRITICAL handlers so state updates before rules read it."""
@@ -308,6 +310,27 @@ class CompanionState:
 
     def set_allow_assistant_peek(self, enabled: bool) -> None:
         self.allow_assistant_peek = bool(enabled)
+
+    def set_pending_approval(self, pending: Any) -> None:
+        self.pending_approval = pending
+
+    def clear_pending_approval(self) -> Any:
+        prev = self.pending_approval
+        self.pending_approval = None
+        return prev
+
+    def get_active_pending_approval(self, now: float | None = None) -> Any | None:
+        pending = self.pending_approval
+        if pending is None:
+            return None
+        cur = self._clock() if now is None else float(now)
+        is_exp = getattr(pending, "is_expired", None)
+        if callable(is_exp) and is_exp(cur):
+            return None
+        exp_at = getattr(pending, "expires_at", None)
+        if isinstance(exp_at, (int, float)) and cur >= float(exp_at):
+            return None
+        return pending
 
     def to_runtime_snapshot(self, *, now_epoch: float | None = None) -> dict[str, Any]:
         """Serialize persistent runtime state flags and active contract for restart continuity."""

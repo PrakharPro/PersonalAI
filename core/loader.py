@@ -49,6 +49,10 @@ class PluginContext:
     dialogue: Any = None
     memory: Any = None
     brain: Any = None
+    tools: Any = None
+    mcp_manager: Any = None
+    workspace_manager: Any = None
+    worker: Any = None
 
 
 @dataclass(slots=True)
@@ -148,6 +152,10 @@ class PluginLoader:
         dialogue: Any = None,
         memory: Any = None,
         brain: Any = None,
+        tools: Any = None,
+        mcp_manager: Any = None,
+        workspace_manager: Any = None,
+        worker: Any = None,
     ) -> None:
         self.bus = bus
         self.config_path = Path(config_path)
@@ -158,6 +166,10 @@ class PluginLoader:
         self.dialogue = dialogue
         self.memory = memory
         self.brain = brain
+        self.tools = tools
+        self.mcp_manager = mcp_manager
+        self.workspace_manager = workspace_manager
+        self.worker = worker
         self.global_config: dict[str, Any] = self._load_config()
         self.loaded_plugins: dict[str, _LoadedPlugin] = {}
         self.start_order: list[str] = []
@@ -243,6 +255,10 @@ class PluginLoader:
             dialogue=self.dialogue,
             memory=self.memory,
             brain=self.brain,
+            tools=self.tools,
+            mcp_manager=self.mcp_manager,
+            workspace_manager=self.workspace_manager,
+            worker=self.worker,
         )
         entry = _LoadedPlugin(spec=spec)
 

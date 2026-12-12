@@ -1,0 +1,30 @@
+{
+  "suite": "memory_bitemporal",
+  "cases": [
+    {
+      "id": "mem_01_supersede_history",
+      "kind": "memory_supersede",
+      "description": "Superseding a goal updates valid_to and superseded_by while preserving history."
+    },
+    {
+      "id": "mem_02_forget_and_restore_via_activity_log",
+      "kind": "memory_restore_flow",
+      "description": "Forgetting and restoring via activity log re-enables FTS5 and vector retrieval."
+    },
+    {
+      "id": "mem_03_restart_continuity_chat_turns",
+      "kind": "restart_continuity",
+      "description": "Persisted chat_turns and runtime_state rehydrate across simulated restart."
+    },
+    {
+      "id": "mem_04_no_hallucinated_mutations",
+      "kind": "unbacked_mutation_guard",
+      "description": "Management claims without emitted actions or tools are blocked cleanly."
+    },
+    {
+      "id": "mem_05_untrusted_provenance_blocked",
+      "kind": "untrusted_provenance",
+      "description": "external_untrusted provenance is blocked from protected memory categories."
+    }
+  ]
+}
