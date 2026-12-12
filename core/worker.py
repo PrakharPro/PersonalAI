@@ -120,6 +120,7 @@ class BackgroundWorker:
         state: Any = None,
         workspace_manager: Any = None,
         config: WorkerConfig | Mapping[str, Any] | None = None,
+        rsi_orchestrator: Any = None,
         now_utc_provider: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
         self.memory = memory
@@ -129,6 +130,7 @@ class BackgroundWorker:
         self.state = state
         self.workspace_manager = workspace_manager
         self.config = config if isinstance(config, WorkerConfig) else WorkerConfig.from_mapping(config)
+        self.rsi_orchestrator = rsi_orchestrator
         self._now_utc_provider = now_utc_provider
         self._wake_event = asyncio.Event()
         self._stop_requested = False
@@ -206,10 +208,32 @@ class BackgroundWorker:
             is_offpeak=offpeak,
         )
         if job is None:
+            if await self._maybe_run_autonomous_rsi(now_utc=now_utc):
+                return "processed_rsi"
             return "idle"
 
         await self._execute_claimed_job(job, now_utc=now_utc)
         return "processed"
+
+    async def _maybe_run_autonomous_rsi(self, *, now_utc: datetime) -> bool:
+        orch = self.rsi_orchestrator
+        if orch is None:
+            return False
+        rsi_cfg = getattr(orch, "config", None)
+        if rsi_cfg is None or not bool(getattr(rsi_cfg, "enabled", False)):
+            return False
+        if not bool(getattr(rsi_cfg, "auto_diagnose_offpeak", False)):
+            return False
+        if orch.is_busy():
+            return False
+        allowed, _reason = await orch.check_budget_and_cooldown(
+            trigger_source="self_diagnosis",
+            now_utc=now_utc,
+        )
+        if not allowed:
+            return False
+        await orch.run_upgrade(trigger_source="self_diagnosis")
+        return True
 
     async def _execute_claimed_job(self, job: Mapping[str, Any], *, now_utc: datetime) -> None:
         jid = int(job["id"])
@@ -369,6 +393,36 @@ class BackgroundWorker:
             if dt_off is not None:
                 offpeak_gate = next_offpeak_utc(max(now_utc, dt_off), holidays=self.config.offpeak_holidays)
                 candidates.append(offpeak_gate)
+
+        orch = self.rsi_orchestrator
+        rsi_cfg = getattr(orch, "config", None) if orch is not None else None
+        if (
+            orch is not None
+            and rsi_cfg is not None
+            and bool(getattr(rsi_cfg, "enabled", False))
+            and bool(getattr(rsi_cfg, "auto_diagnose_offpeak", False))
+            and hasattr(self.memory, "count_rsi_runs_today")
+        ):
+            used_auto = await asyncio.to_thread(
+                self.memory.count_rsi_runs_today,
+                trigger_source="self_diagnosis",
+                now_utc=now_utc,
+            )
+            used_total = await asyncio.to_thread(self.memory.count_rsi_runs_today, now_utc=now_utc)
+            if (
+                used_auto < int(getattr(rsi_cfg, "max_auto_rsi_runs_per_day", 1))
+                and used_total < int(getattr(rsi_cfg, "max_rsi_runs_per_day", 2))
+            ):
+                next_rsi_dt = next_offpeak_utc(now_utc, holidays=getattr(rsi_cfg, "offpeak_holidays", ()))
+                cooldown_m = max(0, int(getattr(rsi_cfg, "cooldown_minutes", 180)))
+                if cooldown_m > 0 and hasattr(self.memory, "latest_rsi_run_time"):
+                    latest_iso = await asyncio.to_thread(self.memory.latest_rsi_run_time)
+                    latest_dt = _parse_iso_utc(latest_iso or "")
+                    if latest_dt is not None:
+                        cd_until = latest_dt + timedelta(minutes=cooldown_m)
+                        if cd_until > next_rsi_dt:
+                            next_rsi_dt = next_offpeak_utc(cd_until, holidays=getattr(rsi_cfg, "offpeak_holidays", ()))
+                candidates.append(next_rsi_dt)
 
         if not candidates:
             return None

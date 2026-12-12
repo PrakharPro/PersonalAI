@@ -172,6 +172,17 @@ def build_static_capability_manifest(
         "never used for tools, vision, or worker jobs."
     )
 
+    rsi_cfg = cfg.get("rsi", {})
+    rsi_cfg_enabled = bool(rsi_cfg.get("enabled", True)) if isinstance(rsi_cfg, Mapping) else True
+    rsi_registered = True if registry is None else (registry.get("rsi_list_runs") is not None)
+    if rsi_cfg_enabled and rsi_registered:
+        rsi_line = (
+            "- Self-Improvement (RSI): isolated worktree upgrades via agy CLI + independent pytest/eval/resource "
+            "verification (explicit user approval required to merge)."
+        )
+    else:
+        rsi_line = "- Self-Improvement (RSI): disabled in configuration."
+
     grounding_line = (
         "- Tool Grounding Rule: your exact callable tools are in the API tools schema; call self_inspect "
         "whenever you need live toggles, budgets, or current queue state—never claim you lack a capability "
@@ -188,6 +199,7 @@ def build_static_capability_manifest(
             mcp_line,
             tools_line,
             worker_line,
+            rsi_line,
             routing_line,
             grounding_line,
         ]

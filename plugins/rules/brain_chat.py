@@ -113,6 +113,10 @@ _WORKSPACE_SET_PREFIXES: tuple[str, ...] = ("workspace ", "/workspace ")
 _JOBS_LIST_EXACT = frozenset({"jobs", "/jobs"})
 _SHOW_JOB_RE = re.compile(r"^(?:show\s+job|/job)\s+#?(\d+)$", flags=re.IGNORECASE)
 _RUN_JOB_NOW_RE = re.compile(r"^run\s+job\s+#?(\d+)\s+now$", flags=re.IGNORECASE)
+_RSI_STATUS_EXACT = frozenset({"rsi status", "/rsi status"})
+_RSI_DIFF_RE = re.compile(r"^(?:/?rsi\s+diff)\s+#?(\d+)$", flags=re.IGNORECASE)
+_RSI_MERGE_RE = re.compile(r"^(?:/?merge\s+rsi)\s+#?(\d+)$", flags=re.IGNORECASE)
+_RSI_REJECT_RE = re.compile(r"^(?:/?reject\s+rsi)\s+#?(\d+)$", flags=re.IGNORECASE)
 _CODING_PROCESS_HINTS: tuple[str, ...] = (
     "code.exe",
     "cursor.exe",
@@ -563,6 +567,44 @@ def classify_quick_reply(
             needs_vision=False,
             clean_text=raw,
             argument=run_job_m.group(1),
+        )
+
+    if low_norm in _RSI_STATUS_EXACT:
+        return QuickReplyClassification(
+            kind="rsi_status",
+            mode="banter",
+            needs_vision=False,
+            clean_text=raw,
+        )
+
+    rsi_diff_m = _RSI_DIFF_RE.fullmatch(low_norm)
+    if rsi_diff_m:
+        return QuickReplyClassification(
+            kind="rsi_diff",
+            mode="banter",
+            needs_vision=False,
+            clean_text=raw,
+            argument=rsi_diff_m.group(1),
+        )
+
+    rsi_merge_m = _RSI_MERGE_RE.fullmatch(low_norm)
+    if rsi_merge_m:
+        return QuickReplyClassification(
+            kind="rsi_merge",
+            mode="banter",
+            needs_vision=False,
+            clean_text=raw,
+            argument=rsi_merge_m.group(1),
+        )
+
+    rsi_reject_m = _RSI_REJECT_RE.fullmatch(low_norm)
+    if rsi_reject_m:
+        return QuickReplyClassification(
+            kind="rsi_reject",
+            mode="banter",
+            needs_vision=False,
+            clean_text=raw,
+            argument=rsi_reject_m.group(1),
         )
 
     matched_ws, ws_alias = _strip_ci_prefix(raw, _WORKSPACE_SET_PREFIXES)
@@ -1152,6 +1194,107 @@ class BrainChatRule:
                 self._emit_reply_intent(
                     text=msg_text,
                     pose="grounded" if snark_locked_now else "copilot",
+                    surface=surface,
+                )
+                return
+
+            if classified.kind == "rsi_status":
+                if self._ctx.memory is None or not hasattr(self._ctx.memory, "list_rsi_runs"):
+                    msg_text = "RSI ledger is unavailable."
+                else:
+                    runs = await asyncio.to_thread(self._ctx.memory.list_rsi_runs, limit=8)
+                    if not runs:
+                        msg_text = "No RSI upgrade runs recorded yet."
+                    else:
+                        lines = []
+                        for r in runs:
+                            vsum = (r.get("verification") or {}).get("summary", "")
+                            tail = f" — {vsum}" if vsum else (f" — {r['error']}" if r.get("error") else "")
+                            lines.append(f"#{r['id']} {r['slug']} [{r['status']}] {r['title']}{tail}")
+                        msg_text = (
+                            "RSI Runs:\n" + "\n".join(lines)
+                            if surface == "chat_window"
+                            else "RSI: " + "; ".join(lines[:3])
+                        )
+                self._emit_reply_intent(
+                    text=msg_text,
+                    pose="grounded" if snark_locked_now else "chill",
+                    surface=surface,
+                )
+                return
+
+            if classified.kind == "rsi_diff":
+                rid = int(classified.argument)
+                if self._ctx.memory is None or not hasattr(self._ctx.memory, "get_rsi_run"):
+                    msg_text = "RSI ledger is unavailable."
+                else:
+                    run = await asyncio.to_thread(self._ctx.memory.get_rsi_run, rid)
+                    if run is None:
+                        msg_text = f"No RSI run found with id #{rid}."
+                    else:
+                        ver = run.get("verification") or {}
+                        stat = str(run.get("diff_stat") or "(no diff recorded)").strip()
+                        vsum = str(ver.get("summary") or "not verified")
+                        body = f"RSI #{rid} ({run['slug']}, {run['status']}) — {run['title']}\nVerification: {vsum}\n{stat}"
+                        if surface != "chat_window" and len(body) > 220:
+                            body = body[:217].rstrip() + "..."
+                        msg_text = body
+                self._emit_reply_intent(
+                    text=msg_text,
+                    pose="grounded" if snark_locked_now else "copilot",
+                    surface=surface,
+                )
+                return
+
+            if classified.kind == "rsi_merge":
+                rid = int(classified.argument)
+                deployer = getattr(self._ctx, "rsi_deployer", None)
+                if deployer is None:
+                    msg_text = "RSI deployer is unavailable."
+                    pose = "grounded" if snark_locked_now else "chill"
+                else:
+                    try:
+                        if self._ctx.tools is not None and self._ctx.tools.get("rsi_merge_run") is not None:
+                            res = await self._ctx.tools.execute(
+                                "rsi_merge_run",
+                                {"run_id": rid},
+                                self._build_tool_context(self._ctx),
+                                approved=True,
+                                scope="chat",
+                            )
+                            import json as _json
+
+                            parsed = _json.loads(res.output)
+                            if res.ok and parsed.get("ok"):
+                                msg_text = str(parsed.get("message") or f"Merged RSI #{rid}.")
+                                pose = "grounded" if snark_locked_now else "hype"
+                            else:
+                                msg_text = f"Merge RSI #{rid} failed: {parsed.get('error', res.summary)}"
+                                pose = "grounded" if snark_locked_now else "chill"
+                        else:
+                            res_dict = await deployer.merge_and_activate(rid)
+                            msg_text = str(res_dict.get("message") or f"Merged RSI #{rid}.")
+                            pose = "grounded" if snark_locked_now else "hype"
+                    except Exception as exc:
+                        msg_text = f"Merge RSI #{rid} failed: {exc}"
+                        pose = "grounded" if snark_locked_now else "chill"
+                self._emit_reply_intent(text=msg_text, pose=pose, surface=surface)
+                return
+
+            if classified.kind == "rsi_reject":
+                rid = int(classified.argument)
+                deployer = getattr(self._ctx, "rsi_deployer", None)
+                if deployer is None:
+                    msg_text = "RSI deployer is unavailable."
+                else:
+                    try:
+                        res_dict = await deployer.reject_run(rid, reason="Rejected via chat shortcut")
+                        msg_text = f"Rejected RSI #{rid} ({res_dict.get('title', '')}) and removed its worktree."
+                    except Exception as exc:
+                        msg_text = f"Reject RSI #{rid} failed: {exc}"
+                self._emit_reply_intent(
+                    text=msg_text,
+                    pose="grounded" if snark_locked_now else "chill",
                     surface=surface,
                 )
                 return
@@ -1966,6 +2109,8 @@ class BrainChatRule:
             worker=getattr(ctx, "worker", None),
             mcp_manager=getattr(ctx, "mcp_manager", None),
             registry=getattr(ctx, "tools", None),
+            rsi_orchestrator=getattr(ctx, "rsi_orchestrator", None),
+            rsi_deployer=getattr(ctx, "rsi_deployer", None),
             trigger_source="user_chat",
             allow_screen_peek=self._allow_assistant_peek,
             peek_denylist=self._peek_denylist,

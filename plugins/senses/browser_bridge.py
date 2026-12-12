@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 from collections.abc import Mapping
 from typing import Any
@@ -129,6 +130,14 @@ class BrowserBridgeSense:
         if host not in _LOOPBACK_HOSTS:
             raise ValueError(f"browser_bridge only permits loopback hosts, got {host!r}")
         port = int(ctx.config.get("port", 8766))
+        env_port = str(os.environ.get("DESKTOP_FRIEND_BROWSER_BRIDGE_PORT", "") or "").strip()
+        if env_port:
+            try:
+                parsed_port = int(env_port)
+                if 0 <= parsed_port <= 65535:
+                    port = parsed_port
+            except ValueError:
+                pass
         self._max_line_bytes = max(1024, int(ctx.config.get("max_line_bytes", _DEFAULT_MAX_LINE_BYTES)))
 
         self._server = await asyncio.start_server(

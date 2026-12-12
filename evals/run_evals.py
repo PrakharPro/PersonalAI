@@ -33,6 +33,7 @@ from core.tools.builtins import register_builtin_tools
 from core.tools.dev_runner import register_dev_runner_tools
 from core.tools.dev_tools import register_dev_tools
 from core.tools.registry import ToolContext, ToolRegistry, ToolTier
+from core.tools.rsi_tools import register_rsi_tools
 from core.tools.workspace import WorkspaceManager, WorkspaceSecurityError
 from core.worker import register_worker_tools
 from plugins.rules.brain_chat import BrainChatRule
@@ -79,6 +80,7 @@ def _build_full_registry(global_config: Mapping[str, Any] | None = None) -> Tool
     register_dev_tools(reg)
     register_dev_runner_tools(reg, global_config)
     register_worker_tools(reg)
+    register_rsi_tools(reg)
     return reg
 
 
