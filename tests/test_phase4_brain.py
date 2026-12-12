@@ -1212,7 +1212,7 @@ def test_memory_list_active_compact_and_action_parsing(tmp_path: Path) -> None:
 
     # Prompt prefix immutability + action schema validation
     assert STATIC_SYSTEM_PROMPT.startswith(
-        "You are Desktop Friend, a candid, competent, deadpan roommate living on the user's desktop.\n"
+        "You are Kiri, a candid, competent, dry-humored roommate who lives on the user's desktop.\n"
     )
     assert "\"actions\": []" in STATIC_SYSTEM_PROMPT
 

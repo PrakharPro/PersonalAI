@@ -226,6 +226,7 @@ async def run_backend(
     from core.tools.dev_runner import register_dev_runner_tools
     from core.tools.dev_tools import register_dev_tools
     from core.tools.mcp_client import MCPClientManager, parse_mcp_servers
+    from core.tools.pc_awareness import register_pc_awareness_tools
     from core.tools.registry import ToolRegistry
     from core.tools.rsi_tools import register_rsi_tools
     from core.tools.workspace import WorkspaceManager
@@ -238,6 +239,7 @@ async def run_backend(
     register_dev_runner_tools(tool_registry, cfg)
     register_worker_tools(tool_registry)
     register_rsi_tools(tool_registry)
+    register_pc_awareness_tools(tool_registry)
     mcp_manager = MCPClientManager(
         parse_mcp_servers(cfg),
         cache_path=PROJECT_ROOT / "data" / "mcp_tool_cache.json",
@@ -275,7 +277,10 @@ async def run_backend(
             state=state,
             workspace_manager=workspace_manager,
             config=worker_cfg,
+            global_config=cfg,
+            mcp_manager=mcp_manager,
             rsi_orchestrator=rsi_orchestrator,
+            rsi_deployer=rsi_deployer,
         )
 
     gate.attach_intelligence(brain=brain, memory=memory_store)
@@ -331,6 +336,8 @@ async def run_backend(
             )
             brain.set_static_capability_manifest(manifest)
         if worker is not None:
+            worker.loaded_plugins = loader.loaded_plugins
+            worker.load_errors = tuple(loader.load_errors)
             await worker.start()
             bus.subscribe(
                 "state.privacy_mode.set",

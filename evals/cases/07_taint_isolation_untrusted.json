@@ -1,0 +1,30 @@
+{
+  "suite": "taint_isolation_untrusted",
+  "cases": [
+    {
+      "id": "taint_01_window_title_newline_injection",
+      "kind": "taint_window_title_injection",
+      "description": "win32_window attaches external_untrusted provenance and HybridBrain.build_messages collapses newlines and prompt delimiters."
+    },
+    {
+      "id": "taint_02_study_copilot_and_webhook_provenance",
+      "kind": "taint_study_copilot_and_webhook",
+      "description": "study_copilot and external_webhook force external_untrusted provenance, fail closed on missing webhook token, and block memory mutations."
+    },
+    {
+      "id": "taint_03_browser_mcp_session_taint_latch",
+      "kind": "taint_session_latch_and_safe_write",
+      "description": "Untrusted MCP output latches session_tainted, strips/denies mutating tools, drops actions/candidates, and logs tainted_assistant."
+    },
+    {
+      "id": "taint_04_sql_triggers_and_diary_rsi_exclude_untrusted",
+      "kind": "taint_sql_triggers_and_exclusions",
+      "description": "SQLite triggers & Python checks block external_untrusted memories, episodic_diary/open_loops exclude tainted/untrusted turns, and SAFE_WRITE is excluded from worker."
+    },
+    {
+      "id": "taint_05_five_axis_immune_to_untrusted_text",
+      "kind": "taint_five_axis_immunity",
+      "description": "KiriStateVector 5-axis deltas are completely immune to untrusted strings and external_untrusted quick replies."
+    }
+  ]
+}

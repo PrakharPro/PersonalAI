@@ -158,7 +158,7 @@ async def test_config_migration_and_plugin_loader(tmp_path: Path) -> None:
     store = MemoryStore(db_path=old_db, embedder=embedder)
     store.initialize()
     try:
-        assert store.get_meta("schema_version") == "2"
+        assert store.get_meta("schema_version") == "3"
         rid1 = store.log_activity("contract_auto_set", "Auto-started VS Code", trigger_source="proactive_rule")
         rid2 = store.log_activity("contract_auto_dismissed", "Dismissed auto-focus", trigger_source="user_chat")
         assert rid1 > 0 and rid2 > rid1
@@ -834,7 +834,7 @@ async def test_auto_focus_dwell_grace_resets_sanitization_drift_and_anti_poisoni
     await drift.start(
         _make_ctx(
             bus,
-            config={"grace_period_s": 0.08, "strike2_delay_s": 5.0, "jitter_ratio": 0.0},
+            config={"grace_period_s": 0.16, "strike2_delay_s": 5.0, "jitter_ratio": 0.0},
             global_config={"rules": {"auto_focus": auto_cfg}},
             state=state,
         )
@@ -897,13 +897,13 @@ async def test_auto_focus_dwell_grace_resets_sanitization_drift_and_anti_poisoni
         assert len(auto_logs) == 1
         assert any(ev.payload.get("category") == "auto_focus_set" for ev in intents)
 
-        # D. Distraction drift applies 1.25x grace multiplier (0.08 * 1.25 = 0.10s)
+        # D. Distraction drift applies 1.25x grace multiplier (0.16 * 1.25 = 0.20s)
         drift_count_before = sum(1 for ev in intents if ev.payload.get("is_distraction_nudge"))
         await bus.publish(Event(topic="sense.window.changed", payload={"process": "chrome.exe", "title": "YouTube - Gaming"}))
-        await asyncio.sleep(0.085)  # would have fired at 0.08s for user contract, NOT yet for 0.10s inferred!
+        await asyncio.sleep(0.17)  # would have fired at 0.16s for user contract, NOT yet for 0.20s inferred!
         await bus.drain()
         assert sum(1 for ev in intents if ev.payload.get("is_distraction_nudge")) == drift_count_before
-        await asyncio.sleep(0.04)
+        await asyncio.sleep(0.06)
         await bus.drain()
         assert sum(1 for ev in intents if ev.payload.get("is_distraction_nudge")) == drift_count_before + 1
 
@@ -1077,9 +1077,7 @@ async def test_instant_dismissal_cooldown_propose_mode_and_natural_contract_set(
 
 
 def test_static_system_prompt_prefix_invariance() -> None:
-    assert STATIC_SYSTEM_PROMPT.startswith(
-        "You are Desktop Friend, a candid, competent, deadpan roommate living on the user's desktop.\n"
-    )
+    assert STATIC_SYSTEM_PROMPT.startswith("You are Kiri, ")
     assert '"lookup": null' in STATIC_SYSTEM_PROMPT
     assert '"type": "activity_log"' in STATIC_SYSTEM_PROMPT
     assert '"type": "active_memories"' in STATIC_SYSTEM_PROMPT

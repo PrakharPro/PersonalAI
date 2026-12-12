@@ -153,6 +153,7 @@ chat_max_tokens = 2048
 timeout_s = 20.0
 tutor_timeout_s = 45.0
 chat_timeout_s = 45.0
+worker_timeout_s = 90.0
 max_history_turns = 10
 reanchor_every_turns = 6
 memory_retrieval_limit = 4
@@ -188,6 +189,11 @@ default_workspace = "desktop_friend"
 desktop_friend = "."
 log_globs = ["*.log", "logs/*.log"]
 
+[agent.pc_roots]
+# Opt-in read-only PC folders (empty by default = no arbitrary filesystem access).
+# documents = "~/Documents"
+# notes = "~/Obsidian"
+
 [agent.dev_checks.pytest]
 read_only = false
 auto_approve = false
@@ -212,17 +218,23 @@ outage_backoff_s = 300.0
 offpeak_holidays = []
 
 [rsi]
+# Daily caps: -1 = unlimited, 0 = hard block, >0 = finite daily cap; cooldown_minutes = 0 disables cooldown.
 enabled = true
 auto_diagnose_offpeak = false
-max_rsi_runs_per_day = 2
-max_auto_rsi_runs_per_day = 1
-max_user_rsi_runs_per_day = 1
+max_rsi_runs_per_day = -1
+max_auto_rsi_runs_per_day = -1
+max_user_rsi_runs_per_day = -1
+max_diagnosis_attempts_per_day = -1
+max_daily_rsi_tokens = -1
+max_daily_rsi_cost_usd = -1.0
+max_curiosity_wonderings_per_day = 1
+max_curiosity_tokens_per_day = 4000
 max_plan_turns = 2
 max_repair_turns = 1
 agy_binary = 'C:\Users\hp\AppData\Local\agy\bin\agy.exe'
 agy_model = ""
 agy_turn_timeout_s = 420
-cooldown_minutes = 180
+cooldown_minutes = 0
 analyzer_reasoning_effort = "medium"
 
 [mcp]
@@ -238,6 +250,22 @@ servers = []
 # read_only_tools = ["read_file", "list_directory"]
 # idle_ttl_s = 120
 # timeout_s = 20
+#
+# Hardened Browser MCP template (disjoint isolated headless Chromium; never shares user browser profile):
+# [[mcp.servers]]
+# name = "browser"
+# enabled = false
+# transport = "stdio"
+# command = "cmd.exe"
+# args = ["/c", "npx", "-y", "@playwright/mcp@0.0.87", "--isolated", "--headless"]
+# default_tier = "APPROVAL_REQUIRED"
+# read_only_tools = ["browser_snapshot", "browser_take_screenshot", "browser_wait_for", "browser_tabs", "browser_navigate"]
+# allowed_origins = ["https://docs.python.org", "https://developer.mozilla.org"]
+# blocked_origins = []
+# untrusted_output = true
+# redact_headers = true
+# idle_ttl_s = 120
+# timeout_s = 25
 
 [rules.brain_chat]
 enabled = true
@@ -407,3 +435,13 @@ zzz_idle_min_s = 60.0
 ambient_shift_min_s = 900.0
 ambient_shift_max_s = 1500.0
 jitter_ratio = 0.20
+
+[rules.sensory_choreographer]
+enabled = true
+
+[rules.app_usage_tracker]
+enabled = true
+flush_interval_s = 60.0
+flush_batch_size = 10
+retention_days = 90
+max_segment_s = 1800

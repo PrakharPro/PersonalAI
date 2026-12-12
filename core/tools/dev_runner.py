@@ -16,6 +16,7 @@ from core.tools.workspace import (
     WorkspaceAmbiguityError,
     WorkspaceManager,
     WorkspaceSecurityError,
+    build_sanitized_subprocess_env,
 )
 
 logger = logging.getLogger(__name__)
@@ -247,6 +248,7 @@ async def _handle_dev_run_check(
     proc = await asyncio.create_subprocess_exec(
         *argv,
         cwd=str(root),
+        env=build_sanitized_subprocess_env(),
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,

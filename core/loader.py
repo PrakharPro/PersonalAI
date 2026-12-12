@@ -55,6 +55,8 @@ class PluginContext:
     worker: Any = None
     rsi_orchestrator: Any = None
     rsi_deployer: Any = None
+    loaded_plugins: dict[str, Any] = field(default_factory=dict)
+    load_errors: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -267,6 +269,8 @@ class PluginLoader:
             worker=self.worker,
             rsi_orchestrator=self.rsi_orchestrator,
             rsi_deployer=self.rsi_deployer,
+            loaded_plugins=self.loaded_plugins,
+            load_errors=self.load_errors,
         )
         entry = _LoadedPlugin(spec=spec)
 

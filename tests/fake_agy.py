@@ -75,7 +75,20 @@ def main(argv: list[str]) -> int:
         sys.stderr.flush()
         return 3
 
-    _emit({"event": "init", "conversation_id": conv_id, "mode": "auto"})
+    if scenario.startswith("nested_"):
+        _emit(
+            {
+                "event": "init",
+                "conversation_id": conv_id,
+                "init": {
+                    "cwd": str(cwd),
+                    "tools": ["read_file", "edit_file"],
+                    "permission_mode": "always-proceed",
+                },
+            }
+        )
+    else:
+        _emit({"event": "init", "conversation_id": conv_id, "mode": "auto"})
 
     turn_num = 0
     for raw_line in sys.stdin:
@@ -115,6 +128,115 @@ def main(argv: list[str]) -> int:
 
         if scenario == "sleep_timeout":
             time.sleep(10.0)
+            continue
+
+        if scenario == "nested_stream_json":
+            _emit(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": conv_id,
+                        "step_index": 1,
+                        "state": "DONE",
+                        "step_type": "tool",
+                        "tool_name": "read_file",
+                    },
+                }
+            )
+            _emit(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": conv_id,
+                        "step_index": 2,
+                        "state": "DONE",
+                        "step_type": "agent_response",
+                        "text_delta": f"nested[{turn_num}]: {content}",
+                    },
+                }
+            )
+            _emit(
+                {
+                    "event": "result",
+                    "result": {
+                        "conversation_id": conv_id,
+                        "status": "SUCCESS",
+                        "response": f"nested[{turn_num}]: {content}",
+                        "duration_seconds": 0.42,
+                        "num_turns": turn_num,
+                    },
+                }
+            )
+            continue
+
+        if scenario == "nested_text_delta_fallback":
+            _emit(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": conv_id,
+                        "step_index": 1,
+                        "state": "ACTIVE",
+                        "step_type": "agent_response",
+                        "text_delta": "Part 1. ",
+                    },
+                }
+            )
+            _emit(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": conv_id,
+                        "step_index": 2,
+                        "state": "DONE",
+                        "step_type": "agent_response",
+                        "text_delta": "Part 2.",
+                    },
+                }
+            )
+            _emit(
+                {
+                    "event": "result",
+                    "result": {
+                        "conversation_id": conv_id,
+                        "status": "SUCCESS",
+                        "response": "",
+                        "duration_seconds": 0.15,
+                        "num_turns": turn_num,
+                    },
+                }
+            )
+            continue
+
+        if scenario == "nested_error":
+            _emit(
+                {
+                    "event": "result",
+                    "result": {
+                        "conversation_id": conv_id,
+                        "status": "ERROR",
+                        "response": "",
+                        "error": "invalid model selection",
+                        "duration_seconds": 0.05,
+                        "num_turns": 0,
+                    },
+                }
+            )
+            continue
+
+        if scenario == "nested_empty_plan":
+            _emit(
+                {
+                    "event": "result",
+                    "result": {
+                        "conversation_id": conv_id,
+                        "status": "SUCCESS",
+                        "response": "",
+                        "duration_seconds": 0.05,
+                        "num_turns": turn_num,
+                    },
+                }
+            )
             continue
 
         # Collaborative planning / build / repair scenarios

@@ -48,6 +48,8 @@ class SystemLoadSense:
         self._prev_cpu: SystemCpuTimes | None = None
         self._cpu_streak: int = 0
         self._last_emit_ts: float | None = None
+        self._high_active: bool = False
+        self._recovery_streak: int = 0
 
     async def start(self, ctx: PluginContext) -> None:
         self._ctx = ctx
@@ -60,6 +62,8 @@ class SystemLoadSense:
         self._prev_cpu = None
         self._cpu_streak = 0
         self._last_emit_ts = None
+        self._high_active = False
+        self._recovery_streak = 0
 
         self._not_fullscreen = asyncio.Event()
         self._fs_entered_event = asyncio.Event()
@@ -106,6 +110,7 @@ class SystemLoadSense:
         del event
         self._prev_cpu = None
         self._cpu_streak = 0
+        self._recovery_streak = 0
         if self._not_fullscreen is not None:
             self._not_fullscreen.clear()
         if self._fs_entered_event is not None:
@@ -115,6 +120,7 @@ class SystemLoadSense:
         del event
         self._prev_cpu = None
         self._cpu_streak = 0
+        self._recovery_streak = 0
         if self._fs_entered_event is not None:
             self._fs_entered_event.clear()
         if self._not_fullscreen is not None:
@@ -159,12 +165,14 @@ class SystemLoadSense:
             return
         curr_cpu = self._cpu_times_provider()
         cpu_pct = 0.0
+        has_cpu_sample = False
         if curr_cpu is not None:
             if self._prev_cpu is None:
                 self._prev_cpu = curr_cpu
             else:
                 cpu_pct = compute_cpu_percent(self._prev_cpu, curr_cpu)
                 self._prev_cpu = curr_cpu
+                has_cpu_sample = True
                 if cpu_pct >= self._cpu_threshold_pct:
                     self._cpu_streak += 1
                 else:
@@ -175,31 +183,56 @@ class SystemLoadSense:
 
         cpu_high = self._cpu_streak >= self._cpu_consecutive_samples
         ram_high = mem is not None and ram_pct >= self._ram_threshold_pct
-        if not (cpu_high or ram_high):
-            return
+        if cpu_high or ram_high:
+            self._recovery_streak = 0
+            now = self._clock()
+            if self._last_emit_ts is not None and (now - self._last_emit_ts) < self._cooldown_s:
+                return
 
-        now = self._clock()
-        if self._last_emit_ts is not None and (now - self._last_emit_ts) < self._cooldown_s:
-            return
+            self._last_emit_ts = now
+            self._high_active = True
+            reason = "cpu_and_ram" if (cpu_high and ram_high) else ("cpu" if cpu_high else "ram")
+            streak_sent = self._cpu_streak
+            self._cpu_streak = 0
 
-        self._last_emit_ts = now
-        reason = "cpu_and_ram" if (cpu_high and ram_high) else ("cpu" if cpu_high else "ram")
-        streak_sent = self._cpu_streak
-        self._cpu_streak = 0
-
-        self._ctx.bus.emit_nowait(
-            Event(
-                topic="sense.system.high_load",
-                payload={
-                    "reason": reason,
-                    "cpu_percent": round(cpu_pct, 1),
-                    "ram_percent": round(ram_pct, 1),
-                    "consecutive_cpu_samples": streak_sent,
-                },
-                source="system_load",
-                priority=Priority.LOW,
+            self._ctx.bus.emit_nowait(
+                Event(
+                    topic="sense.system.high_load",
+                    payload={
+                        "reason": reason,
+                        "cpu_percent": round(cpu_pct, 1),
+                        "ram_percent": round(ram_pct, 1),
+                        "consecutive_cpu_samples": streak_sent,
+                    },
+                    source="system_load",
+                    priority=Priority.LOW,
+                )
             )
-        )
+            return
+
+        if self._high_active:
+            cpu_recover_pct = 75.0 if self._cpu_threshold_pct >= 80.0 else max(1.0, self._cpu_threshold_pct - 15.0)
+            ram_recover_pct = 80.0 if self._ram_threshold_pct >= 85.0 else max(1.0, self._ram_threshold_pct - 10.0)
+            cpu_ok = has_cpu_sample and cpu_pct < cpu_recover_pct
+            ram_ok = ram_pct < ram_recover_pct
+            if cpu_ok and ram_ok:
+                self._recovery_streak += 1
+                if self._recovery_streak >= 2:
+                    self._high_active = False
+                    self._recovery_streak = 0
+                    self._ctx.bus.emit_nowait(
+                        Event(
+                            topic="sense.system.recovered",
+                            payload={
+                                "cpu_percent": round(cpu_pct, 1),
+                                "ram_percent": round(ram_pct, 1),
+                            },
+                            source="system_load",
+                            priority=Priority.LOW,
+                        )
+                    )
+            else:
+                self._recovery_streak = 0
 
     async def _run_loop(self) -> None:
         assert self._ctx is not None

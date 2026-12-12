@@ -52,6 +52,7 @@ SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
 
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
 DWMWA_CLOAKED = 14
 MONITOR_DEFAULTTONEAREST = 2
 MONITORINFOF_PRIMARY = 1
@@ -403,6 +404,23 @@ def get_window_rect(hwnd: int) -> Rect | None:
     if not user32.GetWindowRect(HWND(hwnd), ctypes.byref(rect)):
         return None
     return Rect(int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+
+
+def get_extended_frame_bounds(hwnd: int) -> Rect | None:
+    """Return exact visible DWM frame bounds (DWMWA_EXTENDED_FRAME_BOUNDS), with GetWindowRect fallback."""
+    if sys.platform != "win32" or not hwnd:
+        return None
+    if dwmapi is not None:
+        rect = RECT()
+        hr = dwmapi.DwmGetWindowAttribute(
+            HWND(hwnd),
+            DWORD(DWMWA_EXTENDED_FRAME_BOUNDS),
+            ctypes.byref(rect),
+            ctypes.sizeof(RECT),
+        )
+        if hr == 0:
+            return Rect(int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+    return get_window_rect(hwnd)
 
 
 def get_monitor_info_for_window(hwnd: int) -> tuple[Rect, Rect, bool] | None:

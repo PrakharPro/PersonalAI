@@ -94,7 +94,10 @@ def test_capability_manifest_reflects_config_and_plugins_dynamically() -> None:
     assert 8 <= len(lines) <= 12
 
     assert "WAL SQLite" in manifest
-    assert "memories, chat_turns, assistant_activity_log, focus_sessions, background_jobs" in manifest
+    assert (
+        "memories, chat_turns, assistant_activity_log, focus_sessions, background_jobs, "
+        "inner_life_state, episodic_diary, open_loops, daily_engagement, app_usage_daily"
+    ) in manifest
     assert "win32_window" in manifest
     assert "media_sense" in manifest
     assert "browser_bridge" in manifest

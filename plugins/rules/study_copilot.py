@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
 import time
@@ -88,6 +89,17 @@ _NEGATIVE_REPLIES: frozenset[str] = frozenset(
     }
 )
 _WORD_RE = re.compile(r"[a-z0-9]+")
+
+
+def _supports_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return kwarg in sig.parameters
 
 
 def _short_topic(title: str, domain: str) -> str:
@@ -421,6 +433,7 @@ class StudyCopilotRule:
                             "text": prompt,
                             "mode": "tutor",
                             "include_vision": include_vision,
+                            "provenance": "external_untrusted",
                         },
                         source="study_copilot",
                         priority=Priority.HIGH,
@@ -432,11 +445,14 @@ class StudyCopilotRule:
                     safe_title = _sanitize_activity_text(title, max_len=80) or "study video"
                     summary = f"Asked active recall quiz on '{safe_goal}' ({safe_title})"
                     try:
+                        log_kwargs: dict[str, Any] = {"trigger_source": "study_copilot"}
+                        if _supports_kwarg(memory.log_activity, "source_trust"):
+                            log_kwargs["source_trust"] = "external_untrusted"
                         await asyncio.to_thread(
                             memory.log_activity,
                             "quiz_asked",
                             summary,
-                            trigger_source="study_copilot",
+                            **log_kwargs,
                         )
                     except Exception:
                         logger.debug("Failed logging quiz_asked activity", exc_info=True)

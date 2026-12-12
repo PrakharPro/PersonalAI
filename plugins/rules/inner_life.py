@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import random
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import date, datetime
 from typing import Any
 
@@ -11,6 +11,14 @@ from core.bus import Event, Priority
 from core.gate import apply_jitter
 from core.loader import PluginContext, rule
 from core.state import CompanionState
+
+
+def _is_grounded_locked(state: CompanionState | None) -> bool:
+    if state is None:
+        return False
+    if hasattr(state, "is_grounded_locked"):
+        return bool(state.is_grounded_locked())
+    return bool(state.snark_locked or state.frustration_active or getattr(state, "auto_grounded", False))
 
 
 @rule(
@@ -25,10 +33,10 @@ from core.state import CompanionState
         "sense.fullscreen.exited",
     ),
     priority=Priority.LOW,
-    description="Circadian visual props (coffee, notebook, zzz) and subtle pose shifts without bubbles",
+    description="Circadian visual props (coffee, notebook, zzz), 5-axis state vector sync, and subtle pose shifts",
 )
 class InnerLifeRule:
-    """Zero-bubble circadian presence: manages props and sparse ambient pose shifts."""
+    """Zero-bubble circadian presence: manages props, state_vector transitions, and sparse ambient pose shifts."""
 
     def __init__(
         self,
@@ -102,6 +110,55 @@ class InnerLifeRule:
         state = self._ctx.state
         return state if isinstance(state, CompanionState) else None
 
+    def _sync_state_vector(
+        self,
+        state: CompanionState | None,
+        *,
+        apply_topic: str | None = None,
+        payload: Mapping[str, Any] | None = None,
+        idle_s: float = 0.0,
+    ) -> None:
+        if state is None or not hasattr(state, "state_vector"):
+            return
+        sv = getattr(state, "state_vector", None)
+        if sv is None:
+            return
+        dt = self._now_dt_provider()
+        late_night = (1 <= dt.hour < 5) or state.has_fact("late_night.pose_applied")
+        active_contract = state.active_contract is not None
+        battery_low = bool(state.has_fact("power.battery_low"))
+        tier = str(state.get_fact("familiarity.v2_tier", "new") or "new")
+        eff_idle = max(0.0, float(idle_s))
+
+        if apply_topic is not None and hasattr(sv, "apply_event"):
+            try:
+                sv.apply_event(
+                    apply_topic,
+                    payload,
+                    hour=dt.hour,
+                    late_night=late_night,
+                    battery_low=battery_low,
+                    active_contract=active_contract,
+                    idle_s=eff_idle,
+                    zzz_active=self._zzz_active,
+                    familiarity_tier=tier,
+                )
+            except TypeError:
+                sv.apply_event(apply_topic, payload)
+        elif hasattr(sv, "evaluate"):
+            try:
+                sv.evaluate(
+                    hour=dt.hour,
+                    late_night=late_night,
+                    battery_low=battery_low,
+                    active_contract=active_contract,
+                    idle_s=eff_idle,
+                    zzz_active=self._zzz_active,
+                    familiarity_tier=tier,
+                )
+            except TypeError:
+                sv.evaluate()
+
     def _cancel_coffee_timer(self) -> None:
         if self._coffee_clear_timer is not None:
             self._coffee_clear_timer.cancel()
@@ -127,6 +184,9 @@ class InnerLifeRule:
             if enabled == self._zzz_active:
                 return
             self._zzz_active = enabled
+        state = self._state()
+        if state is not None and state.has_fact("choreographer.active"):
+            return
         self._ctx.bus.emit_nowait(
             Event(
                 topic="avatar.prop.set",
@@ -181,8 +241,8 @@ class InnerLifeRule:
             return
 
         if (
-            not state.snark_locked
-            and not state.frustration_active
+            not state.has_fact("choreographer.active")
+            and not _is_grounded_locked(state)
             and not state.has_fact("late_night.pose_applied")
             and not self._zzz_active
         ):
@@ -211,18 +271,22 @@ class InnerLifeRule:
 
         if topic == "sense.fullscreen.entered":
             self._cancel_ambient_timer()
+            self._sync_state_vector(state)
             return
 
         if topic == "sense.fullscreen.exited":
             self._schedule_ambient_shift()
+            self._sync_state_vector(state)
             return
 
         if topic == "state.contract.set":
             self._set_prop("notebook", True)
+            self._sync_state_vector(state, apply_topic="state.contract.set", payload=event.payload)
             return
 
         if topic == "state.contract.cleared":
             self._set_prop("notebook", False)
+            self._sync_state_vector(state, apply_topic="state.contract.cleared", payload=event.payload)
             return
 
         if topic == "sense.idle.threshold":
@@ -231,12 +295,25 @@ class InnerLifeRule:
             is_after_midnight = 0 <= dt.hour < self._morning_start_hour
             if is_after_midnight and idle_s >= self._zzz_idle_min_s:
                 self._set_prop("zzz", True)
+            self._sync_state_vector(
+                state,
+                apply_topic="sense.idle.threshold",
+                payload={"idle_seconds": idle_s, **dict(event.payload)},
+                idle_s=idle_s,
+            )
             return
 
         if topic == "sense.idle.resumed":
             if self._zzz_active:
                 self._set_prop("zzz", False)
             self._maybe_morning_coffee()
+            was_idle = float(event.payload.get("was_idle_seconds", 0.0) or 0.0)
+            self._sync_state_vector(
+                state,
+                apply_topic="sense.idle.resumed",
+                payload={"was_idle": was_idle, "was_idle_seconds": was_idle, **dict(event.payload)},
+                idle_s=0.0,
+            )
             return
 
         if topic == "sense.window.changed":
@@ -245,9 +322,11 @@ class InnerLifeRule:
             self._maybe_morning_coffee()
             if state is not None and not state.fullscreen_active and self._ambient_shift_timer is None:
                 self._schedule_ambient_shift()
+            self._sync_state_vector(state)
             return
 
         if topic == "system.started":
             self._maybe_morning_coffee()
             if state is not None and not state.fullscreen_active and self._ambient_shift_timer is None:
                 self._schedule_ambient_shift()
+            self._sync_state_vector(state)

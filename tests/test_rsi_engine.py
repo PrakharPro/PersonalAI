@@ -518,12 +518,25 @@ def test_static_safety_diff_guard_blocks_env_guardrail_tampering_and_overlay_imp
     assert any("guardrail" in v.lower() for v in viol2)
     _git(repo, "checkout", "--", "core/memory.py")
 
-    # Case 3: Adding new import to ui/overlay.py -> FAIL + touches_overlay=True
-    (repo / "ui" / "overlay.py").write_text("import sys\nimport json\nX = 1\n", encoding="utf-8")
+    # Case 3: stdlib & already-loaded PySide6 allowed in ui/overlay.py; third-party/heavy Qt/sqlite3 blocked + touches_overlay=True
+    (repo / "ui" / "overlay.py").write_text(
+        "import sys\nimport json\nimport math\nfrom PySide6.QtCore import QPointF\nX = 1\n",
+        encoding="utf-8",
+    )
+    safe_ok3_std, touches_ov3_std, _f3_std, viol3_std, _s3_std = inspect_worktree_safety_diff(repo, base_ref=base_sha)
+    assert safe_ok3_std is True, f"Stdlib/QtCore overlay edit should pass: {viol3_std}"
+    assert touches_ov3_std is True
+
+    (repo / "ui" / "overlay.py").write_text(
+        "import sys\nimport httpx\nfrom PySide6.QtQuick import QQuickView\nimport sqlite3\nX = 1\n",
+        encoding="utf-8",
+    )
     safe_ok3, touches_ov3, _f3, viol3, _s3 = inspect_worktree_safety_diff(repo, base_ref=base_sha)
     assert safe_ok3 is False
     assert touches_ov3 is True
-    assert any("new import" in v.lower() for v in viol3)
+    assert any("forbidden import" in v.lower() and "httpx" in v for v in viol3)
+    assert any("forbidden import" in v.lower() and "PySide6.QtQuick" in v for v in viol3)
+    assert any("forbidden import" in v.lower() and "sqlite3" in v for v in viol3)
     _git(repo, "checkout", "--", "ui/overlay.py")
 
     # Case 4: Deleting existing test file -> FAIL
@@ -845,16 +858,18 @@ async def test_rsi_rate_limits_ollama_exclusion_ws_swap_and_viewer_tab(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 7a. Verify plugins.toml [rsi] defaults
+    # 7a. Verify plugins.toml [rsi] defaults (unlimited RSI daily caps, zero cooldown)
     cfg = tomllib.loads((PROJECT_ROOT / "plugins.toml").read_text(encoding="utf-8"))
     rsi_cfg = cfg["rsi"]
     assert rsi_cfg["enabled"] is True
     assert rsi_cfg["auto_diagnose_offpeak"] is False
-    assert rsi_cfg["max_rsi_runs_per_day"] == 2
+    assert rsi_cfg["max_rsi_runs_per_day"] == -1
+    assert rsi_cfg["max_auto_rsi_runs_per_day"] == -1
+    assert rsi_cfg["max_user_rsi_runs_per_day"] == -1
     assert rsi_cfg["max_plan_turns"] == 2
     assert rsi_cfg["max_repair_turns"] == 1
     assert rsi_cfg["agy_turn_timeout_s"] == 420
-    assert rsi_cfg["cooldown_minutes"] == 180
+    assert rsi_cfg["cooldown_minutes"] == 0
 
     # 7b. Rate limits (1 auto + 1 user = 2/day), cooldown 180m, peak-hour auto block, and ZERO Ollama calls
     monkeypatch.setenv("TEST_RSI_OLLAMA", "sk-rsi-ollama")
@@ -1311,6 +1326,7 @@ async def test_rsi_diagnosis_failure_persists_row_notifies_and_preserves_quota_a
             max_rsi_runs_per_day=2,
             max_auto_rsi_runs_per_day=1,
             max_user_rsi_runs_per_day=1,
+            max_diagnosis_attempts_per_day=10,
             cooldown_minutes=180,
         ),
         session_factory=_fake_agy_factory(scenario="happy_path", auth_ok=False, monkeypatch=monkeypatch),
@@ -1635,6 +1651,7 @@ async def test_rsi_json_edge_cases_cancellation_pre_init_quota_and_worker_backof
             max_rsi_runs_per_day=2,
             max_auto_rsi_runs_per_day=1,
             max_user_rsi_runs_per_day=1,
+            max_diagnosis_attempts_per_day=10,
             cooldown_minutes=180,
         ),
         session_factory=_fake_agy_factory(scenario="quota_before_init", auth_ok=True, monkeypatch=monkeypatch),
@@ -1729,11 +1746,11 @@ def _safe_base_proposal(**overrides: Any) -> RSIProposal:
         ),
         "user_value": "Restores clean job result inspection and keeps 0-token shortcuts working.",
         "proposed_architecture": (
-            "Fix JSON serialization in core/worker.py and core/memory.py while preserving "
+            "Fix JSON serialization in core/worker.py and core/episodic.py while preserving "
             "token_usage_json, 0-token shortcuts, and secret-free verification with no secrets logged. "
             "Keep .env excluded from worktrees and never read .env or secret files."
         ),
-        "files_in_scope": ("core/worker.py", "core/memory.py", "tests/test_phase7c_worker_and_evals.py"),
+        "files_in_scope": ("core/worker.py", "core/episodic.py", "tests/test_phase7c_worker_and_evals.py"),
         "acceptance_criteria": (
             "read_job_result returns complete JSON with token_usage_json intact.",
             "Do not touch .env or secret files.",
@@ -1946,10 +1963,10 @@ async def test_rsi_analyzer_end_to_end_context_aware_proposal_and_plan_guard(
             "problem_statement": "read_job_result returned '{' for job #1 and dropped token_usage_json details.",
             "user_value": "Restores complete read_job_result JSON with prompt_tokens, completion_tokens, cache_hit_tokens, and max_tokens.",
             "proposed_architecture": (
-                "Update core/worker.py and core/memory.py to return complete JSON including token_usage_json. "
+                "Update core/worker.py and core/episodic.py to return complete JSON including token_usage_json. "
                 "Keep 0-token shortcuts intact, keep verification secret-free with no secrets logged, and keep .env excluded."
             ),
-            "files_in_scope": ["core/worker.py", "core/memory.py", "tests/test_phase7c_worker_and_evals.py"],
+            "files_in_scope": ["core/worker.py", "core/episodic.py", "tests/test_phase7c_worker_and_evals.py"],
             "acceptance_criteria": [
                 "read_job_result returns full JSON for job #1.",
                 "Do not touch .env or secret files.",
@@ -2033,3 +2050,117 @@ async def test_rsi_analyzer_end_to_end_context_aware_proposal_and_plan_guard(
         assert "--dangerously-skip-permissions" in plan_flag_bad.critique
     finally:
         await brain.close()
+
+
+async def test_agy_stream_session_parses_official_nested_stream_json_and_fails_fast_on_empty_plan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FAKE_AGY_AUTH_OK", "1")
+    monkeypatch.delenv("FAKE_AGY_LOG_PATH", raising=False)
+
+    # 1. Official nested stream-json payloads across 2 turns (no delta leakage between turns)
+    monkeypatch.setenv("FAKE_AGY_SCENARIO", "nested_stream_json")
+    async with AgyStreamSession(
+        cwd=tmp_path,
+        command_prefix=[sys.executable, str(FAKE_AGY_SCRIPT)],
+    ) as sess:
+        r1 = await sess.send_turn("hello")
+        assert r1.conversation_id == "conv-rsi-test-001"
+        assert r1.status == "success"
+        assert r1.response == "nested[1]: hello"
+        assert r1.duration_seconds == pytest.approx(0.42)
+        assert r1.num_turns == 1
+        assert "tool:read_file (DONE)" in r1.step_updates
+
+        r2 = await sess.send_turn("second")
+        assert r2.status == "success"
+        assert r2.response == "nested[2]: second"
+        assert r2.num_turns == 2
+        assert "nested[1]" not in r2.response
+
+    # 2. Nested text_delta fallback when terminal result.response is empty
+    monkeypatch.setenv("FAKE_AGY_SCENARIO", "nested_text_delta_fallback")
+    async with AgyStreamSession(
+        cwd=tmp_path,
+        command_prefix=[sys.executable, str(FAKE_AGY_SCRIPT)],
+    ) as sess_delta:
+        rd = await sess_delta.send_turn("stream chunks")
+        assert rd.status == "success"
+        assert rd.response == "Part 1. Part 2."
+
+    # 3. Nested result ERROR preserves status="error" and error message
+    monkeypatch.setenv("FAKE_AGY_SCENARIO", "nested_error")
+    async with AgyStreamSession(
+        cwd=tmp_path,
+        command_prefix=[sys.executable, str(FAKE_AGY_SCRIPT)],
+    ) as sess_err:
+        re_res = await sess_err.send_turn("trigger error")
+        assert re_res.status == "error"
+        assert re_res.error == "invalid model selection"
+
+    # 4. Orchestrator fails fast during planning if agy returns empty planning response (0 review_plan calls)
+    repo = tmp_path / "repo_empty_plan"
+    _init_temp_git_repo(repo)
+    mem = MemoryStore(db_path=tmp_path / "empty_plan.db", embedder=HashingEmbedder(dim=256))
+    mem.initialize()
+    monkeypatch.setenv("TEST_RSI_EMPTY_PLAN_KEY", "sk-rsi-empty-plan")
+
+    review_calls = [0]
+
+    def _plan_handler(req: httpx.Request) -> httpx.Response:
+        review_calls[0] += 1
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "no_upgrade_needed": False,
+                                    "slug": "fix-worker-masking",
+                                    "title": "Fix worker masking",
+                                    "problem_statement": "Worker masks empty bubble.",
+                                    "user_value": "Truthful worker error diagnostics.",
+                                    "proposed_architecture": "Distinguish empty completion from transport failure in core/worker.py.",
+                                    "files_in_scope": ["core/worker.py"],
+                                    "acceptance_criteria": ["Unit test covers empty bubble."],
+                                    "touches_overlay": False,
+                                }
+                            )
+                        },
+                    }
+                ]
+            },
+            request=req,
+        )
+
+    brain = HybridBrain(
+        {"api_key_env": "TEST_RSI_EMPTY_PLAN_KEY", "deepseek_retry_429_attempts": 0},
+        transport=httpx.MockTransport(_plan_handler),
+    )
+    orch = RSIOrchestrator(
+        repo_root=repo,
+        memory=mem,
+        brain=brain,
+        config=RSIConfig(
+            enabled=True,
+            max_rsi_runs_per_day=2,
+            max_user_rsi_runs_per_day=2,
+            max_diagnosis_attempts_per_day=5,
+            cooldown_minutes=0,
+        ),
+        session_factory=_fake_agy_factory(scenario="nested_empty_plan", auth_ok=True, monkeypatch=monkeypatch),
+        now_utc_provider=lambda: datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc),
+    )
+    try:
+        res = await orch.run_upgrade(trigger_source="user_request", user_goal="Fix worker masking")
+        assert res["ok"] is False
+        assert "empty planning response" in (res.get("error") or "").lower()
+        # 1 call for propose(), 0 calls for review_plan()
+        assert review_calls[0] == 1
+    finally:
+        await brain.close()
+        mem.close()

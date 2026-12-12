@@ -13,9 +13,12 @@ from typing import Any, Final
 
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 from core.tools.workspace import (
+    _SENSITIVE_NAME_PATTERNS,
     WorkspaceAmbiguityError,
     WorkspaceManager,
     WorkspaceSecurityError,
+    build_sanitized_subprocess_env,
+    is_reparse_or_junction,
     is_sensitive_path,
 )
 
@@ -54,6 +57,7 @@ async def _run_exec(
     proc = await asyncio.create_subprocess_exec(
         *argv,
         cwd=str(cwd),
+        env=build_sanitized_subprocess_env(),
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -288,13 +292,13 @@ def _python_search_code(
             d for d in dirnames
             if d not in _IGNORED_DIRS
             and not is_sensitive_path(Path(dirpath) / d)
-            and not (Path(dirpath) / d).is_symlink()
+            and not is_reparse_or_junction(Path(dirpath) / d)
         )
         for fname in sorted(filenames):
             fpath = Path(dirpath) / fname
-            if fpath.is_symlink():
+            if is_reparse_or_junction(fpath):
                 resolved = fpath.resolve(strict=False)
-                if not resolved.is_relative_to(root):
+                if not resolved.is_relative_to(root) or is_sensitive_path(resolved):
                     continue
             if is_sensitive_path(fpath):
                 continue
@@ -355,7 +359,7 @@ async def _handle_dev_search_code(args: dict[str, Any], ctx: ToolContext) -> Too
         ]
         for ig in sorted(_IGNORED_DIRS):
             cmd.extend(["--glob", f"!{ig}/**"])
-        for pat in (".env*", "*.key", "*.pem", "*secret*", "*token*", "*credentials*", "id_rsa*", "id_ed25519*"):
+        for pat in _SENSITIVE_NAME_PATTERNS:
             cmd.extend(["--glob", f"!{pat}"])
         if glob_pat:
             cmd.extend(["--glob", glob_pat])

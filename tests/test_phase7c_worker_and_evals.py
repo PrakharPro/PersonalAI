@@ -107,7 +107,7 @@ async def test_background_worker_lifecycle_recovery_and_isolation(
     mem = MemoryStore(db_path=db_path, embedder=HashingEmbedder(dim=256))
     mem.initialize()
     mem.initialize()  # idempotent migration
-    assert mem.get_meta("schema_version") == "2"
+    assert mem.get_meta("schema_version") == "3"
 
     # Peak UTC Monday 02:00
     clock_now = [datetime(2026, 12, 14, 2, 0, tzinfo=timezone.utc)]
@@ -343,7 +343,7 @@ async def test_eval_harness_offline_100_percent_and_live_gate(tmp_path: Path) ->
     results = await eval_mod.run_offline_evals()
     assert len(results) >= 25
     suites = {r.suite for r in results}
-    assert len(suites) == 5
+    assert len(suites) == 9
     assert all(r.passed for r in results), [r for r in results if not r.passed]
 
     jpath, mpath, summary = eval_mod.write_scorecard(results, mode="offline", reports_dir=tmp_path)

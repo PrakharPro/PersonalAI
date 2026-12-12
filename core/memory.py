@@ -125,11 +125,74 @@ VALID_JOB_TYPES: tuple[str, ...] = (
 )
 VALID_JOB_PRIORITIES: tuple[str, ...] = ("now", "offpeak")
 VALID_JOB_STATUSES: tuple[str, ...] = ("queued", "running", "completed", "failed", "cancelled")
+VALID_CHAT_TURN_TRUSTS: tuple[str, ...] = (
+    "user_explicit",
+    "assistant_inferred",
+    "tainted_assistant",
+    "external_untrusted",
+)
+VALID_ACTIVITY_TRUSTS: tuple[str, ...] = (
+    "user_explicit",
+    "system_observed",
+    "assistant_inferred",
+    "external_untrusted",
+)
+VALID_FOCUS_TRUSTS: tuple[str, ...] = (
+    "user_explicit",
+    "system_observed",
+    "assistant_inferred",
+)
+VALID_OPEN_LOOP_SOURCE_TYPES: tuple[str, ...] = (
+    "user_chat",
+    "focus_session",
+    "tutor_help",
+    "diary",
+)
+VALID_OPEN_LOOP_TRUSTS: tuple[str, ...] = (
+    "user_explicit",
+    "system_observed",
+    "assistant_inferred",
+)
+VALID_OPEN_LOOP_STATUSES: tuple[str, ...] = (
+    "open",
+    "surfaced",
+    "resolved",
+    "expired",
+    "dismissed",
+)
+VALID_APP_USAGE_BUCKETS: tuple[str, ...] = (
+    "work",
+    "reference",
+    "distraction",
+    "media",
+    "other",
+)
+_INNER_LIFE_AXIS_DEFAULTS: dict[str, float] = {
+    "energy": 0.72,
+    "curiosity": 0.45,
+    "warmth": 0.50,
+    "focus_sync": 0.35,
+    "restlessness": 0.20,
+}
+_V2_BASE_PROPS: tuple[str, ...] = ("coffee", "notebook", "zzz")
+_V2_SETTLED_PROPS: tuple[str, ...] = ("coffee", "notebook", "zzz", "headphones", "rsi_wrench")
 RUNTIME_STATE_META_KEY: str = "runtime_state_v1"
 _ACTIVITY_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _LOG_HTML_TAG_RE = re.compile(r"<[^>]+>")
 _LOG_DATA_URI_RE = re.compile(r"data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+", flags=re.IGNORECASE)
 _LOG_BASE64_RE = re.compile(r"[A-Za-z0-9+/]{64,}={0,2}")
+_JOB_LEADING_FENCE_RE = re.compile(r"^\s*```(?:[A-Za-z0-9_-]+)?[ \t]*(?:\r?\n)?", flags=re.IGNORECASE)
+_JOB_BUBBLE_KEY_RE = re.compile(r'"(bubble|text|response|markdown|result|summary)"\s*:\s*"')
+_JOB_JSON_ESC_MAP: dict[str, str] = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
 
 
 def _to_utc_datetime(
@@ -160,8 +223,95 @@ def _to_utc_datetime(
     raise ValueError(f"Unsupported timestamp value: {value!r}")
 
 
+def _to_unix_ts(value: Any, clock: Callable[[], float]) -> float:
+    if value is None:
+        return float(clock())
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid timestamp value: {value!r}")
+    if isinstance(value, (int, float)):
+        val = float(value)
+        if not math.isfinite(val):
+            raise ValueError(f"Timestamp must be finite, got {value!r}")
+        return val
+    return _to_utc_datetime(value, clock).timestamp()
+
+
 def _format_utc_iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _salvage_job_markdown_and_summary(raw_text: str) -> tuple[str, str] | None:
+    """Extract clean markdown and <=160 char summary from a legacy JSON-wrapped job row."""
+    raw = str(raw_text or "").strip()
+    if not raw:
+        return None
+    extracted = ""
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        parsed = None
+
+    if isinstance(parsed, Mapping):
+        for key in ("bubble", "text", "response", "markdown", "result", "summary"):
+            val = parsed.get(key)
+            if isinstance(val, str) and val.strip():
+                extracted = val.strip()
+                break
+    else:
+        text = raw
+        if text.startswith("```"):
+            text = _JOB_LEADING_FENCE_RE.sub("", text, count=1).strip()
+        match = _JOB_BUBBLE_KEY_RE.search(text)
+        if match is not None:
+            idx = match.end()
+            chars: list[str] = []
+            n = len(text)
+            while idx < n:
+                ch = text[idx]
+                if ch == '"':
+                    break
+                if ch == "\\":
+                    idx += 1
+                    if idx >= n:
+                        break
+                    esc = text[idx]
+                    if esc in _JOB_JSON_ESC_MAP:
+                        chars.append(_JOB_JSON_ESC_MAP[esc])
+                        idx += 1
+                        continue
+                    if esc == "u":
+                        hex_part = text[idx + 1 : idx + 5]
+                        if len(hex_part) == 4 and all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                            chars.append(chr(int(hex_part, 16)))
+                            idx += 5
+                            continue
+                        break
+                    chars.append(esc)
+                    idx += 1
+                    continue
+                chars.append(ch)
+                idx += 1
+            extracted = "".join(chars).strip()
+
+    if not extracted or extracted in ("{", "}", "{}", "[", "]", "[]"):
+        return None
+
+    summary_line = ""
+    for raw_ln in extracted.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        bare = ln.lstrip("#*` ").strip()
+        if not bare or bare in ("{", "}", "{}", "[", "]", "[]", "```", "```json", "---", "==="):
+            continue
+        summary_line = bare
+        break
+    if not summary_line:
+        return None
+    summary = _normalize_activity_summary(summary_line, max_len=160)
+    if not summary or summary in ("{", "}", "{}"):
+        return None
+    return extracted, summary
 
 
 def _normalize_activity_summary(summary: str, *, max_len: int = 240) -> str:
@@ -207,6 +357,12 @@ def _row_to_activity_dict(row: sqlite3.Row) -> dict[str, Any]:
                 ]
         except (json.JSONDecodeError, TypeError, ValueError):
             parsed_ids = []
+    keys = row.keys()
+    source_trust = (
+        str(row["source_trust"])
+        if "source_trust" in keys and row["source_trust"] is not None
+        else "system_observed"
+    )
     return {
         "id": int(row["id"]),
         "created_at": str(row["created_at"]),
@@ -214,6 +370,7 @@ def _row_to_activity_dict(row: sqlite3.Row) -> dict[str, Any]:
         "summary": str(row["summary"]),
         "target_ids": parsed_ids,
         "trigger_source": str(row["trigger_source"]),
+        "source_trust": source_trust,
     }
 
 
@@ -322,6 +479,30 @@ def compute_familiarity_tier(days_active: int) -> str:
     return "old_roommate"
 
 
+def compute_v2_familiarity_tier(summary: Mapping[str, Any]) -> str:
+    """Compute multi-factor v2 familiarity tier from qualified engagement metrics."""
+    qualified_days = max(0, int(summary.get("qualified_days", 0) or 0))
+    total_meaningful_chats = max(0, int(summary.get("total_meaningful_chats", 0) or 0))
+    sessions_completed = max(0, int(summary.get("sessions_completed", 0) or 0))
+    total_focus_minutes = max(0.0, float(summary.get("total_focus_minutes", 0.0) or 0.0))
+    diary_entries = max(0, int(summary.get("diary_entries", 0) or 0))
+
+    if (
+        qualified_days >= 28
+        and total_meaningful_chats >= 100
+        and (sessions_completed >= 10 or total_focus_minutes >= 600.0)
+        and diary_entries >= 5
+    ):
+        return "old_roommate"
+    if (
+        qualified_days >= 7
+        and total_meaningful_chats >= 25
+        and (sessions_completed >= 3 or total_focus_minutes >= 120.0)
+    ):
+        return "settled"
+    return "new"
+
+
 def _serialize_metadata(metadata: Mapping[str, Any] | str | None) -> str:
     if metadata is None:
         return "{}"
@@ -387,7 +568,11 @@ class CompanionStats:
         return format_familiarity_context(self)
 
 
-def format_familiarity_context(stats: CompanionStats) -> str:
+def format_familiarity_context(
+    stats: CompanionStats,
+    *,
+    v2_summary: Mapping[str, Any] | None = None,
+) -> str:
     """Format a compact single-line familiarity cue with zero streak/guilt framing."""
     tier = stats.familiarity_tier
     if tier == "new":
@@ -396,12 +581,30 @@ def format_familiarity_context(stats: CompanionStats) -> str:
         tone_cue = "familiar_dry_rapport"
     else:
         tone_cue = "comfortable_shared_history_banter"
+    if v2_summary is None:
+        return (
+            f"tier={tier} (days_active={stats.days_active}, "
+            f"sessions_completed={stats.sessions_completed}, "
+            f"distractions_caught={stats.distractions_caught}, "
+            f"late_nights_shared={stats.late_nights_shared}, "
+            f"total_chats={stats.total_chats}; "
+            f"tone={tone_cue}, zero_streak_guilt)"
+        )
+    v2_tier = str(v2_summary.get("v2_tier") or compute_v2_familiarity_tier(v2_summary))
+    qualified_days = max(0, int(v2_summary.get("qualified_days", 0) or 0))
+    if v2_tier == "old_roommate":
+        perks = "callbacks,loop_checkin,light_shorthand,curiosity"
+    elif v2_tier == "settled":
+        perks = "callbacks,loop_checkin,light_shorthand"
+    else:
+        perks = "base"
     return (
         f"tier={tier} (days_active={stats.days_active}, "
         f"sessions_completed={stats.sessions_completed}, "
         f"distractions_caught={stats.distractions_caught}, "
         f"late_nights_shared={stats.late_nights_shared}, "
         f"total_chats={stats.total_chats}; "
+        f"v2_tier={v2_tier}, qualified_days={qualified_days}, perks={perks}; "
         f"tone={tone_cue}, zero_streak_guilt)"
     )
 
@@ -426,6 +629,7 @@ class FocusSessionRecord:
     status: str
     distraction_count: int
     notes: str
+    source_trust: str = "system_observed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -679,6 +883,12 @@ def _row_to_memory_record(row: sqlite3.Row) -> MemoryRecord:
 
 
 def _row_to_focus_session(row: sqlite3.Row) -> FocusSessionRecord:
+    keys = row.keys()
+    source_trust = (
+        str(row["source_trust"])
+        if "source_trust" in keys and row["source_trust"] is not None
+        else "system_observed"
+    )
     return FocusSessionRecord(
         id=int(row["id"]),
         goal=str(row["goal"]),
@@ -687,6 +897,7 @@ def _row_to_focus_session(row: sqlite3.Row) -> FocusSessionRecord:
         status=str(row["status"]),
         distraction_count=int(row["distraction_count"]),
         notes=str(row["notes"]),
+        source_trust=source_trust,
     )
 
 
@@ -774,9 +985,9 @@ class MemoryStore:
         prov = str(provenance).strip().lower()
         if prov not in MEMORY_PROVENANCES:
             raise ValueError(f"Invalid memory provenance: {provenance!r}")
-        if prov == "external_untrusted" and self._is_untrusted_blocked(cat):
+        if prov == "external_untrusted":
             raise ProvenanceError(
-                f"Provenance 'external_untrusted' is blocked from writing to category {cat!r}."
+                f"Provenance 'external_untrusted' is blocked from writing to durable memories (category {cat!r})."
             )
         if cat not in MEMORY_CATEGORIES:
             raise ValueError(f"Unknown memory category: {category!r}")
@@ -1035,6 +1246,109 @@ class MemoryStore:
                 CREATE INDEX IF NOT EXISTS idx_rsi_runs_status
                     ON rsi_runs(status, updated_at DESC)
                 """,
+                """
+                CREATE TABLE IF NOT EXISTS inner_life_state (
+                    id                 INTEGER PRIMARY KEY CHECK (id = 1),
+                    energy             REAL NOT NULL DEFAULT 0.72 CHECK (energy BETWEEN 0.0 AND 1.0),
+                    curiosity          REAL NOT NULL DEFAULT 0.45 CHECK (curiosity BETWEEN 0.0 AND 1.0),
+                    warmth             REAL NOT NULL DEFAULT 0.50 CHECK (warmth BETWEEN 0.0 AND 1.0),
+                    focus_sync         REAL NOT NULL DEFAULT 0.35 CHECK (focus_sync BETWEEN 0.0 AND 1.0),
+                    restlessness       REAL NOT NULL DEFAULT 0.20 CHECK (restlessness BETWEEN 0.0 AND 1.0),
+                    last_evaluated_ts  REAL NOT NULL,
+                    last_event_topic   TEXT NOT NULL DEFAULT '',
+                    updated_at         TEXT NOT NULL
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS episodic_diary (
+                    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+                    diary_date           TEXT NOT NULL UNIQUE,
+                    entry_text           TEXT NOT NULL,
+                    mood_snapshot_json   TEXT NOT NULL DEFAULT '{}',
+                    highlights_json      TEXT NOT NULL DEFAULT '[]',
+                    source_turn_ids_json TEXT NOT NULL DEFAULT '[]',
+                    source_trust         TEXT NOT NULL DEFAULT 'trusted_only'
+                                         CHECK (source_trust = 'trusted_only'),
+                    surfaced_at          TEXT NULL,
+                    created_at           TEXT NOT NULL
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_episodic_diary_date
+                    ON episodic_diary(diary_date DESC)
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS open_loops (
+                    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                    topic            TEXT NOT NULL,
+                    context_summary  TEXT NOT NULL,
+                    source_type      TEXT NOT NULL CHECK (source_type IN (
+                        'user_chat', 'focus_session', 'tutor_help', 'diary'
+                    )),
+                    source_ref_id    INTEGER NULL,
+                    source_trust     TEXT NOT NULL CHECK (source_trust IN (
+                        'user_explicit', 'system_observed', 'assistant_inferred'
+                    )),
+                    status           TEXT NOT NULL DEFAULT 'open' CHECK (status IN (
+                        'open', 'surfaced', 'resolved', 'expired', 'dismissed'
+                    )),
+                    priority         INTEGER NOT NULL DEFAULT 5 CHECK (priority BETWEEN 1 AND 10),
+                    surface_count    INTEGER NOT NULL DEFAULT 0 CHECK (surface_count >= 0),
+                    created_at       REAL NOT NULL,
+                    last_surfaced_at REAL NULL,
+                    cooldown_until   REAL NULL,
+                    resolved_at      REAL NULL
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_open_loops_active
+                    ON open_loops(status, priority DESC, created_at DESC)
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS daily_engagement (
+                    date_str           TEXT PRIMARY KEY,
+                    trusted_chats      INTEGER NOT NULL DEFAULT 0 CHECK (trusted_chats >= 0),
+                    meaningful_chats   INTEGER NOT NULL DEFAULT 0 CHECK (meaningful_chats >= 0),
+                    focus_minutes      REAL NOT NULL DEFAULT 0.0 CHECK (focus_minutes >= 0.0),
+                    sessions_completed INTEGER NOT NULL DEFAULT 0 CHECK (sessions_completed >= 0),
+                    late_night_shared  INTEGER NOT NULL DEFAULT 0 CHECK (late_night_shared IN (0, 1)),
+                    qualified          INTEGER NOT NULL DEFAULT 0 CHECK (qualified IN (0, 1)),
+                    updated_at         REAL NOT NULL
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS app_usage_daily (
+                    day_local      TEXT NOT NULL,
+                    process_name   TEXT NOT NULL,
+                    bucket         TEXT NOT NULL CHECK (bucket IN (
+                        'work', 'reference', 'distraction', 'media', 'other'
+                    )),
+                    active_seconds INTEGER NOT NULL DEFAULT 0 CHECK (active_seconds >= 0),
+                    switch_count   INTEGER NOT NULL DEFAULT 0 CHECK (switch_count >= 0),
+                    updated_at     TEXT NOT NULL,
+                    PRIMARY KEY (day_local, process_name)
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_app_usage_daily_day_sec
+                    ON app_usage_daily(day_local DESC, active_seconds DESC)
+                """,
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_memories_block_untrusted_ins
+                BEFORE INSERT ON memories
+                WHEN NEW.provenance = 'external_untrusted'
+                BEGIN
+                    SELECT RAISE(ABORT, 'ProvenanceError: external_untrusted blocked from durable memories');
+                END
+                """,
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_memories_block_untrusted_upd
+                BEFORE UPDATE OF provenance ON memories
+                WHEN NEW.provenance = 'external_untrusted'
+                BEGIN
+                    SELECT RAISE(ABORT, 'ProvenanceError: external_untrusted blocked from durable memories');
+                END
+                """,
             )
             try:
                 with self._write_tx() as conn:
@@ -1126,6 +1440,59 @@ class MemoryStore:
                             "ON assistant_activity_log(action_type, created_at DESC)"
                         )
 
+                    # v2 -> v3 idempotent source_trust column migrations
+                    fs_cols = {
+                        str(r["name"])
+                        for r in conn.execute("PRAGMA table_info(focus_sessions)").fetchall()
+                    }
+                    if "source_trust" not in fs_cols:
+                        conn.execute(
+                            "ALTER TABLE focus_sessions ADD COLUMN source_trust "
+                            "TEXT NOT NULL DEFAULT 'system_observed'"
+                        )
+
+                    act_cols = {
+                        str(r["name"])
+                        for r in conn.execute("PRAGMA table_info(assistant_activity_log)").fetchall()
+                    }
+                    if "source_trust" not in act_cols:
+                        conn.execute(
+                            "ALTER TABLE assistant_activity_log ADD COLUMN source_trust "
+                            "TEXT NOT NULL DEFAULT 'system_observed'"
+                        )
+
+                    ct_cols = {
+                        str(r["name"])
+                        for r in conn.execute("PRAGMA table_info(chat_turns)").fetchall()
+                    }
+                    if "source_trust" not in ct_cols:
+                        conn.execute(
+                            "ALTER TABLE chat_turns ADD COLUMN source_trust "
+                            "TEXT NOT NULL DEFAULT 'user_explicit'"
+                        )
+                        conn.execute(
+                            "UPDATE chat_turns SET source_trust = 'assistant_inferred' "
+                            "WHERE role = 'assistant' AND source_trust = 'user_explicit'"
+                        )
+
+                    # Idempotent Job #1 '{' backfill
+                    bad_job_rows = conn.execute(
+                        """
+                        SELECT id, result_markdown FROM background_jobs
+                        WHERE status = 'completed'
+                          AND result_summary = '{'
+                          AND result_markdown LIKE '{%'
+                        """
+                    ).fetchall()
+                    for job_row in bad_job_rows:
+                        salvaged = _salvage_job_markdown_and_summary(str(job_row["result_markdown"] or ""))
+                        if salvaged is not None:
+                            clean_md, clean_sum = salvaged
+                            conn.execute(
+                                "UPDATE background_jobs SET result_markdown = ?, result_summary = ? WHERE id = ?",
+                                (clean_md, clean_sum, int(job_row["id"])),
+                            )
+
                     if "embedder_dim" in meta:
                         stored_dim = int(meta["embedder_dim"])
                         if stored_dim != dim:
@@ -1181,7 +1548,7 @@ class MemoryStore:
                         )
 
                     conn.execute(
-                        "INSERT OR REPLACE INTO memory_meta(key, value) VALUES ('schema_version', '2')"
+                        "INSERT OR REPLACE INTO memory_meta(key, value) VALUES ('schema_version', '3')"
                     )
             except BaseException:
                 if opened_here:
@@ -1327,7 +1694,7 @@ class MemoryStore:
         if cat_list == [] or int(limit) <= 0:
             return []
 
-        clauses = ["is_deleted = 0", "valid_to IS NULL"]
+        clauses = ["is_deleted = 0", "valid_to IS NULL", "provenance != 'external_untrusted'"]
         params: list[Any] = []
         if cat_list is not None:
             placeholders = ",".join("?" for _ in cat_list)
@@ -1486,6 +1853,7 @@ class MemoryStore:
         *,
         target_ids: Sequence[int] | None = None,
         trigger_source: str = "user_chat",
+        source_trust: str = "system_observed",
         now: float | int | datetime | str | None = None,
     ) -> int:
         act = str(action_type).strip().lower()
@@ -1494,6 +1862,9 @@ class MemoryStore:
         src = str(trigger_source).strip().lower()
         if src not in ACTIVITY_TRIGGER_SOURCES:
             raise ValueError(f"Unknown activity trigger_source: {trigger_source!r}")
+        trust = str(source_trust).strip().lower()
+        if trust not in VALID_ACTIVITY_TRUSTS:
+            raise ValueError(f"Unknown activity source_trust: {source_trust!r}")
         clean_summary = _normalize_activity_summary(summary, max_len=240)
         if not clean_summary:
             raise ValueError("Activity summary must not be empty.")
@@ -1506,11 +1877,11 @@ class MemoryStore:
             cur = conn.execute(
                 """
                 INSERT INTO assistant_activity_log (
-                    created_at, action_type, summary, target_ids, trigger_source
+                    created_at, action_type, summary, target_ids, trigger_source, source_trust
                 )
-                VALUES (?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (created_iso, act, clean_summary, target_json, src),
+                (created_iso, act, clean_summary, target_json, src, trust),
             )
             row_id = int(cur.lastrowid)
             conn.execute(
@@ -1532,6 +1903,7 @@ class MemoryStore:
         since_hours: float | None = None,
         days: float | int | None = None,
         action_types: Sequence[str] | str | None = None,
+        exclude_untrusted: bool = False,
         limit: int = 20,
         now: float | int | datetime | str | None = None,
     ) -> list[dict[str, Any]]:
@@ -1568,9 +1940,12 @@ class MemoryStore:
             clauses.append(f"action_type IN ({placeholders})")
             params.extend(act_list)
 
+        if exclude_untrusted:
+            clauses.append("source_trust != 'external_untrusted'")
+
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = (
-            f"SELECT id, created_at, action_type, summary, target_ids, trigger_source "
+            f"SELECT id, created_at, action_type, summary, target_ids, trigger_source, source_trust "
             f"FROM assistant_activity_log {where_sql} "
             "ORDER BY created_at DESC, id DESC LIMIT ?"
         )
@@ -1755,7 +2130,7 @@ class MemoryStore:
         ts = float(self._clock() if now is None else now)
         tokens = _WORD_RE.findall(str(query))
 
-        filter_clauses = ["m.is_deleted = 0"]
+        filter_clauses = ["m.is_deleted = 0", "m.provenance != 'external_untrusted'"]
         filter_params: list[Any] = []
         if not include_history:
             filter_clauses.append("m.valid_to IS NULL")
@@ -1974,6 +2349,7 @@ class MemoryStore:
         status: str,
         distraction_count: int = 0,
         notes: str = "",
+        source_trust: str = "system_observed",
     ) -> FocusSessionRecord:
         clean_goal = str(goal).strip() or "Focus Session"
         clean_status = str(status).strip().lower()
@@ -1981,6 +2357,9 @@ class MemoryStore:
             raise ValueError(f"Invalid focus session status: {status!r}")
         if int(distraction_count) < 0:
             raise ValueError(f"distraction_count must be >= 0, got {distraction_count}")
+        trust = str(source_trust).strip().lower()
+        if trust not in VALID_FOCUS_TRUSTS:
+            raise ValueError(f"Invalid focus session source_trust: {source_trust!r}")
 
         started = float(started_at)
         ended = float(ended_at) if ended_at is not None else None
@@ -1991,11 +2370,11 @@ class MemoryStore:
             cur = conn.execute(
                 """
                 INSERT INTO focus_sessions (
-                    goal, started_at, ended_at, status, distraction_count, notes
+                    goal, started_at, ended_at, status, distraction_count, notes, source_trust
                 )
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (clean_goal, started, ended, clean_status, distractions, clean_notes),
+                (clean_goal, started, ended, clean_status, distractions, clean_notes, trust),
             )
             sid = int(cur.lastrowid)
             if clean_status == "completed":
@@ -2196,6 +2575,7 @@ class MemoryStore:
         *,
         pose: str | None = None,
         used_vision: bool = False,
+        source_trust: str = "user_explicit",
         max_rows: int = DEFAULT_CHAT_TURNS_MAX_ROWS,
         now: float | int | datetime | str | None = None,
     ) -> int:
@@ -2206,6 +2586,9 @@ class MemoryStore:
         clean_content = str(content or "").strip()
         if not clean_content:
             raise ValueError("Chat turn content must not be empty.")
+        trust = str(source_trust).strip().lower()
+        if trust not in VALID_CHAT_TURN_TRUSTS:
+            raise ValueError(f"Invalid chat turn source_trust: {source_trust!r}")
         if isinstance(max_rows, bool) or int(max_rows) <= 0:
             raise ValueError(f"max_rows must be a positive integer, got {max_rows!r}")
         keep_rows = int(max_rows)
@@ -2216,10 +2599,10 @@ class MemoryStore:
         with self._write_tx() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO chat_turns (created_at, role, content, pose, used_vision)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO chat_turns (created_at, role, content, pose, used_vision, source_trust)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (created_iso, clean_role, clean_content, pose_val, vision_int),
+                (created_iso, clean_role, clean_content, pose_val, vision_int, trust),
             )
             row_id = int(cur.lastrowid)
             conn.execute(
@@ -2257,7 +2640,7 @@ class MemoryStore:
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = (
-            f"SELECT id, created_at, role, content, pose, used_vision "
+            f"SELECT id, created_at, role, content, pose, used_vision, source_trust "
             f"FROM chat_turns {where_sql} "
             "ORDER BY created_at DESC, id DESC LIMIT ?"
         )
@@ -2278,6 +2661,7 @@ class MemoryStore:
                     "content": str(row["content"]),
                     "pose": pose_str,
                     "used_vision": bool(row["used_vision"]),
+                    "source_trust": str(row["source_trust"] or "user_explicit"),
                 }
             )
         return out
@@ -2644,11 +3028,11 @@ class MemoryStore:
         days: int | None = 7,
         now: float | int | datetime | str | None = None,
     ) -> list[dict[str, Any]]:
-        """Return recent trusted chat_turns strictly where role == 'user'."""
+        """Return recent trusted chat_turns strictly where role == 'user' and source_trust == 'user_explicit'."""
         eff_limit = max(0, int(limit))
         if eff_limit <= 0:
             return []
-        clauses = ["role = 'user'"]
+        clauses = ["role = 'user'", "source_trust = 'user_explicit'"]
         params: list[Any] = []
         if days is not None:
             now_utc = _to_utc_datetime(now, self._clock)
@@ -2657,7 +3041,7 @@ class MemoryStore:
             params.append(_format_utc_iso(cutoff))
         where_sql = " AND ".join(clauses)
         sql = (
-            f"SELECT id, created_at, role, content FROM chat_turns "
+            f"SELECT id, created_at, role, content, source_trust FROM chat_turns "
             f"WHERE {where_sql} ORDER BY created_at DESC, id DESC LIMIT ?"
         )
         params.append(eff_limit)
@@ -2670,6 +3054,7 @@ class MemoryStore:
                 "created_at": str(r["created_at"]),
                 "role": str(r["role"]),
                 "content": str(r["content"]),
+                "source_trust": str(r["source_trust"]),
             }
             for r in reversed(rows)
         ]
@@ -2950,3 +3335,612 @@ class MemoryStore:
                 params,
             ).fetchone()
         return str(row["created_at"]) if row is not None and row["created_at"] else None
+
+    # ------------------------------------------------------------------
+    # v3 Inner Life, Episodic Diary, Open Loops, Daily Engagement & App Usage
+    # ------------------------------------------------------------------
+
+    def load_inner_life_state(self) -> dict[str, Any] | None:
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute(
+                "SELECT * FROM inner_life_state WHERE id = 1"
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "id": int(row["id"]),
+            "energy": float(row["energy"]),
+            "curiosity": float(row["curiosity"]),
+            "warmth": float(row["warmth"]),
+            "focus_sync": float(row["focus_sync"]),
+            "restlessness": float(row["restlessness"]),
+            "last_evaluated_ts": float(row["last_evaluated_ts"]),
+            "last_event_topic": str(row["last_event_topic"] or ""),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def save_inner_life_state(
+        self,
+        axes: Mapping[str, float],
+        *,
+        last_evaluated_ts: float,
+        last_event_topic: str = "",
+        now: Any = None,
+    ) -> None:
+        if isinstance(last_evaluated_ts, bool) or not math.isfinite(float(last_evaluated_ts)):
+            raise ValueError(f"last_evaluated_ts must be finite, got {last_evaluated_ts!r}")
+        clamped: dict[str, float] = {}
+        for key, default_val in _INNER_LIFE_AXIS_DEFAULTS.items():
+            raw = axes.get(key, default_val)
+            if isinstance(raw, bool):
+                raise ValueError(f"Axis {key!r} must be numeric, got {raw!r}")
+            val = float(raw)
+            if not math.isfinite(val):
+                raise ValueError(f"Axis {key!r} must be finite, got {raw!r}")
+            clamped[key] = max(0.0, min(1.0, val))
+
+        updated_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        topic_clean = str(last_event_topic or "").strip()[:120]
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO inner_life_state (
+                    id, energy, curiosity, warmth, focus_sync, restlessness,
+                    last_evaluated_ts, last_event_topic, updated_at
+                )
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    clamped["energy"],
+                    clamped["curiosity"],
+                    clamped["warmth"],
+                    clamped["focus_sync"],
+                    clamped["restlessness"],
+                    float(last_evaluated_ts),
+                    topic_clean,
+                    updated_iso,
+                ),
+            )
+
+    @staticmethod
+    def _row_to_episodic_diary_dict(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            mood_snap = json.loads(str(row["mood_snapshot_json"] or "{}"))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            mood_snap = {}
+        try:
+            highlights = json.loads(str(row["highlights_json"] or "[]"))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            highlights = []
+        try:
+            turn_ids = json.loads(str(row["source_turn_ids_json"] or "[]"))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            turn_ids = []
+        return {
+            "id": int(row["id"]),
+            "diary_date": str(row["diary_date"]),
+            "entry_text": str(row["entry_text"]),
+            "mood_snapshot": mood_snap if isinstance(mood_snap, dict) else {},
+            "mood_snapshot_json": str(row["mood_snapshot_json"] or "{}"),
+            "highlights": [str(h) for h in highlights] if isinstance(highlights, list) else [],
+            "highlights_json": str(row["highlights_json"] or "[]"),
+            "source_turn_ids": [
+                int(x) for x in turn_ids if not isinstance(x, bool) and int(x) > 0
+            ]
+            if isinstance(turn_ids, list)
+            else [],
+            "source_turn_ids_json": str(row["source_turn_ids_json"] or "[]"),
+            "source_trust": str(row["source_trust"] or "trusted_only"),
+            "surfaced_at": str(row["surfaced_at"]) if row["surfaced_at"] is not None else None,
+            "created_at": str(row["created_at"]),
+        }
+
+    def upsert_episodic_diary(
+        self,
+        *,
+        diary_date: str,
+        entry_text: str,
+        mood_snapshot: Mapping[str, Any] | None = None,
+        highlights: Sequence[str] = (),
+        source_turn_ids: Sequence[int] = (),
+        surfaced_at: str | None = None,
+        now: Any = None,
+    ) -> dict[str, Any]:
+        clean_date = str(diary_date or "").strip()
+        if not clean_date:
+            raise ValueError("diary_date must not be empty.")
+        clean_text = str(entry_text or "").strip()
+        if not clean_text:
+            raise ValueError("entry_text must not be empty.")
+        mood_json = json.dumps(
+            dict(mood_snapshot or {}), ensure_ascii=True, separators=(",", ":"), sort_keys=True
+        )
+        highlights_list = [str(h).strip() for h in highlights if str(h).strip()]
+        highlights_json = json.dumps(highlights_list, ensure_ascii=True, separators=(",", ":"))
+        norm_turns = [
+            int(tid)
+            for tid in source_turn_ids
+            if not isinstance(tid, bool) and int(tid) > 0
+        ]
+        turns_json = json.dumps(norm_turns, separators=(",", ":"))
+        created_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        surfaced_val = str(surfaced_at).strip() if surfaced_at is not None and str(surfaced_at).strip() else None
+
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO episodic_diary (
+                    diary_date, entry_text, mood_snapshot_json, highlights_json,
+                    source_turn_ids_json, source_trust, surfaced_at, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, 'trusted_only', ?, ?)
+                ON CONFLICT(diary_date) DO UPDATE SET
+                    entry_text = excluded.entry_text,
+                    mood_snapshot_json = excluded.mood_snapshot_json,
+                    highlights_json = excluded.highlights_json,
+                    source_turn_ids_json = excluded.source_turn_ids_json,
+                    surfaced_at = COALESCE(excluded.surfaced_at, episodic_diary.surfaced_at)
+                """,
+                (
+                    clean_date,
+                    clean_text,
+                    mood_json,
+                    highlights_json,
+                    turns_json,
+                    surfaced_val,
+                    created_iso,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM episodic_diary WHERE diary_date = ?",
+                (clean_date,),
+            ).fetchone()
+        return self._row_to_episodic_diary_dict(row)
+
+    def list_episodic_diary(self, *, limit: int = 30) -> list[dict[str, Any]]:
+        eff_limit = max(0, int(limit))
+        if eff_limit <= 0:
+            return []
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(
+                "SELECT * FROM episodic_diary ORDER BY diary_date DESC, id DESC LIMIT ?",
+                (eff_limit,),
+            ).fetchall()
+        return [self._row_to_episodic_diary_dict(r) for r in rows]
+
+    def mark_diary_surfaced(self, diary_date: str, now: Any = None) -> bool:
+        clean_date = str(diary_date or "").strip()
+        if not clean_date:
+            return False
+        surfaced_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                "UPDATE episodic_diary SET surfaced_at = ? WHERE diary_date = ? AND surfaced_at IS NULL",
+                (surfaced_iso, clean_date),
+            )
+            return cur.rowcount > 0
+
+    @staticmethod
+    def _row_to_open_loop_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "topic": str(row["topic"]),
+            "context_summary": str(row["context_summary"]),
+            "source_type": str(row["source_type"]),
+            "source_ref_id": int(row["source_ref_id"]) if row["source_ref_id"] is not None else None,
+            "source_trust": str(row["source_trust"]),
+            "status": str(row["status"]),
+            "priority": int(row["priority"]),
+            "surface_count": int(row["surface_count"]),
+            "created_at": float(row["created_at"]),
+            "last_surfaced_at": (
+                float(row["last_surfaced_at"]) if row["last_surfaced_at"] is not None else None
+            ),
+            "cooldown_until": (
+                float(row["cooldown_until"]) if row["cooldown_until"] is not None else None
+            ),
+            "resolved_at": float(row["resolved_at"]) if row["resolved_at"] is not None else None,
+        }
+
+    def create_open_loop(
+        self,
+        *,
+        topic: str,
+        context_summary: str,
+        source_type: str,
+        source_trust: str,
+        source_ref_id: int | None = None,
+        priority: int = 5,
+        now: Any = None,
+    ) -> dict[str, Any]:
+        clean_topic = _normalize_activity_summary(topic, max_len=100)
+        if not clean_topic:
+            raise ValueError("open_loop topic must not be empty.")
+        clean_ctx = _normalize_activity_summary(context_summary, max_len=240)
+        if not clean_ctx:
+            raise ValueError("open_loop context_summary must not be empty.")
+        stype = str(source_type or "").strip().lower()
+        if stype not in VALID_OPEN_LOOP_SOURCE_TYPES:
+            raise ValueError(f"Invalid open_loop source_type: {source_type!r}")
+        strust = str(source_trust or "").strip().lower()
+        if strust == "external_untrusted":
+            raise ProvenanceError("external_untrusted cannot create open_loops.")
+        if strust not in VALID_OPEN_LOOP_TRUSTS:
+            raise ValueError(f"Invalid open_loop source_trust: {source_trust!r}")
+        if isinstance(priority, bool) or not isinstance(priority, int) or not (1 <= priority <= 10):
+            raise ValueError(f"priority must be an integer between 1 and 10, got {priority!r}")
+        ref_id: int | None = None
+        if source_ref_id is not None:
+            if isinstance(source_ref_id, bool):
+                raise ValueError(f"Invalid source_ref_id: {source_ref_id!r}")
+            ref_id = int(source_ref_id)
+
+        ts = _to_unix_ts(now, self._clock)
+        with self._write_tx() as conn:
+            active_rows = conn.execute(
+                """
+                SELECT id FROM open_loops
+                WHERE status IN ('open', 'surfaced')
+                ORDER BY priority ASC, created_at ASC, id ASC
+                """
+            ).fetchall()
+            while len(active_rows) >= 5:
+                victim_id = int(active_rows[0]["id"])
+                conn.execute(
+                    "UPDATE open_loops SET status = 'expired', resolved_at = ? WHERE id = ?",
+                    (ts, victim_id),
+                )
+                active_rows = active_rows[1:]
+
+            cur = conn.execute(
+                """
+                INSERT INTO open_loops (
+                    topic, context_summary, source_type, source_ref_id, source_trust,
+                    status, priority, surface_count, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, 'open', ?, 0, ?)
+                """,
+                (clean_topic, clean_ctx, stype, ref_id, strust, priority, ts),
+            )
+            lid = int(cur.lastrowid)
+            row = conn.execute("SELECT * FROM open_loops WHERE id = ?", (lid,)).fetchone()
+        return self._row_to_open_loop_dict(row)
+
+    def list_open_loops(
+        self,
+        *,
+        statuses: Sequence[str] = ("open", "surfaced"),
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        eff_limit = max(0, int(limit))
+        if eff_limit <= 0:
+            return []
+        if isinstance(statuses, str):
+            raw_statuses = [statuses]
+        else:
+            raw_statuses = list(statuses)
+        clean_statuses: list[str] = []
+        for s in raw_statuses:
+            st = str(s).strip().lower()
+            if not st:
+                continue
+            if st not in VALID_OPEN_LOOP_STATUSES:
+                raise ValueError(f"Invalid open_loop status: {s!r}")
+            if st not in clean_statuses:
+                clean_statuses.append(st)
+        if not clean_statuses:
+            return []
+        placeholders = ",".join("?" for _ in clean_statuses)
+        sql = (
+            f"SELECT * FROM open_loops WHERE status IN ({placeholders}) "
+            "ORDER BY priority DESC, created_at DESC, id DESC LIMIT ?"
+        )
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(sql, [*clean_statuses, eff_limit]).fetchall()
+        return [self._row_to_open_loop_dict(r) for r in rows]
+
+    def surface_open_loop(
+        self,
+        loop_id: int,
+        *,
+        cooldown_s: float = 64800.0,
+        now: Any = None,
+    ) -> dict[str, Any] | None:
+        ts = _to_unix_ts(now, self._clock)
+        cooldown_until = ts + max(0.0, float(cooldown_s))
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE open_loops
+                SET status = 'surfaced',
+                    surface_count = surface_count + 1,
+                    last_surfaced_at = ?,
+                    cooldown_until = ?
+                WHERE id = ? AND status IN ('open', 'surfaced')
+                """,
+                (ts, cooldown_until, int(loop_id)),
+            )
+            if cur.rowcount <= 0:
+                return None
+            row = conn.execute("SELECT * FROM open_loops WHERE id = ?", (int(loop_id),)).fetchone()
+        return self._row_to_open_loop_dict(row) if row is not None else None
+
+    def resolve_open_loop(
+        self,
+        loop_id: int,
+        *,
+        status: str = "resolved",
+        now: Any = None,
+    ) -> bool:
+        st = str(status or "").strip().lower()
+        if st not in ("resolved", "dismissed", "expired"):
+            raise ValueError(f"Invalid resolve status for open_loop: {status!r}")
+        ts = _to_unix_ts(now, self._clock)
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE open_loops
+                SET status = ?, resolved_at = ?
+                WHERE id = ? AND status IN ('open', 'surfaced')
+                """,
+                (st, ts, int(loop_id)),
+            )
+            return cur.rowcount > 0
+
+    def expire_stale_open_loops(
+        self,
+        *,
+        max_age_days: int = 14,
+        max_surfaces: int = 3,
+        now: Any = None,
+    ) -> int:
+        ts = _to_unix_ts(now, self._clock)
+        age_cutoff = ts - max(0, int(max_age_days)) * 86400.0
+        eff_max_surfaces = max(1, int(max_surfaces))
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE open_loops
+                SET status = 'expired', resolved_at = ?
+                WHERE status IN ('open', 'surfaced')
+                  AND (created_at <= ? OR surface_count >= ?)
+                """,
+                (ts, age_cutoff, eff_max_surfaces),
+            )
+            return int(cur.rowcount or 0)
+
+    def record_daily_engagement(
+        self,
+        date_str: str,
+        *,
+        trusted_chats_delta: int = 0,
+        meaningful_chats_delta: int = 0,
+        focus_minutes_delta: float = 0.0,
+        sessions_completed_delta: int = 0,
+        late_night_shared: bool = False,
+        now: Any = None,
+    ) -> dict[str, Any]:
+        clean_date = str(date_str or "").strip()
+        if not clean_date:
+            raise ValueError("date_str must not be empty.")
+        if (
+            isinstance(trusted_chats_delta, bool)
+            or int(trusted_chats_delta) < 0
+            or isinstance(meaningful_chats_delta, bool)
+            or int(meaningful_chats_delta) < 0
+            or isinstance(sessions_completed_delta, bool)
+            or int(sessions_completed_delta) < 0
+        ):
+            raise ValueError("Engagement integer deltas must be non-negative.")
+        if isinstance(focus_minutes_delta, bool) or float(focus_minutes_delta) < 0.0 or not math.isfinite(float(focus_minutes_delta)):
+            raise ValueError("focus_minutes_delta must be a finite non-negative float.")
+
+        ts = _to_unix_ts(now, self._clock)
+        with self._write_tx() as conn:
+            prev = conn.execute(
+                "SELECT * FROM daily_engagement WHERE date_str = ?",
+                (clean_date,),
+            ).fetchone()
+            prev_trusted = int(prev["trusted_chats"]) if prev is not None else 0
+            prev_meaningful = int(prev["meaningful_chats"]) if prev is not None else 0
+            prev_focus = float(prev["focus_minutes"]) if prev is not None else 0.0
+            prev_sessions = int(prev["sessions_completed"]) if prev is not None else 0
+            prev_late = bool(prev["late_night_shared"]) if prev is not None else False
+
+            trusted_chats = prev_trusted + int(trusted_chats_delta)
+            meaningful_chats = prev_meaningful + int(meaningful_chats_delta)
+            focus_minutes = prev_focus + float(focus_minutes_delta)
+            sessions_completed = prev_sessions + int(sessions_completed_delta)
+            late_int = 1 if (prev_late or bool(late_night_shared)) else 0
+            qualified = (
+                1
+                if (
+                    meaningful_chats >= 2
+                    or sessions_completed >= 1
+                    or (focus_minutes >= 20.0 and trusted_chats >= 1)
+                )
+                else 0
+            )
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO daily_engagement (
+                    date_str, trusted_chats, meaningful_chats, focus_minutes,
+                    sessions_completed, late_night_shared, qualified, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    clean_date,
+                    trusted_chats,
+                    meaningful_chats,
+                    focus_minutes,
+                    sessions_completed,
+                    late_int,
+                    qualified,
+                    ts,
+                ),
+            )
+        return {
+            "date_str": clean_date,
+            "trusted_chats": trusted_chats,
+            "meaningful_chats": meaningful_chats,
+            "focus_minutes": focus_minutes,
+            "sessions_completed": sessions_completed,
+            "late_night_shared": bool(late_int),
+            "qualified": bool(qualified),
+            "updated_at": ts,
+        }
+
+    def get_v2_engagement_summary(self) -> dict[str, Any]:
+        with self._lock:
+            conn = self._require_conn()
+            eng_row = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(qualified), 0) AS qualified_days,
+                    COALESCE(SUM(trusted_chats), 0) AS total_trusted_chats,
+                    COALESCE(SUM(meaningful_chats), 0) AS total_meaningful_chats,
+                    COALESCE(SUM(sessions_completed), 0) AS sessions_completed,
+                    COALESCE(SUM(focus_minutes), 0.0) AS total_focus_minutes
+                FROM daily_engagement
+                """
+            ).fetchone()
+            diary_row = conn.execute("SELECT COUNT(*) FROM episodic_diary").fetchone()
+
+        summary: dict[str, Any] = {
+            "qualified_days": int(eng_row["qualified_days"] or 0) if eng_row is not None else 0,
+            "total_trusted_chats": int(eng_row["total_trusted_chats"] or 0) if eng_row is not None else 0,
+            "total_meaningful_chats": int(eng_row["total_meaningful_chats"] or 0) if eng_row is not None else 0,
+            "sessions_completed": int(eng_row["sessions_completed"] or 0) if eng_row is not None else 0,
+            "total_focus_minutes": float(eng_row["total_focus_minutes"] or 0.0) if eng_row is not None else 0.0,
+            "diary_entries": int(diary_row[0]) if diary_row is not None else 0,
+        }
+        v2_tier = compute_v2_familiarity_tier(summary)
+        unlocked_props = list(_V2_BASE_PROPS if v2_tier == "new" else _V2_SETTLED_PROPS)
+        summary["v2_tier"] = v2_tier
+        summary["unlocked_props"] = unlocked_props
+        return summary
+
+    def upsert_app_usage_deltas(
+        self,
+        deltas: Sequence[tuple[str, str, str, int, int]],
+        *,
+        retention_days: int = 90,
+        now: Any = None,
+    ) -> int:
+        if not deltas:
+            return 0
+        now_dt = _to_utc_datetime(now, self._clock)
+        updated_iso = _format_utc_iso(now_dt)
+        normalized_rows: list[tuple[str, str, str, int, int, str]] = []
+        for day_local, process_name, bucket, active_seconds_delta, switch_count_delta in deltas:
+            clean_day = str(day_local or "").strip()
+            if not clean_day:
+                continue
+            raw_proc = str(process_name or "").replace("\\", "/").split("/")[-1].strip().lower()
+            clean_proc = _ACTIVITY_CTRL_RE.sub("", raw_proc)[:80]
+            if not clean_proc:
+                continue
+            clean_bucket = str(bucket or "other").strip().lower()
+            if clean_bucket not in VALID_APP_USAGE_BUCKETS:
+                raise ValueError(f"Invalid app_usage_daily bucket: {bucket!r}")
+            sec_delta = max(0, int(active_seconds_delta))
+            sw_delta = max(0, int(switch_count_delta))
+            if sec_delta == 0 and sw_delta == 0:
+                continue
+            normalized_rows.append((clean_day, clean_proc, clean_bucket, sec_delta, sw_delta, updated_iso))
+
+        if not normalized_rows:
+            return 0
+
+        cutoff_day = (now_dt - timedelta(days=max(1, int(retention_days)))).strftime("%Y-%m-%d")
+        with self._write_tx() as conn:
+            conn.executemany(
+                """
+                INSERT INTO app_usage_daily (
+                    day_local, process_name, bucket, active_seconds, switch_count, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(day_local, process_name) DO UPDATE SET
+                    bucket = excluded.bucket,
+                    active_seconds = app_usage_daily.active_seconds + excluded.active_seconds,
+                    switch_count = app_usage_daily.switch_count + excluded.switch_count,
+                    updated_at = excluded.updated_at
+                """,
+                normalized_rows,
+            )
+            if int(retention_days) > 0:
+                conn.execute("DELETE FROM app_usage_daily WHERE day_local < ?", (cutoff_day,))
+        return len(normalized_rows)
+
+    def query_app_usage_summary(
+        self,
+        *,
+        days: int = 7,
+        limit: int = 15,
+        now: Any = None,
+    ) -> dict[str, Any]:
+        eff_days = max(1, min(30, int(days)))
+        eff_limit = max(0, int(limit))
+        ts = _to_unix_ts(now, self._clock)
+        cutoff_day = (datetime.fromtimestamp(ts).date() - timedelta(days=eff_days - 1)).strftime("%Y-%m-%d")
+
+        with self._lock:
+            conn = self._require_conn()
+            bucket_rows = conn.execute(
+                """
+                SELECT bucket, COALESCE(SUM(active_seconds), 0) AS total_seconds
+                FROM app_usage_daily
+                WHERE day_local >= ?
+                GROUP BY bucket
+                """,
+                (cutoff_day,),
+            ).fetchall()
+            app_rows = (
+                conn.execute(
+                    """
+                    SELECT
+                        process_name,
+                        MAX(bucket) AS bucket,
+                        COALESCE(SUM(active_seconds), 0) AS total_seconds,
+                        COALESCE(SUM(switch_count), 0) AS total_switches
+                    FROM app_usage_daily
+                    WHERE day_local >= ?
+                    GROUP BY process_name
+                    ORDER BY total_seconds DESC, process_name ASC
+                    LIMIT ?
+                    """,
+                    (cutoff_day, eff_limit),
+                ).fetchall()
+                if eff_limit > 0
+                else []
+            )
+
+        by_bucket: dict[str, int] = {b: 0 for b in VALID_APP_USAGE_BUCKETS}
+        total_seconds = 0
+        for row in bucket_rows:
+            b = str(row["bucket"])
+            secs = int(row["total_seconds"] or 0)
+            if b in by_bucket:
+                by_bucket[b] = secs
+            total_seconds += secs
+
+        top_apps = [
+            {
+                "process_name": str(r["process_name"]),
+                "bucket": str(r["bucket"]),
+                "active_seconds": int(r["total_seconds"] or 0),
+                "switch_count": int(r["total_switches"] or 0),
+            }
+            for r in app_rows
+        ]
+        return {
+            "days": eff_days,
+            "since_day": cutoff_day,
+            "total_active_seconds": total_seconds,
+            "by_bucket": by_bucket,
+            "top_apps": top_apps,
+        }

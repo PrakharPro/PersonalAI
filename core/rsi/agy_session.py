@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import json
 import logging
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -13,12 +14,14 @@ import time
 from typing import Any
 
 from core.rsi.config import sanitize_rsi_text
+from core.tools.workspace import build_sanitized_subprocess_env
 
 logger = logging.getLogger(__name__)
 
 AGY_STREAM_BUFFER_LIMIT: int = 4 * 1024 * 1024  # 4 MB NDJSON line buffer
 AGY_QUOTA_EXIT_CODE: int = 3
 AGY_AUTH_TIMEOUT_S: float = 5.0
+_MAX_TEXT_DELTA_FALLBACK_BYTES: int = 256 * 1024
 _FORBIDDEN_FLAGS: frozenset[str] = frozenset({"-p", "--print", "--dangerously-skip-permissions"})
 
 
@@ -127,18 +130,26 @@ async def check_agy_login_status(
     agy_binary: str = "",
     command_prefix: Sequence[str] | None = None,
     timeout_s: float = AGY_AUTH_TIMEOUT_S,
+    extra_env: Mapping[str, str] | None = None,
 ) -> tuple[bool, str]:
-    """Run `agy login --status` (5s timeout) via create_subprocess_exec."""
+    """Run `agy login --status` (5s timeout) via create_subprocess_exec with sanitized env."""
     try:
         prefix = resolve_agy_command_prefix(agy_binary=agy_binary, command_prefix=command_prefix)
     except AgyNotFoundError as exc:
         return False, str(exc)
+
+    merged_extra: dict[str, str] = {}
+    if command_prefix is not None and "FAKE_AGY_AUTH_OK" in os.environ:
+        merged_extra["FAKE_AGY_AUTH_OK"] = str(os.environ["FAKE_AGY_AUTH_OK"])
+    if extra_env:
+        merged_extra.update({str(k): str(v) for k, v in extra_env.items()})
 
     cmd = [*prefix, "login", "--status"]
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=str(cwd) if cwd is not None else None,
+            env=build_sanitized_subprocess_env(merged_extra or None),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -165,6 +176,21 @@ async def check_agy_login_status(
     if detail:
         return False, f"agy CLI is not logged in ({sanitize_rsi_text(detail, max_len=160, single_line=True)})"
     return False, "agy CLI is not logged in"
+
+
+def _extract_step_update_summary(step_payload: Mapping[str, Any]) -> str:
+    """Build a concise single-line step summary from legacy flat or official nested agy step_update payloads."""
+    explicit = step_payload.get("summary") or step_payload.get("message")
+    if explicit is not None and str(explicit).strip():
+        return str(explicit).strip()
+    step_type = str(step_payload.get("step_type", "") or "").strip()
+    tool_name = str(step_payload.get("tool_name", "") or "").strip()
+    state = str(step_payload.get("state", "") or "").strip()
+    if tool_name:
+        return f"tool:{tool_name} ({state})" if state else f"tool:{tool_name}"
+    if step_type:
+        return f"{step_type} ({state})" if state else step_type
+    return str(step_payload.get("step") or step_payload.get("status") or "").strip()
 
 
 class AgyStreamSession:
@@ -250,6 +276,7 @@ class AgyStreamSession:
             self._proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=str(self.cwd),
+                env=build_sanitized_subprocess_env(),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -305,6 +332,8 @@ class AgyStreamSession:
             t0 = time.monotonic()
             deadline = t0 + eff_timeout
             step_updates: list[str] = []
+            text_deltas: list[str] = []
+            text_delta_chars: int = 0
 
             while True:
                 remaining = deadline - time.monotonic()
@@ -343,33 +372,86 @@ class AgyStreamSession:
 
                 ev_type = str(ev.get("event", "") or "").strip().lower()
                 if ev_type == "init":
+                    init_payload = ev["init"] if isinstance(ev.get("init"), Mapping) else ev
+                    init_conv = init_payload.get("conversation_id")
+                    if isinstance(init_conv, str) and init_conv.strip():
+                        self.conversation_id = init_conv.strip()
                     continue
                 if ev_type == "step_update":
-                    summary = ev.get("summary") or ev.get("message") or ev.get("step") or ev.get("status") or ""
+                    step_payload = ev["step_update"] if isinstance(ev.get("step_update"), Mapping) else ev
+                    step_conv = step_payload.get("conversation_id")
+                    if isinstance(step_conv, str) and step_conv.strip():
+                        self.conversation_id = step_conv.strip()
+                    delta = step_payload.get("text_delta")
+                    step_type_low = str(step_payload.get("step_type", "") or "").strip().lower()
+                    if (
+                        isinstance(delta, str)
+                        and delta
+                        and step_type_low in ("", "agent_response")
+                        and text_delta_chars < _MAX_TEXT_DELTA_FALLBACK_BYTES
+                    ):
+                        text_deltas.append(delta)
+                        text_delta_chars += len(delta)
+                    summary = _extract_step_update_summary(step_payload)
                     clean_step = sanitize_rsi_text(summary, max_len=200, single_line=True)
                     if clean_step and len(step_updates) < 40:
-                        step_updates.append(clean_step)
+                        if not (step_updates and step_updates[-1] == clean_step):
+                            step_updates.append(clean_step)
                     continue
                 if ev_type == "result":
-                    status = str(ev.get("status", "success") or "success").strip().lower()
-                    raw_resp = ev.get("response", "")
+                    res_payload = ev["result"] if isinstance(ev.get("result"), Mapping) else ev
+                    res_conv = res_payload.get("conversation_id")
+                    if isinstance(res_conv, str) and res_conv.strip():
+                        self.conversation_id = res_conv.strip()
+
+                    raw_status = (
+                        res_payload.get("status")
+                        if "status" in res_payload
+                        else ev.get("status", "success")
+                    )
+                    status = str(raw_status or "success").strip().lower()
+
+                    raw_resp = (
+                        res_payload.get("response")
+                        if ("response" in res_payload and res_payload.get("response") is not None)
+                        else ev.get("response", "")
+                    )
                     if isinstance(raw_resp, Mapping):
                         response_text = json.dumps(dict(raw_resp), ensure_ascii=True)
                     else:
                         response_text = str(raw_resp or "")
-                    err_val = ev.get("error")
+                    if not response_text.strip() and text_deltas:
+                        response_text = "".join(text_deltas)
+
+                    err_val = (
+                        res_payload.get("error")
+                        if ("error" in res_payload and res_payload.get("error") is not None)
+                        else ev.get("error")
+                    )
                     error_text = str(err_val).strip() if err_val is not None and str(err_val).strip() else None
+
+                    raw_dur = (
+                        res_payload.get("duration_seconds")
+                        if res_payload.get("duration_seconds") is not None
+                        else ev.get("duration_seconds", time.monotonic() - t0)
+                    )
                     try:
-                        dur = float(ev.get("duration_seconds", time.monotonic() - t0))
+                        dur = float(raw_dur)
                     except (TypeError, ValueError):
                         dur = time.monotonic() - t0
+
+                    raw_turns = (
+                        res_payload.get("num_turns")
+                        if res_payload.get("num_turns") is not None
+                        else ev.get("num_turns", 1)
+                    )
                     try:
-                        turns = int(ev.get("num_turns", 1))
+                        turns = int(raw_turns)
                     except (TypeError, ValueError):
                         turns = 1
 
                     # Check if process immediately exits with code 3 on quota error
-                    if status == "error" and error_text and "quota" in error_text.lower():
+                    if status != "success" and error_text and "quota" in error_text.lower():
                         rc = await self._wait_exit_code(timeout_s=2.0)
                         if rc == AGY_QUOTA_EXIT_CODE:
                             raise AgyQuotaExhaustedError(f"agy quota exhausted (exit code 3): {error_text}")

@@ -32,6 +32,7 @@ class ToolTier(str, Enum):
     """Execution risk tier enforced by ToolRegistry and HybridBrain."""
 
     READ_ONLY = "READ_ONLY"
+    SAFE_WRITE = "SAFE_WRITE"
     APPROVAL_REQUIRED = "APPROVAL_REQUIRED"
     BLOCKED = "BLOCKED"
 
@@ -157,6 +158,9 @@ class ToolContext:
     allow_screen_peek: bool = True
     peek_denylist: tuple[str, ...] = ()
     on_memory_mutated: Callable[[], None] | None = None
+    loaded_plugins: dict[str, Any] | None = None
+    load_errors: tuple[str, ...] = ()
+    session_tainted: bool = False
 
 
 ToolHandler = Callable[[dict[str, Any], ToolContext], Awaitable[ToolResult] | ToolResult]
@@ -176,6 +180,7 @@ class ToolSpec:
     is_dev_tool: bool = False
     source: str = "builtin"
     tier_resolver: Callable[[dict[str, Any]], ToolTier] | None = None
+    untrusted_output: bool = False
 
     def to_openai_tool(self) -> dict[str, Any]:
         return {
@@ -329,6 +334,24 @@ class ToolRegistry:
                 tier=eff_tier,
                 denied=True,
                 is_dev_tool=spec.is_dev_tool,
+            )
+
+        if ctx.session_tainted and spec.mutating:
+            await self.log_denial(name, eff_tier, "tainted_turn_mutation_blocked", ctx)
+            return ToolResult(
+                ok=False,
+                output=json.dumps(
+                    {
+                        "ok": False,
+                        "error": f"Tool '{name}' is blocked on a tainted turn.",
+                        "reason": "tainted_turn_mutation_blocked",
+                    }
+                ),
+                summary=f"{name} blocked (tainted_turn_mutation_blocked)",
+                tier=eff_tier,
+                denied=True,
+                is_dev_tool=spec.is_dev_tool,
+                metadata={"reason": "tainted_turn_mutation_blocked"},
             )
 
         if eff_tier == ToolTier.APPROVAL_REQUIRED and not approved:

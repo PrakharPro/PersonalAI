@@ -486,6 +486,16 @@ class InterruptionGate:
             return
         self._schedule_defer_recheck(now)
 
+    def _is_grounded_locked(self, now: float | None = None) -> bool:
+        fn = getattr(self.state, "is_grounded_locked", None)
+        if callable(fn):
+            return bool(fn(now))
+        return bool(
+            getattr(self.state, "snark_locked", False)
+            or getattr(self.state, "frustration_active", False)
+            or getattr(self.state, "auto_grounded", False)
+        )
+
     def _on_glance_revert(self) -> None:
         self._glance_revert_timer = None
         glance_pose = self._glance_pose_active
@@ -494,7 +504,7 @@ class InterruptionGate:
         self._glance_baseline_pose = None
         if not baseline or not glance_pose:
             return
-        if self.state.fullscreen_active or self.state.snark_locked or self.state.frustration_active:
+        if self.state.fullscreen_active or self._is_grounded_locked():
             return
         if self.state.mood != glance_pose:
             return
@@ -522,7 +532,7 @@ class InterruptionGate:
         return self._rng.random() < self.silent_glance_chance
 
     def _emit_intent(self, intent: ReactionIntent, now: float) -> None:
-        snark_locked = self.state.snark_locked or self.state.frustration_active
+        snark_locked = self._is_grounded_locked(now)
 
         if intent.visual_only:
             self._cancel_glance_timer()
@@ -900,7 +910,7 @@ class InterruptionGate:
                 explicit_text=None,
                 tags=tags,
                 context=context,
-                snark_locked=bool(self.state.snark_locked or self.state.frustration_active),
+                snark_locked=self._is_grounded_locked(),
                 now=self._clock(),
                 floor_already_marked=True,
             )
@@ -919,7 +929,13 @@ class InterruptionGate:
             )
             cur_win = self.state.current_window
             active_contract = self.state.active_contract
-            snark_now = bool(self.state.snark_locked or self.state.frustration_active)
+            snark_now = self._is_grounded_locked()
+            auto_grounded_fn = getattr(self.state, "is_auto_grounded", None)
+            auto_grounded_now = (
+                bool(auto_grounded_fn())
+                if callable(auto_grounded_fn)
+                else bool(getattr(self.state, "auto_grounded", False))
+            )
             late_night = bool(
                 self.state.has_fact("late_night.pose_applied")
                 or self.state.mood == "sleepy"
@@ -931,6 +947,7 @@ class InterruptionGate:
                 contract_goal=active_contract.goal if active_contract is not None else None,
                 snark_locked=snark_now,
                 frustration_active=bool(self.state.frustration_active),
+                auto_grounded=auto_grounded_now,
                 late_night=late_night,
                 rolling_summary=rolling_summary,
                 retrieved_memories=retrieved,
@@ -976,7 +993,7 @@ class InterruptionGate:
             self.stats["dropped_fullscreen"] += 1
             return
 
-        snark_locked_now = bool(self.state.snark_locked or self.state.frustration_active)
+        snark_locked_now = self._is_grounded_locked()
         if (
             resp is not None
             and str(resp.bubble).strip()

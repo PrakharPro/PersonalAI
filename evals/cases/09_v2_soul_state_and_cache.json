@@ -1,0 +1,30 @@
+{
+  "suite": "v2_soul_state_and_cache",
+  "cases": [
+    {
+      "id": "v2_01_kiri_state_vector_ou_decay_and_bands",
+      "kind": "v2_state_vector_ou_and_bands",
+      "description": "KiriStateVector computes analytical Ornstein-Uhlenbeck decay, canonical bands, tone_mode, and cadence clamps deterministically."
+    },
+    {
+      "id": "v2_02_auto_grounded_distress_and_mood_clamp",
+      "kind": "v2_auto_grounded_distress_clamp",
+      "description": "Distress phrases trigger auto_grounded (1800s TTL) and clamp mood to grounded even under high restlessness."
+    },
+    {
+      "id": "v2_03_soul_prefix_sha256_cache_invariance",
+      "kind": "v2_soul_prefix_cache_invariance",
+      "description": "STATIC_SYSTEM_PROMPT + [RUNTIME CAPABILITIES] and tool schemas maintain 100% SHA-256 invariance across v2 state permutations."
+    },
+    {
+      "id": "v2_04_familiarity_tier_anti_gaming",
+      "kind": "v2_familiarity_anti_gaming",
+      "description": "compute_v2_familiarity_tier resists single-day chat spam and passive uptime while preserving v1 format_familiarity_context invariants."
+    },
+    {
+      "id": "v2_05_emergency_ollama_zero_actions_and_tool_block",
+      "kind": "v2_emergency_ollama_isolation",
+      "description": "Emergency Ollama never runs on step-0 tool-intent turns and forcibly strips actions and memory_candidate on plain fallback banter."
+    }
+  ]
+}

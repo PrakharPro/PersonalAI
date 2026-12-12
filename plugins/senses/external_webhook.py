@@ -48,6 +48,7 @@ class ExternalWebhookSense:
         self._clients: set[asyncio.StreamWriter] = set()
         self._token_env: str = "DESKTOP_FRIEND_WEBHOOK_TOKEN"
         self._static_token: str = ""
+        self._allow_unauthenticated_loopback: bool = False
         self._max_body_bytes: int = _DEFAULT_MAX_BODY_BYTES
 
     @property
@@ -69,7 +70,15 @@ class ExternalWebhookSense:
         port = int(ctx.config.get("port", 8767))
         self._token_env = str(ctx.config.get("token_env", "DESKTOP_FRIEND_WEBHOOK_TOKEN")).strip() or "DESKTOP_FRIEND_WEBHOOK_TOKEN"
         self._static_token = str(ctx.config.get("token", "")).strip()
+        self._allow_unauthenticated_loopback = bool(ctx.config.get("allow_unauthenticated_loopback", False))
         self._max_body_bytes = max(512, int(ctx.config.get("max_body_bytes", _DEFAULT_MAX_BODY_BYTES)))
+
+        if not self._expected_token() and not self._allow_unauthenticated_loopback:
+            logger.warning(
+                "external_webhook started with empty token (%s) and allow_unauthenticated_loopback=false; "
+                "all /event requests will fail closed with 401 token_required",
+                self._token_env,
+            )
 
         self._server = await asyncio.start_server(self._handle_client, host, port)
         logger.info("External webhook bridge listening on http://%s:%d/event", host, self.bound_port)
@@ -155,7 +164,11 @@ class ExternalWebhookSense:
                 headers[k.strip().lower()] = v.strip()
 
             expected_token = self._expected_token()
-            if expected_token:
+            if not expected_token:
+                if not self._allow_unauthenticated_loopback:
+                    await self._send_and_close(writer, 401, "Unauthorized", {"ok": False, "error": "token_required"})
+                    return
+            else:
                 provided = headers.get("x-desktop-friend-token", "")
                 if not provided:
                     auth_hdr = headers.get("authorization", "")

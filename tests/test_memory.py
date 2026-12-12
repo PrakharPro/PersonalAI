@@ -25,7 +25,9 @@ from core.memory import (
     MemoryStore,
     Model2VecEmbedder,
     ProvenanceError,
+    compute_v2_familiarity_tier,
     create_embedder,
+    format_familiarity_context,
 )
 from plugins.rules.memory_recorder import MemoryRecorderRule
 
@@ -485,15 +487,34 @@ def test_anti_poisoning_provenance_guardrails(tmp_path: Path) -> None:
         legit_after = store.get_memory(legit.id)
         assert legit_after is not None and legit_after.valid_to is None and legit_after.superseded_by is None
 
-        # Non-protected session_logs allows external_untrusted and preserves provenance badge
-        logged = store.add_memory(
-            category="session_logs",
-            content="Observed browser tab: Python Docs",
-            provenance="external_untrusted",
-            importance=2,
-        )
-        assert logged.provenance == "external_untrusted"
-        assert logged.category == "session_logs"
+        # v2/v3 hardening: external_untrusted is rejected across ALL categories (including session_logs & running_jokes)
+        for cat in ("session_logs", "running_jokes"):
+            with pytest.raises(ProvenanceError):
+                store.add_memory(
+                    category=cat,
+                    content="Observed browser tab: Python Docs",
+                    provenance="external_untrusted",
+                    importance=2,
+                )
+
+        # Direct SQLite triggers block external_untrusted on INSERT and UPDATE
+        conn = store._require_conn()
+        with pytest.raises(sqlite3.IntegrityError, match="ProvenanceError"):
+            conn.execute(
+                """
+                INSERT INTO memories (
+                    category, content, provenance, importance,
+                    created_at, last_accessed_at, valid_from
+                )
+                VALUES ('session_logs', 'bypass attempt', 'external_untrusted', 5, 1.0, 1.0, 1.0)
+                """
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="ProvenanceError"):
+            conn.execute(
+                "UPDATE memories SET provenance = 'external_untrusted' WHERE id = ?",
+                (legit.id,),
+            )
+        assert store.get_memory(legit.id).provenance == "user_explicit"
     finally:
         store.close()
 
@@ -1060,5 +1081,385 @@ def test_fts5_independent_of_vec_gate_and_zero_norm_skips_vector(tmp_path: Path)
         assert zero_fts[0].memory.id == err_mem.id
         assert zero_fts[0].fts_rank == 1
         assert zero_fts[0].vec_rank is None
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. Schema v2 -> v3 Idempotent Migration, Job #1 Backfill & v3 CRUD
+# ---------------------------------------------------------------------------
+
+
+def test_idempotent_v2_to_v3_migration(tmp_path: Path) -> None:
+    db_path = tmp_path / "seeded_v2.db"
+    embedder = HashingEmbedder(dim=256)
+    ts = 1_797_050_000.0
+
+    # Seed an exact v2 SQLite database (no source_trust columns, no v3 tables/triggers, schema_version='2')
+    raw = sqlite3.connect(str(db_path))
+    raw.enable_load_extension(True)
+    sqlite_vec.load(raw)
+    raw.enable_load_extension(False)
+    raw.executescript(
+        f"""
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE memory_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE memories (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            category         TEXT NOT NULL,
+            content          TEXT NOT NULL,
+            provenance       TEXT NOT NULL CHECK (provenance IN ('user_explicit', 'system_observed', 'assistant_inferred', 'external_untrusted')),
+            importance       INTEGER NOT NULL DEFAULT 5 CHECK (importance BETWEEN 1 AND 10),
+            created_at       REAL NOT NULL,
+            last_accessed_at REAL NOT NULL,
+            valid_from       REAL NOT NULL,
+            valid_to         REAL NULL,
+            superseded_by    INTEGER NULL REFERENCES memories(id) ON DELETE SET NULL,
+            is_deleted       INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0, 1)),
+            pending_followup INTEGER NOT NULL DEFAULT 0 CHECK (pending_followup IN (0, 1)),
+            metadata         TEXT NOT NULL DEFAULT '{{}}'
+        );
+        CREATE VIRTUAL TABLE memories_fts USING fts5(
+            content, category UNINDEXED, content='memories', content_rowid='id', tokenize='unicode61'
+        );
+        CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN
+            INSERT INTO memories_fts(rowid, content, category) VALUES (new.id, new.content, new.category);
+        END;
+        CREATE VIRTUAL TABLE vec_memories USING vec0(
+            memory_id INTEGER PRIMARY KEY, embedding float[256] distance_metric=cosine
+        );
+        CREATE TABLE focus_sessions (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            goal              TEXT NOT NULL,
+            started_at        REAL NOT NULL,
+            ended_at          REAL NULL,
+            status            TEXT NOT NULL CHECK (status IN ('completed', 'cancelled')),
+            distraction_count INTEGER NOT NULL DEFAULT 0 CHECK (distraction_count >= 0),
+            notes             TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE assistant_activity_log (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at     TEXT NOT NULL,
+            action_type    TEXT NOT NULL CHECK (action_type IN (
+                'memory_add', 'memory_forget', 'memory_clear_category',
+                'memory_supersede', 'memory_restore',
+                'contract_set', 'contract_complete', 'contract_cancel',
+                'contract_auto_set', 'contract_auto_dismissed',
+                'tutor_help', 'vision_help', 'quiz_asked',
+                'snark_lock', 'privacy_mode', 'autonomous_quip',
+                'work_state_calibrated',
+                'tool_call', 'tool_denied', 'background_job_completed',
+                'rsi_proposed', 'rsi_ready_to_merge', 'rsi_build_failed',
+                'rsi_merged', 'rsi_rejected', 'rsi_rollback'
+            )),
+            summary        TEXT NOT NULL,
+            target_ids     TEXT NULL,
+            trigger_source TEXT NOT NULL CHECK (trigger_source IN (
+                'user_chat', 'study_copilot', 'proactive_rule', 'system', 'worker', 'rsi'
+            ))
+        );
+        CREATE TABLE chat_messages (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            role        TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
+            content     TEXT NOT NULL,
+            pose        TEXT NOT NULL DEFAULT '',
+            mood        TEXT NOT NULL DEFAULT '',
+            source      TEXT NOT NULL DEFAULT 'chat',
+            provider    TEXT NOT NULL DEFAULT '',
+            model       TEXT NOT NULL DEFAULT '',
+            used_vision INTEGER NOT NULL DEFAULT 0 CHECK (used_vision IN (0, 1)),
+            created_at  REAL NOT NULL
+        );
+        CREATE TABLE chat_turns (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at  TEXT NOT NULL,
+            role        TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+            content     TEXT NOT NULL,
+            pose        TEXT NULL,
+            used_vision INTEGER NOT NULL DEFAULT 0 CHECK (used_vision IN (0, 1))
+        );
+        CREATE TABLE background_jobs (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at       TEXT NOT NULL,
+            updated_at       TEXT NOT NULL,
+            run_after        TEXT NOT NULL,
+            job_type         TEXT NOT NULL CHECK (job_type IN (
+                'repo_diff_audit', 'study_notes_quiz', 'episodic_digest', 'custom_research_brief'
+            )),
+            priority         TEXT NOT NULL DEFAULT 'offpeak' CHECK (priority IN ('now', 'offpeak')),
+            status           TEXT NOT NULL DEFAULT 'queued' CHECK (status IN (
+                'queued', 'running', 'completed', 'failed', 'cancelled'
+            )),
+            payload_json     TEXT NOT NULL DEFAULT '{{}}',
+            result_summary   TEXT NOT NULL DEFAULT '',
+            result_markdown  TEXT NOT NULL DEFAULT '',
+            error            TEXT NOT NULL DEFAULT '',
+            token_usage_json TEXT NOT NULL DEFAULT '{{}}',
+            notified         INTEGER NOT NULL DEFAULT 0 CHECK (notified IN (0, 1)),
+            retry_count      INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0)
+        );
+        INSERT INTO memory_meta(key, value) VALUES ('embedder_dim', '256');
+        INSERT INTO memory_meta(key, value) VALUES ('embedder_name', '{embedder.name}');
+        INSERT INTO memory_meta(key, value) VALUES ('schema_version', '2');
+        INSERT INTO memory_meta(key, value) VALUES ('days_active', '4');
+        INSERT INTO memory_meta(key, value) VALUES ('total_chats', '12');
+        """
+    )
+    raw.execute(
+        "INSERT INTO memories (category, content, provenance, importance, created_at, last_accessed_at, valid_from) "
+        "VALUES ('goals', 'Build Raga v2 cleanly', 'user_explicit', 8, ?, ?, ?)",
+        (ts, ts, ts),
+    )
+    raw.execute(
+        "INSERT INTO vec_memories(memory_id, embedding) VALUES (1, ?)",
+        (sqlite_vec.serialize_float32(embedder.embed("Build Raga v2 cleanly")),),
+    )
+    raw.execute(
+        "INSERT INTO focus_sessions (goal, started_at, ended_at, status, distraction_count, notes) "
+        "VALUES ('Shader pass', ?, ?, 'completed', 1, 'ok')",
+        (ts - 1800.0, ts),
+    )
+    raw.execute(
+        "INSERT INTO assistant_activity_log (created_at, action_type, summary, target_ids, trigger_source) "
+        "VALUES ('2026-12-12T04:00:00.000000Z', 'memory_add', 'Saved Raga v2 goal', '[1]', 'user_chat')"
+    )
+    raw.execute(
+        "INSERT INTO chat_turns (created_at, role, content, pose, used_vision) "
+        "VALUES ('2026-12-12T04:01:00.000000Z', 'user', 'How is the diff looking?', NULL, 0)"
+    )
+    raw.execute(
+        "INSERT INTO chat_turns (created_at, role, content, pose, used_vision) "
+        "VALUES ('2026-12-12T04:01:05.000000Z', 'assistant', 'Clean except for one edge case.', 'copilot', 0)"
+    )
+    truncated_job1_md = (
+        '{\n  "mood": "copilot",\n  "delay_seconds": 0.4,\n'
+        '  "bubble": "## Repo diff audit — feat-self-model\\n'
+        'Summarized working diff.\\n- Risk: missing test asserting ToolContext.registry doesn\'t'
+    )
+    raw.execute(
+        """
+        INSERT INTO background_jobs (
+            created_at, updated_at, run_after, job_type, priority, status,
+            payload_json, result_summary, result_markdown, notified
+        )
+        VALUES (
+            '2026-12-12T04:44:44.841526Z', '2026-12-12T04:44:44.843087Z', '2026-12-12T04:44:44.841526Z',
+            'repo_diff_audit', 'now', 'completed', '{}', '{', ?, 1
+        )
+        """,
+        (truncated_job1_md,),
+    )
+    raw.execute(
+        """
+        INSERT INTO background_jobs (
+            created_at, updated_at, run_after, job_type, priority, status,
+            payload_json, result_summary, result_markdown, notified
+        )
+        VALUES (
+            '2026-12-12T06:48:44.440061Z', '2026-12-12T06:53:44.455806Z', '2026-12-12T06:48:44.440061Z',
+            'custom_research_brief', 'offpeak', 'completed', '{}',
+            'Brief: Playwright MCP vs Chrome DevTools MCP', '# Clean brief\\nDetails here.', 1
+        )
+        """
+    )
+    raw.commit()
+    raw.close()
+
+    store = MemoryStore(db_path=db_path, embedder=embedder)
+    # Run initialize() twice consecutively to prove idempotency
+    store.initialize()
+    store.initialize()
+    try:
+        assert store.get_meta("schema_version") == "3"
+        assert store.get_meta("days_active") == "4"
+        assert store.get_meta("total_chats") == "12"
+
+        conn = store._require_conn()
+        tables = {
+            r["name"]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        assert {
+            "inner_life_state",
+            "episodic_diary",
+            "open_loops",
+            "daily_engagement",
+            "app_usage_daily",
+        }.issubset(tables)
+
+        triggers = {
+            r["name"]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()
+        }
+        assert {"trg_memories_block_untrusted_ins", "trg_memories_block_untrusted_upd"}.issubset(triggers)
+
+        # Zero data loss & source_trust backfill verification
+        mem = store.get_memory(1)
+        assert mem is not None and mem.content == "Build Raga v2 cleanly"
+        sessions = store.list_focus_sessions(limit=10)
+        assert len(sessions) == 1 and sessions[0].source_trust == "system_observed"
+        acts = store.get_activity_log(limit=10)
+        assert len(acts) == 1 and acts[0]["source_trust"] == "system_observed"
+
+        turns = store.get_recent_chat_turns(limit=10, max_age_hours=None)
+        assert len(turns) == 2
+        assert turns[0]["role"] == "user" and turns[0]["source_trust"] == "user_explicit"
+        assert turns[1]["role"] == "assistant" and turns[1]["source_trust"] == "assistant_inferred"
+
+        # Job #1 '{' backfill salvaged cleanly without disturbing Job #2
+        job1 = store.get_job(1)
+        job2 = store.get_job(2)
+        assert job1 is not None
+        assert job1["result_summary"] != "{"
+        assert "Repo diff audit" in job1["result_summary"]
+        assert len(job1["result_summary"]) <= 160
+        assert job1["result_markdown"].startswith("## Repo diff audit")
+        assert job2 is not None and job2["result_summary"] == "Brief: Playwright MCP vs Chrome DevTools MCP"
+
+        # Verify SQLite triggers block external_untrusted on INSERT and UPDATE
+        with pytest.raises(sqlite3.IntegrityError, match="ProvenanceError"):
+            conn.execute(
+                "INSERT INTO memories (category, content, provenance, importance, created_at, last_accessed_at, valid_from) "
+                "VALUES ('goals', 'bad', 'external_untrusted', 5, 1.0, 1.0, 1.0)"
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="ProvenanceError"):
+            conn.execute("UPDATE memories SET provenance = 'external_untrusted' WHERE id = 1")
+
+        # Verify open_loops & episodic_diary CHECK constraints block untrusted writes
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO open_loops (topic, context_summary, source_type, source_trust, created_at) "
+                "VALUES ('x', 'y', 'user_chat', 'external_untrusted', 1.0)"
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO episodic_diary (diary_date, entry_text, source_trust, created_at) "
+                "VALUES ('2026-12-12', 'x', 'external_untrusted', '2026-12-12T00:00:00Z')"
+            )
+
+        # Verify tainted_assistant turns stay excluded from list_trusted_user_chat_turns
+        store.append_chat_turn("user", "Untrusted spoofed prompt", source_trust="external_untrusted")
+        store.append_chat_turn("assistant", "Tainted reply", source_trust="tainted_assistant")
+        trusted = store.list_trusted_user_chat_turns(limit=20, days=None)
+        assert [t["content"] for t in trusted] == ["How is the diff looking?"]
+    finally:
+        store.close()
+
+
+def test_v3_crud_inner_life_diary_open_loops_engagement_and_app_usage(tmp_path: Path) -> None:
+    now = [1_797_100_000.0]
+    store = MemoryStore(
+        db_path=tmp_path / "v3_crud.db",
+        embedder=HashingEmbedder(dim=256),
+        clock=lambda: now[0],
+    )
+    store.initialize()
+    try:
+        # 1. inner_life_state
+        assert store.load_inner_life_state() is None
+        store.save_inner_life_state(
+            {"energy": 0.65, "curiosity": 0.80, "warmth": 0.55, "focus_sync": 0.90, "restlessness": 0.10},
+            last_evaluated_ts=now[0],
+            last_event_topic="state.contract.set",
+        )
+        loaded_il = store.load_inner_life_state()
+        assert loaded_il is not None
+        assert loaded_il["energy"] == pytest.approx(0.65)
+        assert loaded_il["focus_sync"] == pytest.approx(0.90)
+        assert loaded_il["last_event_topic"] == "state.contract.set"
+
+        # 2. episodic_diary
+        d1 = store.upsert_episodic_diary(
+            diary_date="2026-12-11",
+            entry_text="Finished shader cache debugging.",
+            mood_snapshot={"energy": 0.4, "warmth": 0.6},
+            highlights=["Fixed stutter"],
+            source_turn_ids=[1, 2],
+        )
+        assert d1["source_trust"] == "trusted_only"
+        assert d1["surfaced_at"] is None
+        assert store.mark_diary_surfaced("2026-12-11") is True
+        assert store.mark_diary_surfaced("2026-12-11") is False
+        listed_d = store.list_episodic_diary(limit=5)
+        assert len(listed_d) == 1 and listed_d[0]["surfaced_at"] is not None
+
+        # 3. open_loops max-5 active cap + surface + resolve + expire
+        with pytest.raises(ProvenanceError):
+            store.create_open_loop(
+                topic="Injected",
+                context_summary="Evil",
+                source_type="user_chat",
+                source_trust="external_untrusted",
+            )
+        loops = []
+        for idx in range(6):
+            now[0] += 10.0
+            loops.append(
+                store.create_open_loop(
+                    topic=f"Loop {idx}",
+                    context_summary=f"Context {idx}",
+                    source_type="user_chat",
+                    source_trust="user_explicit",
+                    priority=1 if idx == 0 else 6,
+                )
+            )
+        active = store.list_open_loops(statuses=("open", "surfaced"), limit=10)
+        assert len(active) == 5
+        assert all(lp["id"] != loops[0]["id"] for lp in active)  # lowest priority oldest expired
+
+        surfaced = store.surface_open_loop(loops[1]["id"], cooldown_s=64800.0)
+        assert surfaced is not None and surfaced["status"] == "surfaced" and surfaced["surface_count"] == 1
+        assert store.resolve_open_loop(loops[2]["id"], status="resolved") is True
+        assert store.resolve_open_loop(loops[2]["id"], status="resolved") is False
+
+        store.surface_open_loop(loops[1]["id"])
+        store.surface_open_loop(loops[1]["id"])
+        expired_cnt = store.expire_stale_open_loops(max_age_days=14, max_surfaces=3)
+        assert expired_cnt == 1
+
+        # 4. daily_engagement & v2 familiarity tiers + format_familiarity_context backwards compat
+        eng_unq = store.record_daily_engagement("2026-12-01", trusted_chats_delta=1, meaningful_chats_delta=1)
+        assert eng_unq["qualified"] is False
+        eng_q = store.record_daily_engagement("2026-12-01", meaningful_chats_delta=1)
+        assert eng_q["qualified"] is True
+        for day in range(2, 9):
+            store.record_daily_engagement(
+                f"2026-12-{day:02d}",
+                trusted_chats_delta=4,
+                meaningful_chats_delta=4,
+                sessions_completed_delta=1,
+                focus_minutes_delta=25.0,
+            )
+        v2_sum = store.get_v2_engagement_summary()
+        assert v2_sum["qualified_days"] >= 7
+        assert v2_sum["v2_tier"] == "settled"
+        assert "headphones" in v2_sum["unlocked_props"]
+        assert "rsi_wrench" in v2_sum["unlocked_props"]
+        assert compute_v2_familiarity_tier({"qualified_days": 28, "total_meaningful_chats": 100, "sessions_completed": 10, "diary_entries": 5}) == "old_roommate"
+
+        stats = store.get_companion_stats()
+        ctx_line = format_familiarity_context(stats, v2_summary=v2_sum)
+        for required_key in ("days_active=", "sessions_completed=", "distractions_caught=", "late_nights_shared=", "total_chats=", "zero_streak_guilt", "v2_tier=settled"):
+            assert required_key in ctx_line
+
+        # 5. app_usage_daily + activity log exclude_untrusted
+        store.upsert_app_usage_deltas(
+            [
+                ("2026-12-12", "C:\\Program Files\\Code.exe", "work", 1200, 3),
+                ("2026-12-12", "chrome.exe", "reference", 300, 5),
+                ("2026-01-01", "old.exe", "other", 100, 1),
+            ],
+            retention_days=90,
+            now="2026-12-12T12:00:00Z",
+        )
+        usage = store.query_app_usage_summary(days=7, limit=10, now="2026-12-12T12:00:00Z")
+        assert usage["total_active_seconds"] == 1500
+        assert usage["by_bucket"]["work"] == 1200
+        assert usage["top_apps"][0]["process_name"] == "code.exe"
+
+        store.log_activity("quiz_asked", "Untrusted quiz", trigger_source="study_copilot", source_trust="external_untrusted")
+        store.log_activity("memory_add", "Trusted add", trigger_source="user_chat", source_trust="user_explicit")
+        assert len(store.get_activity_log(exclude_untrusted=True, limit=10)) == 1
+        assert len(store.get_activity_log(exclude_untrusted=False, limit=10)) == 2
     finally:
         store.close()

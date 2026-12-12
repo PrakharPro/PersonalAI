@@ -100,14 +100,17 @@ def _format_tools_line(registry: ToolRegistry | None) -> str:
         return "- Tools & Guardrails: tool registry unavailable at boot."
     specs = registry.list_specs(include_blocked=False)
     ro_count = sum(1 for sp in specs if sp.tier == ToolTier.READ_ONLY)
+    sw_count = sum(1 for sp in specs if sp.tier == ToolTier.SAFE_WRITE)
     app_count = sum(1 for sp in specs if sp.tier == ToolTier.APPROVAL_REQUIRED)
     has_dev = any(sp.is_dev_tool for sp in specs)
     if has_dev:
         return (
-            f"- Tools & Guardrails: {ro_count} read-only and {app_count} approval-required tools "
+            f"- Tools & Guardrails: {ro_count} read-only, {sw_count} safe-write, and {app_count} approval-required tools "
             "registered (including zero-vision dev_* inspection and non-shell check presets)."
         )
-    return f"- Tools & Guardrails: {ro_count} read-only and {app_count} approval-required tools registered."
+    return (
+        f"- Tools & Guardrails: {ro_count} read-only, {sw_count} safe-write, and {app_count} approval-required tools registered."
+    )
 
 
 def build_static_capability_manifest(
@@ -122,7 +125,8 @@ def build_static_capability_manifest(
     memory_enabled = bool(memory_cfg.get("enabled", True)) if isinstance(memory_cfg, Mapping) else True
     persistence_line = (
         "- Persistence: local WAL SQLite (memories, chat_turns, assistant_activity_log, "
-        "focus_sessions, background_jobs) surviving restarts."
+        "focus_sessions, background_jobs, inner_life_state, episodic_diary, open_loops, "
+        "daily_engagement, app_usage_daily) surviving restarts."
         if memory_enabled
         else "- Persistence: local SQLite persistence is disabled in configuration."
     )

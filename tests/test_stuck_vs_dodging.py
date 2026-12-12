@@ -641,7 +641,7 @@ def test_work_signal_injected_in_dynamic_context_only_when_non_flowing() -> None
     )
     assert msgs_flowing[0]["content"] is STATIC_SYSTEM_PROMPT
     assert STATIC_SYSTEM_PROMPT.startswith(
-        "You are Desktop Friend, a candid, competent, deadpan roommate living on the user's desktop.\n"
+        "You are Kiri, a candid, competent, dry-humored roommate who lives on the user's desktop.\n"
     )
     assert "Work Signal:" not in msgs_flowing[-1]["content"]
 

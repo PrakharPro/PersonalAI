@@ -308,7 +308,7 @@ async def test_max_tool_steps_cap_enforced(
         nonlocal calls
         calls += 1
         body = json.loads(request.content.decode("utf-8"))
-        if "tools" not in body:
+        if "tools" not in body or body.get("tool_choice") == "none":
             return httpx.Response(
                 200,
                 json={"choices": [{"message": {"content": _json_bubble("Stopped at step cap.", "chill")}}]},
@@ -347,7 +347,7 @@ async def test_max_tool_steps_cap_enforced(
             is_user_reply=True,
         )
         assert resp.bubble == "Stopped at step cap."
-        # Step 0, 1, 2 invoke tools (3 executed) + step 3 toolless final synthesis
+        # Step 0, 1, 2 invoke tools (3 executed) + step 3 tool_choice="none" final synthesis
         assert calls == 4
         assert resp.tool_calls_executed == 3
     finally:

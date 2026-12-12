@@ -3,9 +3,11 @@ from __future__ import annotations
 import argparse
 from datetime import datetime
 import html
+import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -16,8 +18,21 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QGuiApplication, QIcon, QKeyEvent, QPixmap
+from PySide6.QtCore import QObject, QRect, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QBrush,
+    QCloseEvent,
+    QColor,
+    QGuiApplication,
+    QIcon,
+    QKeyEvent,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QRadialGradient,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -48,81 +63,143 @@ from ui.protocol import (
 from ui.ws_lite import LiteWebSocketClient, WsClosed
 
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+PROPS_DIR = ASSETS_DIR / "props"
+KIRI_MANIFEST_PATH = PROJECT_ROOT / "assets" / "kiri" / "manifest.json"
+
+_VALID_CHAT_PROPS: tuple[str, ...] = (
+    "headphones",
+    "coffee",
+    "notebook",
+    "rsi_wrench",
+    "zzz",
+)
+_VALID_ACTIVITY_KINDS: tuple[str, ...] = (
+    "idle",
+    "focus",
+    "worker_job",
+    "rsi",
+    "music",
+)
+_DEFAULT_STATE_AXES: dict[str, float] = {
+    "energy": 0.72,
+    "curiosity": 0.45,
+    "warmth": 0.50,
+    "focus_sync": 0.35,
+    "restlessness": 0.20,
+}
+_AXIS_META: tuple[tuple[str, str, str, str], ...] = (
+    ("energy", "E", "Energy", "#DDA95E"),
+    ("curiosity", "C", "Curiosity", "#6CAEE0"),
+    ("warmth", "W", "Warmth", "#D98A6C"),
+    ("focus_sync", "F", "Focus Sync", "#72C496"),
+    ("restlessness", "R", "Restlessness", "#9E8EC9"),
+)
 
 _MOOD_HEX_COLORS: dict[str, str] = {
-    "chill": "#6E8CAF",
-    "copilot": "#5FA5E1",
-    "side_eye": "#D7A85A",
-    "exasperated": "#D76E5F",
-    "hype": "#69C391",
-    "grounded": "#82AF9B",
-    "sleepy": "#9182C3",
+    "chill": "#7FA1C3",
+    "copilot": "#6CAEE0",
+    "side_eye": "#DDA95E",
+    "exasperated": "#D97766",
+    "hype": "#72C496",
+    "grounded": "#88B89E",
+    "sleepy": "#9E8EC9",
+}
+
+_ACTIVITY_PILL_STYLES: dict[str, tuple[str, str, str, str]] = {
+    "idle": ("Idle", "#A89E92", "#2B2622", "#3E3832"),
+    "focus": ("Focus", "#88B89E", "#1D2F27", "#3D6654"),
+    "worker_job": ("Tinkering", "#DDA95E", "#33281A", "#6A502D"),
+    "rsi": ("Self-Upgrade", "#6CAEE0", "#1A2B3A", "#3B6285"),
+    "music": ("Music", "#9E8EC9", "#282236", "#564978"),
 }
 
 _INLINE_TOKEN_RE = re.compile(r"(`[^`\n]+`|\*\*[^*\n]+\*\*)")
 
 _CHAT_STYLESHEET = """
 QMainWindow {
-    background-color: #181A20;
-    color: #EEF1F6;
+    background-color: #1A1816;
+    color: #F2ECE4;
     font-family: "Segoe UI", sans-serif;
     font-size: 13px;
 }
 QFrame#ChatHeader {
-    background-color: #1F222A;
-    border-bottom: 1px solid #2E3440;
+    background-color: #23201D;
+    border-bottom: 1px solid #35302B;
 }
 QLabel#HeaderTitle {
-    color: #EEF1F6;
+    color: #F2ECE4;
     font-size: 15px;
     font-weight: 600;
 }
 QLabel#HeaderStatus {
-    color: #9FB4CC;
+    color: #C2B7AA;
     font-size: 11px;
 }
+QFrame#MoodStrip {
+    background-color: #1A1816;
+    border: 1px solid #35302B;
+    border-radius: 6px;
+}
+QLabel#MoodBandPill {
+    background-color: #2B2622;
+    color: #D9CBB9;
+    border: 1px solid #3E3832;
+    border-radius: 4px;
+    padding: 1px 6px;
+    font-size: 10px;
+    font-weight: 600;
+}
+QLabel#ActivityStatusPill {
+    background-color: #2B2622;
+    color: #A89E92;
+    border: 1px solid #3E3832;
+    border-radius: 5px;
+    padding: 1px 7px;
+    font-size: 10px;
+    font-weight: 600;
+}
 QScrollArea#ChatScroll {
-    background-color: #181A20;
+    background-color: #1A1816;
     border: none;
 }
 QWidget#TranscriptContainer {
-    background-color: #181A20;
+    background-color: #1A1816;
 }
 QLabel#EmptyHintLabel {
-    color: #7E889B;
+    color: #8E8377;
     font-size: 13px;
     padding: 24px;
 }
 QFrame#ThinkingCard {
-    background-color: #1F222A;
-    border: 1px solid #2E3440;
+    background-color: #23201D;
+    border: 1px solid #35302B;
     border-radius: 10px;
 }
 QLabel#ThinkingLabel {
-    color: #9FB4CC;
+    color: #C2B7AA;
     font-size: 12px;
 }
 QFrame#ComposerFrame {
-    background-color: #1F222A;
-    border-top: 1px solid #2E3440;
+    background-color: #23201D;
+    border-top: 1px solid #35302B;
 }
 QPlainTextEdit#ChatInput {
-    background-color: #181A20;
-    color: #EEF1F6;
-    border: 1px solid #2E3440;
+    background-color: #1A1816;
+    color: #F2ECE4;
+    border: 1px solid #35302B;
     border-radius: 8px;
     padding: 8px 10px;
     font-family: "Segoe UI", sans-serif;
     font-size: 13px;
-    selection-background-color: #3A5A80;
+    selection-background-color: #4E453C;
 }
 QPlainTextEdit#ChatInput:focus {
-    border-color: #5FA5E1;
+    border-color: #DDA95E;
 }
 QPushButton {
-    background-color: #262A34;
-    color: #CBD3E1;
-    border: 1px solid #353B48;
+    background-color: #2B2723;
+    color: #DFD5C8;
+    border: 1px solid #3B352F;
     border-radius: 6px;
     padding: 5px 10px;
     font-family: "Segoe UI", sans-serif;
@@ -130,101 +207,165 @@ QPushButton {
     font-weight: 500;
 }
 QPushButton:hover:enabled {
-    background-color: #2F3542;
-    border-color: #5FA5E1;
-    color: #EEF1F6;
+    background-color: #35302B;
+    border-color: #DDA95E;
+    color: #F2ECE4;
 }
 QPushButton:checked {
-    background-color: #1A2B3D;
-    color: #EEF1F6;
-    border-color: #5FA5E1;
+    background-color: #2D3843;
+    color: #F2ECE4;
+    border-color: #6CAEE0;
 }
 QPushButton#ChillToggleBtn:checked {
-    background-color: #1D352C;
-    border-color: #82AF9B;
+    background-color: #1F342C;
+    border-color: #88B89E;
     color: #DDF3E8;
 }
 QPushButton#PrivacyToggleBtn:checked {
-    background-color: #3A2E1A;
-    border-color: #D7A85A;
+    background-color: #3A2E1B;
+    border-color: #DDA95E;
     color: #F7E4C0;
 }
+QPushButton#JournalButton {
+    background-color: #2E2822;
+    border-color: #5C4B38;
+    color: #EBD8BE;
+}
+QPushButton#JournalButton:hover:enabled {
+    background-color: #3B3229;
+    border-color: #DDA95E;
+    color: #FFF4E4;
+}
 QPushButton#PrimaryButton {
-    background-color: #264B6E;
-    border-color: #5FA5E1;
-    color: #EEF1F6;
+    background-color: #2E4B40;
+    border-color: #88B89E;
+    color: #F2ECE4;
     font-weight: 600;
     padding: 6px 14px;
 }
 QPushButton#PrimaryButton:hover:enabled {
-    background-color: #305E8A;
+    background-color: #395D4F;
 }
 QPushButton#DangerButton {
-    background-color: #3E2224;
-    border-color: #8F4A44;
+    background-color: #422321;
+    border-color: #9A5048;
     color: #F4CCC8;
 }
 QPushButton#DangerButton:hover:enabled {
-    background-color: #522A2D;
-    border-color: #D76E5F;
+    background-color: #572B28;
+    border-color: #D97766;
 }
 QPushButton#CopyBtn {
-    background-color: #232731;
-    border: 1px solid #343A47;
+    background-color: #2A2622;
+    border: 1px solid #3B352F;
     border-radius: 5px;
     padding: 2px 8px;
     font-size: 11px;
-    color: #AEB8C8;
+    color: #C2B7AA;
 }
 QPushButton#CopyBtn:hover {
-    background-color: #2D3340;
-    border-color: #5FA5E1;
-    color: #EEF1F6;
+    background-color: #35302B;
+    border-color: #DDA95E;
+    color: #F2ECE4;
 }
 QPushButton#CopyBtn[copied="true"] {
-    background-color: #1B3326;
-    border-color: #69C391;
-    color: #69C391;
+    background-color: #1D3428;
+    border-color: #72C496;
+    color: #72C496;
 }
 QFrame#CodeBlockFrame {
-    background-color: #14171D;
-    border: 1px solid #2A303B;
+    background-color: #151412;
+    border: 1px solid #2E2A26;
     border-radius: 7px;
 }
 QFrame#CodeBlockHeader {
-    background-color: #1B1F27;
-    border-bottom: 1px solid #2A303B;
+    background-color: #1D1B18;
+    border-bottom: 1px solid #2E2A26;
     border-top-left-radius: 6px;
     border-top-right-radius: 6px;
 }
 QLabel#CodeLangLabel {
-    color: #8FA0B8;
+    color: #B4A899;
     font-size: 11px;
     font-family: "Cascadia Mono", "Consolas", monospace;
 }
 QLabel#CodeBodyLabel {
-    color: #DCE4F0;
+    color: #EAE1D5;
     font-family: "Cascadia Mono", "Consolas", monospace;
     font-size: 12px;
     padding: 8px 10px;
 }
 QScrollBar:vertical {
-    background: #181A20;
+    background: #1A1816;
     width: 9px;
     margin: 2px;
 }
 QScrollBar::handle:vertical {
-    background: #303643;
+    background: #35302B;
     border-radius: 4px;
     min-height: 24px;
 }
 QScrollBar::handle:vertical:hover {
-    background: #434C5E;
+    background: #4A433C;
 }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     height: 0px;
 }
 """
+
+
+def _blend_hex(hex_a: str, hex_b: str, t: float) -> str:
+    """Linearly interpolate between two #RRGGBB colors."""
+    ratio = max(0.0, min(1.0, float(t)))
+    ca = QColor(hex_a)
+    cb = QColor(hex_b)
+    if not ca.isValid() or not cb.isValid():
+        return hex_a
+    r = round(ca.red() + (cb.red() - ca.red()) * ratio)
+    g = round(ca.green() + (cb.green() - ca.green()) * ratio)
+    b = round(ca.blue() + (cb.blue() - ca.blue()) * ratio)
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def _modulate_mood_color(
+    mood: str,
+    *,
+    warmth: float = 0.5,
+    energy: float = 0.72,
+    grounded: bool = False,
+) -> str:
+    if grounded:
+        return _MOOD_HEX_COLORS["grounded"]
+    base = _MOOD_HEX_COLORS.get(mood, _MOOD_HEX_COLORS["chill"])
+    warm_mixed = _blend_hex(base, "#D79A5A", 0.25 * max(0.0, min(1.0, float(warmth))))
+    col = QColor(warm_mixed)
+    h, s, v, _a = col.getHsvF()
+    if h >= 0:
+        energy_c = max(0.0, min(1.0, float(energy)))
+        s_adj = max(0.15, min(0.95, s * (0.85 + 0.25 * energy_c)))
+        v_adj = max(0.35, min(0.95, v * (0.88 + 0.14 * energy_c)))
+        col.setHsvF(h, s_adj, v_adj, 1.0)
+        return col.name(QColor.NameFormat.HexRgb).upper()
+    return warm_mixed
+
+
+def _normalize_chat_props(raw_props: Any) -> list[str]:
+    if not isinstance(raw_props, (list, tuple, set)):
+        return []
+    requested = {str(p).strip().lower() for p in raw_props if str(p).strip()}
+    return [prop for prop in _VALID_CHAT_PROPS if prop in requested]
+
+
+def _clamp_axis(value: Any, default: float) -> float:
+    if isinstance(value, bool):
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    if num != num:
+        return default
+    return max(0.0, min(1.0, num))
 
 
 def split_message_segments(text: str) -> list[tuple[str, str, str]]:
@@ -279,7 +420,7 @@ def render_inline_markdown_html(text: str) -> str:
         if tok.startswith("`") and tok.endswith("`") and len(tok) >= 2:
             inner = tok[1:-1]
             return (
-                '<code style="background-color:#262B36; color:#9FD3FF; '
+                '<code style="background-color:#2A2622; color:#F2C48D; '
                 'padding:1px 4px; border-radius:4px; '
                 'font-family:\'Cascadia Mono\',\'Consolas\',monospace;">'
                 f"{inner}</code>"
@@ -307,6 +448,11 @@ class ChatWsWorker(QObject):
     disconnected = Signal()
     sync_received = Signal(dict)
     pose_received = Signal(dict)
+    props_received = Signal(dict)
+    inner_state_received = Signal(dict)
+    ambient_env_received = Signal(dict)
+    activity_status_received = Signal(dict)
+    auto_grounded_received = Signal(dict)
     chat_message_received = Signal(dict)
     chat_history_received = Signal(dict)
     chat_status_received = Signal(dict)
@@ -383,6 +529,16 @@ class ChatWsWorker(QObject):
                             self.sync_received.emit(msg)
                         elif mtype == "set_pose":
                             self.pose_received.emit(msg)
+                        elif mtype == "set_props":
+                            self.props_received.emit(msg)
+                        elif mtype == "set_inner_state":
+                            self.inner_state_received.emit(msg)
+                        elif mtype == "set_ambient_env":
+                            self.ambient_env_received.emit(msg)
+                        elif mtype == "activity_status":
+                            self.activity_status_received.emit(msg)
+                        elif mtype == "set_auto_grounded":
+                            self.auto_grounded_received.emit(msg)
                         elif mtype == "chat_message":
                             self.chat_message_received.emit(msg)
                         elif mtype == "chat_history":
@@ -430,6 +586,202 @@ def _refresh_button_style(btn: QPushButton) -> None:
         style.unpolish(btn)
         style.polish(btn)
     btn.update()
+
+
+class MiniRigPortrait(QWidget):
+    """44x44 0-FPS live mini-rig portrait compositing pose, props, and ambient tint."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("MiniRigPortrait")
+        self.setFixedSize(44, 44)
+        self._pose: str = "chill"
+        self._props: list[str] = []
+        self._tint_hex: str = "#000000"
+        self._tint_alpha: float = 0.0
+        self._lamp_mode: str = "off"
+        self._border_hex: str = _MOOD_HEX_COLORS["chill"]
+        self._grounded: bool = False
+        self._cached_pixmap: QPixmap | None = None
+        self._render_key: tuple[Any, ...] | None = None
+        self._manifest_cache: dict[str, Any] | None = None
+        self._manifest_loaded: bool = False
+        self._rebuild_cache()
+
+    def _load_manifest(self) -> dict[str, Any] | None:
+        if self._manifest_loaded:
+            return self._manifest_cache
+        self._manifest_loaded = True
+        if KIRI_MANIFEST_PATH.is_file():
+            try:
+                data = json.loads(KIRI_MANIFEST_PATH.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    self._manifest_cache = data
+            except Exception:
+                self._manifest_cache = None
+        return self._manifest_cache
+
+    def _load_pose_pixmap(self, pose: str) -> QPixmap | None:
+        manifest = self._load_manifest()
+        if isinstance(manifest, dict):
+            poses = manifest.get("poses")
+            if isinstance(poses, dict):
+                pose_info = poses.get(pose)
+                if isinstance(pose_info, dict):
+                    layers = pose_info.get("layers")
+                    if isinstance(layers, list) and layers:
+                        canvas = QPixmap(88, 88)
+                        canvas.fill(Qt.GlobalColor.transparent)
+                        p = QPainter(canvas)
+                        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                        loaded_any = False
+                        for layer in layers:
+                            if not isinstance(layer, dict):
+                                continue
+                            rel = str(layer.get("path", "")).strip()
+                            if not rel:
+                                continue
+                            lpath = KIRI_MANIFEST_PATH.parent / rel
+                            if lpath.is_file():
+                                lpm = QPixmap(str(lpath))
+                                if not lpm.isNull():
+                                    p.drawPixmap(QRect(0, 0, 88, 88), lpm)
+                                    loaded_any = True
+                        p.end()
+                        if loaded_any:
+                            return canvas
+        path = ASSETS_DIR / f"{pose}.png"
+        if path.is_file():
+            pm = QPixmap(str(path))
+            if not pm.isNull():
+                return pm
+        return None
+
+    def _load_prop_pixmap(self, prop: str) -> QPixmap | None:
+        path = PROPS_DIR / f"{prop}.png"
+        if path.is_file():
+            pm = QPixmap(str(path))
+            if not pm.isNull():
+                return pm
+        return None
+
+    def update_state(
+        self,
+        *,
+        pose: str | None = None,
+        props: list[str] | tuple[str, ...] | None = None,
+        tint_hex: str | None = None,
+        tint_alpha: float | None = None,
+        lamp_mode: str | None = None,
+        border_hex: str | None = None,
+        grounded: bool | None = None,
+    ) -> bool:
+        if pose is not None and is_valid_pose(pose):
+            self._pose = pose
+        if props is not None:
+            self._props = _normalize_chat_props(props)
+        if tint_hex is not None:
+            self._tint_hex = str(tint_hex or "#000000").strip() or "#000000"
+        if tint_alpha is not None:
+            self._tint_alpha = max(0.0, min(0.65, float(tint_alpha)))
+        if lamp_mode is not None:
+            self._lamp_mode = str(lamp_mode or "off").strip().lower()
+        if border_hex is not None:
+            self._border_hex = str(border_hex).strip() or _MOOD_HEX_COLORS["chill"]
+        if grounded is not None:
+            self._grounded = bool(grounded)
+
+        new_key = (
+            self._pose,
+            tuple(self._props),
+            self._tint_hex,
+            round(self._tint_alpha, 3),
+            self._lamp_mode,
+            self._border_hex,
+            self._grounded,
+        )
+        if new_key == self._render_key:
+            return False
+        self._rebuild_cache()
+        self.update()
+        return True
+
+    def _rebuild_cache(self) -> None:
+        self._render_key = (
+            self._pose,
+            tuple(self._props),
+            self._tint_hex,
+            round(self._tint_alpha, 3),
+            self._lamp_mode,
+            self._border_hex,
+            self._grounded,
+        )
+        canvas = QPixmap(88, 88)
+        canvas.fill(Qt.GlobalColor.transparent)
+        canvas.setDevicePixelRatio(2.0)
+
+        painter = QPainter(canvas)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        clip_path = QPainterPath()
+        clip_path.addRoundedRect(1.5, 1.5, 41.0, 41.0, 9.0, 9.0)
+        painter.save()
+        painter.setClipPath(clip_path)
+
+        # Warm studio backdrop
+        painter.fillRect(QRect(0, 0, 44, 44), QColor("#1A1816"))
+        if self._lamp_mode in ("warm_amber", "warm_room"):
+            glow = QRadialGradient(22.0, 10.0, 28.0)
+            glow_color = QColor("#FFB86C" if self._lamp_mode == "warm_amber" else "#FF9E64")
+            glow_color.setAlphaF(0.24)
+            glow.setColorAt(0.0, glow_color)
+            glow.setColorAt(1.0, QColor(0, 0, 0, 0))
+            painter.fillRect(QRect(0, 0, 44, 44), QBrush(glow))
+
+        # Sprite + active props composited into scratch layer for clean ambient tinting
+        sprite_layer = QPixmap(88, 88)
+        sprite_layer.fill(Qt.GlobalColor.transparent)
+        sp = QPainter(sprite_layer)
+        sp.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        pose_pm = self._load_pose_pixmap(self._pose)
+        if pose_pm is not None:
+            sp.drawPixmap(QRect(4, 4, 80, 84), pose_pm)
+        for prop in self._props:
+            prop_pm = self._load_prop_pixmap(prop)
+            if prop_pm is not None:
+                sp.drawPixmap(QRect(4, 4, 80, 84), prop_pm)
+        if self._tint_alpha > 0.005:
+            tint_col = QColor(self._tint_hex)
+            if tint_col.isValid():
+                tint_col.setAlphaF(min(0.45, self._tint_alpha))
+                sp.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)
+                sp.fillRect(QRect(0, 0, 88, 88), tint_col)
+        sp.end()
+
+        sprite_layer.setDevicePixelRatio(2.0)
+        painter.drawPixmap(0, 0, sprite_layer)
+        painter.restore()
+
+        # Mood-reactive border ring
+        ring_hex = _MOOD_HEX_COLORS["grounded"] if self._grounded else self._border_hex
+        ring_col = QColor(ring_hex)
+        if not ring_col.isValid():
+            ring_col = QColor("#7FA1C3")
+        painter.setPen(QPen(ring_col, 1.5))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(1, 1, 42, 42, 9, 9)
+        painter.end()
+
+        self._cached_pixmap = canvas
+
+    def paintEvent(self, event: Any) -> None:
+        del event
+        if self._cached_pixmap is None:
+            return
+        painter = QPainter(self)
+        painter.drawPixmap(0, 0, self._cached_pixmap)
+        painter.end()
 
 
 class CodeBlockWidget(QFrame):
@@ -498,7 +850,15 @@ class ChatMessageCard(QFrame):
 
     copied = Signal(str)
 
-    def __init__(self, msg: dict[str, Any], parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        msg: dict[str, Any],
+        parent: QWidget | None = None,
+        *,
+        warmth: float = 0.5,
+        energy: float = 0.72,
+        grounded: bool = False,
+    ) -> None:
         super().__init__(parent)
         self.role = str(msg.get("role", "assistant")).strip().lower()
         if self.role not in ("user", "assistant", "system"):
@@ -512,11 +872,18 @@ class ChatMessageCard(QFrame):
         self.code_blocks: list[CodeBlockWidget] = []
 
         if self.role == "user":
-            bg = "#21344A"
-            border = "#3A5A80"
+            bg = "#26303A"
+            border = "#445A70"
         else:
-            bg = "#1F222A"
-            border = _MOOD_HEX_COLORS.get(self.mood, "#6E8CAF")
+            bg = "#23201D"
+            border = _modulate_mood_color(
+                self.mood,
+                warmth=warmth,
+                energy=energy,
+                grounded=grounded or self.mood == "grounded",
+            )
+        self._card_bg = bg
+        self._card_border = border
 
         self.setStyleSheet(
             f"""
@@ -539,11 +906,11 @@ class ChatMessageCard(QFrame):
 
         if self.role == "user":
             sender_text = "You"
-            sender_color = "#B7D5F5"
+            sender_color = "#C3D8EE"
         else:
             mood_tag = self.mood if is_valid_pose(self.mood) else "chill"
-            sender_text = f"Desktop Friend · {mood_tag}"
-            sender_color = _MOOD_HEX_COLORS.get(mood_tag, "#9FB4CC")
+            sender_text = f"Kiri · {mood_tag}"
+            sender_color = _MOOD_HEX_COLORS.get(mood_tag, "#C2B7AA")
 
         sender_lbl = QLabel(sender_text, self)
         sender_lbl.setStyleSheet(f"color: {sender_color}; font-size: 11px; font-weight: 600;")
@@ -552,13 +919,13 @@ class ChatMessageCard(QFrame):
         time_str = _format_msg_time(msg.get("ts"))
         if time_str:
             ts_lbl = QLabel(time_str, self)
-            ts_lbl.setStyleSheet("color: #7D8798; font-size: 11px;")
+            ts_lbl.setStyleSheet("color: #93877A; font-size: 11px;")
             header.addWidget(ts_lbl)
 
         if self.used_vision:
             vis_badge = QLabel("Screen", self)
             vis_badge.setStyleSheet(
-                "background-color: #1A2B3D; color: #7EB8F0; border: 1px solid #35577A; "
+                "background-color: #1D2C3A; color: #83B8EB; border: 1px solid #3B5B78; "
                 "border-radius: 4px; padding: 0px 5px; font-size: 10px;"
             )
             header.addWidget(vis_badge)
@@ -566,7 +933,7 @@ class ChatMessageCard(QFrame):
         if self.role == "assistant" and self.provider == "ollama":
             loc_badge = QLabel("Local Ollama", self)
             loc_badge.setStyleSheet(
-                "background-color: #362B1A; color: #D7A85A; border: 1px solid #6E552C; "
+                "background-color: #362A1B; color: #DDA95E; border: 1px solid #6E5430; "
                 "border-radius: 4px; padding: 0px 5px; font-size: 10px;"
             )
             header.addWidget(loc_badge)
@@ -592,7 +959,7 @@ class ChatMessageCard(QFrame):
                 lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
                 lbl.setOpenExternalLinks(False)
                 lbl.setWordWrap(True)
-                lbl.setStyleSheet("color: #EEF1F6; font-size: 13px; line-height: 1.35;")
+                lbl.setStyleSheet("color: #F2ECE4; font-size: 13px; line-height: 1.35;")
                 outer.addWidget(lbl)
 
         self._reset_timer = QTimer(self)
@@ -625,7 +992,7 @@ class ChatInputEdit(QPlainTextEdit):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("ChatInput")
-        self.setPlaceholderText("Message Desktop Friend... (Enter to send, Shift+Enter for newline)")
+        self.setPlaceholderText("Message Kiri... (Enter to send, Shift+Enter for newline)")
         self.setTabChangesFocus(True)
         self.setFixedHeight(44)
         self.textChanged.connect(self._adjust_height)
@@ -654,19 +1021,48 @@ class DedicatedChatWindow(QMainWindow):
         ws_worker: Any | None = None,
         *,
         initial_pose: str = "chill",
+        config_path: Path | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._ws_worker = ws_worker
+        self._config_path = Path(config_path).resolve() if config_path is not None else None
         self._pose = initial_pose if is_valid_pose(initial_pose) else "chill"
+        self._props: list[str] = []
         self._connected = False
         self._snark_locked = False
+        self._auto_grounded = False
         self._privacy_mode = False
         self._focus_goal: str | None = None
         self._pinned = False
         self._thinking = False
         self._thinking_base_text = "Thinking"
         self._thinking_dots = 0
+        self._journal_proc: subprocess.Popen[Any] | None = None
+
+        self._state_axes: dict[str, float] = dict(_DEFAULT_STATE_AXES)
+        self._state_derived: dict[str, Any] = {
+            "band": "warm_chill",
+            "tone_mode": "normal",
+            "breath_period_ms": 4048,
+            "blink_interval_ms": 5900,
+        }
+        self._ambient_env: dict[str, Any] = {
+            "tint_name": "daylight_neutral",
+            "tint_hex": "#000000",
+            "tint_alpha": 0.0,
+            "lamp_mode": "off",
+            "posture_hint": "normal",
+            "cadence_bpm": 0,
+            "tinkering_active": False,
+        }
+        self._activity_status: dict[str, str] = {
+            "kind": "idle",
+            "label": "Idle",
+            "detail": "",
+        }
+        self._mood_border_hex: str = _MOOD_HEX_COLORS.get(self._pose, "#7FA1C3")
+
         self._message_cards: list[ChatMessageCard] = []
         self._card_rows: list[QWidget] = []
         self._rendered_keys: set[tuple[Any, ...]] = set()
@@ -678,8 +1074,8 @@ class DedicatedChatWindow(QMainWindow):
             self.setWindowIcon(QIcon(str(ico_path)))
         elif fallback_icon.is_file():
             self.setWindowIcon(QIcon(str(fallback_icon)))
-        self.resize(540, 720)
-        self.setMinimumSize(420, 480)
+        self.resize(580, 740)
+        self.setMinimumSize(440, 480)
         self.setStyleSheet(_CHAT_STYLESHEET)
 
         central = QWidget(self)
@@ -689,54 +1085,112 @@ class DedicatedChatWindow(QMainWindow):
         root.setSpacing(0)
 
         # Header
-        header = QFrame(central)
-        header.setObjectName("ChatHeader")
-        hlayout = QHBoxLayout(header)
+        self._header = QFrame(central)
+        self._header.setObjectName("ChatHeader")
+        hlayout = QHBoxLayout(self._header)
         hlayout.setContentsMargins(12, 10, 12, 10)
         hlayout.setSpacing(10)
 
-        self._avatar_label = QLabel(header)
-        self._avatar_label.setFixedSize(36, 36)
-        self._avatar_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        hlayout.addWidget(self._avatar_label)
+        self._mini_rig = MiniRigPortrait(self._header)
+        self._avatar_widget = self._mini_rig
+        hlayout.addWidget(self._mini_rig)
 
         title_col = QVBoxLayout()
         title_col.setContentsMargins(0, 0, 0, 0)
-        title_col.setSpacing(1)
-        self._title_label = QLabel("Desktop Friend", header)
+        title_col.setSpacing(3)
+
+        title_top = QHBoxLayout()
+        title_top.setContentsMargins(0, 0, 0, 0)
+        title_top.setSpacing(6)
+
+        self._title_label = QLabel("Kiri", self._header)
         self._title_label.setObjectName("HeaderTitle")
-        self._status_label = QLabel("Connecting...", header)
+        title_top.addWidget(self._title_label)
+
+        self._activity_pill = QLabel("Idle", self._header)
+        self._activity_pill.setObjectName("ActivityStatusPill")
+        title_top.addWidget(self._activity_pill)
+
+        self._mood_band_label = QLabel("warm_chill · normal", self._header)
+        self._mood_band_label.setObjectName("MoodBandPill")
+        title_top.addWidget(self._mood_band_label)
+        title_top.addStretch(1)
+        title_col.addLayout(title_top)
+
+        self._status_label = QLabel("Connecting...", self._header)
         self._status_label.setObjectName("HeaderStatus")
-        title_col.addWidget(self._title_label)
         title_col.addWidget(self._status_label)
+
+        # Compact 5-axis mood strip
+        self._mood_strip = QFrame(self._header)
+        self._mood_strip.setObjectName("MoodStrip")
+        strip_layout = QHBoxLayout(self._mood_strip)
+        strip_layout.setContentsMargins(6, 2, 6, 2)
+        strip_layout.setSpacing(8)
+        self._mood_axis_labels: dict[str, QLabel] = {}
+        self._mood_axis_fills: dict[str, QFrame] = {}
+        for axis_key, short_lbl, full_lbl, accent_hex in _AXIS_META:
+            axis_box = QHBoxLayout()
+            axis_box.setContentsMargins(0, 0, 0, 0)
+            axis_box.setSpacing(3)
+            lbl = QLabel(short_lbl, self._mood_strip)
+            lbl.setStyleSheet("color: #A89E92; font-size: 9px; font-weight: 600;")
+            lbl.setToolTip(full_lbl)
+            axis_box.addWidget(lbl)
+
+            track = QFrame(self._mood_strip)
+            track.setFixedSize(26, 5)
+            track.setStyleSheet("background-color: #2D2824; border-radius: 2px;")
+            fill = QFrame(track)
+            fill.setGeometry(0, 0, 14, 5)
+            fill.setStyleSheet(f"background-color: {accent_hex}; border-radius: 2px;")
+            axis_box.addWidget(track)
+
+            self._mood_axis_labels[axis_key] = lbl
+            self._mood_axis_fills[axis_key] = fill
+            strip_layout.addLayout(axis_box)
+        strip_layout.addStretch(1)
+        title_col.addWidget(self._mood_strip)
+
         hlayout.addLayout(title_col, 1)
 
-        self._snark_btn = QPushButton("Chill", header)
+        btn_col = QHBoxLayout()
+        btn_col.setContentsMargins(0, 0, 0, 0)
+        btn_col.setSpacing(5)
+
+        self._snark_btn = QPushButton("Chill", self._header)
         self._snark_btn.setObjectName("ChillToggleBtn")
         self._snark_btn.setCheckable(True)
         self._snark_btn.setToolTip("Toggle Rough Day / Chill Mode (0% Snark)")
         self._snark_btn.clicked.connect(self._on_snark_toggled)
-        hlayout.addWidget(self._snark_btn)
+        btn_col.addWidget(self._snark_btn)
 
-        self._privacy_btn = QPushButton("Local Only", header)
+        self._privacy_btn = QPushButton("Local Only", self._header)
         self._privacy_btn.setObjectName("PrivacyToggleBtn")
         self._privacy_btn.setCheckable(True)
         self._privacy_btn.setToolTip("Toggle Privacy Mode (Local Ollama only)")
         self._privacy_btn.clicked.connect(self._on_privacy_toggled)
-        hlayout.addWidget(self._privacy_btn)
+        btn_col.addWidget(self._privacy_btn)
 
-        self._pin_btn = QPushButton("Pin", header)
+        self._journal_btn = QPushButton("Journal", self._header)
+        self._journal_btn.setObjectName("JournalButton")
+        self._journal_btn.setToolTip("Open Kiri's Journal & Memory Viewer")
+        self._journal_btn.clicked.connect(self.open_journal)
+        btn_col.addWidget(self._journal_btn)
+
+        self._pin_btn = QPushButton("Pin", self._header)
         self._pin_btn.setCheckable(True)
         self._pin_btn.setToolTip("Keep chat window on top")
         self._pin_btn.clicked.connect(self._on_pin_toggled)
-        hlayout.addWidget(self._pin_btn)
+        btn_col.addWidget(self._pin_btn)
 
-        self._clear_btn = QPushButton("Clear", header)
+        self._clear_btn = QPushButton("Clear", self._header)
         self._clear_btn.setToolTip("Clear chat history")
         self._clear_btn.clicked.connect(self._on_clear_clicked)
-        hlayout.addWidget(self._clear_btn)
+        btn_col.addWidget(self._clear_btn)
 
-        root.addWidget(header)
+        hlayout.addLayout(btn_col)
+        root.addWidget(self._header)
 
         # Scrollable transcript
         self._scroll = QScrollArea(central)
@@ -751,7 +1205,7 @@ class DedicatedChatWindow(QMainWindow):
         self._transcript_layout.setSpacing(10)
 
         self._empty_label = QLabel(
-            "Start a conversation with Desktop Friend.\n"
+            "Start a conversation with Kiri.\n"
             "Use Screen to share your active window, Deep Tutor for longer technical help, or Copy on any reply.",
             self._transcript_widget,
         )
@@ -781,13 +1235,13 @@ class DedicatedChatWindow(QMainWindow):
         root.addWidget(self._scroll, 1)
 
         # Composer
-        composer = QFrame(central)
-        composer.setObjectName("ComposerFrame")
-        clayout = QVBoxLayout(composer)
+        self._composer = QFrame(central)
+        self._composer.setObjectName("ComposerFrame")
+        clayout = QVBoxLayout(self._composer)
         clayout.setContentsMargins(12, 10, 12, 12)
         clayout.setSpacing(8)
 
-        self._input = ChatInputEdit(composer)
+        self._input = ChatInputEdit(self._composer)
         self._input.send_requested.connect(self.send_current_input)
         clayout.addWidget(self._input)
 
@@ -795,30 +1249,33 @@ class DedicatedChatWindow(QMainWindow):
         btn_row.setContentsMargins(0, 0, 0, 0)
         btn_row.setSpacing(8)
 
-        self._vision_btn = QPushButton("Screen", composer)
+        self._vision_btn = QPushButton("Screen", self._composer)
         self._vision_btn.setCheckable(True)
         self._vision_btn.setToolTip("Include active window/screen snapshot with this message")
         btn_row.addWidget(self._vision_btn)
 
-        self._tutor_btn = QPushButton("Deep Tutor", composer)
+        self._tutor_btn = QPushButton("Deep Tutor", self._composer)
         self._tutor_btn.setCheckable(True)
         self._tutor_btn.setToolTip("Force deep tutor reasoning mode")
         btn_row.addWidget(self._tutor_btn)
 
         btn_row.addStretch(1)
 
-        self._send_btn = QPushButton("Send", composer)
+        self._send_btn = QPushButton("Send", self._composer)
         self._send_btn.setObjectName("PrimaryButton")
         self._send_btn.clicked.connect(self.send_current_input)
         btn_row.addWidget(self._send_btn)
         clayout.addLayout(btn_row)
 
-        root.addWidget(composer)
+        root.addWidget(self._composer)
 
         self._thinking_timer = QTimer(self)
         self._thinking_timer.setInterval(350)
         self._thinking_timer.timeout.connect(self._on_thinking_tick)
 
+        self._update_mood_strip()
+        self._update_activity_pill()
+        self._apply_mood_theme()
         self._update_avatar_pixmap()
         self._update_status_label()
         self._update_input_placeholder()
@@ -831,45 +1288,151 @@ class DedicatedChatWindow(QMainWindow):
         worker.disconnected.connect(self._on_ws_disconnected)
         worker.sync_received.connect(self._on_sync_msg)
         worker.pose_received.connect(self._on_pose_msg)
+        if hasattr(worker, "props_received"):
+            worker.props_received.connect(self._on_props_msg)
+        if hasattr(worker, "inner_state_received"):
+            worker.inner_state_received.connect(self._on_inner_state_msg)
+        if hasattr(worker, "ambient_env_received"):
+            worker.ambient_env_received.connect(self._on_ambient_env_msg)
+        if hasattr(worker, "activity_status_received"):
+            worker.activity_status_received.connect(self._on_activity_status_msg)
+        if hasattr(worker, "auto_grounded_received"):
+            worker.auto_grounded_received.connect(self._on_auto_grounded_msg)
         worker.chat_message_received.connect(self._on_chat_message_msg)
         worker.chat_history_received.connect(self._on_chat_history_msg)
         worker.chat_status_received.connect(self._on_chat_status_msg)
         worker.chat_cleared_received.connect(self._on_chat_cleared_msg)
         worker.shutdown_received.connect(self._on_shutdown_msg)
 
+    def _is_grounded(self) -> bool:
+        tone = str(self._state_derived.get("tone_mode", "normal")).strip().lower()
+        return bool(self._snark_locked or self._auto_grounded or tone == "grounded")
+
+    def _apply_mood_theme(self) -> None:
+        grounded = self._is_grounded()
+        warmth = self._state_axes.get("warmth", 0.5)
+        energy = self._state_axes.get("energy", 0.72)
+        border_hex = _modulate_mood_color(
+            self._pose,
+            warmth=warmth,
+            energy=energy,
+            grounded=grounded,
+        )
+        self._mood_border_hex = border_hex
+
+        lamp_mode = str(self._ambient_env.get("lamp_mode", "off")).strip().lower()
+        if lamp_mode == "warm_amber":
+            header_bg = (
+                "qlineargradient(x1:0, y1:0, x2:0, y2:1, "
+                "stop:0 rgba(255, 184, 108, 0.10), stop:1 #23201D)"
+            )
+        elif lamp_mode == "warm_room":
+            header_bg = (
+                "qlineargradient(x1:0, y1:0, x2:0, y2:1, "
+                "stop:0 rgba(255, 158, 100, 0.08), stop:1 #23201D)"
+            )
+        else:
+            header_bg = "#23201D"
+
+        self._header.setStyleSheet(
+            f"QFrame#ChatHeader {{ background: {header_bg}; border-bottom: 1px solid {border_hex}; }}"
+        )
+        self._composer.setStyleSheet(
+            f"QFrame#ComposerFrame {{ background-color: #23201D; border-top: 1px solid {border_hex}; }}"
+        )
+        self._input.setStyleSheet(
+            f"QPlainTextEdit#ChatInput {{ background-color: #1A1816; color: #F2ECE4; "
+            f"border: 1px solid #35302B; border-radius: 8px; padding: 8px 10px; }}"
+            f"QPlainTextEdit#ChatInput:focus {{ border-color: {border_hex}; }}"
+        )
+
     def _update_avatar_pixmap(self) -> None:
-        path = ASSETS_DIR / f"{self._pose}.png"
-        if path.is_file():
-            pm = QPixmap(str(path))
-            if not pm.isNull():
-                scaled = pm.scaled(
-                    36,
-                    36,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-                self._avatar_label.setPixmap(scaled)
-                return
-        self._avatar_label.clear()
+        self._mini_rig.update_state(
+            pose=self._pose,
+            props=self._props,
+            tint_hex=str(self._ambient_env.get("tint_hex", "#000000")),
+            tint_alpha=float(self._ambient_env.get("tint_alpha", 0.0) or 0.0),
+            lamp_mode=str(self._ambient_env.get("lamp_mode", "off")),
+            border_hex=self._mood_border_hex,
+            grounded=self._is_grounded(),
+        )
+
+    def _update_mood_strip(self) -> None:
+        grounded = self._is_grounded()
+        tone_mode = "grounded" if grounded else str(self._state_derived.get("tone_mode", "normal"))
+        band = "grounded_steady" if grounded else str(self._state_derived.get("band", "warm_chill"))
+        self._mood_band_label.setText(f"{band} · {tone_mode}")
+        if grounded:
+            self._mood_band_label.setStyleSheet(
+                "background-color: #1F342C; color: #DDF3E8; border: 1px solid #88B89E; "
+                "border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 600;"
+            )
+        else:
+            self._mood_band_label.setStyleSheet(
+                "background-color: #2B2622; color: #D9CBB9; border: 1px solid #3E3832; "
+                "border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 600;"
+            )
+
+        tooltip_parts: list[str] = []
+        for axis_key, _short_lbl, full_lbl, accent_hex in _AXIS_META:
+            val = _clamp_axis(self._state_axes.get(axis_key), _DEFAULT_STATE_AXES[axis_key])
+            pct = int(round(val * 100))
+            fill = self._mood_axis_fills.get(axis_key)
+            if fill is not None:
+                width = max(2, min(26, round(26 * val)))
+                fill.setGeometry(0, 0, width, 5)
+                fill.setStyleSheet(f"background-color: {accent_hex}; border-radius: 2px;")
+            lbl = self._mood_axis_labels.get(axis_key)
+            if lbl is not None:
+                lbl.setToolTip(f"{full_lbl}: {pct}%")
+            tooltip_parts.append(f"{full_lbl}: {pct}%")
+        tooltip_parts.append(f"band: {band}")
+        tooltip_parts.append(f"tone: {tone_mode}")
+        self._mood_strip.setToolTip(" | ".join(tooltip_parts))
+
+    def _update_activity_pill(self) -> None:
+        kind = str(self._activity_status.get("kind", "idle") or "idle").strip().lower()
+        if kind not in _VALID_ACTIVITY_KINDS:
+            kind = "idle"
+        default_label, fg, bg, border = _ACTIVITY_PILL_STYLES[kind]
+        label = str(self._activity_status.get("label", "") or "").strip() or default_label
+        detail = str(self._activity_status.get("detail", "") or "").strip()
+        self._activity_pill.setText(label)
+        self._activity_pill.setProperty("activityKind", kind)
+        self._activity_pill.setStyleSheet(
+            f"QLabel#ActivityStatusPill {{ background-color: {bg}; color: {fg}; "
+            f"border: 1px solid {border}; border-radius: 5px; padding: 1px 7px; "
+            f"font-size: 10px; font-weight: 600; }}"
+        )
+        self._activity_pill.setToolTip(detail or f"Activity: {label} ({kind})")
 
     def _update_status_label(self) -> None:
         parts = ["Connected" if self._connected else "Connecting...", self._pose]
         if self._snark_locked:
             parts.append("0% snark")
+        elif self._auto_grounded:
+            parts.append("auto-grounded")
         if self._privacy_mode:
             parts.append("local Ollama")
         if self._focus_goal:
             parts.append(f"focus: {self._focus_goal}")
+        lamp_mode = str(self._ambient_env.get("lamp_mode", "off")).strip().lower()
+        if lamp_mode == "warm_amber":
+            parts.append("amber lamp")
+        elif lamp_mode == "warm_room":
+            parts.append("warm glow")
+        elif lamp_mode == "dim":
+            parts.append("dim battery")
         self._status_label.setText("  ·  ".join(parts))
 
     def _update_input_placeholder(self) -> None:
         if self._privacy_mode:
             self._input.setPlaceholderText(
-                "Message Desktop Friend (Local Ollama only)... (Enter to send, Shift+Enter for newline)"
+                "Message Kiri (Local Ollama only)... (Enter to send, Shift+Enter for newline)"
             )
         else:
             self._input.setPlaceholderText(
-                "Message Desktop Friend... (Enter to send, Shift+Enter for newline)"
+                "Message Kiri... (Enter to send, Shift+Enter for newline)"
             )
 
     def _scroll_to_bottom(self) -> None:
@@ -916,7 +1479,13 @@ class DedicatedChatWindow(QMainWindow):
             row_layout.setContentsMargins(0, 0, 24, 0)
         row_layout.setSpacing(0)
 
-        card = ChatMessageCard(msg, parent=row_widget)
+        card = ChatMessageCard(
+            msg,
+            parent=row_widget,
+            warmth=self._state_axes.get("warmth", 0.5),
+            energy=self._state_axes.get("energy", 0.72),
+            grounded=self._is_grounded(),
+        )
         row_layout.addWidget(card)
         self._card_rows.append(row_widget)
         self._message_cards.append(card)
@@ -950,6 +1519,25 @@ class DedicatedChatWindow(QMainWindow):
         self._thinking_dots = (self._thinking_dots % 3) + 1
         self._thinking_label.setText(f"{self._thinking_base_text}{'.' * self._thinking_dots}")
 
+    def open_journal(self) -> bool:
+        """Launch Kiri's Journal (detached ui/memory_viewer.py --tab journal) with single-instance guard."""
+        if self._journal_proc is not None and self._journal_proc.poll() is None:
+            return False
+        cmd = [
+            sys.executable,
+            str(PROJECT_ROOT / "ui" / "memory_viewer.py"),
+            "--tab",
+            "journal",
+        ]
+        if self._config_path is not None:
+            cmd.extend(["--config", str(self._config_path)])
+        try:
+            self._journal_proc = subprocess.Popen(cmd, cwd=str(PROJECT_ROOT))
+            return True
+        except OSError:
+            self._journal_proc = None
+            return False
+
     def send_current_input(self) -> bool:
         text = self._input.toPlainText().strip()
         if not text:
@@ -973,6 +1561,9 @@ class DedicatedChatWindow(QMainWindow):
 
     def _on_snark_toggled(self, checked: bool) -> None:
         self._snark_locked = bool(checked)
+        self._update_mood_strip()
+        self._apply_mood_theme()
+        self._update_avatar_pixmap()
         self._update_status_label()
         if self._ws_worker is not None:
             self._ws_worker.send(msg_toggle_snark_lock(locked=self._snark_locked, reason="chat_window"))
@@ -1012,14 +1603,51 @@ class DedicatedChatWindow(QMainWindow):
         self.set_thinking_status("idle", "")
         self._update_status_label()
 
+    def _apply_inner_state_payload(self, state_payload: dict[str, Any]) -> None:
+        axes = state_payload.get("axes") if isinstance(state_payload.get("axes"), dict) else state_payload
+        if isinstance(axes, dict):
+            for key, default_val in _DEFAULT_STATE_AXES.items():
+                if key in axes:
+                    self._state_axes[key] = _clamp_axis(axes[key], default_val)
+        derived = state_payload.get("derived")
+        if isinstance(derived, dict):
+            for key in ("band", "tone_mode", "breath_period_ms", "blink_interval_ms"):
+                if key in derived:
+                    self._state_derived[key] = derived[key]
+
+    def _apply_ambient_env_payload(self, amb: dict[str, Any]) -> None:
+        for key in (
+            "tint_name",
+            "tint_hex",
+            "tint_alpha",
+            "lamp_mode",
+            "posture_hint",
+            "cadence_bpm",
+            "tinkering_active",
+        ):
+            if key in amb:
+                self._ambient_env[key] = amb[key]
+
+    def _apply_activity_status_payload(self, act: dict[str, Any]) -> None:
+        kind = str(act.get("kind", "idle") or "idle").strip().lower()
+        if kind not in _VALID_ACTIVITY_KINDS:
+            kind = "idle"
+        default_label = _ACTIVITY_PILL_STYLES[kind][0]
+        label = str(act.get("label", "") or "").strip() or default_label
+        detail = str(act.get("detail", "") or "").strip()
+        self._activity_status = {"kind": kind, "label": label, "detail": detail}
+
     def _on_sync_msg(self, msg: dict[str, Any]) -> None:
         pose = str(msg.get("pose", self._pose))
-        if is_valid_pose(pose) and pose != self._pose:
+        if is_valid_pose(pose):
             self._pose = pose
-            self._update_avatar_pixmap()
+        if "props" in msg:
+            self._props = _normalize_chat_props(msg.get("props"))
         if "snark_locked" in msg:
             self._snark_locked = bool(msg["snark_locked"])
             self._snark_btn.setChecked(self._snark_locked)
+        if "auto_grounded" in msg:
+            self._auto_grounded = bool(msg["auto_grounded"])
         if "privacy_mode" in msg:
             self._privacy_mode = bool(msg["privacy_mode"])
             self._privacy_btn.setChecked(self._privacy_mode)
@@ -1029,14 +1657,59 @@ class DedicatedChatWindow(QMainWindow):
             self._focus_goal = str(contract.get("goal", "")).strip() if isinstance(contract, dict) else None
             if not self._focus_goal:
                 self._focus_goal = None
+        sv = msg.get("state_vector")
+        if isinstance(sv, dict):
+            self._apply_inner_state_payload(sv)
+        amb = msg.get("ambient_env")
+        if isinstance(amb, dict):
+            self._apply_ambient_env_payload(amb)
+        act = msg.get("activity_status")
+        if isinstance(act, dict):
+            self._apply_activity_status_payload(act)
+
+        self._update_mood_strip()
+        self._update_activity_pill()
+        self._apply_mood_theme()
+        self._update_avatar_pixmap()
         self._update_status_label()
 
     def _on_pose_msg(self, msg: dict[str, Any]) -> None:
         pose = str(msg.get("pose", ""))
         if is_valid_pose(pose) and pose != self._pose:
             self._pose = pose
+            self._apply_mood_theme()
             self._update_avatar_pixmap()
             self._update_status_label()
+
+    def _on_props_msg(self, msg: dict[str, Any]) -> None:
+        self._props = _normalize_chat_props(msg.get("props", []))
+        self._update_avatar_pixmap()
+
+    def _on_inner_state_msg(self, msg: dict[str, Any]) -> None:
+        self._apply_inner_state_payload(msg)
+        self._update_mood_strip()
+        self._apply_mood_theme()
+        self._update_avatar_pixmap()
+
+    def _on_ambient_env_msg(self, msg: dict[str, Any]) -> None:
+        amb = msg.get("ambient_env") if isinstance(msg.get("ambient_env"), dict) else msg
+        if isinstance(amb, dict):
+            self._apply_ambient_env_payload(amb)
+            self._apply_mood_theme()
+            self._update_avatar_pixmap()
+            self._update_status_label()
+
+    def _on_activity_status_msg(self, msg: dict[str, Any]) -> None:
+        self._apply_activity_status_payload(msg)
+        self._update_activity_pill()
+
+    def _on_auto_grounded_msg(self, msg: dict[str, Any]) -> None:
+        raw = msg.get("active", msg.get("auto_grounded", False))
+        self._auto_grounded = bool(raw)
+        self._update_mood_strip()
+        self._apply_mood_theme()
+        self._update_avatar_pixmap()
+        self._update_status_label()
 
     def _on_chat_history_msg(self, msg: dict[str, Any]) -> None:
         raw_msgs = msg.get("messages", [])
@@ -1051,6 +1724,7 @@ class DedicatedChatWindow(QMainWindow):
         pose = msg.get("pose")
         if isinstance(pose, str) and is_valid_pose(pose) and pose != self._pose:
             self._pose = pose
+            self._apply_mood_theme()
             self._update_avatar_pixmap()
             self._update_status_label()
         self.append_message_card(msg)
@@ -1101,7 +1775,11 @@ def main(argv: list[str] | None = None) -> int:
         app = QApplication(sys.argv if argv is None else [sys.argv[0], *argv])
 
     worker = ChatWsWorker(ws_url=ws_url, initial_pose=initial_pose)
-    window = DedicatedChatWindow(ws_worker=worker, initial_pose=initial_pose)
+    window = DedicatedChatWindow(
+        ws_worker=worker,
+        initial_pose=initial_pose,
+        config_path=config_path,
+    )
     window.show()
     worker.start()
 
