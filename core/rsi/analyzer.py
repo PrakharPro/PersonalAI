@@ -336,8 +336,8 @@ class RSIAnalyzer:
         resp = await self.brain.call_deepseek_json(
             messages,
             reasoning_effort=self.config.analyzer_reasoning_effort,
-            max_tokens=1200,
-            timeout_s=45.0,
+            max_tokens=1600,
+            timeout_s=60.0,
         )
         data = resp.get("data")
         if not isinstance(data, Mapping):
@@ -385,8 +385,8 @@ class RSIAnalyzer:
         resp = await self.brain.call_deepseek_json(
             messages,
             reasoning_effort=self.config.analyzer_reasoning_effort,
-            max_tokens=800,
-            timeout_s=45.0,
+            max_tokens=1024,
+            timeout_s=60.0,
         )
         data = resp.get("data")
         if not isinstance(data, Mapping):

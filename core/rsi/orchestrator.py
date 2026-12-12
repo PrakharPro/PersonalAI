@@ -18,7 +18,7 @@ from core.rsi.agy_session import (
     AgyQuotaExhaustedError,
     AgyStreamSession,
 )
-from core.rsi.analyzer import ProposalRejectedError, RSIAnalyzer, RSIProposal
+from core.rsi.analyzer import ProposalRejectedError, RSIAnalyzer, RSIProposal, normalize_slug
 from core.rsi.config import RSIConfig, assert_git_repo_root, sanitize_rsi_text
 from core.rsi.deployer import remove_worktree_and_branch
 from core.rsi.verifier import RSIVerifier, VerificationReport
@@ -92,6 +92,62 @@ def _build_implement_prompt(proposal: RSIProposal) -> str:
     )
 
 
+def _build_initial_run_metadata(
+    *,
+    trigger_source: str,
+    user_goal: str | None,
+) -> tuple[str, str, dict[str, Any]]:
+    src = str(trigger_source or "user_request").strip().lower()
+    clean_goal = sanitize_rsi_text(user_goal or "", max_len=240, single_line=True)
+    if clean_goal:
+        title = sanitize_rsi_text(clean_goal, max_len=120, single_line=True)
+        slug = normalize_slug(clean_goal, fallback="rsi-upgrade")
+    elif src == "self_diagnosis":
+        title = "Autonomous self-diagnosis"
+        slug = "self-diagnosis"
+    else:
+        title = "RSI upgrade diagnosis"
+        slug = "rsi-upgrade"
+    placeholder_proposal: dict[str, Any] = {
+        "goal": clean_goal or None,
+        "status": "diagnosing",
+        "trigger_source": src,
+        "slug": slug,
+        "title": title,
+        "problem_statement": clean_goal or "Diagnosing upgrade opportunity from telemetry.",
+    }
+    return slug, title, placeholder_proposal
+
+
+def _format_failure_bubble(
+    *,
+    run_id: int,
+    title: str,
+    stage: str,
+    exc: Exception | None = None,
+) -> str:
+    clean_title = sanitize_rsi_text(title, max_len=90, single_line=True) or f"RSI #{run_id}"
+    if isinstance(exc, ProposalRejectedError):
+        return f"RSI #{run_id} ({clean_title}) was blocked by safety guardrails during diagnosis."
+    if stage == "diagnosis":
+        return (
+            f"RSI #{run_id} ({clean_title}) failed during diagnosis — "
+            "no worktree or daily quota was used. Check 'rsi status'."
+        )
+    if stage == "worktree":
+        return f"RSI #{run_id} ({clean_title}) couldn't prepare its isolated worktree and stopped cleanly."
+    if stage == "agy_preflight":
+        return (
+            f"RSI #{run_id} ({clean_title}) stopped during agy pre-flight and was cleaned up cleanly. "
+            "Check 'rsi status'."
+        )
+    if stage == "planning":
+        return f"RSI #{run_id} ({clean_title}) stopped during planning and was cleaned up cleanly."
+    if stage == "building":
+        return f"RSI #{run_id} ({clean_title}) stopped during build and was cleaned up cleanly."
+    return f"RSI #{run_id} ({clean_title}) did not pass verification and was cleaned up cleanly."
+
+
 def _build_repair_prompt(report: VerificationReport) -> str:
     return (
         "INDEPENDENT VERIFICATION FAILED — SINGLE REPAIR TURN.\n"
@@ -130,6 +186,7 @@ class RSIOrchestrator:
         self._now_utc_provider = now_utc_provider
         self._run_lock = asyncio.Lock()
         self._active_task: asyncio.Task[dict[str, Any]] | None = None
+        self._starting: bool = False
 
     def _default_session_factory(
         self,
@@ -325,7 +382,60 @@ class RSIOrchestrator:
             logger.debug("Failed logging RSI activity %s", action_type, exc_info=True)
 
     def is_busy(self) -> bool:
-        return self._run_lock.locked() or (self._active_task is not None and not self._active_task.done())
+        return (
+            self._starting
+            or self._run_lock.locked()
+            or (self._active_task is not None and not self._active_task.done())
+        )
+
+    async def _finalize_failed_run(
+        self,
+        *,
+        run_id: int,
+        title: str,
+        stage: str,
+        err_msg: str,
+        exc: Exception | None = None,
+        wt_path: Path | None = None,
+        branch_name: str | None = None,
+        conv_id: str | None = None,
+        transcript: list[dict[str, Any]] | None = None,
+        last_report: VerificationReport | None = None,
+    ) -> dict[str, Any] | None:
+        if wt_path is not None or branch_name is not None:
+            try:
+                await asyncio.to_thread(
+                    remove_worktree_and_branch,
+                    self.repo_root,
+                    worktree_path=wt_path,
+                    branch_name=branch_name,
+                    delete_branch=True,
+                )
+            except Exception:
+                logger.warning("Failed cleaning up worktree for RSI #%d", run_id, exc_info=True)
+
+        failed_row = await asyncio.to_thread(
+            self.memory.update_rsi_run,
+            run_id,
+            status="failed",
+            agy_conversation_id=conv_id,
+            transcript=transcript if transcript else None,
+            worktree_path=None,
+            diff_stat=last_report.diff_stat if last_report is not None else None,
+            verification=last_report.to_dict() if last_report is not None else None,
+            error=err_msg,
+            now=self._now_utc(),
+        )
+        await self._log_activity(
+            "rsi_build_failed",
+            f"RSI #{run_id} failed during {stage} ({title}): {err_msg}",
+            run_id=run_id,
+        )
+        self._notify_breakpoint_bubble(
+            _format_failure_bubble(run_id=run_id, title=title, stage=stage, exc=exc),
+            pose="chill",
+        )
+        return failed_row
 
     async def start_background_run(
         self,
@@ -337,25 +447,70 @@ class RSIOrchestrator:
         """Queue an asynchronous RSI run in the background after checking budgets & cooldown."""
         if self.is_busy():
             return {"ok": False, "error": "An RSI upgrade run is already in progress."}
-        allowed, reason = await self.check_budget_and_cooldown(trigger_source=trigger_source)
-        if not allowed:
-            return {"ok": False, "error": reason}
+        self._starting = True
+        try:
+            now_utc = self._now_utc()
+            allowed, reason = await self.check_budget_and_cooldown(
+                trigger_source=trigger_source,
+                now_utc=now_utc,
+            )
+            if not allowed:
+                return {"ok": False, "error": reason}
 
-        async def _runner() -> dict[str, Any]:
-            try:
-                return await self.run_upgrade(
-                    trigger_source=trigger_source,
-                    user_goal=user_goal,
-                    self_inspect_snapshot=self_inspect_snapshot,
-                )
-            except Exception as exc:
-                logger.warning("Background RSI run failed: %s", exc)
-                return {"ok": False, "error": str(exc)}
+            init_slug, init_title, init_proposal = _build_initial_run_metadata(
+                trigger_source=trigger_source,
+                user_goal=user_goal,
+            )
+            run_row = await asyncio.to_thread(
+                self.memory.create_rsi_run,
+                slug=init_slug,
+                title=init_title,
+                trigger_source=trigger_source,
+                proposal=init_proposal,
+                status="diagnosing",
+                now=now_utc,
+            )
+            run_id = int(run_row["id"])
 
-        self._active_task = asyncio.create_task(_runner(), name="desktop_friend:rsi_run")
+            async def _runner() -> dict[str, Any]:
+                try:
+                    return await self.run_upgrade(
+                        trigger_source=trigger_source,
+                        user_goal=user_goal,
+                        self_inspect_snapshot=self_inspect_snapshot,
+                        existing_run_id=run_id,
+                        initial_title=init_title,
+                        started_at_utc=now_utc,
+                    )
+                except Exception as exc:
+                    err_msg = sanitize_rsi_text(f"{type(exc).__name__}: {exc}", max_len=600)
+                    logger.warning("Background RSI run #%d failed unexpectedly: %s", run_id, err_msg)
+                    failed_row = await self._finalize_failed_run(
+                        run_id=run_id,
+                        title=init_title,
+                        stage="diagnosis",
+                        err_msg=err_msg,
+                        exc=exc,
+                    )
+                    return {
+                        "ok": False,
+                        "run_id": run_id,
+                        "status": "failed",
+                        "error": err_msg,
+                        "run": failed_row,
+                    }
+
+            self._active_task = asyncio.create_task(_runner(), name="desktop_friend:rsi_run")
+        finally:
+            self._starting = False
+
         return {
             "ok": True,
             "queued": True,
+            "run_id": run_id,
+            "slug": init_slug,
+            "title": init_title,
+            "status": "diagnosing",
             "trigger_source": trigger_source,
             "goal": sanitize_rsi_text(user_goal or "", max_len=160, single_line=True) or "(self-diagnosis)",
         }
@@ -366,52 +521,86 @@ class RSIOrchestrator:
         trigger_source: str = "user_request",
         user_goal: str | None = None,
         self_inspect_snapshot: Mapping[str, Any] | None = None,
+        existing_run_id: int | None = None,
+        initial_title: str | None = None,
+        started_at_utc: datetime | None = None,
     ) -> dict[str, Any]:
         """Execute one full isolated-worktree RSI cycle end-to-end (never touching main)."""
         async with self._run_lock:
-            now_utc = self._now_utc()
-            allowed, reason = await self.check_budget_and_cooldown(
+            init_slug, init_title, init_proposal = _build_initial_run_metadata(
                 trigger_source=trigger_source,
-                now_utc=now_utc,
+                user_goal=user_goal,
             )
-            if not allowed:
-                return {"ok": False, "skipped": True, "error": reason}
+            if existing_run_id is None:
+                now_utc = self._now_utc()
+                allowed, reason = await self.check_budget_and_cooldown(
+                    trigger_source=trigger_source,
+                    now_utc=now_utc,
+                )
+                if not allowed:
+                    return {"ok": False, "skipped": True, "error": reason}
 
-            # 1. Self-Diagnosis / Proposal Generation (DeepSeek Flash only; never Ollama)
+                run_row = await asyncio.to_thread(
+                    self.memory.create_rsi_run,
+                    slug=init_slug,
+                    title=init_title,
+                    trigger_source=trigger_source,
+                    proposal=init_proposal,
+                    status="diagnosing",
+                    now=now_utc,
+                )
+                run_id = int(run_row["id"])
+                run_title = init_title
+            else:
+                now_utc = started_at_utc or self._now_utc()
+                run_id = int(existing_run_id)
+                run_title = initial_title or init_title
+
+            stage = "diagnosis"
+            wt_path: Path | None = None
+            branch_name: str | None = None
+            base_sha: str | None = None
+            transcript: list[dict[str, Any]] = []
+            conv_id: str | None = None
+            active_session: AgyStreamSession | None = None
+            last_report: VerificationReport | None = None
+
             try:
+                # 1. Self-Diagnosis / Proposal Generation (DeepSeek Flash only; never Ollama)
                 proposal = await self.analyzer.propose(
                     trigger_source=trigger_source,
                     user_goal=user_goal,
                     self_inspect_snapshot=self_inspect_snapshot,
                     now_utc=now_utc,
                 )
-            except ProposalRejectedError as exc:
-                return {"ok": False, "rejected_safety": True, "error": str(exc)}
 
-            if proposal is None:
-                return {"ok": True, "no_upgrade_needed": True}
+                if proposal is None:
+                    if hasattr(self.memory, "delete_rsi_run"):
+                        await asyncio.to_thread(self.memory.delete_rsi_run, run_id)
+                    else:
+                        await asyncio.to_thread(
+                            self.memory.update_rsi_run,
+                            run_id,
+                            status="failed",
+                            error="No actionable upgrade needed.",
+                            now=self._now_utc(),
+                        )
+                    return {"ok": True, "no_upgrade_needed": True}
 
-            run_row = await asyncio.to_thread(
-                self.memory.create_rsi_run,
-                slug=proposal.slug,
-                title=proposal.title,
-                trigger_source=trigger_source,
-                proposal=proposal.to_dict(),
-                status="diagnosing",
-                now=now_utc,
-            )
-            run_id = int(run_row["id"])
-            await self._log_activity("rsi_proposed", f"RSI #{run_id} proposed: {proposal.title}", run_id=run_id)
+                run_title = proposal.title
+                await asyncio.to_thread(
+                    self.memory.update_rsi_run,
+                    run_id,
+                    slug=proposal.slug,
+                    title=proposal.title,
+                    proposal=proposal.to_dict(),
+                    status="diagnosing",
+                    now=self._now_utc(),
+                )
+                await self._log_activity("rsi_proposed", f"RSI #{run_id} proposed: {proposal.title}", run_id=run_id)
 
-            wt_path: Path | None = None
-            branch_name: str | None = None
-            base_sha: str | None = None
-            transcript: list[dict[str, Any]] = []
-            conv_id: str | None = None
-            last_report: VerificationReport | None = None
-
-            try:
                 # 2. Create isolated sibling worktree (strict repo-root assertion inside)
+                stage = "worktree"
                 wt_path, branch_name, base_sha = await asyncio.to_thread(
                     self._create_worktree_sync,
                     slug=proposal.slug,
@@ -428,8 +617,11 @@ class RSIOrchestrator:
                 )
 
                 # 3. Collaborative DeepSeek Flash <-> agy Session (Plan -> Critique -> Build)
+                stage = "agy_preflight"
                 session = self._session_factory(cwd=wt_path, conversation_id=None)
+                active_session = session
                 async with session:
+                    stage = "planning"
                     plan_prompt = _build_plan_turn_prompt(proposal)
                     self._append_transcript(transcript, "deepseek", "plan_request", plan_prompt)
                     turn_res = await session.send_turn(plan_prompt)
@@ -482,6 +674,7 @@ class RSIOrchestrator:
                         raise RuntimeError("Plan was not approved for build.")
 
                     # Build Turn in the SAME open stream-json session
+                    stage = "building"
                     await asyncio.to_thread(
                         self.memory.update_rsi_run,
                         run_id,
@@ -502,6 +695,7 @@ class RSIOrchestrator:
                     raise AgyQuotaExhaustedError("agy CLI quota exhausted (exit code 3).")
 
                 # 4. Independent Python Verification Gate (+ single bounded repair loop)
+                stage = "verification"
                 await asyncio.to_thread(
                     self.memory.update_rsi_run,
                     run_id,
@@ -519,6 +713,7 @@ class RSIOrchestrator:
                     repair_prompt = _build_repair_prompt(last_report)
                     self._append_transcript(transcript, "deepseek", f"repair_request_{repair_attempts}", repair_prompt)
                     repair_sess = self._session_factory(cwd=wt_path, conversation_id=conv_id)
+                    active_session = repair_sess
                     async with repair_sess:
                         rep_res = await repair_sess.send_turn(repair_prompt)
                         conv_id = rep_res.conversation_id or conv_id or repair_sess.conversation_id
@@ -533,6 +728,7 @@ class RSIOrchestrator:
                     raise RuntimeError(f"Verification failed: {last_report.summary}")
 
                 # 5. Commit verified changes onto rsi/<slug> inside the worktree and mark ready_to_merge
+                stage = "commit"
                 diff_stat = await asyncio.to_thread(
                     self._commit_worktree_changes_sync,
                     wt_path,
@@ -568,47 +764,30 @@ class RSIOrchestrator:
                     "run": updated,
                 }
 
-            except (AgyAuthError, AgyQuotaExhaustedError, AgyError, Exception) as exc:
+            except (ProposalRejectedError, AgyAuthError, AgyQuotaExhaustedError, AgyError, Exception) as exc:
+                if not conv_id and active_session is not None:
+                    conv_id = active_session.conversation_id
                 err_msg = sanitize_rsi_text(f"{type(exc).__name__}: {exc}", max_len=600)
-                logger.warning("RSI run #%d failed: %s", run_id, err_msg)
-
-                if wt_path is not None or branch_name is not None:
-                    try:
-                        await asyncio.to_thread(
-                            remove_worktree_and_branch,
-                            self.repo_root,
-                            worktree_path=wt_path,
-                            branch_name=branch_name,
-                            delete_branch=True,
-                        )
-                    except Exception:
-                        logger.warning("Failed cleaning up worktree for RSI #%d", run_id, exc_info=True)
-
-                failed_row = await asyncio.to_thread(
-                    self.memory.update_rsi_run,
-                    run_id,
-                    status="failed",
-                    agy_conversation_id=conv_id,
-                    transcript=transcript,
-                    worktree_path=None,
-                    diff_stat=last_report.diff_stat if last_report is not None else None,
-                    verification=last_report.to_dict() if last_report is not None else None,
-                    error=err_msg,
-                    now=self._now_utc(),
-                )
-                await self._log_activity(
-                    "rsi_build_failed",
-                    f"RSI #{run_id} failed ({proposal.title}): {err_msg}",
+                logger.warning("RSI run #%d failed during %s: %s", run_id, stage, err_msg)
+                failed_row = await self._finalize_failed_run(
                     run_id=run_id,
+                    title=run_title,
+                    stage=stage,
+                    err_msg=err_msg,
+                    exc=exc,
+                    wt_path=wt_path,
+                    branch_name=branch_name,
+                    conv_id=conv_id,
+                    transcript=transcript,
+                    last_report=last_report,
                 )
-                self._notify_breakpoint_bubble(
-                    f"RSI #{run_id} ({proposal.title}) did not pass verification and was cleaned up cleanly.",
-                    pose="chill",
-                )
-                return {
+                out: dict[str, Any] = {
                     "ok": False,
                     "run_id": run_id,
                     "status": "failed",
                     "error": err_msg,
                     "run": failed_row,
                 }
+                if isinstance(exc, ProposalRejectedError):
+                    out["rejected_safety"] = True
+                return out
