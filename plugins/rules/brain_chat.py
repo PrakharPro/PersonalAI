@@ -488,7 +488,7 @@ def _format_rolling_summary(summary: Any) -> str:
 
 @rule(
     "brain_chat",
-    subscribes=("user.quick_reply", "brain.query", "state.privacy_mode.set"),
+    subscribes=("user.quick_reply", "brain.query", "state.privacy_mode.set", "chat.clear", "chat.cancel"),
     priority=Priority.HIGH,
     description="Routes quick replies and brain queries through HybridBrain with shortcuts, vision, and memory",
 )
@@ -550,6 +550,18 @@ class BrainChatRule:
         except Exception:
             logger.debug("Failed logging activity %s", action_type, exc_info=True)
 
+    def _emit_chat_status(self, status: str, detail: str = "") -> None:
+        if self._ctx is None:
+            return
+        self._ctx.bus.emit_nowait(
+            Event(
+                topic="chat.status",
+                payload={"status": str(status), "detail": str(detail)},
+                source="brain_chat",
+                priority=Priority.HIGH,
+            )
+        )
+
     def _emit_reply_intent(
         self,
         *,
@@ -557,14 +569,46 @@ class BrainChatRule:
         pose: str,
         delay_seconds: float = 0.0,
         mood: str | None = None,
+        surface: str = "bubble",
+        provider: str = "",
+        model: str = "",
+        used_vision: bool = False,
     ) -> None:
         if self._ctx is None:
             return
         state = self._state()
-        if state is not None and state.fullscreen_active:
-            return
+        eff_surface = "chat_window" if str(surface).strip().lower() == "chat_window" else "bubble"
         clean = str(text).strip()
         if not clean:
+            return
+        if eff_surface == "chat_window":
+            if state is None or not state.fullscreen_active:
+                self._ctx.bus.emit_nowait(
+                    Event(
+                        topic="avatar.pose.set",
+                        payload={"pose": pose, "reason": "chat_reply"},
+                        source="brain_chat",
+                        priority=Priority.HIGH,
+                    )
+                )
+            self._ctx.bus.emit_nowait(
+                Event(
+                    topic="chat.assistant.reply",
+                    payload={
+                        "text": clean,
+                        "pose": pose,
+                        "mood": mood or pose,
+                        "source": "chat_window",
+                        "provider": str(provider or ""),
+                        "model": str(model or ""),
+                        "used_vision": bool(used_vision),
+                    },
+                    source="brain_chat",
+                    priority=Priority.HIGH,
+                )
+            )
+            return
+        if state is not None and state.fullscreen_active:
             return
         duration_ms = min(14000, max(5500, 3500 + len(clean) * 35))
         intent = ReactionIntent(
@@ -599,8 +643,31 @@ class BrainChatRule:
                 self._ctx.brain.set_privacy_mode(enabled)
             return
 
+        if event.topic == "chat.clear":
+            self._generation += 1
+            prev_task = self._active_task
+            self._active_task = None
+            if prev_task is not None and not prev_task.done():
+                prev_task.cancel()
+            if self._ctx.brain is not None and hasattr(self._ctx.brain, "clear_history"):
+                self._ctx.brain.clear_history()
+            self._emit_chat_status("idle", "")
+            return
+
+        if event.topic == "chat.cancel":
+            self._generation += 1
+            prev_task = self._active_task
+            self._active_task = None
+            if prev_task is not None and not prev_task.done():
+                prev_task.cancel()
+            self._emit_chat_status("cancelled", "Cancelled")
+            return
+
         if event.topic not in ("user.quick_reply", "brain.query"):
             return
+
+        surface = "chat_window" if str(event.payload.get("surface", "")).strip().lower() == "chat_window" else "bubble"
+        requested_mode = str(event.payload.get("requested_mode", "auto")).strip().lower()
 
         state = self._state()
         if event.topic == "user.quick_reply" and state is not None:
@@ -609,7 +676,7 @@ class BrainChatRule:
             if state.get_fact("auto_focus.reply_consumed_ts") == event.ts:
                 return
 
-        if state is not None and state.fullscreen_active:
+        if state is not None and state.fullscreen_active and surface != "chat_window":
             return
 
         text = str(event.payload.get("text", "")).strip()
@@ -669,6 +736,7 @@ class BrainChatRule:
                 self._emit_reply_intent(
                     text="Snark lock off. Fair warning.",
                     pose="side_eye",
+                    surface=surface,
                 )
                 return
 
@@ -678,6 +746,7 @@ class BrainChatRule:
                     self._emit_reply_intent(
                         text="Give me a goal after focus:, e.g. 'focus: auth tests'.",
                         pose="grounded" if snark_locked_now else "chill",
+                        surface=surface,
                     )
                     return
                 self._ctx.bus.emit_nowait(
@@ -697,6 +766,7 @@ class BrainChatRule:
                 self._emit_reply_intent(
                     text=f"Locked in: {goal}.",
                     pose="grounded" if snark_locked_now else "copilot",
+                    surface=surface,
                 )
                 return
 
@@ -720,6 +790,7 @@ class BrainChatRule:
                     self._emit_reply_intent(
                         text=f"Session wrapped: {goal}.",
                         pose="grounded" if snark_locked_now else "hype",
+                        surface=surface,
                     )
                     return
                 # No active contract: fall through as normal chat.
@@ -764,6 +835,7 @@ class BrainChatRule:
                 self._emit_reply_intent(
                     text="Focus contract cleared.",
                     pose="grounded" if snark_locked_now else "chill",
+                    surface=surface,
                 )
                 return
 
@@ -808,6 +880,7 @@ class BrainChatRule:
                         else "Got it—staying hands-off on focus sessions for a while."
                     ),
                     pose="grounded" if snark_locked_now else "chill",
+                    surface=surface,
                 )
                 return
 
@@ -836,16 +909,19 @@ class BrainChatRule:
                     self._emit_reply_intent(
                         text="Zero snark. Toggle Screen or paste the blocker and we will break it down.",
                         pose="grounded",
+                        surface=surface,
                     )
                 elif mode_arg == "break":
                     self._emit_reply_intent(
                         text="Take your breather. Pausing nudges until you jump back in.",
                         pose="grounded" if snark_locked_now else "chill",
+                        surface=surface,
                     )
                 else:
                     self._emit_reply_intent(
                         text="Fair enough, appreciate the honesty. Ping me when you want a reset.",
                         pose="grounded" if snark_locked_now else "side_eye",
+                        surface=surface,
                     )
                 return
 
@@ -869,6 +945,7 @@ class BrainChatRule:
                 self._emit_reply_intent(
                     text="Privacy mode on (local Ollama only).",
                     pose="grounded" if snark_locked_now else "chill",
+                    surface=surface,
                 )
                 return
 
@@ -892,6 +969,7 @@ class BrainChatRule:
                 self._emit_reply_intent(
                     text="Privacy mode off (cloud enabled).",
                     pose="grounded" if snark_locked_now else "chill",
+                    surface=surface,
                 )
                 return
 
@@ -901,12 +979,14 @@ class BrainChatRule:
                     self._emit_reply_intent(
                         text="Tell me what to remember after 'remember:'.",
                         pose="grounded" if snark_locked_now else "chill",
+                        surface=surface,
                     )
                     return
                 if self._ctx.memory is None:
                     self._emit_reply_intent(
                         text="Memory store is disabled right now.",
                         pose="grounded" if snark_locked_now else "chill",
+                        surface=surface,
                     )
                     return
                 try:
@@ -922,6 +1002,7 @@ class BrainChatRule:
                     self._emit_reply_intent(
                         text="Couldn't save that memory—check the logs.",
                         pose="grounded" if snark_locked_now else "chill",
+                        surface=surface,
                     )
                     return
                 await self._log_activity(
@@ -934,6 +1015,7 @@ class BrainChatRule:
                 self._emit_reply_intent(
                     text=f"Noted: {fact}",
                     pose="grounded" if snark_locked_now else "chill",
+                    surface=surface,
                 )
                 return
 
@@ -956,6 +1038,8 @@ class BrainChatRule:
                 )
 
         mode = classified.mode
+        if requested_mode in ("banter", "tutor"):
+            mode = requested_mode
         if event.topic == "brain.query":
             raw_mode = str(event.payload.get("mode", "")).strip().lower()
             if raw_mode in ("banter", "tutor"):
@@ -965,6 +1049,7 @@ class BrainChatRule:
             self._emit_reply_intent(
                 text="Brain is disabled in plugins.toml.",
                 pose="grounded" if (state is not None and (state.snark_locked or state.frustration_active)) else "chill",
+                surface=surface,
             )
             return
 
@@ -983,6 +1068,7 @@ class BrainChatRule:
                 provenance=provenance,
                 allow_actions=is_trusted_user,
                 is_user_reply=(event.topic == "user.quick_reply"),
+                surface=surface,
             ),
             name=f"brain_chat:turn:{gen}",
         )
@@ -1322,11 +1408,19 @@ class BrainChatRule:
         provenance: str = "user_explicit",
         allow_actions: bool = True,
         is_user_reply: bool = False,
+        surface: str = "bubble",
     ) -> None:
+        eff_surface = "chat_window" if str(surface).strip().lower() == "chat_window" else "bubble"
         try:
             ctx = self._ctx
             if ctx is None or ctx.brain is None or gen != self._generation:
                 return
+
+            if eff_surface == "chat_window" or is_user_reply:
+                self._emit_chat_status(
+                    "thinking",
+                    "Capturing screen..." if needs_vision else "Thinking...",
+                )
 
             brain = ctx.brain
             state = self._state()
@@ -1334,14 +1428,15 @@ class BrainChatRule:
 
             if mode == "tutor":
                 thinking_pose = "grounded" if snark_locked else "copilot"
-                ctx.bus.emit_nowait(
-                    Event(
-                        topic="avatar.pose.set",
-                        payload={"pose": thinking_pose, "reason": "brain_thinking"},
-                        source="brain_chat",
-                        priority=Priority.HIGH,
+                if state is None or not state.fullscreen_active or eff_surface == "chat_window":
+                    ctx.bus.emit_nowait(
+                        Event(
+                            topic="avatar.pose.set",
+                            payload={"pose": thinking_pose, "reason": "brain_thinking"},
+                            source="brain_chat",
+                            priority=Priority.HIGH,
+                        )
                     )
-                )
 
             cur_win = state.current_window if state is not None else None
             privacy_active = bool(brain.privacy_mode) or (
@@ -1445,6 +1540,7 @@ class BrainChatRule:
                 recent_self_log=recent_self_log,
                 lookup_allowed=trusted_user_turn,
                 work_signal=work_signal,
+                surface=eff_surface,
             )
 
             resp = await brain.respond(
@@ -1506,6 +1602,7 @@ class BrainChatRule:
                             self_lookup_result=lookup_lines,
                             lookup_allowed=False,
                             work_signal=brain_ctx.work_signal,
+                            surface=brain_ctx.surface,
                         )
                         try:
                             resp = await brain.respond(
@@ -1537,7 +1634,7 @@ class BrainChatRule:
                             )
 
             state_after = self._state()
-            if state_after is not None and state_after.fullscreen_active:
+            if state_after is not None and state_after.fullscreen_active and eff_surface != "chat_window":
                 return
 
             final_bubble = resp.bubble
@@ -1644,6 +1741,10 @@ class BrainChatRule:
                 pose=reply_pose,
                 delay_seconds=resp.delay_seconds,
                 mood=reply_mood,
+                surface=eff_surface,
+                provider=resp.provider,
+                model=resp.model,
+                used_vision=resp.used_vision,
             )
         except asyncio.CancelledError:
             raise
@@ -1652,3 +1753,5 @@ class BrainChatRule:
         finally:
             if gen == self._generation:
                 self._active_task = None
+                if eff_surface == "chat_window" or is_user_reply:
+                    self._emit_chat_status("idle", "")

@@ -46,6 +46,7 @@ bubble_fade_out_ms = 240
 bubble_gap_px = 8
 quick_reply_hotkey = "ctrl+alt+space"
 quick_reply_width = 310
+chat_window_hotkey = "ctrl+alt+c"
 blink_enabled = true
 blink_min_interval_ms = 5000
 blink_max_interval_ms = 10000
@@ -130,6 +131,7 @@ embedder_model = "minishlab/potion-base-8M"
 embedder_dim = 256
 untrusted_blocked_categories = ["preferences", "goals", "habits", "persona", "rules"]
 activity_log_max_rows = 500
+chat_history_max_rows = 200
 
 [rules.memory_recorder]
 enabled = true
@@ -145,8 +147,10 @@ tutor_reasoning_effort = "high"
 banter_temperature = 0.7
 banter_max_tokens = 256
 tutor_max_tokens = 1024
+chat_max_tokens = 2048
 timeout_s = 20.0
 tutor_timeout_s = 45.0
+chat_timeout_s = 45.0
 max_history_turns = 10
 reanchor_every_turns = 6
 memory_retrieval_limit = 4

@@ -8,8 +8,9 @@ from dataclasses import dataclass
 from PIL import Image
 
 from plugins.senses._win32 import get_window_rect, is_window_visible_uncloaked
+from ui.protocol import COMPANION_WINDOW_TITLES
 
-_IGNORED_COMPANION_TITLES = frozenset({"DesktopFriendOverlay", "DesktopFriendQuickReply"})
+_IGNORED_COMPANION_TITLES = COMPANION_WINDOW_TITLES
 _MIN_WINDOW_SPAN_PX = 32
 _MIN_DOWNSCALE_DIMENSION_PX = 320
 

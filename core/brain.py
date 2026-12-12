@@ -83,8 +83,8 @@ STATIC_SYSTEM_PROMPT: Final[str] = (
     "- \"grounded\": calm, warm, 0%-snark support (REQUIRED when snark_locked=true or frustration_active=true).\n"
     "- \"sleepy\": late-night low-key companion.\n\n"
     "Conciseness Targets:\n"
-    "- banter mode: keep \"bubble\" <= 180 characters (1-2 punchy sentences).\n"
-    "- tutor mode: keep \"bubble\" <= 450 characters (clear, specific, actionable technical help).\n\n"
+    "- Bubble surface (default): banter mode <= 180 characters (1-2 punchy sentences); tutor mode <= 450 characters (clear, specific, actionable technical help).\n"
+    "- Dedicated chat window (surface: chat_window): respond at whatever depth fits the message — natural concise replies for casual chat, or thorough multi-paragraph explanations, lists, and fenced code blocks inside \"bubble\" (using \\n) for technical or deep questions, keeping the same candid, anti-sycophantic Desktop Friend voice.\n\n"
     "Output Format:\n"
     "Respond with ONLY a single valid JSON object matching this exact schema (no markdown fences, no extra text):\n"
     "{\n"
@@ -183,8 +183,10 @@ class BrainConfig:
     banter_temperature: float = 0.7
     banter_max_tokens: int = 256
     tutor_max_tokens: int = 1024
+    chat_max_tokens: int = 2048
     timeout_s: float = 20.0
     tutor_timeout_s: float = 45.0
+    chat_timeout_s: float = 45.0
     max_history_turns: int = 10
     reanchor_every_turns: int = 6
     memory_retrieval_limit: int = 4
@@ -221,8 +223,10 @@ class BrainConfig:
             banter_temperature=float(raw.get("banter_temperature", 0.7)),
             banter_max_tokens=max(16, int(raw.get("banter_max_tokens", 256))),
             tutor_max_tokens=max(16, int(raw.get("tutor_max_tokens", 1024))),
+            chat_max_tokens=max(16, int(raw.get("chat_max_tokens", 2048))),
             timeout_s=max(1.0, float(raw.get("timeout_s", 20.0))),
             tutor_timeout_s=max(1.0, float(raw.get("tutor_timeout_s", 45.0))),
+            chat_timeout_s=max(1.0, float(raw.get("chat_timeout_s", 45.0))),
             max_history_turns=max(0, int(raw.get("max_history_turns", 10))),
             reanchor_every_turns=max(0, int(raw.get("reanchor_every_turns", 6))),
             memory_retrieval_limit=max(0, int(raw.get("memory_retrieval_limit", 4))),
@@ -272,6 +276,7 @@ class BrainContext:
     self_lookup_result: tuple[str, ...] | None = None
     lookup_allowed: bool = False
     work_signal: str = ""
+    surface: str = "bubble"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1227,6 +1232,11 @@ class HybridBrain:
                 lookup_block = "- none"
             lines.extend(["[SELF LOOKUP RESULT]", lookup_block])
         lines.append(f"mode: {eff_mode}")
+        eff_surface = "chat_window" if str(ctx.surface).strip().lower() == "chat_window" else "bubble"
+        if eff_surface == "chat_window":
+            lines.append(
+                "surface: chat_window (dedicated chat window — natural depth, multi-paragraph and fenced code blocks allowed)"
+            )
         if include_reanchor:
             lines.append(
                 "[PERSONA RE-ANCHOR] Stay candid, dry, anti-sycophantic, and concise. "
@@ -1427,6 +1437,7 @@ class HybridBrain:
         )
         self.stats["requests"] += 1
 
+        eff_surface = "chat_window" if str(ctx.surface).strip().lower() == "chat_window" else "bubble"
         allow_lookup = bool(ctx.lookup_allowed)
         min_max_tokens = (
             512
@@ -1437,6 +1448,11 @@ class HybridBrain:
             )
             else 0
         )
+        timeout_override_s: float | None = None
+        if eff_surface == "chat_window":
+            min_max_tokens = max(min_max_tokens, self.config.chat_max_tokens)
+            base_timeout = self.config.tutor_timeout_s if eff_mode == "tutor" else self.config.timeout_s
+            timeout_override_s = max(self.config.chat_timeout_s, base_timeout)
         api_key = self._resolve_api_key()
         if not privacy_active and api_key:
             try:
@@ -1445,6 +1461,7 @@ class HybridBrain:
                     mode=eff_mode,
                     api_key=api_key,
                     min_max_tokens=min_max_tokens,
+                    timeout_override_s=timeout_override_s,
                 )
                 parsed = parse_brain_response(
                     raw_text,
@@ -1575,6 +1592,7 @@ class HybridBrain:
             self_lookup_result=None,
             lookup_allowed=False,
             work_signal=clean_work_signal,
+            surface="bubble",
         )
 
     async def generate_autonomous_quip(

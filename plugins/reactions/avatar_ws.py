@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import logging
+import time
 from collections.abc import Iterable
 from typing import Any, Callable
 
@@ -15,6 +17,10 @@ from ui.protocol import (
     encode_message,
     is_valid_pose,
     is_valid_prop,
+    msg_chat_cleared,
+    msg_chat_history,
+    msg_chat_message,
+    msg_chat_status,
     msg_clear_bubble,
     msg_set_pose,
     msg_set_props,
@@ -36,6 +42,9 @@ class AvatarWsReaction:
         self._ctx: PluginContext | None = None
         self._server: Server | None = None
         self._clients: set[ServerConnection] = set()
+        self._chat_clients: set[ServerConnection] = set()
+        self._chat_history: deque[dict[str, Any]] = deque(maxlen=200)
+        self._chat_order_lock: asyncio.Lock | None = None
         self._unsubscribers: list[Callable[[], None]] = []
 
         self._pose: str = "chill"
@@ -68,6 +77,18 @@ class AvatarWsReaction:
         self._props = set(normalize_props(getattr(state, "active_props", ()))) if state is not None else set()
         self._transition_ms = int(overlay_cfg.get("transition_ms", 220))
         self._default_bubble_duration_ms = int(overlay_cfg.get("bubble_duration_ms", 5500))
+
+        mem_cfg = ctx.global_config.get("memory", {})
+        max_chat_rows = max(1, int(mem_cfg.get("chat_history_max_rows", 200)))
+        self._chat_history = deque(maxlen=max_chat_rows)
+        self._chat_order_lock = asyncio.Lock()
+        if ctx.memory is not None and hasattr(ctx.memory, "list_chat_messages"):
+            try:
+                stored = await asyncio.to_thread(ctx.memory.list_chat_messages, limit=max_chat_rows)
+                if isinstance(stored, list):
+                    self._chat_history.extend(stored)
+            except Exception:
+                logger.debug("Failed hydrating chat history from memory store", exc_info=True)
 
         host = str(ctx.config.get("host", ws_cfg.get("host", "127.0.0.1")))
         port = int(ctx.config.get("port", ws_cfg.get("port", 8765)))
@@ -149,6 +170,18 @@ class AvatarWsReaction:
                 priority=Priority.NORMAL,
                 name="avatar_ws.privacy_mode_sync",
             ),
+            ctx.bus.subscribe(
+                "chat.assistant.reply",
+                self._on_chat_assistant_reply,
+                priority=Priority.HIGH,
+                name="avatar_ws.chat_assistant_reply",
+            ),
+            ctx.bus.subscribe(
+                "chat.status",
+                self._on_chat_status,
+                priority=Priority.HIGH,
+                name="avatar_ws.chat_status",
+            ),
         ]
         logger.info("Avatar WebSocket server listening on ws://%s:%d", host, self.bound_port)
 
@@ -166,6 +199,7 @@ class AvatarWsReaction:
             self._server = None
 
         self._clients.clear()
+        self._chat_clients.clear()
 
     def _state_sync_kwargs(self) -> dict[str, Any]:
         state = self._ctx.state if self._ctx is not None else None
@@ -196,18 +230,90 @@ class AvatarWsReaction:
                 msg = decode_message(raw)
                 if msg is None:
                     continue
-                await self._dispatch_client_msg(msg)
+                await self._dispatch_client_msg(msg, ws=ws)
         except ConnectionClosed:
             pass
         finally:
             self._clients.discard(ws)
+            self._chat_clients.discard(ws)
 
-    async def _dispatch_client_msg(self, msg: dict[str, Any]) -> None:
+    async def _dispatch_client_msg(self, msg: dict[str, Any], *, ws: ServerConnection | None = None) -> None:
         if self._ctx is None:
             return
         msg_type = msg.get("type")
         if msg_type == "hello":
-            logger.info("Overlay connected (pid=%s, pose=%s)", msg.get("pid"), msg.get("pose"))
+            client_kind = str(msg.get("client", "overlay")).strip().lower()
+            if client_kind == "chat" and ws is not None:
+                self._chat_clients.add(ws)
+            logger.info("Client connected (kind=%s, pid=%s, pose=%s)", client_kind, msg.get("pid"), msg.get("pose"))
+        elif msg_type == "chat_history_request":
+            if ws is not None:
+                self._chat_clients.add(ws)
+                limit = max(1, min(200, int(msg.get("limit", 100) or 100)))
+                history_slice = list(self._chat_history)[-limit:]
+                try:
+                    await ws.send(encode_message(msg_chat_history(messages=history_slice)))
+                except Exception:
+                    self._chat_clients.discard(ws)
+                    self._clients.discard(ws)
+        elif msg_type == "chat_send":
+            if ws is not None:
+                self._chat_clients.add(ws)
+            text = str(msg.get("text", "")).strip()
+            include_vision = bool(msg.get("include_vision", False))
+            req_mode = str(msg.get("mode", "auto")).strip().lower()
+            if req_mode not in ("auto", "banter", "tutor"):
+                req_mode = "auto"
+            if text:
+                await self._record_and_broadcast_chat_message(
+                    role="user",
+                    text=text,
+                    source="chat_window",
+                    used_vision=include_vision,
+                )
+                await self._ctx.bus.publish(
+                    Event(
+                        topic="user.quick_reply",
+                        payload={
+                            "text": text,
+                            "include_vision": include_vision,
+                            "provenance": "user_explicit",
+                            "surface": "chat_window",
+                            "requested_mode": req_mode,
+                        },
+                        source="avatar_ws",
+                        priority=Priority.HIGH,
+                    )
+                )
+        elif msg_type == "chat_clear":
+            if ws is not None:
+                self._chat_clients.add(ws)
+            self._chat_history.clear()
+            if self._ctx.memory is not None and hasattr(self._ctx.memory, "clear_chat_messages"):
+                try:
+                    await asyncio.to_thread(self._ctx.memory.clear_chat_messages)
+                except Exception:
+                    logger.debug("Failed clearing persisted chat messages", exc_info=True)
+            await self._ctx.bus.publish(
+                Event(
+                    topic="chat.clear",
+                    payload={"source": "chat_window"},
+                    source="avatar_ws",
+                    priority=Priority.HIGH,
+                )
+            )
+            await self._broadcast_chat(msg_chat_cleared())
+        elif msg_type == "chat_cancel":
+            if ws is not None:
+                self._chat_clients.add(ws)
+            await self._ctx.bus.publish(
+                Event(
+                    topic="chat.cancel",
+                    payload={"source": "chat_window"},
+                    source="avatar_ws",
+                    priority=Priority.HIGH,
+                )
+            )
         elif msg_type == "avatar_clicked":
             button = str(msg.get("button", "left"))
             await self._ctx.bus.publish(
@@ -333,6 +439,12 @@ class AvatarWsReaction:
             text = str(msg.get("text", "")).strip()
             include_vision = bool(msg.get("include_vision", False))
             if text:
+                await self._record_and_broadcast_chat_message(
+                    role="user",
+                    text=text,
+                    source="quick_reply",
+                    used_vision=include_vision,
+                )
                 await self._ctx.bus.publish(
                     Event(
                         topic="user.quick_reply",
@@ -401,6 +513,88 @@ class AvatarWsReaction:
         for client, res in zip(clients, results):
             if isinstance(res, Exception):
                 self._clients.discard(client)
+                self._chat_clients.discard(client)
+
+    async def _broadcast_chat(self, payload: dict[str, Any]) -> None:
+        if not self._chat_clients:
+            return
+        encoded = encode_message(payload)
+        clients = list(self._chat_clients)
+        results = await asyncio.gather(
+            *(client.send(encoded) for client in clients),
+            return_exceptions=True,
+        )
+        for client, res in zip(clients, results):
+            if isinstance(res, Exception):
+                self._chat_clients.discard(client)
+                self._clients.discard(client)
+
+    async def _record_and_broadcast_chat_message(
+        self,
+        *,
+        role: str,
+        text: str,
+        pose: str | None = None,
+        mood: str | None = None,
+        source: str = "chat",
+        provider: str = "",
+        model: str = "",
+        used_vision: bool = False,
+    ) -> None:
+        clean = str(text or "").strip()
+        if not clean:
+            return
+        if self._chat_order_lock is None:
+            self._chat_order_lock = asyncio.Lock()
+        async with self._chat_order_lock:
+            ts_val = time.time()
+            msg_id: int | None = None
+            if self._ctx is not None and self._ctx.memory is not None and hasattr(self._ctx.memory, "add_chat_message"):
+                try:
+                    saved = await asyncio.to_thread(
+                        self._ctx.memory.add_chat_message,
+                        role=role,
+                        content=clean,
+                        pose=pose,
+                        mood=mood,
+                        source=source,
+                        provider=provider,
+                        model=model,
+                        used_vision=used_vision,
+                        created_at=ts_val,
+                    )
+                    if isinstance(saved, dict) and saved.get("id") is not None:
+                        msg_id = int(saved["id"])
+                except Exception:
+                    logger.debug("Failed persisting chat message", exc_info=True)
+
+            payload = msg_chat_message(
+                role=role,
+                text=clean,
+                pose=pose,
+                mood=mood,
+                source=source,
+                provider=provider,
+                model=model,
+                used_vision=used_vision,
+                msg_id=msg_id,
+                ts=ts_val,
+            )
+            self._chat_history.append(
+                {
+                    "id": msg_id,
+                    "role": str(role),
+                    "text": clean,
+                    "pose": pose,
+                    "mood": mood,
+                    "source": str(source),
+                    "provider": str(provider),
+                    "model": str(model),
+                    "used_vision": bool(used_vision),
+                    "ts": ts_val,
+                }
+            )
+            await self._broadcast_chat(payload)
 
     async def _on_fullscreen_entered(self, event: Event) -> None:
         del event
@@ -485,16 +679,57 @@ class AvatarWsReaction:
             self._pose = pose
         else:
             pose = None
+        text = str(p.get("text", ""))
+        mood = str(p["mood"]) if p.get("mood") else None
         self._bubble_active = True
         await self._broadcast(
             msg_show_bubble(
-                text=str(p.get("text", "")),
+                text=text,
                 pose=pose,
                 delay_seconds=float(p.get("delay_seconds", 0.0)),
                 duration_ms=int(p.get("duration_ms", self._default_bubble_duration_ms)),
-                mood=str(p["mood"]) if p.get("mood") else None,
+                mood=mood,
             )
         )
+        if text.strip():
+            await self._record_and_broadcast_chat_message(
+                role="assistant",
+                text=text,
+                pose=pose,
+                mood=mood or pose,
+                source=str(p.get("rule_id") or "bubble"),
+            )
+
+    async def _on_chat_assistant_reply(self, event: Event) -> None:
+        p = event.payload
+        pose = p.get("pose")
+        if isinstance(pose, str) and is_valid_pose(pose):
+            self._pose = pose
+        else:
+            pose = None
+        mood = str(p["mood"]) if p.get("mood") else pose
+        await self._record_and_broadcast_chat_message(
+            role="assistant",
+            text=str(p.get("text", "")),
+            pose=pose,
+            mood=mood,
+            source=str(p.get("source") or "chat_window"),
+            provider=str(p.get("provider") or ""),
+            model=str(p.get("model") or ""),
+            used_vision=bool(p.get("used_vision", False)),
+        )
+
+    async def _on_chat_status(self, event: Event) -> None:
+        p = event.payload
+        if self._chat_order_lock is None:
+            self._chat_order_lock = asyncio.Lock()
+        async with self._chat_order_lock:
+            await self._broadcast_chat(
+                msg_chat_status(
+                    status=str(p.get("status", "idle")),
+                    detail=str(p.get("detail", "")),
+                )
+            )
 
     async def _on_bubble_clear(self, event: Event) -> None:
         self._bubble_active = False

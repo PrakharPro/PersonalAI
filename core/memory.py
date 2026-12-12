@@ -81,6 +81,8 @@ ACTIVITY_TRIGGER_SOURCES: tuple[str, ...] = (
     "system",
 )
 DEFAULT_ACTIVITY_LOG_MAX_ROWS: int = 500
+DEFAULT_CHAT_HISTORY_MAX_ROWS: int = 200
+VALID_CHAT_ROLES: tuple[str, ...] = ("user", "assistant", "system")
 _ACTIVITY_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _LOG_HTML_TAG_RE = re.compile(r"<[^>]+>")
 _LOG_DATA_URI_RE = re.compile(r"data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+", flags=re.IGNORECASE)
@@ -674,6 +676,11 @@ class MemoryStore:
             raise ValueError(f"activity_log_max_rows must be a positive integer, got {raw_max_rows!r}")
         self._activity_log_max_rows = max(1, int(raw_max_rows))
 
+        raw_chat_rows = cfg.get("chat_history_max_rows", DEFAULT_CHAT_HISTORY_MAX_ROWS)
+        if isinstance(raw_chat_rows, bool):
+            raise ValueError(f"chat_history_max_rows must be a positive integer, got {raw_chat_rows!r}")
+        self._chat_history_max_rows = max(1, int(raw_chat_rows))
+
         raw_blocked = cfg.get("untrusted_blocked_categories", DEFAULT_UNTRUSTED_BLOCKED_CATEGORIES)
         if isinstance(raw_blocked, str):
             configured_blocked = {_normalize_category(raw_blocked)}
@@ -707,6 +714,10 @@ class MemoryStore:
     @property
     def activity_log_max_rows(self) -> int:
         return self._activity_log_max_rows
+
+    @property
+    def chat_history_max_rows(self) -> int:
+        return self._chat_history_max_rows
 
     def _is_untrusted_blocked(self, category: str) -> bool:
         return (
@@ -853,6 +864,24 @@ class MemoryStore:
                 """
                 CREATE INDEX IF NOT EXISTS idx_activity_log_action_type
                     ON assistant_activity_log(action_type, created_at DESC)
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS chat_messages (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    role        TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
+                    content     TEXT NOT NULL,
+                    pose        TEXT NOT NULL DEFAULT '',
+                    mood        TEXT NOT NULL DEFAULT '',
+                    source      TEXT NOT NULL DEFAULT 'chat',
+                    provider    TEXT NOT NULL DEFAULT '',
+                    model       TEXT NOT NULL DEFAULT '',
+                    used_vision INTEGER NOT NULL DEFAULT 0 CHECK (used_vision IN (0, 1)),
+                    created_at  REAL NOT NULL
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_chat_messages_created
+                    ON chat_messages(created_at DESC, id DESC)
                 """,
                 """
                 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
@@ -1907,3 +1936,119 @@ class MemoryStore:
             total_focus_minutes=total_minutes,
             total_distractions=total_distractions,
         )
+
+    def add_chat_message(
+        self,
+        *,
+        role: str,
+        content: str,
+        pose: str | None = None,
+        mood: str | None = None,
+        source: str = "chat",
+        provider: str = "",
+        model: str = "",
+        used_vision: bool = False,
+        created_at: float | None = None,
+    ) -> dict[str, Any]:
+        """Persist a chat transcript message and prune rows past chat_history_max_rows."""
+        clean_role = str(role).strip().lower()
+        if clean_role not in VALID_CHAT_ROLES:
+            raise ValueError(f"Invalid chat role: {role!r}")
+        clean_content = str(content or "").strip()
+        if not clean_content:
+            raise ValueError("Chat message content must not be empty.")
+        ts_val = float(self._clock() if created_at is None else created_at)
+        pose_val = str(pose).strip() if pose else ""
+        mood_val = str(mood).strip() if mood else ""
+        source_val = str(source or "chat").strip() or "chat"
+        provider_val = str(provider or "").strip()
+        model_val = str(model or "").strip()
+        vision_int = 1 if used_vision else 0
+
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO chat_messages (
+                    role, content, pose, mood, source, provider, model, used_vision, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    clean_role,
+                    clean_content,
+                    pose_val,
+                    mood_val,
+                    source_val,
+                    provider_val,
+                    model_val,
+                    vision_int,
+                    ts_val,
+                ),
+            )
+            row_id = int(cur.lastrowid)
+            conn.execute(
+                """
+                DELETE FROM chat_messages
+                WHERE id NOT IN (
+                    SELECT id FROM chat_messages
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?
+                )
+                """,
+                (self._chat_history_max_rows,),
+            )
+
+        return {
+            "id": row_id,
+            "role": clean_role,
+            "text": clean_content,
+            "pose": pose_val or None,
+            "mood": mood_val or None,
+            "source": source_val,
+            "provider": provider_val,
+            "model": model_val,
+            "used_vision": bool(used_vision),
+            "ts": ts_val,
+        }
+
+    def list_chat_messages(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        """Return up to `limit` persisted chat messages in chronological order."""
+        eff_limit = max(0, int(limit))
+        if eff_limit <= 0:
+            return []
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(
+                """
+                SELECT id, role, content, pose, mood, source, provider, model, used_vision, created_at
+                FROM chat_messages
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (eff_limit,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in reversed(rows):
+            pose_str = str(row["pose"] or "").strip()
+            mood_str = str(row["mood"] or "").strip()
+            out.append(
+                {
+                    "id": int(row["id"]),
+                    "role": str(row["role"]),
+                    "text": str(row["content"]),
+                    "pose": pose_str or None,
+                    "mood": mood_str or None,
+                    "source": str(row["source"] or "chat"),
+                    "provider": str(row["provider"] or ""),
+                    "model": str(row["model"] or ""),
+                    "used_vision": bool(row["used_vision"]),
+                    "ts": float(row["created_at"]),
+                }
+            )
+        return out
+
+    def clear_chat_messages(self) -> int:
+        """Delete all persisted chat transcript messages and return the removed row count."""
+        with self._write_tx() as conn:
+            cur = conn.execute("DELETE FROM chat_messages")
+            return int(cur.rowcount or 0)

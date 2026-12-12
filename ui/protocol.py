@@ -24,7 +24,10 @@ VALID_PROPS: tuple[str, ...] = (
 
 OVERLAY_WINDOW_TITLE = "DesktopFriendOverlay"
 QUICK_REPLY_WINDOW_TITLE = "DesktopFriendQuickReply"
-COMPANION_WINDOW_TITLES: frozenset[str] = frozenset({OVERLAY_WINDOW_TITLE, QUICK_REPLY_WINDOW_TITLE})
+CHAT_WINDOW_TITLE = "Desktop Friend — Chat"
+COMPANION_WINDOW_TITLES: frozenset[str] = frozenset(
+    {OVERLAY_WINDOW_TITLE, QUICK_REPLY_WINDOW_TITLE, CHAT_WINDOW_TITLE}
+)
 
 
 def is_valid_pose(pose: str) -> bool:
@@ -144,11 +147,12 @@ def msg_shutdown(ts: float | None = None) -> dict[str, Any]:
     }
 
 
-def msg_hello(*, pid: int, pose: str, ts: float | None = None) -> dict[str, Any]:
+def msg_hello(*, pid: int, pose: str, client: str = "overlay", ts: float | None = None) -> dict[str, Any]:
     return {
         "type": "hello",
         "pid": int(pid),
         "pose": pose,
+        "client": str(client),
         "ts": time.time() if ts is None else ts,
     }
 
@@ -301,5 +305,108 @@ def msg_avatar_poked(
     return {
         "type": "avatar_poked",
         "poke_count": max(1, int(poke_count)),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_chat_send(
+    *,
+    text: str,
+    include_vision: bool = False,
+    mode: str = "auto",
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "chat_send",
+        "text": str(text),
+        "include_vision": bool(include_vision),
+        "mode": str(mode),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_chat_history_request(
+    *,
+    limit: int = 100,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "chat_history_request",
+        "limit": max(1, int(limit)),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_chat_clear(*, ts: float | None = None) -> dict[str, Any]:
+    return {
+        "type": "chat_clear",
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_chat_cancel(*, ts: float | None = None) -> dict[str, Any]:
+    return {
+        "type": "chat_cancel",
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_chat_message(
+    *,
+    role: str,
+    text: str,
+    pose: str | None = None,
+    mood: str | None = None,
+    source: str = "chat",
+    provider: str = "",
+    model: str = "",
+    used_vision: bool = False,
+    msg_id: int | None = None,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "chat_message",
+        "role": str(role),
+        "text": str(text),
+        "pose": pose,
+        "mood": mood,
+        "source": str(source),
+        "provider": str(provider),
+        "model": str(model),
+        "used_vision": bool(used_vision),
+        "id": msg_id,
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_chat_status(
+    *,
+    status: str,
+    detail: str = "",
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "chat_status",
+        "status": str(status),
+        "detail": str(detail),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_chat_history(
+    *,
+    messages: list[dict[str, Any]],
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "chat_history",
+        "messages": list(messages),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_chat_cleared(*, ts: float | None = None) -> dict[str, Any]:
+    return {
+        "type": "chat_cleared",
         "ts": time.time() if ts is None else ts,
     }

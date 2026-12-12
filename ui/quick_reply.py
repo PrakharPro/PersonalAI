@@ -42,6 +42,7 @@ class QuickReplyBar(QWidget):
 
     submitted = Signal(str, bool)
     dismissed = Signal()
+    open_chat_requested = Signal()
 
     def __init__(
         self,
@@ -94,8 +95,15 @@ class QuickReplyBar(QWidget):
         self._send_btn.clicked.connect(self._on_submit)
         self._send_btn.installEventFilter(self)
 
+        self._chat_btn = QPushButton("Chat", self._container)
+        self._chat_btn.setObjectName("ChatOpenButton")
+        self._chat_btn.setToolTip("Open dedicated chat window")
+        self._chat_btn.clicked.connect(self._on_open_chat)
+        self._chat_btn.installEventFilter(self)
+
         row.addWidget(self._input, 1)
         row.addWidget(self._vision_btn, 0)
+        row.addWidget(self._chat_btn, 0)
         row.addWidget(self._send_btn, 0)
         outer.addWidget(self._container)
 
@@ -172,6 +180,21 @@ class QuickReplyBar(QWidget):
                 color: #EEF1F6;
                 border-color: #5FA5E1;
             }}
+            QPushButton#ChatOpenButton {{
+                background-color: #262A34;
+                color: #CBD3E1;
+                border: 1px solid #353B48;
+                border-radius: 6px;
+                padding: 5px 7px;
+                font-family: "Segoe UI", sans-serif;
+                font-size: 11px;
+                font-weight: 500;
+            }}
+            QPushButton#ChatOpenButton:hover {{
+                background-color: #2F3542;
+                border-color: #5FA5E1;
+                color: #EEF1F6;
+            }}
             QPushButton#PrimaryButton {{
                 background-color: {send_bg};
                 color: #EEF1F6;
@@ -243,6 +266,10 @@ class QuickReplyBar(QWidget):
         self._vision_btn.setChecked(False)
         self.hide()
         self.submitted.emit(text, include_vision)
+
+    def _on_open_chat(self) -> None:
+        self.dismiss()
+        self.open_chat_requested.emit()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Escape:
