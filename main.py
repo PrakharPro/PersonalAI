@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from datetime import datetime, timezone
+import json
 import logging
+import os
 import signal
 import subprocess
 import sys
@@ -23,6 +26,66 @@ from core.state import CompanionState
 from plugins.senses._win32 import enable_per_monitor_dpi_awareness
 
 logger = logging.getLogger("desktop_friend.main")
+
+EXIT_UPGRADE_RESTART = 42
+EXTERNAL_OVERLAY_ENV = "DESKTOP_FRIEND_EXTERNAL_OVERLAY"
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _mark_upgrade_state_verified(upgrade_state_path: Path, *, bound_port: int) -> bool:
+    if not upgrade_state_path.is_file():
+        return False
+    try:
+        raw = json.loads(upgrade_state_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or bool(raw.get("verified", False)):
+            return False
+        raw["verified"] = True
+        raw["verified_at"] = _utc_now_iso()
+        raw["pid"] = os.getpid()
+        raw["bound_port"] = int(bound_port)
+        tmp = upgrade_state_path.with_name(f".{upgrade_state_path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(raw, ensure_ascii=True, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, upgrade_state_path)
+        return True
+    except Exception:
+        logger.warning("Failed marking upgrade_state.json verified", exc_info=True)
+        return False
+
+
+def _ingest_last_rollback_log(rollback_log_path: Path, memory_store: Any) -> bool:
+    if not rollback_log_path.is_file() or memory_store is None:
+        return False
+    try:
+        raw = json.loads(rollback_log_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            rollback_log_path.unlink(missing_ok=True)
+            return False
+        run_id = raw.get("run_id")
+        rollback_sha = str(raw.get("rollback_sha", "") or "")[:12]
+        reason = str(raw.get("reason", "startup failure") or "startup failure")
+        stderr_tail = str(raw.get("stderr_tail", "") or "").strip()
+        summary = f"Auto-rolled back to {rollback_sha or 'previous commit'} ({reason})"
+        if run_id is not None:
+            summary = f"RSI #{run_id}: {summary}"
+        if hasattr(memory_store, "log_activity"):
+            memory_store.log_activity(
+                "rsi_rollback",
+                summary[:240],
+                target_ids=[int(run_id)] if isinstance(run_id, int) and run_id > 0 else None,
+                trigger_source="system",
+            )
+        if isinstance(run_id, int) and run_id > 0 and hasattr(memory_store, "update_rsi_run"):
+            err_detail = f"{reason}: {stderr_tail[-600:]}" if stderr_tail else reason
+            memory_store.update_rsi_run(run_id, status="rolled_back", error=err_detail)
+        rollback_log_path.unlink(missing_ok=True)
+        logger.warning("Recorded RSI rollback in activity log: %s", summary)
+        return True
+    except Exception:
+        logger.warning("Failed ingesting rsi_last_rollback.json", exc_info=True)
+        return False
 
 
 def _load_config(path: Path) -> dict[str, Any]:
@@ -45,11 +108,14 @@ async def run_backend(
     *,
     config_path: Path,
     no_overlay: bool = False,
+    external_overlay: bool = False,
     debug_events: bool = False,
     log_level_override: str | None = None,
 ) -> int:
     if sys.platform == "win32":
         enable_per_monitor_dpi_awareness()
+
+    eff_external_overlay = bool(external_overlay or os.environ.get(EXTERNAL_OVERLAY_ENV) == "1")
 
     cfg = _load_config(config_path)
     app_cfg = cfg.get("app", {})
@@ -61,12 +127,15 @@ async def run_backend(
     brain_cfg = cfg.get("brain", {})
     agent_cfg = cfg.get("agent", {})
     worker_cfg = cfg.get("worker", {})
+    rsi_cfg_raw = cfg.get("rsi", {})
     vision_cfg = cfg.get("vision", {})
 
     level_name = log_level_override or str(app_cfg.get("log_level", "INFO"))
     _configure_logging(level_name)
 
     stop_event = asyncio.Event()
+    exit_code_box = [0]
+    upgrade_restart_requested = [False]
     bus = EventBus()
     loop = asyncio.get_running_loop()
     bus.bind_loop(loop)
@@ -87,11 +156,23 @@ async def run_backend(
         logger.info("Shutdown requested via bus (%s)", ev.payload)
         stop_event.set()
 
+    def _on_upgrade_restart_requested(ev: Event) -> None:
+        logger.info("Upgrade hot-swap restart requested via bus (%s)", ev.payload)
+        upgrade_restart_requested[0] = True
+        exit_code_box[0] = EXIT_UPGRADE_RESTART
+        stop_event.set()
+
     bus.subscribe(
         "system.quit_requested",
         _on_quit_requested,
         priority=Priority.CRITICAL,
         name="main.quit_requested",
+    )
+    bus.subscribe(
+        "system.upgrade_restart_requested",
+        _on_upgrade_restart_requested,
+        priority=Priority.CRITICAL,
+        name="main.upgrade_restart_requested",
     )
 
     def _signal_handler(_signum: int, _frame: Any) -> None:
@@ -138,11 +219,15 @@ async def run_backend(
         brain = HybridBrain(brain_cfg, agent_config=agent_cfg)
         state.set_privacy_mode(brain.privacy_mode)
 
+    from core.rsi.config import RSIConfig
+    from core.rsi.deployer import RSIDeployer
+    from core.rsi.orchestrator import RSIOrchestrator
     from core.tools.builtins import register_builtin_tools
     from core.tools.dev_runner import register_dev_runner_tools
     from core.tools.dev_tools import register_dev_tools
     from core.tools.mcp_client import MCPClientManager, parse_mcp_servers
     from core.tools.registry import ToolRegistry
+    from core.tools.rsi_tools import register_rsi_tools
     from core.tools.workspace import WorkspaceManager
     from core.worker import BackgroundWorker, register_worker_tools
 
@@ -152,6 +237,7 @@ async def run_backend(
     register_dev_tools(tool_registry)
     register_dev_runner_tools(tool_registry, cfg)
     register_worker_tools(tool_registry)
+    register_rsi_tools(tool_registry)
     mcp_manager = MCPClientManager(
         parse_mcp_servers(cfg),
         cache_path=PROJECT_ROOT / "data" / "mcp_tool_cache.json",
@@ -159,6 +245,25 @@ async def run_backend(
     cached_mcp_count = mcp_manager.load_cached_tools(tool_registry)
     if cached_mcp_count:
         logger.info("Loaded %d cached MCP tool(s) with 0 active subprocesses", cached_mcp_count)
+
+    rsi_config = RSIConfig.from_mapping(rsi_cfg_raw, worker_cfg=worker_cfg)
+    rsi_orchestrator: RSIOrchestrator | None = None
+    rsi_deployer: RSIDeployer | None = None
+    if memory_store is not None:
+        rsi_orchestrator = RSIOrchestrator(
+            repo_root=PROJECT_ROOT,
+            memory=memory_store,
+            brain=brain,
+            bus=bus,
+            state=state,
+            config=rsi_config,
+        )
+        rsi_deployer = RSIDeployer(
+            repo_root=PROJECT_ROOT,
+            memory=memory_store,
+            bus=bus,
+            upgrade_state_path=PROJECT_ROOT / "data" / "upgrade_state.json",
+        )
 
     worker: BackgroundWorker | None = None
     if memory_store is not None:
@@ -170,6 +275,7 @@ async def run_backend(
             state=state,
             workspace_manager=workspace_manager,
             config=worker_cfg,
+            rsi_orchestrator=rsi_orchestrator,
         )
 
     gate.attach_intelligence(brain=brain, memory=memory_store)
@@ -188,12 +294,19 @@ async def run_backend(
         mcp_manager=mcp_manager,
         workspace_manager=workspace_manager,
         worker=worker,
+        rsi_orchestrator=rsi_orchestrator,
+        rsi_deployer=rsi_deployer,
     )
 
     overlay_proc: subprocess.Popen[bytes] | None = None
     try:
         if memory_store is not None:
             await asyncio.to_thread(memory_store.initialize)
+            await asyncio.to_thread(
+                _ingest_last_rollback_log,
+                PROJECT_ROOT / "data" / "rsi_last_rollback.json",
+                memory_store,
+            )
             contract_max_h = max(0.0, float(memory_cfg.get("contract_resume_max_hours", 6.0)))
             snapshot = await asyncio.to_thread(memory_store.load_runtime_state)
             rehydrate_res = state.apply_runtime_snapshot(
@@ -226,15 +339,23 @@ async def run_backend(
                 name="main.worker_privacy_wake",
             )
 
+        avatar_reaction = loader.loaded_plugins.get("reaction.avatar_ws")
+        bound_ws_port = int(ws_cfg.get("port", 8765))
+        if avatar_reaction is not None and avatar_reaction.instance is not None:
+            bp = getattr(avatar_reaction.instance, "bound_port", 0)
+            if bp:
+                bound_ws_port = int(bp)
+
+        await asyncio.to_thread(
+            _mark_upgrade_state_verified,
+            PROJECT_ROOT / "data" / "upgrade_state.json",
+            bound_port=bound_ws_port,
+        )
+
         auto_launch = bool(app_cfg.get("auto_launch_overlay", True))
-        if auto_launch and not no_overlay:
+        if auto_launch and not no_overlay and not eff_external_overlay:
             ws_host = str(ws_cfg.get("host", "127.0.0.1"))
-            ws_port = int(ws_cfg.get("port", 8765))
-            avatar_reaction = loader.loaded_plugins.get("reaction.avatar_ws")
-            if avatar_reaction is not None and avatar_reaction.instance is not None:
-                bound_port = getattr(avatar_reaction.instance, "bound_port", 0)
-                if bound_port:
-                    ws_port = int(bound_port)
+            ws_port = bound_ws_port
 
             cmd = [
                 sys.executable,
@@ -249,10 +370,17 @@ async def run_backend(
 
         await bus.publish(Event(topic="system.started", source="main", priority=Priority.HIGH))
         await stop_event.wait()
-        return 0
+        return int(exit_code_box[0])
     finally:
         signal.signal(signal.SIGINT, previous_sigint)
         signal.signal(signal.SIGTERM, previous_sigterm)
+
+        if upgrade_restart_requested[0] and eff_external_overlay:
+            avatar_reaction_stop = loader.loaded_plugins.get("reaction.avatar_ws")
+            if avatar_reaction_stop is not None and avatar_reaction_stop.instance is not None:
+                suppress_fn = getattr(avatar_reaction_stop.instance, "suppress_shutdown_broadcast", None)
+                if callable(suppress_fn):
+                    suppress_fn(True)
 
         await bus.publish(Event(topic="system.stopping", source="main", priority=Priority.HIGH))
         if worker is not None:
@@ -288,6 +416,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to plugins.toml",
     )
     parser.add_argument("--no-overlay", action="store_true", help="Do not auto-launch ui/overlay.py")
+    parser.add_argument(
+        "--external-overlay",
+        action="store_true",
+        help="Overlay is owned externally by launcher.py (do not spawn or kill it)",
+    )
     parser.add_argument("--debug-events", action="store_true", help="Log all EventBus events")
     parser.add_argument("--log-level", default=None, help="Override log level (e.g. DEBUG, INFO)")
     args = parser.parse_args(argv)
@@ -297,6 +430,7 @@ def main(argv: list[str] | None = None) -> int:
             run_backend(
                 config_path=Path(args.config).resolve(),
                 no_overlay=args.no_overlay,
+                external_overlay=args.external_overlay,
                 debug_events=args.debug_events,
                 log_level_override=args.log_level,
             )

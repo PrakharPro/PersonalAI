@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -53,7 +54,16 @@ def main() -> int:
     with config_path.open("rb") as fh:
         cfg = tomllib.load(fh)
     ws_cfg = cfg.get("ws", {})
-    ws_url = f"ws://{ws_cfg.get('host', '127.0.0.1')}:{int(ws_cfg.get('port', 8765))}"
+    ws_port = int(ws_cfg.get("port", 8765))
+    env_ws_port = str(os.environ.get("DESKTOP_FRIEND_WS_PORT", "") or "").strip()
+    if env_ws_port:
+        try:
+            parsed_port = int(env_ws_port)
+            if 1 <= parsed_port <= 65535:
+                ws_port = parsed_port
+        except ValueError:
+            pass
+    ws_url = f"ws://{ws_cfg.get('host', '127.0.0.1')}:{ws_port}"
 
     cmd = [
         sys.executable,

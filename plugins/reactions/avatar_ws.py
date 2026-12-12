@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 import logging
+import os
 import time
 from collections.abc import Iterable
 from typing import Any, Callable
@@ -54,6 +55,11 @@ class AvatarWsReaction:
         self._bubble_active: bool = False
         self._transition_ms: int = 220
         self._default_bubble_duration_ms: int = 5500
+        self._suppress_shutdown_broadcast: bool = False
+
+    def suppress_shutdown_broadcast(self, suppress: bool = True) -> None:
+        """Skip broadcasting msg_shutdown() during zero-blink upgrade restarts."""
+        self._suppress_shutdown_broadcast = bool(suppress)
 
     @property
     def visible(self) -> bool:
@@ -92,6 +98,14 @@ class AvatarWsReaction:
 
         host = str(ctx.config.get("host", ws_cfg.get("host", "127.0.0.1")))
         port = int(ctx.config.get("port", ws_cfg.get("port", 8765)))
+        env_ws_port = str(os.environ.get("DESKTOP_FRIEND_WS_PORT", "") or "").strip()
+        if env_ws_port:
+            try:
+                parsed_port = int(env_ws_port)
+                if 0 <= parsed_port <= 65535:
+                    port = parsed_port
+            except ValueError:
+                pass
         ping_interval = float(ctx.config.get("ping_interval_s", 30.0))
         ping_timeout = float(ctx.config.get("ping_timeout_s", 10.0))
 
@@ -196,7 +210,7 @@ class AvatarWsReaction:
             unsub()
         self._unsubscribers.clear()
 
-        if self._clients:
+        if self._clients and not self._suppress_shutdown_broadcast:
             await self._broadcast(msg_shutdown())
 
         if self._server is not None:

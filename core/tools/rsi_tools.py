@@ -1,0 +1,348 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any
+
+from core.memory import VALID_RSI_STATUSES
+from core.rsi.config import sanitize_rsi_text
+from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
+
+
+def _parse_run_id(raw: Any) -> int | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 else None
+
+
+async def _handle_rsi_list_runs(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    if ctx.memory is None or not hasattr(ctx.memory, "list_rsi_runs"):
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": "RSI ledger unavailable."}),
+            summary="rsi ledger unavailable",
+        )
+
+    raw_status = args.get("status")
+    status: str | None = None
+    if isinstance(raw_status, str) and raw_status.strip():
+        st = raw_status.strip().lower()
+        if st != "all":
+            if st not in VALID_RSI_STATUSES:
+                return ToolResult(
+                    ok=False,
+                    output=json.dumps({"ok": False, "error": f"Invalid status filter: {st!r}"}),
+                    summary="invalid rsi status",
+                )
+            status = st
+
+    raw_limit = args.get("limit")
+    try:
+        limit = max(1, min(50, int(raw_limit))) if raw_limit is not None and not isinstance(raw_limit, bool) else 15
+    except (TypeError, ValueError):
+        limit = 15
+
+    runs = await asyncio.to_thread(ctx.memory.list_rsi_runs, status=status, limit=limit)
+    compact = [
+        {
+            "id": int(r["id"]),
+            "slug": r["slug"],
+            "title": r["title"],
+            "trigger_source": r["trigger_source"],
+            "status": r["status"],
+            "branch_name": r.get("branch_name"),
+            "created_at": r["created_at"],
+            "updated_at": r["updated_at"],
+            "verification_summary": (r.get("verification") or {}).get("summary", ""),
+            "error": r.get("error"),
+        }
+        for r in runs
+    ]
+    return ToolResult(
+        ok=True,
+        output=json.dumps({"ok": True, "count": len(compact), "runs": compact}, ensure_ascii=True),
+        summary=f"listed {len(compact)} rsi runs",
+    )
+
+
+async def _handle_rsi_inspect_run(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    if ctx.memory is None or not hasattr(ctx.memory, "get_rsi_run"):
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": "RSI ledger unavailable."}),
+            summary="rsi ledger unavailable",
+        )
+    rid = _parse_run_id(args.get("run_id"))
+    if rid is None:
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": "Invalid positive integer run_id."}),
+            summary="invalid run_id",
+        )
+
+    run = await asyncio.to_thread(ctx.memory.get_rsi_run, rid)
+    if run is None:
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": f"RSI run #{rid} not found."}),
+            summary=f"rsi #{rid} missing",
+        )
+
+    transcript_preview = [
+        {
+            "role": str(item.get("role", "")),
+            "phase": str(item.get("phase", "")),
+            "content": sanitize_rsi_text(item.get("content", ""), max_len=500),
+        }
+        for item in (run.get("transcript") or [])[:12]
+        if isinstance(item, dict)
+    ]
+    payload = {
+        "ok": True,
+        "run": {
+            "id": int(run["id"]),
+            "slug": run["slug"],
+            "title": run["title"],
+            "trigger_source": run["trigger_source"],
+            "status": run["status"],
+            "branch_name": run.get("branch_name"),
+            "base_sha": run.get("base_sha"),
+            "agy_conversation_id": run.get("agy_conversation_id"),
+            "proposal": run.get("proposal") or {},
+            "diff_stat": run.get("diff_stat") or "",
+            "verification": run.get("verification") or {},
+            "transcript": transcript_preview,
+            "error": run.get("error"),
+        },
+    }
+    return ToolResult(
+        ok=True,
+        output=json.dumps(payload, ensure_ascii=True),
+        summary=f"inspected rsi #{rid} ({run['status']})",
+    )
+
+
+async def _handle_rsi_start_upgrade(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    orchestrator = getattr(ctx, "rsi_orchestrator", None)
+    if orchestrator is None:
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": "RSI orchestrator is unavailable."}),
+            summary="rsi orchestrator unavailable",
+        )
+    if ctx.trigger_source != "user_chat":
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": "rsi_start_upgrade is only permitted from trusted user chat."}),
+            summary="rsi_start_upgrade denied (untrusted source)",
+            denied=True,
+        )
+
+    raw_goal = args.get("goal")
+    goal = sanitize_rsi_text(raw_goal, max_len=500) if isinstance(raw_goal, str) and raw_goal.strip() else None
+
+    res = await orchestrator.start_background_run(
+        trigger_source="user_request",
+        user_goal=goal,
+    )
+    if not res.get("ok"):
+        return ToolResult(
+            ok=False,
+            output=json.dumps(res, ensure_ascii=True),
+            summary=sanitize_rsi_text(res.get("error", "rsi start rejected"), max_len=120, single_line=True),
+        )
+    return ToolResult(
+        ok=True,
+        output=json.dumps(res, ensure_ascii=True),
+        summary=f"queued isolated rsi run ({res.get('goal', 'self-diagnosis')})",
+    )
+
+
+async def _handle_rsi_merge_run(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    deployer = getattr(ctx, "rsi_deployer", None)
+    if deployer is None:
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": "RSI deployer is unavailable."}),
+            summary="rsi deployer unavailable",
+        )
+    rid = _parse_run_id(args.get("run_id"))
+    if rid is None:
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": "Invalid positive integer run_id."}),
+            summary="invalid run_id",
+        )
+
+    try:
+        res = await deployer.merge_and_activate(rid)
+    except Exception as exc:
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=True),
+            summary=f"merge rsi #{rid} failed",
+        )
+    return ToolResult(
+        ok=True,
+        output=json.dumps(res, ensure_ascii=True),
+        summary=f"merged rsi #{rid}",
+    )
+
+
+async def _handle_rsi_reject_run(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    deployer = getattr(ctx, "rsi_deployer", None)
+    if deployer is None:
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": "RSI deployer is unavailable."}),
+            summary="rsi deployer unavailable",
+        )
+    rid = _parse_run_id(args.get("run_id"))
+    if rid is None:
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": "Invalid positive integer run_id."}),
+            summary="invalid run_id",
+        )
+    raw_reason = args.get("reason")
+    reason = (
+        sanitize_rsi_text(raw_reason, max_len=200, single_line=True)
+        if isinstance(raw_reason, str) and raw_reason.strip()
+        else "Rejected by user"
+    )
+    try:
+        res = await deployer.reject_run(rid, reason=reason)
+    except Exception as exc:
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=True),
+            summary=f"reject rsi #{rid} failed",
+        )
+    return ToolResult(
+        ok=True,
+        output=json.dumps(res, ensure_ascii=True),
+        summary=f"rejected rsi #{rid}",
+    )
+
+
+def register_rsi_tools(registry: ToolRegistry) -> None:
+    """Register Safe Autonomous Self-Improvement (RSI) tools on `registry`."""
+    registry.register(
+        ToolSpec(
+            name="rsi_list_runs",
+            description="List recent autonomous self-improvement (RSI) proposals, builds, and verification scorecards.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "status": {
+                        "type": ["string", "null"],
+                        "enum": [*VALID_RSI_STATUSES, "all", None],
+                        "description": "Optional RSI status filter or null for all.",
+                    },
+                    "limit": {
+                        "type": ["integer", "null"],
+                        "description": "Max rows (1..50).",
+                    },
+                },
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_rsi_list_runs,
+            mutating=False,
+            worker_allowed=True,
+            source="rsi",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="rsi_inspect_run",
+            description="Inspect an RSI upgrade run's proposal, DeepSeek-agy plan summary, diff stat, and verification details.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "run_id": {
+                        "type": "integer",
+                        "description": "Numeric RSI run ID.",
+                    },
+                },
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_rsi_inspect_run,
+            mutating=False,
+            worker_allowed=True,
+            source="rsi",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="rsi_start_upgrade",
+            description=(
+                "Queue an asynchronous RSI upgrade run inside an isolated git worktree (never modifies main "
+                "without explicit merge approval). Respects daily budget and cooldown caps."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "goal": {
+                        "type": ["string", "null"],
+                        "description": "Optional user-requested upgrade goal, or null to run self-diagnosis.",
+                    },
+                },
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_rsi_start_upgrade,
+            mutating=True,
+            worker_allowed=False,
+            source="rsi",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="rsi_merge_run",
+            description=(
+                "Merge a verified ready_to_merge RSI worktree branch into main and trigger a zero-blink "
+                "backend hot-swap restart. Strictly requires explicit user approval."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "run_id": {
+                        "type": "integer",
+                        "description": "Numeric RSI run ID in ready_to_merge status.",
+                    },
+                },
+            },
+            tier=ToolTier.APPROVAL_REQUIRED,
+            handler=_handle_rsi_merge_run,
+            mutating=True,
+            worker_allowed=False,
+            source="rsi",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="rsi_reject_run",
+            description="Reject an RSI upgrade candidate and cleanly remove its isolated worktree and temporary branch.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "run_id": {
+                        "type": "integer",
+                        "description": "Numeric RSI run ID to discard.",
+                    },
+                    "reason": {
+                        "type": ["string", "null"],
+                        "description": "Optional short rejection reason.",
+                    },
+                },
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_rsi_reject_run,
+            mutating=True,
+            worker_allowed=False,
+            source="rsi",
+        )
+    )

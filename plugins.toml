@@ -211,6 +211,20 @@ max_tool_steps = 4
 outage_backoff_s = 300.0
 offpeak_holidays = []
 
+[rsi]
+enabled = true
+auto_diagnose_offpeak = false
+max_rsi_runs_per_day = 2
+max_auto_rsi_runs_per_day = 1
+max_user_rsi_runs_per_day = 1
+max_plan_turns = 2
+max_repair_turns = 1
+agy_binary = 'C:\Users\hp\AppData\Local\agy\bin\agy.exe'
+agy_model = ""
+agy_turn_timeout_s = 420
+cooldown_minutes = 180
+analyzer_reasoning_effort = "medium"
+
 [mcp]
 servers = []
 # Example [[mcp.servers]] entry:

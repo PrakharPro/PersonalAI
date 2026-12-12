@@ -53,6 +53,8 @@ class PluginContext:
     mcp_manager: Any = None
     workspace_manager: Any = None
     worker: Any = None
+    rsi_orchestrator: Any = None
+    rsi_deployer: Any = None
 
 
 @dataclass(slots=True)
@@ -156,6 +158,8 @@ class PluginLoader:
         mcp_manager: Any = None,
         workspace_manager: Any = None,
         worker: Any = None,
+        rsi_orchestrator: Any = None,
+        rsi_deployer: Any = None,
     ) -> None:
         self.bus = bus
         self.config_path = Path(config_path)
@@ -170,6 +174,8 @@ class PluginLoader:
         self.mcp_manager = mcp_manager
         self.workspace_manager = workspace_manager
         self.worker = worker
+        self.rsi_orchestrator = rsi_orchestrator
+        self.rsi_deployer = rsi_deployer
         self.global_config: dict[str, Any] = self._load_config()
         self.loaded_plugins: dict[str, _LoadedPlugin] = {}
         self.start_order: list[str] = []
@@ -259,6 +265,8 @@ class PluginLoader:
             mcp_manager=self.mcp_manager,
             workspace_manager=self.workspace_manager,
             worker=self.worker,
+            rsi_orchestrator=self.rsi_orchestrator,
+            rsi_deployer=self.rsi_deployer,
         )
         entry = _LoadedPlugin(spec=spec)
 

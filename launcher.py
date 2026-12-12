@@ -1,0 +1,480 @@
+from __future__ import annotations
+
+import argparse
+from collections import deque
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+from typing import Any
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+
+EXIT_UPGRADE_RESTART = 42
+DEFAULT_VERIFY_TIMEOUT_S = 20.0
+EXTERNAL_OVERLAY_ENV = "DESKTOP_FRIEND_EXTERNAL_OVERLAY"
+WS_PORT_ENV = "DESKTOP_FRIEND_WS_PORT"
+
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+
+logger = logging.getLogger("desktop_friend.launcher")
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def assert_git_repo_root(expected_root: Path) -> Path:
+    """Confirm `git rev-parse --show-toplevel` resolves strictly to `expected_root`."""
+    expected = Path(expected_root).resolve()
+    proc = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=str(expected),
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"Not a valid git repository at {expected}: {detail}")
+    actual_raw = (proc.stdout or "").strip()
+    if not actual_raw:
+        raise RuntimeError(f"git rev-parse --show-toplevel returned empty output for {expected}")
+    actual = Path(actual_raw).resolve()
+    same = False
+    try:
+        same = os.path.samefile(expected, actual)
+    except OSError:
+        same = os.path.normcase(str(expected)) == os.path.normcase(str(actual))
+    if not same:
+        raise RuntimeError(
+            f"Git repository root mismatch: expected {expected}, got {actual}. "
+            "Refusing destructive git operation."
+        )
+    return actual
+
+
+def write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
+    """Atomically write JSON to `path` via temp sibling + os.replace."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    encoded = json.dumps(dict(payload), ensure_ascii=True, indent=2, sort_keys=True) + "\n"
+    tmp_path.write_text(encoded, encoding="utf-8")
+    os.replace(tmp_path, target)
+
+
+def read_json_dict(path: Path) -> dict[str, Any] | None:
+    target = Path(path)
+    if not target.is_file():
+        return None
+    try:
+        loaded = json.loads(target.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return dict(loaded) if isinstance(loaded, Mapping) else None
+
+
+def _load_toml(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    with path.open("rb") as fh:
+        data = tomllib.load(fh)
+    return dict(data) if isinstance(data, Mapping) else {}
+
+
+def _resolve_ws_endpoint(cfg: Mapping[str, Any], env: Mapping[str, str] | None = None) -> tuple[str, int]:
+    ws_cfg = cfg.get("ws", {}) if isinstance(cfg.get("ws"), Mapping) else {}
+    host = str(ws_cfg.get("host", "127.0.0.1") or "127.0.0.1").strip()
+    port = int(ws_cfg.get("port", 8765))
+    env_map = os.environ if env is None else env
+    raw_port = str(env_map.get(WS_PORT_ENV, "") or "").strip()
+    if raw_port:
+        try:
+            parsed = int(raw_port)
+            if 0 <= parsed <= 65535:
+                port = parsed
+        except ValueError:
+            pass
+    return host, port
+
+
+def _terminate_proc(proc: subprocess.Popen[Any] | None, *, wait_s: float = 2.0) -> None:
+    if proc is None:
+        return
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=wait_s)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        proc.kill()
+        proc.wait(timeout=1.5)
+    except Exception:
+        pass
+
+
+class _StderrTailCollector:
+    """Drain child stderr on a tiny daemon thread so pipes never fill and we keep a bounded tail."""
+
+    def __init__(self, stream: Any, *, max_lines: int = 80, mirror: bool = True) -> None:
+        self._stream = stream
+        self._mirror = mirror
+        self._lines: deque[str] = deque(maxlen=max(1, int(max_lines)))
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._drain, name="launcher-stderr-drain", daemon=True)
+        self._thread.start()
+
+    def _drain(self) -> None:
+        try:
+            for raw in iter(self._stream.readline, b""):
+                if not raw:
+                    break
+                text = raw.decode("utf-8", errors="replace")
+                with self._lock:
+                    self._lines.append(text.rstrip("\r\n"))
+                if self._mirror:
+                    try:
+                        sys.stderr.write(text)
+                        sys.stderr.flush()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        finally:
+            try:
+                self._stream.close()
+            except Exception:
+                pass
+
+    def join(self, timeout: float = 1.0) -> None:
+        if self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+
+    def tail(self, max_chars: int = 2000) -> str:
+        with self._lock:
+            joined = "\n".join(self._lines)
+        if len(joined) > max_chars:
+            return joined[-max_chars:]
+        return joined
+
+
+class UpgradeSupervisor:
+    """Stdlib-only watchdog supervisor enabling zero-blink backend hot-swaps and rollback."""
+
+    def __init__(
+        self,
+        *,
+        repo_root: Path = PROJECT_ROOT,
+        config_path: Path | None = None,
+        python_executable: str | None = None,
+        main_script: Path | None = None,
+        overlay_script: Path | None = None,
+        upgrade_state_path: Path | None = None,
+        rollback_log_path: Path | None = None,
+        verify_timeout_s: float = DEFAULT_VERIFY_TIMEOUT_S,
+        no_overlay: bool = False,
+        extra_main_args: Sequence[str] = (),
+        extra_env: Mapping[str, str] | None = None,
+        mirror_stderr: bool = True,
+    ) -> None:
+        self.repo_root = Path(repo_root).resolve()
+        self.config_path = (
+            Path(config_path).resolve()
+            if config_path is not None
+            else (self.repo_root / "plugins.toml")
+        )
+        self.python_executable = str(python_executable or sys.executable)
+        self.main_script = (
+            Path(main_script).resolve()
+            if main_script is not None
+            else (self.repo_root / "main.py")
+        )
+        self.overlay_script = (
+            Path(overlay_script).resolve()
+            if overlay_script is not None
+            else (self.repo_root / "ui" / "overlay.py")
+        )
+        self.upgrade_state_path = (
+            Path(upgrade_state_path).resolve()
+            if upgrade_state_path is not None
+            else (self.repo_root / "data" / "upgrade_state.json")
+        )
+        self.rollback_log_path = (
+            Path(rollback_log_path).resolve()
+            if rollback_log_path is not None
+            else (self.repo_root / "data" / "rsi_last_rollback.json")
+        )
+        self.verify_timeout_s = max(0.5, float(verify_timeout_s))
+        self.no_overlay = bool(no_overlay)
+        self.extra_main_args = tuple(str(a) for a in extra_main_args)
+        self.extra_env = dict(extra_env or {})
+        self.mirror_stderr = bool(mirror_stderr)
+
+        self._stop_requested = False
+        self._overlay_proc: subprocess.Popen[Any] | None = None
+        self._backend_proc: subprocess.Popen[Any] | None = None
+        self.rollback_count = 0
+        self.restart_count = 0
+
+    def _build_child_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        env.update(self.extra_env)
+        env[EXTERNAL_OVERLAY_ENV] = "1"
+        return env
+
+    def _start_overlay_if_needed(self, cfg: Mapping[str, Any], env: Mapping[str, str]) -> None:
+        if self.no_overlay:
+            return
+        app_cfg = cfg.get("app", {}) if isinstance(cfg.get("app"), Mapping) else {}
+        if not bool(app_cfg.get("auto_launch_overlay", True)):
+            return
+        if not self.overlay_script.is_file():
+            logger.warning("Overlay script not found at %s; skipping overlay launch", self.overlay_script)
+            return
+        ws_host, ws_port = _resolve_ws_endpoint(cfg, env)
+        cmd = [
+            self.python_executable,
+            str(self.overlay_script),
+            "--ws-url",
+            f"ws://{ws_host}:{ws_port}",
+            "--config",
+            str(self.config_path),
+        ]
+        self._overlay_proc = subprocess.Popen(cmd, cwd=str(self.repo_root), env=dict(env))
+        logger.info("Supervisor launched overlay process (pid=%d)", self._overlay_proc.pid)
+
+    def _has_pending_unverified_upgrade(self) -> dict[str, Any] | None:
+        state = read_json_dict(self.upgrade_state_path)
+        if state is None:
+            return None
+        if bool(state.get("verified", False)):
+            return None
+        return state
+
+    def _clear_upgrade_state(self) -> None:
+        try:
+            self.upgrade_state_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _perform_rollback(
+        self,
+        upgrade_state: Mapping[str, Any],
+        *,
+        reason: str,
+        stderr_tail: str,
+    ) -> bool:
+        rollback_sha = str(upgrade_state.get("rollback_sha", "") or "").strip()
+        if not _GIT_SHA_RE.fullmatch(rollback_sha):
+            logger.error("Invalid rollback_sha %r in %s; cannot run git reset", rollback_sha, self.upgrade_state_path)
+            self._clear_upgrade_state()
+            return False
+
+        assert_git_repo_root(self.repo_root)
+        proc = subprocess.run(
+            ["git", "reset", "--hard", rollback_sha],
+            cwd=str(self.repo_root),
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()
+            logger.error("Rollback git reset --hard %s failed: %s", rollback_sha, err)
+            return False
+
+        self._clear_upgrade_state()
+        record = {
+            "event": "rsi_rollback",
+            "run_id": upgrade_state.get("run_id"),
+            "rollback_sha": rollback_sha,
+            "target_branch": str(upgrade_state.get("target_branch", "") or ""),
+            "started_at": str(upgrade_state.get("started_at", "") or ""),
+            "rolled_back_at": _utc_now_iso(),
+            "reason": str(reason),
+            "stderr_tail": str(stderr_tail or "")[-2000:],
+        }
+        write_json_atomic(self.rollback_log_path, record)
+        self.rollback_count += 1
+        logger.warning(
+            "Rolled back repository to %s after failed upgrade (%s)",
+            rollback_sha[:12],
+            reason,
+        )
+        return True
+
+    def _spawn_backend(self, env: Mapping[str, str]) -> tuple[subprocess.Popen[bytes], _StderrTailCollector]:
+        cmd = [
+            self.python_executable,
+            str(self.main_script),
+            "--config",
+            str(self.config_path),
+            "--external-overlay",
+            *self.extra_main_args,
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(self.repo_root),
+            env=dict(env),
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stderr is not None
+        collector = _StderrTailCollector(proc.stderr, mirror=self.mirror_stderr)
+        self._backend_proc = proc
+        return proc, collector
+
+    def run(self) -> int:
+        cfg = _load_toml(self.config_path)
+        env = self._build_child_env()
+        self._start_overlay_if_needed(cfg, env)
+
+        def _handle_signal(_signum: int, _frame: Any) -> None:
+            self._stop_requested = True
+            proc = self._backend_proc
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        is_main_thread = threading.current_thread() is threading.main_thread()
+        if is_main_thread:
+            signal.signal(signal.SIGINT, _handle_signal)
+            signal.signal(signal.SIGTERM, _handle_signal)
+
+        consecutive_rollbacks = 0
+        try:
+            while not self._stop_requested:
+                pending_upgrade = self._has_pending_unverified_upgrade()
+                proc, stderr_collector = self._spawn_backend(env)
+
+                timed_out_unverified = False
+                if pending_upgrade is not None:
+                    deadline = time.monotonic() + self.verify_timeout_s
+                    while proc.poll() is None and not self._stop_requested:
+                        cur_state = read_json_dict(self.upgrade_state_path)
+                        if cur_state is None or bool(cur_state.get("verified", False)):
+                            pending_upgrade = None
+                            consecutive_rollbacks = 0
+                            break
+                        if time.monotonic() >= deadline:
+                            timed_out_unverified = True
+                            break
+                        time.sleep(0.15)
+
+                    if timed_out_unverified and proc.poll() is None:
+                        _terminate_proc(proc, wait_s=2.0)
+
+                rc = proc.wait()
+                stderr_collector.join(timeout=1.0)
+                stderr_tail = stderr_collector.tail()
+                self._backend_proc = None
+
+                if self._stop_requested:
+                    return 0
+
+                if rc == EXIT_UPGRADE_RESTART:
+                    self.restart_count += 1
+                    logger.info(
+                        "Backend exited with code %d (upgrade restart); hot-swapping with overlay intact",
+                        EXIT_UPGRADE_RESTART,
+                    )
+                    continue
+
+                if pending_upgrade is not None:
+                    cur_state = read_json_dict(self.upgrade_state_path)
+                    still_unverified = cur_state is not None and not bool(cur_state.get("verified", False))
+                    if timed_out_unverified or (still_unverified and rc != 0):
+                        if consecutive_rollbacks >= 1:
+                            logger.error("Rollback boot also failed (rc=%d); aborting supervisor", rc)
+                            self._clear_upgrade_state()
+                            return rc if rc != 0 else 1
+                        reason = (
+                            f"New backend did not verify startup within {self.verify_timeout_s:.1f}s"
+                            if timed_out_unverified
+                            else f"New backend exited with code {rc} before startup verification"
+                        )
+                        if self._perform_rollback(
+                            cur_state or pending_upgrade,
+                            reason=reason,
+                            stderr_tail=stderr_tail,
+                        ):
+                            consecutive_rollbacks += 1
+                            continue
+                        return rc if rc != 0 else 1
+
+                return int(rc)
+            return 0
+        finally:
+            if is_main_thread:
+                signal.signal(signal.SIGINT, prev_sigint)
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            _terminate_proc(self._backend_proc, wait_s=2.0)
+            self._backend_proc = None
+            _terminate_proc(self._overlay_proc, wait_s=2.0)
+            self._overlay_proc = None
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Desktop Friend Zero-Blink Upgrade Supervisor")
+    parser.add_argument(
+        "--config",
+        default=str(PROJECT_ROOT / "plugins.toml"),
+        help="Path to plugins.toml",
+    )
+    parser.add_argument("--no-overlay", action="store_true", help="Do not launch ui/overlay.py")
+    parser.add_argument("--debug-events", action="store_true", help="Forward --debug-events to main.py")
+    parser.add_argument("--log-level", default=None, help="Forward --log-level to main.py")
+    parser.add_argument(
+        "--verify-timeout",
+        type=float,
+        default=DEFAULT_VERIFY_TIMEOUT_S,
+        help="Seconds to wait for upgraded main.py to mark upgrade_state.json verified=true",
+    )
+    args = parser.parse_args(argv)
+
+    level = getattr(logging, str(args.log_level or "INFO").upper(), logging.INFO)
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+    extra_args: list[str] = []
+    if args.debug_events:
+        extra_args.append("--debug-events")
+    if args.log_level:
+        extra_args.extend(["--log-level", str(args.log_level)])
+
+    supervisor = UpgradeSupervisor(
+        repo_root=PROJECT_ROOT,
+        config_path=Path(args.config).resolve(),
+        verify_timeout_s=args.verify_timeout,
+        no_overlay=args.no_overlay,
+        extra_main_args=extra_args,
+    )
+    return supervisor.run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

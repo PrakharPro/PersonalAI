@@ -18,4 +18,6 @@ data/raw_sprites/
 data/sprite_qc_sheet.png
 data/eval_reports/
 data/mcp_tool_cache.json
+data/upgrade_state.json
+data/rsi_last_rollback.json
 

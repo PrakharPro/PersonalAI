@@ -44,6 +44,7 @@ from core.memory import (
     ACTIVITY_ACTION_TYPES,
     MEMORY_CATEGORIES,
     VALID_JOB_STATUSES,
+    VALID_RSI_STATUSES,
     MemoryRecord,
     MemoryStore,
     ProvenanceError,
@@ -76,6 +77,18 @@ _PROVENANCE_COLORS: dict[str, tuple[str, str]] = {
 
 ACTIVITY_LOG_TAB_KEY = "__activity_log__"
 BACKGROUND_JOBS_TAB_KEY = "__background_jobs__"
+RSI_RUNS_TAB_KEY = "__rsi_runs__"
+_RSI_STATUS_COLORS: dict[str, tuple[str, str]] = {
+    "diagnosing": ("#5FA5E1", "#1A2B3D"),
+    "planning": ("#6BC6D6", "#183036"),
+    "building": ("#D7A85A", "#362B1A"),
+    "verifying": ("#A495EE", "#26213F"),
+    "ready_to_merge": ("#69C391", "#1B3326"),
+    "merged": ("#6CD4B5", "#19332D"),
+    "rejected": ("#A9B4C4", "#252932"),
+    "failed": ("#D76E5F", "#3B1E1B"),
+    "rolled_back": ("#E08A79", "#3B1E1B"),
+}
 _JOB_STATUS_COLORS: dict[str, tuple[str, str]] = {
     "queued": ("#5FA5E1", "#1A2B3D"),
     "running": ("#D7A85A", "#362B1A"),
@@ -105,6 +118,12 @@ _ACTION_TYPE_COLORS: dict[str, tuple[str, str]] = {
     "tool_call": ("#6BC6D6", "#183036"),
     "tool_denied": ("#E08A79", "#3B1E1B"),
     "background_job_completed": ("#69C391", "#1B3326"),
+    "rsi_proposed": ("#5FA5E1", "#1A2B3D"),
+    "rsi_ready_to_merge": ("#69C391", "#1B3326"),
+    "rsi_build_failed": ("#D76E5F", "#3B1E1B"),
+    "rsi_merged": ("#6CD4B5", "#19332D"),
+    "rsi_rejected": ("#A9B4C4", "#252932"),
+    "rsi_rollback": ("#E08A79", "#3B1E1B"),
 }
 
 _DARK_SLATE_STYLESHEET = """
@@ -352,6 +371,7 @@ class MemoryViewerWindow(QMainWindow):
         self._row_records: list[MemoryRecord] = []
         self._activity_rows: list[dict[str, Any]] = []
         self._job_rows: list[dict[str, Any]] = []
+        self._rsi_rows: list[dict[str, Any]] = []
 
         self.setWindowTitle("Desktop Friend — Memory Viewer")
         self.resize(920, 600)
@@ -394,6 +414,8 @@ class MemoryViewerWindow(QMainWindow):
         self.category_tabs.setTabData(act_idx, ACTIVITY_LOG_TAB_KEY)
         jobs_idx = self.category_tabs.addTab("Background Jobs")
         self.category_tabs.setTabData(jobs_idx, BACKGROUND_JOBS_TAB_KEY)
+        rsi_idx = self.category_tabs.addTab("RSI Upgrades")
+        self.category_tabs.setTabData(rsi_idx, RSI_RUNS_TAB_KEY)
         self.category_tabs.currentChanged.connect(self._on_tab_changed)
         root.addWidget(self.category_tabs)
 
@@ -610,6 +632,58 @@ class MemoryViewerWindow(QMainWindow):
 
         self._view_stack.addWidget(self._jobs_page)
 
+        # Page 3: RSI Upgrades View (detached transcripts, diff stats & verification scorecards)
+        self._rsi_page = QWidget(self._view_stack)
+        rsi_layout = QVBoxLayout(self._rsi_page)
+        rsi_layout.setContentsMargins(0, 0, 0, 0)
+        rsi_layout.setSpacing(10)
+
+        rsi_filter_row = QHBoxLayout()
+        rsi_filter_row.setSpacing(8)
+        rsi_filter_row.addWidget(QLabel("Status:", self._rsi_page))
+        self.rsi_status_combo = QComboBox(self._rsi_page)
+        self.rsi_status_combo.addItem("All Statuses", None)
+        for st in VALID_RSI_STATUSES:
+            self.rsi_status_combo.addItem(st, st)
+        self.rsi_status_combo.currentIndexChanged.connect(lambda _idx: self.refresh_rsi_runs())
+        rsi_filter_row.addWidget(self.rsi_status_combo)
+        rsi_filter_row.addStretch(1)
+        self.rsi_count_label = QLabel("0 runs", self._rsi_page)
+        self.rsi_count_label.setObjectName("CountLabel")
+        rsi_filter_row.addWidget(self.rsi_count_label)
+        rsi_layout.addLayout(rsi_filter_row)
+
+        self.rsi_table = QTableWidget(0, 6, self._rsi_page)
+        self.rsi_table.setHorizontalHeaderLabels(
+            ["ID", "Slug", "Title", "Trigger", "Status", "Verification"]
+        )
+        self.rsi_table.setAlternatingRowColors(True)
+        self.rsi_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.rsi_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.rsi_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.rsi_table.verticalHeader().setVisible(False)
+        self.rsi_table.setWordWrap(True)
+
+        rsi_header = self.rsi_table.horizontalHeader()
+        rsi_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        rsi_header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        rsi_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        rsi_header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        rsi_header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        rsi_header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        self.rsi_table.itemSelectionChanged.connect(self._on_rsi_selection_changed)
+        rsi_layout.addWidget(self.rsi_table, 2)
+
+        self.rsi_detail_view = QPlainTextEdit(self._rsi_page)
+        self.rsi_detail_view.setReadOnly(True)
+        self.rsi_detail_view.setPlaceholderText(
+            "Select an RSI upgrade run to inspect its proposal, DeepSeek <-> agy transcript, diff stat, and verification scorecard..."
+        )
+        self.rsi_detail_view.setMinimumHeight(140)
+        rsi_layout.addWidget(self.rsi_detail_view, 2)
+
+        self._view_stack.addWidget(self._rsi_page)
+
         self.refresh()
 
     # ------------------------------------------------------------------
@@ -626,6 +700,12 @@ class MemoryViewerWindow(QMainWindow):
         if idx < 0:
             return False
         return self.category_tabs.tabData(idx) == BACKGROUND_JOBS_TAB_KEY
+
+    def is_rsi_view(self) -> bool:
+        idx = self.category_tabs.currentIndex()
+        if idx < 0:
+            return False
+        return self.category_tabs.tabData(idx) == RSI_RUNS_TAB_KEY
 
     def show_activity_log(self) -> None:
         for idx in range(self.category_tabs.count()):
@@ -645,12 +725,21 @@ class MemoryViewerWindow(QMainWindow):
                     self.refresh()
                 return
 
+    def show_rsi_upgrades(self) -> None:
+        for idx in range(self.category_tabs.count()):
+            if self.category_tabs.tabData(idx) == RSI_RUNS_TAB_KEY:
+                if self.category_tabs.currentIndex() != idx:
+                    self.category_tabs.setCurrentIndex(idx)
+                else:
+                    self.refresh()
+                return
+
     def selected_category(self) -> str | None:
         idx = self.category_tabs.currentIndex()
         if idx < 0:
             return None
         data = self.category_tabs.tabData(idx)
-        if data is None or data in (ACTIVITY_LOG_TAB_KEY, BACKGROUND_JOBS_TAB_KEY):
+        if data is None or data in (ACTIVITY_LOG_TAB_KEY, BACKGROUND_JOBS_TAB_KEY, RSI_RUNS_TAB_KEY):
             return None
         return str(data)
 
@@ -658,7 +747,7 @@ class MemoryViewerWindow(QMainWindow):
         target = category.strip().lower() if isinstance(category, str) else None
         for idx in range(self.category_tabs.count()):
             tab_data = self.category_tabs.tabData(idx)
-            if tab_data in (ACTIVITY_LOG_TAB_KEY, BACKGROUND_JOBS_TAB_KEY):
+            if tab_data in (ACTIVITY_LOG_TAB_KEY, BACKGROUND_JOBS_TAB_KEY, RSI_RUNS_TAB_KEY):
                 continue
             if tab_data == target:
                 if self.category_tabs.currentIndex() != idx:
@@ -708,7 +797,9 @@ class MemoryViewerWindow(QMainWindow):
     # Refresh & Table Rendering
     # ------------------------------------------------------------------
     def refresh(self) -> list[MemoryRecord]:
-        if self.is_jobs_view():
+        if self.is_rsi_view():
+            self._view_stack.setCurrentIndex(3)
+        elif self.is_jobs_view():
             self._view_stack.setCurrentIndex(2)
         elif self.is_activity_log_view():
             self._view_stack.setCurrentIndex(1)
@@ -747,7 +838,119 @@ class MemoryViewerWindow(QMainWindow):
         self._update_action_buttons()
         self.refresh_activity_log()
         self.refresh_jobs()
+        self.refresh_rsi_runs()
         return list(records)
+
+    def displayed_rsi_runs(self) -> list[dict[str, Any]]:
+        return list(self._rsi_rows)
+
+    def selected_rsi_run(self) -> dict[str, Any] | None:
+        row = self.rsi_table.currentRow()
+        if 0 <= row < len(self._rsi_rows):
+            return self._rsi_rows[row]
+        return None
+
+    def select_rsi_run_by_id(self, run_id: int) -> bool:
+        for row, run in enumerate(self._rsi_rows):
+            if int(run["id"]) == int(run_id):
+                self.rsi_table.selectRow(row)
+                self._on_rsi_selection_changed()
+                return True
+        return False
+
+    def refresh_rsi_runs(self) -> list[dict[str, Any]]:
+        if not hasattr(self._store, "list_rsi_runs"):
+            return []
+        prev_id = int(self.selected_rsi_run()["id"]) if self.selected_rsi_run() is not None else None
+        status_filter = self.rsi_status_combo.currentData()
+        runs = self._store.list_rsi_runs(
+            status=str(status_filter) if status_filter else None,
+            limit=100,
+        )
+        self._populate_rsi_table(runs)
+        if prev_id is not None:
+            self.select_rsi_run_by_id(prev_id)
+        self._on_rsi_selection_changed()
+        return list(runs)
+
+    def _populate_rsi_table(self, runs: list[dict[str, Any]]) -> None:
+        self._rsi_rows = list(runs)
+        self.rsi_table.setRowCount(len(runs))
+        for row, run in enumerate(runs):
+            id_item = QTableWidgetItem(f"#{int(run['id'])}")
+            id_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            slug_item = QTableWidgetItem(str(run.get("slug", "")))
+            title_item = QTableWidgetItem(str(run.get("title", "")))
+            title_item.setToolTip(str(run.get("title", "")))
+
+            trig_item = QTableWidgetItem(str(run.get("trigger_source", "")))
+            trig_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            st = str(run.get("status", ""))
+            st_item = QTableWidgetItem(st)
+            st_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            fg_hex, bg_hex = _RSI_STATUS_COLORS.get(st, ("#CBD3E1", "#252932"))
+            st_item.setForeground(QColor(fg_hex))
+            st_item.setBackground(QColor(bg_hex))
+
+            ver = run.get("verification") or {}
+            ver_summary = str(ver.get("summary") or ("error" if run.get("error") else "—"))
+            ver_item = QTableWidgetItem(ver_summary)
+            ver_item.setToolTip(ver_summary)
+
+            for col, item in enumerate((id_item, slug_item, title_item, trig_item, st_item, ver_item)):
+                self.rsi_table.setItem(row, col, item)
+        self.rsi_table.resizeRowsToContents()
+        count = len(runs)
+        self.rsi_count_label.setText(f"{count} {'run' if count == 1 else 'runs'}")
+
+    def _on_rsi_selection_changed(self) -> None:
+        run = self.selected_rsi_run()
+        if run is None:
+            self.rsi_detail_view.setPlainText("")
+            return
+
+        proposal = run.get("proposal") or {}
+        verification = run.get("verification") or {}
+        transcript = run.get("transcript") or []
+
+        lines = [
+            f"RSI #{run['id']} — {run.get('title', '')} ({run.get('slug', '')})",
+            f"Status: {run.get('status', '')} | Trigger: {run.get('trigger_source', '')} | Branch: {run.get('branch_name') or '—'}",
+            f"Created: {_format_iso_timestamp(run.get('created_at', ''))} | Updated: {_format_iso_timestamp(run.get('updated_at', ''))}",
+            f"agy conversation_id: {run.get('agy_conversation_id') or '—'} | Base SHA: {(run.get('base_sha') or '—')[:12]}",
+            "",
+            "=== Proposal ===",
+            f"Problem: {proposal.get('problem_statement', '—')}",
+            f"User Value: {proposal.get('user_value', '—')}",
+            f"Architecture: {proposal.get('proposed_architecture', '—')}",
+            f"Files in Scope: {', '.join(proposal.get('files_in_scope') or []) or '—'}",
+            f"Touches Overlay: {bool(proposal.get('touches_overlay', False))}",
+            "",
+            "=== Verification Scorecard ===",
+            f"Summary: {verification.get('summary', 'not verified')}",
+            (
+                f"safety_diff_ok={verification.get('safety_diff_ok')} | "
+                f"pytest_ok={verification.get('pytest_ok')} | "
+                f"evals_ok={verification.get('evals_ok')} | "
+                f"resources_ok={verification.get('resources_ok')}"
+            ),
+        ]
+        if run.get("diff_stat"):
+            lines.extend(["", "=== Diff Stat ===", str(run["diff_stat"])])
+        if run.get("error"):
+            lines.extend(["", "=== Error ===", str(run["error"])])
+        if transcript:
+            lines.extend(["", "=== DeepSeek <-> agy Transcript ==="])
+            for idx, entry in enumerate(transcript, start=1):
+                if not isinstance(entry, dict):
+                    continue
+                role = str(entry.get("role", "?"))
+                phase = str(entry.get("phase", ""))
+                content = str(entry.get("content", "")).strip()
+                lines.append(f"[{idx}] {role} ({phase}):\n{content}\n")
+        self.rsi_detail_view.setPlainText("\n".join(lines))
 
     def displayed_jobs(self) -> list[dict[str, Any]]:
         return list(self._job_rows)

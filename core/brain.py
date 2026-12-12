@@ -1625,6 +1625,44 @@ class HybridBrain:
         )
         return content, p_tok, c_tok, hit_tok
 
+    async def call_deepseek_json(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        reasoning_effort: str = "none",
+        max_tokens: int = 1200,
+        timeout_s: float = 45.0,
+    ) -> dict[str, Any]:
+        """Dedicated DeepSeek-only JSON call (tool_choice='none', strictly zero Ollama fallback)."""
+        if self._privacy_mode:
+            raise RuntimeError("Privacy mode is active; DeepSeek calls are paused (Ollama forbidden).")
+        api_key = self._resolve_api_key()
+        if not api_key:
+            raise RuntimeError("DeepSeek API key unavailable (Ollama forbidden).")
+        eff = str(reasoning_effort or "none").strip().lower()
+        if eff not in ("none", "low", "medium", "high"):
+            eff = "none"
+        raw_text, _tool_calls, _reasoning, p_tok, c_tok, hit_tok = await self._call_deepseek_full(
+            messages,
+            mode="tutor" if eff != "none" else "banter",
+            api_key=api_key,
+            timeout_override_s=max(1.0, float(timeout_s)),
+            effort_override=eff,
+            max_tokens_override=max(64, int(max_tokens)),
+            tools=None,
+            tool_choice="none",
+        )
+        parsed = _parse_json_object(raw_text)
+        if parsed is None:
+            raise ValueError("DeepSeek did not return a valid JSON object.")
+        return {
+            "data": parsed,
+            "raw_text": raw_text,
+            "prompt_tokens": p_tok,
+            "completion_tokens": c_tok,
+            "cache_hit_tokens": hit_tok,
+        }
+
     def _to_ollama_messages(
         self,
         messages: list[dict[str, Any]],

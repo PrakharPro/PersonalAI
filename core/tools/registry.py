@@ -151,6 +151,8 @@ class ToolContext:
     worker: Any = None
     mcp_manager: Any = None
     registry: Any = None
+    rsi_orchestrator: Any = None
+    rsi_deployer: Any = None
     trigger_source: str = "user_chat"
     allow_screen_peek: bool = True
     peek_denylist: tuple[str, ...] = ()
@@ -271,7 +273,7 @@ class ToolRegistry:
         if ctx.memory is None or not hasattr(ctx.memory, "log_activity"):
             return
         src = ctx.trigger_source if ctx.trigger_source in (
-            "user_chat", "study_copilot", "proactive_rule", "system", "worker"
+            "user_chat", "study_copilot", "proactive_rule", "system", "worker", "rsi"
         ) else "user_chat"
         summary = _safe_summary(f"{name} ({tier.value}) denied: {reason}", max_len=240)
         try:

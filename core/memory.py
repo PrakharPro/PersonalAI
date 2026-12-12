@@ -76,6 +76,12 @@ ACTIVITY_ACTION_TYPES: tuple[str, ...] = (
     "tool_call",
     "tool_denied",
     "background_job_completed",
+    "rsi_proposed",
+    "rsi_ready_to_merge",
+    "rsi_build_failed",
+    "rsi_merged",
+    "rsi_rejected",
+    "rsi_rollback",
 )
 ACTIVITY_TRIGGER_SOURCES: tuple[str, ...] = (
     "user_chat",
@@ -83,7 +89,21 @@ ACTIVITY_TRIGGER_SOURCES: tuple[str, ...] = (
     "proactive_rule",
     "system",
     "worker",
+    "rsi",
 )
+VALID_RSI_TRIGGER_SOURCES: tuple[str, ...] = ("self_diagnosis", "user_request")
+VALID_RSI_STATUSES: tuple[str, ...] = (
+    "diagnosing",
+    "planning",
+    "building",
+    "verifying",
+    "ready_to_merge",
+    "merged",
+    "rejected",
+    "failed",
+    "rolled_back",
+)
+_RSI_UNSET: Any = object()
 DEFAULT_ACTIVITY_LOG_MAX_ROWS: int = 500
 DEFAULT_CHAT_HISTORY_MAX_ROWS: int = 200
 VALID_CHAT_ROLES: tuple[str, ...] = ("user", "assistant", "system")
@@ -864,12 +884,14 @@ class MemoryStore:
                         'tutor_help', 'vision_help', 'quiz_asked',
                         'snark_lock', 'privacy_mode', 'autonomous_quip',
                         'work_state_calibrated',
-                        'tool_call', 'tool_denied', 'background_job_completed'
+                        'tool_call', 'tool_denied', 'background_job_completed',
+                        'rsi_proposed', 'rsi_ready_to_merge', 'rsi_build_failed',
+                        'rsi_merged', 'rsi_rejected', 'rsi_rollback'
                     )),
                     summary        TEXT NOT NULL,
                     target_ids     TEXT NULL,
                     trigger_source TEXT NOT NULL CHECK (trigger_source IN (
-                        'user_chat', 'study_copilot', 'proactive_rule', 'system', 'worker'
+                        'user_chat', 'study_copilot', 'proactive_rule', 'system', 'worker', 'rsi'
                     ))
                 )
                 """,
@@ -974,6 +996,37 @@ class MemoryStore:
                 CREATE INDEX IF NOT EXISTS idx_background_jobs_status_run_after
                     ON background_jobs(status, run_after ASC, id ASC)
                 """,
+                """
+                CREATE TABLE IF NOT EXISTS rsi_runs (
+                    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at          TEXT NOT NULL,
+                    updated_at          TEXT NOT NULL,
+                    slug                TEXT NOT NULL,
+                    title               TEXT NOT NULL,
+                    trigger_source      TEXT NOT NULL CHECK (trigger_source IN ('self_diagnosis', 'user_request')),
+                    status              TEXT NOT NULL CHECK (status IN (
+                        'diagnosing', 'planning', 'building', 'verifying',
+                        'ready_to_merge', 'merged', 'rejected', 'failed', 'rolled_back'
+                    )),
+                    proposal_json       TEXT NOT NULL,
+                    agy_conversation_id TEXT NULL,
+                    transcript_json     TEXT NULL,
+                    worktree_path       TEXT NULL,
+                    branch_name         TEXT NULL,
+                    base_sha            TEXT NULL,
+                    diff_stat           TEXT NULL,
+                    verification_json   TEXT NULL,
+                    error               TEXT NULL
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_rsi_runs_created
+                    ON rsi_runs(created_at DESC, id DESC)
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_rsi_runs_status
+                    ON rsi_runs(status, updated_at DESC)
+                """,
             )
             try:
                 with self._write_tx() as conn:
@@ -1014,7 +1067,10 @@ class MemoryStore:
                         or "tool_call" not in act_sql
                         or "tool_denied" not in act_sql
                         or "background_job_completed" not in act_sql
+                        or "rsi_rollback" not in act_sql
+                        or "rsi_ready_to_merge" not in act_sql
                         or "'worker'" not in act_sql
+                        or "'rsi'" not in act_sql
                     ):
                         conn.execute("DROP TABLE IF EXISTS assistant_activity_log_new")
                         conn.execute(
@@ -1030,12 +1086,14 @@ class MemoryStore:
                                     'tutor_help', 'vision_help', 'quiz_asked',
                                     'snark_lock', 'privacy_mode', 'autonomous_quip',
                                     'work_state_calibrated',
-                                    'tool_call', 'tool_denied', 'background_job_completed'
+                                    'tool_call', 'tool_denied', 'background_job_completed',
+                                    'rsi_proposed', 'rsi_ready_to_merge', 'rsi_build_failed',
+                                    'rsi_merged', 'rsi_rejected', 'rsi_rollback'
                                 )),
                                 summary        TEXT NOT NULL,
                                 target_ids     TEXT NULL,
                                 trigger_source TEXT NOT NULL CHECK (trigger_source IN (
-                                    'user_chat', 'study_copilot', 'proactive_rule', 'system', 'worker'
+                                    'user_chat', 'study_copilot', 'proactive_rule', 'system', 'worker', 'rsi'
                                 ))
                             )
                             """
@@ -2566,3 +2624,316 @@ class MemoryStore:
             if st in counts:
                 counts[st] = int(row["cnt"] or 0)
         return counts
+
+    # ------------------------------------------------------------------
+    # Trusted User Chat Turns & Persistent RSI Runs Ledger
+    # ------------------------------------------------------------------
+
+    def list_trusted_user_chat_turns(
+        self,
+        *,
+        limit: int = 40,
+        days: int | None = 7,
+        now: float | int | datetime | str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return recent trusted chat_turns strictly where role == 'user'."""
+        eff_limit = max(0, int(limit))
+        if eff_limit <= 0:
+            return []
+        clauses = ["role = 'user'"]
+        params: list[Any] = []
+        if days is not None:
+            now_utc = _to_utc_datetime(now, self._clock)
+            cutoff = now_utc - timedelta(days=max(0, int(days)))
+            clauses.append("created_at >= ?")
+            params.append(_format_utc_iso(cutoff))
+        where_sql = " AND ".join(clauses)
+        sql = (
+            f"SELECT id, created_at, role, content FROM chat_turns "
+            f"WHERE {where_sql} ORDER BY created_at DESC, id DESC LIMIT ?"
+        )
+        params.append(eff_limit)
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(sql, params).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "created_at": str(r["created_at"]),
+                "role": str(r["role"]),
+                "content": str(r["content"]),
+            }
+            for r in reversed(rows)
+        ]
+
+    @staticmethod
+    def _row_to_rsi_run_dict(row: sqlite3.Row) -> dict[str, Any]:
+        proposal_raw = str(row["proposal_json"] or "{}")
+        try:
+            proposal = json.loads(proposal_raw)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            proposal = {}
+
+        transcript_raw = row["transcript_json"]
+        transcript: list[dict[str, Any]] = []
+        if transcript_raw:
+            try:
+                loaded_t = json.loads(str(transcript_raw))
+                if isinstance(loaded_t, list):
+                    transcript = loaded_t
+            except (json.JSONDecodeError, TypeError, ValueError):
+                transcript = []
+
+        verification_raw = row["verification_json"]
+        verification: dict[str, Any] = {}
+        if verification_raw:
+            try:
+                loaded_v = json.loads(str(verification_raw))
+                if isinstance(loaded_v, dict):
+                    verification = loaded_v
+            except (json.JSONDecodeError, TypeError, ValueError):
+                verification = {}
+
+        return {
+            "id": int(row["id"]),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+            "slug": str(row["slug"]),
+            "title": str(row["title"]),
+            "trigger_source": str(row["trigger_source"]),
+            "status": str(row["status"]),
+            "proposal_json": proposal_raw,
+            "proposal": proposal if isinstance(proposal, dict) else {},
+            "agy_conversation_id": str(row["agy_conversation_id"]) if row["agy_conversation_id"] is not None else None,
+            "transcript_json": str(transcript_raw) if transcript_raw is not None else None,
+            "transcript": transcript,
+            "worktree_path": str(row["worktree_path"]) if row["worktree_path"] is not None else None,
+            "branch_name": str(row["branch_name"]) if row["branch_name"] is not None else None,
+            "base_sha": str(row["base_sha"]) if row["base_sha"] is not None else None,
+            "diff_stat": str(row["diff_stat"]) if row["diff_stat"] is not None else None,
+            "verification_json": str(verification_raw) if verification_raw is not None else None,
+            "verification": verification,
+            "error": str(row["error"]) if row["error"] is not None else None,
+        }
+
+    def create_rsi_run(
+        self,
+        *,
+        slug: str,
+        title: str,
+        trigger_source: str,
+        proposal: Mapping[str, Any] | str,
+        status: str = "diagnosing",
+        worktree_path: str | None = None,
+        branch_name: str | None = None,
+        base_sha: str | None = None,
+        now: float | int | datetime | str | None = None,
+    ) -> dict[str, Any]:
+        src = str(trigger_source).strip().lower()
+        if src not in VALID_RSI_TRIGGER_SOURCES:
+            raise ValueError(f"Invalid RSI trigger_source: {trigger_source!r}")
+        st = str(status).strip().lower()
+        if st not in VALID_RSI_STATUSES:
+            raise ValueError(f"Invalid RSI status: {status!r}")
+        clean_slug = str(slug or "").strip() or "rsi-upgrade"
+        clean_title = str(title or "").strip() or clean_slug
+        proposal_json = (
+            json.dumps(dict(proposal), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+            if isinstance(proposal, Mapping)
+            else str(proposal or "{}")
+        )
+        now_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO rsi_runs (
+                    created_at, updated_at, slug, title, trigger_source, status,
+                    proposal_json, worktree_path, branch_name, base_sha
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now_iso,
+                    now_iso,
+                    clean_slug,
+                    clean_title,
+                    src,
+                    st,
+                    proposal_json,
+                    worktree_path,
+                    branch_name,
+                    base_sha,
+                ),
+            )
+            rid = int(cur.lastrowid)
+            row = conn.execute("SELECT * FROM rsi_runs WHERE id = ?", (rid,)).fetchone()
+        return self._row_to_rsi_run_dict(row)
+
+    def update_rsi_run(
+        self,
+        run_id: int,
+        *,
+        status: Any = _RSI_UNSET,
+        slug: Any = _RSI_UNSET,
+        title: Any = _RSI_UNSET,
+        proposal: Any = _RSI_UNSET,
+        agy_conversation_id: Any = _RSI_UNSET,
+        transcript: Any = _RSI_UNSET,
+        worktree_path: Any = _RSI_UNSET,
+        branch_name: Any = _RSI_UNSET,
+        base_sha: Any = _RSI_UNSET,
+        diff_stat: Any = _RSI_UNSET,
+        verification: Any = _RSI_UNSET,
+        error: Any = _RSI_UNSET,
+        now: float | int | datetime | str | None = None,
+    ) -> dict[str, Any] | None:
+        now_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        sets: list[str] = ["updated_at = ?"]
+        params: list[Any] = [now_iso]
+
+        if status is not _RSI_UNSET:
+            st = str(status).strip().lower()
+            if st not in VALID_RSI_STATUSES:
+                raise ValueError(f"Invalid RSI status: {status!r}")
+            sets.append("status = ?")
+            params.append(st)
+        if slug is not _RSI_UNSET:
+            sets.append("slug = ?")
+            params.append(str(slug))
+        if title is not _RSI_UNSET:
+            sets.append("title = ?")
+            params.append(str(title))
+        if proposal is not _RSI_UNSET:
+            prop_str = (
+                json.dumps(dict(proposal), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+                if isinstance(proposal, Mapping)
+                else str(proposal or "{}")
+            )
+            sets.append("proposal_json = ?")
+            params.append(prop_str)
+        if agy_conversation_id is not _RSI_UNSET:
+            sets.append("agy_conversation_id = ?")
+            params.append(None if agy_conversation_id is None else str(agy_conversation_id))
+        if transcript is not _RSI_UNSET:
+            t_str = (
+                None
+                if transcript is None
+                else (
+                    transcript
+                    if isinstance(transcript, str)
+                    else json.dumps(transcript, ensure_ascii=True, separators=(",", ":"))
+                )
+            )
+            sets.append("transcript_json = ?")
+            params.append(t_str)
+        if worktree_path is not _RSI_UNSET:
+            sets.append("worktree_path = ?")
+            params.append(None if worktree_path is None else str(worktree_path))
+        if branch_name is not _RSI_UNSET:
+            sets.append("branch_name = ?")
+            params.append(None if branch_name is None else str(branch_name))
+        if base_sha is not _RSI_UNSET:
+            sets.append("base_sha = ?")
+            params.append(None if base_sha is None else str(base_sha))
+        if diff_stat is not _RSI_UNSET:
+            sets.append("diff_stat = ?")
+            params.append(None if diff_stat is None else str(diff_stat))
+        if verification is not _RSI_UNSET:
+            v_str = (
+                None
+                if verification is None
+                else (
+                    verification
+                    if isinstance(verification, str)
+                    else json.dumps(dict(verification), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+                )
+            )
+            sets.append("verification_json = ?")
+            params.append(v_str)
+        if error is not _RSI_UNSET:
+            sets.append("error = ?")
+            params.append(None if error is None else str(error))
+
+        params.append(int(run_id))
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                f"UPDATE rsi_runs SET {', '.join(sets)} WHERE id = ?",
+                params,
+            )
+            if cur.rowcount <= 0:
+                return None
+            row = conn.execute("SELECT * FROM rsi_runs WHERE id = ?", (int(run_id),)).fetchone()
+        return self._row_to_rsi_run_dict(row) if row is not None else None
+
+    def get_rsi_run(self, run_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute("SELECT * FROM rsi_runs WHERE id = ?", (int(run_id),)).fetchone()
+        return self._row_to_rsi_run_dict(row) if row is not None else None
+
+    def list_rsi_runs(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        eff_limit = max(0, int(limit))
+        if eff_limit <= 0:
+            return []
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None and str(status).strip() and str(status).strip().lower() != "all":
+            st = str(status).strip().lower()
+            if st not in VALID_RSI_STATUSES:
+                raise ValueError(f"Invalid RSI status filter: {status!r}")
+            clauses.append("status = ?")
+            params.append(st)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM rsi_runs {where_sql} ORDER BY id DESC LIMIT ?"
+        params.append(eff_limit)
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(sql, params).fetchall()
+        return [self._row_to_rsi_run_dict(r) for r in rows]
+
+    def count_rsi_runs_today(
+        self,
+        *,
+        trigger_source: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> int:
+        day_prefix = _to_utc_datetime(now_utc, self._clock).strftime("%Y-%m-%d")
+        clauses = ["created_at LIKE ?"]
+        params: list[Any] = [f"{day_prefix}%"]
+        if trigger_source is not None:
+            src = str(trigger_source).strip().lower()
+            if src not in VALID_RSI_TRIGGER_SOURCES:
+                raise ValueError(f"Invalid RSI trigger_source: {trigger_source!r}")
+            clauses.append("trigger_source = ?")
+            params.append(src)
+        where_sql = " AND ".join(clauses)
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute(
+                f"SELECT COUNT(*) FROM rsi_runs WHERE {where_sql}",
+                params,
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def latest_rsi_run_time(self, *, trigger_source: str | None = None) -> str | None:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if trigger_source is not None:
+            src = str(trigger_source).strip().lower()
+            if src not in VALID_RSI_TRIGGER_SOURCES:
+                raise ValueError(f"Invalid RSI trigger_source: {trigger_source!r}")
+            clauses.append("trigger_source = ?")
+            params.append(src)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute(
+                f"SELECT created_at FROM rsi_runs {where_sql} ORDER BY created_at DESC, id DESC LIMIT 1",
+                params,
+            ).fetchone()
+        return str(row["created_at"]) if row is not None and row["created_at"] else None
