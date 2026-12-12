@@ -497,12 +497,19 @@ class RSIProposal:
         }
 
     @classmethod
-    def from_mapping(cls, data: Mapping[str, Any]) -> RSIProposal:
+    def from_mapping(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        fallback_problem: str = "",
+    ) -> RSIProposal:
         title = sanitize_rsi_text(data.get("title", ""), max_len=140, single_line=True)
         slug = normalize_slug(str(data.get("slug", "") or title))
         if not title:
             title = slug.replace("-", " ").title()
         problem = sanitize_rsi_text(data.get("problem_statement", ""), max_len=4000)
+        if not problem and fallback_problem:
+            problem = sanitize_rsi_text(fallback_problem, max_len=4000)
         value = sanitize_rsi_text(data.get("user_value", ""), max_len=2000)
         arch = sanitize_rsi_text(data.get("proposed_architecture", ""), max_len=12000)
         files = _as_str_tuple(data.get("files_in_scope", ()), max_items=30, max_item_len=260)
@@ -511,9 +518,13 @@ class RSIProposal:
             f.replace("\\", "/").strip().lower() == "ui/overlay.py" for f in files
         )
         if not problem:
-            raise ValueError("RSIProposal missing problem_statement")
+            raise ValueError(
+                "RSIProposal missing problem_statement and no fallback_problem provided"
+            )
         if not arch:
-            raise ValueError("RSIProposal missing proposed_architecture")
+            raise ValueError(
+                "RSIProposal missing proposed_architecture (no fallback exists)"
+            )
         return cls(
             slug=slug,
             title=title,
@@ -945,7 +956,7 @@ class RSIAnalyzer:
         if bool(data.get("no_upgrade_needed", False)) and src == "self_diagnosis":
             return None
 
-        proposal = RSIProposal.from_mapping(data)
+        proposal = RSIProposal.from_mapping(data, fallback_problem=clean_goal)
         if src == "self_diagnosis" and proposal.touches_overlay:
             raise ProposalRejectedError(
                 _format_rejection_message(

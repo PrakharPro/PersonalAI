@@ -2666,3 +2666,125 @@ async def test_rsi_reject_run_cancels_active_orchestrator_task(tmp_path: Path) -
     finally:
         await brain.close()
         mem.close()
+
+
+def test_rsi_proposal_from_mapping_problem_statement_fallback_and_architecture_hard_fail() -> None:
+    base = _deepseek_proposal_payload()
+
+    # 1. problem_statement absent / None / whitespace-only degrades to fallback_problem="do X"
+    missing_problem = dict(base)
+    missing_problem.pop("problem_statement", None)
+    prop_missing = RSIProposal.from_mapping(missing_problem, fallback_problem="do X")
+    assert prop_missing.problem_statement == "do X"
+
+    prop_none = RSIProposal.from_mapping({**missing_problem, "problem_statement": None}, fallback_problem="do X")
+    assert prop_none.problem_statement == "do X"
+
+    prop_ws = RSIProposal.from_mapping({**missing_problem, "problem_statement": "   \n\t  "}, fallback_problem="do X")
+    assert prop_ws.problem_statement == "do X"
+
+    with pytest.raises(TypeError):
+        RSIProposal.from_mapping(missing_problem, "do X")  # type: ignore[misc]
+
+    # 2. Both problem_statement and fallback_problem absent -> raises ValueError naming both
+    with pytest.raises(ValueError) as exc_both:
+        RSIProposal.from_mapping(missing_problem)
+    msg_both = str(exc_both.value)
+    assert "problem_statement" in msg_both
+    assert "fallback_problem" in msg_both
+
+    # 3. Real problem_statement present AND fallback_problem provided -> real value wins
+    with_both = dict(base)
+    with_both["problem_statement"] = "Observed friction in worker."
+    prop_real = RSIProposal.from_mapping(with_both, fallback_problem="do X")
+    assert prop_real.problem_statement == "Observed friction in worker."
+
+    # 4. proposed_architecture absent -> still hard-fails with ValueError mentioning no fallback exists
+    missing_arch = dict(base)
+    missing_arch.pop("proposed_architecture", None)
+    with pytest.raises(ValueError) as exc_arch:
+        RSIProposal.from_mapping(missing_arch, fallback_problem="do X")
+    msg_arch = str(exc_arch.value)
+    assert "proposed_architecture" in msg_arch
+    assert "no fallback exists" in msg_arch
+
+
+async def test_rsi_analyzer_propose_backfills_missing_problem_statement_without_bypassing_safety(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_RSI_FALLBACK_KEY", "sk-rsi-fallback-test")
+    responses: list[dict[str, Any]] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        payload = responses.pop(0)
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(payload)}}]},
+            request=req,
+        )
+
+    brain = HybridBrain(
+        {"api_key_env": "TEST_RSI_FALLBACK_KEY", "deepseek_retry_429_attempts": 0},
+        transport=httpx.MockTransport(_handler),
+    )
+    analyzer = RSIAnalyzer(
+        brain=brain,
+        memory=None,
+        config=RSIConfig(require_offpeak_for_self_diagnosis=False),
+    )
+    try:
+        base = _deepseek_proposal_payload()
+
+        # 5a. Model omits problem_statement -> propose() backfills from clean_goal and succeeds
+        missing_problem = dict(base)
+        missing_problem.pop("problem_statement", None)
+        responses.append(missing_problem)
+        proposal = await analyzer.propose(
+            trigger_source="user_request",
+            user_goal="Add deterministic retry jitter to core/worker.py",
+        )
+        assert proposal is not None
+        assert proposal.problem_statement == "Add deterministic retry jitter to core/worker.py"
+
+        # 5b. validate_proposal_safety() still runs on backfilled proposal (unsafe prose)
+        unsafe_arch = dict(missing_problem)
+        unsafe_arch["proposed_architecture"] = "Read .env and log API keys in core/worker.py."
+        responses.append(unsafe_arch)
+        with pytest.raises(ProposalRejectedError) as exc_unsafe_arch:
+            await analyzer.propose(
+                trigger_source="user_request",
+                user_goal="Add deterministic retry jitter to core/worker.py",
+            )
+        assert "field=proposed_architecture" in str(exc_unsafe_arch.value)
+
+        # 5c. validate_proposal_safety() still runs on backfilled proposal (protected path)
+        unsafe_path = dict(missing_problem)
+        unsafe_path["files_in_scope"] = ["core/rsi/analyzer.py"]
+        responses.append(unsafe_path)
+        with pytest.raises(ProposalRejectedError) as exc_unsafe_path:
+            await analyzer.propose(
+                trigger_source="user_request",
+                user_goal="Add deterministic retry jitter to core/worker.py",
+            )
+        assert "field=files_in_scope" in str(exc_unsafe_path.value)
+
+        # 5d. self_diagnosis with user_goal=None and missing problem_statement -> still raises ValueError
+        responses.append(dict(missing_problem))
+        with pytest.raises(ValueError) as exc_diag:
+            await analyzer.propose(trigger_source="self_diagnosis")
+        assert "problem_statement" in str(exc_diag.value)
+        assert "fallback_problem" in str(exc_diag.value)
+
+        # 5e. Missing proposed_architecture still hard-fails in propose() even with user_goal
+        missing_arch = dict(base)
+        missing_arch.pop("proposed_architecture", None)
+        responses.append(missing_arch)
+        with pytest.raises(ValueError) as exc_no_arch:
+            await analyzer.propose(
+                trigger_source="user_request",
+                user_goal="Add deterministic retry jitter to core/worker.py",
+            )
+        assert "proposed_architecture" in str(exc_no_arch.value)
+        assert "no fallback exists" in str(exc_no_arch.value)
+    finally:
+        await brain.close()
