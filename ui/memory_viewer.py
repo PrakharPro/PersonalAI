@@ -92,6 +92,7 @@ _ACTION_TYPE_COLORS: dict[str, tuple[str, str]] = {
     "snark_lock": ("#D7A85A", "#362B1A"),
     "privacy_mode": ("#A9B4C4", "#252932"),
     "autonomous_quip": ("#C39BD3", "#2D2136"),
+    "work_state_calibrated": ("#6CD4B5", "#19332D"),
 }
 
 _DARK_SLATE_STYLESHEET = """

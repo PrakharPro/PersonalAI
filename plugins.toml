@@ -153,8 +153,11 @@ memory_retrieval_limit = 4
 ollama_base_url = "http://127.0.0.1:11434"
 ollama_model = "phi4-mini"
 ollama_keep_alive = "2m"
-ollama_timeout_s = 25.0
+ollama_timeout_s = 120.0
 ollama_supports_vision = false
+ollama_auto_manage = true
+ollama_startup_timeout_s = 15.0
+ollama_idle_shutdown_s = 120.0
 privacy_mode = false
 vision_max_dimension = 1280
 vision_jpeg_quality = 75
@@ -284,6 +287,24 @@ enabled = true
 window_s = 120.0
 min_alternations = 8
 cooldown_s = 1800.0
+
+[rules.stuck_vs_dodging]
+enabled = true
+rolling_window_s = 1200.0
+friction_full_window_s = 900.0
+friction_decay_window_s = 1200.0
+same_file_stall_s = 600.0
+same_file_prolonged_s = 840.0
+min_stall_idle_spikes = 2
+thinking_pause_min_s = 20.0
+thinking_pause_max_s = 120.0
+oscillation_window_s = 180.0
+min_oscillation_switches = 4
+cold_bounce_window_s = 180.0
+guilt_glance_max_s = 45.0
+sustained_drift_s = 120.0
+stall_check_cooldown_s = 1800.0
+override_ttl_s = 1500.0
 
 [rules.inner_life]
 enabled = true

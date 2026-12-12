@@ -941,6 +941,7 @@ class InterruptionGate:
                 familiarity_summary=familiarity_summary,
                 unprompted_self_log=unprompted_self_log,
                 lookup_allowed=False,
+                work_signal=self.state.format_work_signal(now=self._clock()),
             )
             safe_details = json.dumps(context, ensure_ascii=True, default=str)
             tags_str = ", ".join(sorted(tags)) if tags else "none"

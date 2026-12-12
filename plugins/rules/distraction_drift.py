@@ -79,7 +79,7 @@ def classify_window(
 
 @rule(
     "distraction_drift",
-    subscribes=("sense.window.changed", "state.contract.*", "sense.fullscreen.entered"),
+    subscribes=("sense.window.changed", "state.contract.*", "sense.fullscreen.entered", "state.work_override.set"),
     priority=Priority.NORMAL,
     description="90s grace period distraction drift escalation + silent self-correction",
 )
@@ -106,6 +106,7 @@ class DistractionDriftRule:
         self._strike2_sent: bool = False
         self._current_tag: str = "distraction"
         self._current_label: str = ""
+        self._unclear_asked_session: bool = False
 
     async def start(self, ctx: PluginContext) -> None:
         self._ctx = ctx
@@ -132,6 +133,7 @@ class DistractionDriftRule:
     async def stop(self) -> None:
         self._cancel_timers()
         self._reset_tracking()
+        self._unclear_asked_session = False
 
     def _cancel_timers(self) -> None:
         if self._grace_handle is not None:
@@ -162,11 +164,22 @@ class DistractionDriftRule:
         if event.topic in ("state.contract.cleared", "sense.fullscreen.entered"):
             self._cancel_timers()
             self._reset_tracking()
+            if event.topic == "state.contract.cleared":
+                self._unclear_asked_session = False
+            return
+
+        if event.topic == "state.work_override.set":
+            if state is not None and (
+                state.active_work_override() == "break" or state.work_assessment.label == "stuck"
+            ):
+                self._cancel_timers()
+                self._reset_tracking()
             return
 
         if event.topic == "state.contract.set":
             self._cancel_timers()
             self._reset_tracking()
+            self._unclear_asked_session = False
             if (
                 state is not None
                 and state.active_contract is not None
@@ -210,7 +223,7 @@ class DistractionDriftRule:
             if self._in_distraction:
                 return
             self._in_distraction = True
-            if state.is_in_cooldown():
+            if state.is_in_cooldown() or state.active_work_override() == "break":
                 return
             if self._grace_handle is None and not self._strike1_sent:
                 loop = self._loop or asyncio.get_running_loop()
@@ -251,6 +264,63 @@ class DistractionDriftRule:
         if state.is_in_cooldown():
             return
 
+        override = state.active_work_override()
+        if override == "break":
+            return
+
+        work_label = state.work_assessment.label
+        if work_label == "stuck":
+            intent = ReactionIntent(
+                rule_id="distraction_drift",
+                category="stuck_escape_support",
+                pose="grounded",
+                mood="grounded",
+                delay_seconds=0.4,
+                priority=Priority.NORMAL,
+                tags=(self._current_tag, "has_contract", "stuck"),
+                context={"goal": state.active_contract.goal, "app": self._current_label},
+                is_distraction_nudge=False,
+                strike=0,
+                require_breakpoint=False,
+                bypass_breakpoint=True,
+            )
+            self._ctx.bus.emit_nowait(
+                Event(
+                    topic="reaction.intent",
+                    payload=intent.to_payload(),
+                    source="distraction_drift",
+                    priority=Priority.NORMAL,
+                )
+            )
+            return
+
+        if work_label == "unclear" and not self._unclear_asked_session:
+            self._unclear_asked_session = True
+            pose = "grounded" if (state.snark_locked or state.frustration_active) else "chill"
+            intent = ReactionIntent(
+                rule_id="distraction_drift",
+                category="stuck_or_dodging_ask",
+                pose=pose,
+                mood=pose,
+                delay_seconds=0.6,
+                priority=Priority.NORMAL,
+                tags=(self._current_tag, "has_contract"),
+                context={"goal": state.active_contract.goal, "app": self._current_label},
+                is_distraction_nudge=False,
+                strike=0,
+                require_breakpoint=False,
+                bypass_breakpoint=True,
+            )
+            self._ctx.bus.emit_nowait(
+                Event(
+                    topic="reaction.intent",
+                    payload=intent.to_payload(),
+                    source="distraction_drift",
+                    priority=Priority.NORMAL,
+                )
+            )
+            return
+
         self._strike1_sent = True
         tags: tuple[str, ...] = (self._current_tag, "has_contract")
         intent = ReactionIntent(
@@ -289,6 +359,8 @@ class DistractionDriftRule:
         if state is None or state.active_contract is None or state.fullscreen_active:
             return
         if state.is_in_cooldown():
+            return
+        if state.active_work_override() == "break" or state.work_assessment.label == "stuck":
             return
 
         self._strike2_sent = True

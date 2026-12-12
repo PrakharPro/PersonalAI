@@ -53,6 +53,33 @@ _FOCUS_DISMISS_EXACT = frozenset(
         "not working",
     }
 )
+_WORK_CALIBRATE_STUCK_EXACT = frozenset(
+    {
+        "i'm stuck",
+        "im stuck",
+        "i am stuck",
+        "stuck",
+    }
+)
+_WORK_CALIBRATE_DODGING_EXACT = frozenset(
+    {
+        "just dodging",
+        "dodging",
+        "procrastinating",
+        "i'm dodging",
+        "im dodging",
+        "just procrastinating",
+    }
+)
+_WORK_CALIBRATE_BREAK_EXACT = frozenset(
+    {
+        "taking a break",
+        "on a break",
+        "break",
+        "taking a quick break",
+        "need a break",
+    }
+)
 MAX_LOOKUP_HOPS: int = 1
 _PRIVACY_ON_EXACT = frozenset({"/privacy on", "privacy mode", "offline mode"})
 _PRIVACY_OFF_EXACT = frozenset({"/privacy off", "cloud mode"})
@@ -375,6 +402,33 @@ def classify_quick_reply(
             mode="banter",
             needs_vision=False,
             clean_text=raw,
+        )
+
+    if low_norm in _WORK_CALIBRATE_STUCK_EXACT:
+        return QuickReplyClassification(
+            kind="work_calibrate",
+            mode="banter",
+            needs_vision=False,
+            clean_text=raw,
+            argument="stuck",
+        )
+
+    if low_norm in _WORK_CALIBRATE_DODGING_EXACT:
+        return QuickReplyClassification(
+            kind="work_calibrate",
+            mode="banter",
+            needs_vision=False,
+            clean_text=raw,
+            argument="dodging",
+        )
+
+    if low_norm in _WORK_CALIBRATE_BREAK_EXACT:
+        return QuickReplyClassification(
+            kind="work_calibrate",
+            mode="banter",
+            needs_vision=False,
+            clean_text=raw,
+            argument="break",
         )
 
     if low in _PRIVACY_ON_EXACT:
@@ -755,6 +809,44 @@ class BrainChatRule:
                     ),
                     pose="grounded" if snark_locked_now else "chill",
                 )
+                return
+
+            if classified.kind == "work_calibrate":
+                mode_arg = classified.argument
+                svd_cfg = self._ctx.global_config.get("rules", {}).get("stuck_vs_dodging", {})
+                ttl_s = max(60.0, float(svd_cfg.get("override_ttl_s", 1500.0)))
+                ttl_min = max(1, int(round(ttl_s / 60.0)))
+                if state is not None:
+                    state.set_work_override(mode_arg, ttl_s=ttl_s)
+                self._ctx.bus.emit_nowait(
+                    Event(
+                        topic="state.work_override.set",
+                        payload={"override": mode_arg, "ttl_s": ttl_s, "reason": "user_quick_reply"},
+                        source="brain_chat",
+                        priority=Priority.HIGH,
+                    )
+                )
+                await self._log_activity(
+                    self._ctx.memory,
+                    "work_state_calibrated",
+                    f"User calibrated work state: {mode_arg} ({ttl_min}m override)",
+                    trigger_source="user_chat",
+                )
+                if mode_arg == "stuck":
+                    self._emit_reply_intent(
+                        text="Zero snark. Toggle Screen or paste the blocker and we will break it down.",
+                        pose="grounded",
+                    )
+                elif mode_arg == "break":
+                    self._emit_reply_intent(
+                        text="Take your breather. Pausing nudges until you jump back in.",
+                        pose="grounded" if snark_locked_now else "chill",
+                    )
+                else:
+                    self._emit_reply_intent(
+                        text="Fair enough, appreciate the honesty. Ping me when you want a reset.",
+                        pose="grounded" if snark_locked_now else "side_eye",
+                    )
                 return
 
             if classified.kind == "privacy_on":
@@ -1333,6 +1425,7 @@ class BrainChatRule:
                 late_night = bool(state.has_fact("late_night.pose_applied") or state.mood == "sleepy")
 
             active_contract = state.active_contract if state is not None else None
+            work_signal = state.format_work_signal() if state is not None else ""
             brain_ctx = BrainContext(
                 local_time_str=self._now_dt_provider().strftime("%Y-%m-%d %H:%M (%A)"),
                 active_window_process=cur_win.process if cur_win is not None else "",
@@ -1351,6 +1444,7 @@ class BrainChatRule:
                 activity_log=activity_log,
                 recent_self_log=recent_self_log,
                 lookup_allowed=trusted_user_turn,
+                work_signal=work_signal,
             )
 
             resp = await brain.respond(
@@ -1411,6 +1505,7 @@ class BrainChatRule:
                             recent_self_log=brain_ctx.recent_self_log,
                             self_lookup_result=lookup_lines,
                             lookup_allowed=False,
+                            work_signal=brain_ctx.work_signal,
                         )
                         try:
                             resp = await brain.respond(

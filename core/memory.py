@@ -72,6 +72,7 @@ ACTIVITY_ACTION_TYPES: tuple[str, ...] = (
     "snark_lock",
     "privacy_mode",
     "autonomous_quip",
+    "work_state_calibrated",
 )
 ACTIVITY_TRIGGER_SOURCES: tuple[str, ...] = (
     "user_chat",
@@ -835,7 +836,8 @@ class MemoryStore:
                         'contract_set', 'contract_complete', 'contract_cancel',
                         'contract_auto_set', 'contract_auto_dismissed',
                         'tutor_help', 'vision_help', 'quiz_asked',
-                        'snark_lock', 'privacy_mode', 'autonomous_quip'
+                        'snark_lock', 'privacy_mode', 'autonomous_quip',
+                        'work_state_calibrated'
                     )),
                     summary        TEXT NOT NULL,
                     target_ids     TEXT NULL,
@@ -923,6 +925,7 @@ class MemoryStore:
                     if (
                         "contract_auto_set" not in act_sql
                         or "contract_auto_dismissed" not in act_sql
+                        or "work_state_calibrated" not in act_sql
                     ):
                         conn.execute("DROP TABLE IF EXISTS assistant_activity_log_new")
                         conn.execute(
@@ -936,7 +939,8 @@ class MemoryStore:
                                     'contract_set', 'contract_complete', 'contract_cancel',
                                     'contract_auto_set', 'contract_auto_dismissed',
                                     'tutor_help', 'vision_help', 'quiz_asked',
-                                    'snark_lock', 'privacy_mode', 'autonomous_quip'
+                                    'snark_lock', 'privacy_mode', 'autonomous_quip',
+                                    'work_state_calibrated'
                                 )),
                                 summary        TEXT NOT NULL,
                                 target_ids     TEXT NULL,

@@ -3,11 +3,29 @@ from __future__ import annotations
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
 from core.bus import Event, EventBus, Priority
 from ui.protocol import is_valid_pose, is_valid_prop, normalize_props
+
+WorkLabel = Literal["flowing", "stuck", "dodging", "unclear"]
+VALID_WORK_LABELS: tuple[str, ...] = ("flowing", "stuck", "dodging", "unclear")
+VALID_WORK_OVERRIDES: tuple[str, ...] = ("stuck", "dodging", "break")
+
+
+@dataclass(slots=True)
+class WorkAssessment:
+    """Bounded in-memory behavioral assessment distinguishing stuck vs dodging."""
+
+    label: WorkLabel = "flowing"
+    confidence: float = 0.0
+    friction_score: float = 0.0
+    avoidance_score: float = 0.0
+    reasons: list[str] = field(default_factory=list)
+    user_override: str | None = None
+    override_expires_at: float = 0.0
+    updated_at: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +110,7 @@ class CompanionState:
         self.snark_lock_reason: str = ""
         self.frustration_active: bool = False
         self.active_contract: FocusContract | None = None
+        self.work_assessment: WorkAssessment = WorkAssessment()
         self.ignored_strikes: int = 0
         self.cooldown_until: float = 0.0
         self.last_window_change_ts: float = 0.0
@@ -161,6 +180,12 @@ class CompanionState:
                 self._on_privacy_mode_set,
                 priority=Priority.CRITICAL,
                 name="state.privacy_mode_set",
+            ),
+            bus.subscribe(
+                "state.work_override.set",
+                self._on_work_override_set,
+                priority=Priority.CRITICAL,
+                name="state.work_override_set",
             ),
             bus.subscribe(
                 "avatar.prop.set",
@@ -239,6 +264,7 @@ class CompanionState:
         self.ignored_strikes = 0
         self.cooldown_until = 0.0
         self.clear_facts(prefix="distraction.")
+        self.clear_work_override()
         return contract
 
     def clear_contract(self) -> FocusContract | None:
@@ -247,6 +273,7 @@ class CompanionState:
         self.ignored_strikes = 0
         self.cooldown_until = 0.0
         self.clear_facts(prefix="distraction.")
+        self.clear_work_override()
         return prev
 
     def set_snark_lock(self, locked: bool, reason: str = "") -> None:
@@ -262,6 +289,97 @@ class CompanionState:
 
     def set_privacy_mode(self, enabled: bool) -> None:
         self.privacy_mode = bool(enabled)
+
+    def active_work_override(self, now: float | None = None) -> str | None:
+        """Return active non-expired user work-state override, clearing expired ones."""
+        wa = self.work_assessment
+        if wa.user_override is None:
+            return None
+        current = self._clock() if now is None else float(now)
+        if wa.override_expires_at > 0.0 and current >= wa.override_expires_at:
+            self.clear_work_override(now=current)
+            return None
+        return wa.user_override
+
+    def set_work_override(
+        self,
+        override: str | None,
+        *,
+        ttl_s: float = 1500.0,
+        now: float | None = None,
+    ) -> bool:
+        """Set or clear a temporary user calibration override ('stuck'|'dodging'|'break')."""
+        current = self._clock() if now is None else float(now)
+        if override is None or not str(override).strip():
+            return self.clear_work_override(now=current)
+        norm = str(override).strip().lower()
+        if norm not in VALID_WORK_OVERRIDES:
+            return False
+        wa = self.work_assessment
+        wa.user_override = norm
+        wa.override_expires_at = current + max(0.0, float(ttl_s))
+        wa.label = "flowing" if norm == "break" else norm  # type: ignore[assignment]
+        wa.confidence = 1.0
+        wa.reasons = [f"user said {norm}"]
+        wa.updated_at = current
+        return True
+
+    def clear_work_override(self, *, now: float | None = None) -> bool:
+        """Clear any active user calibration override and restore heuristic fallback label."""
+        wa = self.work_assessment
+        had_override = wa.user_override is not None
+        wa.user_override = None
+        wa.override_expires_at = 0.0
+        if not had_override:
+            return False
+        current = self._clock() if now is None else float(now)
+        wa.reasons = [r for r in wa.reasons if not r.startswith("user said ")][:3]
+        if wa.updated_at > 0.0 and (current - wa.updated_at) >= 1200.0:
+            wa.friction_score = 0.0
+            wa.avoidance_score = 0.0
+        if wa.friction_score >= 0.55:
+            wa.label = "stuck"
+            wa.confidence = round(min(1.0, max(0.0, wa.friction_score)), 2)
+        elif wa.avoidance_score >= 0.55 and wa.friction_score < 0.35:
+            wa.label = "dodging"
+            wa.confidence = round(min(1.0, max(0.0, wa.avoidance_score)), 2)
+        else:
+            wa.label = "flowing"
+            wa.confidence = 0.0
+        wa.updated_at = current
+        return True
+
+    def update_work_assessment(
+        self,
+        *,
+        label: WorkLabel,
+        confidence: float,
+        friction_score: float,
+        avoidance_score: float,
+        reasons: Iterable[str],
+        now: float | None = None,
+    ) -> bool:
+        """Update WorkAssessment fields and return True when the label changed."""
+        current = self._clock() if now is None else float(now)
+        wa = self.work_assessment
+        prev_label = wa.label
+        eff_label: WorkLabel = label if label in VALID_WORK_LABELS else "flowing"  # type: ignore[assignment]
+        wa.label = eff_label
+        wa.confidence = round(max(0.0, min(1.0, float(confidence))), 2)
+        wa.friction_score = round(max(0.0, min(1.0, float(friction_score))), 2)
+        wa.avoidance_score = round(max(0.0, min(1.0, float(avoidance_score))), 2)
+        wa.reasons = [str(r).strip() for r in reasons if str(r).strip()][:3]
+        wa.updated_at = current
+        return eff_label != prev_label
+
+    def format_work_signal(self, now: float | None = None) -> str:
+        """Format compact [DYNAMIC CONTEXT] line when non-flowing, else empty string."""
+        self.active_work_override(now=now)
+        wa = self.work_assessment
+        if wa.label == "flowing":
+            return ""
+        reasons_str = ", ".join(wa.reasons[:3]) if wa.reasons else "behavioral signal"
+        return f"Work Signal: {wa.label} (confidence={wa.confidence:.2f}, reasons={reasons_str})"
 
     def is_in_cooldown(self, now: float | None = None) -> bool:
         current = self._clock() if now is None else float(now)
@@ -408,6 +526,16 @@ class CompanionState:
 
     def _on_privacy_mode_set(self, event: Event) -> None:
         self.set_privacy_mode(bool(event.payload.get("enabled", False)))
+
+    def _on_work_override_set(self, event: Event) -> None:
+        p = event.payload
+        raw_override = p.get("override")
+        ttl_raw = p.get("ttl_s", 1500.0)
+        ttl_s = 1500.0 if ttl_raw is None else float(ttl_raw)
+        self.set_work_override(
+            None if raw_override is None else str(raw_override),
+            ttl_s=ttl_s,
+        )
 
     def _on_prop_set(self, event: Event) -> None:
         prop = str(event.payload.get("prop", ""))

@@ -6,6 +6,11 @@ import logging
 import math
 import os
 import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -124,7 +129,11 @@ STATIC_SYSTEM_PROMPT: Final[str] = (
     "- Supported read-only \"lookup\" objects:\n"
     "  - {\"type\": \"activity_log\", \"days\": 7, \"action_type\": null, \"limit\": 25}\n"
     "  - {\"type\": \"active_memories\", \"category\": null, \"limit\": 30}\n"
-    "  - {\"type\": \"recent_events\", \"limit\": 15}"
+    "  - {\"type\": \"recent_events\", \"limit\": 15}\n"
+    "Work Signal Rule:\n"
+    "- When 'Work Signal:' appears in [DYNAMIC CONTEXT]: use zero snark plus concrete step-by-step decomposition "
+    "or a Screen/Vision offer when 'stuck'; light dry roommate accountability when 'dodging'; "
+    "a brief neutral check when 'unclear'."
 )
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", flags=re.IGNORECASE)
@@ -182,8 +191,12 @@ class BrainConfig:
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "phi4-mini"
     ollama_keep_alive: str = "2m"
-    ollama_timeout_s: float = 25.0
+    ollama_timeout_s: float = 60.0
     ollama_supports_vision: bool = False
+    ollama_auto_manage: bool = True
+    ollama_startup_timeout_s: float = 15.0
+    ollama_idle_shutdown_s: float = 120.0
+    ollama_binary: str = ""
     privacy_mode: bool = False
     vision_max_dimension: int = 1280
     vision_jpeg_quality: int = 75
@@ -217,8 +230,12 @@ class BrainConfig:
             or "http://127.0.0.1:11434",
             ollama_model=str(raw.get("ollama_model", "phi4-mini")).strip() or "phi4-mini",
             ollama_keep_alive=str(raw.get("ollama_keep_alive", "2m")).strip() or "2m",
-            ollama_timeout_s=max(1.0, float(raw.get("ollama_timeout_s", 25.0))),
+            ollama_timeout_s=max(1.0, float(raw.get("ollama_timeout_s", 60.0))),
             ollama_supports_vision=bool(raw.get("ollama_supports_vision", False)),
+            ollama_auto_manage=bool(raw.get("ollama_auto_manage", True)),
+            ollama_startup_timeout_s=max(1.0, float(raw.get("ollama_startup_timeout_s", 15.0))),
+            ollama_idle_shutdown_s=max(0.0, float(raw.get("ollama_idle_shutdown_s", 120.0))),
+            ollama_binary=str(raw.get("ollama_binary", "")).strip(),
             privacy_mode=bool(raw.get("privacy_mode", False)),
             vision_max_dimension=max(64, int(raw.get("vision_max_dimension", 1280))),
             vision_jpeg_quality=max(1, min(95, int(raw.get("vision_jpeg_quality", 75)))),
@@ -254,6 +271,7 @@ class BrainContext:
     unprompted_self_log: tuple[str, ...] | None = None
     self_lookup_result: tuple[str, ...] | None = None
     lookup_allowed: bool = False
+    work_signal: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -700,6 +718,97 @@ def _extract_usage_tokens(data: Mapping[str, Any]) -> tuple[int, int, int]:
     return prompt_tokens, completion_tokens, cache_hit_tokens
 
 
+def _is_loopback_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(str(url or "")).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def find_ollama_binary(configured: str = "") -> str | None:
+    """Locate the Ollama CLI executable on disk without invoking any shell."""
+    raw = str(configured or "").strip()
+    if raw:
+        cand = Path(raw)
+        if cand.is_file():
+            return str(cand)
+        found_cfg = shutil.which(raw)
+        if found_cfg:
+            return found_cfg
+    found = shutil.which("ollama")
+    if found:
+        return found
+    if sys.platform == "win32":
+        candidates = (
+            Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe",
+            Path(os.environ.get("ProgramFiles", "")) / "Ollama" / "ollama.exe",
+        )
+        for cand in candidates:
+            if str(cand) and cand.is_file():
+                return str(cand)
+    return None
+
+
+def _launch_ollama_serve(exe_path: str) -> subprocess.Popen[bytes]:
+    """Start `ollama serve` silently in the background with zero console window."""
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    return subprocess.Popen([exe_path, "serve"], **kwargs)
+
+
+def _terminate_process_tree(proc: Any) -> None:
+    """Terminate a managed Ollama process and any child runner processes cleanly."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is not None:
+            return
+    except Exception:
+        return
+
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int) and pid > 0:
+        try:
+            import psutil
+
+            parent = psutil.Process(pid)
+            targets = [*parent.children(recursive=True), parent]
+            for p in targets:
+                try:
+                    p.terminate()
+                except psutil.NoSuchProcess:
+                    pass
+            _, alive = psutil.wait_procs(targets, timeout=2.0)
+            for p in alive:
+                try:
+                    p.kill()
+                except psutil.NoSuchProcess:
+                    pass
+            try:
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+            return
+        except Exception:
+            pass
+
+    try:
+        proc.terminate()
+        proc.wait(timeout=2.0)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+
+
 class HybridBrain:
     """Async DeepSeek V4.1 Flash + local Ollama fallback brain with KV-cache-friendly prompt layout."""
 
@@ -709,13 +818,23 @@ class HybridBrain:
         *,
         transport: httpx.AsyncBaseTransport | None = None,
         now_dt_provider: Callable[[], datetime] = datetime.now,
+        ollama_launcher: Callable[[str], Any] | None = None,
+        ollama_binary_finder: Callable[[str], str | None] = find_ollama_binary,
     ) -> None:
         self.config: BrainConfig = (
             config if isinstance(config, BrainConfig) else BrainConfig.from_mapping(config)
         )
         self._transport = transport
         self._now_dt_provider = now_dt_provider
+        self._ollama_launcher = ollama_launcher
+        self._ollama_binary_finder = ollama_binary_finder
         self._client: httpx.AsyncClient | None = None
+        self._ollama_client: httpx.AsyncClient | None = None
+        self._ollama_proc: Any | None = None
+        self._ollama_proc_lock: asyncio.Lock | None = None
+        self._ollama_idle_timer: asyncio.TimerHandle | None = None
+        self._ollama_stop_tasks: set[asyncio.Task[Any]] = set()
+        self._ollama_inflight: int = 0
         self._privacy_mode: bool = bool(self.config.privacy_mode)
         self._api_key: str = os.environ.get(self.config.api_key_env, "").strip()
         self._history: deque[tuple[str, str]] = deque(maxlen=self.config.max_history_turns)
@@ -731,6 +850,8 @@ class HybridBrain:
             "deepseek_failures": 0,
             "ollama_calls": 0,
             "ollama_failures": 0,
+            "ollama_auto_starts": 0,
+            "ollama_auto_stops": 0,
             "local_fallbacks": 0,
             "prompt_tokens": 0,
             "completion_tokens": 0,
@@ -759,6 +880,8 @@ class HybridBrain:
 
     def set_privacy_mode(self, enabled: bool) -> None:
         self._privacy_mode = bool(enabled)
+        if not self._privacy_mode and self._ollama_proc is not None and self._ollama_inflight == 0:
+            self._schedule_stop_managed_ollama()
 
     def _resolve_api_key(self) -> str:
         env_key = os.environ.get(self.config.api_key_env, "").strip()
@@ -778,7 +901,132 @@ class HybridBrain:
             self._client = httpx.AsyncClient(transport=self._transport)
         return self._client
 
+    def _get_ollama_client(self) -> httpx.AsyncClient:
+        if self._transport is not None:
+            return self._get_client()
+        if _is_loopback_url(self.config.ollama_base_url):
+            if self._ollama_client is None or self._ollama_client.is_closed:
+                self._ollama_client = httpx.AsyncClient(trust_env=False)
+            return self._ollama_client
+        return self._get_client()
+
+    def _cancel_ollama_idle_timer(self) -> None:
+        if self._ollama_idle_timer is not None:
+            self._ollama_idle_timer.cancel()
+            self._ollama_idle_timer = None
+
+    def _stop_managed_ollama_sync(self) -> None:
+        self._cancel_ollama_idle_timer()
+        proc = self._ollama_proc
+        self._ollama_proc = None
+        if proc is None:
+            return
+        _terminate_process_tree(proc)
+        self.stats["ollama_auto_stops"] += 1
+        logger.info("Stopped on-demand local Ollama server")
+
+    def _schedule_stop_managed_ollama(self) -> None:
+        self._cancel_ollama_idle_timer()
+        if self._ollama_proc is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._stop_managed_ollama_sync()
+            return
+        task = loop.create_task(
+            asyncio.to_thread(self._stop_managed_ollama_sync),
+            name="brain:ollama_stop",
+        )
+        self._ollama_stop_tasks.add(task)
+        task.add_done_callback(self._ollama_stop_tasks.discard)
+
+    def _on_ollama_idle_timeout(self) -> None:
+        self._ollama_idle_timer = None
+        if self._ollama_inflight == 0 and self._ollama_proc is not None:
+            self._schedule_stop_managed_ollama()
+
+    def _arm_ollama_idle_shutdown(self) -> None:
+        self._cancel_ollama_idle_timer()
+        if (
+            self._ollama_proc is None
+            or self._ollama_inflight > 0
+            or self.config.ollama_idle_shutdown_s <= 0.0
+        ):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._ollama_idle_timer = loop.call_later(
+            self.config.ollama_idle_shutdown_s,
+            self._on_ollama_idle_timeout,
+        )
+
+    async def _is_ollama_reachable(self, client: httpx.AsyncClient, *, timeout_s: float = 1.0) -> bool:
+        tags_url = f"{self.config.ollama_base_url.rstrip('/')}/api/tags"
+        try:
+            resp = await client.get(tags_url, timeout=timeout_s)
+            return resp.status_code == 200
+        except Exception:
+            return False
+
+    async def _ensure_ollama_running(self, client: httpx.AsyncClient) -> None:
+        self._cancel_ollama_idle_timer()
+        if not self.config.ollama_auto_manage or not _is_loopback_url(self.config.ollama_base_url):
+            return
+        if self._transport is not None and self._ollama_launcher is None:
+            return
+        if self._ollama_proc_lock is None:
+            self._ollama_proc_lock = asyncio.Lock()
+
+        async with self._ollama_proc_lock:
+            if await self._is_ollama_reachable(client, timeout_s=1.0):
+                return
+            if self._ollama_proc is not None:
+                try:
+                    if self._ollama_proc.poll() is not None:
+                        self._ollama_proc = None
+                except Exception:
+                    self._ollama_proc = None
+
+            if self._ollama_proc is None:
+                exe_path = self._ollama_binary_finder(self.config.ollama_binary)
+                if not exe_path:
+                    raise FileNotFoundError("Ollama executable not found")
+                launcher = self._ollama_launcher or _launch_ollama_serve
+                self._ollama_proc = launcher(exe_path)
+                self.stats["ollama_auto_starts"] += 1
+                logger.info("Started on-demand local Ollama server (%s)", exe_path)
+
+            deadline = time.monotonic() + max(1.0, self.config.ollama_startup_timeout_s)
+            while time.monotonic() < deadline:
+                if await self._is_ollama_reachable(client, timeout_s=1.0):
+                    return
+                proc = self._ollama_proc
+                if proc is not None:
+                    try:
+                        rc = proc.poll()
+                    except Exception:
+                        rc = None
+                    if rc is not None:
+                        self._ollama_proc = None
+                        raise RuntimeError(f"Ollama server exited during startup (code {rc})")
+                await asyncio.sleep(0.25)
+
+            self._stop_managed_ollama_sync()
+            raise TimeoutError("Timed out starting local Ollama server")
+
     async def close(self) -> None:
+        self._cancel_ollama_idle_timer()
+        if self._ollama_stop_tasks:
+            await asyncio.gather(*list(self._ollama_stop_tasks), return_exceptions=True)
+            self._ollama_stop_tasks.clear()
+        if self._ollama_proc is not None:
+            await asyncio.to_thread(self._stop_managed_ollama_sync)
+        if self._ollama_client is not None:
+            await self._ollama_client.aclose()
+            self._ollama_client = None
         if self._client is not None:
             await self._client.aclose()
             self._client = None
@@ -914,6 +1162,10 @@ class HybridBrain:
             "retrieved_memories:",
             mem_block,
         ]
+        work_signal = " ".join(_UNPROMPTED_CTRL_RE.sub(" ", str(ctx.work_signal or "")).split())
+        if work_signal:
+            ws_line = work_signal if work_signal.startswith("Work Signal:") else f"Work Signal: {work_signal}"
+            lines.insert(4, ws_line)
         if ctx.active_memory_inventory is not None:
             if ctx.active_memory_inventory:
                 inv_block = "\n".join(
@@ -1129,15 +1381,22 @@ class HybridBrain:
             "keep_alive": self.config.ollama_keep_alive,
         }
         self.stats["ollama_calls"] += 1
-        client = self._get_client()
-        resp = await client.post(url, json=payload, timeout=self.config.ollama_timeout_s)
-        resp.raise_for_status()
-        data = resp.json()
-        msg = data.get("message")
-        content = str(msg.get("content", "")).strip() if isinstance(msg, Mapping) else ""
-        if not content:
-            raise ValueError("Ollama returned empty content")
-        return content
+        client = self._get_ollama_client()
+        self._ollama_inflight += 1
+        try:
+            await self._ensure_ollama_running(client)
+            resp = await client.post(url, json=payload, timeout=self.config.ollama_timeout_s)
+            resp.raise_for_status()
+            data = resp.json()
+            msg = data.get("message")
+            content = str(msg.get("content", "")).strip() if isinstance(msg, Mapping) else ""
+            if not content:
+                raise ValueError("Ollama returned empty content")
+            return content
+        finally:
+            self._ollama_inflight = max(0, self._ollama_inflight - 1)
+            if self._ollama_inflight == 0:
+                self._arm_ollama_idle_shutdown()
 
     async def respond(
         self,
@@ -1219,6 +1478,7 @@ class HybridBrain:
                 self.stats["deepseek_failures"] += 1
                 logger.warning("DeepSeek request failed, falling back to Ollama: %s", self._scrub_secret(str(exc)))
 
+        ollama_err: Exception | None = None
         try:
             raw_text = await self._call_ollama(messages, image_b64=image_b64)
             parsed = parse_brain_response(
@@ -1247,17 +1507,28 @@ class HybridBrain:
                 lookup=parsed["lookup"],
             )
         except Exception as exc:
+            ollama_err = exc
             self.stats["ollama_failures"] += 1
             logger.warning("Ollama fallback failed, using local safety net: %s", self._scrub_secret(str(exc)))
 
         self.stats["local_fallbacks"] += 1
         grounded = snark_locked or frustration_active
         fallback_mood = "grounded" if grounded else "chill"
-        fallback_bubble = (
-            "I'm right here—brain's offline for a second, take one small step."
-            if grounded
-            else "Brain's unreachable right now (check API key or local Ollama)."
-        )
+        if grounded:
+            fallback_bubble = "I'm right here—brain's offline for a second, take one small step."
+        elif isinstance(ollama_err, FileNotFoundError):
+            fallback_bubble = "Local Ollama isn't installed (ollama.exe not found)."
+        elif isinstance(ollama_err, httpx.HTTPStatusError) and ollama_err.response.status_code == 404:
+            fallback_bubble = (
+                f"Ollama model '{self.config.ollama_model}' isn't installed "
+                f"(run: ollama pull {self.config.ollama_model})."
+            )
+        elif isinstance(ollama_err, (httpx.TimeoutException, TimeoutError)):
+            fallback_bubble = f"Local Ollama timed out loading '{self.config.ollama_model}'."
+        elif isinstance(ollama_err, httpx.ConnectError):
+            fallback_bubble = "Local Ollama isn't reachable on 127.0.0.1:11434."
+        else:
+            fallback_bubble = "Brain's unreachable right now (check API key or local Ollama)."
         return BrainResponse(
             mood=fallback_mood,
             delay_seconds=0.2,
@@ -1282,6 +1553,7 @@ class HybridBrain:
                 if len(cleaned_lines) >= 20:
                     break
             unprompted = tuple(cleaned_lines)
+        clean_work_signal = " ".join(_UNPROMPTED_CTRL_RE.sub(" ", str(base.work_signal or "")).split())[:160]
         return BrainContext(
             local_time_str=base.local_time_str,
             active_window_process=base.active_window_process,
@@ -1302,6 +1574,7 @@ class HybridBrain:
             unprompted_self_log=unprompted,
             self_lookup_result=None,
             lookup_allowed=False,
+            work_signal=clean_work_signal,
         )
 
     async def generate_autonomous_quip(

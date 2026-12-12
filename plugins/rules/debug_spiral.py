@@ -135,6 +135,15 @@ class DebugSpiralRule:
         if self._cooldown_s > 0.0:
             state.set_fact("debug_spiral.cooldown", True, ttl_s=self._cooldown_s)
 
+        self._ctx.bus.emit_nowait(
+            Event(
+                topic="sense.work.debug_spiral",
+                payload={"alternations": alternations, "window_s": self._window_s},
+                source="debug_spiral",
+                priority=Priority.HIGH,
+            )
+        )
+
         pose = "grounded" if (state.snark_locked or state.frustration_active) else "copilot"
         self._ctx.bus.emit_nowait(
             Event(

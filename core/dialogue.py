@@ -16,7 +16,14 @@ if TYPE_CHECKING:
     from core.state import CompanionState
 
 GROUNDED_SAFE_CATEGORIES: frozenset[str] = frozenset(
-    {"grounded_support", "rewind_frustration_grounded", "debug_spiral_help"}
+    {
+        "grounded_support",
+        "rewind_frustration_grounded",
+        "debug_spiral_help",
+        "stuck_escape_support",
+        "stuck_stall_check",
+        "stuck_or_dodging_ask",
+    }
 )
 
 
