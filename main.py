@@ -385,6 +385,8 @@ async def run_backend(
         await bus.publish(Event(topic="system.stopping", source="main", priority=Priority.HIGH))
         if worker is not None:
             await worker.stop()
+        if rsi_orchestrator is not None:
+            await rsi_orchestrator.stop()
         await loader.stop_all()
         await gate.stop()
         state.detach()

@@ -145,6 +145,8 @@ def _format_failure_bubble(
         return f"RSI #{run_id} ({clean_title}) stopped during planning and was cleaned up cleanly."
     if stage == "building":
         return f"RSI #{run_id} ({clean_title}) stopped during build and was cleaned up cleanly."
+    if stage == "commit":
+        return f"RSI #{run_id} ({clean_title}) passed verification but couldn't commit its worktree changes and was cleaned up cleanly."
     return f"RSI #{run_id} ({clean_title}) did not pass verification and was cleaned up cleanly."
 
 
@@ -186,6 +188,9 @@ class RSIOrchestrator:
         self._now_utc_provider = now_utc_provider
         self._run_lock = asyncio.Lock()
         self._active_task: asyncio.Task[dict[str, Any]] | None = None
+        self._active_run_id: int | None = None
+        self._active_run_title: str = ""
+        self._active_run_placeholder: dict[str, Any] | None = None
         self._starting: bool = False
 
     def _default_session_factory(
@@ -395,12 +400,14 @@ class RSIOrchestrator:
         title: str,
         stage: str,
         err_msg: str,
-        exc: Exception | None = None,
+        exc: BaseException | None = None,
         wt_path: Path | None = None,
         branch_name: str | None = None,
         conv_id: str | None = None,
         transcript: list[dict[str, Any]] | None = None,
         last_report: VerificationReport | None = None,
+        proposal_override: Mapping[str, Any] | None = None,
+        notify: bool = True,
     ) -> dict[str, Any] | None:
         if wt_path is not None or branch_name is not None:
             try:
@@ -414,28 +421,91 @@ class RSIOrchestrator:
             except Exception:
                 logger.warning("Failed cleaning up worktree for RSI #%d", run_id, exc_info=True)
 
+        update_kwargs: dict[str, Any] = {
+            "status": "failed",
+            "agy_conversation_id": conv_id,
+            "transcript": transcript if transcript else None,
+            "worktree_path": None,
+            "diff_stat": last_report.diff_stat if last_report is not None else None,
+            "verification": last_report.to_dict() if last_report is not None else None,
+            "error": err_msg,
+            "now": self._now_utc(),
+        }
+        if proposal_override is not None:
+            update_kwargs["proposal"] = dict(proposal_override)
+
         failed_row = await asyncio.to_thread(
             self.memory.update_rsi_run,
             run_id,
-            status="failed",
-            agy_conversation_id=conv_id,
-            transcript=transcript if transcript else None,
-            worktree_path=None,
-            diff_stat=last_report.diff_stat if last_report is not None else None,
-            verification=last_report.to_dict() if last_report is not None else None,
-            error=err_msg,
-            now=self._now_utc(),
+            **update_kwargs,
         )
         await self._log_activity(
             "rsi_build_failed",
             f"RSI #{run_id} failed during {stage} ({title}): {err_msg}",
             run_id=run_id,
         )
-        self._notify_breakpoint_bubble(
-            _format_failure_bubble(run_id=run_id, title=title, stage=stage, exc=exc),
-            pose="chill",
-        )
+        if notify:
+            bubble_exc = exc if isinstance(exc, Exception) else None
+            self._notify_breakpoint_bubble(
+                _format_failure_bubble(run_id=run_id, title=title, stage=stage, exc=bubble_exc),
+                pose="chill",
+            )
         return failed_row
+
+    async def _is_run_still_in_progress(self, run_id: int) -> dict[str, Any] | None:
+        if self.memory is None or not hasattr(self.memory, "get_rsi_run"):
+            return None
+        try:
+            row = await asyncio.to_thread(self.memory.get_rsi_run, run_id)
+        except Exception:
+            return None
+        if row is not None and str(row.get("status", "")) in ("diagnosing", "planning", "building", "verifying"):
+            return row
+        return None
+
+    async def stop(self, *, timeout_s: float = 5.0) -> None:
+        """Cancel any active background RSI run and ensure no zombie in-progress row remains."""
+        task = self._active_task
+        active_id = self._active_run_id
+        active_title = self._active_run_title
+        active_placeholder = dict(self._active_run_placeholder) if self._active_run_placeholder else None
+
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=max(0.5, float(timeout_s)))
+            except TimeoutError:
+                logger.warning("Timed out waiting for cancelled RSI task to stop")
+
+        if active_id is not None:
+            row = await self._is_run_still_in_progress(active_id)
+            if row is not None:
+                stage_name = "diagnosis" if str(row.get("status", "")) == "diagnosing" else str(row.get("status", "diagnosis"))
+                proposal_override = (
+                    {**active_placeholder, "status": "failed"}
+                    if (active_placeholder is not None and stage_name == "diagnosis")
+                    else None
+                )
+                try:
+                    await self._finalize_failed_run(
+                        run_id=active_id,
+                        title=active_title or str(row.get("title") or f"RSI #{active_id}"),
+                        stage=stage_name,
+                        err_msg=f"CancelledError: RSI run cancelled during {stage_name}.",
+                        wt_path=Path(row["worktree_path"]) if row.get("worktree_path") else None,
+                        branch_name=row.get("branch_name"),
+                        conv_id=row.get("agy_conversation_id"),
+                        transcript=row.get("transcript") or None,
+                        proposal_override=proposal_override,
+                        notify=False,
+                    )
+                except Exception:
+                    logger.warning("Failed finalizing cancelled RSI #%d during stop()", active_id, exc_info=True)
+
+        self._active_task = None
+        self._active_run_id = None
+        self._active_run_title = ""
+        self._active_run_placeholder = None
 
     async def start_background_run(
         self,
@@ -471,6 +541,9 @@ class RSIOrchestrator:
                 now=now_utc,
             )
             run_id = int(run_row["id"])
+            self._active_run_id = run_id
+            self._active_run_title = init_title
+            self._active_run_placeholder = dict(init_proposal)
 
             async def _runner() -> dict[str, Any]:
                 try:
@@ -480,18 +553,40 @@ class RSIOrchestrator:
                         self_inspect_snapshot=self_inspect_snapshot,
                         existing_run_id=run_id,
                         initial_title=init_title,
+                        initial_placeholder=init_proposal,
                         started_at_utc=now_utc,
                     )
+                except asyncio.CancelledError:
+                    row = await self._is_run_still_in_progress(run_id)
+                    if row is not None:
+                        try:
+                            await asyncio.shield(
+                                self._finalize_failed_run(
+                                    run_id=run_id,
+                                    title=init_title,
+                                    stage="diagnosis",
+                                    err_msg="CancelledError: RSI run cancelled before completion.",
+                                    proposal_override={**init_proposal, "status": "failed"},
+                                    notify=False,
+                                )
+                            )
+                        except BaseException:
+                            logger.warning("Failed finalizing cancelled RSI #%d", run_id, exc_info=True)
+                    raise
                 except Exception as exc:
                     err_msg = sanitize_rsi_text(f"{type(exc).__name__}: {exc}", max_len=600)
                     logger.warning("Background RSI run #%d failed unexpectedly: %s", run_id, err_msg)
-                    failed_row = await self._finalize_failed_run(
-                        run_id=run_id,
-                        title=init_title,
-                        stage="diagnosis",
-                        err_msg=err_msg,
-                        exc=exc,
-                    )
+                    row = await self._is_run_still_in_progress(run_id)
+                    failed_row: dict[str, Any] | None = None
+                    if row is not None:
+                        failed_row = await self._finalize_failed_run(
+                            run_id=run_id,
+                            title=init_title,
+                            stage="diagnosis",
+                            err_msg=err_msg,
+                            exc=exc,
+                            proposal_override={**init_proposal, "status": "failed"},
+                        )
                     return {
                         "ok": False,
                         "run_id": run_id,
@@ -499,6 +594,11 @@ class RSIOrchestrator:
                         "error": err_msg,
                         "run": failed_row,
                     }
+                finally:
+                    if self._active_run_id == run_id:
+                        self._active_run_id = None
+                        self._active_run_title = ""
+                        self._active_run_placeholder = None
 
             self._active_task = asyncio.create_task(_runner(), name="desktop_friend:rsi_run")
         finally:
@@ -523,6 +623,7 @@ class RSIOrchestrator:
         self_inspect_snapshot: Mapping[str, Any] | None = None,
         existing_run_id: int | None = None,
         initial_title: str | None = None,
+        initial_placeholder: Mapping[str, Any] | None = None,
         started_at_utc: datetime | None = None,
     ) -> dict[str, Any]:
         """Execute one full isolated-worktree RSI cycle end-to-end (never touching main)."""
@@ -531,6 +632,7 @@ class RSIOrchestrator:
                 trigger_source=trigger_source,
                 user_goal=user_goal,
             )
+            placeholder_proposal = dict(initial_placeholder) if initial_placeholder is not None else dict(init_proposal)
             if existing_run_id is None:
                 now_utc = self._now_utc()
                 allowed, reason = await self.check_budget_and_cooldown(
@@ -545,7 +647,7 @@ class RSIOrchestrator:
                     slug=init_slug,
                     title=init_title,
                     trigger_source=trigger_source,
-                    proposal=init_proposal,
+                    proposal=placeholder_proposal,
                     status="diagnosing",
                     now=now_utc,
                 )
@@ -557,6 +659,7 @@ class RSIOrchestrator:
                 run_title = initial_title or init_title
 
             stage = "diagnosis"
+            has_full_proposal = False
             wt_path: Path | None = None
             branch_name: str | None = None
             base_sha: str | None = None
@@ -582,6 +685,7 @@ class RSIOrchestrator:
                             self.memory.update_rsi_run,
                             run_id,
                             status="failed",
+                            proposal={**placeholder_proposal, "status": "failed"},
                             error="No actionable upgrade needed.",
                             now=self._now_utc(),
                         )
@@ -597,6 +701,7 @@ class RSIOrchestrator:
                     status="diagnosing",
                     now=self._now_utc(),
                 )
+                has_full_proposal = True
                 await self._log_activity("rsi_proposed", f"RSI #{run_id} proposed: {proposal.title}", run_id=run_id)
 
                 # 2. Create isolated sibling worktree (strict repo-root assertion inside)
@@ -764,11 +869,38 @@ class RSIOrchestrator:
                     "run": updated,
                 }
 
+            except asyncio.CancelledError:
+                if not conv_id and active_session is not None:
+                    conv_id = active_session.conversation_id
+                err_msg = f"CancelledError: RSI run cancelled during {stage}."
+                logger.warning("RSI run #%d cancelled during %s", run_id, stage)
+                proposal_override = {**placeholder_proposal, "status": "failed"} if not has_full_proposal else None
+                try:
+                    await asyncio.shield(
+                        self._finalize_failed_run(
+                            run_id=run_id,
+                            title=run_title,
+                            stage=stage,
+                            err_msg=err_msg,
+                            wt_path=wt_path,
+                            branch_name=branch_name,
+                            conv_id=conv_id,
+                            transcript=transcript,
+                            last_report=last_report,
+                            proposal_override=proposal_override,
+                            notify=False,
+                        )
+                    )
+                except BaseException:
+                    logger.warning("Failed finalizing cancelled RSI #%d", run_id, exc_info=True)
+                raise
+
             except (ProposalRejectedError, AgyAuthError, AgyQuotaExhaustedError, AgyError, Exception) as exc:
                 if not conv_id and active_session is not None:
                     conv_id = active_session.conversation_id
                 err_msg = sanitize_rsi_text(f"{type(exc).__name__}: {exc}", max_len=600)
                 logger.warning("RSI run #%d failed during %s: %s", run_id, stage, err_msg)
+                proposal_override = {**placeholder_proposal, "status": "failed"} if not has_full_proposal else None
                 failed_row = await self._finalize_failed_run(
                     run_id=run_id,
                     title=run_title,
@@ -780,6 +912,7 @@ class RSIOrchestrator:
                     conv_id=conv_id,
                     transcript=transcript,
                     last_report=last_report,
+                    proposal_override=proposal_override,
                 )
                 out: dict[str, Any] = {
                     "ok": False,

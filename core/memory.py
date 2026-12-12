@@ -108,7 +108,8 @@ _RSI_QUOTA_ELIGIBLE_SQL: str = (
     "NOT ("
     "status = 'failed' "
     "AND (agy_conversation_id IS NULL OR TRIM(agy_conversation_id) = '') "
-    "AND (worktree_path IS NULL OR TRIM(worktree_path) = '')"
+    "AND (worktree_path IS NULL OR TRIM(worktree_path) = '') "
+    "AND (transcript_json IS NULL OR TRIM(transcript_json) IN ('', '[]'))"
     ")"
 )
 DEFAULT_ACTIVITY_LOG_MAX_ROWS: int = 500

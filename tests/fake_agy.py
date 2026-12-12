@@ -70,6 +70,11 @@ def main(argv: list[str]) -> int:
     scenario = os.environ.get("FAKE_AGY_SCENARIO", "happy_path").strip()
     cwd = Path(os.getcwd())
 
+    if scenario == "quota_before_init":
+        sys.stderr.write("Quota exhausted before init\n")
+        sys.stderr.flush()
+        return 3
+
     _emit({"event": "init", "conversation_id": conv_id, "mode": "auto"})
 
     turn_num = 0

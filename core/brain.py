@@ -154,6 +154,8 @@ STATIC_SYSTEM_PROMPT: Final[str] = (
 )
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", flags=re.IGNORECASE)
+_JSON_OPEN_FENCE_RE = re.compile(r"```json[ \t]*(?:\r?\n)?", flags=re.IGNORECASE)
+_OPEN_FENCE_RE = re.compile(r"```(?:[A-Za-z0-9_-]+)?[ \t]*(?:\r?\n)?", flags=re.IGNORECASE)
 _LEADING_FENCE_RE = re.compile(r"^\s*```(?:[A-Za-z0-9_-]+)?[ \t]*(?:\r?\n)?", flags=re.IGNORECASE)
 _TRAILING_FENCE_RE = re.compile(r"(?:\r?\n)?[ \t]*```\s*$")
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+", flags=re.IGNORECASE)
@@ -416,6 +418,20 @@ def _extract_outermost_json_dict(text: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _extract_outermost_fenced_span(text: str) -> str | None:
+    """Return text between the opening markdown fence (preferring ```json) and the last closing fence."""
+    open_match = _JSON_OPEN_FENCE_RE.search(text) or _OPEN_FENCE_RE.search(text)
+    if open_match is None:
+        return None
+    start = open_match.end()
+    close_idx = text.rfind("```")
+    if close_idx <= start:
+        candidate = text[start:].strip()
+        return candidate or None
+    candidate = text[start:close_idx].strip()
+    return candidate or None
+
+
 def _parse_json_object(text: str) -> dict[str, Any] | None:
     stripped = str(text or "").strip()
     if not stripped:
@@ -438,6 +454,17 @@ def _parse_json_object(text: str) -> dict[str, Any] | None:
             outer_unfenced = _extract_outermost_json_dict(unfenced)
             if outer_unfenced is not None:
                 return outer_unfenced
+
+    fenced_span = _extract_outermost_fenced_span(stripped)
+    if fenced_span and fenced_span != stripped:
+        try:
+            parsed_span = json.loads(fenced_span)
+            if isinstance(parsed_span, dict):
+                return parsed_span
+        except json.JSONDecodeError:
+            outer_span = _extract_outermost_json_dict(fenced_span)
+            if outer_span is not None:
+                return outer_span
 
     for match in _FENCE_RE.finditer(stripped):
         inner = match.group(1).strip()
@@ -476,21 +503,29 @@ def _extract_message_text(message: Mapping[str, Any]) -> str:
 
 
 def _ensure_json_prompt_mention(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Ensure messages mention JSON so DeepSeek accepts response_format={'type': 'json_object'}."""
+    """Ensure a system or user message mentions JSON so DeepSeek accepts response_format={'type': 'json_object'}."""
     copied = [dict(m) for m in messages]
-    if any("json" in _extract_message_text(m).lower() for m in copied):
-        return copied
-    if (
-        copied
-        and str(copied[0].get("role", "")).strip().lower() == "system"
-        and isinstance(copied[0].get("content"), str)
+    if any(
+        str(m.get("role", "")).strip().lower() in ("system", "user")
+        and "json" in _extract_message_text(m).lower()
+        for m in copied
     ):
-        base = copied[0]["content"].rstrip()
-        copied[0] = {
-            **copied[0],
-            "content": f"{base}\nRespond with a valid JSON object." if base else "Respond with a valid JSON object.",
-        }
         return copied
+    if copied and str(copied[0].get("role", "")).strip().lower() == "system":
+        first_content = copied[0].get("content")
+        if isinstance(first_content, str):
+            base = first_content.rstrip()
+            copied[0] = {
+                **copied[0],
+                "content": f"{base}\nRespond with a valid JSON object." if base else "Respond with a valid JSON object.",
+            }
+            return copied
+        if isinstance(first_content, list):
+            copied[0] = {
+                **copied[0],
+                "content": [*first_content, {"type": "text", "text": "Respond with a valid JSON object."}],
+            }
+            return copied
     return [{"role": "system", "content": "Respond with a valid JSON object."}, *copied]
 
 
@@ -849,6 +884,8 @@ def parse_brain_response(
 
 
 def _extract_choice_message(data: Mapping[str, Any]) -> tuple[str, list[dict[str, Any]], str | None]:
+    if not isinstance(data, Mapping):
+        return "", [], None
     choices = data.get("choices")
     if not isinstance(choices, list) or not choices:
         return "", [], None
@@ -908,6 +945,8 @@ def _extract_choice_content(data: Mapping[str, Any]) -> str:
 
 
 def _extract_choice_finish_reason(data: Mapping[str, Any]) -> str:
+    if not isinstance(data, Mapping):
+        return "invalid_response"
     choices = data.get("choices")
     if not isinstance(choices, list) or not choices:
         return "missing_choices"
@@ -922,6 +961,8 @@ def _extract_choice_finish_reason(data: Mapping[str, Any]) -> str:
 
 
 def _extract_usage_tokens(data: Mapping[str, Any]) -> tuple[int, int, int]:
+    if not isinstance(data, Mapping):
+        return 0, 0, 0
     usage = data.get("usage")
     if not isinstance(usage, Mapping):
         return 0, 0, 0
@@ -1799,6 +1840,7 @@ class HybridBrain:
         total_hit_tok = 0
 
         data1: dict[str, Any] | None = None
+        finish_reason1: str | None = None
         try:
             data1 = await self._post_deepseek_with_retry(
                 client,
@@ -1851,11 +1893,16 @@ class HybridBrain:
             )
 
         retry_messages = _with_json_only_retry_reminder(prepared_messages)
+        retry_max_tokens = (
+            max(requested_max_tokens, min(4096, max(2048, requested_max_tokens * 2)))
+            if finish_reason1 == "length"
+            else max(1200, requested_max_tokens)
+        )
         payload2: dict[str, Any] = {
             "model": self.config.deepseek_model,
             "messages": retry_messages,
             "reasoning_effort": "none",
-            "max_tokens": max(1200, requested_max_tokens),
+            "max_tokens": retry_max_tokens,
             "temperature": self.config.banter_temperature,
             "tool_choice": "none",
             "response_format": {"type": "json_object"},
