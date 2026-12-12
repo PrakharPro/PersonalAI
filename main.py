@@ -58,6 +58,7 @@ async def run_backend(
     overlay_cfg = cfg.get("overlay", {})
     memory_cfg = cfg.get("memory", {})
     brain_cfg = cfg.get("brain", {})
+    vision_cfg = cfg.get("vision", {})
 
     level_name = log_level_override or str(app_cfg.get("log_level", "INFO"))
     _configure_logging(level_name)
@@ -101,7 +102,10 @@ async def run_backend(
     signal.signal(signal.SIGINT, _signal_handler)
     signal.signal(signal.SIGTERM, _signal_handler)
 
-    state = CompanionState(default_mood=str(app_cfg.get("default_pose", "chill")))
+    state = CompanionState(
+        default_mood=str(app_cfg.get("default_pose", "chill")),
+        allow_assistant_peek=bool(vision_cfg.get("allow_assistant_peek", True)),
+    )
     state.attach(bus)
 
     pool_rel = Path(str(dialogue_cfg.get("pool_path", "data/dialogue_pool.json")))
@@ -149,6 +153,19 @@ async def run_backend(
     try:
         if memory_store is not None:
             await asyncio.to_thread(memory_store.initialize)
+            contract_max_h = max(0.0, float(memory_cfg.get("contract_resume_max_hours", 6.0)))
+            snapshot = await asyncio.to_thread(memory_store.load_runtime_state)
+            rehydrate_res = state.apply_runtime_snapshot(
+                snapshot,
+                contract_resume_max_hours=contract_max_h,
+            )
+            if brain is not None:
+                brain.set_privacy_mode(state.privacy_mode)
+            if rehydrate_res.get("contract_expired"):
+                await asyncio.to_thread(
+                    memory_store.save_runtime_state,
+                    state.to_runtime_snapshot(),
+                )
         await gate.start()
         started = await loader.start_all()
         logger.info("Loaded plugins: %s", ", ".join(started) if started else "(none)")

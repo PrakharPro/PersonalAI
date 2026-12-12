@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import base64
 import io
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 from PIL import Image
@@ -13,6 +14,50 @@ from ui.protocol import COMPANION_WINDOW_TITLES
 _IGNORED_COMPANION_TITLES = COMPANION_WINDOW_TITLES
 _MIN_WINDOW_SPAN_PX = 32
 _MIN_DOWNSCALE_DIMENSION_PX = 320
+
+DEFAULT_PEEK_DENYLIST: tuple[str, ...] = (
+    "1password",
+    "bitwarden",
+    "keepass",
+    "incognito",
+    "inprivate",
+    "bank",
+    "upi",
+    "paypal",
+    "sign in",
+    "login",
+    "password",
+    ".env",
+    "secret",
+    "credentials",
+    "token",
+)
+
+
+def check_sensitive_window(
+    title: str,
+    process: str = "",
+    *,
+    denylist: Iterable[str] = DEFAULT_PEEK_DENYLIST,
+) -> str | None:
+    """Return the matched denylist pattern if the active window looks sensitive, else None."""
+    title_l = str(title or "").strip().lower()
+    proc_l = str(process or "").strip().lower()
+    if not title_l and not proc_l:
+        return None
+    haystacks = (title_l, proc_l)
+    for raw_pat in denylist:
+        pat = str(raw_pat or "").strip().lower()
+        if not pat:
+            continue
+        if len(pat) <= 3 and pat.isalnum():
+            pat_re = re.compile(rf"(?<![a-z0-9]){re.escape(pat)}(?![a-z0-9])")
+            if any(pat_re.search(hay) for hay in haystacks if hay):
+                return pat
+        else:
+            if any(pat in hay for hay in haystacks if hay):
+                return pat
+    return None
 
 
 @dataclass(frozen=True, slots=True)

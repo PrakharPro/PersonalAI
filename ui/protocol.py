@@ -76,6 +76,7 @@ def msg_sync(
     snark_locked: bool | None = None,
     active_contract: dict[str, Any] | None = None,
     privacy_mode: bool | None = None,
+    allow_assistant_peek: bool | None = None,
     props: list[str] | tuple[str, ...] | None = None,
     ts: float | None = None,
 ) -> dict[str, Any]:
@@ -93,6 +94,8 @@ def msg_sync(
         payload["active_contract"] = active_contract
     if privacy_mode is not None:
         payload["privacy_mode"] = bool(privacy_mode)
+    if allow_assistant_peek is not None:
+        payload["allow_assistant_peek"] = bool(allow_assistant_peek)
     if props is not None:
         payload["props"] = normalize_props(props)
     return payload
@@ -271,6 +274,20 @@ def msg_toggle_privacy_mode(
 ) -> dict[str, Any]:
     return {
         "type": "toggle_privacy_mode",
+        "enabled": None if enabled is None else bool(enabled),
+        "reason": reason,
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_toggle_screen_peek(
+    *,
+    enabled: bool | None = None,
+    reason: str = "user_toggle",
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "toggle_screen_peek",
         "enabled": None if enabled is None else bool(enabled),
         "reason": reason,
         "ts": time.time() if ts is None else ts,

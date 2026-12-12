@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -12,9 +13,9 @@ from core.brain import BrainContext, BrainResponse
 from core.bus import Event, Priority
 from core.gate import ReactionIntent
 from core.loader import PluginContext, rule
-from core.memory import format_activity_micro_entry
+from core.memory import DEFAULT_CHAT_TURNS_MAX_ROWS, format_activity_micro_entry
 from core.state import CompanionState
-from core.vision import capture_screen_on_demand
+from core.vision import DEFAULT_PEEK_DENYLIST, capture_screen_on_demand, check_sensitive_window
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +84,26 @@ _WORK_CALIBRATE_BREAK_EXACT = frozenset(
 MAX_LOOKUP_HOPS: int = 1
 _PRIVACY_ON_EXACT = frozenset({"/privacy on", "privacy mode", "offline mode"})
 _PRIVACY_OFF_EXACT = frozenset({"/privacy off", "cloud mode"})
+_PEEK_OFF_EXACT = frozenset(
+    {
+        "don't look at my screen",
+        "dont look at my screen",
+        "do not look at my screen",
+        "stop looking at my screen",
+        "disable screen peek",
+        "screen peek off",
+        "/peek off",
+    }
+)
+_PEEK_ON_EXACT = frozenset(
+    {
+        "you can look at my screen",
+        "allow screen peek",
+        "enable screen peek",
+        "screen peek on",
+        "/peek on",
+    }
+)
 _REMEMBER_PREFIXES: tuple[str, ...] = ("remember:", "remember that ")
 
 _MGMT_WORD_RE = re.compile(
@@ -447,6 +468,22 @@ def classify_quick_reply(
             clean_text=raw,
         )
 
+    if low_norm in _PEEK_OFF_EXACT:
+        return QuickReplyClassification(
+            kind="screen_peek_off",
+            mode="banter",
+            needs_vision=False,
+            clean_text=raw,
+        )
+
+    if low_norm in _PEEK_ON_EXACT:
+        return QuickReplyClassification(
+            kind="screen_peek_on",
+            mode="banter",
+            needs_vision=False,
+            clean_text=raw,
+        )
+
     matched_remember, memory_fact = _strip_ci_prefix(raw, _REMEMBER_PREFIXES)
     if matched_remember:
         return QuickReplyClassification(
@@ -488,7 +525,17 @@ def _format_rolling_summary(summary: Any) -> str:
 
 @rule(
     "brain_chat",
-    subscribes=("user.quick_reply", "brain.query", "state.privacy_mode.set", "chat.clear", "chat.cancel"),
+    subscribes=(
+        "user.quick_reply",
+        "brain.query",
+        "state.privacy_mode.set",
+        "state.snark_lock.set",
+        "state.contract.set",
+        "state.contract.cleared",
+        "state.screen_peek.set",
+        "chat.clear",
+        "chat.cancel",
+    ),
     priority=Priority.HIGH,
     description="Routes quick replies and brain queries through HybridBrain with shortcuts, vision, and memory",
 )
@@ -499,18 +546,106 @@ class BrainChatRule:
         self,
         *,
         now_dt_provider: Callable[[], datetime] = datetime.now,
+        wall_clock: Callable[[], float] = time.time,
+        state_persist_debounce_s: float = 0.05,
     ) -> None:
         self._now_dt_provider = now_dt_provider
+        self._wall_clock = wall_clock
+        self._state_persist_debounce_s = max(0.0, float(state_persist_debounce_s))
         self._ctx: PluginContext | None = None
         self._generation: int = 0
         self._active_task: asyncio.Task[None] | None = None
+        self._allow_assistant_peek: bool = True
+        self._peek_denylist: tuple[str, ...] = DEFAULT_PEEK_DENYLIST
+        self._contract_resume_max_hours: float = 6.0
+        self._chat_rehydrate_limit: int = 8
+        self._chat_rehydrate_max_age_hours: float = 24.0
+        self._chat_turns_max_rows: int = DEFAULT_CHAT_TURNS_MAX_ROWS
+        self._core_memories_cache: tuple[str, ...] | None = None
+        self._persist_timer: asyncio.TimerHandle | None = None
+        self._persist_dirty: bool = False
+        self._persist_tasks: set[asyncio.Task[Any]] = set()
+        self._persist_lock: asyncio.Lock | None = None
 
     async def start(self, ctx: PluginContext) -> None:
         self._ctx = ctx
         self._generation = 0
         self._active_task = None
+        self._core_memories_cache = None
+        self._cancel_persist_timer()
+        self._persist_dirty = False
+        self._persist_lock = asyncio.Lock()
+
+        vision_cfg = ctx.global_config.get("vision", {}) if isinstance(ctx.global_config, Mapping) else {}
+        if not isinstance(vision_cfg, Mapping):
+            vision_cfg = {}
+        self._allow_assistant_peek = bool(vision_cfg.get("allow_assistant_peek", True))
+        raw_denylist = vision_cfg.get("peek_denylist")
+        if isinstance(raw_denylist, (list, tuple, set)):
+            cleaned_deny = tuple(str(p).strip() for p in raw_denylist if str(p).strip())
+            self._peek_denylist = cleaned_deny or DEFAULT_PEEK_DENYLIST
+        else:
+            self._peek_denylist = DEFAULT_PEEK_DENYLIST
+
+        mem_cfg = ctx.global_config.get("memory", {}) if isinstance(ctx.global_config, Mapping) else {}
+        if not isinstance(mem_cfg, Mapping):
+            mem_cfg = {}
+        self._contract_resume_max_hours = max(0.0, float(mem_cfg.get("contract_resume_max_hours", 6.0)))
+        self._chat_turns_max_rows = max(1, int(mem_cfg.get("chat_turns_max_rows", DEFAULT_CHAT_TURNS_MAX_ROWS)))
+        self._chat_rehydrate_limit = max(1, int(mem_cfg.get("chat_rehydrate_limit", 8)))
+        self._chat_rehydrate_max_age_hours = max(0.0, float(mem_cfg.get("chat_rehydrate_max_age_hours", 24.0)))
+
+        state = self._state()
+        if state is not None and hasattr(state, "set_allow_assistant_peek"):
+            state.set_allow_assistant_peek(self._allow_assistant_peek)
+
+        if ctx.memory is not None:
+            if (
+                state is not None
+                and not bool(getattr(state, "_runtime_rehydrated", False))
+                and hasattr(ctx.memory, "load_runtime_state")
+                and hasattr(state, "apply_runtime_snapshot")
+            ):
+                try:
+                    snapshot = await asyncio.to_thread(ctx.memory.load_runtime_state)
+                    res = state.apply_runtime_snapshot(
+                        snapshot,
+                        contract_resume_max_hours=self._contract_resume_max_hours,
+                        now_epoch=self._wall_clock(),
+                    )
+                    if ctx.brain is not None:
+                        ctx.brain.set_privacy_mode(state.privacy_mode)
+                    if res.get("contract_expired") and hasattr(ctx.memory, "save_runtime_state"):
+                        await asyncio.to_thread(
+                            ctx.memory.save_runtime_state,
+                            state.to_runtime_snapshot(now_epoch=self._wall_clock()),
+                        )
+                except Exception:
+                    logger.debug("Failed rehydrating runtime state snapshot", exc_info=True)
+
+            if (
+                ctx.brain is not None
+                and hasattr(ctx.memory, "get_recent_chat_turns")
+                and hasattr(ctx.brain, "rehydrate_history")
+            ):
+                try:
+                    turns = await asyncio.to_thread(
+                        ctx.memory.get_recent_chat_turns,
+                        limit=self._chat_rehydrate_limit,
+                        max_age_hours=self._chat_rehydrate_max_age_hours,
+                        now=self._wall_clock(),
+                    )
+                    now_utc = datetime.fromtimestamp(float(self._wall_clock()), tz=timezone.utc)
+                    ctx.brain.rehydrate_history(turns, now_dt=now_utc)
+                except Exception:
+                    logger.debug("Failed rehydrating chat turns history", exc_info=True)
 
     async def stop(self) -> None:
+        self._cancel_persist_timer()
+        await self.flush_runtime_state()
+        if self._persist_tasks:
+            await asyncio.gather(*list(self._persist_tasks), return_exceptions=True)
+            self._persist_tasks.clear()
         self._generation += 1
         task = self._active_task
         self._active_task = None
@@ -518,6 +653,85 @@ class BrainChatRule:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         self._ctx = None
+
+    def invalidate_core_memories_cache(self) -> None:
+        self._core_memories_cache = None
+
+    async def _get_persistent_goals_prefs(self, memory: Any) -> tuple[str, ...]:
+        if memory is None or not hasattr(memory, "list_active_compact"):
+            return ()
+        if self._core_memories_cache is not None:
+            return self._core_memories_cache
+        rows = await asyncio.to_thread(
+            memory.list_active_compact,
+            5,
+            categories=("goals", "preferences"),
+        )
+        formatted = tuple(
+            f"id={mid} [{cat}] {' '.join(str(content).split())}"
+            for mid, cat, content in rows
+        )
+        self._core_memories_cache = formatted
+        return formatted
+
+    def _cancel_persist_timer(self) -> None:
+        if self._persist_timer is not None:
+            self._persist_timer.cancel()
+            self._persist_timer = None
+
+    def _schedule_runtime_state_persist(self) -> None:
+        if self._ctx is None or self._ctx.memory is None:
+            return
+        self._persist_dirty = True
+        self._cancel_persist_timer()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._persist_timer = loop.call_later(
+            self._state_persist_debounce_s,
+            self._on_persist_timer_fired,
+        )
+
+    def _on_persist_timer_fired(self) -> None:
+        self._persist_timer = None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self.flush_runtime_state(), name="brain_chat:persist_runtime")
+        self._persist_tasks.add(task)
+        task.add_done_callback(self._persist_tasks.discard)
+
+    async def flush_runtime_state(self) -> None:
+        if not self._persist_dirty:
+            return
+        ctx = self._ctx
+        if ctx is None or ctx.memory is None or not hasattr(ctx.memory, "save_runtime_state"):
+            self._persist_dirty = False
+            return
+        state = self._state()
+        if state is None or not hasattr(state, "to_runtime_snapshot"):
+            self._persist_dirty = False
+            return
+        if self._persist_lock is None:
+            self._persist_lock = asyncio.Lock()
+        async with self._persist_lock:
+            if not self._persist_dirty:
+                return
+            self._persist_dirty = False
+            snapshot = state.to_runtime_snapshot(now_epoch=self._wall_clock())
+            try:
+                await asyncio.to_thread(ctx.memory.save_runtime_state, snapshot)
+            except Exception:
+                logger.debug("Failed persisting runtime state snapshot", exc_info=True)
+
+    def _is_screen_peek_enabled(self, state: CompanionState | None) -> bool:
+        if not self._allow_assistant_peek:
+            return False
+        if state is not None and not bool(getattr(state, "allow_assistant_peek", True)):
+            return False
+        return True
 
     def _state(self) -> CompanionState | None:
         if self._ctx is None:
@@ -641,6 +855,19 @@ class BrainChatRule:
             enabled = bool(event.payload.get("enabled", False))
             if self._ctx.brain is not None:
                 self._ctx.brain.set_privacy_mode(enabled)
+            self._schedule_runtime_state_persist()
+            return
+
+        if event.topic in ("state.snark_lock.set", "state.contract.set", "state.contract.cleared"):
+            self._schedule_runtime_state_persist()
+            return
+
+        if event.topic == "state.screen_peek.set":
+            enabled = bool(event.payload.get("enabled", True))
+            self._allow_assistant_peek = enabled
+            state = self._state()
+            if state is not None and hasattr(state, "set_allow_assistant_peek"):
+                state.set_allow_assistant_peek(enabled)
             return
 
         if event.topic == "chat.clear":
@@ -651,6 +878,11 @@ class BrainChatRule:
                 prev_task.cancel()
             if self._ctx.brain is not None and hasattr(self._ctx.brain, "clear_history"):
                 self._ctx.brain.clear_history()
+            if self._ctx.memory is not None and hasattr(self._ctx.memory, "clear_chat_turns"):
+                try:
+                    await asyncio.to_thread(self._ctx.memory.clear_chat_turns)
+                except Exception:
+                    logger.debug("Failed clearing persisted chat turns", exc_info=True)
             self._emit_chat_status("idle", "")
             return
 
@@ -973,6 +1205,44 @@ class BrainChatRule:
                 )
                 return
 
+            if classified.kind == "screen_peek_off":
+                self._allow_assistant_peek = False
+                if state is not None and hasattr(state, "set_allow_assistant_peek"):
+                    state.set_allow_assistant_peek(False)
+                self._ctx.bus.emit_nowait(
+                    Event(
+                        topic="state.screen_peek.set",
+                        payload={"enabled": False, "reason": "user_quick_reply"},
+                        source="brain_chat",
+                        priority=Priority.HIGH,
+                    )
+                )
+                self._emit_reply_intent(
+                    text="Got it—screen peek is off. I won't look unless you attach a screenshot.",
+                    pose="grounded" if snark_locked_now else "chill",
+                    surface=surface,
+                )
+                return
+
+            if classified.kind == "screen_peek_on":
+                self._allow_assistant_peek = True
+                if state is not None and hasattr(state, "set_allow_assistant_peek"):
+                    state.set_allow_assistant_peek(True)
+                self._ctx.bus.emit_nowait(
+                    Event(
+                        topic="state.screen_peek.set",
+                        payload={"enabled": True, "reason": "user_quick_reply"},
+                        source="brain_chat",
+                        priority=Priority.HIGH,
+                    )
+                )
+                self._emit_reply_intent(
+                    text="Screen peek is back on. I'll still stay out of private or sensitive windows.",
+                    pose="grounded" if snark_locked_now else "chill",
+                    surface=surface,
+                )
+                return
+
             if classified.kind == "remember":
                 fact = classified.argument.strip()
                 if not fact:
@@ -1012,6 +1282,7 @@ class BrainChatRule:
                     target_ids=[int(rec.id)],
                     trigger_source="user_chat",
                 )
+                self.invalidate_core_memories_cache()
                 self._emit_reply_intent(
                     text=f"Noted: {fact}",
                     pose="grounded" if snark_locked_now else "chill",
@@ -1331,6 +1602,8 @@ class BrainChatRule:
                     "Enabled privacy mode (local Ollama only)" if enabled else "Disabled privacy mode (cloud enabled)",
                     trigger_source="user_chat",
                 )
+        if (report.added_count + report.deleted_count + report.updated_count + report.restored_count) > 0:
+            self.invalidate_core_memories_cache()
         return report
 
     async def _execute_readonly_lookup(
@@ -1444,7 +1717,11 @@ class BrainChatRule:
             )
 
             image_b64: str | None = None
-            if needs_vision and not (state is not None and state.fullscreen_active):
+            if (
+                needs_vision
+                and provenance != "external_untrusted"
+                and not (state is not None and state.fullscreen_active)
+            ):
                 can_vision = (not privacy_active) or bool(brain.config.ollama_supports_vision)
                 if can_vision:
                     try:
@@ -1472,6 +1749,7 @@ class BrainChatRule:
             active_memory_inventory: tuple[str, ...] | None = None
             activity_log: tuple[str, ...] | None = None
             recent_self_log: tuple[str, ...] | None = None
+            persistent_goals_prefs: tuple[str, ...] | None = None
             if ctx.memory is not None:
                 try:
                     summary_obj = await asyncio.to_thread(ctx.memory.get_rolling_summary, 7)
@@ -1479,6 +1757,10 @@ class BrainChatRule:
                     if hasattr(ctx.memory, "get_companion_stats"):
                         stats_obj = await asyncio.to_thread(ctx.memory.get_companion_stats)
                         familiarity_summary = stats_obj.to_context_line()
+                    if is_user_reply or allow_actions:
+                        core_items = await self._get_persistent_goals_prefs(ctx.memory)
+                        if core_items:
+                            persistent_goals_prefs = core_items
                     mem_limit = int(brain.config.memory_retrieval_limit)
                     if mem_limit > 0:
                         hits = await asyncio.to_thread(
@@ -1521,6 +1803,13 @@ class BrainChatRule:
 
             active_contract = state.active_contract if state is not None else None
             work_signal = state.format_work_signal() if state is not None else ""
+            screen_peek_allowed = bool(
+                trusted_user_turn
+                and image_b64 is None
+                and self._is_screen_peek_enabled(state)
+                and not privacy_active
+                and not (state is not None and state.fullscreen_active)
+            )
             brain_ctx = BrainContext(
                 local_time_str=self._now_dt_provider().strftime("%Y-%m-%d %H:%M (%A)"),
                 active_window_process=cur_win.process if cur_win is not None else "",
@@ -1539,6 +1828,8 @@ class BrainChatRule:
                 activity_log=activity_log,
                 recent_self_log=recent_self_log,
                 lookup_allowed=trusted_user_turn,
+                screen_peek_allowed=screen_peek_allowed,
+                persistent_goals_prefs=persistent_goals_prefs,
                 work_signal=work_signal,
                 surface=eff_surface,
             )
@@ -1575,12 +1866,72 @@ class BrainChatRule:
                             )
                     else:
                         state_mid = self._state()
-                        lookup_lines = await self._execute_readonly_lookup(
-                            ctx=ctx,
-                            state=state_mid,
-                            lookup=resp.lookup,
-                        )
+                        lookup_type = str(resp.lookup.get("type", "")).strip().lower()
+                        lookup_lines: tuple[str, ...] | None = None
+                        peek_b64: str | None = None
+                        captured: Any = None
+                        if lookup_type == "screen_peek":
+                            cur_win_mid = state_mid.current_window if state_mid is not None else cur_win
+                            mid_privacy = bool(brain.privacy_mode) or (
+                                bool(getattr(state_mid, "privacy_mode", False)) if state_mid is not None else False
+                            )
+                            block_reason: str | None = None
+                            if not self._is_screen_peek_enabled(state_mid):
+                                block_reason = "screen peek disabled"
+                            elif mid_privacy:
+                                block_reason = "privacy mode is on"
+                            elif state_mid is not None and bool(state_mid.fullscreen_active):
+                                block_reason = "fullscreen active"
+                            elif (
+                                cur_win_mid is not None
+                                and check_sensitive_window(
+                                    cur_win_mid.title,
+                                    cur_win_mid.process,
+                                    denylist=self._peek_denylist,
+                                )
+                                is not None
+                            ):
+                                block_reason = "sensitive window"
+
+                            if block_reason is not None:
+                                lookup_lines = (f"[SCREEN PEEK BLOCKED: {block_reason}]",)
+                            else:
+                                peek_pose = "grounded" if snark_locked else "copilot"
+                                if state_mid is None or not state_mid.fullscreen_active or eff_surface == "chat_window":
+                                    ctx.bus.emit_nowait(
+                                        Event(
+                                            topic="avatar.pose.set",
+                                            payload={"pose": peek_pose, "reason": "screen_peek"},
+                                            source="brain_chat",
+                                            priority=Priority.HIGH,
+                                        )
+                                    )
+                                if eff_surface == "chat_window" or is_user_reply:
+                                    self._emit_chat_status("thinking", "Peeking at screen...")
+                                try:
+                                    captured = await asyncio.to_thread(
+                                        capture_screen_on_demand,
+                                        target_hwnd=cur_win_mid.hwnd if cur_win_mid is not None else None,
+                                        target_title=cur_win_mid.title if cur_win_mid is not None else "",
+                                        max_dimension=brain.config.vision_max_dimension,
+                                        quality=brain.config.vision_jpeg_quality,
+                                        max_bytes=brain.config.vision_max_bytes,
+                                    )
+                                    peek_b64 = captured.b64_jpeg
+                                except Exception:
+                                    logger.warning("Assistant screen_peek capture failed", exc_info=True)
+                                    lookup_lines = ("[SCREEN PEEK BLOCKED: capture unavailable]",)
+                                    peek_b64 = None
+                        else:
+                            lookup_lines = await self._execute_readonly_lookup(
+                                ctx=ctx,
+                                state=state_mid,
+                                lookup=resp.lookup,
+                            )
+
                         if gen != self._generation or self._ctx is None:
+                            peek_b64 = None
+                            captured = None
                             return
                         hop1_ctx = BrainContext(
                             local_time_str=brain_ctx.local_time_str,
@@ -1601,6 +1952,8 @@ class BrainChatRule:
                             recent_self_log=brain_ctx.recent_self_log,
                             self_lookup_result=lookup_lines,
                             lookup_allowed=False,
+                            screen_peek_allowed=False,
+                            persistent_goals_prefs=brain_ctx.persistent_goals_prefs,
                             work_signal=brain_ctx.work_signal,
                             surface=brain_ctx.surface,
                         )
@@ -1609,25 +1962,36 @@ class BrainChatRule:
                                 clean_text,
                                 context=hop1_ctx,
                                 mode=mode,
-                                image_b64=image_b64,
+                                image_b64=peek_b64 if peek_b64 is not None else image_b64,
                             )
                         except Exception:
                             logger.warning("Hop-1 self-lookup follow-up failed", exc_info=True)
                             resp = BrainResponse(
                                 mood="grounded" if snark_locked else "chill",
                                 delay_seconds=0.2,
-                                bubble="Couldn't finish checking my logs right now—try again in a moment.",
+                                bubble=(
+                                    "Couldn't check the screen right now—try again in a moment."
+                                    if lookup_type == "screen_peek"
+                                    else "Couldn't finish checking my logs right now—try again in a moment."
+                                ),
                                 follow_up_mode="none",
                                 provider="local_fallback",
                                 model="local_fallback",
                             )
+                        finally:
+                            peek_b64 = None
+                            captured = None
                         if gen != self._generation or self._ctx is None:
                             return
                         if not str(resp.bubble).strip():
                             resp = BrainResponse(
                                 mood="grounded" if snark_locked else "chill",
                                 delay_seconds=0.2,
-                                bubble="Checked my logs, nothing clear matched that.",
+                                bubble=(
+                                    "Took a look, couldn't tell anything clear from the screen."
+                                    if lookup_type == "screen_peek"
+                                    else "Checked my logs, nothing clear matched that."
+                                ),
                                 follow_up_mode="none",
                                 provider=resp.provider,
                                 model=resp.model,
@@ -1700,6 +2064,7 @@ class BrainChatRule:
                             target_ids=[int(cand_rec.id)],
                             trigger_source="user_chat",
                         )
+                        self.invalidate_core_memories_cache()
 
             if (
                 ctx.memory is not None
@@ -1735,6 +2100,36 @@ class BrainChatRule:
             )
             reply_pose = "grounded" if locked_after else resp.mood
             reply_mood = "grounded" if locked_after else resp.mood
+
+            if (
+                trusted_user_turn
+                and ctx.memory is not None
+                and hasattr(ctx.memory, "append_chat_turn")
+                and resp.provider != "local_fallback"
+                and str(final_bubble).strip()
+            ):
+                def _persist_turns() -> None:
+                    t0 = self._wall_clock()
+                    ctx.memory.append_chat_turn(
+                        "user",
+                        clean_text,
+                        used_vision=bool(needs_vision),
+                        max_rows=self._chat_turns_max_rows,
+                        now=t0,
+                    )
+                    ctx.memory.append_chat_turn(
+                        "assistant",
+                        final_bubble,
+                        pose=reply_pose,
+                        used_vision=bool(resp.used_vision),
+                        max_rows=self._chat_turns_max_rows,
+                        now=t0 + 0.001,
+                    )
+
+                try:
+                    await asyncio.to_thread(_persist_turns)
+                except Exception:
+                    logger.debug("Failed persisting chat turns", exc_info=True)
 
             self._emit_reply_intent(
                 text=final_bubble,

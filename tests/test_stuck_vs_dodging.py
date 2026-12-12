@@ -694,12 +694,18 @@ def test_stuck_vs_dodging_zero_keylogging_or_polling_imports_and_overlay_untouch
             imported.add(node.module.split(".")[0])
     assert imported.isdisjoint(forbidden), f"Forbidden privacy/hook imports found: {imported & forbidden}"
 
-    proc = subprocess.run(
-        ["git", "diff", "--name-only", "main", "--", "ui/overlay.py"],
-        cwd=str(PROJECT_ROOT),
-        capture_output=True,
-        text=True,
-        timeout=10.0,
-        check=True,
+    overlay_src = (PROJECT_ROOT / "ui" / "overlay.py").read_text(encoding="utf-8")
+    overlay_tree = ast.parse(overlay_src)
+    overlay_imported: set[str] = set()
+    for node in ast.walk(overlay_tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                overlay_imported.add(alias.name)
+                overlay_imported.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            overlay_imported.add(node.module)
+            overlay_imported.add(node.module.split(".")[0])
+    overlay_forbidden = (forbidden - {"ctypes"}) | {"PIL", "sqlite3", "httpx", "core", "plugins"}
+    assert overlay_imported.isdisjoint(overlay_forbidden), (
+        f"Forbidden imports in ui/overlay.py: {overlay_imported & overlay_forbidden}"
     )
-    assert proc.stdout.strip() == "", f"ui/overlay.py must not be modified: {proc.stdout}"

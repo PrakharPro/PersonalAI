@@ -83,6 +83,9 @@ ACTIVITY_TRIGGER_SOURCES: tuple[str, ...] = (
 DEFAULT_ACTIVITY_LOG_MAX_ROWS: int = 500
 DEFAULT_CHAT_HISTORY_MAX_ROWS: int = 200
 VALID_CHAT_ROLES: tuple[str, ...] = ("user", "assistant", "system")
+DEFAULT_CHAT_TURNS_MAX_ROWS: int = 120
+VALID_CHAT_TURN_ROLES: tuple[str, ...] = ("user", "assistant")
+RUNTIME_STATE_META_KEY: str = "runtime_state_v1"
 _ACTIVITY_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _LOG_HTML_TAG_RE = re.compile(r"<[^>]+>")
 _LOG_DATA_URI_RE = re.compile(r"data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+", flags=re.IGNORECASE)
@@ -882,6 +885,20 @@ class MemoryStore:
                 """
                 CREATE INDEX IF NOT EXISTS idx_chat_messages_created
                     ON chat_messages(created_at DESC, id DESC)
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS chat_turns (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at  TEXT NOT NULL,
+                    role        TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+                    content     TEXT NOT NULL,
+                    pose        TEXT NULL,
+                    used_vision INTEGER NOT NULL DEFAULT 0 CHECK (used_vision IN (0, 1))
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_chat_turns_created
+                    ON chat_turns(created_at DESC, id DESC)
                 """,
                 """
                 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
@@ -2052,3 +2069,118 @@ class MemoryStore:
         with self._write_tx() as conn:
             cur = conn.execute("DELETE FROM chat_messages")
             return int(cur.rowcount or 0)
+
+    def append_chat_turn(
+        self,
+        role: str,
+        content: str,
+        *,
+        pose: str | None = None,
+        used_vision: bool = False,
+        max_rows: int = DEFAULT_CHAT_TURNS_MAX_ROWS,
+        now: float | int | datetime | str | None = None,
+    ) -> int:
+        """Append a chat turn with BEGIN IMMEDIATE...COMMIT and prune rows beyond max_rows."""
+        clean_role = str(role).strip().lower()
+        if clean_role not in VALID_CHAT_TURN_ROLES:
+            raise ValueError(f"Invalid chat turn role: {role!r}")
+        clean_content = str(content or "").strip()
+        if not clean_content:
+            raise ValueError("Chat turn content must not be empty.")
+        if isinstance(max_rows, bool) or int(max_rows) <= 0:
+            raise ValueError(f"max_rows must be a positive integer, got {max_rows!r}")
+        keep_rows = int(max_rows)
+        pose_val = str(pose).strip() if pose is not None and str(pose).strip() else None
+        vision_int = 1 if used_vision else 0
+        created_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO chat_turns (created_at, role, content, pose, used_vision)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (created_iso, clean_role, clean_content, pose_val, vision_int),
+            )
+            row_id = int(cur.lastrowid)
+            conn.execute(
+                """
+                DELETE FROM chat_turns
+                WHERE id NOT IN (
+                    SELECT id FROM chat_turns
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?
+                )
+                """,
+                (keep_rows,),
+            )
+        return row_id
+
+    def get_recent_chat_turns(
+        self,
+        limit: int = 8,
+        max_age_hours: float | None = 24.0,
+        *,
+        now: float | int | datetime | str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return recent persisted chat turns in chronological order."""
+        eff_limit = int(limit)
+        if eff_limit <= 0:
+            return []
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if max_age_hours is not None:
+            now_utc = _to_utc_datetime(now, self._clock)
+            cutoff_utc = now_utc - timedelta(hours=max(0.0, float(max_age_hours)))
+            clauses.append("created_at >= ?")
+            params.append(_format_utc_iso(cutoff_utc))
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = (
+            f"SELECT id, created_at, role, content, pose, used_vision "
+            f"FROM chat_turns {where_sql} "
+            "ORDER BY created_at DESC, id DESC LIMIT ?"
+        )
+        params.append(eff_limit)
+
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(sql, params).fetchall()
+
+        out: list[dict[str, Any]] = []
+        for row in reversed(rows):
+            pose_str = str(row["pose"]).strip() if row["pose"] is not None and str(row["pose"]).strip() else None
+            out.append(
+                {
+                    "id": int(row["id"]),
+                    "created_at": str(row["created_at"]),
+                    "role": str(row["role"]),
+                    "content": str(row["content"]),
+                    "pose": pose_str,
+                    "used_vision": bool(row["used_vision"]),
+                }
+            )
+        return out
+
+    def clear_chat_turns(self) -> int:
+        """Delete all persisted chat turns and return the removed row count."""
+        with self._write_tx() as conn:
+            cur = conn.execute("DELETE FROM chat_turns")
+            return int(cur.rowcount or 0)
+
+    def save_runtime_state(self, snapshot: Mapping[str, Any]) -> None:
+        """Persist compact JSON runtime state snapshot into memory_meta."""
+        payload = json.dumps(dict(snapshot), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+        self.set_meta(RUNTIME_STATE_META_KEY, payload)
+
+    def load_runtime_state(self) -> dict[str, Any] | None:
+        """Load compact JSON runtime state snapshot from memory_meta, or None if missing/corrupt."""
+        raw = self.get_meta(RUNTIME_STATE_META_KEY)
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return None
+        return dict(parsed) if isinstance(parsed, Mapping) else None

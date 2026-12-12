@@ -12,9 +12,9 @@ import sys
 import time
 import urllib.parse
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Final
 
@@ -58,6 +58,7 @@ VALID_LOOKUP_TYPES: Final[tuple[str, ...]] = (
     "activity_log",
     "active_memories",
     "recent_events",
+    "screen_peek",
 )
 _LOOKUP_ACTION_RE = re.compile(r"^[a-z0-9_]{1,40}$")
 _UNPROMPTED_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
@@ -130,6 +131,14 @@ STATIC_SYSTEM_PROMPT: Final[str] = (
     "  - {\"type\": \"activity_log\", \"days\": 7, \"action_type\": null, \"limit\": 25}\n"
     "  - {\"type\": \"active_memories\", \"category\": null, \"limit\": 30}\n"
     "  - {\"type\": \"recent_events\", \"limit\": 15}\n"
+    "  - {\"type\": \"screen_peek\", \"reason\": \"<short 1-line reason>\"}\n"
+    "Continuity & Vision Self-Model:\n"
+    "- Your long-term memory, activity log, and recent chat history persist across restarts in local SQLite (data/memory.db).\n"
+    "- You have on-demand screen Vision: either when the user sends a screenshot or when you emit "
+    "\"lookup\": {\"type\": \"screen_peek\", \"reason\": \"<short 1-line reason>\"} "
+    "(with \"bubble\": \"\" and \"actions\": []) to inspect the screen directly instead of guessing from the window title bar, "
+    "when screen_peek_allowed=true in [DYNAMIC CONTEXT] (subject to Privacy Mode and sensitive-window blocks; "
+    "if [SCREEN PEEK BLOCKED: ...] is returned, tell the user honestly instead of guessing).\n"
     "Work Signal Rule:\n"
     "- When 'Work Signal:' appears in [DYNAMIC CONTEXT]: use zero snark plus concrete step-by-step decomposition "
     "or a Screen/Vision offer when 'stuck'; light dry roommate accountability when 'dodging'; "
@@ -275,6 +284,8 @@ class BrainContext:
     unprompted_self_log: tuple[str, ...] | None = None
     self_lookup_result: tuple[str, ...] | None = None
     lookup_allowed: bool = False
+    screen_peek_allowed: bool = False
+    persistent_goals_prefs: tuple[str, ...] | None = None
     work_signal: str = ""
     surface: str = "bubble"
 
@@ -591,6 +602,16 @@ def _validate_lookup(raw_lookup: Any) -> dict[str, Any] | None:
             "type": "active_memories",
             "category": category,
             "limit": limit,
+        }
+
+    if lookup_type == "screen_peek":
+        raw_reason = str(raw_lookup.get("reason", "") or "")
+        reason = " ".join(_UNPROMPTED_CTRL_RE.sub(" ", raw_reason).split())[:120].strip()
+        if not reason:
+            reason = "inspect screen"
+        return {
+            "type": "screen_peek",
+            "reason": reason,
         }
 
     # recent_events
@@ -1040,6 +1061,82 @@ class HybridBrain:
         self._history.clear()
         self._turn_count = 0
 
+    @staticmethod
+    def _format_relative_age(age_seconds: float) -> str:
+        secs = max(0.0, float(age_seconds))
+        if secs < 3600.0:
+            return f"{max(1, int(secs // 60.0))}m ago"
+        if secs < 86400.0:
+            return f"{max(1, int(secs // 3600.0))}h ago"
+        return f"{max(1, int(secs // 86400.0))}d ago"
+
+    @staticmethod
+    def _parse_turn_utc(raw_ts: Any) -> datetime | None:
+        text = str(raw_ts or "").strip()
+        if not text:
+            return None
+        try:
+            norm = text[:-1] + "+00:00" if text.endswith("Z") else text
+            parsed = datetime.fromisoformat(norm)
+            if parsed.tzinfo is None:
+                return parsed.replace(tzinfo=timezone.utc)
+            return parsed.astimezone(timezone.utc)
+        except ValueError:
+            return None
+
+    def rehydrate_history(
+        self,
+        turns: Sequence[Mapping[str, Any]],
+        *,
+        now_dt: datetime | None = None,
+        age_annotate_minutes: float = 15.0,
+    ) -> int:
+        """Populate rolling _history from persisted chronological chat_turns rows."""
+        self._history.clear()
+        self._turn_count = 0
+        if not turns:
+            return 0
+
+        if now_dt is None:
+            ref_raw = self._now_dt_provider()
+            ref_utc = (
+                ref_raw.replace(tzinfo=timezone.utc)
+                if ref_raw.tzinfo is None
+                else ref_raw.astimezone(timezone.utc)
+            )
+        else:
+            ref_utc = (
+                now_dt.replace(tzinfo=timezone.utc)
+                if now_dt.tzinfo is None
+                else now_dt.astimezone(timezone.utc)
+            )
+
+        min_age_s = max(0.0, float(age_annotate_minutes)) * 60.0
+        pending_user: str | None = None
+        pairs: list[tuple[str, str]] = []
+
+        for row in turns:
+            if not isinstance(row, Mapping):
+                continue
+            role = str(row.get("role", "")).strip().lower()
+            content = str(row.get("content", "")).strip()
+            if not content:
+                continue
+            if role == "user":
+                turn_dt = self._parse_turn_utc(row.get("created_at"))
+                if turn_dt is not None and min_age_s > 0.0:
+                    age_s = (ref_utc - turn_dt).total_seconds()
+                    if age_s > min_age_s:
+                        content = f"[{self._format_relative_age(age_s)}] {content}"
+                pending_user = content
+            elif role == "assistant" and pending_user is not None:
+                pairs.append((pending_user, content))
+                pending_user = None
+
+        for user_msg, asst_msg in pairs:
+            self._history.append((user_msg, asst_msg))
+        return len(self._history)
+
     def replace_last_assistant_reply(self, bubble: str) -> None:
         clean = str(bubble).strip()
         if clean and self._history:
@@ -1160,13 +1257,18 @@ class HybridBrain:
                 f"late_night={str(late_night).lower()}, "
                 f"privacy_mode={str(privacy).lower()}, "
                 f"actions_allowed={str(actions_allowed).lower()}, "
-                f"lookup_allowed={str(bool(ctx.lookup_allowed)).lower()}"
+                f"lookup_allowed={str(bool(ctx.lookup_allowed)).lower()}, "
+                f"screen_peek_allowed={str(bool(ctx.screen_peek_allowed)).lower()}"
             ),
             f"rolling_7d_summary: {summary_line}",
             f"familiarity: {fam_line}",
             "retrieved_memories:",
             mem_block,
         ]
+        if ctx.persistent_goals_prefs:
+            gp_lines = [f"- {str(item).strip()}" for item in ctx.persistent_goals_prefs if str(item).strip()]
+            if gp_lines:
+                lines.extend(["[PERSISTENT GOALS & PREFS]", *gp_lines])
         work_signal = " ".join(_UNPROMPTED_CTRL_RE.sub(" ", str(ctx.work_signal or "")).split())
         if work_signal:
             ws_line = work_signal if work_signal.startswith("Work Signal:") else f"Work Signal: {work_signal}"
@@ -1591,6 +1693,8 @@ class HybridBrain:
             unprompted_self_log=unprompted,
             self_lookup_result=None,
             lookup_allowed=False,
+            screen_peek_allowed=False,
+            persistent_goals_prefs=None,
             work_signal=clean_work_signal,
             surface="bubble",
         )

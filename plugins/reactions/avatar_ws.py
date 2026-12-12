@@ -171,6 +171,12 @@ class AvatarWsReaction:
                 name="avatar_ws.privacy_mode_sync",
             ),
             ctx.bus.subscribe(
+                "state.screen_peek.set",
+                self._on_state_sync,
+                priority=Priority.NORMAL,
+                name="avatar_ws.screen_peek_sync",
+            ),
+            ctx.bus.subscribe(
                 "chat.assistant.reply",
                 self._on_chat_assistant_reply,
                 priority=Priority.HIGH,
@@ -211,6 +217,7 @@ class AvatarWsReaction:
             "snark_locked": bool(state.snark_locked),
             "active_contract": contract,
             "privacy_mode": bool(getattr(state, "privacy_mode", False)),
+            "allow_assistant_peek": bool(getattr(state, "allow_assistant_peek", True)),
             "props": props,
         }
 
@@ -467,6 +474,21 @@ class AvatarWsReaction:
             await self._ctx.bus.publish(
                 Event(
                     topic="state.privacy_mode.set",
+                    payload={"enabled": enabled, "reason": str(msg.get("reason", "user_toggle"))},
+                    source="avatar_ws",
+                    priority=Priority.HIGH,
+                )
+            )
+        elif msg_type == "toggle_screen_peek":
+            raw_enabled = msg.get("enabled")
+            state = self._ctx.state
+            if raw_enabled is None:
+                enabled = not bool(getattr(state, "allow_assistant_peek", True)) if state is not None else False
+            else:
+                enabled = bool(raw_enabled)
+            await self._ctx.bus.publish(
+                Event(
+                    topic="state.screen_peek.set",
                     payload={"enabled": enabled, "reason": str(msg.get("reason", "user_toggle"))},
                     source="avatar_ws",
                     priority=Priority.HIGH,

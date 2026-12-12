@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
@@ -97,19 +98,25 @@ class CompanionState:
         self,
         *,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
         default_mood: str = "chill",
         privacy_mode: bool = False,
+        allow_assistant_peek: bool = True,
         max_transitions: int = 64,
         max_facts: int = 256,
     ) -> None:
         self._clock = clock
+        self._wall_clock = wall_clock
         self.mood: str = default_mood if is_valid_pose(default_mood) else "chill"
         self.privacy_mode: bool = bool(privacy_mode)
+        self.allow_assistant_peek: bool = bool(allow_assistant_peek)
         self.fullscreen_active: bool = False
         self.snark_locked: bool = False
         self.snark_lock_reason: str = ""
         self.frustration_active: bool = False
         self.active_contract: FocusContract | None = None
+        self.contract_started_epoch: float | None = None
+        self._runtime_rehydrated: bool = False
         self.work_assessment: WorkAssessment = WorkAssessment()
         self.ignored_strikes: int = 0
         self.cooldown_until: float = 0.0
@@ -182,6 +189,12 @@ class CompanionState:
                 name="state.privacy_mode_set",
             ),
             bus.subscribe(
+                "state.screen_peek.set",
+                self._on_screen_peek_set,
+                priority=Priority.CRITICAL,
+                name="state.screen_peek_set",
+            ),
+            bus.subscribe(
                 "state.work_override.set",
                 self._on_work_override_set,
                 priority=Priority.CRITICAL,
@@ -251,6 +264,7 @@ class CompanionState:
         processes: Iterable[str] = (),
         inferred: bool = False,
         source: str = "user",
+        started_at_epoch: float | None = None,
     ) -> FocusContract:
         contract = FocusContract(
             goal=str(goal).strip() or "Focus Session",
@@ -261,6 +275,7 @@ class CompanionState:
             source=str(source or "user").strip() or "user",
         )
         self.active_contract = contract
+        self.contract_started_epoch = float(self._wall_clock() if started_at_epoch is None else started_at_epoch)
         self.ignored_strikes = 0
         self.cooldown_until = 0.0
         self.clear_facts(prefix="distraction.")
@@ -270,6 +285,7 @@ class CompanionState:
     def clear_contract(self) -> FocusContract | None:
         prev = self.active_contract
         self.active_contract = None
+        self.contract_started_epoch = None
         self.ignored_strikes = 0
         self.cooldown_until = 0.0
         self.clear_facts(prefix="distraction.")
@@ -289,6 +305,96 @@ class CompanionState:
 
     def set_privacy_mode(self, enabled: bool) -> None:
         self.privacy_mode = bool(enabled)
+
+    def set_allow_assistant_peek(self, enabled: bool) -> None:
+        self.allow_assistant_peek = bool(enabled)
+
+    def to_runtime_snapshot(self, *, now_epoch: float | None = None) -> dict[str, Any]:
+        """Serialize persistent runtime state flags and active contract for restart continuity."""
+        ts_epoch = float(self._wall_clock() if now_epoch is None else now_epoch)
+        contract_payload: dict[str, Any] | None = None
+        if self.active_contract is not None:
+            started_epoch = (
+                float(self.contract_started_epoch)
+                if self.contract_started_epoch is not None and math.isfinite(self.contract_started_epoch)
+                else ts_epoch
+            )
+            contract_payload = {
+                **self.active_contract.to_dict(),
+                "started_at_epoch": started_epoch,
+            }
+        return {
+            "version": 1,
+            "updated_at": ts_epoch,
+            "snark_locked": bool(self.snark_locked),
+            "snark_lock_reason": str(self.snark_lock_reason or ""),
+            "privacy_mode": bool(self.privacy_mode),
+            "active_contract": contract_payload,
+        }
+
+    def apply_runtime_snapshot(
+        self,
+        snapshot: Mapping[str, Any] | None,
+        *,
+        contract_resume_max_hours: float = 6.0,
+        now_epoch: float | None = None,
+    ) -> dict[str, bool]:
+        """Rehydrate persisted snark_locked, privacy_mode, and fresh active_contract."""
+        self._runtime_rehydrated = True
+        if not isinstance(snapshot, Mapping):
+            return {
+                "snark_locked": bool(self.snark_locked),
+                "privacy_mode": bool(self.privacy_mode),
+                "contract_resumed": False,
+                "contract_expired": False,
+            }
+
+        if "snark_locked" in snapshot:
+            locked = bool(snapshot.get("snark_locked", False))
+            reason = str(snapshot.get("snark_lock_reason", "") or "")
+            self.set_snark_lock(locked, reason=reason)
+        if "privacy_mode" in snapshot:
+            self.set_privacy_mode(bool(snapshot.get("privacy_mode", False)))
+
+        contract_resumed = False
+        contract_expired = False
+        raw_contract = snapshot.get("active_contract")
+        if isinstance(raw_contract, Mapping):
+            ts_epoch = float(self._wall_clock() if now_epoch is None else now_epoch)
+            max_age_s = max(0.0, float(contract_resume_max_hours)) * 3600.0
+            raw_started = raw_contract.get("started_at_epoch", snapshot.get("updated_at"))
+            started_epoch: float | None = None
+            if not isinstance(raw_started, bool) and raw_started is not None:
+                try:
+                    cand = float(raw_started)
+                    if math.isfinite(cand):
+                        started_epoch = cand
+                except (TypeError, ValueError):
+                    started_epoch = None
+            if started_epoch is None:
+                contract_expired = True
+            else:
+                age_s = ts_epoch - started_epoch
+                if -300.0 <= age_s <= max_age_s:
+                    restored = FocusContract.from_dict(raw_contract, started_ts=self._clock())
+                    self.set_contract(
+                        restored.goal,
+                        keywords=restored.target_keywords,
+                        processes=restored.target_processes,
+                        inferred=restored.inferred,
+                        source=restored.source,
+                        started_at_epoch=started_epoch,
+                    )
+                    contract_resumed = True
+                else:
+                    contract_expired = True
+
+        return {
+            "snark_locked": bool(self.snark_locked),
+            "privacy_mode": bool(self.privacy_mode),
+            "contract_resumed": contract_resumed,
+            "contract_expired": contract_expired,
+        }
 
     def active_work_override(self, now: float | None = None) -> str | None:
         """Return active non-expired user work-state override, clearing expired ones."""
@@ -526,6 +632,9 @@ class CompanionState:
 
     def _on_privacy_mode_set(self, event: Event) -> None:
         self.set_privacy_mode(bool(event.payload.get("enabled", False)))
+
+    def _on_screen_peek_set(self, event: Event) -> None:
+        self.set_allow_assistant_peek(bool(event.payload.get("enabled", True)))
 
     def _on_work_override_set(self, event: Event) -> None:
         p = event.payload

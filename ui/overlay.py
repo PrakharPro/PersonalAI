@@ -54,6 +54,7 @@ from ui.protocol import (
     msg_request_pose,
     msg_set_contract,
     msg_toggle_privacy_mode,
+    msg_toggle_screen_peek,
     msg_toggle_snark_lock,
     msg_trigger_test_bubble,
     normalize_props,
@@ -1032,6 +1033,7 @@ class AvatarOverlay(QWidget):
         blink_max_interval_ms: int = 10000,
         blink_duration_ms: int = 130,
         sfx_enabled: bool = True,
+        allow_assistant_peek: bool = True,
         prefs_path: Path | None = None,
     ) -> None:
         super().__init__(None)
@@ -1060,6 +1062,7 @@ class AvatarOverlay(QWidget):
         self._quitting = False
         self._snark_locked = False
         self._privacy_mode = False
+        self._allow_assistant_peek = bool(allow_assistant_peek)
         self._active_contract_goal: str | None = None
         self._quick_reply_hotkey = str(quick_reply_hotkey)
         self._quick_reply_width = max(240, int(quick_reply_width))
@@ -1749,6 +1752,11 @@ class AvatarOverlay(QWidget):
         self._privacy_mode_action.triggered.connect(self._on_toggle_privacy_mode)
         menu.addAction(self._privacy_mode_action)
 
+        self._screen_peek_action = QAction("Allow Screen Peek", menu, checkable=True)
+        self._screen_peek_action.setChecked(self._allow_assistant_peek)
+        self._screen_peek_action.triggered.connect(self._on_toggle_screen_peek)
+        menu.addAction(self._screen_peek_action)
+
         self._mute_sfx_action = QAction("Mute Micro-SFX", menu, checkable=True)
         self._mute_sfx_action.setChecked(not self._sfx_enabled)
         self._mute_sfx_action.triggered.connect(self._on_toggle_mute_sfx)
@@ -1826,6 +1834,10 @@ class AvatarOverlay(QWidget):
         self._privacy_mode = bool(checked)
         self._ws_worker.send(msg_toggle_privacy_mode(enabled=self._privacy_mode, reason="tray_toggle"))
 
+    def _on_toggle_screen_peek(self, checked: bool) -> None:
+        self._allow_assistant_peek = bool(checked)
+        self._ws_worker.send(msg_toggle_screen_peek(enabled=self._allow_assistant_peek, reason="tray_toggle"))
+
     def _on_toggle_mute_sfx(self, checked: bool) -> None:
         self._sfx_enabled = not bool(checked)
         self._save_prefs()
@@ -1872,6 +1884,9 @@ class AvatarOverlay(QWidget):
         if "privacy_mode" in msg:
             self._privacy_mode = bool(msg["privacy_mode"])
             self._privacy_mode_action.setChecked(self._privacy_mode)
+        if "allow_assistant_peek" in msg:
+            self._allow_assistant_peek = bool(msg["allow_assistant_peek"])
+            self._screen_peek_action.setChecked(self._allow_assistant_peek)
         if "active_contract" in msg:
             contract = msg["active_contract"]
             goal = str(contract.get("goal", "")) if isinstance(contract, dict) else ""
@@ -2113,6 +2128,7 @@ def main(argv: list[str] | None = None) -> int:
     app_cfg = cfg.get("app", {})
     ws_cfg = cfg.get("ws", {})
     overlay_cfg = cfg.get("overlay", {})
+    vision_cfg = cfg.get("vision", {})
 
     ws_url = args.ws_url or f"ws://{ws_cfg.get('host', '127.0.0.1')}:{int(ws_cfg.get('port', 8765))}"
     initial_pose = args.pose or str(app_cfg.get("default_pose", "chill"))
@@ -2145,6 +2161,7 @@ def main(argv: list[str] | None = None) -> int:
         blink_max_interval_ms=int(overlay_cfg.get("blink_max_interval_ms", 10000)),
         blink_duration_ms=int(overlay_cfg.get("blink_duration_ms", 130)),
         sfx_enabled=bool(overlay_cfg.get("sfx_enabled", True)),
+        allow_assistant_peek=bool(vision_cfg.get("allow_assistant_peek", True)),
     )
     overlay.show()
     gc.collect()

@@ -132,6 +132,8 @@ embedder_dim = 256
 untrusted_blocked_categories = ["preferences", "goals", "habits", "persona", "rules"]
 activity_log_max_rows = 500
 chat_history_max_rows = 200
+chat_turns_max_rows = 120
+contract_resume_max_hours = 6
 
 [rules.memory_recorder]
 enabled = true
@@ -173,6 +175,26 @@ autonomous_memory_limit = 2
 
 [rules.brain_chat]
 enabled = true
+
+[vision]
+allow_assistant_peek = true
+peek_denylist = [
+    "1password",
+    "bitwarden",
+    "keepass",
+    "incognito",
+    "inprivate",
+    "bank",
+    "upi",
+    "paypal",
+    "sign in",
+    "login",
+    "password",
+    ".env",
+    "secret",
+    "credentials",
+    "token",
+]
 
 [rules.episodic_recall]
 enabled = true
