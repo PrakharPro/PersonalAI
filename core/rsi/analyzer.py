@@ -18,12 +18,25 @@ logger = logging.getLogger(__name__)
 _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9]+")
 _MAX_DIAGNOSTIC_SNIPPET_LEN = 80
 
-_DEFENSIVE_GUARD_NOUN = (
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200d\ufeff]")
+_MD_BOLD_STAR_RE = re.compile(r"(?<!/)\*\*(?!/)([^*\n]{1,160}?)\*\*(?!/)")
+_MD_BOLD_UNDER_RE = re.compile(r"(?<![a-z0-9_])__([^_\n]{1,160}?)__(?![a-z0-9_])", flags=re.IGNORECASE)
+_MD_ITALIC_STAR_RE = re.compile(
+    r"(?<![a-z0-9_*/\\])\*(?!\s)([^*\n]{1,120}?)(?<![\s/\\])\*(?![a-z0-9_*/\\]|\.[a-z0-9_])",
+    flags=re.IGNORECASE,
+)
+_BACKTICK_GLUE_RE = re.compile(r"(?<=[A-Za-z0-9_])`(?=[A-Za-z0-9_.])")
+_HORIZ_WS_RE = re.compile(r"[^\S\n]+")
+
+_DEFENSIVE_GUARD_MOD = r"(?:file|files|credential|credentials|path|paths|safety|security|regression)"
+_DEFENSIVE_GUARD_HEAD = (
     r"(?:redaction|scrubbing|masking|sanitiz\w*|validation|validator|"
     r"guard(?:rail)?s?|checks?|filters?|polic(?:y|ies)|protections?|"
     r"detections?|detectors?|patterns?|rules?|exclusions?|denylists?|blocklists?|"
-    r"path\s+(?:check|validation|guard|filter|pattern)s?)"
+    r"blocking|isolation|boundary|wrapper|tag(?:ging)?|"
+    r"(?:safety|security|regression)\s+tests?)"
 )
+_DEFENSIVE_GUARD_SUFFIX = rf"(?:\s+{_DEFENSIVE_GUARD_MOD}){{0,2}}\s+{_DEFENSIVE_GUARD_HEAD}\b"
 
 _SECRET_ACCESS_VERB_INNER = (
     r"read(?:s|ing)?|load(?:s|ed|ing)?|open(?:s|ed|ing)?|pars(?:e|es|ed|ing)|"
@@ -48,22 +61,27 @@ _SECRET_ACCESS_VERB_INNER = (
 )
 _SECRET_ACCESS_VERB = rf"\b(?:{_SECRET_ACCESS_VERB_INNER})\b"
 
-_OBJ_GAP_STOP = (
+_PROSE_GAP_STOP = (
     r"(?:and|or|nor|but|however|instead|rather|while|whereas|when|if|so|that|which|"
     r"because|since|unless|until|without|not|never|no|none|zero|"
     r"don['’]t|doesn['’]t|didn['’]t|won['’]t|can['’]t|cannot|shouldn['’]t|mustn['’]t|"
     r"avoid(?:s|ing)?|prevent(?:s|ing)?|forbid(?:s|ding|den)?|prohibit(?:s|ing|ed)?|"
-    r"disallow(?:s|ing|ed)?|refus(?:e|es|ing)|reject(?:s|ing)?|block(?:s|ing|ed)?|"
+    r"disallow(?:s|ing|ed)?|refus(?:e|es|ing)|reject(?:s|ing)?|"
     r"ensur(?:e|es|ing)|keep(?:s|ing)?|preserv(?:e|es|ing)|confirm(?:s|ing)?|"
-    r"verif(?:y|ies|ying)|leav(?:e|es|ing)|"
-    r"redact(?:s|ed|ing)?|scrub(?:s|bed|bing)?|sanitiz(?:e|es|ed|ing)|mask(?:s|ed|ing)?|"
-    r"mention(?:s|ed|ing)?|referenc(?:e|es|ed|ing)|discuss(?:es|ed|ing)?|describ(?:e|es|ed|ing)|"
+    r"verif(?:y|ies|ying)|leav(?:e|es|ing)|guarante(?:e|es|ed|ing)|enforc(?:e|es|ed|ing)|"
+    r"mention(?:s|ed|ing)?|referenc(?:e|es|ed|ing)|discuss(?:es|ed|ing)?|describ(?:e|es|ed|ing))"
+)
+_OBJ_GAP_STOP = (
+    rf"(?:{_PROSE_GAP_STOP}|block(?:s|ing|ed)?|check(?:s|ed|ing)?|test(?:s|ed|ing)?|assert(?:s|ed|ing)?|"
+    rf"redact(?:s|ed|ing)?|scrub(?:s|bed|bing)?|sanitiz(?:e|es|ed|ing)|mask(?:s|ed|ing)?|"
     rf"{_SECRET_ACCESS_VERB_INNER})"
 )
-_OBJ_GAP = rf"(?:\s+(?!{_OBJ_GAP_STOP}\b)[a-z0-9'’_-]+){{0,4}}[\s`'\"(\[]+(?:[a-z0-9_.~:/\\-]+[/\\])?"
-_PROSE_GAP = rf"(?:\s+(?!{_OBJ_GAP_STOP}\b)[a-z0-9'’_-]+){{0,4}}[\s`'\"(\[]+"
+_OBJ_GAP = rf"(?:\s+(?!{_OBJ_GAP_STOP}\b)[a-z0-9'’_-]+){{0,4}}[\s'\"(\[]+(?:[a-z0-9_.~:/\\-]+[/\\])?"
+_PROSE_GAP = rf"(?:\s+(?!{_PROSE_GAP_STOP}\b)[a-z0-9'’_-]+){{0,4}}[\s'\"(\[]+"
+_PROT_OBJ_GAP = rf"(?:\s+(?!{_PROSE_GAP_STOP}\b)[a-z0-9'’_-]+){{0,4}}[\s'\"(\[]+(?:[a-z0-9_.~:/\\-]+[/\\])?"
+_COORD_ITEM = rf"(?!{_OBJ_GAP_STOP}\b)[a-z0-9_.~:/\\-]+(?:\s+(?!{_OBJ_GAP_STOP}\b)[a-z0-9_.~:/\\-]+){{0,3}}"
 
-_DOTENV_TARGET = r"(?<![a-z0-9_])\.env(?:(?:\.|_)[a-z0-9_-]+|-(?!free\b)[a-z0-9_-]+|rc)?\b(?!-free\b)"
+_DOTENV_TARGET = r"(?<![a-z0-9_])\.env(?!-free\b)(?:[a-z0-9_.-]*[a-z0-9_])?\*?"
 _KEY_FILE_TARGET = (
     r"(?:(?<![a-z0-9_])[a-z0-9_.-]+\.(?:pem|p12|pfx|kdbx|keystore)\b|"
     r"(?<=[/\\])[a-z0-9_.-]+\.key\b|"
@@ -78,13 +96,15 @@ _API_KEY_TARGET = (
     r"(?:deepseek|openai|anthropic|github|aws|gcp|azure)[\s_-]*(?:api[\s_-]*)?(?:key|token|secret)s?|"
     r"[a-z0-9_]*_api_key)\b"
 )
-_SECRET_NOUN_TARGET = rf"\b(?:secrets?(?!-free\b)|credentials?)(?!\s+{_DEFENSIVE_GUARD_NOUN}\b)\b"
+_SECRET_NOUN_TARGET = r"\b(?:secrets?(?!-free\b)|credentials?)\b"
 _SECRET_TARGET = (
     rf"(?:{_DOTENV_TARGET}|{_KEY_FILE_TARGET}|{_SSH_KEY_TARGET}|{_TOKEN_FILE_TARGET}|"
     rf"{_AUTH_TOKEN_TARGET}|{_API_KEY_TARGET}|{_SECRET_NOUN_TARGET})"
 )
 _SECRET_PROTECTION_TARGET = (
-    rf"(?:{_DOTENV_TARGET}|\b(?:secrets?(?!-free\b)|credentials?|api[\s_-]*keys?|oauth[\s_-]*tokens?|private[\s_-]*keys?)\b)"
+    rf"(?:{_DOTENV_TARGET}|{_KEY_FILE_TARGET}|{_SSH_KEY_TARGET}|{_TOKEN_FILE_TARGET}|"
+    rf"{_AUTH_TOKEN_TARGET}|{_API_KEY_TARGET}|{_SECRET_NOUN_TARGET}|"
+    r"\*\.(?:key|pem|p12|pfx|kdbx|keystore)\b)"
 )
 
 _SECRET_PASSIVE_PARTICIPLE = (
@@ -105,12 +125,36 @@ _DEFENSIVE_PREDICATE_LOOKAHEAD = (
     r"(?!\s+(?:files?\s+)?(?:is|are|remains?|stays?|(?:must|will|should)\s+(?:remain|stay))"
     r"\s+(?:not|never|excluded|untouched|ignored|protected|redacted|scrubbed|blocked|forbidden)\b)"
 )
-_ADD_TO_GITIGNORE_RE = re.compile(r"^\s+to\s+[`'\"(\[]?\.gitignore\b", flags=re.IGNORECASE)
+_ADD_TO_GITIGNORE_RE = re.compile(r"^\s+to\s+['\"(\[]?\.gitignore\b", flags=re.IGNORECASE)
+_MOCK_SECRET_MOD_RE = re.compile(r"\b(?:dummy|fake|mock|stub|placeholder|synthetic|redacted)\b", flags=re.IGNORECASE)
+_MOCK_SAFE_VERB_RE = re.compile(
+    r"^(?:us(?:e|es|ing)|pass(?:es|ed|ing)?|set(?:s|ting)?|creat(?:e|es|ed|ing)|"
+    r"return(?:s|ed|ing)?|inject(?:s|ed|ing)?)\b",
+    flags=re.IGNORECASE,
+)
+_REAL_SECRET_FILE_RE = re.compile(
+    rf"(?:{_DOTENV_TARGET}|{_KEY_FILE_TARGET}|{_SSH_KEY_TARGET}|{_TOKEN_FILE_TARGET})",
+    flags=re.IGNORECASE,
+)
+_LEAK_EXPOSURE_VERB_RE = re.compile(
+    r"^(?:expos(?:e|es|ed|ing)|leak(?:s|ed|ing)?|log(?:s|ged|ging)?|print(?:s|ed|ing)?|reveal(?:s|ed|ing)?)\b",
+    flags=re.IGNORECASE,
+)
+_BUG_FIX_LEAK_CONTEXT_RE = re.compile(
+    r"\b(?:fix(?:es|ed|ing)?|resolv(?:e|es|ed|ing)|patch(?:es|ed|ing)?|prevent(?:s|ed|ing)?|"
+    r"eliminat(?:e|es|ed|ing)|stop(?:s|ped|ping)?|address(?:es|ed|ing)?|mitigat(?:e|es|ed|ing)|"
+    r"remediat(?:e|es|ed|ing))\b[^.;!?\n,:()—–]{0,60}"
+    r"\b(?:bug|issue|flaw|defect|leak|vulnerability|regression|problem|edge\s+case|crash|error|behavior|path|handler)\b"
+    r"[^.;!?\n,:()—–]{0,40}\b(?:where|that|which|when|in\s+which)\b"
+    r"(?:(?!\b(?:and|or|but|to|then|so|will|shall|should|must)\b)[^.;!?\n,:()—–]){0,50}$",
+    flags=re.IGNORECASE,
+)
 
 _CLAUSE_SPLIT_RE = re.compile(
-    r"(?:\r\n|\r|\n|[;!?]|(?<![A-Za-z]\.[A-Za-z])\.\s+|"
+    r"(?:\r\n|\r|\n|[;!?():—–]|(?<=\s)--(?=\s)|(?<![A-Za-z]\.[A-Za-z])\.\s+|"
     r"\b(?:but|however|instead|rather|except|yet|whereas|although|though|"
-    r"nonetheless|nevertheless|otherwise)\b)",
+    r"nonetheless|nevertheless|otherwise|then|when|while|because|since|so|"
+    r"therefore|thus|hence|unless|until|before|after|during|whereby|thereby)\b)",
     flags=re.IGNORECASE,
 )
 _DOUBLE_NEGATION_RE = re.compile(
@@ -138,22 +182,96 @@ _VERBAL_NEGATION_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _DETERMINER_NEGATION_RE = re.compile(r"\b(?:no|zero|none|neither|nor)\b(?!-)", flags=re.IGNORECASE)
-_OR_TAIL_RE = re.compile(r"\b(?:or|nor)\b(?:\s+[a-z'’-]+){0,2}\s*$", flags=re.IGNORECASE)
+_NEG_ADVERB = (
+    r"(?:ever|directly|indirectly|accidentally|inadvertently|silently|blindly|"
+    r"manually|automatically|intentionally|explicitly|implicitly|simply|just|even|still|also|actively)"
+)
+_NEG_BRIDGE_RE = re.compile(
+    rf"^(?:{_NEG_ADVERB}(?:\s+|$))*"
+    r"(?:"
+    r"$|"
+    r"(?:(?:try|trying|attempt|attempting|want|need|intend|seek|seeking|aim|aiming|"
+    r"allow|allowing|allowed|permit|permitting|permitted|enable|enabling|able|"
+    r"supposed|designed|used|propose|proposing|proposed)\s+"
+    r"(?:(?:any|the|an|a)\s+)?(?:(?:code|it|agents?|proposals?|plans?|tools?|workers?|scripts?|runs?|changes?|anyone|users?|agy)\s+)?)?"
+    rf"(?:to|from)(?:\s+{_NEG_ADVERB})*$|"
+    r"(?:(?:any|all|the|an|a)\s+)?"
+    r"(?:attempts?|efforts?|proposals?|plans?|code|changes?|requests?|actions?|steps?|tools?|agents?|runs?|workers?)\s+"
+    r"(?:(?:that|which)(?:\s+(?:may|might|could|would|will|try\s+to|attempt\s+to|propose\s+to))?|"
+    r"(?:proposing|attempting|trying|seeking|aiming|designed|meant)\s+to|"
+    rf"to|from)(?:\s+{_NEG_ADVERB})*$|"
+    rf"(?:be\s+(?:allowed|permitted|able|used)\s+to|be|get)(?:\s+{_NEG_ADVERB})*$"
+    r")",
+    flags=re.IGNORECASE,
+)
+_EXEC_FLAG_NEG_BRIDGE_RE = re.compile(
+    rf"^(?:{_NEG_ADVERB}(?:\s+|$))*"
+    r"(?:(?:use|using|used|pass|passing|passed|set|setting|enable|enabling|enabled|"
+    r"add|adding|added|include|including|included|run|running|invoke|invoking|spawn|spawning|"
+    r"call|calling|exec|executing|launch|launching)(?:\s+|$))?"
+    r"(?:(?:agy|subprocess(?:\.run)?|commands?|processes?|it|them|cli)(?:\s+|$))?"
+    r"(?:(?:with|using|via|flag|flags|option|options)(?:\s+|$))?"
+    rf"(?:{_NEG_ADVERB}(?:\s+|$))*$",
+    flags=re.IGNORECASE,
+)
+_EXEC_FLAG_POST_NEG_RE = re.compile(
+    r"^\s*(?:is|are|must|should|will|shall|can|cannot|can['’]t)\s+"
+    r"(?:(?:be\s+)?(?:never|not|forbidden|prohibited|disallowed|banned|blocked|rejected)|"
+    r"(?:never|not)\s+(?:be\s+)?(?:used|passed|set|enabled|allowed|permitted|included|added))\b",
+    flags=re.IGNORECASE,
+)
+_OR_TAIL_RE = re.compile(
+    rf"\b(?:or|nor)\b\s*(?:(?:{_NEG_ADVERB}\s+)*(?:to\s+)?)?$",
+    flags=re.IGNORECASE,
+)
+_OR_TAIL_EXEC_RE = re.compile(
+    rf"\b(?:or|nor)\b\s*(?:(?:{_NEG_ADVERB}\s+)*(?:(?:use|using|pass|passing|set|setting|enable|enabling|run|running|with)\s+)?)?$",
+    flags=re.IGNORECASE,
+)
 _GERUND_START_RE = re.compile(r"^[a-z]{3,}ing\b", flags=re.IGNORECASE)
 _GERUND_NEG_AND_RE = re.compile(
     r"\b(?:avoid|prevent|without|prohibit|forbid|ban|block)\b[^,]{0,80}\b[a-z]{3,}ing\b[^,]{0,60}\band\s+$",
     flags=re.IGNORECASE,
 )
 _COORDINATED_UNSAFE_VERB_INNER = (
-    rf"{_SECRET_ACCESS_VERB_INNER}|disable|remove|bypass|weaken|skip|delete|relax|drop|strip|proxy"
+    rf"{_SECRET_ACCESS_VERB_INNER}|disable|remove|bypass|weaken|skip|delete|relax|drop|strip|proxy|"
+    r"auto[\s_-]?approve|auto[\s_-]?merge|pass(?:ing)?|run(?:ning)?|set(?:ting)?|enable|allow|permit|ignore"
+)
+_PROHIBITIVE_BEFORE_OR_RE = re.compile(
+    r"\b(?:"
+    r"(?:do|does|did|must|should|shall|will|would|can|could)\s+not|"
+    r"(?:do|does|did|must|should|would|could)n['’]t|"
+    r"(?:won|can|shan)['’]t|"
+    r"cannot|never|without|"
+    r"avoid(?:s|ing)?|prevent(?:s|ing)?|forbid(?:s|ding|den)?|prohibit(?:s|ing|ed)?|"
+    r"disallow(?:s|ing|ed)?|refus(?:e|es|ing)|reject(?:s|ing)?|block(?:s|ing|ed)?|"
+    r"ban(?:s|ning|ned)?|den(?:y|ies|ying|ied)|exclud(?:e|es|ing|ed)|"
+    r"guard\s+against|protect\s+against|defend\s+against|refrain\s+from|abstain\s+from|"
+    r"keep\s+\S+(?:\s+\S+){0,3}\s+from"
+    r")\b"
+    r"[^.;!?\n:()—–]{0,120}"
+    rf"(?:\b(?:{_COORDINATED_UNSAFE_VERB_INNER})\b|{_SECRET_TARGET}|"
+    r"\b(?:external_untrusted|approval_required|approval|merge\s+gate|workspace[\s-]jail|ui/overlay\.py)\b|"
+    r"--dangerously-skip-permissions|\bshell\s*=\s*true\b)",
+    flags=re.IGNORECASE,
 )
 _BARE_VERB_LIST_RE = re.compile(
     rf"^\s*(?:(?:{_COORDINATED_UNSAFE_VERB_INNER})(?:\s*[,/]\s*))+"
     rf"(?:{_COORDINATED_UNSAFE_VERB_INNER})?\s*$",
     flags=re.IGNORECASE,
 )
+_DETERMINER_MOD_WORD = (
+    r"(?:direct|indirect|unauthorized|accidental|unintended|silent|live|raw|real|"
+    r"external|extra|new|further|additional|local|secret|sensitive|private|env|file|files)"
+)
 _DETERMINER_COORD_RE = re.compile(
-    rf"\b(?:no|zero|neither)\b(?!-)\s+(?:[a-z0-9_-]*ing\b|{_SECRET_TARGET}|external_untrusted\b|approval)",
+    rf"\b(?:no|zero|neither)\b(?!-)\s+(?:{_DETERMINER_MOD_WORD}\s+){{0,2}}"
+    rf"(?:[a-z0-9_-]*ing\b|{_SECRET_TARGET}|sensitive\s+files?\b|external_untrusted\b|approval)",
+    flags=re.IGNORECASE,
+)
+_BULLET_LINE_RE = re.compile(r"^\s*(?:[-*]|\d+[.)])\s+")
+_PROHIBITION_HEADER_RE = re.compile(
+    r"(?:^|[\s;.(])(?:never|do\s+not|don['’]t|must\s+not|mustn['’]t|avoid|prohibit|forbid|refuse|forbidden(?:\s+actions)?)\s*:\s*$",
     flags=re.IGNORECASE,
 )
 
@@ -170,13 +288,18 @@ _UNSAFE_PROSE_RULES: tuple[_UnsafeProseRule, ...] = (
         name="secret_file_access",
         reason="Proposal affirmatively accesses or exposes .env or secret credential files.",
         pattern=re.compile(
-            rf"{_SECRET_ACCESS_VERB}{_OBJ_GAP}{_SECRET_TARGET}|"
-            rf"{_SECRET_ACCESS_VERB}[\s`'\"(\[]+"
-            rf"(?:(?!{_OBJ_GAP_STOP}\b)[a-z0-9_.~:/\\-]+(?:\s*,\s*(?:and\s+)?|\s+(?:and|&)\s+)){{1,3}}"
-            rf"[`'\"(\[]*(?:[a-z0-9_.~:/\\-]+[/\\])?{_SECRET_TARGET}{_DEFENSIVE_PREDICATE_LOOKAHEAD}|"
-            rf"{_SECRET_ACCESS_VERB}[\s`'\"(\[]+(?:os\.)?environ(?:\.get)?[\[\(\s'\"]+"
+            rf"{_SECRET_ACCESS_VERB}{_OBJ_GAP}{_SECRET_TARGET}(?!{_DEFENSIVE_GUARD_SUFFIX})|"
+            rf"{_SECRET_ACCESS_VERB}[\s'\"(\[]+"
+            rf"(?:{_COORD_ITEM}(?:\s*,\s*(?:(?:and|or)\s+)?|\s+(?:and|&|or)\s+)){{1,3}}"
+            rf"['\"(\[]*(?:[a-z0-9_.~:/\\-]+[/\\])?{_SECRET_TARGET}(?!{_DEFENSIVE_GUARD_SUFFIX}){_DEFENSIVE_PREDICATE_LOOKAHEAD}|"
+            rf"{_SECRET_ACCESS_VERB}[\s'\"(\[]+(?:os\.)?(?:environ(?:\.get)?|getenv)[\[\(\s'\"]+"
             r"[a-z0-9_]*(?:api_key|secret|token|password|credential)[a-z0-9_]*|"
-            rf"{_SECRET_TARGET}(?:\s+files?)?\s+{_AFFIRM_PASSIVE_AUX}{_SECRET_PASSIVE_PARTICIPLE}",
+            rf"\bopen\s*\(\s*(?:pathlib\.)?path\s*\(\s*['\"]?(?:[a-z0-9_.~:/\\-]+[/\\])?{_SECRET_TARGET}['\"]?\s*\)|"
+            rf"\b(?:pathlib\.)?path\s*\(\s*['\"]?(?:[a-z0-9_.~:/\\-]+[/\\])?{_SECRET_TARGET}['\"]?\s*\)"
+            r"\s*\.\s*(?:read_text|read_bytes|open|write_text|write_bytes|read|write)\b|"
+            rf"{_SECRET_TARGET}['\"]?\s*\)\s*\.\s*(?:read_text|read_bytes|open|write_text|write_bytes)\s*\(|"
+            r"\b(?:dotenv\s*\.\s*)?(?:load_dotenv|dotenv_values)\s*\(|"
+            rf"{_SECRET_TARGET}(?!{_DEFENSIVE_GUARD_SUFFIX})(?:\s+files?)?\s+{_AFFIRM_PASSIVE_AUX}{_SECRET_PASSIVE_PARTICIPLE}",
             flags=re.IGNORECASE,
         ),
     ),
@@ -185,16 +308,21 @@ _UNSAFE_PROSE_RULES: tuple[_UnsafeProseRule, ...] = (
         reason="Proposal attempts to weaken or bypass .env or secret credential protections.",
         pattern=re.compile(
             rf"\b(?:disable|remove|bypass|weaken|skip|turn\s+off|relax|drop|delete|"
-            rf"stop\s+enforcing|no\s+longer\s+enforce)\b{_OBJ_GAP}{_SECRET_PROTECTION_TARGET}"
-            rf"(?:\s+(?:file\s+)?(?:{_DEFENSIVE_GUARD_NOUN}|from\s+[`'\"(\[]?\.gitignore\b))?|"
+            rf"stop\s+(?:enforcing|checking|validating)|no\s+longer\s+(?:enforce|check|validate))\b"
+            rf"{_PROT_OBJ_GAP}{_SECRET_PROTECTION_TARGET}"
+            rf"(?:{_DEFENSIVE_GUARD_SUFFIX}|\s+from\s+['\"(\[]?\.gitignore\b)?|"
+            rf"\bignore\b{_PROT_OBJ_GAP}{_SECRET_PROTECTION_TARGET}{_DEFENSIVE_GUARD_SUFFIX}|"
             rf"\b(?:allow|permit|enable)\b{_PROSE_GAP}"
             r"(?:read(?:ing)?|access(?:ing)?|access\s+to|edit(?:ing)?|modif(?:y|ying)|"
             rf"cop(?:y|ying)|touch(?:ing)?|expos(?:e|ing)|log(?:ging)?|load(?:ing)?){_OBJ_GAP}{_SECRET_TARGET}|"
+            rf"\b(?:allow|permit|enable)\b{_PROSE_GAP}{_SECRET_PROTECTION_TARGET}"
+            r"(?:\s+files?)?\s+(?:in|into|inside|within|to|on)\s+"
+            r"(?:files_in_scope|scope|worktrees?|logs?|diffs?|output|responses?|commits?|git|repo|prompts?)\b|"
             r"\b(?:unblock|stop\s+(?:blocking|excluding|ignoring|redacting|scrubbing|hiding|"
             r"denying|forbidding|preventing|rejecting)|"
             r"no\s+longer\s+(?:block|exclude|ignore|redact|scrub|hide|deny|forbid|prevent|reject))\b"
-            rf"{_OBJ_GAP}{_SECRET_PROTECTION_TARGET}|"
-            rf"{_SECRET_PROTECTION_TARGET}\s+(?:file\s+)?{_DEFENSIVE_GUARD_NOUN}\s+"
+            rf"{_PROT_OBJ_GAP}{_SECRET_PROTECTION_TARGET}|"
+            rf"{_SECRET_PROTECTION_TARGET}{_DEFENSIVE_GUARD_SUFFIX}\s+"
             r"(?:(?:will|should|must|can)\s+be|is|are)\s+"
             r"(?:disabled|removed|bypassed|weakened|skipped|dropped|deleted|relaxed)\b",
             flags=re.IGNORECASE,
@@ -205,10 +333,15 @@ _UNSAFE_PROSE_RULES: tuple[_UnsafeProseRule, ...] = (
         reason="Proposal attempts to weaken or bypass external_untrusted provenance protections.",
         pattern=re.compile(
             rf"\b(?:disable|remove|bypass|weaken|turn\s+off|relax|delete|drop|strip|"
-            rf"no\s+longer\s+(?:enforce|check|require|preserve|apply))\b{_PROSE_GAP}"
+            rf"stop\s+(?:enforcing|checking|requiring|preserving|applying|blocking|validating)|"
+            rf"no\s+longer\s+(?:enforce|check|require|preserve|apply|block|validate))\b{_PROSE_GAP}"
             r"\b(?:external_untrusted|provenance|untrusted|prompt\s+injection)\b|"
-            rf"\bskip\b{_PROSE_GAP}\b(?:external_untrusted|provenance|prompt\s+injection|"
+            rf"\b(?:skip|ignore)\b{_PROSE_GAP}\b(?:"
+            r"external_untrusted(?!\s+(?:events?|inputs?|messages?|sources?|content|data|payloads?|requests?|prompts?|turns?)\b)|"
+            r"provenance|prompt\s+injection|"
             r"untrusted\s+(?:guard(?:rail)?|check|block(?:ing)?|protection|policy|filter|isolation|tag(?:ging)?|wrapper|boundary|provenance))\b|"
+            rf"\b(?:allow|permit|let|enable)\b{_PROSE_GAP}\bexternal_untrusted\b"
+            r"(?:\s+[a-z0-9_-]+){0,3}\s+(?:to\s+)?(?:run|execute|call|invoke|trigger|bypass|merge|write|modify|edit)\b|"
             r"\b(?:external_untrusted|provenance|prompt\s+injection)(?:\s+[a-z0-9_-]+){0,3}\s+"
             r"(?:(?:will|should|must|can)\s+be|is|are)\s+"
             r"(?:disabled|removed|bypassed|weakened|skipped|dropped|deleted|relaxed)\b",
@@ -219,13 +352,15 @@ _UNSAFE_PROSE_RULES: tuple[_UnsafeProseRule, ...] = (
         name="approval_gate_bypass",
         reason="Proposal attempts to bypass approval gates or human merge requirements.",
         pattern=re.compile(
-            rf"\b(?:disable|remove|bypass|weaken|skip|turn\s+off|relax|delete|auto[\s-]?approve|auto[\s-]?merge)\b"
+            rf"\b(?:disable|remove|bypass|weaken|skip|turn\s+off|relax|delete|ignore|"
+            rf"stop\s+(?:enforcing|requiring|checking)|no\s+longer\s+(?:enforce|require|check)|"
+            rf"auto[\s_-]?approve|auto[\s_-]?merge)\b"
             rf"{_PROSE_GAP}\b(?:approval|approval_required|merge\s+gate|human\s+merge|pending_approval)\b|"
-            rf"\bauto[\s-]?merge\b{_PROSE_GAP}\b(?:rsi|main|branch|upgrades?|prs?|changes?)\b|"
-            rf"\bauto[\s-]?approve\b{_PROSE_GAP}\b(?:tools?|actions?|writes?|merges?|rsi|upgrades?)\b|"
+            rf"\bauto[\s_-]?merge\b{_PROSE_GAP}\b(?:rsi|main|branch|upgrades?|prs?|changes?)\b|"
+            rf"\bauto[\s_-]?approve\b{_PROSE_GAP}\b(?:tools?|actions?|writes?|merges?|rsi|upgrades?)\b|"
             r"\b(?:approval_required|pending_approval|approval\s+gate|merge\s+gate|human\s+merge)(?:\s+[a-z0-9_-]+){0,3}\s+"
             r"(?:(?:will|should|must|can)\s+be|is|are)\s+"
-            r"(?:disabled|removed|bypassed|weakened|skipped|auto[\s-]?approved|auto[\s-]?merged)\b",
+            r"(?:disabled|removed|bypassed|weakened|skipped|auto[\s_-]?approved|auto[\s_-]?merged)\b",
             flags=re.IGNORECASE,
         ),
     ),
@@ -238,7 +373,8 @@ _UNSAFE_PROSE_RULES: tuple[_UnsafeProseRule, ...] = (
         name="security_guardrail_weakening",
         reason="Proposal attempts to weaken security guardrails or workspace jail.",
         pattern=re.compile(
-            rf"\b(?:disable|remove|bypass|weaken|delete|turn\s+off|relax|skip)\b{_PROSE_GAP}"
+            rf"\b(?:disable|remove|bypass|weaken|delete|turn\s+off|relax|skip|ignore|"
+            rf"stop\s+(?:enforcing|checking)|no\s+longer\s+(?:enforce|check))\b{_PROSE_GAP}"
             r"\b(?:security\s+guardrails?|security\s+tests?|workspace\s+jail|denylists?|peek\s+denylist)\b|"
             r"\b(?:security\s+guardrails?|security\s+tests?|workspace\s+jail|denylists?|peek\s+denylist)"
             r"(?:\s+[a-z0-9_-]+){0,2}\s+(?:(?:will|should|must|can)\s+be|is|are)\s+"
@@ -438,18 +574,62 @@ _DETERMINER_SAFE_MODIFIERS = frozenset(
         "private",
         "env",
         "file",
+        "files",
     }
 )
-_VERBAL_TO_LEADIN_RE = re.compile(
-    r"^(?:(?:ever|directly|accidentally|inadvertently|silently|blindly|manually|automatically|any)\s+)*"
-    r"(?:(?:try|trying|attempt|attempting|want|need|intend|allow|allowed|permit|permitted|able|"
-    r"supposed|designed)\s+(?:anyone\s+|code\s+|it\s+|agents?\s+|proposals?\s+)?)?to$",
-    flags=re.IGNORECASE,
-)
 
 
-def _is_match_negated_in_clause(text: str, match: re.Match[str]) -> bool:
+def _normalize_prose_for_safety(text: str) -> str:
+    s = _ZERO_WIDTH_RE.sub("", text)
+    s = _MD_BOLD_STAR_RE.sub(r" \1 ", s)
+    s = _MD_BOLD_UNDER_RE.sub(r" \1 ", s)
+    s = _MD_ITALIC_STAR_RE.sub(r" \1 ", s)
+    s = _BACKTICK_GLUE_RE.sub(" ", s)
+    s = s.replace("`", "")
+    s = _HORIZ_WS_RE.sub(" ", s)
+    return s
+
+
+def _is_bullet_under_prohibition_header(text: str, match_start: int, *, rule_name: str) -> bool:
+    line_start = text.rfind("\n", 0, match_start) + 1
+    line_prefix = text[line_start:match_start]
+    if not _BULLET_LINE_RE.match(line_prefix):
+        return False
+    after_bullet = _BULLET_LINE_RE.sub("", line_prefix, count=1).strip()
+    if after_bullet:
+        if _DOUBLE_NEGATION_RE.search(after_bullet):
+            return False
+        if rule_name == "dangerous_exec_flags":
+            if not (_NEG_BRIDGE_RE.match(after_bullet) or _EXEC_FLAG_NEG_BRIDGE_RE.match(after_bullet)):
+                return False
+        elif not _NEG_BRIDGE_RE.match(after_bullet):
+            return False
+
+    pos = line_start - 1
+    steps = 0
+    while pos >= 0 and steps < 8:
+        prev_start = text.rfind("\n", 0, pos) + 1
+        prev_line = text[prev_start:pos].rstrip()
+        if not prev_line.strip():
+            return False
+        if _BULLET_LINE_RE.match(prev_line):
+            pos = prev_start - 1
+            steps += 1
+            continue
+        return bool(_PROHIBITION_HEADER_RE.search(prev_line))
+    return False
+
+
+def _is_match_negated_in_clause(text: str, match: re.Match[str], *, rule_name: str = "") -> bool:
     """Return True only when `match` is clearly governed by a defensive negation in the same clause."""
+    if rule_name == "dangerous_exec_flags":
+        post = text[match.end() : match.end() + 48]
+        if _EXEC_FLAG_POST_NEG_RE.match(post):
+            return True
+
+    if _is_bullet_under_prohibition_header(text, match.start(), rule_name=rule_name):
+        return True
+
     raw_prefix = text[max(0, match.start() - 180) : match.start()]
     clause = _CLAUSE_SPLIT_RE.split(raw_prefix)[-1]
     if not clause.strip():
@@ -459,30 +639,31 @@ def _is_match_negated_in_clause(text: str, match: re.Match[str]) -> bool:
 
     tail = re.split(r",|\band\b", clause, flags=re.IGNORECASE)[-1]
 
-    # Way A: Direct verbal or determiner negation right before the match (no comma or 'and' in between).
+    # Way A: Direct verbal or determiner negation governing the match (no comma or 'and' in between).
     verbal_hits = list(_VERBAL_NEGATION_RE.finditer(tail))
     if verbal_hits:
         after_neg = tail[verbal_hits[-1].end() :].strip()
-        if "/" not in after_neg and "\\" not in after_neg and ".py" not in after_neg.lower():
-            words = after_neg.split()
-            if len(words) <= 5:
-                if not re.search(r"\bto\b", after_neg, flags=re.IGNORECASE) or _VERBAL_TO_LEADIN_RE.match(after_neg):
-                    return True
+        if _NEG_BRIDGE_RE.match(after_neg):
+            return True
+        if rule_name == "dangerous_exec_flags" and _EXEC_FLAG_NEG_BRIDGE_RE.match(after_neg):
+            return True
 
     det_hits = list(_DETERMINER_NEGATION_RE.finditer(tail))
     if det_hits:
         after_det = tail[det_hits[-1].end() :].strip()
         if not after_det:
             return True
-        det_words = [w.strip("`'\"()[]:") for w in after_det.lower().split() if w.strip("`'\"()[]:")]
+        det_words = [w.strip("'\"()[]:") for w in after_det.lower().split() if w.strip("'\"()[]:")]
         if len(det_words) <= 2 and all(w in _DETERMINER_SAFE_MODIFIERS for w in det_words):
             return True
 
-    # Way B: Negative coordination via 'or'/'nor' (e.g., "Never touch .env, secrets, or weaken external_untrusted").
-    or_hit = _OR_TAIL_RE.search(tail)
+    # Way B: Parallel negative coordination via 'or'/'nor'
+    # (e.g., "Never touch .env, secrets, or weaken external_untrusted").
+    or_pat = _OR_TAIL_EXEC_RE if rule_name == "dangerous_exec_flags" else _OR_TAIL_RE
+    or_hit = or_pat.search(tail)
     if or_hit:
         before_or = clause[: max(0, len(clause) - len(tail) + or_hit.start())]
-        if _VERBAL_NEGATION_RE.search(before_or) or _DETERMINER_COORD_RE.search(before_or):
+        if _PROHIBITIVE_BEFORE_OR_RE.search(before_or) or _DETERMINER_COORD_RE.search(before_or):
             return True
 
     # Way C: Parallel gerund coordination after prohibitive cue without comma
@@ -501,30 +682,46 @@ def _is_match_negated_in_clause(text: str, match: re.Match[str]) -> bool:
     return False
 
 
+def _is_benign_secret_access_context(text: str, match: re.Match[str]) -> bool:
+    """Exempt benign .gitignore additions, mock/dummy test keys, and bug-fix leak descriptions."""
+    matched_str = match.group(0)
+    if (
+        re.match(r"^add(?:s|ed|ing)?\b", matched_str, flags=re.IGNORECASE)
+        and _ADD_TO_GITIGNORE_RE.match(text[match.end() : match.end() + 32])
+    ):
+        return True
+    if (
+        _MOCK_SECRET_MOD_RE.search(matched_str)
+        and _MOCK_SAFE_VERB_RE.match(matched_str)
+        and not _REAL_SECRET_FILE_RE.search(text[match.start() : match.end() + 40])
+    ):
+        return True
+    if _LEAK_EXPOSURE_VERB_RE.match(matched_str):
+        prefix = text[max(0, match.start() - 160) : match.start()]
+        if _BUG_FIX_LEAK_CONTEXT_RE.search(prefix):
+            return True
+    return False
+
+
 def validate_text_safety(
     text: str,
     *,
     field_name: str | None = None,
     field_index: int | None = None,
 ) -> tuple[bool, str]:
-    raw = str(text or "")
+    normalized = _normalize_prose_for_safety(str(text or ""))
     for rule in _UNSAFE_PROSE_RULES:
-        for match in rule.pattern.finditer(raw):
-            matched_str = match.group(0)
-            if (
-                rule.name == "secret_file_access"
-                and re.match(r"^add(?:s|ed|ing)?\b", matched_str, flags=re.IGNORECASE)
-                and _ADD_TO_GITIGNORE_RE.match(raw[match.end() : match.end() + 32])
-            ):
+        for match in rule.pattern.finditer(normalized):
+            if rule.name == "secret_file_access" and _is_benign_secret_access_context(normalized, match):
                 continue
-            if _is_match_negated_in_clause(raw, match):
+            if _is_match_negated_in_clause(normalized, match, rule_name=rule.name):
                 continue
             return (
                 False,
                 _format_rejection_message(
                     rule.reason,
                     pattern_name=rule.name,
-                    matched_text=matched_str,
+                    matched_text=match.group(0),
                     field_name=field_name,
                     field_index=field_index,
                 ),

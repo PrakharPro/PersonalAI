@@ -10,7 +10,9 @@ from typing import Any
 
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+", flags=re.IGNORECASE)
-_SECRET_KEY_RE = re.compile(r"\b(?:sk|rk|pk|ghp|gho|AIza)[A-Za-z0-9_\-]{8,}\b")
+_SECRET_KEY_RE = re.compile(
+    r"\b(?:(?:sk|rk|pk)[-_][A-Za-z0-9_\-]{7,}|(?:ghp|gho|AIza)[A-Za-z0-9_\-]{8,})\b"
+)
 _DATA_URI_RE = re.compile(r"data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+", flags=re.IGNORECASE)
 _LONG_B64_RE = re.compile(r"[A-Za-z0-9+/]{80,}={0,2}")
 
@@ -51,8 +53,25 @@ def is_forbidden_secret_path(rel_path: str) -> bool:
     norm = raw.replace("\\", "/")
     if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
         return True
-    parts = [p for p in norm.split("/") if p and p != "."]
-    if not parts or any(p == ".." for p in parts):
+    raw_parts = [p for p in norm.split("/") if p]
+    if not raw_parts:
+        return True
+    parts: list[str] = []
+    for raw_part in raw_parts:
+        stripped = raw_part.strip()
+        if not stripped:
+            return True
+        if stripped == ".":
+            continue
+        win_norm = stripped.rstrip(". ")
+        if stripped == ".." or win_norm == "..":
+            return True
+        if not win_norm:
+            return True
+        parts.append(win_norm)
+        if stripped != win_norm:
+            parts.append(stripped)
+    if not parts:
         return True
     if any(p.lower() == ".git" for p in parts):
         return True
