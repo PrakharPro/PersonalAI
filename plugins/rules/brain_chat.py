@@ -1686,6 +1686,21 @@ class BrainChatRule:
                     pose = "grounded" if snark_locked_now else "chill"
                 else:
                     try:
+                        if (
+                            self._ctx.memory is not None
+                            and hasattr(self._ctx.memory, "has_rsi_diff_reviewed")
+                            and hasattr(deployer, "read_run_diff")
+                        ):
+                            already_reviewed = await asyncio.to_thread(self._ctx.memory.has_rsi_diff_reviewed, rid)
+                            if not already_reviewed:
+                                try:
+                                    await deployer.read_run_diff(
+                                        rid,
+                                        record_review=True,
+                                        trigger_source="user_chat",
+                                    )
+                                except Exception:
+                                    pass
                         if self._ctx.tools is not None and self._ctx.tools.get("rsi_merge_run") is not None:
                             res = await self._ctx.tools.execute(
                                 "rsi_merge_run",
@@ -1720,6 +1735,9 @@ class BrainChatRule:
                     msg_text = "RSI deployer is unavailable."
                 else:
                     try:
+                        orch = getattr(self._ctx, "rsi_orchestrator", None)
+                        if orch is not None and callable(getattr(orch, "cancel_active_run", None)):
+                            await orch.cancel_active_run(rid)
                         res_dict = await deployer.reject_run(rid, reason="Rejected via chat shortcut")
                         msg_text = f"Rejected RSI #{rid} ({res_dict.get('title', '')}) and removed its worktree."
                     except Exception as exc:

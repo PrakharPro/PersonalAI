@@ -265,7 +265,11 @@ async def run_backend(
             memory=memory_store,
             bus=bus,
             upgrade_state_path=PROJECT_ROOT / "data" / "upgrade_state.json",
+            expected_target_branch=rsi_config.target_branch,
+            allow_untracked_files=rsi_config.allow_untracked_files,
+            auto_checkout_target_branch=rsi_config.auto_checkout_target_branch,
         )
+        rsi_orchestrator.set_deployer(rsi_deployer)
 
     worker: BackgroundWorker | None = None
     if memory_store is not None:

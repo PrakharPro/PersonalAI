@@ -193,6 +193,67 @@ def _extract_step_update_summary(step_payload: Mapping[str, Any]) -> str:
     return str(step_payload.get("step") or step_payload.get("status") or "").strip()
 
 
+_EXCLUDED_DELTA_STEP_TYPES: frozenset[str] = frozenset(
+    {
+        "thought",
+        "thinking",
+        "reasoning",
+        "tool",
+        "tool_call",
+        "tool_use",
+        "tool_result",
+        "function_call",
+        "function_result",
+    }
+)
+
+
+def _resolve_venv_dir(cwd: Path, repo_root: Path | None = None) -> Path | None:
+    """Locate the project .venv directory so sibling worktrees resolve python/pytest cleanly."""
+    candidates: list[Path] = []
+    if repo_root is not None:
+        candidates.append(Path(repo_root).resolve() / ".venv")
+    candidates.append(Path(cwd).resolve() / ".venv")
+    candidates.append(Path(__file__).resolve().parents[2] / ".venv")
+    exe_parent = Path(sys.executable).resolve().parent
+    if exe_parent.name.lower() in ("scripts", "bin") and (exe_parent.parent / "pyvenv.cfg").is_file():
+        candidates.append(exe_parent.parent)
+    for cand in candidates:
+        if (cand / "Scripts").is_dir() or (cand / "bin").is_dir():
+            return cand
+    return None
+
+
+def build_agy_subprocess_env(
+    cwd: Path,
+    *,
+    repo_root: Path | None = None,
+    extra_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build sanitized subprocess env with .venv/Scripts (or bin) prepended to PATH."""
+    env = build_sanitized_subprocess_env(extra_env)
+    venv_dir = _resolve_venv_dir(cwd, repo_root=repo_root)
+    if venv_dir is not None:
+        bin_dir = venv_dir / "Scripts" if (venv_dir / "Scripts").is_dir() else venv_dir / "bin"
+        if bin_dir.is_dir():
+            bin_str = str(bin_dir)
+            existing_path = env.get("PATH", "")
+            parts = [p for p in existing_path.split(os.pathsep) if p] if existing_path else []
+            norm_bin = os.path.normcase(bin_str)
+            filtered = [p for p in parts if os.path.normcase(p) != norm_bin]
+            env["PATH"] = os.pathsep.join([bin_str, *filtered])
+            env["VIRTUAL_ENV"] = str(venv_dir)
+    return env
+
+
+def _is_excluded_delta_step_type(step_type_low: str) -> bool:
+    if not step_type_low:
+        return False
+    if step_type_low in _EXCLUDED_DELTA_STEP_TYPES:
+        return True
+    return any(tok in step_type_low for tok in ("thought", "thinking", "reasoning", "tool", "function"))
+
+
 class AgyStreamSession:
     """Async multi-turn NDJSON wrapper around Google's official unmodified `agy` CLI."""
 
@@ -200,6 +261,7 @@ class AgyStreamSession:
         self,
         *,
         cwd: Path,
+        repo_root: Path | None = None,
         agy_binary: str = "",
         model: str = "",
         conversation_id: str | None = None,
@@ -209,6 +271,7 @@ class AgyStreamSession:
         skip_auth_preflight: bool = False,
     ) -> None:
         self.cwd = Path(cwd).resolve()
+        self.repo_root = Path(repo_root).resolve() if repo_root is not None else None
         self.agy_binary = str(agy_binary or "").strip()
         self.model = str(model or "").strip()
         self.conversation_id: str | None = str(conversation_id).strip() if conversation_id else None
@@ -276,7 +339,7 @@ class AgyStreamSession:
             self._proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=str(self.cwd),
-                env=build_sanitized_subprocess_env(),
+                env=build_agy_subprocess_env(self.cwd, repo_root=self.repo_root),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -387,7 +450,7 @@ class AgyStreamSession:
                     if (
                         isinstance(delta, str)
                         and delta
-                        and step_type_low in ("", "agent_response")
+                        and not _is_excluded_delta_step_type(step_type_low)
                         and text_delta_chars < _MAX_TEXT_DELTA_FALLBACK_BYTES
                     ):
                         text_deltas.append(delta)

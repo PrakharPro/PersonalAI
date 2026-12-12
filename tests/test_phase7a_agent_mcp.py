@@ -146,11 +146,12 @@ def test_schema_strictness_truncation_and_registry_determinism() -> None:
     assert "memory_add" not in worker_names
     assert "memory_clear_category" not in worker_names
 
-    big = "\n".join(f"line-{i:04d} " + ("x" * 50) for i in range(300))
+    assert MAX_TOOL_OUTPUT_CHARS == 32_000
+    big = "\n".join(f"line-{i:04d} " + ("x" * 50) for i in range(700))
     truncated = truncate_tool_output(big, MAX_TOOL_OUTPUT_CHARS)
     assert len(truncated) <= MAX_TOOL_OUTPUT_CHARS
     assert "line-0000" in truncated
-    assert "line-0299" in truncated
+    assert "line-0699" in truncated
     assert "[truncated" in truncated
 
 
@@ -364,11 +365,19 @@ async def test_max_tool_steps_cap_enforced(
     ("reply_text", "expected_decision"),
     [
         ("approve", "approve"),
+        ("approved", "approve"),
         ("Yes!", "approve"),
         ("run it", "approve"),
+        ("yes merge it", "approve"),
+        ("you have approval", "approve"),
+        ("you are have heavenly APPROVAL", "approve"),
+        ("go ahead", "approve"),
         ("deny", "deny"),
         ("no.", "deny"),
         ("cancel", "deny"),
+        ("do not approve", "deny"),
+        ("i cannot approve that right now", "unrelated"),
+        ("should I approve?", "unrelated"),
         ("actually what's the weather?", "unrelated"),
     ],
 )
@@ -739,14 +748,235 @@ def test_plugins_toml_and_memory_activity_types_phase7a() -> None:
     brain = cfg["brain"]
     assert brain["local_fallback_policy"] == "emergency_only"
     assert brain["local_emergency_timeout_s"] == 10.0
-    assert brain["local_emergency_max_tokens"] == 120
+    assert brain["local_emergency_max_tokens"] == -1
+    assert brain["max_history_turns"] == 40
+    assert brain["max_autonomous_quips_per_day"] == -1
+    assert brain["max_daily_lookup_hops"] == -1
     assert brain["allow_local_in_privacy_mode"] is False
     assert brain["deepseek_retry_429_attempts"] == 2
-    assert cfg["agent"]["max_tool_steps"] == 5
-    assert cfg["agent"]["max_tool_calls_per_turn"] == 10
+    assert cfg["agent"]["max_tool_steps"] == -1
+    assert cfg["agent"]["max_tool_calls_per_turn"] == -1
     assert cfg["agent"]["debug_reasoning_effort"] == "medium"
     assert parse_mcp_servers(cfg) == []
     assert "tool_call" in ACTIVITY_ACTION_TYPES
     assert "tool_denied" in ACTIVITY_ACTION_TYPES
     assert "background_job_completed" in ACTIVITY_ACTION_TYPES
     assert "tool_calls" in STATIC_SYSTEM_PROMPT or "native function tools" in STATIC_SYSTEM_PROMPT
+
+
+async def test_unlimited_brain_caps_resume_after_approval_and_self_inspect_budgets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_DF_7A_UNLIM", "sk-unlim")
+    mem = MemoryStore(db_path=tmp_path / "unlim.db", embedder=HashingEmbedder(dim=256))
+    mem.initialize()
+    mem.add_memory("running_jokes", "Temp joke", provenance="user_explicit")
+
+    reg = ToolRegistry()
+    register_builtin_tools(reg)
+
+    step_counter = [0]
+    ollama_payloads: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if "/api/chat" in str(request.url):
+            ollama_payloads.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"message": {"content": _json_bubble("Local unlimited.")}})
+        body = json.loads(request.content.decode("utf-8"))
+        step_counter[0] += 1
+        # Step 1: trigger APPROVAL_REQUIRED tool
+        if step_counter[0] == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "c_app",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "memory_clear_category",
+                                            "arguments": '{"category": "running_jokes"}',
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+        # Step 2 (after approval resumption): call another tool (would fail if range(start_step, 0) ran 0 iterations!)
+        if step_counter[0] == 2:
+            assert body.get("tool_choice") == "auto"
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "c_post_app",
+                                        "type": "function",
+                                        "function": {"name": "memory_list", "arguments": '{"category": null, "limit": 5}'},
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": _json_bubble("Cleared and verified under unlimited steps.")}}]},
+        )
+
+    brain = HybridBrain(
+        {
+            "api_key_env": "TEST_DF_7A_UNLIM",
+            "max_history_turns": -1,
+            "max_autonomous_quips_per_day": -1,
+            "max_daily_lookup_hops": -1,
+            "local_emergency_max_tokens": -1,
+        },
+        agent_config={"max_tool_steps": -1, "max_tool_calls_per_turn": "unlimited"},
+        transport=httpx.MockTransport(_handler),
+    )
+    try:
+        assert brain._history.maxlen is None
+        assert brain.autonomous_quips_remaining(memory=mem) == -1
+        assert brain.lookup_hops_remaining() == -1
+        assert brain.consume_lookup_hop() is True
+        assert brain.can_attempt_autonomous_quip(memory=mem) == (True, "ok")
+
+        # 1. Approval pause + resume_after_approval executes post-approval tool loop cleanly when max_tool_steps == -1
+        r1 = await brain.respond_with_tools(
+            "clear running jokes",
+            context=BrainContext(actions_allowed=True),
+            registry=reg,
+            tool_ctx=ToolContext(memory=mem, brain=brain),
+            is_user_reply=True,
+        )
+        assert r1.pending_approval is not None
+        r2 = await brain.resume_after_approval(
+            r1.pending_approval,
+            context=BrainContext(actions_allowed=True),
+            registry=reg,
+            tool_ctx=ToolContext(memory=mem, brain=brain),
+        )
+        assert r2.bubble == "Cleared and verified under unlimited steps."
+        assert r2.tool_calls_executed >= 2
+
+        # 2. self_inspect section="budgets" reports unlimited=True cleanly for -1 caps
+        si_res = await reg.execute(
+            "self_inspect",
+            {"section": "budgets"},
+            ToolContext(
+                memory=mem,
+                brain=brain,
+                global_config={"worker": {"max_worker_jobs_per_day": -1}},
+                registry=reg,
+            ),
+        )
+        assert si_res.ok is True
+        budgets = json.loads(si_res.output)["budgets"]
+        assert budgets["autonomous_quips"]["cap"] == -1
+        assert budgets["autonomous_quips"]["remaining"] == -1
+        assert budgets["autonomous_quips"]["unlimited"] is True
+        assert budgets["worker_jobs"]["cap"] == -1
+        assert budgets["worker_jobs"]["remaining"] == -1
+        assert budgets["worker_jobs"]["unlimited"] is True
+        assert budgets["chat_safety_fuse"]["daily_lookup_hops"]["unlimited"] is True
+        assert budgets["chat_safety_fuse"]["per_turn_tool_limits"]["max_tool_steps"] == -1
+        assert budgets["chat_safety_fuse"]["per_turn_tool_limits"]["unlimited"] is True
+
+        # 3. Finite self_inspect budgets preserve exact 3-key dicts
+        brain_fin = HybridBrain(
+            {"api_key_env": "TEST_DF_7A_UNLIM", "max_autonomous_quips_per_day": 5, "max_daily_lookup_hops": 10},
+            agent_config={"max_tool_steps": 5, "max_tool_calls_per_turn": 10},
+        )
+        try:
+            si_fin = await reg.execute(
+                "self_inspect",
+                {"section": "budgets"},
+                ToolContext(
+                    memory=mem,
+                    brain=brain_fin,
+                    global_config={"worker": {"max_worker_jobs_per_day": 10}},
+                    registry=reg,
+                ),
+            )
+            fin_budgets = json.loads(si_fin.output)["budgets"]
+            assert set(fin_budgets["autonomous_quips"].keys()) == {"cap", "used_today", "remaining"}
+            assert set(fin_budgets["worker_jobs"].keys()) == {"cap", "used_today", "remaining"}
+            assert set(fin_budgets["chat_safety_fuse"]["daily_lookup_hops"].keys()) == {"cap", "used_today", "remaining"}
+        finally:
+            await brain_fin.close()
+
+        # 4. Ollama emergency fallback passes num_predict=-1 when local_emergency_max_tokens=-1
+        def _emerg_only(req: httpx.Request) -> httpx.Response:
+            if "/api/chat" in str(req.url):
+                ollama_payloads.append(json.loads(req.content.decode("utf-8")))
+                return httpx.Response(200, json={"message": {"content": _json_bubble("Offline unlimited.")}})
+            return httpx.Response(503, text="down", request=req)
+
+        brain_em = HybridBrain(
+            {"api_key_env": "TEST_DF_7A_UNLIM", "local_emergency_max_tokens": -1, "deepseek_retry_429_attempts": 0},
+            transport=httpx.MockTransport(_emerg_only),
+        )
+        try:
+            em_resp = await brain_em.respond("hi", is_user_reply=True)
+            assert em_resp.provider == "ollama"
+            assert ollama_payloads[-1]["options"]["num_predict"] == -1
+        finally:
+            await brain_em.close()
+
+        # 5. resume_after_approval normalizes programmatic 0 tool step/call caps cleanly
+        from core.brain import PendingApproval
+
+        brain_zero = HybridBrain(
+            BrainConfig(api_key_env="TEST_DF_7A_UNLIM", max_tool_steps=0, max_tool_calls_per_turn=0, deepseek_retry_429_attempts=0),
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200,
+                    json={"choices": [{"message": {"content": _json_bubble("Resumed cleanly.")}}]},
+                    request=req,
+                )
+            ),
+        )
+        try:
+            pending_zero = PendingApproval(
+                tool_name="memory_add",
+                arguments={"category": "notes", "content": "Approved note"},
+                sanitized_preview="category=notes",
+                tool_call_id="call_zero_1",
+                created_ts=0.0,
+                expires_at=90.0,
+                continuation_messages=[{"role": "user", "content": "remember"}],
+                prior_tool_results=[],
+                remaining_tool_calls=[],
+                step_index=0,
+                calls_used=0,
+                user_text="remember",
+                mode="banter",
+                surface="chat_window",
+            )
+            res_zero = await brain_zero.resume_after_approval(
+                pending_zero,
+                context=BrainContext(surface="chat_window"),
+                registry=reg,
+                tool_ctx=ToolContext(memory=mem, brain=brain_zero, trigger_source="user_chat"),
+            )
+            assert res_zero.bubble == "Resumed cleanly."
+            assert not res_zero.error
+            assert res_zero.error_kind == ""
+        finally:
+            await brain_zero.close()
+    finally:
+        await brain.close()
+        mem.close()

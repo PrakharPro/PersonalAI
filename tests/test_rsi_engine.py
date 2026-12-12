@@ -897,10 +897,15 @@ async def test_rsi_rate_limits_ollama_exclusion_ws_swap_and_viewer_tab(
     assert rsi_cfg["max_rsi_runs_per_day"] == -1
     assert rsi_cfg["max_auto_rsi_runs_per_day"] == -1
     assert rsi_cfg["max_user_rsi_runs_per_day"] == -1
-    assert rsi_cfg["max_plan_turns"] == 2
-    assert rsi_cfg["max_repair_turns"] == 1
-    assert rsi_cfg["agy_turn_timeout_s"] == 420
+    assert rsi_cfg["max_plan_turns"] == -1
+    assert rsi_cfg["max_repair_turns"] == -1
+    assert rsi_cfg["agy_turn_timeout_s"] == 1200
     assert rsi_cfg["cooldown_minutes"] == 0
+    assert rsi_cfg["target_branch"] == "main"
+    assert rsi_cfg["auto_checkout_target_branch"] is True
+    assert rsi_cfg["allow_untracked_files"] is True
+    assert rsi_cfg["land_user_requests_on_target_branch"] is True
+    assert rsi_cfg["require_offpeak_for_self_diagnosis"] is False
 
     # 7b. Rate limits (1 auto + 1 user = 2/day), cooldown 180m, peak-hour auto block, and ZERO Ollama calls
     monkeypatch.setenv("TEST_RSI_OLLAMA", "sk-rsi-ollama")
@@ -2192,6 +2197,472 @@ async def test_agy_stream_session_parses_official_nested_stream_json_and_fails_f
         assert "empty planning response" in (res.get("error") or "").lower()
         # 1 call for propose(), 0 calls for review_plan()
         assert review_calls[0] == 1
+    finally:
+        await brain.close()
+        mem.close()
+
+
+# ---------------------------------------------------------------------------
+# 12. >10k Plan Review (No Truncation), .venv PATH, main Auto-Checkout & Landing
+# ---------------------------------------------------------------------------
+
+
+async def test_rsi_large_plan_no_truncation_venv_path_and_delta_step_filter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core.rsi.agy_session import build_agy_subprocess_env
+
+    # 1. >11,500-char plan reaches DeepSeek review_plan intact (no 6,000-char mid-word truncation)
+    monkeypatch.setenv("TEST_RSI_LARGE_PLAN", "sk-rsi-large")
+    seen_review_bodies: list[dict[str, Any]] = []
+
+    def _rev_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_review_bodies.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "verdict": "APPROVE_BUILD",
+                                    "critique": "Full 11k+ plan verified including Section 3 unit tests.",
+                                    "issues": [],
+                                }
+                            )
+                        },
+                    }
+                ]
+            },
+            request=req,
+        )
+
+    brain = HybridBrain(
+        {"api_key_env": "TEST_RSI_LARGE_PLAN", "deepseek_retry_429_attempts": 0},
+        transport=httpx.MockTransport(_rev_handler),
+    )
+    analyzer = RSIAnalyzer(brain=brain, memory=None)
+    try:
+        prop = RSIProposal.from_mapping(_deepseek_proposal_payload())
+        long_plan = (
+            "## Section 1: Owner Module\n"
+            + ("Detail line for owner module wiring.\n" * 200)
+            + "\n## Section 2: Core Wiring\n"
+            + ("Detail line for core wiring.\n" * 200)
+            + "\n## Section 3: Unit Tests\n"
+            + "SECTION_3_TAIL_MARKER: test_feature_helper_covers_all_6_cases()\n"
+        )
+        assert len(long_plan) > 11_000
+        review = await analyzer.review_plan(
+            prop,
+            long_plan,
+            turn_index=2,
+            max_plan_turns=-1,
+            prior_reviews=[{"turn_index": 1, "verdict": "REVISE", "critique": "Add tests", "issues": ["Missing tests"]}],
+        )
+        assert review.verdict == "APPROVE_BUILD"
+        sent_payload = json.loads(seen_review_bodies[0]["messages"][-1]["content"])
+        assert "SECTION_3_TAIL_MARKER" in sent_payload["agy_plan"]
+        assert sent_payload["max_plan_turns"] == "unlimited"
+        assert len(sent_payload["prior_reviews"]) == 1
+    finally:
+        await brain.close()
+
+    # 2. build_agy_subprocess_env prepends repo_root/.venv/(Scripts|bin) and sets VIRTUAL_ENV while scrubbing secrets
+    fake_repo = tmp_path / "fake_repo"
+    scripts_dir = fake_repo / ".venv" / ("Scripts" if sys.platform == "win32" else "bin")
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    wt_cwd = tmp_path / "worktree_cwd"
+    wt_cwd.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-must-be-scrubbed")
+    env = build_agy_subprocess_env(wt_cwd, repo_root=fake_repo)
+    assert "DEEPSEEK_API_KEY" not in env
+    assert env["VIRTUAL_ENV"] == str((fake_repo / ".venv").resolve())
+    assert os.path.normcase(env["PATH"].split(os.pathsep)[0]) == os.path.normcase(str(scripts_dir.resolve()))
+
+    # 3. Broadened step_type_low delta fallback captures assistant_message/text and excludes thought/tool_call
+    delta_script = tmp_path / "delta_agy.py"
+    delta_script.write_text(
+        "import json, sys\n"
+        "if len(sys.argv) >= 3 and sys.argv[1] == 'login':\n"
+        "    print('ok'); raise SystemExit(0)\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': 'c-delta'}), flush=True)\n"
+        "for ln in sys.stdin:\n"
+        "    if not ln.strip(): continue\n"
+        "    print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'thought', 'text_delta': 'INTERNAL_THOUGHT '}}), flush=True)\n"
+        "    print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool_call', 'text_delta': 'TOOL_BLOB '}}), flush=True)\n"
+        "    print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'assistant_message', 'text_delta': 'Plan A '}}), flush=True)\n"
+        "    print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'text', 'text_delta': 'Plan B'}}), flush=True)\n"
+        "    print(json.dumps({'event': 'result', 'result': {'conversation_id': 'c-delta', 'status': 'SUCCESS', 'response': ''}}), flush=True)\n"
+        "    break\n",
+        encoding="utf-8",
+    )
+    async with AgyStreamSession(
+        cwd=wt_cwd,
+        repo_root=fake_repo,
+        command_prefix=[sys.executable, str(delta_script)],
+    ) as sess:
+        res = await sess.send_turn("plan")
+        assert res.response == "Plan A Plan B"
+        assert "INTERNAL_THOUGHT" not in res.response
+        assert "TOOL_BLOB" not in res.response
+
+
+async def test_rsi_main_branch_auto_checkout_and_user_request_direct_landing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_RSI_LAND_KEY", "sk-rsi-land")
+    repo = tmp_path / "land_repo"
+    main_sha = _init_temp_git_repo(repo)
+    # Put repo onto a feature branch AND add an untracked .lnk file
+    _git(repo, "checkout", "-b", "feat/distraction")
+    (repo / "feat_only.txt").write_text("feature work\n", encoding="utf-8")
+    _git(repo, "add", "feat_only.txt")
+    _git(repo, "commit", "-m", "feature commit")
+    (repo / "Desktop Friend.lnk").write_text("shortcut", encoding="utf-8")
+
+    mem = MemoryStore(db_path=tmp_path / "land.db", embedder=HashingEmbedder(dim=256))
+    mem.initialize()
+
+    rev_count = [0]
+
+    def _ds_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        user_msg = str(body["messages"][-1]["content"])
+        if "agy_plan" in user_msg:
+            rev_count[0] += 1
+            # Require 3 plan review turns (exceeds old max_plan_turns=2!) to test unlimited convergence
+            if rev_count[0] < 3:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": json.dumps(
+                                        {
+                                            "verdict": "REVISE",
+                                            "critique": f"Refinement round {rev_count[0]}",
+                                            "issues": [f"Detail {rev_count[0]}"],
+                                        }
+                                    )
+                                }
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": json.dumps({"verdict": "APPROVE_BUILD", "critique": "Converged.", "issues": []})}}]},
+            )
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(_deepseek_proposal_payload())}}]})
+
+    bus = EventBus()
+    bus.bind_loop(asyncio.get_running_loop())
+    restart_events: list[Event] = []
+    bus.subscribe("system.upgrade_restart_requested", lambda ev: restart_events.append(ev))
+
+    brain = HybridBrain(
+        {"api_key_env": "TEST_RSI_LAND_KEY", "deepseek_retry_429_attempts": 0},
+        transport=httpx.MockTransport(_ds_handler),
+    )
+    cfg = RSIConfig(
+        enabled=True,
+        max_rsi_runs_per_day=-1,
+        max_auto_rsi_runs_per_day=-1,
+        max_user_rsi_runs_per_day=-1,
+        max_diagnosis_attempts_per_day=-1,
+        max_daily_rsi_tokens=-1,
+        max_daily_rsi_cost_usd=-1.0,
+        max_plan_turns=-1,
+        max_repair_turns=-1,
+        cooldown_minutes=0,
+        target_branch="main",
+        auto_checkout_target_branch=True,
+        allow_untracked_files=True,
+        land_user_requests_on_target_branch=True,
+        require_offpeak_for_self_diagnosis=False,
+    )
+    deployer = RSIDeployer(
+        repo_root=repo,
+        memory=mem,
+        bus=bus,
+        upgrade_state_path=repo / "data" / "upgrade_state.json",
+        expected_target_branch=cfg.target_branch,
+        allow_untracked_files=cfg.allow_untracked_files,
+        auto_checkout_target_branch=cfg.auto_checkout_target_branch,
+        supervised_override=True,
+    )
+    verifier = RSIVerifier(
+        repo_root=repo,
+        python_executable=sys.executable,
+        run_pytest=True,
+        run_evals=False,
+        run_resources=False,
+    )
+    orch = RSIOrchestrator(
+        repo_root=repo,
+        memory=mem,
+        brain=brain,
+        bus=bus,
+        config=cfg,
+        verifier=verifier,
+        deployer=deployer,
+        session_factory=_fake_agy_factory(scenario="happy_path", monkeypatch=monkeypatch),
+        now_utc_provider=lambda: datetime(2026, 12, 14, 2, 0, tzinfo=timezone.utc),  # Peak UTC
+    )
+    try:
+        # 1. user_request auto-checkouts main, branches from main_sha, converges in 3 plan turns, and lands on main!
+        res = await orch.run_upgrade(trigger_source="user_request", user_goal="Add pure feature helper")
+        assert res["ok"] is True
+        assert res["status"] == "merged"
+        assert res["merged"] is True
+        assert rev_count[0] == 3
+        assert _git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == "main"
+        assert (repo / "feature_helper.py").is_file()
+        assert not (repo / "feat_only.txt").exists()
+        assert res["run"]["base_sha"] == main_sha
+        assert mem.has_rsi_diff_reviewed(int(res["run_id"])) is True
+        await asyncio.sleep(0.3)
+        await bus.drain()
+        assert len(restart_events) == 1
+
+        # 2. self_diagnosis (even with require_offpeak=False) stays human-gated at ready_to_merge
+        repo2 = tmp_path / "diag_repo"
+        _init_temp_git_repo(repo2)
+        deployer2 = RSIDeployer(
+            repo_root=repo2,
+            memory=mem,
+            bus=bus,
+            upgrade_state_path=repo2 / "data" / "upgrade_state.json",
+            expected_target_branch=cfg.target_branch,
+            allow_untracked_files=cfg.allow_untracked_files,
+            auto_checkout_target_branch=cfg.auto_checkout_target_branch,
+            supervised_override=True,
+        )
+        verifier2 = RSIVerifier(
+            repo_root=repo2,
+            python_executable=sys.executable,
+            run_pytest=True,
+            run_evals=False,
+            run_resources=False,
+        )
+        orch2 = RSIOrchestrator(
+            repo_root=repo2,
+            memory=mem,
+            brain=brain,
+            bus=bus,
+            config=cfg,
+            verifier=verifier2,
+            deployer=deployer2,
+            session_factory=_fake_agy_factory(scenario="happy_path", monkeypatch=monkeypatch),
+            now_utc_provider=lambda: datetime(2026, 12, 14, 2, 0, tzinfo=timezone.utc),  # Peak UTC
+        )
+        rev_count[0] = 0
+        res_auto = await orch2.run_upgrade(trigger_source="self_diagnosis")
+        assert res_auto["ok"] is True
+        assert res_auto["status"] == "ready_to_merge"
+        assert res_auto["run"]["status"] == "ready_to_merge"
+        assert not (repo2 / "feature_helper.py").exists()
+    finally:
+        await bus.shutdown()
+        await brain.close()
+        mem.close()
+
+
+async def test_rsi_merge_chat_shortcut_auto_records_diff_review(tmp_path: Path) -> None:
+    repo = tmp_path / "shortcut_repo"
+    base_sha = _init_temp_git_repo(repo)
+    mem = MemoryStore(db_path=tmp_path / "shortcut.db", embedder=HashingEmbedder(dim=256))
+    mem.initialize()
+
+    wt_dir = tmp_path / ".rsi_worktrees" / "auto-rev-1"
+    wt_dir.parent.mkdir(parents=True, exist_ok=True)
+    _git(repo, "worktree", "add", "-b", "rsi/auto-rev-1", str(wt_dir), base_sha)
+    (wt_dir / "auto_rev_mod.py").write_text("OK = True\n", encoding="utf-8")
+    _git(wt_dir, "add", "auto_rev_mod.py")
+    _git(wt_dir, "commit", "-m", "rsi: add auto_rev_mod")
+
+    run = mem.create_rsi_run(
+        slug="auto-rev",
+        title="Auto review merge",
+        trigger_source="user_request",
+        proposal={"title": "Auto review merge"},
+        status="ready_to_merge",
+        worktree_path=str(wt_dir),
+        branch_name="rsi/auto-rev-1",
+        base_sha=base_sha,
+    )
+    rid = int(run["id"])
+    mem.update_rsi_run(rid, verification={"all_passed": True, "summary": "PASS"})
+
+    bus = EventBus()
+    bus.bind_loop(asyncio.get_running_loop())
+    deployer = RSIDeployer(
+        repo_root=repo,
+        memory=mem,
+        bus=bus,
+        upgrade_state_path=repo / "data" / "upgrade_state.json",
+        supervised_override=False,
+    )
+    reg = ToolRegistry()
+    register_rsi_tools(reg)
+    brain = HybridBrain({"api_key_env": "MISSING"})
+    state = CompanionState()
+    state.attach(bus)
+    replies: list[Event] = []
+    bus.subscribe("chat.assistant.reply", lambda ev: replies.append(ev))
+    rule = BrainChatRule()
+    await rule.start(
+        PluginContext(
+            bus=bus,
+            config={},
+            global_config={},
+            stop_event=asyncio.Event(),
+            logger=logging.getLogger("test.shortcut_merge"),
+            state=state,
+            memory=mem,
+            brain=brain,
+            tools=reg,
+            rsi_deployer=deployer,
+        )
+    )
+    unsub = bus.subscribe("user.quick_reply", rule.on_event, priority=Priority.HIGH)
+    try:
+        assert mem.has_rsi_diff_reviewed(rid) is False
+        await bus.publish(Event(topic="user.quick_reply", payload={"text": f"merge rsi {rid}", "surface": "chat_window"}, source="avatar_ws"))
+        await bus.drain()
+        assert mem.has_rsi_diff_reviewed(rid) is True
+        assert mem.get_rsi_run(rid)["status"] == "merged"
+        assert (repo / "auto_rev_mod.py").is_file()
+        assert "Merged RSI" in replies[-1].payload["text"]
+    finally:
+        unsub()
+        await rule.stop()
+        state.detach()
+        await brain.close()
+        await bus.shutdown()
+        mem.close()
+
+
+async def test_rsi_config_edge_cases_transcript_capacity_and_self_inspect_branch_fields(tmp_path: Path) -> None:
+    from core.rsi.analyzer import validate_text_safety
+    from core.rsi.orchestrator import _build_implement_prompt, _build_plan_turn_prompt
+    from core.tools.builtins import register_builtin_tools
+
+    # 1. RSIConfig.from_mapping safely handles None, "", bool, negative, "off", "disabled" on cooldown & turn caps
+    assert RSIConfig.from_mapping({"cooldown_minutes": None}).cooldown_minutes == 180
+    assert RSIConfig.from_mapping({"cooldown_minutes": ""}).cooldown_minutes == 180
+    assert RSIConfig.from_mapping({"cooldown_minutes": True}).cooldown_minutes == 180
+    assert RSIConfig.from_mapping({"cooldown_minutes": "off"}).cooldown_minutes == 0
+    assert RSIConfig.from_mapping({"cooldown_minutes": -5}).cooldown_minutes == 0
+    assert RSIConfig.from_mapping({"max_plan_turns": "off", "max_repair_turns": "disabled"}).max_plan_turns == -1
+    assert RSIConfig.from_mapping({"max_plan_turns": "off", "max_repair_turns": "disabled"}).max_repair_turns == -1
+
+    # 2. Transcript buffer retains >24 entries for long multi-turn plan+build+repair sessions
+    transcript: list[dict[str, Any]] = []
+    for idx in range(40):
+        RSIOrchestrator._append_transcript(transcript, "agy", f"turn_{idx}", f"entry {idx}")
+    assert len(transcript) == 40
+
+    # 3. Plan/implement prompts explicitly name immutable safety paths in negated form without tripping safety regex
+    prop = RSIProposal.from_mapping(_deepseek_proposal_payload())
+    plan_prompt = _build_plan_turn_prompt(prop)
+    impl_prompt = _build_implement_prompt(prop)
+    assert "core/rsi/*" in plan_prompt
+    assert "core/rsi/*" in impl_prompt
+    assert validate_text_safety(plan_prompt, field_name="agy_plan")[0] is True
+    assert validate_text_safety(impl_prompt, field_name="agy_plan")[0] is True
+
+    # 4. self_inspect(section="rsi") reports target_branch and direct-landing flags
+    mem = MemoryStore(db_path=tmp_path / "inspect_rsi_fields.db", embedder=HashingEmbedder(dim=256))
+    mem.initialize()
+    reg = ToolRegistry()
+    register_builtin_tools(reg)
+    try:
+        res = await reg.execute(
+            "self_inspect",
+            {"section": "rsi"},
+            ToolContext(
+                memory=mem,
+                global_config={
+                    "rsi": {
+                        "target_branch": "main",
+                        "auto_checkout_target_branch": True,
+                        "allow_untracked_files": True,
+                        "land_user_requests_on_target_branch": True,
+                        "require_offpeak_for_self_diagnosis": False,
+                        "max_plan_turns": "unlimited",
+                        "max_repair_turns": "off",
+                    }
+                },
+                registry=reg,
+            ),
+        )
+        assert res.ok is True
+        rsi_info = json.loads(res.output)["rsi"]
+        assert rsi_info["target_branch"] == "main"
+        assert rsi_info["auto_checkout_target_branch"] is True
+        assert rsi_info["allow_untracked_files"] is True
+        assert rsi_info["land_user_requests_on_target_branch"] is True
+        assert rsi_info["require_offpeak_for_self_diagnosis"] is False
+        assert rsi_info["caps"]["max_plan_turns"] == -1
+        assert rsi_info["caps"]["max_repair_turns"] == -1
+    finally:
+        mem.close()
+
+
+async def test_rsi_reject_run_cancels_active_orchestrator_task(tmp_path: Path) -> None:
+    repo = tmp_path / "repo_cancel"
+    _init_temp_git_repo(repo)
+    mem = MemoryStore(db_path=tmp_path / "cancel.db", embedder=HashingEmbedder(dim=256))
+    mem.initialize()
+    brain = HybridBrain({"api_key_env": "MISSING"})
+    orch = RSIOrchestrator(repo_root=repo, memory=mem, brain=brain)
+    deployer = RSIDeployer(repo_root=repo, memory=mem, upgrade_state_path=repo / "data" / "upgrade_state.json")
+    reg = ToolRegistry()
+    register_rsi_tools(reg)
+
+    cancelled_flag = {"hit": False}
+
+    async def _slow_task() -> dict[str, Any]:
+        try:
+            await asyncio.sleep(60.0)
+            return {"ok": True}
+        except asyncio.CancelledError:
+            cancelled_flag["hit"] = True
+            raise
+
+    run_row = mem.create_rsi_run(
+        slug="cancel-me",
+        title="Cancel active run",
+        trigger_source="user_request",
+        proposal={},
+        status="planning",
+    )
+    rid = int(run_row["id"])
+    task = asyncio.create_task(_slow_task())
+    await asyncio.sleep(0)
+    orch._active_run_id = rid
+    orch._active_task = task
+    orch._active_stage = "planning_turn_1"
+
+    try:
+        res = await reg.execute(
+            "rsi_reject_run",
+            {"run_id": rid, "reason": "Stopped by user"},
+            ToolContext(memory=mem, rsi_orchestrator=orch, rsi_deployer=deployer),
+        )
+        assert res.ok is True
+        assert cancelled_flag["hit"] is True
+        assert orch._active_task is None
+        assert orch._active_run_id is None
+        assert mem.get_rsi_run(rid)["status"] == "rejected"
     finally:
         await brain.close()
         mem.close()

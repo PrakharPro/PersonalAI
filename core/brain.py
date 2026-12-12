@@ -345,6 +345,24 @@ def _parse_max_tokens_cap(raw_val: Any, default: int) -> int:
     return -1 if val <= 0 else max(16, val)
 
 
+def _parse_brain_cap_int(raw_val: Any, default: int, *, min_positive: int = 0) -> int:
+    """Parse an integer limit; negative or unlimited string returns -1 (unlimited)."""
+    if raw_val is None or isinstance(raw_val, bool):
+        return default
+    if isinstance(raw_val, str):
+        cleaned = raw_val.strip().lower()
+        if not cleaned:
+            return default
+        if cleaned in _UNLIMITED_TOKEN_STRINGS:
+            return -1
+        raw_val = cleaned
+    try:
+        val = int(raw_val)
+    except (TypeError, ValueError):
+        return default
+    return -1 if val < 0 else max(min_positive, val)
+
+
 @dataclass(slots=True)
 class BrainConfig:
     """Configuration for HybridBrain loaded from [brain] in plugins.toml."""
@@ -421,7 +439,7 @@ class BrainConfig:
             tutor_timeout_s=max(1.0, float(raw.get("tutor_timeout_s", 45.0))),
             chat_timeout_s=max(1.0, float(raw.get("chat_timeout_s", 45.0))),
             worker_timeout_s=max(1.0, float(raw.get("worker_timeout_s", 90.0))),
-            max_history_turns=max(0, int(raw.get("max_history_turns", 10))),
+            max_history_turns=_parse_brain_cap_int(raw.get("max_history_turns"), 10, min_positive=0),
             reanchor_every_turns=max(0, int(raw.get("reanchor_every_turns", 6))),
             memory_retrieval_limit=max(0, int(raw.get("memory_retrieval_limit", 4))),
             ollama_base_url=str(raw.get("ollama_base_url", "http://127.0.0.1:11434")).strip()
@@ -438,19 +456,23 @@ class BrainConfig:
             vision_max_dimension=max(64, int(raw.get("vision_max_dimension", 1280))),
             vision_jpeg_quality=max(1, min(95, int(raw.get("vision_jpeg_quality", 75)))),
             vision_max_bytes=max(1024, int(raw.get("vision_max_bytes", 350_000))),
-            max_autonomous_quips_per_day=max(0, int(raw.get("max_autonomous_quips_per_day", 5))),
+            max_autonomous_quips_per_day=_parse_brain_cap_int(raw.get("max_autonomous_quips_per_day"), 5, min_positive=0),
             autonomous_quip_probability=max(0.0, min(1.0, float(raw.get("autonomous_quip_probability", 0.5)))),
             autonomous_timeout_s=max(0.05, float(raw.get("autonomous_timeout_s", 3.5))),
             autonomous_memory_limit=max(0, min(4, int(raw.get("autonomous_memory_limit", 2)))),
-            max_daily_lookup_hops=max(0, int(raw.get("max_daily_lookup_hops", 50))),
+            max_daily_lookup_hops=_parse_brain_cap_int(raw.get("max_daily_lookup_hops"), 50, min_positive=0),
             local_fallback_policy=policy,
             local_emergency_timeout_s=max(0.5, float(raw.get("local_emergency_timeout_s", 10.0))),
-            local_emergency_max_tokens=max(16, int(raw.get("local_emergency_max_tokens", 120))),
+            local_emergency_max_tokens=_parse_max_tokens_cap(raw.get("local_emergency_max_tokens"), 120),
             allow_local_in_privacy_mode=bool(raw.get("allow_local_in_privacy_mode", False)),
             deepseek_retry_429_attempts=max(0, int(raw.get("deepseek_retry_429_attempts", 2))),
             deepseek_retry_backoff_base_s=max(0.01, float(raw.get("deepseek_retry_backoff_base_s", 0.4))),
-            max_tool_steps=max(1, int(agent.get("max_tool_steps", raw.get("max_tool_steps", 5)))),
-            max_tool_calls_per_turn=max(1, int(agent.get("max_tool_calls_per_turn", raw.get("max_tool_calls_per_turn", 10)))),
+            max_tool_steps=_parse_brain_cap_int(agent.get("max_tool_steps", raw.get("max_tool_steps")), 5, min_positive=1),
+            max_tool_calls_per_turn=_parse_brain_cap_int(
+                agent.get("max_tool_calls_per_turn", raw.get("max_tool_calls_per_turn")),
+                10,
+                min_positive=1,
+            ),
             debug_reasoning_effort=str(agent.get("debug_reasoning_effort", raw.get("debug_reasoning_effort", "medium"))).strip()
             or "medium",
         )
@@ -1384,7 +1406,8 @@ class HybridBrain:
         self._ollama_inflight: int = 0
         self._privacy_mode: bool = bool(self.config.privacy_mode)
         self._api_key: str = os.environ.get(self.config.api_key_env, "").strip()
-        self._history: deque[tuple[str, str]] = deque(maxlen=self.config.max_history_turns)
+        hist_maxlen = None if int(self.config.max_history_turns) < 0 else max(0, int(self.config.max_history_turns))
+        self._history: deque[tuple[str, str]] = deque(maxlen=hist_maxlen)
         self._turn_count: int = 0
         self._autonomous_budget_date: str = ""
         self._autonomous_quips_used: int = 0
@@ -1713,8 +1736,11 @@ class HybridBrain:
         return used
 
     def autonomous_quips_remaining(self, *, memory: Any | None = None) -> int:
+        raw_cap = int(self.config.max_autonomous_quips_per_day)
+        if raw_cap < 0:
+            return -1
         used = self.autonomous_quips_used_today(memory=memory)
-        cap = max(0, int(self.config.max_autonomous_quips_per_day))
+        cap = max(0, raw_cap)
         return max(0, cap - used - self._autonomous_inflight)
 
     def lookup_hops_used_today(self) -> int:
@@ -1725,12 +1751,15 @@ class HybridBrain:
         return self._lookup_hops_used
 
     def lookup_hops_remaining(self) -> int:
+        raw_cap = int(self.config.max_daily_lookup_hops)
+        if raw_cap < 0:
+            return -1
         used = self.lookup_hops_used_today()
-        cap = max(0, int(self.config.max_daily_lookup_hops))
+        cap = max(0, raw_cap)
         return max(0, cap - used)
 
     def consume_lookup_hop(self) -> bool:
-        if self.lookup_hops_remaining() <= 0:
+        if self.lookup_hops_remaining() == 0:
             return False
         self._lookup_hops_used += 1
         self.stats["lookup_hops"] += 1
@@ -1748,7 +1777,7 @@ class HybridBrain:
             return False, "privacy_mode"
         if not self._resolve_api_key():
             return False, "no_api_key"
-        if self.autonomous_quips_remaining(memory=memory) <= 0:
+        if self.autonomous_quips_remaining(memory=memory) == 0:
             return False, "budget_exhausted"
         return True, "ok"
 
@@ -2426,7 +2455,8 @@ class HybridBrain:
             "keep_alive": self.config.ollama_keep_alive,
         }
         if emergency:
-            payload["options"] = {"num_predict": int(self.config.local_emergency_max_tokens)}
+            emerg_tokens = int(self.config.local_emergency_max_tokens)
+            payload["options"] = {"num_predict": -1 if emerg_tokens <= 0 else emerg_tokens}
             timeout_s = float(self.config.local_emergency_timeout_s)
         else:
             timeout_s = float(self.config.ollama_timeout_s)
@@ -3071,9 +3101,13 @@ class HybridBrain:
 
         self.stats["tool_loops"] += 1
         eff_tools = openai_tools if (allow_tools and openai_tools) else None
+        unlimited_steps = max_steps < 0
+        unlimited_calls = max_calls < 0
+        step_limit = max(start_step + 250, 250) if unlimited_steps else max_steps
 
-        for step in range(start_step, max_steps + 1):
-            budget_exhausted = bool(eff_tools and (step >= max_steps or calls_used >= max_calls))
+        for step in range(start_step, step_limit + 1):
+            calls_exhausted = (not unlimited_calls) and (calls_used >= max_calls)
+            budget_exhausted = bool(eff_tools and (step >= step_limit or calls_exhausted))
             step_tools = eff_tools if (allow_tools and eff_tools) else None
             if session_tainted and step_tools:
                 step_tools = self._filter_tainted_tools(step_tools, registry)
@@ -3187,7 +3221,7 @@ class HybridBrain:
                         session_tainted=session_tainted,
                     )
 
-            if not tool_calls or not allow_tools or registry is None or tool_ctx is None or step >= max_steps or budget_exhausted:
+            if not tool_calls or not allow_tools or registry is None or tool_ctx is None or step >= step_limit or budget_exhausted:
                 cleaned_content = _strip_leaked_tool_markup(content)
                 if not cleaned_content and self._last_finish_reason != "length":
                     if is_worker:
@@ -3297,7 +3331,7 @@ class HybridBrain:
                 tool_name = str(fn.get("name") or "").strip()
                 raw_args = str(fn.get("arguments") or "{}")
 
-                if calls_used >= max_calls:
+                if (not unlimited_calls) and calls_used >= max_calls:
                     err_payload = json.dumps(
                         {"ok": False, "error": f"Tool call budget ({max_calls}) reached for this turn. Summarize your findings now."}
                     )
@@ -3496,8 +3530,10 @@ class HybridBrain:
             if (allow_tools and registry is not None)
             else None
         )
-        eff_max_steps = max(1, int(max_steps if max_steps is not None else self.config.max_tool_steps))
-        eff_max_calls = max(1, int(max_calls if max_calls is not None else self.config.max_tool_calls_per_turn))
+        raw_steps = int(max_steps if max_steps is not None else self.config.max_tool_steps)
+        raw_calls = int(max_calls if max_calls is not None else self.config.max_tool_calls_per_turn)
+        eff_max_steps = -1 if raw_steps < 0 else max(1, raw_steps)
+        eff_max_calls = -1 if raw_calls < 0 else max(1, raw_calls)
 
         return await self._run_tool_loop(
             messages=messages,
@@ -3566,13 +3602,16 @@ class HybridBrain:
         pending_images: list[str] = [approved_res.image_b64] if approved_res.image_b64 else []
 
         # Complete any remaining parallel tool_calls from that paused step (auto-executing READ_ONLY ones, denying unapproved APPROVAL_REQUIRED ones).
-        max_calls = int(self.config.max_tool_calls_per_turn)
+        raw_calls = int(self.config.max_tool_calls_per_turn)
+        max_calls = -1 if raw_calls < 0 else max(1, raw_calls)
+        raw_steps = int(self.config.max_tool_steps)
+        eff_max_steps = -1 if raw_steps < 0 else max(1, raw_steps)
         for tc in pending.remaining_tool_calls:
             tc_id = str(tc.get("id") or "call_rem")
             fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
             tname = str(fn.get("name") or "").strip()
             raw_args = str(fn.get("arguments") or "{}")
-            if calls_used >= max_calls:
+            if max_calls >= 0 and calls_used >= max_calls:
                 messages.append({"role": "tool", "tool_call_id": tc_id, "content": json.dumps({"ok": False, "error": "Tool call budget reached."})})
                 continue
             try:
@@ -3632,7 +3671,7 @@ class HybridBrain:
             is_user_reply=True,
             is_worker=False,
             scope="chat",
-            max_steps=int(self.config.max_tool_steps),
+            max_steps=eff_max_steps,
             max_calls=max_calls,
             start_step=int(pending.step_index) + 1,
             calls_used=calls_used,

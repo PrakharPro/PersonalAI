@@ -111,8 +111,16 @@ def test_rsi_v2_config_budgets_and_protected_safety_paths() -> None:
     assert rsi_raw["max_daily_rsi_tokens"] == -1
     assert rsi_raw["max_daily_rsi_cost_usd"] == pytest.approx(-1.0)
     assert rsi_raw["cooldown_minutes"] == 0
-    assert rsi_raw["max_curiosity_wonderings_per_day"] == 1
-    assert rsi_raw["max_curiosity_tokens_per_day"] == 4000
+    assert rsi_raw["max_curiosity_wonderings_per_day"] == -1
+    assert rsi_raw["max_curiosity_tokens_per_day"] == -1
+    assert rsi_raw["max_plan_turns"] == -1
+    assert rsi_raw["max_repair_turns"] == -1
+    assert rsi_raw["agy_turn_timeout_s"] == 1200
+    assert rsi_raw["target_branch"] == "main"
+    assert rsi_raw["auto_checkout_target_branch"] is True
+    assert rsi_raw["allow_untracked_files"] is True
+    assert rsi_raw["land_user_requests_on_target_branch"] is True
+    assert rsi_raw["require_offpeak_for_self_diagnosis"] is False
 
     rcfg = RSIConfig.from_mapping(rsi_raw)
     assert rcfg.max_rsi_runs_per_day == -1
@@ -122,8 +130,16 @@ def test_rsi_v2_config_budgets_and_protected_safety_paths() -> None:
     assert rcfg.max_daily_rsi_tokens == -1
     assert rcfg.max_daily_rsi_cost_usd == pytest.approx(-1.0)
     assert rcfg.cooldown_minutes == 0
-    assert rcfg.max_curiosity_wonderings_per_day == 1
-    assert rcfg.max_curiosity_tokens_per_day == 4000
+    assert rcfg.max_curiosity_wonderings_per_day == -1
+    assert rcfg.max_curiosity_tokens_per_day == -1
+    assert rcfg.max_plan_turns == -1
+    assert rcfg.max_repair_turns == -1
+    assert rcfg.agy_turn_timeout_s == pytest.approx(1200.0)
+    assert rcfg.target_branch == "main"
+    assert rcfg.auto_checkout_target_branch is True
+    assert rcfg.allow_untracked_files is True
+    assert rcfg.land_user_requests_on_target_branch is True
+    assert rcfg.require_offpeak_for_self_diagnosis is False
 
     for required in (
         "core/rsi/config.py",

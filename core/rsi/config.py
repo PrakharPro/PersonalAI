@@ -183,7 +183,7 @@ def assert_git_repo_root(expected_root: Path) -> Path:
 
 
 _UNLIMITED_CAP_STRINGS: frozenset[str] = frozenset(
-    {"unlimited", "inf", "infinity", "none", "no_limit", "nolimit"}
+    {"unlimited", "inf", "infinity", "none", "no_limit", "nolimit", "off", "disabled"}
 )
 
 
@@ -250,6 +250,11 @@ class RSIConfig:
     analyzer_reasoning_effort: str = "medium"
     worktrees_parent_dir: str = ""
     offpeak_holidays: tuple[str, ...] = ()
+    target_branch: str = "main"
+    auto_checkout_target_branch: bool = False
+    allow_untracked_files: bool = False
+    land_user_requests_on_target_branch: bool = False
+    require_offpeak_for_self_diagnosis: bool = True
 
     @classmethod
     def from_mapping(
@@ -275,13 +280,14 @@ class RSIConfig:
         max_diag = _parse_cap_int(raw.get("max_diagnosis_attempts_per_day"), 3)
         max_tokens = _parse_cap_int(raw.get("max_daily_rsi_tokens"), 80000)
         max_cost = _parse_cap_float(raw.get("max_daily_rsi_cost_usd"), 0.25)
-        max_curiosity_wonderings = max(0, int(raw.get("max_curiosity_wonderings_per_day", 1)))
-        max_curiosity_tokens = max(0, int(raw.get("max_curiosity_tokens_per_day", 4000)))
-        raw_cooldown = raw.get("cooldown_minutes", 180)
-        if isinstance(raw_cooldown, str) and raw_cooldown.strip().lower() in _UNLIMITED_CAP_STRINGS:
-            cooldown_minutes = 0
-        else:
-            cooldown_minutes = max(0, int(raw_cooldown))
+        max_curiosity_wonderings = _parse_cap_int(raw.get("max_curiosity_wonderings_per_day"), 1)
+        max_curiosity_tokens = _parse_cap_int(raw.get("max_curiosity_tokens_per_day"), 4000)
+        raw_plan_turns = _parse_cap_int(raw.get("max_plan_turns"), 2)
+        max_plan_turns = -1 if raw_plan_turns < 0 else max(1, raw_plan_turns)
+        max_repair_turns = _parse_cap_int(raw.get("max_repair_turns"), 1)
+        raw_cooldown = _parse_cap_int(raw.get("cooldown_minutes"), 180)
+        cooldown_minutes = 0 if raw_cooldown < 0 else raw_cooldown
+        target_branch = str(raw.get("target_branch", "main") or "main").strip() or "main"
         return cls(
             enabled=bool(raw.get("enabled", True)),
             auto_diagnose_offpeak=bool(raw.get("auto_diagnose_offpeak", False)),
@@ -293,8 +299,8 @@ class RSIConfig:
             max_daily_rsi_cost_usd=max_cost,
             max_curiosity_wonderings_per_day=max_curiosity_wonderings,
             max_curiosity_tokens_per_day=max_curiosity_tokens,
-            max_plan_turns=max(1, int(raw.get("max_plan_turns", 2))),
-            max_repair_turns=max(0, int(raw.get("max_repair_turns", 1))),
+            max_plan_turns=max_plan_turns,
+            max_repair_turns=max_repair_turns,
             agy_binary=str(raw.get("agy_binary", "") or "").strip(),
             agy_model=str(raw.get("agy_model", "") or "").strip(),
             agy_turn_timeout_s=max(5.0, float(raw.get("agy_turn_timeout_s", 420.0))),
@@ -302,4 +308,9 @@ class RSIConfig:
             analyzer_reasoning_effort=effort,
             worktrees_parent_dir=str(raw.get("worktrees_parent_dir", "") or "").strip(),
             offpeak_holidays=holidays,
+            target_branch=target_branch,
+            auto_checkout_target_branch=bool(raw.get("auto_checkout_target_branch", False)),
+            allow_untracked_files=bool(raw.get("allow_untracked_files", False)),
+            land_user_requests_on_target_branch=bool(raw.get("land_user_requests_on_target_branch", False)),
+            require_offpeak_for_self_diagnosis=bool(raw.get("require_offpeak_for_self_diagnosis", True)),
         )

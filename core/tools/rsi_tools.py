@@ -312,7 +312,7 @@ async def _handle_rsi_start_upgrade(args: dict[str, Any], ctx: ToolContext) -> T
         )
 
     raw_goal = args.get("goal")
-    goal = sanitize_rsi_text(raw_goal, max_len=500) if isinstance(raw_goal, str) and raw_goal.strip() else None
+    goal = sanitize_rsi_text(raw_goal, max_len=8000) if isinstance(raw_goal, str) and raw_goal.strip() else None
 
     res = await orchestrator.start_background_run(
         trigger_source="user_request",
@@ -397,6 +397,9 @@ async def _handle_rsi_reject_run(args: dict[str, Any], ctx: ToolContext) -> Tool
         else "Rejected by user"
     )
     try:
+        orchestrator = getattr(ctx, "rsi_orchestrator", None)
+        if orchestrator is not None and callable(getattr(orchestrator, "cancel_active_run", None)):
+            await orchestrator.cancel_active_run(rid)
         res = await deployer.reject_run(rid, reason=reason)
     except Exception as exc:
         return ToolResult(
@@ -491,8 +494,9 @@ def register_rsi_tools(registry: ToolRegistry) -> None:
         ToolSpec(
             name="rsi_start_upgrade",
             description=(
-                "Queue an asynchronous RSI upgrade run inside an isolated git worktree (never modifies main "
-                "without explicit merge approval). Respects daily budget and cooldown caps."
+                "Queue an asynchronous RSI upgrade run anchored to main inside a temporary verification worktree "
+                "(automatically lands verified user-requested upgrades onto main when configured; autonomous "
+                "self-diagnosis stays human-gated)."
             ),
             parameters={
                 "type": "object",

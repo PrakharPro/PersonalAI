@@ -99,9 +99,10 @@ async def test_background_worker_lifecycle_recovery_and_isolation(
 ) -> None:
     monkeypatch.setenv("TEST_DF_7C_WRK", "sk-7c-wrk")
     cfg = tomllib.loads((PROJECT_ROOT / "plugins.toml").read_text(encoding="utf-8"))
-    assert cfg["worker"]["max_worker_jobs_per_day"] == 10
+    assert cfg["worker"]["max_worker_jobs_per_day"] == -1
     assert cfg["worker"]["max_retries"] == 2
-    assert cfg["worker"]["max_tool_steps"] == 4
+    assert cfg["worker"]["max_tool_steps"] == -1
+    assert cfg["worker"]["max_tool_calls_per_job"] == -1
 
     db_path = tmp_path / "worker.db"
     mem = MemoryStore(db_path=db_path, embedder=HashingEmbedder(dim=256))
@@ -362,3 +363,102 @@ def _build_registry() -> ToolRegistry:
     register_dev_runner_tools(reg, {})
     register_worker_tools(reg)
     return reg
+
+
+async def test_worker_unlimited_caps_and_curiosity_tool_steps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_DF_7C_UNLIM", "sk-7c-unlim")
+    w_cfg = WorkerConfig.from_mapping(
+        {
+            "enabled": True,
+            "max_worker_jobs_per_day": -1,
+            "max_tool_steps": "unlimited",
+            "max_tool_calls_per_job": -1,
+            "curiosity_enabled": True,
+            "max_curiosity_wonderings_per_day": -1,
+            "max_curiosity_tokens_per_day": "unlimited",
+        }
+    )
+    assert w_cfg.max_worker_jobs_per_day == -1
+    assert w_cfg.max_tool_steps == -1
+    assert w_cfg.max_tool_calls_per_job == -1
+    assert w_cfg.max_curiosity_wonderings_per_day == -1
+    assert w_cfg.max_curiosity_tokens_per_day == -1
+
+    mem = MemoryStore(db_path=tmp_path / "unlim_w.db", embedder=HashingEmbedder(dim=256))
+    mem.initialize()
+    reg = _build_registry()
+    sat_offpeak = datetime(2026, 12, 12, 14, 0, tzinfo=timezone.utc)
+
+    step_calls = [0]
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        step_calls[0] += 1
+        body = json.loads(req.content.decode("utf-8"))
+        # Simulate 3 tool steps (previously broken by min(-1, 3) -> clamped to 1)
+        if step_calls[0] <= 2:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": f"c_{step_calls[0]}",
+                                        "type": "function",
+                                        "function": {"name": "memory_list", "arguments": '{"category": null, "limit": 5}'},
+                                    }
+                                ],
+                            },
+                        }
+                    ]
+                },
+                request=req,
+            )
+        assert body.get("tool_choice") != "none"
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"finish_reason": "stop", "message": {"content": "# Curiosity\nUnlimited steps worked."}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 30},
+            },
+            request=req,
+        )
+
+    brain = HybridBrain(
+        {"api_key_env": "TEST_DF_7C_UNLIM", "deepseek_retry_429_attempts": 0},
+        transport=httpx.MockTransport(_handler),
+    )
+    worker = BackgroundWorker(
+        memory=mem,
+        brain=brain,
+        registry=reg,
+        config=w_cfg,
+        now_utc_provider=lambda: sat_offpeak,
+    )
+    try:
+        # Must NOT sleep until UTC midnight when max_worker_jobs_per_day == -1
+        assert await worker._compute_sleep_seconds() is None
+        j1 = mem.enqueue_job("custom_research_brief", priority="now", now=sat_offpeak)
+        assert await worker.process_one_due_job() == "processed"
+        assert mem.get_job(j1["id"])["status"] == "completed"
+
+        # Curiosity wondering with -1 tool steps executes multi-step tools instead of clamping to 1
+        step_calls[0] = 0
+        mem.create_open_loop(
+            topic="unlimited curiosity",
+            context_summary="Verify multi-step read-only wondering",
+            source_type="user_chat",
+            source_trust="user_explicit",
+        )
+        cur_res = await worker.run_curiosity_wondering(now_utc=sat_offpeak)
+        assert cur_res["ok"] is True
+        assert step_calls[0] == 3
+    finally:
+        await brain.close()
+        mem.close()

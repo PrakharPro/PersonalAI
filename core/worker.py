@@ -123,6 +123,29 @@ def _parse_iso_utc(raw: str) -> datetime | None:
         return None
 
 
+_UNLIMITED_WORKER_CAP_STRINGS: frozenset[str] = frozenset(
+    {"unlimited", "inf", "infinity", "none", "no_limit", "nolimit", "off", "disabled"}
+)
+
+
+def _parse_worker_cap_int(raw_val: Any, default: int, *, min_positive: int = 0) -> int:
+    """Parse a worker limit; negative or unlimited string returns -1 (unlimited)."""
+    if raw_val is None or isinstance(raw_val, bool):
+        return default
+    if isinstance(raw_val, str):
+        cleaned = raw_val.strip().lower()
+        if not cleaned:
+            return default
+        if cleaned in _UNLIMITED_WORKER_CAP_STRINGS:
+            return -1
+        raw_val = cleaned
+    try:
+        val = int(raw_val)
+    except (TypeError, ValueError):
+        return default
+    return -1 if val < 0 else max(min_positive, val)
+
+
 @dataclass(slots=True)
 class WorkerConfig:
     """Configuration for BackgroundWorker loaded from [worker] in plugins.toml."""
@@ -155,20 +178,22 @@ class WorkerConfig:
         )
         return cls(
             enabled=bool(raw.get("enabled", True)),
-            max_worker_jobs_per_day=max(0, int(raw.get("max_worker_jobs_per_day", 10))),
+            max_worker_jobs_per_day=_parse_worker_cap_int(raw.get("max_worker_jobs_per_day"), 10, min_positive=0),
             max_retries=max(0, int(raw.get("max_retries", 2))),
-            max_tool_steps=max(1, int(raw.get("max_tool_steps", 4))),
-            max_tool_calls_per_job=max(1, int(raw.get("max_tool_calls_per_job", 8))),
+            max_tool_steps=_parse_worker_cap_int(raw.get("max_tool_steps"), 4, min_positive=1),
+            max_tool_calls_per_job=_parse_worker_cap_int(raw.get("max_tool_calls_per_job"), 8, min_positive=1),
             outage_backoff_s=max(5.0, float(raw.get("outage_backoff_s", 300.0))),
             offpeak_holidays=holidays,
             curiosity_enabled=bool(raw.get("curiosity_enabled", False)),
-            max_curiosity_wonderings_per_day=max(
-                0,
-                int(raw.get("max_curiosity_wonderings_per_day", r_raw.get("max_curiosity_wonderings_per_day", 1))),
+            max_curiosity_wonderings_per_day=_parse_worker_cap_int(
+                raw.get("max_curiosity_wonderings_per_day", r_raw.get("max_curiosity_wonderings_per_day")),
+                1,
+                min_positive=0,
             ),
-            max_curiosity_tokens_per_day=max(
-                0,
-                int(raw.get("max_curiosity_tokens_per_day", r_raw.get("max_curiosity_tokens_per_day", 4000))),
+            max_curiosity_tokens_per_day=_parse_worker_cap_int(
+                raw.get("max_curiosity_tokens_per_day", r_raw.get("max_curiosity_tokens_per_day")),
+                4000,
+                min_positive=0,
             ),
         )
 
@@ -453,11 +478,12 @@ class BackgroundWorker:
         if now_utc.tzinfo is None:
             now_utc = now_utc.replace(tzinfo=timezone.utc)
 
-        if self.config.max_worker_jobs_per_day <= 0:
+        if self.config.max_worker_jobs_per_day == 0:
             return "daily_cap"
-        used_today = await asyncio.to_thread(self.memory.count_jobs_run_today, now_utc=now_utc)
-        if used_today >= self.config.max_worker_jobs_per_day:
-            return "daily_cap"
+        if self.config.max_worker_jobs_per_day > 0:
+            used_today = await asyncio.to_thread(self.memory.count_jobs_run_today, now_utc=now_utc)
+            if used_today >= self.config.max_worker_jobs_per_day:
+                return "daily_cap"
 
         offpeak = is_deepseek_offpeak(now_utc, holidays=self.config.offpeak_holidays)
         job = await asyncio.to_thread(
@@ -573,17 +599,24 @@ class BackgroundWorker:
             return False
         if not is_deepseek_offpeak(now_utc, holidays=self.config.offpeak_holidays):
             return False
-        if self.config.max_curiosity_wonderings_per_day <= 0 or self.config.max_curiosity_tokens_per_day <= 0:
+        if self.config.max_curiosity_wonderings_per_day == 0 or self.config.max_curiosity_tokens_per_day == 0:
             return False
-        count_today, tokens_today = await asyncio.to_thread(
-            get_daily_curiosity_usage,
-            self.memory,
-            now_utc=now_utc,
-        )
-        if count_today >= self.config.max_curiosity_wonderings_per_day:
-            return False
-        if tokens_today >= self.config.max_curiosity_tokens_per_day:
-            return False
+        if self.config.max_curiosity_wonderings_per_day > 0 or self.config.max_curiosity_tokens_per_day > 0:
+            count_today, tokens_today = await asyncio.to_thread(
+                get_daily_curiosity_usage,
+                self.memory,
+                now_utc=now_utc,
+            )
+            if (
+                self.config.max_curiosity_wonderings_per_day > 0
+                and count_today >= self.config.max_curiosity_wonderings_per_day
+            ):
+                return False
+            if (
+                self.config.max_curiosity_tokens_per_day > 0
+                and tokens_today >= self.config.max_curiosity_tokens_per_day
+            ):
+                return False
         has_signal, _ = await asyncio.to_thread(self._gather_curiosity_context)
         if not has_signal:
             return False
@@ -611,21 +644,33 @@ class BackgroundWorker:
         if not is_deepseek_offpeak(eff_now, holidays=self.config.offpeak_holidays):
             return {"ok": False, "skipped": True, "reason": "offpeak_only"}
 
-        if self.config.max_worker_jobs_per_day <= 0:
+        if self.config.max_worker_jobs_per_day == 0:
             return {"ok": False, "skipped": True, "reason": "daily_worker_cap"}
-        used_today = await asyncio.to_thread(self.memory.count_jobs_run_today, now_utc=eff_now)
-        if used_today >= self.config.max_worker_jobs_per_day:
-            return {"ok": False, "skipped": True, "reason": "daily_worker_cap"}
+        if self.config.max_worker_jobs_per_day > 0:
+            used_today = await asyncio.to_thread(self.memory.count_jobs_run_today, now_utc=eff_now)
+            if used_today >= self.config.max_worker_jobs_per_day:
+                return {"ok": False, "skipped": True, "reason": "daily_worker_cap"}
 
-        count_today, tokens_today = await asyncio.to_thread(
-            get_daily_curiosity_usage,
-            self.memory,
-            now_utc=eff_now,
-        )
-        if count_today >= self.config.max_curiosity_wonderings_per_day:
+        if self.config.max_curiosity_wonderings_per_day == 0:
             return {"ok": False, "skipped": True, "reason": "daily_curiosity_cap"}
-        if tokens_today >= self.config.max_curiosity_tokens_per_day:
+        if self.config.max_curiosity_tokens_per_day == 0:
             return {"ok": False, "skipped": True, "reason": "daily_curiosity_token_cap"}
+        if self.config.max_curiosity_wonderings_per_day > 0 or self.config.max_curiosity_tokens_per_day > 0:
+            count_today, tokens_today = await asyncio.to_thread(
+                get_daily_curiosity_usage,
+                self.memory,
+                now_utc=eff_now,
+            )
+            if (
+                self.config.max_curiosity_wonderings_per_day > 0
+                and count_today >= self.config.max_curiosity_wonderings_per_day
+            ):
+                return {"ok": False, "skipped": True, "reason": "daily_curiosity_cap"}
+            if (
+                self.config.max_curiosity_tokens_per_day > 0
+                and tokens_today >= self.config.max_curiosity_tokens_per_day
+            ):
+                return {"ok": False, "skipped": True, "reason": "daily_curiosity_token_cap"}
 
         _has_sig, trusted_payload = await asyncio.to_thread(self._gather_curiosity_context)
         if topic_hint and str(topic_hint).strip():
@@ -683,6 +728,8 @@ class BackgroundWorker:
             tool_ctx_kwargs["load_errors"] = tuple(self.load_errors or ())
         tool_ctx = ToolContext(**tool_ctx_kwargs)
 
+        curiosity_steps = -1 if int(self.config.max_tool_steps) < 0 else min(int(self.config.max_tool_steps), 3)
+        curiosity_calls = -1 if int(self.config.max_tool_calls_per_job) < 0 else min(int(self.config.max_tool_calls_per_job), 6)
         try:
             resp = await self.brain.respond_with_tools(
                 prompt,
@@ -694,8 +741,8 @@ class BackgroundWorker:
                 is_user_reply=False,
                 is_worker=True,
                 scope="worker",
-                max_steps=min(self.config.max_tool_steps, 3),
-                max_calls=min(self.config.max_tool_calls_per_job, 6),
+                max_steps=curiosity_steps,
+                max_calls=curiosity_calls,
             )
         except Exception as exc:
             logger.warning("Curiosity wondering hit exception: %s", exc)
@@ -1198,14 +1245,22 @@ class BackgroundWorker:
         if self._is_privacy_active():
             return None
 
-        used_today = await asyncio.to_thread(self.memory.count_jobs_run_today, now_utc=now_utc)
-        if used_today >= self.config.max_worker_jobs_per_day:
+        if self.config.max_worker_jobs_per_day == 0:
             next_midnight = datetime.combine(
                 now_utc.date() + timedelta(days=1),
                 datetime.min.time(),
                 tzinfo=timezone.utc,
             )
             return max(1.0, (next_midnight - now_utc).total_seconds())
+        if self.config.max_worker_jobs_per_day > 0:
+            used_today = await asyncio.to_thread(self.memory.count_jobs_run_today, now_utc=now_utc)
+            if used_today >= self.config.max_worker_jobs_per_day:
+                next_midnight = datetime.combine(
+                    now_utc.date() + timedelta(days=1),
+                    datetime.min.time(),
+                    tzinfo=timezone.utc,
+                )
+                return max(1.0, (next_midnight - now_utc).total_seconds())
 
         now_iso, offpeak_iso = await asyncio.to_thread(self.memory.next_queued_job_time)
         candidates: list[datetime] = []
@@ -1237,7 +1292,12 @@ class BackgroundWorker:
             max_auto = int(getattr(rsi_cfg, "max_auto_rsi_runs_per_day", 1))
             max_total = int(getattr(rsi_cfg, "max_rsi_runs_per_day", 2))
             if (max_auto < 0 or used_auto < max_auto) and (max_total < 0 or used_total < max_total):
-                next_rsi_dt = next_offpeak_utc(now_utc, holidays=getattr(rsi_cfg, "offpeak_holidays", ()))
+                require_offpeak = bool(getattr(rsi_cfg, "require_offpeak_for_self_diagnosis", True))
+                next_rsi_dt = (
+                    next_offpeak_utc(now_utc, holidays=getattr(rsi_cfg, "offpeak_holidays", ()))
+                    if require_offpeak
+                    else now_utc
+                )
                 cooldown_m = max(0, int(getattr(rsi_cfg, "cooldown_minutes", 180)))
                 if cooldown_m > 0 and hasattr(self.memory, "latest_rsi_run_time"):
                     latest_iso = await asyncio.to_thread(self.memory.latest_rsi_run_time)
@@ -1245,11 +1305,19 @@ class BackgroundWorker:
                     if latest_dt is not None:
                         cd_until = latest_dt + timedelta(minutes=cooldown_m)
                         if cd_until > next_rsi_dt:
-                            next_rsi_dt = next_offpeak_utc(cd_until, holidays=getattr(rsi_cfg, "offpeak_holidays", ()))
+                            next_rsi_dt = (
+                                next_offpeak_utc(cd_until, holidays=getattr(rsi_cfg, "offpeak_holidays", ()))
+                                if require_offpeak
+                                else cd_until
+                            )
                 if self._rsi_backoff_until_utc is not None and self._rsi_backoff_until_utc > next_rsi_dt:
-                    next_rsi_dt = next_offpeak_utc(
-                        self._rsi_backoff_until_utc,
-                        holidays=getattr(rsi_cfg, "offpeak_holidays", ()),
+                    next_rsi_dt = (
+                        next_offpeak_utc(
+                            self._rsi_backoff_until_utc,
+                            holidays=getattr(rsi_cfg, "offpeak_holidays", ()),
+                        )
+                        if require_offpeak
+                        else self._rsi_backoff_until_utc
                     )
                 candidates.append(next_rsi_dt)
 

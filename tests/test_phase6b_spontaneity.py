@@ -67,7 +67,9 @@ def _make_ctx(
 
 async def test_plugins_toml_and_loader_discover_phase6b(tmp_path: Path) -> None:
     cfg = tomllib.loads((PROJECT_ROOT / "plugins.toml").read_text(encoding="utf-8"))
-    assert cfg["brain"]["max_autonomous_quips_per_day"] == 5
+    assert cfg["brain"]["max_autonomous_quips_per_day"] == -1
+    assert cfg["brain"]["max_daily_lookup_hops"] == -1
+    assert cfg["brain"]["max_history_turns"] == 40
     assert cfg["brain"]["autonomous_quip_probability"] == pytest.approx(0.5)
     assert cfg["brain"]["autonomous_timeout_s"] == pytest.approx(3.5)
     assert cfg["rules"]["episodic_recall"]["enabled"] is True

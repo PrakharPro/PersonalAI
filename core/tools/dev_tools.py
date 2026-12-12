@@ -548,7 +548,7 @@ def register_dev_tools(registry: ToolRegistry) -> None:
             parameters={
                 "type": "object",
                 "properties": {
-                    "workspace": {"type": ["string", "null"], "description": "Workspace alias or null for active/default."},
+                    "workspace": {"type": ["string", "null"], "description": "Workspace alias (including 'rsi_run_<id>' for an active RSI worktree) or null for active/default."},
                     "path": {"type": ["string", "null"], "description": "Optional relative file/dir path inside workspace."},
                     "staged": {"type": ["boolean", "null"], "description": "Show staged (--cached) diff when true."},
                     "max_lines": {"type": ["integer", "null"], "description": "Max diff lines (10..400)."},
@@ -569,7 +569,7 @@ def register_dev_tools(registry: ToolRegistry) -> None:
             parameters={
                 "type": "object",
                 "properties": {
-                    "workspace": {"type": ["string", "null"], "description": "Workspace alias or null."},
+                    "workspace": {"type": ["string", "null"], "description": "Workspace alias (including 'rsi_run_<id>' for an active RSI worktree) or null for active/default."},
                     "limit": {"type": ["integer", "null"], "description": "Number of commits (1..50)."},
                     "path": {"type": ["string", "null"], "description": "Optional relative path filter."},
                 },
@@ -589,7 +589,7 @@ def register_dev_tools(registry: ToolRegistry) -> None:
             parameters={
                 "type": "object",
                 "properties": {
-                    "workspace": {"type": ["string", "null"], "description": "Workspace alias or null."},
+                    "workspace": {"type": ["string", "null"], "description": "Workspace alias (including 'rsi_run_<id>' for an active RSI worktree) or null for active/default."},
                     "rel_path": {"type": "string", "description": "Relative file path inside workspace."},
                     "start_line": {"type": ["integer", "null"], "description": "1-based start line."},
                     "end_line": {"type": ["integer", "null"], "description": "1-based end line (clamped to max 200 lines)."},
@@ -610,7 +610,7 @@ def register_dev_tools(registry: ToolRegistry) -> None:
             parameters={
                 "type": "object",
                 "properties": {
-                    "workspace": {"type": ["string", "null"], "description": "Workspace alias or null."},
+                    "workspace": {"type": ["string", "null"], "description": "Workspace alias (including 'rsi_run_<id>' for an active RSI worktree) or null for active/default."},
                     "query": {"type": "string", "description": "Search string."},
                     "glob": {"type": ["string", "null"], "description": "Optional file glob filter (e.g. '*.py')."},
                     "max_hits": {"type": ["integer", "null"], "description": "Max hits (1..100)."},
@@ -631,7 +631,7 @@ def register_dev_tools(registry: ToolRegistry) -> None:
             parameters={
                 "type": "object",
                 "properties": {
-                    "workspace": {"type": ["string", "null"], "description": "Workspace alias or null."},
+                    "workspace": {"type": ["string", "null"], "description": "Workspace alias (including 'rsi_run_<id>' for an active RSI worktree) or null for active/default."},
                     "rel_path": {"type": ["string", "null"], "description": "Optional relative log path."},
                     "lines": {"type": ["integer", "null"], "description": "Number of tail lines (1..300)."},
                 },

@@ -12,7 +12,7 @@ import core.vision as _vision_mod
 from core.bus import Event, Priority
 from core.memory import format_activity_micro_entry
 from core.offpeak import is_deepseek_offpeak, next_offpeak_utc
-from core.rsi.config import RSIConfig
+from core.rsi.config import RSIConfig, _parse_cap_int
 from core.tools.mcp_client import MCP_AVAILABLE, parse_mcp_servers
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 from core.tools.workspace import WorkspaceManager
@@ -702,9 +702,36 @@ async def _inspect_rsi_section(ctx: ToolContext, now_utc: datetime) -> dict[str,
         "max_daily_rsi_cost_usd": float(
             getattr(orch_cfg, "max_daily_rsi_cost_usd", fallback_cfg.max_daily_rsi_cost_usd)
         ),
-        "cooldown_minutes": int(getattr(orch_cfg, "cooldown_minutes", fallback_cfg.cooldown_minutes)),
+        "max_curiosity_wonderings_per_day": _parse_cap_int(
+            getattr(orch_cfg, "max_curiosity_wonderings_per_day", fallback_cfg.max_curiosity_wonderings_per_day),
+            1,
+        ),
+        "max_curiosity_tokens_per_day": _parse_cap_int(
+            getattr(orch_cfg, "max_curiosity_tokens_per_day", fallback_cfg.max_curiosity_tokens_per_day),
+            4000,
+        ),
+        "max_plan_turns": _parse_cap_int(
+            getattr(orch_cfg, "max_plan_turns", fallback_cfg.max_plan_turns),
+            2,
+        ),
+        "max_repair_turns": _parse_cap_int(
+            getattr(orch_cfg, "max_repair_turns", fallback_cfg.max_repair_turns),
+            1,
+        ),
+        "cooldown_minutes": max(0, _parse_cap_int(getattr(orch_cfg, "cooldown_minutes", fallback_cfg.cooldown_minutes), 180)),
         "unlimited": bool(max_rsi_runs < 0),
     }
+    target_branch = str(getattr(orch_cfg, "target_branch", fallback_cfg.target_branch) or "main").strip() or "main"
+    auto_checkout_target = bool(
+        getattr(orch_cfg, "auto_checkout_target_branch", fallback_cfg.auto_checkout_target_branch)
+    )
+    allow_untracked = bool(getattr(orch_cfg, "allow_untracked_files", fallback_cfg.allow_untracked_files))
+    land_user_requests = bool(
+        getattr(orch_cfg, "land_user_requests_on_target_branch", fallback_cfg.land_user_requests_on_target_branch)
+    )
+    require_offpeak_diag = bool(
+        getattr(orch_cfg, "require_offpeak_for_self_diagnosis", fallback_cfg.require_offpeak_for_self_diagnosis)
+    )
     is_busy = bool(orch.is_busy()) if orch is not None and callable(getattr(orch, "is_busy", None)) else False
     active_run_id = getattr(orch, "_active_run_id", None) if is_busy else None
     active_stage = getattr(orch, "_active_stage", None) if is_busy else None
@@ -735,6 +762,11 @@ async def _inspect_rsi_section(ctx: ToolContext, now_utc: datetime) -> dict[str,
     return {
         "enabled": enabled,
         "auto_diagnose_offpeak": auto_diagnose_offpeak,
+        "target_branch": target_branch,
+        "auto_checkout_target_branch": auto_checkout_target,
+        "allow_untracked_files": allow_untracked,
+        "land_user_requests_on_target_branch": land_user_requests,
+        "require_offpeak_for_self_diagnosis": require_offpeak_diag,
         "orchestrator_available": orch is not None,
         "deployer_available": deployer is not None,
         "is_busy": is_busy,
@@ -860,13 +892,15 @@ async def _handle_self_inspect(
             if ctx.worker is not None and isinstance(getattr(ctx.worker, "stats", None), Mapping)
             else {}
         )
+        w_cap_worker = _parse_cap_int(
+            getattr(worker_cfg, "max_worker_jobs_per_day", raw_worker_cfg.get("max_worker_jobs_per_day", 10)),
+            10,
+        )
         payload["worker"] = {
             "enabled": worker_enabled,
             "is_offpeak": offpeak,
             "next_offpeak_utc": next_off,
-            "max_worker_jobs_per_day": max(
-                0, int(getattr(worker_cfg, "max_worker_jobs_per_day", raw_worker_cfg.get("max_worker_jobs_per_day", 10)))
-            ),
+            "max_worker_jobs_per_day": w_cap_worker,
             "eligible_tool_count": len(eligible_names),
             "eligible_tool_names": eligible_names,
             "jobs": job_counts,
@@ -875,31 +909,51 @@ async def _handle_self_inspect(
 
     if want_all or section == "budgets":
         brain = ctx.brain
-        quips_info: dict[str, int] | None = None
+        quips_info: dict[str, Any] | None = None
         fuse_info: dict[str, Any] | None = None
         if brain is not None:
-            q_cap = max(0, int(brain.config.max_autonomous_quips_per_day))
-            q_used = await asyncio.to_thread(brain.autonomous_quips_used_today, memory=ctx.memory)
-            q_rem = await asyncio.to_thread(brain.autonomous_quips_remaining, memory=ctx.memory)
-            quips_info = {"cap": q_cap, "used_today": int(q_used), "remaining": int(q_rem)}
+            q_cap = int(brain.config.max_autonomous_quips_per_day)
+            q_used = int(await asyncio.to_thread(brain.autonomous_quips_used_today, memory=ctx.memory))
+            q_rem = int(await asyncio.to_thread(brain.autonomous_quips_remaining, memory=ctx.memory))
+            if q_cap < 0:
+                quips_info = {"cap": -1, "used_today": q_used, "remaining": -1, "unlimited": True}
+            else:
+                quips_info = {"cap": q_cap, "used_today": q_used, "remaining": q_rem}
 
-            hops_cap = max(0, int(brain.config.max_daily_lookup_hops))
+            hops_cap = int(brain.config.max_daily_lookup_hops)
             hops_used = int(brain.lookup_hops_used_today())
             hops_rem = int(brain.lookup_hops_remaining())
+            if hops_cap < 0:
+                hops_info: dict[str, Any] = {"cap": -1, "used_today": hops_used, "remaining": -1, "unlimited": True}
+            else:
+                hops_info = {"cap": hops_cap, "used_today": hops_used, "remaining": hops_rem}
+            tool_steps_cap = -1 if int(brain.config.max_tool_steps) < 0 else int(brain.config.max_tool_steps)
+            tool_calls_cap = (
+                -1 if int(brain.config.max_tool_calls_per_turn) < 0 else int(brain.config.max_tool_calls_per_turn)
+            )
+            per_turn_limits: dict[str, Any] = {
+                "max_tool_steps": tool_steps_cap,
+                "max_tool_calls_per_turn": tool_calls_cap,
+            }
+            if tool_steps_cap < 0 and tool_calls_cap < 0:
+                per_turn_limits["unlimited"] = True
             fuse_info = {
-                "daily_lookup_hops": {"cap": hops_cap, "used_today": hops_used, "remaining": hops_rem},
-                "per_turn_tool_limits": {
-                    "max_tool_steps": int(brain.config.max_tool_steps),
-                    "max_tool_calls_per_turn": int(brain.config.max_tool_calls_per_turn),
-                },
+                "daily_lookup_hops": hops_info,
+                "per_turn_tool_limits": per_turn_limits,
             }
 
-        w_cap = max(0, int(getattr(worker_cfg, "max_worker_jobs_per_day", raw_worker_cfg.get("max_worker_jobs_per_day", 10))))
+        w_cap = _parse_cap_int(
+            getattr(worker_cfg, "max_worker_jobs_per_day", raw_worker_cfg.get("max_worker_jobs_per_day", 10)),
+            10,
+        )
         if ctx.memory is not None and hasattr(ctx.memory, "count_jobs_run_today"):
             w_used = int(await asyncio.to_thread(ctx.memory.count_jobs_run_today, now_utc=now_utc))
         else:
             w_used = 0
-        w_rem = max(0, w_cap - w_used)
+        if w_cap < 0:
+            worker_jobs_info: dict[str, Any] = {"cap": -1, "used_today": w_used, "remaining": -1, "unlimited": True}
+        else:
+            worker_jobs_info = {"cap": w_cap, "used_today": w_used, "remaining": max(0, w_cap - w_used)}
 
         active_mem_count = 0
         if ctx.memory is not None and hasattr(ctx.memory, "count_active_memories"):
@@ -907,7 +961,7 @@ async def _handle_self_inspect(
 
         payload["budgets"] = {
             "autonomous_quips": quips_info,
-            "worker_jobs": {"cap": w_cap, "used_today": w_used, "remaining": w_rem},
+            "worker_jobs": worker_jobs_info,
             "chat_safety_fuse": fuse_info,
             "active_memories": active_mem_count,
         }

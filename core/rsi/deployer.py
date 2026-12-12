@@ -180,6 +180,38 @@ def check_repo_clean_for_merge(
     return True, "clean"
 
 
+def ensure_git_on_target_branch_sync(repo_root: Path, *, target_branch: str = "main") -> str:
+    """Switch `repo_root` to `target_branch` when tracked files have no uncommitted edits."""
+    root = assert_git_repo_root(repo_root)
+    target = str(target_branch or "main").strip() or "main"
+    target_ref = f"refs/heads/{target}"
+    chk_target = _git_sync(root, ["rev-parse", "--verify", "--quiet", target_ref])
+    if chk_target.returncode != 0:
+        raise RuntimeError(f"Target branch {target!r} does not exist in {root}.")
+
+    cur_proc = _git_sync(root, ["rev-parse", "--abbrev-ref", "HEAD"])
+    cur_branch = (cur_proc.stdout or "").strip() if cur_proc.returncode == 0 else ""
+    if cur_branch == target:
+        return target
+
+    status_proc = _git_sync(root, ["status", "--porcelain"])
+    if status_proc.returncode != 0:
+        raise RuntimeError(f"Failed checking git status: {status_proc.stderr.strip()}")
+    tracked_dirty, _untracked = _parse_porcelain_status(status_proc.stdout)
+    if tracked_dirty:
+        preview = "; ".join(ln.strip() for ln in tracked_dirty[:5])
+        raise RuntimeError(
+            f"Active branch is {cur_branch or 'HEAD'!r} with {len(tracked_dirty)} uncommitted tracked change(s) "
+            f"({preview}); commit or stash before switching to {target!r}."
+        )
+
+    co_proc = _git_sync(root, ["checkout", target])
+    if co_proc.returncode != 0:
+        err = sanitize_rsi_text(co_proc.stderr or co_proc.stdout, max_len=240, single_line=True)
+        raise RuntimeError(f"Failed switching branch from {cur_branch or 'HEAD'!r} to {target!r}: {err}")
+    return target
+
+
 class RSIDeployer:
     """Human-gated merger & zero-blink restart trigger for verified RSI worktrees."""
 
@@ -193,6 +225,7 @@ class RSIDeployer:
         expected_target_branch: str | None = "main",
         supervised_override: bool | None = None,
         allow_untracked_files: bool = False,
+        auto_checkout_target_branch: bool = False,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.memory = memory
@@ -205,6 +238,7 @@ class RSIDeployer:
         self.expected_target_branch = expected_target_branch
         self._supervised_override = supervised_override
         self.allow_untracked_files = bool(allow_untracked_files)
+        self.auto_checkout_target_branch = bool(auto_checkout_target_branch)
 
     def is_supervised(self) -> bool:
         if self._supervised_override is not None:
@@ -762,6 +796,15 @@ class RSIDeployer:
             raise RuntimeError("RSI ledger (MemoryStore) is unavailable.")
 
         rid = int(run_id)
+        if self.auto_checkout_target_branch and self.expected_target_branch:
+            try:
+                await asyncio.to_thread(
+                    ensure_git_on_target_branch_sync,
+                    self.repo_root,
+                    target_branch=self.expected_target_branch,
+                )
+            except Exception as exc:
+                logger.warning("Auto-checkout to %s skipped before merge: %s", self.expected_target_branch, exc)
         pre = await self.check_merge_preconditions(rid)
         if not pre["ok"]:
             raise MergePreconditionError(pre)

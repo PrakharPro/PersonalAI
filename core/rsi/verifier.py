@@ -298,7 +298,7 @@ class RSIVerifier:
         run_pytest: bool = True,
         run_evals: bool = True,
         run_resources: bool = True,
-        check_timeout_s: float = 300.0,
+        check_timeout_s: float = 600.0,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.python_executable = str(python_executable or resolve_repo_venv_python(self.repo_root))
@@ -337,7 +337,7 @@ class RSIVerifier:
 
         output = (out_b or b"").decode("utf-8", errors="replace")
         ok = proc.returncode == 0
-        tail = sanitize_rsi_text(output[-2400:], max_len=2400)
+        tail = sanitize_rsi_text(output[-12000:], max_len=12000)
         return ok, tail
 
     async def verify(

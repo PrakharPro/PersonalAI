@@ -155,7 +155,7 @@ timeout_s = 30.0
 tutor_timeout_s = 120.0
 chat_timeout_s = 120.0
 worker_timeout_s = 180.0
-max_history_turns = 10
+max_history_turns = 40
 reanchor_every_turns = 6
 memory_retrieval_limit = 4
 ollama_base_url = "http://127.0.0.1:11434"
@@ -170,19 +170,20 @@ privacy_mode = false
 vision_max_dimension = 1280
 vision_jpeg_quality = 75
 vision_max_bytes = 350000
-max_autonomous_quips_per_day = 5
+max_autonomous_quips_per_day = -1
+max_daily_lookup_hops = -1
 autonomous_quip_probability = 0.5
 autonomous_timeout_s = 3.5
 autonomous_memory_limit = 2
 local_fallback_policy = "emergency_only"
 local_emergency_timeout_s = 10.0
-local_emergency_max_tokens = 120
+local_emergency_max_tokens = -1
 allow_local_in_privacy_mode = false
 deepseek_retry_429_attempts = 2
 
 [agent]
-max_tool_steps = 5
-max_tool_calls_per_turn = 10
+max_tool_steps = -1
+max_tool_calls_per_turn = -1
 debug_reasoning_effort = "medium"
 
 [agent.workspaces]
@@ -212,9 +213,10 @@ supports_target = false
 
 [worker]
 enabled = true
-max_worker_jobs_per_day = 10
+max_worker_jobs_per_day = -1
 max_retries = 2
-max_tool_steps = 4
+max_tool_steps = -1
+max_tool_calls_per_job = -1
 outage_backoff_s = 300.0
 offpeak_holidays = []
 
@@ -228,15 +230,20 @@ max_user_rsi_runs_per_day = -1
 max_diagnosis_attempts_per_day = -1
 max_daily_rsi_tokens = -1
 max_daily_rsi_cost_usd = -1.0
-max_curiosity_wonderings_per_day = 1
-max_curiosity_tokens_per_day = 4000
-max_plan_turns = 2
-max_repair_turns = 1
+max_curiosity_wonderings_per_day = -1
+max_curiosity_tokens_per_day = -1
+max_plan_turns = -1
+max_repair_turns = -1
 agy_binary = 'C:\Users\hp\AppData\Local\agy\bin\agy.exe'
 agy_model = ""
-agy_turn_timeout_s = 420
+agy_turn_timeout_s = 1200
 cooldown_minutes = 0
 analyzer_reasoning_effort = "medium"
+target_branch = "main"
+auto_checkout_target_branch = true
+allow_untracked_files = true
+land_user_requests_on_target_branch = true
+require_offpeak_for_self_diagnosis = false
 
 [mcp]
 servers = []

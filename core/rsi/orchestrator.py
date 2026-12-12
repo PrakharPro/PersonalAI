@@ -25,13 +25,13 @@ from core.rsi.config import (
     is_forbidden_secret_path,
     sanitize_rsi_text,
 )
-from core.rsi.deployer import remove_worktree_and_branch
+from core.rsi.deployer import ensure_git_on_target_branch_sync, remove_worktree_and_branch
 from core.rsi.verifier import RSIVerifier, VerificationReport
 
 logger = logging.getLogger(__name__)
 
-_MAX_TRANSCRIPT_ENTRIES = 24
-_MAX_ENTRY_CHARS = 2000
+_MAX_TRANSCRIPT_ENTRIES = 64
+_MAX_ENTRY_CHARS = 6000
 
 _DEEPSEEK_UNCACHED_INPUT_USD_PER_M = 0.28
 _DEEPSEEK_CACHE_HIT_USD_PER_M = 0.07
@@ -150,8 +150,9 @@ def _build_plan_turn_prompt(proposal: RSIProposal) -> str:
         "- Steady-state idle CPU < 1.0% (0.00% idle target — zero polling loops).\n"
         "- PySide6 overlay RSS < 60.00 MB — avoid modifying ui/overlay.py unless essential; only Python stdlib (except sqlite3), already-loaded PySide6.{QtCore,QtGui,QtWidgets}, and ui.{protocol,ws_lite,quick_reply} imports are permitted.\n"
         "- Preserve byte-identical STATIC_SYSTEM_PROMPT prefix caching.\n"
-        "- Preserve external_untrusted provenance blocks, APPROVAL_REQUIRED gates, workspace security jail, and immutable safety modules.\n"
-        "- Never touch .env, secrets, or OAuth tokens.\n\n"
+        "- Preserve external_untrusted provenance blocks, APPROVAL_REQUIRED gates, workspace security jail, and immutable safety modules (do NOT edit core/rsi/*, core/tools/{approval,workspace,registry,rsi_tools}.py, core/memory.py, evals/*, or scripts/verify_*.py).\n"
+        "- Never touch .env, secrets, or OAuth tokens.\n"
+        "- NEVER read, open, list, or inspect `.git` (or `.git/*` internals); work strictly with source and test files in this worktree.\n\n"
         "Inspect the relevant repository files in this worktree and respond with a concise, file-level "
         "implementation and unit-test plan. Wait for plan approval before editing any files."
     )
@@ -165,7 +166,10 @@ def _build_revision_prompt(critique: str, issues: tuple[str, ...]) -> str:
     ]
     if issue_block:
         parts.append(f"Specific issues to address:\n{issue_block}")
-    parts.append("Revise the file-level plan concisely so it satisfies every non-regression.")
+    parts.append(
+        "Revise the file-level plan concisely so it satisfies every non-regression. "
+        "Do NOT read or inspect `.git`."
+    )
     return "\n\n".join(parts)
 
 
@@ -174,7 +178,9 @@ def _build_implement_prompt(proposal: RSIProposal) -> str:
         "PLAN APPROVED — IMPLEMENT NOW.\n"
         f"Implement '{proposal.title}' inside this isolated worktree strictly following the approved plan.\n"
         "Write focused unit tests covering the new behavior and non-regressions.\n"
-        "Do NOT touch .env or any secret files, do NOT touch immutable safety files, do NOT add third-party/heavy imports to ui/overlay.py, and do NOT merge to main.\n"
+        "The project `.venv` is already on PATH (`python` / `pytest` work directly).\n"
+        "Do NOT read or inspect `.git`, do NOT touch .env or any secret files, do NOT edit immutable safety files (core/rsi/*, core/tools/{approval,workspace,registry,rsi_tools}.py, core/memory.py, evals/*, scripts/verify_*.py), "
+        "do NOT add third-party/heavy imports to ui/overlay.py, and do NOT run git merge to main yourself.\n"
         "Summarize the changed files and test coverage in your final response."
     )
 
@@ -241,8 +247,9 @@ def _build_repair_prompt(report: VerificationReport) -> str:
     return (
         "INDEPENDENT VERIFICATION FAILED — SINGLE REPAIR TURN.\n"
         f"Summary: {report.summary}\n\n"
-        f"Failure details:\n{sanitize_rsi_text(report.failure_tail, max_len=3200)}\n\n"
-        "Fix the root cause inside this worktree without weakening any security guardrail or deleting existing tests."
+        f"Failure details:\n{sanitize_rsi_text(report.failure_tail, max_len=12000)}\n\n"
+        "Fix the root cause inside this worktree without weakening any security guardrail or deleting existing tests. "
+        "Do NOT read or inspect `.git`; `.venv` Python (`python` / `pytest`) is already on PATH."
     )
 
 
@@ -260,6 +267,7 @@ class RSIOrchestrator:
         config: RSIConfig | Mapping[str, Any] | None = None,
         analyzer: RSIAnalyzer | None = None,
         verifier: RSIVerifier | None = None,
+        deployer: Any = None,
         session_factory: Callable[..., AgyStreamSession] | None = None,
         now_utc_provider: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
@@ -271,6 +279,7 @@ class RSIOrchestrator:
         self.config = config if isinstance(config, RSIConfig) else RSIConfig.from_mapping(config)
         self.analyzer = analyzer or RSIAnalyzer(brain=brain, memory=memory, config=self.config)
         self.verifier = verifier or RSIVerifier(repo_root=self.repo_root)
+        self.deployer = deployer
         self._session_factory = session_factory or self._default_session_factory
         self._now_utc_provider = now_utc_provider
         self._run_lock = asyncio.Lock()
@@ -281,6 +290,9 @@ class RSIOrchestrator:
         self._active_stage: str | None = None
         self._starting: bool = False
 
+    def set_deployer(self, deployer: Any) -> None:
+        self.deployer = deployer
+
     def _default_session_factory(
         self,
         *,
@@ -289,6 +301,7 @@ class RSIOrchestrator:
     ) -> AgyStreamSession:
         return AgyStreamSession(
             cwd=cwd,
+            repo_root=self.repo_root,
             agy_binary=self.config.agy_binary,
             model=self.config.agy_model,
             conversation_id=conversation_id,
@@ -375,7 +388,7 @@ class RSIOrchestrator:
 
         eff_now = now_utc or self._now_utc()
         src = str(trigger_source or "user_request").strip().lower()
-        if src == "self_diagnosis":
+        if src == "self_diagnosis" and self.config.require_offpeak_for_self_diagnosis:
             if not is_deepseek_offpeak(eff_now, holidays=self.config.offpeak_holidays):
                 return False, "Autonomous RSI self-diagnosis only runs during DeepSeek off-peak hours."
 
@@ -453,9 +466,18 @@ class RSIOrchestrator:
 
     def _create_worktree_sync(self, *, slug: str, run_id: int) -> tuple[Path, str, str]:
         root = assert_git_repo_root(self.repo_root)
-        sha_proc = _git_sync(root, ["rev-parse", "HEAD"])
+        target_branch = str(getattr(self.config, "target_branch", "main") or "main").strip() or "main"
+        target_ref = f"refs/heads/{target_branch}"
+        has_target_branch = (
+            _git_sync(root, ["rev-parse", "--verify", "--quiet", target_ref]).returncode == 0
+        )
+        if bool(getattr(self.config, "auto_checkout_target_branch", False)) and has_target_branch:
+            ensure_git_on_target_branch_sync(root, target_branch=target_branch)
+
+        sha_ref = target_ref if has_target_branch else "HEAD"
+        sha_proc = _git_sync(root, ["rev-parse", sha_ref])
         if sha_proc.returncode != 0 or not sha_proc.stdout.strip():
-            raise RuntimeError(f"git rev-parse HEAD failed: {sha_proc.stderr.strip()}")
+            raise RuntimeError(f"git rev-parse {sha_ref} failed: {sha_proc.stderr.strip()}")
         base_sha = sha_proc.stdout.strip()
 
         unique_tag = f"{slug}-{run_id}"
@@ -684,6 +706,33 @@ class RSIOrchestrator:
         self._active_run_id = None
         self._active_run_title = ""
         self._active_run_placeholder = None
+        self._active_stage = None
+
+    async def cancel_active_run(self, run_id: int, *, timeout_s: float = 5.0) -> bool:
+        """Cancel the currently running background RSI task if it matches `run_id`."""
+        rid = int(run_id)
+        if self._active_run_id != rid:
+            return False
+        task = self._active_task
+        if task is None or task.done():
+            self._active_task = None
+            self._active_run_id = None
+            self._active_run_title = ""
+            self._active_run_placeholder = None
+            self._active_stage = None
+            return False
+        task.cancel()
+        try:
+            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=max(0.5, float(timeout_s)))
+        except TimeoutError:
+            logger.warning("Timed out waiting for cancelled RSI #%d task to stop", rid)
+        if self._active_run_id == rid:
+            self._active_task = None
+            self._active_run_id = None
+            self._active_run_title = ""
+            self._active_run_placeholder = None
+            self._active_stage = None
+        return True
 
     async def start_background_run(
         self,
@@ -962,7 +1011,10 @@ class RSIOrchestrator:
 
                     approved = False
                     plan_text = turn_res.response
-                    for plan_turn in range(1, self.config.max_plan_turns + 1):
+                    raw_plan_turns = int(self.config.max_plan_turns)
+                    eff_max_plan_turns = 12 if raw_plan_turns < 0 else max(1, raw_plan_turns)
+                    prior_reviews: list[dict[str, Any]] = []
+                    for plan_turn in range(1, eff_max_plan_turns + 1):
                         self._active_stage = f"plan_review_{plan_turn}"
                         rev_stats_before = self._snapshot_brain_tokens()
                         try:
@@ -970,6 +1022,8 @@ class RSIOrchestrator:
                                 proposal,
                                 plan_text,
                                 turn_index=plan_turn,
+                                max_plan_turns=raw_plan_turns,
+                                prior_reviews=prior_reviews,
                             )
                         finally:
                             await self._record_brain_token_delta(rev_stats_before, now_utc=now_utc)
@@ -978,6 +1032,14 @@ class RSIOrchestrator:
                             "deepseek",
                             f"plan_review_{plan_turn}",
                             f"verdict={review.verdict}: {review.critique}",
+                        )
+                        prior_reviews.append(
+                            {
+                                "turn_index": plan_turn,
+                                "verdict": review.verdict,
+                                "critique": review.critique,
+                                "issues": list(review.issues),
+                            }
                         )
                         await asyncio.to_thread(
                             self.memory.update_rsi_run,
@@ -990,9 +1052,14 @@ class RSIOrchestrator:
                             break
                         if review.verdict == "REJECT":
                             raise RuntimeError(f"Plan rejected by reviewer: {review.critique}")
-                        if plan_turn >= self.config.max_plan_turns:
+                        if plan_turn >= eff_max_plan_turns:
+                            limit_label = (
+                                f"unlimited (ceiling={eff_max_plan_turns})"
+                                if raw_plan_turns < 0
+                                else str(raw_plan_turns)
+                            )
                             raise RuntimeError(
-                                f"Plan not approved within max_plan_turns={self.config.max_plan_turns}: {review.critique}"
+                                f"Plan not approved within max_plan_turns={limit_label}: {review.critique}"
                             )
 
                         rev_prompt = _build_revision_prompt(review.critique, review.issues)
@@ -1052,8 +1119,10 @@ class RSIOrchestrator:
                 assert base_sha is not None
                 last_report = await self.verifier.verify(wt_path, base_ref=base_sha)
 
+                raw_repair_turns = int(self.config.max_repair_turns)
+                eff_max_repair_turns = 6 if raw_repair_turns < 0 else max(0, raw_repair_turns)
                 repair_attempts = 0
-                while not last_report.all_passed and repair_attempts < self.config.max_repair_turns:
+                while not last_report.all_passed and repair_attempts < eff_max_repair_turns:
                     repair_attempts += 1
                     self._active_stage = f"repair_{repair_attempts}"
                     repair_prompt = _build_repair_prompt(last_report)
@@ -1100,6 +1169,62 @@ class RSIOrchestrator:
                     f"RSI #{run_id} verified and ready: {proposal.title} ({last_report.summary})",
                     run_id=run_id,
                 )
+
+                src_norm = str(trigger_source or "user_request").strip().lower()
+                if (
+                    src_norm == "user_request"
+                    and bool(getattr(self.config, "land_user_requests_on_target_branch", False))
+                    and self.deployer is not None
+                ):
+                    stage = "merge"
+                    self._active_stage = "merge"
+                    try:
+                        await self.deployer.read_run_diff(
+                            run_id,
+                            record_review=True,
+                            trigger_source="rsi",
+                        )
+                        merge_res = await self.deployer.merge_and_activate(run_id)
+                    except Exception as merge_exc:
+                        err_text = sanitize_rsi_text(str(merge_exc), max_len=240, single_line=True)
+                        logger.warning("RSI #%d verified but auto-merge failed: %s", run_id, err_text)
+                        self._notify_breakpoint_bubble(
+                            f"RSI #{run_id} verified ({proposal.title}), but auto-merge paused ({err_text}). "
+                            f"Reply 'merge rsi {run_id}' once resolved.",
+                            pose="copilot",
+                        )
+                        rsi_finish_status = "ready_to_merge"
+                        return {
+                            "ok": True,
+                            "run_id": run_id,
+                            "status": "ready_to_merge",
+                            "merged": False,
+                            "merge_error": err_text,
+                            "run": updated,
+                        }
+
+                    updated = await asyncio.to_thread(self.memory.get_rsi_run, run_id) or updated
+                    target_br = str(merge_res.get("target_branch") or self.config.target_branch or "main")
+                    if merge_res.get("restart_triggered"):
+                        self._notify_breakpoint_bubble(
+                            f"RSI #{run_id} verified & merged onto {target_br} ({proposal.title}). Hot-swapping backend now.",
+                            pose="hype",
+                        )
+                    else:
+                        self._notify_breakpoint_bubble(
+                            f"RSI #{run_id} verified & merged onto {target_br} ({proposal.title}).",
+                            pose="hype",
+                        )
+                    rsi_finish_status = "merged"
+                    return {
+                        "ok": True,
+                        "run_id": run_id,
+                        "status": "merged",
+                        "merged": True,
+                        "merge_result": merge_res,
+                        "run": updated,
+                    }
+
                 self._notify_breakpoint_bubble(
                     f"RSI #{run_id} verified ({proposal.title}). All checks passed — reply 'merge rsi {run_id}' or 'reject rsi {run_id}'.",
                     pose="hype",

@@ -12,7 +12,7 @@ from typing import Any, Final, Literal
 
 logger = logging.getLogger(__name__)
 
-MAX_TOOL_OUTPUT_CHARS: Final[int] = 8_000
+MAX_TOOL_OUTPUT_CHARS: Final[int] = 32_000
 _UNSUPPORTED_SCHEMA_KEYS: Final[frozenset[str]] = frozenset(
     {
         "minItems",
