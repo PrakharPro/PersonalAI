@@ -95,6 +95,22 @@ class BatterySense:
             )
         )
 
+    def _emit_recovered(self, status: PowerStatus) -> None:
+        if self._ctx is None:
+            return
+        self._ctx.bus.emit_nowait(
+            Event(
+                topic="sense.power.recovered",
+                payload={
+                    "percent": status.battery_percent,
+                    "battery_percent": status.battery_percent,
+                    "on_ac": bool(status.ac_online),
+                },
+                source="battery_sense",
+                priority=Priority.NORMAL,
+            )
+        )
+
     def _evaluate_tick(self, status: PowerStatus | None) -> None:
         if status is None or not status.has_battery:
             return
@@ -111,7 +127,9 @@ class BatterySense:
         if status.ac_online is True or (
             status.battery_percent is not None and status.battery_percent >= self._reset_hysteresis_pct
         ):
-            self._low_emitted = False
+            if self._low_emitted:
+                self._low_emitted = False
+                self._emit_recovered(status)
 
         if (
             status.ac_online is False

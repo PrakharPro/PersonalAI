@@ -585,6 +585,7 @@ async def test_battery_sense_edge_triggered_and_desktop_noop() -> None:
             "sense.power.ac_changed",
             "sense.power.low_battery",
             "sense.power.ac_changed",
+            "sense.power.recovered",
             "sense.power.ac_changed",
             "sense.power.low_battery",
         ]

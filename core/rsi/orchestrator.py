@@ -19,7 +19,12 @@ from core.rsi.agy_session import (
     AgyStreamSession,
 )
 from core.rsi.analyzer import ProposalRejectedError, RSIAnalyzer, RSIProposal, normalize_slug
-from core.rsi.config import RSIConfig, assert_git_repo_root, sanitize_rsi_text
+from core.rsi.config import (
+    RSIConfig,
+    assert_git_repo_root,
+    is_forbidden_secret_path,
+    sanitize_rsi_text,
+)
 from core.rsi.deployer import remove_worktree_and_branch
 from core.rsi.verifier import RSIVerifier, VerificationReport
 
@@ -27,6 +32,88 @@ logger = logging.getLogger(__name__)
 
 _MAX_TRANSCRIPT_ENTRIES = 24
 _MAX_ENTRY_CHARS = 2000
+
+_DEEPSEEK_UNCACHED_INPUT_USD_PER_M = 0.28
+_DEEPSEEK_CACHE_HIT_USD_PER_M = 0.07
+_DEEPSEEK_OUTPUT_USD_PER_M = 1.10
+
+
+def estimate_deepseek_cost_usd(
+    prompt_tokens: int,
+    completion_tokens: int,
+    cache_hit_tokens: int = 0,
+) -> float:
+    p_tok = max(0, int(prompt_tokens or 0))
+    c_tok = max(0, int(completion_tokens or 0))
+    hit_tok = max(0, min(p_tok, int(cache_hit_tokens or 0)))
+    uncached_tok = max(0, p_tok - hit_tok)
+    return (
+        uncached_tok * _DEEPSEEK_UNCACHED_INPUT_USD_PER_M
+        + hit_tok * _DEEPSEEK_CACHE_HIT_USD_PER_M
+        + c_tok * _DEEPSEEK_OUTPUT_USD_PER_M
+    ) / 1_000_000.0
+
+
+def get_daily_rsi_budget_usage(memory: Any, *, now_utc: datetime) -> tuple[int, int, float]:
+    """Return (diag_count, daily_tokens, daily_cost_usd) for `now_utc`'s UTC date."""
+    if memory is None or not hasattr(memory, "get_meta"):
+        return 0, 0, 0.0
+    day_str = now_utc.astimezone(timezone.utc).strftime("%Y-%m-%d")
+    stored_day = str(memory.get_meta("rsi_diag_date", "") or "").strip()
+    if stored_day != day_str:
+        return 0, 0, 0.0
+    try:
+        diag_count = max(0, int(memory.get_meta("rsi_diag_count", "0") or 0))
+    except (TypeError, ValueError):
+        diag_count = 0
+    try:
+        daily_tokens = max(0, int(memory.get_meta("rsi_daily_tokens", "0") or 0))
+    except (TypeError, ValueError):
+        daily_tokens = 0
+    try:
+        daily_cost = max(0.0, float(memory.get_meta("rsi_daily_cost_usd", "0.0") or 0.0))
+    except (TypeError, ValueError):
+        daily_cost = 0.0
+    return diag_count, daily_tokens, daily_cost
+
+
+def record_rsi_diagnosis_attempt(memory: Any, *, now_utc: datetime) -> int:
+    """Increment daily diagnosis attempt counter in `memory_meta` before calling DeepSeek."""
+    if memory is None or not hasattr(memory, "set_meta"):
+        return 0
+    day_str = now_utc.astimezone(timezone.utc).strftime("%Y-%m-%d")
+    diag_count, daily_tokens, daily_cost = get_daily_rsi_budget_usage(memory, now_utc=now_utc)
+    new_count = diag_count + 1
+    memory.set_meta("rsi_diag_date", day_str)
+    memory.set_meta("rsi_diag_count", str(new_count))
+    memory.set_meta("rsi_daily_tokens", str(daily_tokens))
+    memory.set_meta("rsi_daily_cost_usd", f"{daily_cost:.6f}")
+    return new_count
+
+
+def record_rsi_token_usage(
+    memory: Any,
+    *,
+    now_utc: datetime,
+    prompt_tokens: int,
+    completion_tokens: int,
+    cache_hit_tokens: int = 0,
+) -> tuple[int, float]:
+    """Accumulate daily RSI token & USD usage in `memory_meta`."""
+    if memory is None or not hasattr(memory, "set_meta"):
+        return 0, 0.0
+    day_str = now_utc.astimezone(timezone.utc).strftime("%Y-%m-%d")
+    diag_count, daily_tokens, daily_cost = get_daily_rsi_budget_usage(memory, now_utc=now_utc)
+    p_tok = max(0, int(prompt_tokens or 0))
+    c_tok = max(0, int(completion_tokens or 0))
+    hit_tok = max(0, int(cache_hit_tokens or 0))
+    new_tokens = daily_tokens + p_tok + c_tok
+    new_cost = daily_cost + estimate_deepseek_cost_usd(p_tok, c_tok, hit_tok)
+    memory.set_meta("rsi_diag_date", day_str)
+    memory.set_meta("rsi_diag_count", str(diag_count))
+    memory.set_meta("rsi_daily_tokens", str(new_tokens))
+    memory.set_meta("rsi_daily_cost_usd", f"{new_cost:.6f}")
+    return new_tokens, new_cost
 
 
 def _parse_iso_utc(raw: str | None) -> datetime | None:
@@ -61,9 +148,9 @@ def _build_plan_turn_prompt(proposal: RSIProposal) -> str:
         f"Proposal:\n{json.dumps(proposal.to_dict(), ensure_ascii=True, indent=2)}\n\n"
         "HARD NON-REGRESSIONS:\n"
         "- Steady-state idle CPU < 1.0% (0.00% idle target — zero polling loops).\n"
-        "- PySide6 overlay RSS < 60.00 MB — avoid modifying ui/overlay.py and NEVER add new imports to ui/overlay.py.\n"
+        "- PySide6 overlay RSS < 60.00 MB — avoid modifying ui/overlay.py unless essential; only Python stdlib (except sqlite3), already-loaded PySide6.{QtCore,QtGui,QtWidgets}, and ui.{protocol,ws_lite,quick_reply} imports are permitted.\n"
         "- Preserve byte-identical STATIC_SYSTEM_PROMPT prefix caching.\n"
-        "- Preserve external_untrusted provenance blocks, APPROVAL_REQUIRED gates, and workspace security jail.\n"
+        "- Preserve external_untrusted provenance blocks, APPROVAL_REQUIRED gates, workspace security jail, and immutable safety modules.\n"
         "- Never touch .env, secrets, or OAuth tokens.\n\n"
         "Inspect the relevant repository files in this worktree and respond with a concise, file-level "
         "implementation and unit-test plan. Wait for plan approval before editing any files."
@@ -87,7 +174,7 @@ def _build_implement_prompt(proposal: RSIProposal) -> str:
         "PLAN APPROVED — IMPLEMENT NOW.\n"
         f"Implement '{proposal.title}' inside this isolated worktree strictly following the approved plan.\n"
         "Write focused unit tests covering the new behavior and non-regressions.\n"
-        "Do NOT touch .env or any secret files, do NOT add imports to ui/overlay.py, and do NOT merge to main.\n"
+        "Do NOT touch .env or any secret files, do NOT touch immutable safety files, do NOT add third-party/heavy imports to ui/overlay.py, and do NOT merge to main.\n"
         "Summarize the changed files and test coverage in your final response."
     )
 
@@ -191,6 +278,7 @@ class RSIOrchestrator:
         self._active_run_id: int | None = None
         self._active_run_title: str = ""
         self._active_run_placeholder: dict[str, Any] | None = None
+        self._active_stage: str | None = None
         self._starting: bool = False
 
     def _default_session_factory(
@@ -219,6 +307,52 @@ class RSIOrchestrator:
             return now.replace(tzinfo=timezone.utc)
         return now.astimezone(timezone.utc)
 
+    def _snapshot_brain_tokens(self) -> tuple[int, int, int] | None:
+        stats = getattr(self.brain, "stats", None)
+        if not isinstance(stats, Mapping):
+            return None
+        try:
+            return (
+                int(stats.get("prompt_tokens", 0) or 0),
+                int(stats.get("completion_tokens", 0) or 0),
+                int(stats.get("cache_hit_tokens", 0) or 0),
+            )
+        except (TypeError, ValueError):
+            return None
+
+    async def _record_brain_token_delta(
+        self,
+        before: tuple[int, int, int] | None,
+        *,
+        now_utc: datetime,
+    ) -> None:
+        p_delta = 0
+        c_delta = 0
+        h_delta = 0
+        stats = getattr(self.brain, "stats", None)
+        if before is not None and isinstance(stats, Mapping):
+            try:
+                p_delta = max(0, int(stats.get("prompt_tokens", 0) or 0) - before[0])
+                c_delta = max(0, int(stats.get("completion_tokens", 0) or 0) - before[1])
+                h_delta = max(0, int(stats.get("cache_hit_tokens", 0) or 0) - before[2])
+            except (TypeError, ValueError):
+                p_delta = c_delta = h_delta = 0
+        else:
+            usage = getattr(self.analyzer, "last_usage", None)
+            if isinstance(usage, Mapping):
+                p_delta = max(0, int(usage.get("prompt_tokens", 0) or 0))
+                c_delta = max(0, int(usage.get("completion_tokens", 0) or 0))
+                h_delta = max(0, int(usage.get("cache_hit_tokens", 0) or 0))
+        if p_delta > 0 or c_delta > 0:
+            await asyncio.to_thread(
+                record_rsi_token_usage,
+                self.memory,
+                now_utc=now_utc,
+                prompt_tokens=p_delta,
+                completion_tokens=c_delta,
+                cache_hit_tokens=h_delta,
+            )
+
     def _is_privacy_active(self) -> bool:
         if self.brain is not None and bool(getattr(self.brain, "privacy_mode", False)):
             return True
@@ -245,14 +379,50 @@ class RSIOrchestrator:
             if not is_deepseek_offpeak(eff_now, holidays=self.config.offpeak_holidays):
                 return False, "Autonomous RSI self-diagnosis only runs during DeepSeek off-peak hours."
 
-        if self.config.max_rsi_runs_per_day <= 0:
+        if self.config.max_rsi_runs_per_day == 0:
             return False, "Daily RSI run cap is 0."
 
-        used_total = await asyncio.to_thread(self.memory.count_rsi_runs_today, now_utc=eff_now)
-        if used_total >= self.config.max_rsi_runs_per_day:
-            return False, f"Daily RSI run cap reached ({used_total}/{self.config.max_rsi_runs_per_day})."
+        if (
+            self.config.max_diagnosis_attempts_per_day >= 0
+            or self.config.max_daily_rsi_tokens >= 0
+            or self.config.max_daily_rsi_cost_usd >= 0.0
+        ):
+            diag_count, daily_tokens, daily_cost = await asyncio.to_thread(
+                get_daily_rsi_budget_usage,
+                self.memory,
+                now_utc=eff_now,
+            )
+            if (
+                self.config.max_diagnosis_attempts_per_day >= 0
+                and diag_count >= self.config.max_diagnosis_attempts_per_day
+            ):
+                return (
+                    False,
+                    f"Daily RSI diagnosis attempt cap reached ({diag_count}/{self.config.max_diagnosis_attempts_per_day}).",
+                )
+            if (
+                self.config.max_daily_rsi_tokens >= 0
+                and daily_tokens >= self.config.max_daily_rsi_tokens
+            ):
+                return (
+                    False,
+                    f"Daily RSI token budget exhausted ({daily_tokens}/{self.config.max_daily_rsi_tokens}).",
+                )
+            if (
+                self.config.max_daily_rsi_cost_usd >= 0.0
+                and daily_cost >= self.config.max_daily_rsi_cost_usd
+            ):
+                return (
+                    False,
+                    f"Daily RSI cost budget exhausted (${daily_cost:.4f}/${self.config.max_daily_rsi_cost_usd:.2f}).",
+                )
 
-        if src == "self_diagnosis":
+        if self.config.max_rsi_runs_per_day > 0:
+            used_total = await asyncio.to_thread(self.memory.count_rsi_runs_today, now_utc=eff_now)
+            if used_total >= self.config.max_rsi_runs_per_day:
+                return False, f"Daily RSI run cap reached ({used_total}/{self.config.max_rsi_runs_per_day})."
+
+        if src == "self_diagnosis" and self.config.max_auto_rsi_runs_per_day >= 0:
             used_auto = await asyncio.to_thread(
                 self.memory.count_rsi_runs_today,
                 trigger_source="self_diagnosis",
@@ -260,7 +430,7 @@ class RSIOrchestrator:
             )
             if used_auto >= self.config.max_auto_rsi_runs_per_day:
                 return False, f"Daily automatic RSI cap reached ({used_auto}/{self.config.max_auto_rsi_runs_per_day})."
-        elif src == "user_request":
+        elif src == "user_request" and self.config.max_user_rsi_runs_per_day >= 0:
             used_user = await asyncio.to_thread(
                 self.memory.count_rsi_runs_today,
                 trigger_source="user_request",
@@ -301,10 +471,18 @@ class RSIOrchestrator:
         if proc.returncode != 0:
             raise RuntimeError(f"git worktree add failed: {(proc.stderr or proc.stdout).strip()}")
 
-        # Explicitly guarantee no .env file exists inside the isolated worktree.
-        for env_file in wt_path.glob(".env*"):
+        # Explicitly guarantee no .env or secret files exist inside the isolated worktree.
+        for env_file in wt_path.rglob(".env*"):
+            if ".git" in env_file.parts:
+                continue
             if env_file.is_file():
                 env_file.unlink(missing_ok=True)
+        for cand_file in wt_path.rglob("*"):
+            if not cand_file.is_file() or ".git" in cand_file.parts:
+                continue
+            rel = cand_file.relative_to(wt_path).as_posix()
+            if is_forbidden_secret_path(rel):
+                cand_file.unlink(missing_ok=True)
 
         return wt_path, branch_name, base_sha
 
@@ -599,6 +777,7 @@ class RSIOrchestrator:
                         self._active_run_id = None
                         self._active_run_title = ""
                         self._active_run_placeholder = None
+                        self._active_stage = None
 
             self._active_task = asyncio.create_task(_runner(), name="desktop_friend:rsi_run")
         finally:
@@ -658,8 +837,16 @@ class RSIOrchestrator:
                 run_id = int(existing_run_id)
                 run_title = initial_title or init_title
 
+            owns_active_marker = self._active_run_id is None
+            if owns_active_marker:
+                self._active_run_id = run_id
+                self._active_run_title = run_title
+            self._active_stage = "diagnosis"
             stage = "diagnosis"
             has_full_proposal = False
+            worktree_run_started = False
+            rsi_slug = init_slug
+            rsi_finish_status = "failed"
             wt_path: Path | None = None
             branch_name: str | None = None
             base_sha: str | None = None
@@ -670,12 +857,22 @@ class RSIOrchestrator:
 
             try:
                 # 1. Self-Diagnosis / Proposal Generation (DeepSeek Flash only; never Ollama)
-                proposal = await self.analyzer.propose(
-                    trigger_source=trigger_source,
-                    user_goal=user_goal,
-                    self_inspect_snapshot=self_inspect_snapshot,
+                # Track diagnosis attempt in memory_meta BEFORE calling brain.call_deepseek_json
+                await asyncio.to_thread(
+                    record_rsi_diagnosis_attempt,
+                    self.memory,
                     now_utc=now_utc,
                 )
+                stats_before = self._snapshot_brain_tokens()
+                try:
+                    proposal = await self.analyzer.propose(
+                        trigger_source=trigger_source,
+                        user_goal=user_goal,
+                        self_inspect_snapshot=self_inspect_snapshot,
+                        now_utc=now_utc,
+                    )
+                finally:
+                    await self._record_brain_token_delta(stats_before, now_utc=now_utc)
 
                 if proposal is None:
                     if hasattr(self.memory, "delete_rsi_run"):
@@ -706,6 +903,22 @@ class RSIOrchestrator:
 
                 # 2. Create isolated sibling worktree (strict repo-root assertion inside)
                 stage = "worktree"
+                self._active_stage = "worktree"
+                rsi_slug = proposal.slug
+                worktree_run_started = True
+                if self.bus is not None:
+                    self.bus.emit_nowait(
+                        Event(
+                            topic="rsi.run.started",
+                            payload={
+                                "run_id": run_id,
+                                "slug": rsi_slug,
+                                "title": proposal.title,
+                            },
+                            source="rsi_orchestrator",
+                            priority=Priority.NORMAL,
+                        )
+                    )
                 wt_path, branch_name, base_sha = await asyncio.to_thread(
                     self._create_worktree_sync,
                     slug=proposal.slug,
@@ -723,16 +936,20 @@ class RSIOrchestrator:
 
                 # 3. Collaborative DeepSeek Flash <-> agy Session (Plan -> Critique -> Build)
                 stage = "agy_preflight"
+                self._active_stage = "agy_preflight"
                 session = self._session_factory(cwd=wt_path, conversation_id=None)
                 active_session = session
                 async with session:
                     stage = "planning"
+                    self._active_stage = "planning_turn_1"
                     plan_prompt = _build_plan_turn_prompt(proposal)
                     self._append_transcript(transcript, "deepseek", "plan_request", plan_prompt)
                     turn_res = await session.send_turn(plan_prompt)
                     conv_id = turn_res.conversation_id or session.conversation_id
-                    if turn_res.status == "error":
-                        raise AgyError(turn_res.error or "agy returned error during planning")
+                    if turn_res.status != "success":
+                        raise AgyError(turn_res.error or f"agy returned status={turn_res.status!r} during planning")
+                    if not str(turn_res.response or "").strip():
+                        raise AgyError("agy returned an empty planning response (empty stream-json result)")
                     self._append_transcript(transcript, "agy", "plan_turn_1", turn_res.response)
 
                     await asyncio.to_thread(
@@ -746,16 +963,27 @@ class RSIOrchestrator:
                     approved = False
                     plan_text = turn_res.response
                     for plan_turn in range(1, self.config.max_plan_turns + 1):
-                        review = await self.analyzer.review_plan(
-                            proposal,
-                            plan_text,
-                            turn_index=plan_turn,
-                        )
+                        self._active_stage = f"plan_review_{plan_turn}"
+                        rev_stats_before = self._snapshot_brain_tokens()
+                        try:
+                            review = await self.analyzer.review_plan(
+                                proposal,
+                                plan_text,
+                                turn_index=plan_turn,
+                            )
+                        finally:
+                            await self._record_brain_token_delta(rev_stats_before, now_utc=now_utc)
                         self._append_transcript(
                             transcript,
                             "deepseek",
                             f"plan_review_{plan_turn}",
                             f"verdict={review.verdict}: {review.critique}",
+                        )
+                        await asyncio.to_thread(
+                            self.memory.update_rsi_run,
+                            run_id,
+                            transcript=transcript,
+                            now=self._now_utc(),
                         )
                         if review.verdict == "APPROVE_BUILD":
                             approved = True
@@ -768,18 +996,29 @@ class RSIOrchestrator:
                             )
 
                         rev_prompt = _build_revision_prompt(review.critique, review.issues)
+                        self._active_stage = f"planning_turn_{plan_turn + 1}"
                         rev_res = await session.send_turn(rev_prompt)
                         conv_id = rev_res.conversation_id or conv_id or session.conversation_id
-                        if rev_res.status == "error":
-                            raise AgyError(rev_res.error or "agy returned error during plan revision")
+                        if rev_res.status != "success":
+                            raise AgyError(rev_res.error or f"agy returned status={rev_res.status!r} during plan revision")
+                        if not str(rev_res.response or "").strip():
+                            raise AgyError("agy returned an empty response during plan revision (empty stream-json result)")
                         plan_text = rev_res.response
                         self._append_transcript(transcript, "agy", f"plan_turn_{plan_turn + 1}", plan_text)
+                        await asyncio.to_thread(
+                            self.memory.update_rsi_run,
+                            run_id,
+                            agy_conversation_id=conv_id,
+                            transcript=transcript,
+                            now=self._now_utc(),
+                        )
 
                     if not approved:
                         raise RuntimeError("Plan was not approved for build.")
 
                     # Build Turn in the SAME open stream-json session
                     stage = "building"
+                    self._active_stage = "building"
                     await asyncio.to_thread(
                         self.memory.update_rsi_run,
                         run_id,
@@ -792,8 +1031,8 @@ class RSIOrchestrator:
                     self._append_transcript(transcript, "deepseek", "build_request", build_prompt)
                     build_res = await session.send_turn(build_prompt)
                     conv_id = build_res.conversation_id or conv_id or session.conversation_id
-                    if build_res.status == "error":
-                        raise AgyError(build_res.error or "agy returned error during build")
+                    if build_res.status != "success":
+                        raise AgyError(build_res.error or f"agy returned status={build_res.status!r} during build")
                     self._append_transcript(transcript, "agy", "build_result", build_res.response)
 
                 if session.last_exit_code == 3:
@@ -801,6 +1040,7 @@ class RSIOrchestrator:
 
                 # 4. Independent Python Verification Gate (+ single bounded repair loop)
                 stage = "verification"
+                self._active_stage = "verification"
                 await asyncio.to_thread(
                     self.memory.update_rsi_run,
                     run_id,
@@ -815,6 +1055,7 @@ class RSIOrchestrator:
                 repair_attempts = 0
                 while not last_report.all_passed and repair_attempts < self.config.max_repair_turns:
                     repair_attempts += 1
+                    self._active_stage = f"repair_{repair_attempts}"
                     repair_prompt = _build_repair_prompt(last_report)
                     self._append_transcript(transcript, "deepseek", f"repair_request_{repair_attempts}", repair_prompt)
                     repair_sess = self._session_factory(cwd=wt_path, conversation_id=conv_id)
@@ -822,8 +1063,8 @@ class RSIOrchestrator:
                     async with repair_sess:
                         rep_res = await repair_sess.send_turn(repair_prompt)
                         conv_id = rep_res.conversation_id or conv_id or repair_sess.conversation_id
-                        if rep_res.status == "error":
-                            raise AgyError(rep_res.error or "agy returned error during repair")
+                        if rep_res.status != "success":
+                            raise AgyError(rep_res.error or f"agy returned status={rep_res.status!r} during repair")
                         self._append_transcript(transcript, "agy", f"repair_result_{repair_attempts}", rep_res.response)
                     if repair_sess.last_exit_code == 3:
                         raise AgyQuotaExhaustedError("agy CLI quota exhausted (exit code 3).")
@@ -834,6 +1075,7 @@ class RSIOrchestrator:
 
                 # 5. Commit verified changes onto rsi/<slug> inside the worktree and mark ready_to_merge
                 stage = "commit"
+                self._active_stage = "commit"
                 diff_stat = await asyncio.to_thread(
                     self._commit_worktree_changes_sync,
                     wt_path,
@@ -862,6 +1104,7 @@ class RSIOrchestrator:
                     f"RSI #{run_id} verified ({proposal.title}). All checks passed — reply 'merge rsi {run_id}' or 'reject rsi {run_id}'.",
                     pose="hype",
                 )
+                rsi_finish_status = "ready_to_merge"
                 return {
                     "ok": True,
                     "run_id": run_id,
@@ -870,6 +1113,7 @@ class RSIOrchestrator:
                 }
 
             except asyncio.CancelledError:
+                rsi_finish_status = "cancelled"
                 if not conv_id and active_session is not None:
                     conv_id = active_session.conversation_id
                 err_msg = f"CancelledError: RSI run cancelled during {stage}."
@@ -924,3 +1168,22 @@ class RSIOrchestrator:
                 if isinstance(exc, ProposalRejectedError):
                     out["rejected_safety"] = True
                 return out
+            finally:
+                self._active_stage = None
+                if owns_active_marker and self._active_run_id == run_id:
+                    self._active_run_id = None
+                    self._active_run_title = ""
+                    self._active_run_placeholder = None
+                if worktree_run_started and self.bus is not None:
+                    self.bus.emit_nowait(
+                        Event(
+                            topic="rsi.run.finished",
+                            payload={
+                                "run_id": run_id,
+                                "slug": rsi_slug,
+                                "status": rsi_finish_status,
+                            },
+                            source="rsi_orchestrator",
+                            priority=Priority.NORMAL,
+                        )
+                    )

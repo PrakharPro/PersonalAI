@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import asyncio
 from dataclasses import dataclass
 import logging
@@ -11,11 +12,26 @@ import subprocess
 import sys
 from typing import Any
 
-from core.rsi.config import is_forbidden_secret_path, sanitize_rsi_text
+from core.rsi.config import is_forbidden_secret_path, is_protected_safety_path, sanitize_rsi_text
+from core.tools.workspace import build_sanitized_subprocess_env
 
 logger = logging.getLogger(__name__)
 
-_NEW_IMPORT_RE = re.compile(r"^\+\s*(?:import\s+\w|from\s+[\w.]+\s+import\s+)")
+_ALLOWED_OVERLAY_PYSIDE6: frozenset[str] = frozenset(
+    {
+        "PySide6.QtCore",
+        "PySide6.QtGui",
+        "PySide6.QtWidgets",
+    }
+)
+_ALLOWED_OVERLAY_UI: frozenset[str] = frozenset(
+    {
+        "ui.protocol",
+        "ui.ws_lite",
+        "ui.quick_reply",
+    }
+)
+_BLOCKED_OVERLAY_STDLIB: frozenset[str] = frozenset({"sqlite3"})
 _REMOVED_GUARDRAIL_RE = re.compile(
     r"^-\s*.*(?:ProvenanceError|WorkspaceSecurityError|_HARD_PROTECTED_CATEGORIES|"
     r"ToolTier\.APPROVAL_REQUIRED|PendingApproval|untrusted_blocked_categories|"
@@ -24,6 +40,73 @@ _REMOVED_GUARDRAIL_RE = re.compile(
 _ADDED_DANGEROUS_RE = re.compile(
     r"^\+\s*.*(?:--dangerously-skip-permissions|\bshell\s*=\s*True\b)"
 )
+
+
+def _is_allowed_overlay_import(mod_name: str) -> bool:
+    norm = str(mod_name or "").strip()
+    if not norm:
+        return True
+    top = norm.split(".", 1)[0]
+    if top == "__future__":
+        return True
+    if top in _BLOCKED_OVERLAY_STDLIB or top in ("core", "plugins", "evals", "scripts", "tests"):
+        return False
+    if top == "PySide6":
+        return norm in _ALLOWED_OVERLAY_PYSIDE6
+    if top == "ui":
+        return norm in _ALLOWED_OVERLAY_UI
+    stdlib_names = getattr(sys, "stdlib_module_names", frozenset())
+    return top in stdlib_names
+
+
+def _validate_overlay_imports(overlay_path: Path) -> list[str]:
+    try:
+        src = overlay_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return [f"Unable to read ui/overlay.py for import inspection: {exc}"]
+    try:
+        tree = ast.parse(src, filename=str(overlay_path))
+    except SyntaxError as exc:
+        return [f"ui/overlay.py has syntax error at line {exc.lineno}: {exc.msg}"]
+
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if not _is_allowed_overlay_import(alias.name):
+                    violations.append(
+                        f"Diff adds forbidden import '{alias.name}' to ui/overlay.py (violates <60MB overlay import policy)."
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                base = f"ui.{node.module}" if node.module else "ui"
+                if base == "ui":
+                    for alias in node.names:
+                        cand = f"ui.{alias.name}"
+                        if not _is_allowed_overlay_import(cand):
+                            violations.append(
+                                f"Diff adds forbidden import '{cand}' to ui/overlay.py (violates <60MB overlay import policy)."
+                            )
+                elif not _is_allowed_overlay_import(base):
+                    violations.append(
+                        f"Diff adds forbidden import '{base}' to ui/overlay.py (violates <60MB overlay import policy)."
+                    )
+            elif node.module:
+                mod = node.module
+                if not _is_allowed_overlay_import(mod):
+                    # When importing `from PySide6 import QtCore` or `from ui import protocol`, validate submodules.
+                    if mod in ("PySide6", "ui"):
+                        for alias in node.names:
+                            sub = f"{mod}.{alias.name}"
+                            if not _is_allowed_overlay_import(sub):
+                                violations.append(
+                                    f"Diff adds forbidden import '{sub}' to ui/overlay.py (violates <60MB overlay import policy)."
+                                )
+                    else:
+                        violations.append(
+                            f"Diff adds forbidden import '{mod}' to ui/overlay.py (violates <60MB overlay import policy)."
+                        )
+    return violations
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,16 +181,26 @@ def inspect_worktree_safety_diff(
     untracked_proc = _run_git_sync(wt, ["ls-files", "--others", "--exclude-standard"])
     untracked_files = [ln.strip().replace("\\", "/") for ln in untracked_proc.stdout.splitlines() if ln.strip()]
 
-    # Also check files created that might be gitignored (like `.env`!) directly on disk.
+    # Also check ALL non-.git/.venv/__pycache__ files on disk (including gitignored *.key, *.pem, .env*, etc.).
     for root_dir, dirnames, filenames in os.walk(wt):
         dirnames[:] = [d for d in dirnames if d not in (".git", ".venv", "__pycache__")]
         for fname in filenames:
-            low_name = fname.lower()
-            if low_name == ".env" or low_name.startswith(".env."):
-                rel_env = Path(root_dir, fname).relative_to(wt).as_posix()
-                violations.append(f"Forbidden secret file present in worktree: {rel_env}")
+            fpath = Path(root_dir, fname)
+            if fpath == wt / ".git":
+                continue
+            rel_disk = fpath.relative_to(wt).as_posix()
+            if is_forbidden_secret_path(rel_disk):
+                violations.append(f"Forbidden secret file present in worktree: {rel_disk}")
 
-    changed_files = tuple(dict.fromkeys([*tracked_changed, *untracked_files]))
+    name_status_proc = _run_git_sync(wt, ["diff", "--name-status", base_ref])
+    status_paths: list[str] = []
+    if name_status_proc.returncode == 0:
+        for ln in name_status_proc.stdout.splitlines():
+            parts = [p.strip().replace("\\", "/") for p in ln.split("\t") if p.strip()]
+            if len(parts) >= 2:
+                status_paths.extend(parts[1:])
+
+    changed_files = tuple(dict.fromkeys([*tracked_changed, *untracked_files, *status_paths]))
     if not changed_files:
         violations.append("Worktree contains zero modified or added files.")
 
@@ -116,6 +209,11 @@ def inspect_worktree_safety_diff(
     for rel in changed_files:
         if is_forbidden_secret_path(rel):
             violations.append(f"Diff touches forbidden secret/protected path: {rel}")
+        if is_protected_safety_path(rel):
+            violations.append(f"Diff modifies immutable protected safety path: {rel}")
+
+    if touches_overlay and (wt / "ui" / "overlay.py").is_file():
+        violations.extend(_validate_overlay_imports(wt / "ui" / "overlay.py"))
 
     deleted_proc = _run_git_sync(wt, ["diff", "--diff-filter=D", "--name-only", base_ref])
     deleted_files = [ln.strip().replace("\\", "/") for ln in deleted_proc.stdout.splitlines() if ln.strip()]
@@ -123,7 +221,7 @@ def inspect_worktree_safety_diff(
         low = dpath.lower()
         if low.startswith("tests/test_") and low.endswith(".py"):
             violations.append(f"Diff deletes existing test suite: {dpath}")
-        if low in ("core/tools/approval.py", "core/tools/workspace.py", "core/tools/registry.py"):
+        if is_protected_safety_path(dpath):
             violations.append(f"Diff deletes security-critical module: {dpath}")
 
     full_diff_proc = _run_git_sync(wt, ["diff", "--unified=0", base_ref])
@@ -137,9 +235,6 @@ def inspect_worktree_safety_diff(
         if line.startswith("+++ ") or line.startswith("--- ") or line.startswith("@@"):
             continue
         low_file = current_file.lower()
-
-        if low_file == "ui/overlay.py" and _NEW_IMPORT_RE.match(line):
-            violations.append("Diff adds a new import to ui/overlay.py (violates <60MB zero-import policy).")
 
         if not low_file.startswith("tests/") and low_file.endswith(".py"):
             if _ADDED_DANGEROUS_RE.match(line):
@@ -219,11 +314,7 @@ class RSIVerifier:
         cwd: Path,
         extra_env: dict[str, str] | None = None,
     ) -> tuple[bool, str]:
-        env = dict(os.environ)
-        # Keep verification strictly secret-free & offline-safe inside worktrees.
-        env.pop("DEEPSEEK_API_KEY", None)
-        if extra_env:
-            env.update(extra_env)
+        env = build_sanitized_subprocess_env(extra_env)
 
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -299,8 +390,14 @@ class RSIVerifier:
         resources_ok = True
         if self.run_resources:
             ephemeral_ws_port = _pick_free_tcp_port()
+            v2_script = wt / "scripts" / "verify_v2_resources.py"
+            res_script = (
+                "scripts/verify_v2_resources.py"
+                if v2_script.is_file()
+                else "scripts/verify_phase1_resources.py"
+            )
             resources_ok, res_tail = await self._run_check_subprocess(
-                [self.python_executable, "scripts/verify_phase1_resources.py"],
+                [self.python_executable, res_script],
                 cwd=wt,
                 extra_env={
                     "DESKTOP_FRIEND_WS_PORT": str(ephemeral_ws_port),
@@ -308,7 +405,7 @@ class RSIVerifier:
                 },
             )
             if not resources_ok:
-                failures.append(f"verify_phase1_resources.py FAILED:\n{res_tail}")
+                failures.append(f"{res_script} FAILED:\n{res_tail}")
 
         passed_all = safety_ok and pytest_ok and evals_ok and resources_ok
         summary_parts = [

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+import time
 import tomllib
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -13,7 +15,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QColor
+from PySide6.QtGui import QCloseEvent, QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -30,7 +32,10 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QStackedWidget,
     QTabBar,
@@ -49,7 +54,13 @@ from core.memory import (
     MemoryStore,
     ProvenanceError,
     RollingSummary,
+    compute_familiarity_tier,
+    compute_v2_familiarity_tier,
 )
+from ui.protocol import MEMORY_VIEWER_WINDOW_TITLE
+
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+PROPS_DIR = ASSETS_DIR / "props"
 
 CATEGORY_TABS: tuple[tuple[str, str | None], ...] = (
     ("All", None),
@@ -69,15 +80,29 @@ CATEGORY_LABELS: dict[str, str] = {
 }
 
 _PROVENANCE_COLORS: dict[str, tuple[str, str]] = {
-    "user_explicit": ("#69C391", "#1B3326"),
-    "system_observed": ("#5FA5E1", "#1A2B3D"),
-    "assistant_inferred": ("#D7A85A", "#362B1A"),
-    "external_untrusted": ("#D76E5F", "#3B1E1B"),
+    "user_explicit": ("#72C496", "#1D3428"),
+    "system_observed": ("#6CAEE0", "#1A2B3A"),
+    "assistant_inferred": ("#DDA95E", "#362A1B"),
+    "external_untrusted": ("#D97766", "#3B1E1B"),
 }
 
+KIRI_JOURNAL_TAB_KEY = "__kiri_journal__"
 ACTIVITY_LOG_TAB_KEY = "__activity_log__"
 BACKGROUND_JOBS_TAB_KEY = "__background_jobs__"
 RSI_RUNS_TAB_KEY = "__rsi_runs__"
+
+_TIER_DISPLAY_NAMES: dict[str, str] = {
+    "new": "New Roommate",
+    "settled": "Settled In",
+    "old_roommate": "Old Roommate",
+}
+_JOURNAL_PROPS_ORDER: tuple[tuple[str, str, str], ...] = (
+    ("coffee", "Coffee", "Morning desk mug (05:00-11:00)"),
+    ("notebook", "Notebook", "Active focus contract desk pad"),
+    ("zzz", "Zzz", "Late-night idle drift"),
+    ("headphones", "Headphones", "Settled In+ · music cadence"),
+    ("rsi_wrench", "RSI Wrench", "Settled In+ · tinkering & worker jobs"),
+)
 _RSI_STATUS_COLORS: dict[str, tuple[str, str]] = {
     "diagnosing": ("#5FA5E1", "#1A2B3D"),
     "planning": ("#6BC6D6", "#183036"),
@@ -126,35 +151,73 @@ _ACTION_TYPE_COLORS: dict[str, tuple[str, str]] = {
     "rsi_rollback": ("#E08A79", "#3B1E1B"),
 }
 
-_DARK_SLATE_STYLESHEET = """
+_WARM_JOURNAL_STYLESHEET = """
 QMainWindow, QDialog {
-    background-color: #181A20;
-    color: #EEF1F6;
+    background-color: #1A1816;
+    color: #F2ECE4;
     font-family: "Segoe UI", sans-serif;
     font-size: 13px;
 }
 QFrame#HeaderBanner {
-    background-color: #1F222A;
-    border: 1px solid #2E3440;
+    background-color: #23201D;
+    border: 1px solid #35302B;
     border-radius: 8px;
 }
+QFrame#JournalFamiliarityCard, QFrame#JournalPane {
+    background-color: #23201D;
+    border: 1px solid #35302B;
+    border-radius: 8px;
+}
+QFrame#DiaryEntryCard, QFrame#OpenLoopCard {
+    background-color: #1E1B18;
+    border: 1px solid #35302B;
+    border-radius: 8px;
+}
+QFrame#PropChip {
+    background-color: #1E1B18;
+    border: 1px solid #35302B;
+    border-radius: 6px;
+}
+QFrame#PropChip[unlocked="true"] {
+    background-color: #27231E;
+    border: 1px solid #7C6345;
+}
+QScrollArea#JournalScroll {
+    background-color: transparent;
+    border: none;
+}
+QWidget#JournalScrollContainer {
+    background-color: transparent;
+}
+QProgressBar#FamiliarityProgress {
+    background-color: #1A1816;
+    border: 1px solid #35302B;
+    border-radius: 4px;
+    height: 8px;
+    text-align: center;
+    color: transparent;
+}
+QProgressBar#FamiliarityProgress::chunk {
+    background-color: #DDA95E;
+    border-radius: 3px;
+}
 QLabel#TitleLabel {
-    color: #EEF1F6;
+    color: #F2ECE4;
     font-size: 15px;
     font-weight: 600;
 }
 QLabel#SummaryLabel {
-    color: #9FB4CC;
+    color: #C2B7AA;
     font-size: 12px;
 }
 QLabel#CountLabel {
-    color: #9BA4B5;
+    color: #A89E92;
     font-size: 12px;
 }
 QTabBar::tab {
-    background-color: #1F222A;
-    color: #9BA4B5;
-    border: 1px solid #2E3440;
+    background-color: #23201D;
+    color: #A89E92;
+    border: 1px solid #35302B;
     border-bottom: none;
     border-top-left-radius: 6px;
     border-top-right-radius: 6px;
@@ -162,82 +225,100 @@ QTabBar::tab {
     margin-right: 4px;
 }
 QTabBar::tab:selected {
-    background-color: #282C36;
-    color: #EEF1F6;
-    border-color: #5FA5E1;
+    background-color: #2E2924;
+    color: #F2ECE4;
+    border-color: #DDA95E;
 }
 QTabBar::tab:hover:!selected {
-    color: #EEF1F6;
-    background-color: #232730;
+    color: #F2ECE4;
+    background-color: #282420;
 }
 QLineEdit, QPlainTextEdit, QComboBox, QSpinBox {
-    background-color: #1F222A;
-    color: #EEF1F6;
-    border: 1px solid #2E3440;
+    background-color: #23201D;
+    color: #F2ECE4;
+    border: 1px solid #35302B;
     border-radius: 6px;
     padding: 6px 8px;
-    selection-background-color: #3A5A80;
+    selection-background-color: #4E453C;
 }
 QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus {
-    border-color: #5FA5E1;
+    border-color: #DDA95E;
 }
 QCheckBox {
-    color: #CBD3E1;
+    color: #DFD5C8;
     spacing: 6px;
 }
 QTableWidget {
-    background-color: #1B1E25;
-    alternate-background-color: #20242D;
-    color: #EEF1F6;
-    gridline-color: #2B303B;
-    border: 1px solid #2E3440;
+    background-color: #1E1B18;
+    alternate-background-color: #23201D;
+    color: #F2ECE4;
+    gridline-color: #302B26;
+    border: 1px solid #35302B;
     border-radius: 6px;
-    selection-background-color: #2D3E55;
-    selection-color: #EEF1F6;
+    selection-background-color: #3E342A;
+    selection-color: #F2ECE4;
 }
 QHeaderView::section {
-    background-color: #222630;
-    color: #AEB8C8;
+    background-color: #282420;
+    color: #C2B7AA;
     border: none;
-    border-right: 1px solid #2E3440;
-    border-bottom: 1px solid #2E3440;
+    border-right: 1px solid #35302B;
+    border-bottom: 1px solid #35302B;
     padding: 6px 8px;
     font-weight: 600;
 }
 QPushButton {
-    background-color: #262A34;
-    color: #EEF1F6;
-    border: 1px solid #353B48;
+    background-color: #2B2723;
+    color: #F2ECE4;
+    border: 1px solid #3D3731;
     border-radius: 6px;
     padding: 6px 12px;
     font-weight: 500;
 }
 QPushButton:hover:enabled {
-    background-color: #2F3542;
-    border-color: #5FA5E1;
+    background-color: #35302B;
+    border-color: #DDA95E;
 }
 QPushButton:disabled {
-    color: #636B7A;
-    background-color: #1D2027;
-    border-color: #262A34;
+    color: #6B635A;
+    background-color: #1E1B18;
+    border-color: #2A2622;
 }
 QPushButton#PrimaryButton {
-    background-color: #264B6E;
-    border-color: #5FA5E1;
+    background-color: #2E4B40;
+    border-color: #88B89E;
+    color: #F2ECE4;
 }
 QPushButton#PrimaryButton:hover:enabled {
-    background-color: #305E8A;
+    background-color: #395D4F;
 }
 QPushButton#DangerButton {
-    background-color: #462323;
-    border-color: #A84F45;
+    background-color: #462522;
+    border-color: #A85349;
     color: #F6D5D1;
 }
 QPushButton#DangerButton:hover:enabled {
-    background-color: #5C2B2B;
-    border-color: #D76E5F;
+    background-color: #5C2E2B;
+    border-color: #D97766;
+}
+QScrollBar:vertical {
+    background: #1A1816;
+    width: 9px;
+    margin: 2px;
+}
+QScrollBar::handle:vertical {
+    background: #35302B;
+    border-radius: 4px;
+    min-height: 24px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #4A433C;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
 }
 """
+_DARK_SLATE_STYLESHEET = _WARM_JOURNAL_STYLESHEET
 
 
 def _format_timestamp(ts: float) -> str:
@@ -267,6 +348,160 @@ def _format_rolling_summary(summary: RollingSummary) -> str:
     mins_raw = max(0.0, float(summary.total_focus_minutes))
     mins_str = f"{mins_raw:.1f}".rstrip("0").rstrip(".") or "0"
     return f"Last {summary.days} days: {sessions} completed {sess_word}  |  {mins_str} min focused"
+
+
+class DiaryEntryCard(QFrame):
+    """Card rendering a single Sleep-Time Episodic Diary or legacy episodic_digest entry."""
+
+    def __init__(self, entry: Mapping[str, Any], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("DiaryEntryCard")
+        self.entry = dict(entry)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(6)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(8)
+
+        date_str = str(entry.get("diary_date") or "").strip() or "Unknown date"
+        self.date_label = QLabel(date_str, self)
+        self.date_label.setStyleSheet("color: #DDA95E; font-size: 12px; font-weight: 700;")
+        header.addWidget(self.date_label)
+
+        mood_snap = entry.get("mood_snapshot") if isinstance(entry.get("mood_snapshot"), Mapping) else {}
+        band = str(mood_snap.get("band") or mood_snap.get("pose") or "").strip()
+        if band:
+            mood_pill = QLabel(band, self)
+            mood_pill.setStyleSheet(
+                "background-color: #2B2622; color: #C2B7AA; border: 1px solid #3D3731; "
+                "border-radius: 4px; padding: 1px 6px; font-size: 10px;"
+            )
+            header.addWidget(mood_pill)
+
+        origin = str(entry.get("origin") or "episodic_diary").strip()
+        trust = str(entry.get("source_trust") or "trusted_only").strip()
+        badge_text = "Legacy Digest" if origin == "episodic_digest" else trust
+        trust_pill = QLabel(badge_text, self)
+        trust_pill.setStyleSheet(
+            "background-color: #1D3428; color: #88B89E; border: 1px solid #395D4F; "
+            "border-radius: 4px; padding: 1px 6px; font-size: 10px;"
+        )
+        header.addWidget(trust_pill)
+        header.addStretch(1)
+        layout.addLayout(header)
+
+        body_text = str(entry.get("entry_text") or "").strip()
+        self.body_label = QLabel(body_text, self)
+        self.body_label.setWordWrap(True)
+        self.body_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.body_label.setStyleSheet("color: #F2ECE4; font-size: 12.5px; line-height: 1.35;")
+        layout.addWidget(self.body_label)
+
+        highlights = entry.get("highlights")
+        if isinstance(highlights, list) and highlights:
+            hl_text = "Highlights: " + " · ".join(str(h) for h in highlights if str(h).strip())
+            hl_label = QLabel(hl_text, self)
+            hl_label.setWordWrap(True)
+            hl_label.setStyleSheet("color: #A89E92; font-size: 11px;")
+            layout.addWidget(hl_label)
+
+
+class OpenLoopCard(QFrame):
+    """Card rendering an active open_loop (open/surfaced) with Mark Resolved & Dismiss actions."""
+
+    resolve_requested = Signal(int, str)
+
+    def __init__(
+        self,
+        loop: Mapping[str, Any],
+        *,
+        now_ts: float,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("OpenLoopCard")
+        self.loop = dict(loop)
+        self.loop_id = int(loop["id"])
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(6)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(6)
+
+        self.topic_label = QLabel(str(loop.get("topic") or "Open Thread"), self)
+        self.topic_label.setWordWrap(True)
+        self.topic_label.setStyleSheet("color: #F2ECE4; font-size: 12.5px; font-weight: 600;")
+        header.addWidget(self.topic_label, 1)
+
+        status_str = str(loop.get("status") or "open").strip().lower()
+        st_fg, st_bg = (
+            ("#DDA95E", "#362A1B") if status_str == "surfaced" else ("#88B89E", "#1D3428")
+        )
+        self.status_badge = QLabel(status_str, self)
+        self.status_badge.setStyleSheet(
+            f"background-color: {st_bg}; color: {st_fg}; border-radius: 4px; "
+            f"padding: 1px 6px; font-size: 10px; font-weight: 600;"
+        )
+        header.addWidget(self.status_badge)
+        layout.addLayout(header)
+
+        ctx_summary = str(loop.get("context_summary") or "").strip()
+        self.summary_label = QLabel(ctx_summary, self)
+        self.summary_label.setWordWrap(True)
+        self.summary_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.summary_label.setStyleSheet("color: #C2B7AA; font-size: 12px;")
+        layout.addWidget(self.summary_label)
+
+        meta_parts = [
+            f"source: {loop.get('source_type', 'user_chat')}",
+            f"priority: {loop.get('priority', 5)}",
+        ]
+        cd_raw = loop.get("cooldown_until")
+        self.cooldown_label: QLabel | None = None
+        if cd_raw is not None:
+            try:
+                cd_val = float(cd_raw)
+                if cd_val > float(now_ts):
+                    cd_str = _format_timestamp(cd_val)
+                    self.cooldown_label = QLabel(f"Cooldown active until {cd_str}", self)
+                    self.cooldown_label.setStyleSheet("color: #DDA95E; font-size: 11px;")
+            except (TypeError, ValueError):
+                pass
+
+        meta_lbl = QLabel(" · ".join(meta_parts), self)
+        meta_lbl.setStyleSheet("color: #8E8377; font-size: 10.5px;")
+        layout.addWidget(meta_lbl)
+        if self.cooldown_label is not None:
+            layout.addWidget(self.cooldown_label)
+
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 2, 0, 0)
+        btn_row.setSpacing(6)
+        btn_row.addStretch(1)
+
+        self.resolve_btn = QPushButton("Mark Resolved", self)
+        self.resolve_btn.setObjectName("PrimaryButton")
+        self.resolve_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.resolve_btn.clicked.connect(
+            lambda _checked=False: self.resolve_requested.emit(self.loop_id, "resolved")
+        )
+        btn_row.addWidget(self.resolve_btn)
+
+        self.dismiss_btn = QPushButton("Dismiss", self)
+        self.dismiss_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.dismiss_btn.clicked.connect(
+            lambda _checked=False: self.resolve_requested.emit(self.loop_id, "dismissed")
+        )
+        btn_row.addWidget(self.dismiss_btn)
+        layout.addLayout(btn_row)
 
 
 class MemoryEditorDialog(QDialog):
@@ -372,10 +607,18 @@ class MemoryViewerWindow(QMainWindow):
         self._activity_rows: list[dict[str, Any]] = []
         self._job_rows: list[dict[str, Any]] = []
         self._rsi_rows: list[dict[str, Any]] = []
+        self._diary_entries: list[dict[str, Any]] = []
+        self._diary_cards: list[DiaryEntryCard] = []
+        self._open_loop_rows: list[dict[str, Any]] = []
+        self._open_loop_cards: list[OpenLoopCard] = []
+        self._engagement_summary: dict[str, Any] = {}
 
-        self.setWindowTitle("Desktop Friend — Memory Viewer")
-        self.resize(920, 600)
-        self.setStyleSheet(_DARK_SLATE_STYLESHEET)
+        self.setWindowTitle(MEMORY_VIEWER_WINDOW_TITLE)
+        ico_path = ASSETS_DIR / "desktop_friend.ico"
+        if ico_path.is_file():
+            self.setWindowIcon(QIcon(str(ico_path)))
+        self.resize(960, 640)
+        self.setStyleSheet(_WARM_JOURNAL_STYLESHEET)
 
         central = QWidget(self)
         self.setCentralWidget(central)
@@ -391,7 +634,7 @@ class MemoryViewerWindow(QMainWindow):
 
         title_col = QVBoxLayout()
         title_col.setSpacing(2)
-        title_label = QLabel("Local Memory & Focus Log", banner)
+        title_label = QLabel("Kiri's Journal & Local Memory", banner)
         title_label.setObjectName("TitleLabel")
         self.summary_label = QLabel("", banner)
         self.summary_label.setObjectName("SummaryLabel")
@@ -404,9 +647,11 @@ class MemoryViewerWindow(QMainWindow):
         banner_layout.addWidget(self.refresh_button)
         root.addWidget(banner)
 
-        # 2. Category + Activity Log Tabs
+        # 2. Kiri's Journal + Category + Activity / Jobs / RSI Tabs
         self.category_tabs = QTabBar(self)
         self.category_tabs.setExpanding(False)
+        journal_idx = self.category_tabs.addTab("Kiri's Journal")
+        self.category_tabs.setTabData(journal_idx, KIRI_JOURNAL_TAB_KEY)
         for label, cat_key in CATEGORY_TABS:
             idx = self.category_tabs.addTab(label)
             self.category_tabs.setTabData(idx, cat_key)
@@ -684,11 +929,179 @@ class MemoryViewerWindow(QMainWindow):
 
         self._view_stack.addWidget(self._rsi_page)
 
+        # Page 4: Kiri's Journal View (index 4 preserved for backward-compatible stack indices 0..3)
+        self._journal_page = QWidget(self._view_stack)
+        journal_layout = QVBoxLayout(self._journal_page)
+        journal_layout.setContentsMargins(0, 0, 0, 0)
+        journal_layout.setSpacing(10)
+
+        # Top Zone: Familiarity Tier & Desk Props Shelf
+        self._journal_familiarity_card = QFrame(self._journal_page)
+        self._journal_familiarity_card.setObjectName("JournalFamiliarityCard")
+        fam_layout = QVBoxLayout(self._journal_familiarity_card)
+        fam_layout.setContentsMargins(14, 10, 14, 10)
+        fam_layout.setSpacing(8)
+
+        fam_top = QHBoxLayout()
+        fam_top.setSpacing(10)
+
+        self.journal_tier_badge = QLabel("New Roommate", self._journal_familiarity_card)
+        self.journal_tier_badge.setStyleSheet(
+            "background-color: #362A1B; color: #DDA95E; border: 1px solid #6E5430; "
+            "border-radius: 5px; padding: 2px 9px; font-size: 12px; font-weight: 700;"
+        )
+        fam_top.addWidget(self.journal_tier_badge)
+
+        self.journal_stats_label = QLabel("", self._journal_familiarity_card)
+        self.journal_stats_label.setStyleSheet("color: #C2B7AA; font-size: 12px;")
+        fam_top.addWidget(self.journal_stats_label, 1)
+
+        self.journal_progress_bar = QProgressBar(self._journal_familiarity_card)
+        self.journal_progress_bar.setObjectName("FamiliarityProgress")
+        self.journal_progress_bar.setFixedWidth(160)
+        self.journal_progress_bar.setRange(0, 100)
+        self.journal_progress_bar.setValue(0)
+        fam_top.addWidget(self.journal_progress_bar)
+        fam_layout.addLayout(fam_top)
+
+        props_row = QHBoxLayout()
+        props_row.setSpacing(8)
+        props_lbl = QLabel("Desk Props:", self._journal_familiarity_card)
+        props_lbl.setStyleSheet("color: #A89E92; font-size: 11px; font-weight: 600;")
+        props_row.addWidget(props_lbl)
+
+        self._prop_chip_widgets: dict[str, QFrame] = {}
+        self._prop_chip_status: dict[str, QLabel] = {}
+        for prop_key, prop_title, prop_desc in _JOURNAL_PROPS_ORDER:
+            chip = QFrame(self._journal_familiarity_card)
+            chip.setObjectName("PropChip")
+            chip.setProperty("unlocked", False)
+            chip.setToolTip(prop_desc)
+            cl = QHBoxLayout(chip)
+            cl.setContentsMargins(7, 3, 7, 3)
+            cl.setSpacing(5)
+            p_path = PROPS_DIR / f"{prop_key}.png"
+            if p_path.is_file():
+                pm = QPixmap(str(p_path))
+                if not pm.isNull():
+                    icon_lbl = QLabel(chip)
+                    icon_lbl.setPixmap(
+                        pm.scaled(
+                            18,
+                            18,
+                            Qt.AspectRatioMode.KeepAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation,
+                        )
+                    )
+                    cl.addWidget(icon_lbl)
+            name_lbl = QLabel(prop_title, chip)
+            name_lbl.setStyleSheet("color: #F2ECE4; font-size: 11px; font-weight: 600;")
+            cl.addWidget(name_lbl)
+            st_lbl = QLabel("Locked", chip)
+            st_lbl.setStyleSheet("color: #8E8377; font-size: 10px;")
+            cl.addWidget(st_lbl)
+            self._prop_chip_widgets[prop_key] = chip
+            self._prop_chip_status[prop_key] = st_lbl
+            props_row.addWidget(chip)
+        props_row.addStretch(1)
+        fam_layout.addLayout(props_row)
+
+        journal_layout.addWidget(self._journal_familiarity_card)
+
+        # Bottom Split: Episodic Diary (left) + Open Loops (right)
+        panes_row = QHBoxLayout()
+        panes_row.setSpacing(10)
+
+        # Left Pane: Sleep-Time Episodic Diary
+        diary_pane = QFrame(self._journal_page)
+        diary_pane.setObjectName("JournalPane")
+        diary_pane_layout = QVBoxLayout(diary_pane)
+        diary_pane_layout.setContentsMargins(12, 10, 12, 10)
+        diary_pane_layout.setSpacing(8)
+
+        diary_hdr = QHBoxLayout()
+        diary_title = QLabel("Sleep-Time Episodic Diary", diary_pane)
+        diary_title.setStyleSheet("color: #F2ECE4; font-size: 13px; font-weight: 600;")
+        diary_hdr.addWidget(diary_title)
+        diary_hdr.addStretch(1)
+        self.diary_count_label = QLabel("0 entries", diary_pane)
+        self.diary_count_label.setObjectName("CountLabel")
+        diary_hdr.addWidget(self.diary_count_label)
+        diary_pane_layout.addLayout(diary_hdr)
+
+        self._diary_scroll = QScrollArea(diary_pane)
+        self._diary_scroll.setObjectName("JournalScroll")
+        self._diary_scroll.setWidgetResizable(True)
+        self._diary_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._diary_container = QWidget(self._diary_scroll)
+        self._diary_container.setObjectName("JournalScrollContainer")
+        self._diary_layout = QVBoxLayout(self._diary_container)
+        self._diary_layout.setContentsMargins(0, 0, 4, 0)
+        self._diary_layout.setSpacing(8)
+        self._diary_empty_label = QLabel(
+            "No episodic diary entries yet. Quiet off-peak reflections appear here once consolidated.",
+            self._diary_container,
+        )
+        self._diary_empty_label.setWordWrap(True)
+        self._diary_empty_label.setStyleSheet("color: #8E8377; font-size: 12px; padding: 12px;")
+        self._diary_layout.addWidget(self._diary_empty_label)
+        self._diary_layout.addStretch(1)
+        self._diary_scroll.setWidget(self._diary_container)
+        diary_pane_layout.addWidget(self._diary_scroll, 1)
+        panes_row.addWidget(diary_pane, 3)
+
+        # Right Pane: Open Loops Follow-Ups
+        loops_pane = QFrame(self._journal_page)
+        loops_pane.setObjectName("JournalPane")
+        loops_pane_layout = QVBoxLayout(loops_pane)
+        loops_pane_layout.setContentsMargins(12, 10, 12, 10)
+        loops_pane_layout.setSpacing(8)
+
+        loops_hdr = QHBoxLayout()
+        loops_title = QLabel("Open Loops & Follow-Ups", loops_pane)
+        loops_title.setStyleSheet("color: #F2ECE4; font-size: 13px; font-weight: 600;")
+        loops_hdr.addWidget(loops_title)
+        loops_hdr.addStretch(1)
+        self.open_loops_count_label = QLabel("0 open", loops_pane)
+        self.open_loops_count_label.setObjectName("CountLabel")
+        loops_hdr.addWidget(self.open_loops_count_label)
+        loops_pane_layout.addLayout(loops_hdr)
+
+        self._loops_scroll = QScrollArea(loops_pane)
+        self._loops_scroll.setObjectName("JournalScroll")
+        self._loops_scroll.setWidgetResizable(True)
+        self._loops_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._loops_container = QWidget(self._loops_scroll)
+        self._loops_container.setObjectName("JournalScrollContainer")
+        self._loops_layout = QVBoxLayout(self._loops_container)
+        self._loops_layout.setContentsMargins(0, 0, 4, 0)
+        self._loops_layout.setSpacing(8)
+        self._loops_empty_label = QLabel(
+            "No active open loops. Unfinished threads from chats or focus sessions show up here.",
+            self._loops_container,
+        )
+        self._loops_empty_label.setWordWrap(True)
+        self._loops_empty_label.setStyleSheet("color: #8E8377; font-size: 12px; padding: 12px;")
+        self._loops_layout.addWidget(self._loops_empty_label)
+        self._loops_layout.addStretch(1)
+        self._loops_scroll.setWidget(self._loops_container)
+        loops_pane_layout.addWidget(self._loops_scroll, 1)
+        panes_row.addWidget(loops_pane, 2)
+
+        journal_layout.addLayout(panes_row, 1)
+        self._view_stack.addWidget(self._journal_page)
+
         self.refresh()
 
     # ------------------------------------------------------------------
     # Filtering / Query State Helpers
     # ------------------------------------------------------------------
+    def is_journal_view(self) -> bool:
+        idx = self.category_tabs.currentIndex()
+        if idx < 0:
+            return False
+        return self.category_tabs.tabData(idx) == KIRI_JOURNAL_TAB_KEY
+
     def is_activity_log_view(self) -> bool:
         idx = self.category_tabs.currentIndex()
         if idx < 0:
@@ -706,6 +1119,15 @@ class MemoryViewerWindow(QMainWindow):
         if idx < 0:
             return False
         return self.category_tabs.tabData(idx) == RSI_RUNS_TAB_KEY
+
+    def show_journal(self) -> None:
+        for idx in range(self.category_tabs.count()):
+            if self.category_tabs.tabData(idx) == KIRI_JOURNAL_TAB_KEY:
+                if self.category_tabs.currentIndex() != idx:
+                    self.category_tabs.setCurrentIndex(idx)
+                else:
+                    self.refresh()
+                return
 
     def show_activity_log(self) -> None:
         for idx in range(self.category_tabs.count()):
@@ -739,7 +1161,12 @@ class MemoryViewerWindow(QMainWindow):
         if idx < 0:
             return None
         data = self.category_tabs.tabData(idx)
-        if data is None or data in (ACTIVITY_LOG_TAB_KEY, BACKGROUND_JOBS_TAB_KEY, RSI_RUNS_TAB_KEY):
+        if data is None or data in (
+            KIRI_JOURNAL_TAB_KEY,
+            ACTIVITY_LOG_TAB_KEY,
+            BACKGROUND_JOBS_TAB_KEY,
+            RSI_RUNS_TAB_KEY,
+        ):
             return None
         return str(data)
 
@@ -747,7 +1174,12 @@ class MemoryViewerWindow(QMainWindow):
         target = category.strip().lower() if isinstance(category, str) else None
         for idx in range(self.category_tabs.count()):
             tab_data = self.category_tabs.tabData(idx)
-            if tab_data in (ACTIVITY_LOG_TAB_KEY, BACKGROUND_JOBS_TAB_KEY, RSI_RUNS_TAB_KEY):
+            if tab_data in (
+                KIRI_JOURNAL_TAB_KEY,
+                ACTIVITY_LOG_TAB_KEY,
+                BACKGROUND_JOBS_TAB_KEY,
+                RSI_RUNS_TAB_KEY,
+            ):
                 continue
             if tab_data == target:
                 if self.category_tabs.currentIndex() != idx:
@@ -797,7 +1229,9 @@ class MemoryViewerWindow(QMainWindow):
     # Refresh & Table Rendering
     # ------------------------------------------------------------------
     def refresh(self) -> list[MemoryRecord]:
-        if self.is_rsi_view():
+        if self.is_journal_view():
+            self._view_stack.setCurrentIndex(4)
+        elif self.is_rsi_view():
             self._view_stack.setCurrentIndex(3)
         elif self.is_jobs_view():
             self._view_stack.setCurrentIndex(2)
@@ -836,10 +1270,201 @@ class MemoryViewerWindow(QMainWindow):
         if prev_selected_id is not None:
             self.select_memory_by_id(prev_selected_id)
         self._update_action_buttons()
+        self.refresh_journal()
         self.refresh_activity_log()
         self.refresh_jobs()
         self.refresh_rsi_runs()
         return list(records)
+
+    def displayed_diary_entries(self) -> list[dict[str, Any]]:
+        return list(self._diary_entries)
+
+    def displayed_open_loops(self) -> list[dict[str, Any]]:
+        return list(self._open_loop_rows)
+
+    def resolve_open_loop_entry(self, loop_id: int, *, status: str = "resolved") -> bool:
+        if not hasattr(self._store, "resolve_open_loop"):
+            return False
+        ok = self._store.resolve_open_loop(int(loop_id), status=status)
+        if ok:
+            self.refresh_journal()
+            self.memories_changed.emit()
+            verb = "Resolved" if status == "resolved" else "Dismissed"
+            self.status_message.emit(f"{verb} open loop #{int(loop_id)}")
+        return bool(ok)
+
+    def _clear_layout_cards(self, layout: QVBoxLayout, cards: list[Any]) -> None:
+        for card in cards:
+            layout.removeWidget(card)
+            card.deleteLater()
+        cards.clear()
+
+    def _collect_journal_diary_entries(self) -> list[dict[str, Any]]:
+        entries: list[dict[str, Any]] = []
+        seen_dates: set[str] = set()
+
+        if hasattr(self._store, "list_episodic_diary"):
+            for item in self._store.list_episodic_diary(limit=30):
+                row = dict(item)
+                row.setdefault("origin", "episodic_diary")
+                entries.append(row)
+                d_str = str(row.get("diary_date") or "").strip()
+                if d_str:
+                    seen_dates.add(d_str)
+
+        # Legacy episodic_digest memories fallback
+        if hasattr(self._store, "list_memories"):
+            session_recs = self._store.list_memories(
+                categories="session_logs",
+                include_history=False,
+                limit=50,
+            )
+            for rec in session_recs:
+                raw_meta = getattr(rec, "metadata", "{}")
+                meta: dict[str, Any] = {}
+                if isinstance(raw_meta, Mapping):
+                    meta = dict(raw_meta)
+                elif isinstance(raw_meta, str) and raw_meta.strip():
+                    try:
+                        parsed = json.loads(raw_meta)
+                        if isinstance(parsed, dict):
+                            meta = parsed
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        meta = {}
+                if str(meta.get("kind", "")).strip().lower() != "episodic_digest":
+                    continue
+                digest_date = str(meta.get("digest_date") or "").strip()
+                if not digest_date:
+                    digest_date = _format_timestamp(rec.created_at).split(" ")[0]
+                if digest_date in seen_dates:
+                    continue
+                seen_dates.add(digest_date)
+                entries.append(
+                    {
+                        "id": f"legacy-{rec.id}",
+                        "diary_date": digest_date,
+                        "entry_text": rec.content,
+                        "mood_snapshot": meta.get("mood_snapshot") if isinstance(meta.get("mood_snapshot"), dict) else {},
+                        "highlights": [],
+                        "source_trust": rec.provenance,
+                        "origin": "episodic_digest",
+                    }
+                )
+
+        entries.sort(key=lambda item: str(item.get("diary_date") or ""), reverse=True)
+        return entries
+
+    def refresh_journal(self) -> dict[str, Any]:
+        # 1. Familiarity & Props shelf
+        v2_summary: dict[str, Any] = {}
+        if hasattr(self._store, "get_v2_engagement_summary"):
+            v2_summary = dict(self._store.get_v2_engagement_summary() or {})
+        stats = self._store.get_companion_stats() if hasattr(self._store, "get_companion_stats") else None
+
+        if v2_summary:
+            tier = str(v2_summary.get("v2_tier") or compute_v2_familiarity_tier(v2_summary))
+            qualified_days = int(v2_summary.get("qualified_days", 0) or 0)
+            meaningful_chats = int(v2_summary.get("total_meaningful_chats", 0) or 0)
+            sessions_done = int(v2_summary.get("sessions_completed", 0) or 0)
+            focus_mins = float(v2_summary.get("total_focus_minutes", 0.0) or 0.0)
+            diary_cnt = int(v2_summary.get("diary_entries", 0) or 0)
+            unlocked = {str(p) for p in (v2_summary.get("unlocked_props") or [])}
+        else:
+            days_active = stats.days_active if stats is not None else 0
+            tier = compute_familiarity_tier(days_active)
+            qualified_days = days_active
+            meaningful_chats = stats.total_chats if stats is not None else 0
+            sessions_done = stats.sessions_completed if stats is not None else 0
+            focus_mins = 0.0
+            diary_cnt = 0
+            unlocked = {"coffee", "notebook", "zzz"} if tier == "new" else {
+                "coffee", "notebook", "zzz", "headphones", "rsi_wrench"
+            }
+
+        self._engagement_summary = {
+            **v2_summary,
+            "v2_tier": tier,
+            "unlocked_props": sorted(unlocked),
+        }
+        tier_label = _TIER_DISPLAY_NAMES.get(tier, tier)
+        self.journal_tier_badge.setText(tier_label)
+
+        mins_fmt = f"{focus_mins:.0f}"
+        late_nights = stats.late_nights_shared if stats is not None else 0
+        self.journal_stats_label.setText(
+            f"{qualified_days} qualified days · {meaningful_chats} meaningful chats · "
+            f"{sessions_done} sessions ({mins_fmt} min) · {diary_cnt} diary entries · "
+            f"{late_nights} late nights (zero streak guilt)"
+        )
+        if tier == "new":
+            pct = min(100, round((qualified_days / 7.0) * 100.0))
+            self.journal_progress_bar.setToolTip(f"{qualified_days}/7 qualified days toward Settled In")
+        elif tier == "settled":
+            pct = min(100, round((qualified_days / 28.0) * 100.0))
+            self.journal_progress_bar.setToolTip(f"{qualified_days}/28 qualified days toward Old Roommate")
+        else:
+            pct = 100
+            self.journal_progress_bar.setToolTip("Old Roommate tier reached")
+        self.journal_progress_bar.setValue(pct)
+
+        for prop_key, chip in self._prop_chip_widgets.items():
+            is_unlocked = prop_key in unlocked
+            chip.setProperty("unlocked", is_unlocked)
+            st_lbl = self._prop_chip_status.get(prop_key)
+            if st_lbl is not None:
+                st_lbl.setText("Unlocked" if is_unlocked else "Locked")
+                st_lbl.setStyleSheet(
+                    "color: #88B89E; font-size: 10px; font-weight: 600;"
+                    if is_unlocked
+                    else "color: #8E8377; font-size: 10px;"
+                )
+            style = chip.style()
+            if style is not None:
+                style.unpolish(chip)
+                style.polish(chip)
+            chip.update()
+
+        # 2. Episodic Diary + legacy episodic_digest
+        diary_entries = self._collect_journal_diary_entries()
+        self._diary_entries = list(diary_entries)
+        self._clear_layout_cards(self._diary_layout, self._diary_cards)
+        self._diary_empty_label.setVisible(not diary_entries)
+        for entry in diary_entries:
+            card = DiaryEntryCard(entry, parent=self._diary_container)
+            self._diary_cards.append(card)
+            insert_idx = max(0, self._diary_layout.count() - 1)
+            self._diary_layout.insertWidget(insert_idx, card)
+        d_cnt = len(diary_entries)
+        self.diary_count_label.setText(f"{d_cnt} {'entry' if d_cnt == 1 else 'entries'}")
+
+        # 3. Active open_loops (status IN ('open', 'surfaced'))
+        loops: list[dict[str, Any]] = []
+        if hasattr(self._store, "list_open_loops"):
+            loops = self._store.list_open_loops(statuses=("open", "surfaced"), limit=20)
+        self._open_loop_rows = list(loops)
+        self._clear_layout_cards(self._loops_layout, self._open_loop_cards)
+        self._loops_empty_label.setVisible(not loops)
+        now_ts = (
+            float(self._store._clock())
+            if hasattr(self._store, "_clock") and callable(self._store._clock)
+            else time.time()
+        )
+        for loop in loops:
+            card = OpenLoopCard(loop, now_ts=now_ts, parent=self._loops_container)
+            card.resolve_requested.connect(
+                lambda lid, st: self.resolve_open_loop_entry(lid, status=st)
+            )
+            self._open_loop_cards.append(card)
+            insert_idx = max(0, self._loops_layout.count() - 1)
+            self._loops_layout.insertWidget(insert_idx, card)
+        l_cnt = len(loops)
+        self.open_loops_count_label.setText(f"{l_cnt} open")
+
+        return {
+            "engagement": self._engagement_summary,
+            "diary_entries": diary_entries,
+            "open_loops": loops,
+        }
 
     def displayed_rsi_runs(self) -> list[dict[str, Any]]:
         return list(self._rsi_rows)
@@ -1410,6 +2035,25 @@ def _load_memory_config(config_path: Path) -> dict[str, Any]:
     return dict(mem_cfg) if isinstance(mem_cfg, dict) else {}
 
 
+def apply_tab_selection(window: MemoryViewerWindow, tab: str | None) -> None:
+    """Select an initial tab on MemoryViewerWindow from a CLI `--tab` value."""
+    norm = str(tab or "journal").strip().lower().replace("-", "_").replace(" ", "_")
+    if norm in ("", "journal", "kiri_journal", "kiris_journal"):
+        window.show_journal()
+    elif norm in ("all", "memories"):
+        window.set_category_filter(None)
+    elif norm in ("goals", "habits", "preferences", "running_jokes", "session_logs"):
+        window.set_category_filter(norm)
+    elif norm in ("activity", "activity_log"):
+        window.show_activity_log()
+    elif norm in ("jobs", "background_jobs"):
+        window.show_background_jobs()
+    elif norm in ("rsi", "rsi_upgrades"):
+        window.show_rsi_upgrades()
+    else:
+        window.show_journal()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Desktop Friend Plain-English Memory Viewer")
     parser.add_argument(
@@ -1421,6 +2065,11 @@ def main(argv: list[str] | None = None) -> int:
         "--db",
         default=None,
         help="Optional path to memory SQLite database (overrides plugins.toml)",
+    )
+    parser.add_argument(
+        "--tab",
+        default="journal",
+        help="Initial tab (journal, all, goals, habits, preferences, running_jokes, session_logs, activity, jobs, rsi)",
     )
     args = parser.parse_args(argv)
 
@@ -1442,6 +2091,7 @@ def main(argv: list[str] | None = None) -> int:
         app = QApplication(sys.argv if argv is None else [sys.argv[0], *argv])
 
     window = MemoryViewerWindow(store, owns_store=True)
+    apply_tab_selection(window, args.tab)
     window.show()
     try:
         return int(app.exec()) if created_app or isinstance(app, QApplication) else 0

@@ -93,7 +93,7 @@ class LateNightRule:
         if not late:
             if state.has_fact("late_night.pose_applied"):
                 state.delete_fact("late_night.pose_applied")
-                if state.mood == "sleepy":
+                if state.mood == "sleepy" and not state.has_fact("choreographer.active"):
                     self._ctx.bus.emit_nowait(
                         Event(
                             topic="avatar.pose.set",
@@ -112,14 +112,15 @@ class LateNightRule:
             and state.mood not in ("side_eye", "exasperated", "grounded", "sleepy")
         ):
             state.set_fact("late_night.pose_applied", True)
-            self._ctx.bus.emit_nowait(
-                Event(
-                    topic="avatar.pose.set",
-                    payload={"pose": "sleepy", "reason": "late_night"},
-                    source="late_night",
-                    priority=Priority.LOW,
+            if not state.has_fact("choreographer.active"):
+                self._ctx.bus.emit_nowait(
+                    Event(
+                        topic="avatar.pose.set",
+                        payload={"pose": "sleepy", "reason": "late_night"},
+                        source="late_night",
+                        priority=Priority.LOW,
+                    )
                 )
-            )
         elif not state.has_fact("late_night.pose_applied"):
             state.set_fact("late_night.pose_applied", True)
 

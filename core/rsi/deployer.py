@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from datetime import datetime, timezone
 import json
 import logging
@@ -12,6 +13,7 @@ from typing import Any
 
 from core.bus import Event, EventBus, Priority
 from core.rsi.config import assert_git_repo_root, sanitize_rsi_text
+from core.tools.workspace import WorkspaceSecurityError, is_sensitive_path
 
 logger = logging.getLogger(__name__)
 
@@ -63,15 +65,107 @@ def remove_worktree_and_branch(
             _git_sync(root, ["branch", "-D", clean_branch])
 
 
-def check_repo_clean_for_merge(repo_root: Path, *, branch_name: str) -> tuple[bool, str]:
-    """Refuse merge if main has staged/unstaged tracked edits or colliding untracked files."""
-    tracked_status = _git_sync(repo_root, ["status", "--porcelain", "--untracked-files=no"])
-    if tracked_status.returncode != 0:
-        return False, f"Failed checking git status: {tracked_status.stderr.strip()}"
-    dirty_lines = [ln.strip() for ln in tracked_status.stdout.splitlines() if ln.strip()]
-    if dirty_lines:
-        preview = "; ".join(dirty_lines[:5])
-        return False, f"Main working tree has uncommitted changes ({preview}). Commit or stash before merging."
+def _filter_git_diff_sensitive(diff_text: str) -> str:
+    """Strip any diff hunk whose file header references a sensitive path."""
+    if not diff_text:
+        return ""
+    lines = diff_text.splitlines()
+    kept: list[str] = []
+    skip_section = False
+    for line in lines:
+        if line.startswith("diff --git "):
+            skip_section = False
+            parts = line.split()
+            for tok in parts[2:]:
+                clean_tok = tok[2:] if tok.startswith(("a/", "b/")) else tok
+                if is_sensitive_path(clean_tok):
+                    skip_section = True
+                    break
+        if not skip_section:
+            kept.append(line)
+    return "\n".join(kept)
+
+
+def _validate_diff_rel_path(rel_path: str) -> str:
+    raw = str(rel_path or "")
+    if "\x00" in raw:
+        raise WorkspaceSecurityError("Path contains NUL byte.")
+    clean = raw.strip()
+    if not clean:
+        raise WorkspaceSecurityError("Path must not be empty.")
+    if clean.startswith(("\\\\", "//")):
+        raise WorkspaceSecurityError(f"UNC and device namespace paths are blocked: {clean!r}")
+    norm = clean.replace("\\", "/")
+    if norm.startswith("/"):
+        raise WorkspaceSecurityError(f"Absolute paths are blocked: {clean!r}")
+    if ":" in clean:
+        raise WorkspaceSecurityError(f"Drive/ADS paths are blocked: {clean!r}")
+    rel = Path(norm)
+    if rel.is_absolute():
+        raise WorkspaceSecurityError(f"Absolute paths are blocked: {clean!r}")
+    for part in rel.parts:
+        if part == ".." or part.strip() == "..":
+            raise WorkspaceSecurityError(f"Path traversal '..' is blocked: {clean!r}")
+    if is_sensitive_path(rel):
+        raise WorkspaceSecurityError(f"Access to sensitive file/path is blocked: {clean!r}")
+    return rel.as_posix()
+
+
+def _parse_porcelain_status(stdout: str) -> tuple[list[str], list[str]]:
+    """Return (tracked_dirty_lines, untracked_lines) from `git status --porcelain`."""
+    tracked_dirty: list[str] = []
+    untracked: list[str] = []
+    for raw_line in (stdout or "").splitlines():
+        line = raw_line.rstrip("\r\n")
+        if not line.strip():
+            continue
+        if line.startswith("?? "):
+            untracked.append(line)
+        else:
+            tracked_dirty.append(line)
+    return tracked_dirty, untracked
+
+
+class MergePreconditionError(RuntimeError):
+    """Raised when `RSIDeployer` refuses a merge due to failed preconditions."""
+
+    def __init__(self, report: dict[str, Any]) -> None:
+        self.report: dict[str, Any] = report
+        super().__init__(str(report.get("error") or "Merge preconditions failed."))
+
+
+def check_repo_clean_for_merge(
+    repo_root: Path,
+    *,
+    branch_name: str,
+    allow_untracked_files: bool = False,
+) -> tuple[bool, str]:
+    """Refuse merge if working tree has dirty tracked changes or disallowed untracked files."""
+    status_proc = _git_sync(repo_root, ["status", "--porcelain"])
+    if status_proc.returncode != 0:
+        return False, f"Failed checking git status: {status_proc.stderr.strip()}"
+    tracked_dirty, untracked_lines = _parse_porcelain_status(status_proc.stdout)
+
+    if not allow_untracked_files:
+        total_dirty = len(tracked_dirty) + len(untracked_lines)
+        if total_dirty > 0:
+            all_lines = [ln.strip() for ln in (*tracked_dirty, *untracked_lines)]
+            preview = "; ".join(all_lines[:5])
+            return (
+                False,
+                f"Working tree has {total_dirty} uncommitted changes "
+                f"({len(tracked_dirty)} tracked, {len(untracked_lines)} untracked; "
+                f"untracked_policy=dirty): {preview}. Commit, clean, or stash before merging.",
+            )
+        return True, "clean"
+
+    if tracked_dirty:
+        preview = "; ".join(ln.strip() for ln in tracked_dirty[:5])
+        return (
+            False,
+            f"Main working tree has {len(tracked_dirty)} uncommitted changes ({preview}). "
+            "Commit or stash before merging.",
+        )
 
     # Check if any untracked file on main collides with files modified/added on the RSI branch.
     untracked_proc = _git_sync(repo_root, ["ls-files", "--others", "--exclude-standard"])
@@ -98,6 +192,7 @@ class RSIDeployer:
         upgrade_state_path: Path | None = None,
         expected_target_branch: str | None = "main",
         supervised_override: bool | None = None,
+        allow_untracked_files: bool = False,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.memory = memory
@@ -109,11 +204,490 @@ class RSIDeployer:
         )
         self.expected_target_branch = expected_target_branch
         self._supervised_override = supervised_override
+        self.allow_untracked_files = bool(allow_untracked_files)
 
     def is_supervised(self) -> bool:
         if self._supervised_override is not None:
             return bool(self._supervised_override)
         return os.environ.get(EXTERNAL_OVERLAY_ENV) == "1"
+
+    def read_run_diff_sync(
+        self,
+        run_id: int,
+        *,
+        rel_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Read full unified diff, stat, and changed files for an RSI run without mutating git state."""
+        if self.memory is None or not hasattr(self.memory, "get_rsi_run"):
+            raise RuntimeError("RSI ledger (MemoryStore) is unavailable.")
+        rid = int(run_id)
+        run = self.memory.get_rsi_run(rid)
+        if run is None:
+            raise LookupError(f"RSI run #{rid} not found.")
+
+        root = assert_git_repo_root(self.repo_root)
+        branch_name = str(run.get("branch_name") or "").strip()
+        if not branch_name:
+            raise RuntimeError(f"RSI run #{rid} has no branch_name recorded.")
+
+        verify_branch = _git_sync(root, ["rev-parse", "--verify", "--quiet", branch_name])
+        if verify_branch.returncode != 0:
+            raise RuntimeError(f"RSI branch {branch_name!r} no longer exists.")
+
+        base_sha = str(run.get("base_sha") or "").strip()
+        base_ref = ""
+        if base_sha:
+            chk_base = _git_sync(root, ["rev-parse", "--verify", "--quiet", base_sha])
+            if chk_base.returncode == 0:
+                base_ref = base_sha
+        if not base_ref:
+            target_ref = (
+                f"refs/heads/{self.expected_target_branch}"
+                if self.expected_target_branch
+                and _git_sync(root, ["rev-parse", "--verify", "--quiet", f"refs/heads/{self.expected_target_branch}"]).returncode == 0
+                else "HEAD"
+            )
+            mb_proc = _git_sync(root, ["merge-base", target_ref, branch_name])
+            if mb_proc.returncode == 0 and mb_proc.stdout.strip():
+                base_ref = mb_proc.stdout.strip()
+            else:
+                base_ref = target_ref
+
+        path_args: list[str] = []
+        clean_rel_path: str | None = None
+        if rel_path is not None and str(rel_path).strip():
+            clean_rel_path = _validate_diff_rel_path(str(rel_path))
+            path_args = ["--", clean_rel_path]
+
+        diff_proc = _git_sync(root, ["diff", "--no-color", f"{base_ref}..{branch_name}", *path_args], timeout_s=30.0)
+        if diff_proc.returncode != 0:
+            err = sanitize_rsi_text(diff_proc.stderr or diff_proc.stdout, max_len=240)
+            raise RuntimeError(f"git diff failed for RSI #{rid}: {err}")
+
+        stat_proc = _git_sync(root, ["diff", "--stat", "--no-color", f"{base_ref}..{branch_name}", *path_args])
+        names_proc = _git_sync(root, ["diff", "--name-only", f"{base_ref}..{branch_name}", *path_args])
+
+        raw_files = [
+            ln.strip().replace("\\", "/")
+            for ln in (names_proc.stdout or "").splitlines()
+            if ln.strip()
+        ]
+        changed_files = [f for f in raw_files if not is_sensitive_path(f)]
+        diff_text = _filter_git_diff_sensitive(diff_proc.stdout or "")
+        stat_text = (stat_proc.stdout or "").strip()
+
+        raw_wt = str(run.get("worktree_path") or "").strip()
+        worktree_workspace: str | None = None
+        if raw_wt:
+            try:
+                wt_resolved = Path(raw_wt).resolve()
+                if wt_resolved.is_dir():
+                    worktree_workspace = f"rsi_run_{rid}"
+            except OSError:
+                worktree_workspace = None
+
+        return {
+            "ok": True,
+            "run_id": rid,
+            "slug": run.get("slug"),
+            "title": run.get("title"),
+            "status": run.get("status"),
+            "branch_name": branch_name,
+            "base_ref": base_ref,
+            "path": clean_rel_path,
+            "worktree_workspace": worktree_workspace,
+            "changed_files": changed_files,
+            "diff_stat": stat_text or (run.get("diff_stat") or ""),
+            "diff": diff_text,
+        }
+
+    async def read_run_diff(
+        self,
+        run_id: int,
+        *,
+        rel_path: str | None = None,
+        record_review: bool = True,
+        trigger_source: str = "user_chat",
+    ) -> dict[str, Any]:
+        """Read full unified diff for `run_id` and record an `rsi_diff_reviewed` audit event."""
+        res = await asyncio.to_thread(self.read_run_diff_sync, int(run_id), rel_path=rel_path)
+        if record_review and rel_path is None and self.memory is not None and hasattr(self.memory, "log_activity"):
+            src = (
+                str(trigger_source or "user_chat").strip().lower()
+                if str(trigger_source or "").strip().lower()
+                in ("user_chat", "study_copilot", "proactive_rule", "system", "worker", "rsi")
+                else "user_chat"
+            )
+            summary = sanitize_rsi_text(
+                f"Reviewed full diff for RSI #{int(run_id)} ({res.get('branch_name', '')}, "
+                f"{len(res.get('changed_files', []))} files)",
+                max_len=240,
+                single_line=True,
+            )
+            await asyncio.to_thread(
+                self.memory.log_activity,
+                "rsi_diff_reviewed",
+                summary,
+                target_ids=[int(run_id)],
+                trigger_source=src,
+            )
+            res["diff_reviewed_recorded"] = True
+        else:
+            res["diff_reviewed_recorded"] = False
+        return res
+
+    def check_merge_preconditions_sync(self, run_id: int) -> dict[str, Any]:
+        """Evaluate all ordered merge preconditions without short-circuiting or mutating state."""
+        rid = int(run_id)
+        checks: list[dict[str, Any]] = []
+
+        root: Path | None = None
+        root_err: str | None = None
+        try:
+            root = assert_git_repo_root(self.repo_root)
+        except Exception as exc:
+            root_err = sanitize_rsi_text(str(exc), max_len=240, single_line=True)
+
+        # 1. Integration branch check: git rev-parse --abbrev-ref HEAD == expected_target_branch
+        current_branch = ""
+        if root is None:
+            checks.append(
+                {
+                    "order": 1,
+                    "name": "integration_branch",
+                    "code": "WRONG_BRANCH",
+                    "passed": False,
+                    "detail": f"Git repository check failed: {root_err}",
+                    "current_branch": "",
+                    "expected_branch": self.expected_target_branch,
+                }
+            )
+        else:
+            br_proc = _git_sync(root, ["rev-parse", "--abbrev-ref", "HEAD"])
+            raw_branch = (br_proc.stdout or "").strip() if br_proc.returncode == 0 else ""
+            current_branch = raw_branch
+            if br_proc.returncode != 0 or not raw_branch or raw_branch == "HEAD":
+                checks.append(
+                    {
+                        "order": 1,
+                        "name": "integration_branch",
+                        "code": "WRONG_BRANCH",
+                        "passed": False,
+                        "detail": (
+                            f"Active branch is detached/unresolvable ({raw_branch or 'HEAD'}), "
+                            f"expected {self.expected_target_branch!r}."
+                        ),
+                        "current_branch": raw_branch or "HEAD",
+                        "expected_branch": self.expected_target_branch,
+                    }
+                )
+            elif self.expected_target_branch and raw_branch != self.expected_target_branch:
+                checks.append(
+                    {
+                        "order": 1,
+                        "name": "integration_branch",
+                        "code": "WRONG_BRANCH",
+                        "passed": False,
+                        "detail": (
+                            f"Active branch is {raw_branch!r}, expected {self.expected_target_branch!r}. "
+                            f"Switch to {self.expected_target_branch!r} before merging."
+                        ),
+                        "current_branch": raw_branch,
+                        "expected_branch": self.expected_target_branch,
+                    }
+                )
+            else:
+                checks.append(
+                    {
+                        "order": 1,
+                        "name": "integration_branch",
+                        "code": "WRONG_BRANCH",
+                        "passed": True,
+                        "detail": f"Active branch is {raw_branch!r}.",
+                        "current_branch": raw_branch,
+                        "expected_branch": self.expected_target_branch,
+                    }
+                )
+
+        # 2. Clean working tree check: git status --porcelain (untracked=dirty unless allow_untracked_files)
+        untracked_policy = "allow_non_colliding" if self.allow_untracked_files else "dirty"
+        if root is None:
+            checks.append(
+                {
+                    "order": 2,
+                    "name": "clean_working_tree",
+                    "code": "DIRTY_WORKING_TREE",
+                    "passed": False,
+                    "detail": f"Unable to inspect working tree: {root_err}",
+                    "dirty_file_count": 0,
+                    "tracked_dirty_count": 0,
+                    "untracked_count": 0,
+                    "untracked_policy": untracked_policy,
+                }
+            )
+        else:
+            st_proc = _git_sync(root, ["status", "--porcelain"])
+            if st_proc.returncode != 0:
+                checks.append(
+                    {
+                        "order": 2,
+                        "name": "clean_working_tree",
+                        "code": "DIRTY_WORKING_TREE",
+                        "passed": False,
+                        "detail": f"git status --porcelain failed: {sanitize_rsi_text(st_proc.stderr, max_len=160)}",
+                        "dirty_file_count": 0,
+                        "tracked_dirty_count": 0,
+                        "untracked_count": 0,
+                        "untracked_policy": untracked_policy,
+                    }
+                )
+            else:
+                tracked_dirty, untracked_lines = _parse_porcelain_status(st_proc.stdout)
+                dirty_total = len(tracked_dirty) + (0 if self.allow_untracked_files else len(untracked_lines))
+                if dirty_total > 0:
+                    sample_items = [ln.strip() for ln in (*tracked_dirty, *untracked_lines)][:5]
+                    checks.append(
+                        {
+                            "order": 2,
+                            "name": "clean_working_tree",
+                            "code": "DIRTY_WORKING_TREE",
+                            "passed": False,
+                            "detail": (
+                                f"Working tree has {dirty_total} uncommitted changes "
+                                f"({len(tracked_dirty)} tracked, {len(untracked_lines)} untracked; "
+                                f"untracked_policy={untracked_policy}): {'; '.join(sample_items)}"
+                            ),
+                            "dirty_file_count": dirty_total,
+                            "tracked_dirty_count": len(tracked_dirty),
+                            "untracked_count": len(untracked_lines),
+                            "untracked_policy": untracked_policy,
+                        }
+                    )
+                else:
+                    checks.append(
+                        {
+                            "order": 2,
+                            "name": "clean_working_tree",
+                            "code": "DIRTY_WORKING_TREE",
+                            "passed": True,
+                            "detail": f"Working tree clean (0 uncommitted files; untracked_policy={untracked_policy}).",
+                            "dirty_file_count": 0,
+                            "tracked_dirty_count": 0,
+                            "untracked_count": len(untracked_lines),
+                            "untracked_policy": untracked_policy,
+                        }
+                    )
+
+        # 3. Target run status == ready_to_merge
+        run: dict[str, Any] | None = None
+        if self.memory is None or not hasattr(self.memory, "get_rsi_run"):
+            checks.append(
+                {
+                    "order": 3,
+                    "name": "run_status",
+                    "code": "RUN_NOT_FOUND",
+                    "passed": False,
+                    "detail": "RSI ledger (MemoryStore) is unavailable.",
+                }
+            )
+        else:
+            run = self.memory.get_rsi_run(rid)
+            if run is None:
+                checks.append(
+                    {
+                        "order": 3,
+                        "name": "run_status",
+                        "code": "RUN_NOT_FOUND",
+                        "passed": False,
+                        "detail": f"RSI run #{rid} not found.",
+                    }
+                )
+            else:
+                status_val = str(run.get("status") or "").strip()
+                status_ok = status_val == "ready_to_merge"
+                checks.append(
+                    {
+                        "order": 3,
+                        "name": "run_status",
+                        "code": "INVALID_RUN_STATUS",
+                        "passed": status_ok,
+                        "detail": (
+                            f"RSI run #{rid} status is 'ready_to_merge'."
+                            if status_ok
+                            else f"RSI run #{rid} status is {status_val!r}, expected 'ready_to_merge'."
+                        ),
+                        "status": status_val,
+                    }
+                )
+
+        # 4. Verification scorecard all_passed == true (strict boolean True)
+        ver = run.get("verification") if isinstance(run, Mapping) else None
+        all_passed_val = ver.get("all_passed") if isinstance(ver, Mapping) else None
+        ver_ok = all_passed_val is True
+        checks.append(
+            {
+                "order": 4,
+                "name": "verification_passed",
+                "code": "VERIFICATION_NOT_PASSED",
+                "passed": ver_ok,
+                "detail": (
+                    "Verification scorecard has all_passed=true."
+                    if ver_ok
+                    else f"Verification scorecard all_passed is {all_passed_val!r} (must be true)."
+                ),
+                "all_passed": all_passed_val is True,
+            }
+        )
+
+        # 5. Worktree branch exists and is an ancestor-able fast-forward or clean merge candidate
+        branch_name = str(run.get("branch_name") or "").strip() if isinstance(run, Mapping) else ""
+        if root is None:
+            checks.append(
+                {
+                    "order": 5,
+                    "name": "worktree_branch_mergeable",
+                    "code": "BRANCH_NOT_MERGEABLE",
+                    "passed": False,
+                    "detail": f"Cannot verify worktree branch: {root_err}",
+                }
+            )
+        elif not branch_name:
+            checks.append(
+                {
+                    "order": 5,
+                    "name": "worktree_branch_mergeable",
+                    "code": "BRANCH_NOT_MERGEABLE",
+                    "passed": False,
+                    "detail": f"RSI run #{rid} has no worktree branch_name recorded.",
+                }
+            )
+        else:
+            br_ref = f"refs/heads/{branch_name}"
+            verify_br = _git_sync(root, ["rev-parse", "--verify", "--quiet", br_ref])
+            if verify_br.returncode != 0:
+                checks.append(
+                    {
+                        "order": 5,
+                        "name": "worktree_branch_mergeable",
+                        "code": "BRANCH_NOT_MERGEABLE",
+                        "passed": False,
+                        "detail": f"Worktree branch {branch_name!r} does not exist.",
+                        "branch_name": branch_name,
+                    }
+                )
+            else:
+                expected_ref = (
+                    f"refs/heads/{self.expected_target_branch}"
+                    if self.expected_target_branch
+                    and _git_sync(
+                        root,
+                        ["rev-parse", "--verify", "--quiet", f"refs/heads/{self.expected_target_branch}"],
+                    ).returncode
+                    == 0
+                    else "HEAD"
+                )
+                mb_proc = _git_sync(root, ["merge-base", expected_ref, br_ref])
+                if mb_proc.returncode != 0 or not mb_proc.stdout.strip():
+                    checks.append(
+                        {
+                            "order": 5,
+                            "name": "worktree_branch_mergeable",
+                            "code": "BRANCH_NOT_MERGEABLE",
+                            "passed": False,
+                            "detail": f"Worktree branch {branch_name!r} shares no common ancestor with {expected_ref!r}.",
+                            "branch_name": branch_name,
+                        }
+                    )
+                else:
+                    ahead_proc = _git_sync(root, ["rev-list", "--count", f"{expected_ref}..{br_ref}"])
+                    try:
+                        ahead_count = int((ahead_proc.stdout or "0").strip()) if ahead_proc.returncode == 0 else 0
+                    except ValueError:
+                        ahead_count = 0
+                    if ahead_count <= 0:
+                        checks.append(
+                            {
+                                "order": 5,
+                                "name": "worktree_branch_mergeable",
+                                "code": "BRANCH_NOT_MERGEABLE",
+                                "passed": False,
+                                "detail": f"Worktree branch {branch_name!r} has 0 commits ahead of {expected_ref!r}.",
+                                "branch_name": branch_name,
+                            }
+                        )
+                    else:
+                        ff_proc = _git_sync(root, ["merge-base", "--is-ancestor", expected_ref, br_ref])
+                        if ff_proc.returncode == 0:
+                            merge_kind = "fast_forward"
+                            mergeable = True
+                            detail = f"Worktree branch {branch_name!r} is a fast-forward merge candidate ({ahead_count} commit(s) ahead)."
+                        else:
+                            mt_proc = _git_sync(root, ["merge-tree", "--write-tree", expected_ref, br_ref])
+                            if mt_proc.returncode == 0:
+                                merge_kind = "three_way_clean"
+                                mergeable = True
+                                detail = f"Worktree branch {branch_name!r} merges cleanly onto {expected_ref!r} ({ahead_count} commit(s) ahead)."
+                            else:
+                                merge_kind = "conflict"
+                                mergeable = False
+                                conflict_info = sanitize_rsi_text(mt_proc.stdout or mt_proc.stderr, max_len=160, single_line=True)
+                                detail = f"Worktree branch {branch_name!r} has merge conflicts against {expected_ref!r}: {conflict_info}"
+                        checks.append(
+                            {
+                                "order": 5,
+                                "name": "worktree_branch_mergeable",
+                                "code": "BRANCH_NOT_MERGEABLE",
+                                "passed": mergeable,
+                                "detail": detail,
+                                "branch_name": branch_name,
+                                "merge_kind": merge_kind,
+                            }
+                        )
+
+        # 6. R5: Diff must have been reviewed for this run ID (audit log keyed to run_id)
+        reviewed = bool(
+            self.memory is not None
+            and hasattr(self.memory, "has_rsi_diff_reviewed")
+            and self.memory.has_rsi_diff_reviewed(rid)
+        )
+        checks.append(
+            {
+                "order": 6,
+                "name": "diff_reviewed",
+                "code": "DIFF_UNREVIEWED",
+                "passed": reviewed,
+                "detail": (
+                    f"Audit log confirms diff reviewed for RSI #{rid}."
+                    if reviewed
+                    else f"DIFF_UNREVIEWED: No diff-read audit event exists for RSI #{rid}. Call rsi_read_diff(run_id={rid}) before merging."
+                ),
+            }
+        )
+
+        failed_checks = [c for c in checks if not c["passed"]]
+        failed_codes = [str(c["code"]) for c in failed_checks]
+        if not failed_codes:
+            error_code: str | None = None
+            error_msg = ""
+        else:
+            error_code = failed_codes[0] if len(failed_codes) == 1 else "PRECONDITION_FAILED"
+            error_msg = "Merge preconditions failed: " + " | ".join(
+                f"[{c['code']}] {c['detail']}" for c in failed_checks
+            )
+
+        return {
+            "ok": len(failed_checks) == 0,
+            "run_id": rid,
+            "error_code": error_code,
+            "failed_codes": failed_codes,
+            "checks": checks,
+            "failed_checks": failed_checks,
+            "error": error_msg,
+        }
+
+    async def check_merge_preconditions(self, run_id: int) -> dict[str, Any]:
+        """Async wrapper around `check_merge_preconditions_sync`."""
+        return await asyncio.to_thread(self.check_merge_preconditions_sync, int(run_id))
 
     def _merge_sync(self, run: dict[str, Any]) -> dict[str, Any]:
         root = assert_git_repo_root(self.repo_root)
@@ -122,9 +696,9 @@ class RSIDeployer:
         if not branch_name:
             raise ValueError(f"RSI run #{run_id} has no branch_name recorded.")
 
-        cur_branch_proc = _git_sync(root, ["branch", "--show-current"])
-        target_branch = (cur_branch_proc.stdout or "").strip()
-        if not target_branch:
+        cur_branch_proc = _git_sync(root, ["rev-parse", "--abbrev-ref", "HEAD"])
+        target_branch = (cur_branch_proc.stdout or "").strip() if cur_branch_proc.returncode == 0 else ""
+        if not target_branch or target_branch == "HEAD":
             raise RuntimeError("Repository is in detached HEAD state; refusing RSI merge.")
         if self.expected_target_branch and target_branch != self.expected_target_branch:
             raise RuntimeError(
@@ -136,7 +710,11 @@ class RSIDeployer:
         if verify_branch.returncode != 0:
             raise RuntimeError(f"RSI branch {branch_name!r} no longer exists.")
 
-        clean_ok, clean_reason = check_repo_clean_for_merge(root, branch_name=branch_name)
+        clean_ok, clean_reason = check_repo_clean_for_merge(
+            root,
+            branch_name=branch_name,
+            allow_untracked_files=self.allow_untracked_files,
+        )
         if not clean_ok:
             raise RuntimeError(clean_reason)
 
@@ -183,13 +761,14 @@ class RSIDeployer:
         if self.memory is None or not hasattr(self.memory, "get_rsi_run"):
             raise RuntimeError("RSI ledger (MemoryStore) is unavailable.")
 
-        run = await asyncio.to_thread(self.memory.get_rsi_run, int(run_id))
+        rid = int(run_id)
+        pre = await self.check_merge_preconditions(rid)
+        if not pre["ok"]:
+            raise MergePreconditionError(pre)
+
+        run = await asyncio.to_thread(self.memory.get_rsi_run, rid)
         if run is None:
-            raise LookupError(f"RSI run #{run_id} not found.")
-        if str(run.get("status", "")) != "ready_to_merge":
-            raise ValueError(
-                f"RSI run #{run_id} is in status {run.get('status')!r}; only 'ready_to_merge' runs can be merged."
-            )
+            raise LookupError(f"RSI run #{rid} not found.")
 
         upgrade_state = await asyncio.to_thread(self._merge_sync, run)
 

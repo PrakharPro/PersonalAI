@@ -12,6 +12,7 @@ import core.vision as _vision_mod
 from core.bus import Event, Priority
 from core.memory import format_activity_micro_entry
 from core.offpeak import is_deepseek_offpeak, next_offpeak_utc
+from core.rsi.config import RSIConfig
 from core.tools.mcp_client import MCP_AVAILABLE, parse_mcp_servers
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 from core.tools.workspace import WorkspaceManager
@@ -34,6 +35,8 @@ _VALID_SELF_INSPECT_SECTIONS: tuple[str, ...] = (
     "mcp",
     "worker",
     "budgets",
+    "plugins",
+    "rsi",
 )
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
@@ -534,15 +537,35 @@ def _inspect_tools_section(registry: ToolRegistry | None) -> dict[str, Any]:
         return {
             "total": 0,
             "READ_ONLY": {"count": 0, "names": []},
+            "SAFE_WRITE": {"count": 0, "names": []},
             "APPROVAL_REQUIRED": {"count": 0, "names": []},
+            "dynamic_tier_notes": {},
         }
     specs = registry.list_specs(include_blocked=False)
     ro_names = sorted(sp.name for sp in specs if sp.tier == ToolTier.READ_ONLY)
+    sw_names = sorted(sp.name for sp in specs if sp.tier == ToolTier.SAFE_WRITE)
     app_names = sorted(sp.name for sp in specs if sp.tier == ToolTier.APPROVAL_REQUIRED)
+    dynamic_notes: dict[str, str] = {}
+    for sp in specs:
+        if sp.tier_resolver is not None:
+            if sp.name == "dev_run_check":
+                dynamic_notes[sp.name] = (
+                    "READ_ONLY for auto_approve+read_only_check presets; "
+                    "APPROVAL_REQUIRED otherwise."
+                )
+            else:
+                dynamic_notes[sp.name] = f"Dynamic tier resolver (default={sp.tier.value})."
+    if sw_names:
+        dynamic_notes["SAFE_WRITE"] = (
+            "Auto-executed only on untainted user_explicit turns; "
+            "excluded from worker scope and blocked when session_tainted=True."
+        )
     return {
         "total": len(specs),
         "READ_ONLY": {"count": len(ro_names), "names": ro_names},
+        "SAFE_WRITE": {"count": len(sw_names), "names": sw_names},
         "APPROVAL_REQUIRED": {"count": len(app_names), "names": app_names},
+        "dynamic_tier_notes": dynamic_notes,
     }
 
 
@@ -582,12 +605,19 @@ def _inspect_mcp_section(ctx: ToolContext, registry: ToolRegistry | None) -> dic
         for srv_name in sorted(configured.keys()):
             cfg_obj = configured[srv_name]
             cached_count = sum(1 for sp in specs if sp.source == f"mcp:{srv_name}")
+            default_tier = getattr(cfg_obj, "default_tier", ToolTier.APPROVAL_REQUIRED)
+            tier_val = default_tier.value if isinstance(default_tier, ToolTier) else str(default_tier)
+            ro_tools = getattr(cfg_obj, "read_only_tools", ()) or ()
             servers_out.append(
                 {
                     "name": str(srv_name),
                     "transport": str(getattr(cfg_obj, "transport", "stdio")),
                     "cached_tool_count": cached_count,
                     "status": "connected" if srv_name in active_names else "idle/lazy",
+                    "default_tier": tier_val,
+                    "allow_remote": bool(getattr(cfg_obj, "allow_remote", False)),
+                    "read_only_tool_count": len(ro_tools),
+                    "untrusted_output": bool(getattr(cfg_obj, "untrusted_output", True)),
                 }
             )
     else:
@@ -599,12 +629,120 @@ def _inspect_mcp_section(ctx: ToolContext, registry: ToolRegistry | None) -> dic
                     "transport": cfg_obj.transport,
                     "cached_tool_count": cached_count,
                     "status": "idle/lazy",
+                    "default_tier": cfg_obj.default_tier.value,
+                    "allow_remote": bool(cfg_obj.allow_remote),
+                    "read_only_tool_count": len(cfg_obj.read_only_tools),
+                    "untrusted_output": bool(getattr(cfg_obj, "untrusted_output", True)),
                 }
             )
     return {
         "sdk_available": bool(MCP_AVAILABLE),
         "enabled_count": len(servers_out),
+        "total_cached_tools": sum(int(srv["cached_tool_count"]) for srv in servers_out),
         "servers": servers_out,
+    }
+
+
+def _inspect_plugins_section(ctx: ToolContext) -> dict[str, Any]:
+    raw_plugins = getattr(ctx, "loaded_plugins", None)
+    keys: list[str] = []
+    if isinstance(raw_plugins, Mapping):
+        keys = sorted(str(k).strip() for k in raw_plugins.keys() if str(k).strip())
+    elif raw_plugins is not None:
+        try:
+            keys = sorted(str(k).strip() for k in raw_plugins if str(k).strip())
+        except TypeError:
+            keys = []
+    senses = [k[6:] for k in keys if k.startswith("sense.")]
+    rules = [k[5:] for k in keys if k.startswith("rule.")]
+    reactions = [k[9:] for k in keys if k.startswith("reaction.")]
+    other = [k for k in keys if not k.startswith(("sense.", "rule.", "reaction."))]
+    raw_errors = getattr(ctx, "load_errors", ()) or ()
+    clean_errors = [_clean_text(err, max_len=200) for err in raw_errors if str(err).strip()]
+    return {
+        "available": raw_plugins is not None,
+        "total_loaded": len(keys),
+        "senses": senses,
+        "rules": rules,
+        "reactions": reactions,
+        "other": other,
+        "load_error_count": len(clean_errors),
+        "load_errors": clean_errors,
+    }
+
+
+async def _inspect_rsi_section(ctx: ToolContext, now_utc: datetime) -> dict[str, Any]:
+    raw_rsi_cfg = ctx.global_config.get("rsi", {}) if isinstance(ctx.global_config, Mapping) else {}
+    if not isinstance(raw_rsi_cfg, Mapping):
+        raw_rsi_cfg = {}
+    orch = getattr(ctx, "rsi_orchestrator", None)
+    deployer = getattr(ctx, "rsi_deployer", None)
+    orch_cfg = getattr(orch, "config", None) if orch is not None else None
+
+    fallback_cfg = RSIConfig.from_mapping(raw_rsi_cfg)
+    enabled = bool(getattr(orch_cfg, "enabled", fallback_cfg.enabled))
+    auto_diagnose_offpeak = bool(
+        getattr(orch_cfg, "auto_diagnose_offpeak", fallback_cfg.auto_diagnose_offpeak)
+    )
+    max_rsi_runs = int(getattr(orch_cfg, "max_rsi_runs_per_day", fallback_cfg.max_rsi_runs_per_day))
+    caps = {
+        "max_rsi_runs_per_day": max_rsi_runs,
+        "max_auto_rsi_runs_per_day": int(
+            getattr(orch_cfg, "max_auto_rsi_runs_per_day", fallback_cfg.max_auto_rsi_runs_per_day)
+        ),
+        "max_user_rsi_runs_per_day": int(
+            getattr(orch_cfg, "max_user_rsi_runs_per_day", fallback_cfg.max_user_rsi_runs_per_day)
+        ),
+        "max_diagnosis_attempts_per_day": int(
+            getattr(orch_cfg, "max_diagnosis_attempts_per_day", fallback_cfg.max_diagnosis_attempts_per_day)
+        ),
+        "max_daily_rsi_tokens": int(
+            getattr(orch_cfg, "max_daily_rsi_tokens", fallback_cfg.max_daily_rsi_tokens)
+        ),
+        "max_daily_rsi_cost_usd": float(
+            getattr(orch_cfg, "max_daily_rsi_cost_usd", fallback_cfg.max_daily_rsi_cost_usd)
+        ),
+        "cooldown_minutes": int(getattr(orch_cfg, "cooldown_minutes", fallback_cfg.cooldown_minutes)),
+        "unlimited": bool(max_rsi_runs < 0),
+    }
+    is_busy = bool(orch.is_busy()) if orch is not None and callable(getattr(orch, "is_busy", None)) else False
+    active_run_id = getattr(orch, "_active_run_id", None) if is_busy else None
+    active_stage = getattr(orch, "_active_stage", None) if is_busy else None
+
+    used_today = {"total": 0, "self_diagnosis": 0, "user_request": 0}
+    recent_runs: list[dict[str, Any]] = []
+    if ctx.memory is not None and hasattr(ctx.memory, "count_rsi_runs_today"):
+        used_today = {
+            "total": int(await asyncio.to_thread(ctx.memory.count_rsi_runs_today, now_utc=now_utc)),
+            "self_diagnosis": int(
+                await asyncio.to_thread(ctx.memory.count_rsi_runs_today, trigger_source="self_diagnosis", now_utc=now_utc)
+            ),
+            "user_request": int(
+                await asyncio.to_thread(ctx.memory.count_rsi_runs_today, trigger_source="user_request", now_utc=now_utc)
+            ),
+        }
+    if ctx.memory is not None and hasattr(ctx.memory, "list_rsi_runs"):
+        rows = await asyncio.to_thread(ctx.memory.list_rsi_runs, limit=5)
+        recent_runs = [
+            {
+                "id": int(r["id"]),
+                "slug": _clean_text(r.get("slug", ""), max_len=64),
+                "status": str(r.get("status", "")),
+                "trigger_source": str(r.get("trigger_source", "")),
+            }
+            for r in rows
+        ]
+    return {
+        "enabled": enabled,
+        "auto_diagnose_offpeak": auto_diagnose_offpeak,
+        "orchestrator_available": orch is not None,
+        "deployer_available": deployer is not None,
+        "is_busy": is_busy,
+        "active_run_id": active_run_id,
+        "active_stage": active_stage,
+        "caps": caps,
+        "used_today": used_today,
+        "recent_runs": recent_runs,
     }
 
 
@@ -661,10 +799,24 @@ async def _handle_self_inspect(
         if ctx.memory is not None and hasattr(ctx.memory, "get_companion_stats"):
             stats_obj = await asyncio.to_thread(ctx.memory.get_companion_stats)
             familiarity_tier = str(getattr(stats_obj, "familiarity_tier", "unknown"))
+        auto_grounded = (
+            bool(state.is_auto_grounded())
+            if state is not None and callable(getattr(state, "is_auto_grounded", None))
+            else (bool(getattr(state, "auto_grounded", False)) if state is not None else False)
+        )
         payload["state"] = {
             "privacy_mode": privacy_mode,
             "snark_locked": snark_locked,
+            "snark_lock_reason": _clean_text(getattr(state, "snark_lock_reason", "") or "", max_len=80)
+            if state is not None
+            else "",
+            "frustration_active": bool(getattr(state, "frustration_active", False)) if state is not None else False,
+            "auto_grounded": auto_grounded,
+            "session_tainted": bool(getattr(ctx, "session_tainted", False)),
             "allow_assistant_peek": allow_peek,
+            "fullscreen_active": bool(getattr(state, "fullscreen_active", False)) if state is not None else False,
+            "mood": str(getattr(state, "mood", "chill") or "chill") if state is not None else "chill",
+            "active_props": sorted(str(p) for p in (getattr(state, "active_props", ()) or ())) if state is not None else [],
             "active_contract": contract_info,
             "work_assessment": work_info,
             "familiarity_tier": familiarity_tier,
@@ -694,11 +846,31 @@ async def _handle_self_inspect(
             job_counts = await asyncio.to_thread(ctx.memory.count_jobs_by_status)
         else:
             job_counts = {"queued": 0, "running": 0, "completed": 0, "failed": 0, "cancelled": 0}
+        eligible_names = (
+            sorted(
+                sp.name
+                for sp in eff_registry.list_specs(include_blocked=False)
+                if eff_registry.is_worker_eligible(sp)
+            )
+            if eff_registry is not None
+            else []
+        )
+        worker_stats = (
+            dict(getattr(ctx.worker, "stats", {}) or {})
+            if ctx.worker is not None and isinstance(getattr(ctx.worker, "stats", None), Mapping)
+            else {}
+        )
         payload["worker"] = {
             "enabled": worker_enabled,
             "is_offpeak": offpeak,
             "next_offpeak_utc": next_off,
+            "max_worker_jobs_per_day": max(
+                0, int(getattr(worker_cfg, "max_worker_jobs_per_day", raw_worker_cfg.get("max_worker_jobs_per_day", 10)))
+            ),
+            "eligible_tool_count": len(eligible_names),
+            "eligible_tool_names": eligible_names,
             "jobs": job_counts,
+            "stats": worker_stats,
         }
 
     if want_all or section == "budgets":
@@ -739,6 +911,12 @@ async def _handle_self_inspect(
             "chat_safety_fuse": fuse_info,
             "active_memories": active_mem_count,
         }
+
+    if want_all or section == "plugins":
+        payload["plugins"] = _inspect_plugins_section(ctx)
+
+    if want_all or section == "rsi":
+        payload["rsi"] = await _inspect_rsi_section(ctx, now_utc)
 
     return ToolResult(
         ok=True,
@@ -828,6 +1006,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
             mutating=False,
             worker_allowed=False,
             source="builtin",
+            untrusted_output=True,
         )
     )
     registry.register(
@@ -845,7 +1024,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
                     "importance": {"type": ["integer", "null"], "description": "1..10 importance."},
                 },
             },
-            tier=ToolTier.READ_ONLY,
+            tier=ToolTier.SAFE_WRITE,
             handler=_handle_memory_add,
             mutating=True,
             worker_allowed=False,
@@ -862,7 +1041,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
                     "id": {"type": "integer", "description": "Numeric memory ID to soft-delete."},
                 },
             },
-            tier=ToolTier.READ_ONLY,
+            tier=ToolTier.SAFE_WRITE,
             handler=_handle_memory_forget,
             mutating=True,
             worker_allowed=False,
@@ -881,7 +1060,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
                     "importance": {"type": ["integer", "null"], "description": "Optional updated importance (1..10)."},
                 },
             },
-            tier=ToolTier.READ_ONLY,
+            tier=ToolTier.SAFE_WRITE,
             handler=_handle_memory_supersede,
             mutating=True,
             worker_allowed=False,
@@ -898,7 +1077,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
                     "id": {"type": "integer", "description": "Deleted memory ID to restore."},
                 },
             },
-            tier=ToolTier.READ_ONLY,
+            tier=ToolTier.SAFE_WRITE,
             handler=_handle_memory_restore,
             mutating=True,
             worker_allowed=False,
@@ -941,7 +1120,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
                     },
                 },
             },
-            tier=ToolTier.READ_ONLY,
+            tier=ToolTier.SAFE_WRITE,
             handler=_handle_contract_manage,
             mutating=True,
             worker_allowed=False,

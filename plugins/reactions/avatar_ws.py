@@ -5,7 +5,8 @@ from collections import deque
 import logging
 import os
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from datetime import datetime
 from typing import Any, Callable
 
 from websockets.asyncio.server import Server, ServerConnection, serve
@@ -14,21 +15,31 @@ from websockets.exceptions import ConnectionClosed
 from core.bus import Event, Priority
 from core.loader import PluginContext, reaction
 from ui.protocol import (
+    VALID_SPATIAL_MODES,
     decode_message,
     encode_message,
+    is_valid_activity_kind,
     is_valid_pose,
     is_valid_prop,
+    is_valid_spatial_mode,
+    msg_activity_status,
     msg_chat_cleared,
     msg_chat_history,
     msg_chat_message,
     msg_chat_status,
     msg_clear_bubble,
+    msg_get_perf_stats,
+    msg_perf_stats,
+    msg_set_ambient_env,
+    msg_set_inner_state,
     msg_set_pose,
     msg_set_props,
+    msg_set_spatial_mode,
     msg_set_visibility,
     msg_show_bubble,
     msg_shutdown,
     msg_sync,
+    msg_window_geometry,
     normalize_props,
 )
 
@@ -44,6 +55,8 @@ class AvatarWsReaction:
         self._server: Server | None = None
         self._clients: set[ServerConnection] = set()
         self._chat_clients: set[ServerConnection] = set()
+        self._overlay_clients: set[ServerConnection] = set()
+        self._diag_clients: set[ServerConnection] = set()
         self._chat_history: deque[dict[str, Any]] = deque(maxlen=200)
         self._chat_order_lock: asyncio.Lock | None = None
         self._unsubscribers: list[Callable[[], None]] = []
@@ -56,6 +69,34 @@ class AvatarWsReaction:
         self._transition_ms: int = 220
         self._default_bubble_duration_ms: int = 5500
         self._suppress_shutdown_broadcast: bool = False
+
+        # v2 cached protocol state
+        self._spatial_mode: str = "taskbar_dock"
+        self._ambient_env: dict[str, Any] = {
+            "tint_name": "daylight_neutral",
+            "tint_hex": "#000000",
+            "tint_alpha": 0.0,
+            "lamp_mode": "off",
+            "posture_hint": "normal",
+            "cadence_bpm": 0,
+            "tinkering_active": False,
+        }
+        self._activity_status: dict[str, str] = {
+            "kind": "idle",
+            "label": "Idle",
+            "detail": "",
+        }
+        self._familiarity: dict[str, Any] = {
+            "tier": "new",
+            "v2_tier": "new",
+            "qualified_days": 0,
+            "days_active": 0,
+            "unlocked_props": ["coffee", "notebook", "zzz"],
+        }
+        self._pending_perf_requests: dict[str, asyncio.Future[tuple[int, int, int]]] = {}
+        self._perf_tasks: set[asyncio.Task[None]] = set()
+        self._perf_seq: int = 0
+        self._last_inner_state_key: tuple[tuple[tuple[str, float], ...], tuple[tuple[str, Any], ...]] | None = None
 
     def suppress_shutdown_broadcast(self, suppress: bool = True) -> None:
         """Skip broadcasting msg_shutdown() during zero-blink upgrade restarts."""
@@ -84,6 +125,13 @@ class AvatarWsReaction:
         self._transition_ms = int(overlay_cfg.get("transition_ms", 220))
         self._default_bubble_duration_ms = int(overlay_cfg.get("bubble_duration_ms", 5500))
 
+        cfg_spatial_mode = str(overlay_cfg.get("spatial_mode", "taskbar_dock") or "taskbar_dock").strip()
+        if state is not None and hasattr(state, "get_fact"):
+            fact_mode = state.get_fact("avatar.spatial_mode")
+            if isinstance(fact_mode, str) and is_valid_spatial_mode(fact_mode):
+                cfg_spatial_mode = fact_mode
+        self._spatial_mode = cfg_spatial_mode if is_valid_spatial_mode(cfg_spatial_mode) else "taskbar_dock"
+
         mem_cfg = ctx.global_config.get("memory", {})
         max_chat_rows = max(1, int(mem_cfg.get("chat_history_max_rows", 200)))
         self._chat_history = deque(maxlen=max_chat_rows)
@@ -95,6 +143,11 @@ class AvatarWsReaction:
                     self._chat_history.extend(stored)
             except Exception:
                 logger.debug("Failed hydrating chat history from memory store", exc_info=True)
+        await self._refresh_familiarity()
+        if state is not None:
+            sv_payload = self._build_state_vector_payload(state)
+            if sv_payload is not None:
+                self._last_inner_state_key = self._inner_state_key(sv_payload)
 
         host = str(ctx.config.get("host", ws_cfg.get("host", "127.0.0.1")))
         port = int(ctx.config.get("port", ws_cfg.get("port", 8765)))
@@ -202,6 +255,48 @@ class AvatarWsReaction:
                 priority=Priority.HIGH,
                 name="avatar_ws.chat_status",
             ),
+            ctx.bus.subscribe(
+                "avatar.ambient.set",
+                self._on_ambient_set,
+                priority=Priority.NORMAL,
+                name="avatar_ws.ambient_set",
+            ),
+            ctx.bus.subscribe(
+                "sense.window.geometry",
+                self._on_window_geometry,
+                priority=Priority.NORMAL,
+                name="avatar_ws.window_geometry",
+            ),
+            ctx.bus.subscribe(
+                "avatar.activity.status",
+                self._on_activity_status,
+                priority=Priority.NORMAL,
+                name="avatar_ws.activity_status",
+            ),
+            ctx.bus.subscribe(
+                "avatar.spatial_mode.set",
+                self._on_spatial_mode_set,
+                priority=Priority.NORMAL,
+                name="avatar_ws.spatial_mode_set",
+            ),
+            ctx.bus.subscribe(
+                "state.auto_grounded.set",
+                self._on_auto_grounded_set,
+                priority=Priority.HIGH,
+                name="avatar_ws.auto_grounded_set",
+            ),
+            ctx.bus.subscribe(
+                "state.frustration.set",
+                self._on_frustration_set,
+                priority=Priority.HIGH,
+                name="avatar_ws.frustration_set",
+            ),
+            ctx.bus.subscribe(
+                "state.vector.updated",
+                self._on_state_vector_updated,
+                priority=Priority.NORMAL,
+                name="avatar_ws.state_vector_updated",
+            ),
         ]
         logger.info("Avatar WebSocket server listening on ws://%s:%d", host, self.bound_port)
 
@@ -209,6 +304,14 @@ class AvatarWsReaction:
         for unsub in self._unsubscribers:
             unsub()
         self._unsubscribers.clear()
+
+        for task in list(self._perf_tasks):
+            task.cancel()
+        self._perf_tasks.clear()
+        for fut in list(self._pending_perf_requests.values()):
+            if not fut.done():
+                fut.cancel()
+        self._pending_perf_requests.clear()
 
         if self._clients and not self._suppress_shutdown_broadcast:
             await self._broadcast(msg_shutdown())
@@ -220,20 +323,160 @@ class AvatarWsReaction:
 
         self._clients.clear()
         self._chat_clients.clear()
+        self._overlay_clients.clear()
+        self._diag_clients.clear()
+
+    @staticmethod
+    def _read_familiarity_sync(memory: Any) -> dict[str, Any]:
+        tier = "new"
+        days_active = 0
+        v2_tier = "new"
+        qualified_days = 0
+        unlocked_props = ["coffee", "notebook", "zzz"]
+        if hasattr(memory, "get_companion_stats"):
+            stats = memory.get_companion_stats()
+            tier = str(getattr(stats, "familiarity_tier", "new") or "new")
+            days_active = int(getattr(stats, "days_active", 0) or 0)
+        if hasattr(memory, "get_v2_engagement_summary"):
+            v2 = memory.get_v2_engagement_summary()
+            if isinstance(v2, Mapping):
+                v2_tier = str(v2.get("v2_tier", v2_tier) or v2_tier)
+                qualified_days = int(v2.get("qualified_days", 0) or 0)
+                raw_props = v2.get("unlocked_props")
+                if isinstance(raw_props, list):
+                    unlocked_props = [str(p) for p in raw_props]
+        return {
+            "tier": tier,
+            "v2_tier": v2_tier,
+            "qualified_days": qualified_days,
+            "days_active": days_active,
+            "unlocked_props": unlocked_props,
+        }
+
+    async def _refresh_familiarity(self) -> None:
+        if self._ctx is None or self._ctx.memory is None:
+            return
+        try:
+            fam = await asyncio.to_thread(self._read_familiarity_sync, self._ctx.memory)
+            self._familiarity = fam
+        except Exception:
+            logger.debug("Failed hydrating familiarity summary", exc_info=True)
+
+    def _build_familiarity_payload(self, state: Any = None) -> dict[str, Any]:
+        fam = dict(self._familiarity)
+        fam["unlocked_props"] = list(fam.get("unlocked_props", []))
+        if state is not None and hasattr(state, "get_fact"):
+            fact_v2 = state.get_fact("familiarity.v2_tier")
+            if isinstance(fact_v2, str) and fact_v2.strip():
+                fam["v2_tier"] = fact_v2.strip()
+        return fam
+
+    def _build_state_vector_payload(self, state: Any) -> dict[str, Any] | None:
+        sv = getattr(state, "state_vector", None)
+        if sv is None:
+            return None
+        late_night = False
+        if hasattr(state, "has_fact") and state.has_fact("late_night.pose_applied"):
+            late_night = True
+        elif self._ambient_env.get("tint_name") == "amber_late_night":
+            late_night = True
+        else:
+            dt_fn = getattr(sv, "_now_dt_provider", None)
+            hour = dt_fn().hour if callable(dt_fn) else datetime.now().hour
+            late_night = 1 <= hour < 5
+
+        auto_grounded = (
+            bool(state.is_auto_grounded())
+            if hasattr(state, "is_auto_grounded")
+            else bool(getattr(state, "auto_grounded", False))
+        )
+        battery_low = bool(state.has_fact("power.battery_low")) if hasattr(state, "has_fact") else False
+        active_contract = getattr(state, "active_contract", None) is not None
+        tier = str(self._build_familiarity_payload(state).get("v2_tier", "new"))
+        if hasattr(sv, "evaluate"):
+            try:
+                sv.evaluate(
+                    late_night=late_night,
+                    battery_low=battery_low,
+                    active_contract=active_contract,
+                    familiarity_tier=tier,
+                )
+            except TypeError:
+                sv.evaluate()
+        axes = {str(k): float(v) for k, v in dict(getattr(sv, "axes", {})).items()}
+        if hasattr(sv, "derived"):
+            derived = dict(
+                sv.derived(
+                    snark_locked=bool(getattr(state, "snark_locked", False)),
+                    frustration_active=bool(getattr(state, "frustration_active", False)),
+                    auto_grounded=auto_grounded,
+                    late_night=late_night,
+                )
+            )
+        else:
+            derived = {}
+        return {
+            "version": 2,
+            "axes": axes,
+            "derived": derived,
+        }
+
+    @staticmethod
+    def _inner_state_key(
+        sv_payload: Mapping[str, Any],
+    ) -> tuple[tuple[tuple[str, float], ...], tuple[tuple[str, Any], ...]]:
+        axes = tuple(sorted((str(k), round(float(v), 6)) for k, v in sv_payload.get("axes", {}).items()))
+        derived = tuple(sorted((str(k), v) for k, v in sv_payload.get("derived", {}).items()))
+        return (axes, derived)
+
+    async def _maybe_broadcast_inner_state(self, *, force: bool = False) -> None:
+        if self._ctx is None or self._ctx.state is None:
+            return
+        sv_payload = self._build_state_vector_payload(self._ctx.state)
+        if sv_payload is None:
+            return
+        key = self._inner_state_key(sv_payload)
+        if not force and key == self._last_inner_state_key:
+            return
+        self._last_inner_state_key = key
+        await self._broadcast(
+            msg_set_inner_state(
+                axes=sv_payload["axes"],
+                derived=sv_payload["derived"],
+            )
+        )
 
     def _state_sync_kwargs(self) -> dict[str, Any]:
         state = self._ctx.state if self._ctx is not None else None
         props = normalize_props(self._props)
-        if state is None:
-            return {"props": props}
-        contract = state.active_contract.to_dict() if state.active_contract is not None else None
-        return {
-            "snark_locked": bool(state.snark_locked),
-            "active_contract": contract,
-            "privacy_mode": bool(getattr(state, "privacy_mode", False)),
-            "allow_assistant_peek": bool(getattr(state, "allow_assistant_peek", True)),
+        base: dict[str, Any] = {
             "props": props,
+            "spatial_mode": self._spatial_mode,
+            "ambient_env": dict(self._ambient_env),
+            "familiarity": self._build_familiarity_payload(state),
+            "activity_status": dict(self._activity_status),
         }
+        if state is None:
+            return base
+        contract = state.active_contract.to_dict() if state.active_contract is not None else None
+        auto_grounded = (
+            bool(state.is_auto_grounded())
+            if hasattr(state, "is_auto_grounded")
+            else bool(getattr(state, "auto_grounded", False))
+        )
+        base.update(
+            {
+                "snark_locked": bool(state.snark_locked),
+                "active_contract": contract,
+                "privacy_mode": bool(getattr(state, "privacy_mode", False)),
+                "allow_assistant_peek": bool(getattr(state, "allow_assistant_peek", True)),
+                "auto_grounded": auto_grounded,
+            }
+        )
+        sv_payload = self._build_state_vector_payload(state)
+        if sv_payload is not None:
+            base["state_vector"] = sv_payload
+        return base
 
     async def _handle_client(self, ws: ServerConnection) -> None:
         self._clients.add(ws)
@@ -257,6 +500,8 @@ class AvatarWsReaction:
         finally:
             self._clients.discard(ws)
             self._chat_clients.discard(ws)
+            self._overlay_clients.discard(ws)
+            self._diag_clients.discard(ws)
 
     async def _dispatch_client_msg(self, msg: dict[str, Any], *, ws: ServerConnection | None = None) -> None:
         if self._ctx is None:
@@ -264,8 +509,15 @@ class AvatarWsReaction:
         msg_type = msg.get("type")
         if msg_type == "hello":
             client_kind = str(msg.get("client", "overlay")).strip().lower()
-            if client_kind == "chat" and ws is not None:
-                self._chat_clients.add(ws)
+            if ws is not None:
+                if client_kind == "chat":
+                    self._chat_clients.add(ws)
+                    self._overlay_clients.discard(ws)
+                elif client_kind in ("diagnostic", "diag", "verifier"):
+                    self._diag_clients.add(ws)
+                    self._overlay_clients.discard(ws)
+                else:
+                    self._overlay_clients.add(ws)
             logger.info("Client connected (kind=%s, pid=%s, pose=%s)", client_kind, msg.get("pid"), msg.get("pose"))
         elif msg_type == "chat_history_request":
             if ws is not None:
@@ -371,6 +623,141 @@ class AvatarWsReaction:
                     priority=Priority.NORMAL,
                 )
             )
+        elif msg_type == "avatar_patted":
+            pat_count = max(1, int(msg.get("pat_count", 1) or 1))
+            duration_s = max(0.0, float(msg.get("duration_s", 0.0) or 0.0))
+            state = self._ctx.state
+            if state is not None and getattr(state, "state_vector", None) is not None:
+                sv = state.state_vector
+                if hasattr(sv, "apply_event"):
+                    sv.apply_event("avatar.patted", {"pat_count": pat_count, "duration_s": duration_s})
+            await self._ctx.bus.publish(
+                Event(
+                    topic="sense.avatar.patted",
+                    payload={"pat_count": pat_count, "duration_s": duration_s},
+                    source="avatar_ws",
+                    priority=Priority.NORMAL,
+                )
+            )
+            await self._maybe_broadcast_inner_state()
+        elif msg_type == "avatar_spatial_event":
+            ev_name = str(msg.get("event", "") or "").strip()
+            x = int(msg.get("x", 0) or 0)
+            y = int(msg.get("y", 0) or 0)
+            edge = str(msg.get("edge", "") or "")
+            raw_mode = msg.get("spatial_mode")
+            if isinstance(raw_mode, str) and is_valid_spatial_mode(raw_mode.strip()):
+                self._spatial_mode = raw_mode.strip()
+            await self._ctx.bus.publish(
+                Event(
+                    topic="sense.avatar.spatial",
+                    payload={"event": ev_name, "x": x, "y": y, "edge": edge},
+                    source="avatar_ws",
+                    priority=Priority.NORMAL,
+                )
+            )
+        elif msg_type == "set_spatial_mode":
+            mode = str(msg.get("mode", "") or "").strip()
+            if is_valid_spatial_mode(mode):
+                await self._ctx.bus.publish(
+                    Event(
+                        topic="avatar.spatial_mode.set",
+                        payload={"mode": mode, "reason": str(msg.get("reason", "user") or "user")},
+                        source="avatar_ws",
+                        priority=Priority.NORMAL,
+                    )
+                )
+        elif msg_type == "get_perf_stats":
+            if ws is not None:
+                self._diag_clients.add(ws)
+                self._overlay_clients.discard(ws)
+                caller_req_id = msg.get("request_id")
+                caller_req_str = str(caller_req_id) if caller_req_id is not None else None
+                targets = [
+                    c
+                    for c in self._overlay_clients
+                    if c in self._clients and c is not ws and c not in self._chat_clients and c not in self._diag_clients
+                ]
+                if not targets:
+                    targets = [
+                        c
+                        for c in self._clients
+                        if c is not ws and c not in self._chat_clients and c not in self._diag_clients
+                    ]
+                if not targets:
+                    try:
+                        await ws.send(
+                            encode_message(
+                                msg_perf_stats(
+                                    paint_count=0,
+                                    active_timers=0,
+                                    anim_fps=0,
+                                    request_id=caller_req_str,
+                                )
+                            )
+                        )
+                    except Exception:
+                        self._clients.discard(ws)
+                        self._diag_clients.discard(ws)
+                else:
+                    self._perf_seq += 1
+                    internal_req_id = f"perf-{self._perf_seq}"
+                    fut: asyncio.Future[tuple[int, int, int]] = asyncio.get_running_loop().create_future()
+                    self._pending_perf_requests[internal_req_id] = fut
+                    forward_encoded = encode_message(msg_get_perf_stats(request_id=internal_req_id))
+                    sent_any = False
+                    for target in targets:
+                        try:
+                            await target.send(forward_encoded)
+                            sent_any = True
+                            break
+                        except Exception:
+                            self._clients.discard(target)
+                            self._overlay_clients.discard(target)
+                    if not sent_any:
+                        self._pending_perf_requests.pop(internal_req_id, None)
+                        if not fut.done():
+                            fut.cancel()
+                        try:
+                            await ws.send(
+                                encode_message(
+                                    msg_perf_stats(
+                                        paint_count=0,
+                                        active_timers=0,
+                                        anim_fps=0,
+                                        request_id=caller_req_str,
+                                    )
+                                )
+                            )
+                        except Exception:
+                            self._clients.discard(ws)
+                            self._diag_clients.discard(ws)
+                    else:
+                        task = asyncio.create_task(
+                            self._relay_perf_stats_response(
+                                ws=ws,
+                                internal_req_id=internal_req_id,
+                                caller_req_id=caller_req_str,
+                                fut=fut,
+                            )
+                        )
+                        self._perf_tasks.add(task)
+                        task.add_done_callback(self._perf_tasks.discard)
+        elif msg_type == "perf_stats":
+            paint_count = max(0, int(msg.get("paint_count", 0) or 0))
+            active_timers = max(0, int(msg.get("active_timers", 0) or 0))
+            anim_fps = max(0, int(msg.get("anim_fps", 0) or 0))
+            req_id = msg.get("request_id")
+            fut: asyncio.Future[tuple[int, int, int]] | None = None
+            if req_id is not None:
+                fut = self._pending_perf_requests.get(str(req_id))
+            if fut is None:
+                for cand in self._pending_perf_requests.values():
+                    if not cand.done():
+                        fut = cand
+                        break
+            if fut is not None and not fut.done():
+                fut.set_result((paint_count, active_timers, anim_fps))
         elif msg_type == "request_pose":
             pose = str(msg.get("pose", ""))
             if is_valid_pose(pose):
@@ -537,6 +924,38 @@ class AvatarWsReaction:
                 )
             )
 
+    async def _relay_perf_stats_response(
+        self,
+        *,
+        ws: ServerConnection,
+        internal_req_id: str,
+        caller_req_id: str | None,
+        fut: asyncio.Future[tuple[int, int, int]],
+    ) -> None:
+        try:
+            paint_count, active_timers, anim_fps = await asyncio.wait_for(fut, timeout=1.0)
+        except asyncio.TimeoutError:
+            paint_count, active_timers, anim_fps = (0, 0, 0)
+        except asyncio.CancelledError:
+            return
+        finally:
+            self._pending_perf_requests.pop(internal_req_id, None)
+
+        try:
+            await ws.send(
+                encode_message(
+                    msg_perf_stats(
+                        paint_count=paint_count,
+                        active_timers=active_timers,
+                        anim_fps=anim_fps,
+                        request_id=caller_req_id,
+                    )
+                )
+            )
+        except Exception:
+            self._clients.discard(ws)
+            self._diag_clients.discard(ws)
+
     async def _broadcast(self, payload: dict[str, Any]) -> None:
         if not self._clients:
             return
@@ -550,6 +969,8 @@ class AvatarWsReaction:
             if isinstance(res, Exception):
                 self._clients.discard(client)
                 self._chat_clients.discard(client)
+                self._overlay_clients.discard(client)
+                self._diag_clients.discard(client)
 
     async def _broadcast_chat(self, payload: dict[str, Any]) -> None:
         if not self._chat_clients:
@@ -564,6 +985,8 @@ class AvatarWsReaction:
             if isinstance(res, Exception):
                 self._chat_clients.discard(client)
                 self._clients.discard(client)
+                self._overlay_clients.discard(client)
+                self._diag_clients.discard(client)
 
     async def _record_and_broadcast_chat_message(
         self,
@@ -772,7 +1195,8 @@ class AvatarWsReaction:
         await self._broadcast(msg_clear_bubble(reason=str(event.payload.get("reason", ""))))
 
     async def _on_state_sync(self, event: Event) -> None:
-        del event
+        if event.topic == "state.contract.cleared":
+            await self._refresh_familiarity()
         await self._broadcast(
             msg_sync(
                 pose=self._pose,
@@ -782,3 +1206,102 @@ class AvatarWsReaction:
                 **self._state_sync_kwargs(),
             )
         )
+
+    async def _on_ambient_set(self, event: Event) -> None:
+        p = event.payload
+        next_env = {
+            "tint_name": str(p.get("tint_name", self._ambient_env["tint_name"])),
+            "tint_hex": str(p.get("tint_hex", self._ambient_env["tint_hex"])),
+            "tint_alpha": float(p.get("tint_alpha", self._ambient_env["tint_alpha"])),
+            "lamp_mode": str(p.get("lamp_mode", self._ambient_env["lamp_mode"])),
+            "posture_hint": str(p.get("posture_hint", self._ambient_env["posture_hint"])),
+            "cadence_bpm": int(p.get("cadence_bpm", self._ambient_env["cadence_bpm"])),
+            "tinkering_active": bool(p.get("tinkering_active", self._ambient_env["tinkering_active"])),
+        }
+        self._ambient_env = next_env
+        await self._broadcast(
+            msg_set_ambient_env(
+                tint_name=next_env["tint_name"],
+                tint_hex=next_env["tint_hex"],
+                tint_alpha=next_env["tint_alpha"],
+                lamp_mode=next_env["lamp_mode"],
+                posture_hint=next_env["posture_hint"],
+                cadence_bpm=next_env["cadence_bpm"],
+                tinkering_active=next_env["tinkering_active"],
+            )
+        )
+        await self._maybe_broadcast_inner_state()
+
+    async def _on_window_geometry(self, event: Event) -> None:
+        p = event.payload
+        raw_rect = p.get("rect_phys", (0, 0, 0, 0))
+        raw_mon = p.get("mon_rc_phys", (0, 0, 0, 0))
+        rect_phys = [int(v) for v in raw_rect] if isinstance(raw_rect, (list, tuple)) and len(raw_rect) == 4 else [0, 0, 0, 0]
+        mon_rc_phys = [int(v) for v in raw_mon] if isinstance(raw_mon, (list, tuple)) and len(raw_mon) == 4 else [0, 0, 0, 0]
+        await self._broadcast(
+            msg_window_geometry(
+                hwnd=int(p.get("hwnd", 0) or 0),
+                rect_phys=rect_phys,
+                mon_rc_phys=mon_rc_phys,
+                is_maximized=bool(p.get("is_maximized", False)),
+                is_shell=bool(p.get("is_shell", False)),
+            )
+        )
+
+    async def _on_activity_status(self, event: Event) -> None:
+        p = event.payload
+        kind = str(p.get("kind", "idle") or "idle").strip()
+        if not is_valid_activity_kind(kind):
+            logger.warning("Ignoring invalid activity_status kind %r", kind)
+            return
+        label = str(p.get("label", "") or "")
+        detail = str(p.get("detail", "") or "")
+        self._activity_status = {"kind": kind, "label": label, "detail": detail}
+        if self._chat_order_lock is None:
+            self._chat_order_lock = asyncio.Lock()
+        async with self._chat_order_lock:
+            await self._broadcast_chat(
+                msg_activity_status(kind=kind, label=label, detail=detail)
+            )
+
+    async def _on_spatial_mode_set(self, event: Event) -> None:
+        p = event.payload
+        mode = str(p.get("mode", "") or "").strip()
+        if not is_valid_spatial_mode(mode):
+            logger.warning("Ignoring invalid spatial_mode %r", mode)
+            return
+        reason = str(p.get("reason", "auto") or "auto")
+        self._spatial_mode = mode
+        if self._ctx is not None and self._ctx.state is not None and hasattr(self._ctx.state, "set_fact"):
+            self._ctx.state.set_fact("avatar.spatial_mode", mode)
+        await self._broadcast(msg_set_spatial_mode(mode=mode, reason=reason))
+
+    async def _on_auto_grounded_set(self, event: Event) -> None:
+        del event
+        await self._broadcast(
+            msg_sync(
+                pose=self._pose,
+                visible=self.visible,
+                suspend_render=not self.visible,
+                reason="auto_grounded_sync",
+                **self._state_sync_kwargs(),
+            )
+        )
+        await self._maybe_broadcast_inner_state(force=True)
+
+    async def _on_frustration_set(self, event: Event) -> None:
+        del event
+        await self._broadcast(
+            msg_sync(
+                pose=self._pose,
+                visible=self.visible,
+                suspend_render=not self.visible,
+                reason="frustration_sync",
+                **self._state_sync_kwargs(),
+            )
+        )
+        await self._maybe_broadcast_inner_state(force=True)
+
+    async def _on_state_vector_updated(self, event: Event) -> None:
+        del event
+        await self._maybe_broadcast_inner_state(force=True)

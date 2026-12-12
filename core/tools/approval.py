@@ -13,7 +13,10 @@ DEFAULT_APPROVAL_TTL_S: Final[float] = 90.0
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+", flags=re.IGNORECASE)
-_SECRET_KEY_RE = re.compile(r"\b(?:sk|rk|pk)-[A-Za-z0-9_\-]{8,}\b", flags=re.IGNORECASE)
+_SECRET_KEY_RE = re.compile(
+    r"\b(?:(?:sk|rk|pk)-[A-Za-z0-9_\-]{8,}|(?:ghp|gho|AIza)[A-Za-z0-9_\-]{8,})\b",
+    flags=re.IGNORECASE,
+)
 _LONG_B64_RE = re.compile(r"[A-Za-z0-9+/]{64,}={0,2}")
 _SENSITIVE_KEY_WORDS: Final[tuple[str, ...]] = ("secret", "token", "password", "key", "credential")
 

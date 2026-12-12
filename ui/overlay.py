@@ -35,9 +35,11 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
     QPixmapCache,
+    QRadialGradient,
 )
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
 
+import ui.protocol as _proto
 from ui.protocol import (
     CHAT_WINDOW_TITLE,
     OVERLAY_WINDOW_TITLE,
@@ -62,20 +64,36 @@ from ui.protocol import (
 from ui.ws_lite import LiteWebSocketClient, WsClosed
 
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+DEFAULT_MANIFEST_PATH = PROJECT_ROOT / "assets" / "kiri" / "manifest.json"
 DEFAULT_PREFS_PATH = PROJECT_ROOT / "data" / "overlay_prefs.json"
+
+PROP_SLOTS: dict[str, tuple[int, int, int, int]] = {
+    "coffee": (166, 162, 248, 248),
+    "notebook": (8, 168, 92, 248),
+    "zzz": (176, 6, 248, 70),
+    "headphones": (10, 14, 80, 92),
+    "rsi_wrench": (176, 92, 246, 160),
+}
+
+VALID_SPATIAL_MODES: tuple[str, ...] = (
+    "perched_window",
+    "edge_peek",
+    "taskbar_dock",
+    "free_pinned",
+)
 
 _DRAG_THRESHOLD_PX = 8
 _POKE_WINDOW_S = 4.0
 _POKE_THRESHOLD = 3
+_GRAVITY_DIP_S2 = 1800.0
+_CAPTION_EXCLUSION_DIP = 156.0
+_CURSOR_PROXIMITY_DIP = 260.0
+_CURSOR_STATIONARY_IDLE_S = 4.0
+_DESKTOP_IDLE_STOP_S = 20.0
+_PAT_COOLDOWN_S = 6.0
 
 
-def play_micro_sfx(
-    name: str,
-    *,
-    enabled: bool = True,
-    assets_dir: Path | None = None,
-) -> bool:
-    """Play a soft local .wav cue asynchronously via stdlib winsound (0 MB idle overhead)."""
+def play_micro_sfx(name: str, *, enabled: bool = True, assets_dir: Path | None = None) -> bool:
     if not enabled or sys.platform != "win32":
         return False
     wav_path = (assets_dir or ASSETS_DIR) / "sfx" / f"{name}.wav"
@@ -83,45 +101,17 @@ def play_micro_sfx(
         return False
     try:
         import winsound
-
-        flags = winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT
-        return bool(winsound.PlaySound(str(wav_path), flags))
+        return bool(winsound.PlaySound(str(wav_path), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT))
     except Exception:
         return False
 
 
-def classify_edge(
-    x: int,
-    y: int,
-    w: int,
-    h: int,
-    avail_rect: tuple[int, int, int, int],
-    *,
-    margin: int = 48,
-) -> str:
-    """Classify which screen edge/corner the avatar is resting near."""
+def classify_edge(x: int, y: int, w: int, h: int, avail_rect: tuple[int, int, int, int], *, margin: int = 48) -> str:
     vx, vy, vw, vh = avail_rect
-    left = x <= vx + margin
-    right = (x + w) >= (vx + vw - margin)
-    top = y <= vy + margin
-    bottom = (y + h) >= (vy + vh - margin)
-    if top and left:
-        return "top-left"
-    if top and right:
-        return "top-right"
-    if bottom and left:
-        return "bottom-left"
-    if bottom and right:
-        return "bottom-right"
-    if left:
-        return "left"
-    if right:
-        return "right"
-    if top:
-        return "top"
-    if bottom:
-        return "bottom"
-    return "center"
+    left, right, top, bottom = x <= vx + margin, (x + w) >= (vx + vw - margin), y <= vy + margin, (y + h) >= (vy + vh - margin)
+    v = "top" if top else ("bottom" if bottom else "")
+    hz = "left" if left else ("right" if right else "")
+    return f"{v}-{hz}" if (v and hz) else (hz or v or "center")
 
 
 def _load_overlay_prefs(path: Path) -> dict[str, Any]:
@@ -215,78 +205,142 @@ def parse_win32_hotkey(spec: str) -> tuple[int, int] | None:
 
 if sys.platform == "win32":
     _user32 = ctypes.WinDLL("user32", use_last_error=True)
-    _LONG_PTR = ctypes.c_ssize_t
-    _HWND = ctypes.c_void_p
-    _user32.GetWindowLongPtrW.argtypes = [_HWND, ctypes.c_int]
-    _user32.GetWindowLongPtrW.restype = _LONG_PTR
-    _user32.SetWindowLongPtrW.argtypes = [_HWND, ctypes.c_int, _LONG_PTR]
-    _user32.SetWindowLongPtrW.restype = _LONG_PTR
-    _user32.SetWindowPos.argtypes = [
-        _HWND,
-        _HWND,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_uint,
-    ]
-    _user32.SetWindowPos.restype = ctypes.c_int
-
-    _gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
-
-    class _BITMAPINFOHEADER(ctypes.Structure):
-        _fields_ = [
-            ("biSize", wt.DWORD),
-            ("biWidth", wt.LONG),
-            ("biHeight", wt.LONG),
-            ("biPlanes", wt.WORD),
-            ("biBitCount", wt.WORD),
-            ("biCompression", wt.DWORD),
-            ("biSizeImage", wt.DWORD),
-            ("biXPelsPerMeter", wt.LONG),
-            ("biYPelsPerMeter", wt.LONG),
-            ("biClrUsed", wt.DWORD),
-            ("biClrImportant", wt.DWORD),
-        ]
-
-    _gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
-    _gdi32.CreateCompatibleDC.restype = wt.HDC
-    _gdi32.CreateDIBSection.argtypes = [
-        wt.HDC,
-        ctypes.POINTER(_BITMAPINFOHEADER),
-        wt.UINT,
-        ctypes.POINTER(ctypes.c_void_p),
-        wt.HANDLE,
-        wt.DWORD,
-    ]
-    _gdi32.CreateDIBSection.restype = wt.HBITMAP
-    _gdi32.CreateFontW.argtypes = [ctypes.c_int] * 5 + [wt.DWORD] * 8 + [wt.LPCWSTR]
-    _gdi32.CreateFontW.restype = wt.HFONT
-    _gdi32.SelectObject.argtypes = [wt.HDC, wt.HGDIOBJ]
-    _gdi32.SelectObject.restype = wt.HGDIOBJ
-    _gdi32.DeleteObject.argtypes = [wt.HGDIOBJ]
-    _gdi32.DeleteObject.restype = wt.BOOL
-    _gdi32.DeleteDC.argtypes = [wt.HDC]
-    _gdi32.DeleteDC.restype = wt.BOOL
-    _gdi32.SetBkMode.argtypes = [wt.HDC, ctypes.c_int]
-    _gdi32.SetBkMode.restype = ctypes.c_int
-    _gdi32.SetTextColor.argtypes = [wt.HDC, wt.COLORREF]
-    _gdi32.SetTextColor.restype = wt.COLORREF
-    _user32.DrawTextW.argtypes = [wt.HDC, wt.LPCWSTR, ctypes.c_int, ctypes.POINTER(wt.RECT), wt.UINT]
-    _user32.DrawTextW.restype = ctypes.c_int
-    _user32.RegisterHotKey.argtypes = [_HWND, ctypes.c_int, wt.UINT, wt.UINT]
-    _user32.RegisterHotKey.restype = wt.BOOL
-    _user32.UnregisterHotKey.argtypes = [_HWND, ctypes.c_int]
-    _user32.UnregisterHotKey.restype = wt.BOOL
-    _user32.FindWindowW.argtypes = [wt.LPCWSTR, wt.LPCWSTR]
-    _user32.FindWindowW.restype = _HWND
-    _user32.ShowWindow.argtypes = [_HWND, ctypes.c_int]
-    _user32.ShowWindow.restype = wt.BOOL
-    _user32.SetForegroundWindow.argtypes = [_HWND]
-    _user32.SetForegroundWindow.restype = wt.BOOL
+    _LONG_PTR, _HWND = ctypes.c_ssize_t, ctypes.c_void_p
+    for fn, args, res in (
+        ("GetWindowLongPtrW", [_HWND, ctypes.c_int], _LONG_PTR),
+        ("SetWindowLongPtrW", [_HWND, ctypes.c_int, _LONG_PTR], _LONG_PTR),
+        ("SetWindowPos", [_HWND, _HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint], ctypes.c_int),
+        ("RegisterHotKey", [_HWND, ctypes.c_int, wt.UINT, wt.UINT], wt.BOOL),
+        ("UnregisterHotKey", [_HWND, ctypes.c_int], wt.BOOL),
+        ("FindWindowW", [wt.LPCWSTR, wt.LPCWSTR], _HWND),
+        ("ShowWindow", [_HWND, ctypes.c_int], wt.BOOL),
+        ("SetForegroundWindow", [_HWND], wt.BOOL),
+    ):
+        f = getattr(_user32, fn)
+        f.argtypes, f.restype = args, res
 else:  # pragma: no cover
     _user32 = None
-    _gdi32 = None
+
+_gdi32_cache: Any = None
+_k32_cache: Any = None
+_ws_trim_fn: Any = None
+
+
+def _trim_process_working_set() -> None:
+    """Ask Windows to shed cold startup/compiler pages from the working set on idle."""
+    global _ws_trim_fn
+    if sys.platform != "win32":
+        return
+    try:
+        if _ws_trim_fn is None:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GetCurrentProcess.argtypes, k32.GetCurrentProcess.restype = [], ctypes.c_void_p
+            k32.SetProcessWorkingSetSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+            k32.SetProcessWorkingSetSize.restype = wt.BOOL
+            _ws_trim_fn = k32
+        _ws_trim_fn.SetProcessWorkingSetSize(_ws_trim_fn.GetCurrentProcess(), ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+    except Exception:
+        pass
+
+
+def get_desktop_idle_seconds() -> float:
+    global _k32_cache
+    if sys.platform != "win32" or _user32 is None:
+        return 0.0
+    try:
+        if _k32_cache is None:
+            class _LASTINPUTINFO(ctypes.Structure):
+                _fields_ = [("cbSize", wt.UINT), ("dwTime", wt.DWORD)]
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GetTickCount.argtypes, k32.GetTickCount.restype = [], wt.DWORD
+            _user32.GetLastInputInfo.argtypes, _user32.GetLastInputInfo.restype = [ctypes.POINTER(_LASTINPUTINFO)], wt.BOOL
+            _k32_cache = (k32, _LASTINPUTINFO)
+        k32, lii_cls = _k32_cache
+        lii = lii_cls(cbSize=ctypes.sizeof(lii_cls))
+        if not _user32.GetLastInputInfo(ctypes.byref(lii)):
+            return 0.0
+        return ((int(k32.GetTickCount()) - int(lii.dwTime)) & 0xFFFFFFFF) / 1000.0
+    except Exception:
+        return 0.0
+
+
+def phys_rect_to_dip(rect_phys: Any, mon_rc_phys: Any, screen_geo_dip: tuple[int, int, int, int], dpr: float) -> tuple[float, float, float, float]:
+    scale = max(0.5, float(dpr))
+    sx, sy, _sw, _sh = screen_geo_dip
+    px0, py0, px1, py1 = (int(rect_phys[0]), int(rect_phys[1]), int(rect_phys[2]), int(rect_phys[3]))
+    mx0, my0 = int(mon_rc_phys[0]), int(mon_rc_phys[1])
+    return (sx + (px0 - mx0) / scale, sy + (py0 - my0) / scale, max(0.0, (px1 - px0) / scale), max(0.0, (py1 - py0) / scale))
+
+
+def compute_spatial_target(
+    requested_mode: str, *, avatar_size: tuple[int, int], avail_rect: tuple[int, int, int, int],
+    win_rect_dip: tuple[float, float, float, float] | None = None, is_maximized: bool = False,
+    is_shell: bool = False, custom_offset: tuple[int, int] | None = None, margin_right: int = 16,
+    margin_bottom: int = 0, hovered: bool = False, idle_s: float = 0.0, auto_perch: bool = True,
+) -> tuple[str, int, int, float]:
+    aw, ah = max(1, int(avatar_size[0])), max(1, int(avatar_size[1]))
+    vx, vy, vw, vh = avail_rect
+    max_x, max_y = max(vx, vx + vw - aw), max(vy, vy + vh - ah)
+    if requested_mode == "free_pinned" and custom_offset is not None:
+        return ("free_pinned", max(vx, min(vx + int(custom_offset[0]), max_x)), max(vy, min(vy + int(custom_offset[1]), max_y)), 0.0)
+    mode = requested_mode if requested_mode in VALID_SPATIAL_MODES else "auto"
+    if mode == "auto":
+        if idle_s >= 30.0 or is_shell or win_rect_dip is None or not auto_perch:
+            mode = "taskbar_dock"
+        elif is_maximized or (win_rect_dip[2] >= vw * 0.90 and win_rect_dip[3] >= vh * 0.90):
+            mode = "edge_peek"
+        elif win_rect_dip[2] >= 240.0 and (win_rect_dip[1] - vy) >= 96.0:
+            mode = "perched_window"
+        else:
+            mode = "taskbar_dock"
+    if mode == "perched_window" and win_rect_dip is not None and not is_shell and win_rect_dip[2] >= 240.0 and (win_rect_dip[1] - vy) >= 96.0:
+        wx, wy, ww, _ = win_rect_dip
+        cap_lim = wx + ww - _CAPTION_EXCLUSION_DIP - aw
+        raw_x = wx + (ww * 0.68) - (aw * 0.5)
+        px = max(wx + 8.0, min(raw_x, cap_lim)) if cap_lim >= wx + 8.0 else max(wx + 4.0, min(raw_x, wx + ww - _CAPTION_EXCLUSION_DIP))
+        return ("perched_window", int(round(max(float(vx), min(px, float(max_x))))), int(round(max(float(vy), min(wy - ah + 2.0, float(max_y))))), 0.0)
+    if mode == "edge_peek":
+        px = max(vx, max_x - 4) if hovered else max(vx, vx + vw - int(round(aw * 0.38)))
+        return ("edge_peek", int(px), max(vy + 48, min(max_y - 24, int(round(vy + vh * 0.35)))), 0.0 if hovered else -12.0)
+    if mode == "free_pinned" and custom_offset is not None:
+        return ("free_pinned", max(vx, min(vx + int(custom_offset[0]), max_x)), max(vy, min(vy + int(custom_offset[1]), max_y)), 0.0)
+    return ("taskbar_dock", max(vx, min(vx + vw - aw - int(margin_right), max_x)), max(vy, min(vy + vh - ah - int(margin_bottom), max_y)), 0.0)
+
+
+def _load_manifest_pose_layers(manifest_path: Path, pose: str) -> dict[str, Any] | None:
+    if not manifest_path.is_file():
+        return None
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        poses_map = raw.get("poses") if isinstance(raw.get("poses"), dict) else raw
+        pose_entry = poses_map.get(pose) if isinstance(poses_map, dict) else None
+        raw_layers = pose_entry.get("layers") if isinstance(pose_entry, dict) else None
+    except Exception:
+        return None
+    if not raw_layers:
+        return None
+    items: list[tuple[str, str]] = []
+    if isinstance(raw_layers, dict):
+        items = [(r, str(raw_layers[r])) for r in ("hair_back", "torso", "base", "head_base", "eye_sclera", "iris_pair", "eyelid_closed", "mouth_brow", "hair_front") if raw_layers.get(r)]
+    elif isinstance(raw_layers, list):
+        for it in sorted(raw_layers, key=lambda x: int(x.get("z", 0)) if isinstance(x, dict) else 0):
+            if not isinstance(it, dict) or not (it.get("role") or it.get("name")) or not it.get("path"):
+                return None
+            items.append((str(it.get("role") or it.get("name")), str(it["path"])))
+    else:
+        return None
+    layers: list[dict[str, Any]] = []
+    for role, rel in items:
+        fpath = (manifest_path.parent / rel).resolve()
+        pm = QPixmap(str(fpath)) if fpath.is_file() else QPixmap()
+        if pm.isNull():
+            return None
+        pm.setDevicePixelRatio(2.0)
+        layers.append({"role": role, "pixmap": pm})
+    roles = {e["role"] for e in layers}
+    if not (("base" in roles) or ("torso" in roles and "head_base" in roles)):
+        return None
+    return {"layers": layers, "eye_socket": pose_entry.get("eye_socket")}
 
 
 def _focus_window_by_title(title: str) -> bool:
@@ -339,6 +393,7 @@ class WsClientWorker(QObject):
     visibility_received = Signal(dict)
     bubble_show_received = Signal(dict)
     bubble_clear_received = Signal(dict)
+    v2_msg_received = Signal(dict)
     shutdown_received = Signal()
 
     def __init__(self, ws_url: str, initial_pose: str = "chill") -> None:
@@ -406,18 +461,11 @@ class WsClientWorker(QObject):
                         if msg is None:
                             continue
                         mtype = msg.get("type")
-                        if mtype == "sync":
-                            self.sync_received.emit(msg)
-                        elif mtype == "set_pose":
-                            self.pose_received.emit(msg)
-                        elif mtype == "set_props":
-                            self.props_received.emit(msg)
-                        elif mtype == "set_visibility":
-                            self.visibility_received.emit(msg)
-                        elif mtype == "show_bubble":
-                            self.bubble_show_received.emit(msg)
-                        elif mtype == "clear_bubble":
-                            self.bubble_clear_received.emit(msg)
+                        sig_map = {"sync": self.sync_received, "set_pose": self.pose_received, "set_props": self.props_received, "set_visibility": self.visibility_received, "show_bubble": self.bubble_show_received, "clear_bubble": self.bubble_clear_received}
+                        if mtype in sig_map:
+                            sig_map[mtype].emit(msg)
+                        elif mtype in ("set_inner_state", "set_ambient_env", "window_geometry", "set_spatial_mode", "get_perf_stats"):
+                            self.v2_msg_received.emit(msg)
                         elif mtype == "shutdown":
                             self.shutdown_received.emit()
                             self._stop_event.set()
@@ -467,49 +515,25 @@ FOCUS_SESSION_PRESETS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] 
 
 
 def clamp_bubble_position(
-    avatar_rect: tuple[int, int, int, int],
-    avail_rect: tuple[int, int, int, int],
-    bubble_size: tuple[int, int],
-    *,
-    gap_px: int = 8,
-    edge_padding: int = 6,
+    avatar_rect: tuple[int, int, int, int], avail_rect: tuple[int, int, int, int],
+    bubble_size: tuple[int, int], *, gap_px: int = 8, edge_padding: int = 6,
 ) -> tuple[int, int, int]:
-    """Compute (x, y, tail_x) anchored above the avatar and clamped inside available screen bounds."""
-    ax, ay, aw, _ah = avatar_rect
+    ax, ay, aw, _ = avatar_rect
     vx, vy, vw, vh = avail_rect
     bw, bh = bubble_size
-
-    min_x = vx + edge_padding
-    max_x = max(min_x, vx + vw - bw - edge_padding)
-    raw_x = (ax + aw) - bw
-    x = max(min_x, min(raw_x, max_x))
-
-    min_y = vy + edge_padding
-    max_y = max(min_y, vy + vh - bh - edge_padding)
-    raw_y = ay - bh - gap_px
-    y = max(min_y, min(raw_y, max_y))
-
-    avatar_center_x = ax + (aw // 2)
-    tail_margin = 18
-    max_tail = max(tail_margin, bw - tail_margin)
-    tail_x = max(tail_margin, min(avatar_center_x - x, max_tail))
+    min_x, min_y = vx + edge_padding, vy + edge_padding
+    x = max(min_x, min((ax + aw) - bw, max(min_x, vx + vw - bw - edge_padding)))
+    y = max(min_y, min(ay - bh - gap_px, max(min_y, vy + vh - bh - edge_padding)))
+    tail_x = max(18, min(ax + (aw // 2) - x, max(18, bw - 18)))
     return int(x), int(y), int(tail_x)
 
 
-def _render_bubble_text_win32(
-    text: str,
-    max_logical_width: int,
-    *,
-    font_px: int = 12,
-    dpr: int = 2,
-) -> tuple[QPixmap, int, int]:
-    """Render wrapped bubble text via Win32 GDI DrawTextW to avoid Qt's +5.5 MB DirectWrite load."""
-    if sys.platform != "win32" or _gdi32 is None or _user32 is None:  # pragma: no cover
+def _render_bubble_text_win32(text: str, max_logical_width: int, *, font_px: int = 12, dpr: int = 2) -> tuple[QPixmap, int, int]:
+    global _gdi32_cache
+    if sys.platform != "win32" or _user32 is None:  # pragma: no cover
         from PySide6.QtGui import QFont, QFontMetrics
-
         font = QFont("Segoe UI", 9)
-        fm = QFontMetrics(font)
-        rect = fm.boundingRect(QRect(0, 0, max_logical_width, 400), Qt.TextFlag.TextWordWrap, text)
+        rect = QFontMetrics(font).boundingRect(QRect(0, 0, max_logical_width, 400), Qt.TextFlag.TextWordWrap, text)
         lw, lh = max(1, rect.width()), max(1, rect.height())
         pm = QPixmap(lw * dpr, lh * dpr)
         pm.fill(Qt.GlobalColor.transparent)
@@ -520,64 +544,50 @@ def _render_bubble_text_win32(
         p.drawText(QRect(0, 0, lw, lh), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.TextWordWrap, text)
         p.end()
         return pm, lw, lh
-
+    if _gdi32_cache is None:
+        gdi = ctypes.WinDLL("gdi32", use_last_error=True)
+        class _BMI(ctypes.Structure):
+            _fields_ = [("biSize", wt.DWORD), ("biWidth", wt.LONG), ("biHeight", wt.LONG), ("biPlanes", wt.WORD), ("biBitCount", wt.WORD), ("biCompression", wt.DWORD), ("biSizeImage", wt.DWORD), ("biXPelsPerMeter", wt.LONG), ("biYPelsPerMeter", wt.LONG), ("biClrUsed", wt.DWORD), ("biClrImportant", wt.DWORD)]
+        _user32.DrawTextW.argtypes, _user32.DrawTextW.restype = [wt.HDC, wt.LPCWSTR, ctypes.c_int, ctypes.POINTER(wt.RECT), wt.UINT], ctypes.c_int
+        for fn, args, res in (("CreateCompatibleDC", [wt.HDC], wt.HDC), ("CreateDIBSection", [wt.HDC, ctypes.POINTER(_BMI), wt.UINT, ctypes.POINTER(ctypes.c_void_p), wt.HANDLE, wt.DWORD], wt.HBITMAP), ("CreateFontW", [ctypes.c_int] * 5 + [wt.DWORD] * 8 + [wt.LPCWSTR], wt.HFONT), ("SelectObject", [wt.HDC, wt.HGDIOBJ], wt.HGDIOBJ), ("DeleteObject", [wt.HGDIOBJ], wt.BOOL), ("DeleteDC", [wt.HDC], wt.BOOL), ("SetBkMode", [wt.HDC, ctypes.c_int], ctypes.c_int), ("SetTextColor", [wt.HDC, wt.COLORREF], wt.COLORREF)):
+            f = getattr(gdi, fn)
+            f.argtypes, f.restype = args, res
+        _gdi32_cache = (gdi, _BMI)
+    gdi, bmi_cls = _gdi32_cache
     scale = max(1, int(dpr))
     max_px_w = max(40, int(max_logical_width) * scale)
-    hdc = _gdi32.CreateCompatibleDC(None)
+    hdc = gdi.CreateCompatibleDC(None)
     if not hdc:
         raise RuntimeError("CreateCompatibleDC failed")
-    hfont = None
-    old_font = None
-    hbmp = None
-    old_bmp = None
+    hfont = old_font = hbmp = old_bmp = None
     try:
-        # 4 = ANTIALIASED_QUALITY (grayscale coverage without ClearType color fringes)
-        hfont = _gdi32.CreateFontW(-int(font_px) * scale, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, "Segoe UI")
-        old_font = _gdi32.SelectObject(hdc, hfont)
-
-        # DT_CALCRECT (0x0400) | DT_WORDBREAK (0x0010) | DT_NOPREFIX (0x0800)
+        hfont = gdi.CreateFontW(-int(font_px) * scale, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, "Segoe UI")
+        old_font = gdi.SelectObject(hdc, hfont)
         measure_rc = wt.RECT(0, 0, max_px_w, 800 * scale)
         _user32.DrawTextW(hdc, text, -1, ctypes.byref(measure_rc), 0x0C10)
-        tw = max(1, min(max_px_w, int(measure_rc.right)))
-        th = max(1, int(measure_rc.bottom))
-
-        bmi = _BITMAPINFOHEADER(
-            ctypes.sizeof(_BITMAPINFOHEADER),
-            tw,
-            -th,
-            1,
-            32,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-        )
+        tw, th = max(1, min(max_px_w, int(measure_rc.right))), max(1, int(measure_rc.bottom))
+        bmi = bmi_cls(ctypes.sizeof(bmi_cls), tw, -th, 1, 32, 0, 0, 0, 0, 0, 0)
         bits = ctypes.c_void_p()
-        hbmp = _gdi32.CreateDIBSection(hdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+        hbmp = gdi.CreateDIBSection(hdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
         if not hbmp or not bits.value:
             raise RuntimeError("CreateDIBSection failed")
-        old_bmp = _gdi32.SelectObject(hdc, hbmp)
-
-        _gdi32.SetBkMode(hdc, 1)  # TRANSPARENT
-        _gdi32.SetTextColor(hdc, 0x00FFFFFF)
+        old_bmp = gdi.SelectObject(hdc, hbmp)
+        gdi.SetBkMode(hdc, 1)
+        gdi.SetTextColor(hdc, 0x00FFFFFF)
         draw_rc = wt.RECT(0, 0, tw, th)
         _user32.DrawTextW(hdc, text, -1, ctypes.byref(draw_rc), 0x0810)
         raw = ctypes.string_at(bits.value, tw * th * 4)
     finally:
         if old_bmp is not None:
-            _gdi32.SelectObject(hdc, old_bmp)
+            gdi.SelectObject(hdc, old_bmp)
         if hbmp:
-            _gdi32.DeleteObject(hbmp)
+            gdi.DeleteObject(hbmp)
         if old_font is not None:
-            _gdi32.SelectObject(hdc, old_font)
+            gdi.SelectObject(hdc, old_font)
         if hfont:
-            _gdi32.DeleteObject(hfont)
-        _gdi32.DeleteDC(hdc)
-
-    alpha = raw[1::4]
-    alpha_img = QImage(alpha, tw, th, tw, QImage.Format.Format_Alpha8)
+            gdi.DeleteObject(hfont)
+        gdi.DeleteDC(hdc)
+    alpha_img = QImage(raw[1::4], tw, th, tw, QImage.Format.Format_Alpha8)
     tinted = QImage(tw, th, QImage.Format.Format_ARGB32_Premultiplied)
     tinted.fill(Qt.GlobalColor.transparent)
     p = QPainter(tinted)
@@ -585,7 +595,6 @@ def _render_bubble_text_win32(
     p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
     p.fillRect(0, 0, tw, th, QColor(238, 241, 246))
     p.end()
-
     pm = QPixmap.fromImage(tinted)
     pm.setDevicePixelRatio(float(scale))
     return pm, math.ceil(tw / scale), math.ceil(th / scale)
@@ -611,70 +620,31 @@ class SpeechBubbleWindow(QWidget):
     copied = Signal(str)
     open_chat_requested = Signal()
 
-    _TAIL_HEIGHT = 7
-    _PAD_X = 12
-    _PAD_Y = 9
-    _RADIUS = 10
-    _COPY_BTN_SIZE = 20
-    _COPY_BTN_GAP = 6
+    _TAIL_HEIGHT, _PAD_X, _PAD_Y, _RADIUS, _COPY_BTN_SIZE, _COPY_BTN_GAP = 7, 12, 9, 10, 20, 6
 
-    def __init__(
-        self,
-        *,
-        max_width: int = 240,
-        fade_in_ms: int = 160,
-        fade_out_ms: int = 240,
-        gap_px: int = 8,
-        fps: int = 30,
-        click_through_full: bool = False,
-    ) -> None:
+    def __init__(self, *, max_width: int = 240, fade_in_ms: int = 160, fade_out_ms: int = 240, gap_px: int = 8, fps: int = 30, click_through_full: bool = False) -> None:
         super().__init__(None)
-        self._max_width = max(140, int(max_width))
-        self._fade_in_ms = max(0, int(fade_in_ms))
-        self._fade_out_ms = max(0, int(fade_out_ms))
-        self._gap_px = max(2, int(gap_px))
+        self._max_width, self._fade_in_ms, self._fade_out_ms, self._gap_px = max(140, int(max_width)), max(0, int(fade_in_ms)), max(0, int(fade_out_ms)), max(2, int(gap_px))
         self._click_through_full = bool(click_through_full)
-
         self.setWindowTitle(OVERLAY_WINDOW_TITLE)
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
-            | Qt.WindowType.WindowDoesNotAcceptFocus
-        )
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool | Qt.WindowType.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setMouseTracking(True)
-
-        self._text_pixmap: QPixmap | None = None
-        self._text = ""
-        self._mood = "chill"
-        self._opacity = 0.0
-        self._tail_x = 120
+        self._text_pixmap = None
+        self._text, self._mood, self._opacity, self._tail_x = "", "chill", 0.0, 120
+        self._hold_ms = self._rem_ms = 0
         self._hold_ms = 5500
-        self._remaining_hold_ms = 0
-        self._hold_started_ts = 0.0
-        self._hovered = False
-        self._hover_copy = False
-        self._copied_feedback = False
-        self._menu_open = False
-
-        self._phase = "idle"  # idle | fade_in | hold | fade_out
-        self._phase_start_ts = 0.0
-
-        interval_ms = max(16, int(round(1000 / max(1, int(fps)))))
-        self._fade_timer = QTimer(self)
-        self._fade_timer.setInterval(interval_ms)
+        self._hold_ts = self._phase_ts = 0.0
+        self._hovered = self._hover_copy = self._copied_feedback = self._menu_open = False
+        self._phase = "idle"
+        self._fade_timer, self._hold_timer, self._copied_timer = QTimer(self), QTimer(self), QTimer(self)
+        self._fade_timer.setInterval(max(16, int(round(1000 / max(1, int(fps))))))
         self._fade_timer.timeout.connect(self._on_fade_tick)
-
-        self._hold_timer = QTimer(self)
         self._hold_timer.setSingleShot(True)
         self._hold_timer.timeout.connect(self._start_fade_out)
-
-        self._copied_timer = QTimer(self)
         self._copied_timer.setSingleShot(True)
-        self._copied_timer.timeout.connect(self._on_copied_feedback_done)
-
+        self._copied_timer.timeout.connect(lambda: (setattr(self, "_copied_feedback", False), self.update() if self.isVisible() else None))
         self.set_click_through(self._click_through_full)
 
     def set_click_through(self, full: bool) -> None:
@@ -684,34 +654,21 @@ class SpeechBubbleWindow(QWidget):
             _apply_overlay_ex_styles(int(self.winId()), click_through_full=self._click_through_full)
 
     def _copy_btn_rect(self) -> QRect:
-        x = max(self._PAD_X, self.width() - self._PAD_X - self._COPY_BTN_SIZE + 2)
-        y = max(4, self._PAD_Y - 1)
-        return QRect(x, y, self._COPY_BTN_SIZE, self._COPY_BTN_SIZE)
+        return QRect(max(self._PAD_X, self.width() - self._PAD_X - self._COPY_BTN_SIZE + 2), max(4, self._PAD_Y - 1), self._COPY_BTN_SIZE, self._COPY_BTN_SIZE)
 
-    def _start_hold_timer(self, duration_ms: int) -> None:
-        dur = max(250, int(duration_ms))
-        self._remaining_hold_ms = dur
-        self._hold_started_ts = time.monotonic()
-        self._hold_timer.start(dur)
-
-    def _on_copied_feedback_done(self) -> None:
-        self._copied_feedback = False
-        if self.isVisible():
-            self.update()
+    def _start_hold_timer(self, dur_ms: int) -> None:
+        self._rem_ms, self._hold_ts = max(250, int(dur_ms)), time.monotonic()
+        self._hold_timer.start(self._rem_ms)
 
     def copy_text(self) -> bool:
-        """Copy the current bubble text to the system clipboard without stealing focus."""
-        if not self._text:
-            return False
-        if not _copy_to_clipboard(self._text):
+        if not self._text or not _copy_to_clipboard(self._text):
             return False
         self._copied_feedback = True
         self._copied_timer.start(1400)
         if not self._hovered and self._phase in ("hold", "fade_out"):
             self._fade_timer.stop()
-            self._opacity = 1.0
-            self._phase = "hold"
-            self._start_hold_timer(max(1800, self._remaining_hold_ms))
+            self._opacity, self._phase = 1.0, "hold"
+            self._start_hold_timer(max(1800, self._rem_ms))
         self.copied.emit(self._text)
         if self.isVisible():
             self.update()
@@ -721,155 +678,97 @@ class SpeechBubbleWindow(QWidget):
         super().showEvent(event)
         _apply_overlay_ex_styles(int(self.winId()), click_through_full=self._click_through_full)
 
-    def reposition(
-        self,
-        avatar_rect: tuple[int, int, int, int],
-        avail_rect: tuple[int, int, int, int],
-    ) -> None:
-        if not self._text:
-            return
-        x, y, tail_x = clamp_bubble_position(
-            avatar_rect,
-            avail_rect,
-            (self.width(), self.height()),
-            gap_px=self._gap_px,
-        )
-        self._tail_x = tail_x
-        self.move(x, y)
+    def reposition(self, avatar_rect: tuple[int, int, int, int], avail_rect: tuple[int, int, int, int]) -> None:
+        if self._text:
+            x, y, self._tail_x = clamp_bubble_position(avatar_rect, avail_rect, (self.width(), self.height()), gap_px=self._gap_px)
+            self.move(x, y)
 
-    def show_message(
-        self,
-        *,
-        text: str,
-        mood: str,
-        duration_ms: int,
-        avatar_rect: tuple[int, int, int, int],
-        avail_rect: tuple[int, int, int, int],
-    ) -> None:
+    def show_message(self, *, text: str, mood: str, duration_ms: int, avatar_rect: tuple[int, int, int, int], avail_rect: tuple[int, int, int, int]) -> None:
         clean = text.strip()
         if not clean:
             return
-        self._fade_timer.stop()
-        self._hold_timer.stop()
-        self._copied_timer.stop()
-        self._copied_feedback = False
-        self._hover_copy = False
-        self._remaining_hold_ms = 0
-
-        inner_max = max(80, self._max_width - (self._PAD_X * 2) - self._COPY_BTN_SIZE - self._COPY_BTN_GAP)
-        text_pm, text_w, text_h = _render_bubble_text_win32(clean, inner_max)
-        self._text_pixmap = text_pm
-        self._text = clean
-        self._mood = mood if is_valid_pose(mood) else "chill"
-        self._hold_ms = max(500, int(duration_ms))
-
-        bw = max(96, min(self._max_width, text_w + self._PAD_X * 2 + self._COPY_BTN_SIZE + self._COPY_BTN_GAP + 2))
-        bh = max(34, max(text_h, self._COPY_BTN_SIZE) + self._PAD_Y * 2 + self._TAIL_HEIGHT)
-        self.resize(bw, bh)
+        for t in (self._fade_timer, self._hold_timer, self._copied_timer):
+            t.stop()
+        self._copied_feedback = self._hover_copy = False
+        self._rem_ms = 0
+        self._text_pixmap, tw, th = _render_bubble_text_win32(clean, max(80, self._max_width - self._PAD_X * 2 - self._COPY_BTN_SIZE - self._COPY_BTN_GAP))
+        self._text, self._mood, self._hold_ms = clean, mood if is_valid_pose(mood) else "chill", max(500, int(duration_ms))
+        self.resize(max(96, min(self._max_width, tw + self._PAD_X * 2 + self._COPY_BTN_SIZE + self._COPY_BTN_GAP + 2)), max(34, max(th, self._COPY_BTN_SIZE) + self._PAD_Y * 2 + self._TAIL_HEIGHT))
         self.reposition(avatar_rect, avail_rect)
-
         if self._fade_in_ms <= 0:
-            self._opacity = 1.0
-            self._phase = "hold"
+            self._opacity, self._phase = 1.0, "hold"
             self.show()
             _apply_overlay_ex_styles(int(self.winId()), click_through_full=self._click_through_full)
             self.update()
-            if not self._hovered:
-                self._start_hold_timer(self._hold_ms)
-            else:
-                self._remaining_hold_ms = self._hold_ms
+            self._start_hold_timer(self._hold_ms) if not self._hovered else setattr(self, "_rem_ms", self._hold_ms)
             return
-
-        self._opacity = 0.0
-        self._phase = "fade_in"
-        self._phase_start_ts = time.monotonic()
+        self._opacity, self._phase, self._phase_ts = 0.0, "fade_in", time.monotonic()
         self.show()
         _apply_overlay_ex_styles(int(self.winId()), click_through_full=self._click_through_full)
         self.update()
         self._fade_timer.start()
 
     def clear_immediately(self) -> None:
-        self._fade_timer.stop()
-        self._hold_timer.stop()
-        self._copied_timer.stop()
-        self._phase = "idle"
-        self._opacity = 0.0
-        self._text = ""
-        self._text_pixmap = None
-        self._hovered = False
-        self._hover_copy = False
-        self._copied_feedback = False
-        self._remaining_hold_ms = 0
+        for t in (self._fade_timer, self._hold_timer, self._copied_timer):
+            t.stop()
+        self._phase, self._opacity, self._text, self._text_pixmap, self._rem_ms = "idle", 0.0, "", None, 0
+        self._hovered = self._hover_copy = self._copied_feedback = False
         self.unsetCursor()
         if self.isVisible():
             self.hide()
 
     def _start_fade_out(self) -> None:
         if self._hovered or self._menu_open:
-            self._remaining_hold_ms = max(self._remaining_hold_ms, 1500)
-            return
-        if not self.isVisible():
+            self._rem_ms = max(self._rem_ms, 1500)
+        elif not self.isVisible():
             self._phase = "idle"
-            return
-        if self._fade_out_ms <= 0:
+        elif self._fade_out_ms <= 0:
             self.clear_immediately()
-            return
-        self._phase = "fade_out"
-        self._phase_start_ts = time.monotonic()
-        if not self._fade_timer.isActive():
-            self._fade_timer.start()
+        else:
+            self._phase, self._phase_ts = "fade_out", time.monotonic()
+            if not self._fade_timer.isActive():
+                self._fade_timer.start()
 
     def _on_fade_tick(self) -> None:
-        elapsed_ms = (time.monotonic() - self._phase_start_ts) * 1000.0
+        em = (time.monotonic() - self._phase_ts) * 1000.0
         if self._phase == "fade_in":
-            t = min(1.0, elapsed_ms / max(1.0, float(self._fade_in_ms)))
+            t = min(1.0, em / max(1.0, float(self._fade_in_ms)))
             self._opacity = 1.0 - (1.0 - t) ** 2
             self.update()
             if t >= 1.0:
                 self._fade_timer.stop()
-                self._opacity = 1.0
-                self._phase = "hold"
-                if not self._hovered and not self._menu_open:
-                    self._start_hold_timer(self._hold_ms)
-                else:
-                    self._remaining_hold_ms = self._hold_ms
-            return
-        if self._phase == "fade_out":
+                self._opacity, self._phase = 1.0, "hold"
+                self._start_hold_timer(self._hold_ms) if (not self._hovered and not self._menu_open) else setattr(self, "_rem_ms", self._hold_ms)
+        elif self._phase == "fade_out":
             if self._hovered or self._menu_open:
                 self._fade_timer.stop()
-                self._opacity = 1.0
-                self._phase = "hold"
-                self._remaining_hold_ms = max(self._remaining_hold_ms, 1500)
+                self._opacity, self._phase, self._rem_ms = 1.0, "hold", max(self._rem_ms, 1500)
                 self.update()
                 return
-            t = min(1.0, elapsed_ms / max(1.0, float(self._fade_out_ms)))
+            t = min(1.0, em / max(1.0, float(self._fade_out_ms)))
             self._opacity = max(0.0, 1.0 - t ** 2)
             self.update()
             if t >= 1.0:
                 self.clear_immediately()
-            return
-        self._fade_timer.stop()
+        else:
+            self._fade_timer.stop()
 
     def enterEvent(self, event: Any) -> None:
         self._hovered = True
         if self._hold_timer.isActive():
-            elapsed_ms = int(round((time.monotonic() - self._hold_started_ts) * 1000.0))
-            self._remaining_hold_ms = max(1500, self._remaining_hold_ms - elapsed_ms)
+            self._rem_ms = max(1500, self._rem_ms - int(round((time.monotonic() - self._hold_ts) * 1000.0)))
             self._hold_timer.stop()
         if self._phase == "fade_out":
             self._fade_timer.stop()
-            self._opacity = 1.0
-            self._phase = "hold"
-            self._remaining_hold_ms = max(1500, self._remaining_hold_ms)
+            self._opacity, self._phase, self._rem_ms = 1.0, "hold", max(1500, self._rem_ms)
         self.update()
         super().enterEvent(event)
 
     def leaveEvent(self, event: Any) -> None:
-        self._hovered = False
-        self._hover_copy = False
+        self._hovered = self._hover_copy = False
         self.unsetCursor()
         if self._phase == "hold" and not self._menu_open and self.isVisible():
-            self._start_hold_timer(max(1500, self._remaining_hold_ms or self._hold_ms))
+            self._start_hold_timer(max(1500, self._rem_ms or self._hold_ms))
         self.update()
         super().leaveEvent(event)
 
@@ -878,15 +777,11 @@ class SpeechBubbleWindow(QWidget):
             event.ignore()
             return
         pos = event.position().toPoint() if hasattr(event, "position") else QPoint(-1, -1)
-        over_copy = self._copy_btn_rect().contains(pos)
-        if over_copy != self._hover_copy:
-            self._hover_copy = over_copy
-            if over_copy:
-                self.setCursor(Qt.CursorShape.PointingHandCursor)
-                self.setToolTip("Copied!" if self._copied_feedback else "Copy message")
-            else:
-                self.unsetCursor()
-                self.setToolTip("")
+        over = self._copy_btn_rect().contains(pos)
+        if over != self._hover_copy:
+            self._hover_copy = over
+            self.setCursor(Qt.CursorShape.PointingHandCursor) if over else self.unsetCursor()
+            self.setToolTip(("Copied!" if self._copied_feedback else "Copy message") if over else "")
             self.update()
         super().mouseMoveEvent(event)
 
@@ -894,32 +789,28 @@ class SpeechBubbleWindow(QWidget):
         if self._click_through_full:
             event.ignore()
             return
-        if event.button() == Qt.MouseButton.LeftButton:
-            pos = event.position().toPoint() if hasattr(event, "position") else QPoint(-1, -1)
-            if self._copy_btn_rect().contains(pos):
-                self.copy_text()
-                self.setToolTip("Copied!")
-                event.accept()
-                return
-        elif event.button() == Qt.MouseButton.RightButton and self._text:
+        if event.button() == Qt.MouseButton.LeftButton and self._copy_btn_rect().contains(event.position().toPoint() if hasattr(event, "position") else QPoint(-1, -1)):
+            self.copy_text()
+            self.setToolTip("Copied!")
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.RightButton and self._text:
             self._menu_open = True
             self._hold_timer.stop()
             menu = QMenu(self)
-            copy_act = menu.addAction("Copy Message")
-            chat_act = menu.addAction("Open Chat Window...")
+            c_act, ch_act = menu.addAction("Copy Message"), menu.addAction("Open Chat Window...")
             menu.addSeparator()
-            dismiss_act = menu.addAction("Dismiss")
-            gpos = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else self.mapToGlobal(QPoint(0, 0))
-            chosen = menu.exec(gpos)
+            d_act = menu.addAction("Dismiss")
+            chosen = menu.exec(event.globalPosition().toPoint() if hasattr(event, "globalPosition") else self.mapToGlobal(QPoint(0, 0)))
             self._menu_open = False
-            if chosen == copy_act:
+            if chosen == c_act:
                 self.copy_text()
-            elif chosen == chat_act:
+            elif chosen == ch_act:
                 self.open_chat_requested.emit()
-            elif chosen == dismiss_act:
+            elif chosen == d_act:
                 self.clear_immediately()
             elif not self._hovered and self._phase == "hold" and self.isVisible():
-                self._start_hold_timer(max(1500, self._remaining_hold_ms or self._hold_ms))
+                self._start_hold_timer(max(1500, self._rem_ms or self._hold_ms))
             event.accept()
             return
         super().mousePressEvent(event)
@@ -928,291 +819,192 @@ class SpeechBubbleWindow(QWidget):
         del event
         if self._text_pixmap is None or self._opacity <= 0.005:
             return
-
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setOpacity(self._opacity)
-
-        body_h = float(self.height() - self._TAIL_HEIGHT)
-        w = float(self.width())
-        r_rad = float(self._RADIUS)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setOpacity(self._opacity)
+        bh, w, r = float(self.height() - self._TAIL_HEIGHT), float(self.width()), float(self._RADIUS)
         tx = float(max(16, min(self._tail_x, self.width() - 16)))
-
-        # Single continuous outline path (rounded bubble + pointer tail) without .united()
         path = QPainterPath()
-        path.moveTo(0.5 + r_rad, 0.5)
-        path.lineTo(w - 0.5 - r_rad, 0.5)
-        path.arcTo(w - 0.5 - 2 * r_rad, 0.5, 2 * r_rad, 2 * r_rad, 90.0, -90.0)
-        path.lineTo(w - 0.5, body_h - r_rad)
-        path.arcTo(w - 0.5 - 2 * r_rad, body_h - 2 * r_rad, 2 * r_rad, 2 * r_rad, 0.0, -90.0)
-        path.lineTo(tx + 6.0, body_h)
+        path.moveTo(0.5 + r, 0.5)
+        path.lineTo(w - 0.5 - r, 0.5)
+        path.arcTo(w - 0.5 - 2 * r, 0.5, 2 * r, 2 * r, 90.0, -90.0)
+        path.lineTo(w - 0.5, bh - r)
+        path.arcTo(w - 0.5 - 2 * r, bh - 2 * r, 2 * r, 2 * r, 0.0, -90.0)
+        path.lineTo(tx + 6.0, bh)
         path.lineTo(tx, float(self.height()) - 0.5)
-        path.lineTo(tx - 6.0, body_h)
-        path.lineTo(0.5 + r_rad, body_h)
-        path.arcTo(0.5, body_h - 2 * r_rad, 2 * r_rad, 2 * r_rad, 270.0, -90.0)
-        path.lineTo(0.5, 0.5 + r_rad)
-        path.arcTo(0.5, 0.5, 2 * r_rad, 2 * r_rad, 180.0, -90.0)
+        path.lineTo(tx - 6.0, bh)
+        path.lineTo(0.5 + r, bh)
+        path.arcTo(0.5, bh - 2 * r, 2 * r, 2 * r, 270.0, -90.0)
+        path.lineTo(0.5, 0.5 + r)
+        path.arcTo(0.5, 0.5, 2 * r, 2 * r, 180.0, -90.0)
         path.closeSubpath()
-
-        r, g, b = _MOOD_BORDER_COLORS.get(self._mood, (110, 140, 175))
-        painter.setBrush(QColor(24, 26, 32, 232))
-        painter.setPen(QPen(QColor(r, g, b, 170), 1.0))
-        painter.drawPath(path)
-
-        painter.drawPixmap(self._PAD_X, self._PAD_Y, self._text_pixmap)
-
+        mr, mg, mb = _MOOD_BORDER_COLORS.get(self._mood, (110, 140, 175))
+        p.setBrush(QColor(24, 26, 32, 232))
+        p.setPen(QPen(QColor(mr, mg, mb, 170), 1.0))
+        p.drawPath(path)
+        p.drawPixmap(self._PAD_X, self._PAD_Y, self._text_pixmap)
         if not self._click_through_full:
-            btn_rc = self._copy_btn_rect()
+            rc = self._copy_btn_rect()
+            bg, bd, fg = ((27, 51, 38, 225), (105, 195, 145, 220), (105, 195, 145, 255)) if self._copied_feedback else (
+                ((47, 53, 66, 230), (95, 165, 225, 220), (238, 241, 246, 255)) if self._hover_copy else (
+                    ((34, 38, 48, 200), (68, 76, 92, 180), (203, 211, 225, 225)) if self._hovered else ((30, 34, 42, 130), (62, 70, 84, 110), (174, 184, 200, 165))))
+            p.setBrush(QColor(*bg))
+            p.setPen(QPen(QColor(*bd), 1.0))
+            p.drawRoundedRect(QRectF(rc), 5.0, 5.0)
+            ip = QPen(QColor(*fg), 1.35)
+            ip.setCapStyle(Qt.PenCapStyle.RoundCap)
+            ip.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            p.setPen(ip)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            cx, cy = float(rc.x()), float(rc.y())
             if self._copied_feedback:
-                bg = QColor(27, 51, 38, 225)
-                border = QColor(105, 195, 145, 220)
-                fg = QColor(105, 195, 145, 255)
-            elif self._hover_copy:
-                bg = QColor(47, 53, 66, 230)
-                border = QColor(95, 165, 225, 220)
-                fg = QColor(238, 241, 246, 255)
-            elif self._hovered:
-                bg = QColor(34, 38, 48, 200)
-                border = QColor(68, 76, 92, 180)
-                fg = QColor(203, 211, 225, 225)
+                cp = QPainterPath()
+                cp.moveTo(cx + 5.5, cy + 10.5)
+                cp.lineTo(cx + 8.6, cy + 13.5)
+                cp.lineTo(cx + 14.5, cy + 6.8)
+                p.drawPath(cp)
             else:
-                bg = QColor(30, 34, 42, 130)
-                border = QColor(62, 70, 84, 110)
-                fg = QColor(174, 184, 200, 165)
-
-            painter.setBrush(bg)
-            painter.setPen(QPen(border, 1.0))
-            painter.drawRoundedRect(QRectF(btn_rc), 5.0, 5.0)
-
-            icon_pen = QPen(fg, 1.35)
-            icon_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            icon_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            painter.setPen(icon_pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-
-            cx = float(btn_rc.x())
-            cy = float(btn_rc.y())
-            if self._copied_feedback:
-                check_path = QPainterPath()
-                check_path.moveTo(cx + 5.5, cy + 10.5)
-                check_path.lineTo(cx + 8.6, cy + 13.5)
-                check_path.lineTo(cx + 14.5, cy + 6.8)
-                painter.drawPath(check_path)
-            else:
-                # Two overlapping document sheets drawn purely with QPainter
-                painter.drawRoundedRect(QRectF(cx + 7.5, cy + 4.5, 7.5, 9.0), 1.3, 1.3)
-                painter.setBrush(bg)
-                painter.drawRoundedRect(QRectF(cx + 4.8, cy + 6.8, 7.5, 9.0), 1.3, 1.3)
+                p.drawRoundedRect(QRectF(cx + 7.5, cy + 4.5, 7.5, 9.0), 1.3, 1.3)
+                p.setBrush(QColor(*bg))
+                p.drawRoundedRect(QRectF(cx + 4.8, cy + 6.8, 7.5, 9.0), 1.3, 1.3)
 
 
 class AvatarOverlay(QWidget):
-    """Frameless transparent bottom-right 2D sprite overlay (0 FPS idle, 30 FPS transition)."""
+    """Frameless transparent Option A 2.5D puppet overlay (adaptive 30/10/0 FPS scheduler)."""
 
     def __init__(
-        self,
-        *,
-        ws_worker: WsClientWorker,
-        config_path: Path | None = None,
-        logical_size: int = 128,
-        margin_right: int = 16,
-        margin_bottom: int = 0,
-        transition_ms: int = 220,
-        transition_fps: int = 30,
-        default_pose: str = "chill",
-        click_through_mode: str = "alpha",
-        bubble_max_width: int = 240,
-        bubble_duration_ms: int = 5500,
-        bubble_fade_in_ms: int = 160,
-        bubble_fade_out_ms: int = 240,
-        bubble_gap_px: int = 8,
-        quick_reply_hotkey: str = "ctrl+alt+space",
-        quick_reply_width: int = 310,
-        chat_window_hotkey: str = "ctrl+alt+c",
-        blink_enabled: bool = True,
-        blink_min_interval_ms: int = 5000,
-        blink_max_interval_ms: int = 10000,
-        blink_duration_ms: int = 130,
-        sfx_enabled: bool = True,
-        allow_assistant_peek: bool = True,
-        prefs_path: Path | None = None,
+        self, *, ws_worker: WsClientWorker, config_path: Path | None = None, logical_size: int = 128,
+        margin_right: int = 16, margin_bottom: int = 0, transition_ms: int = 220, transition_fps: int = 30,
+        default_pose: str = "chill", click_through_mode: str = "alpha", bubble_max_width: int = 240,
+        bubble_duration_ms: int = 5500, bubble_fade_in_ms: int = 160, bubble_fade_out_ms: int = 240,
+        bubble_gap_px: int = 8, quick_reply_hotkey: str = "ctrl+alt+space", quick_reply_width: int = 310,
+        chat_window_hotkey: str = "ctrl+alt+c", blink_enabled: bool = True, blink_min_interval_ms: int = 5000,
+        blink_max_interval_ms: int = 10000, blink_duration_ms: int = 130, sfx_enabled: bool = True,
+        allow_assistant_peek: bool = True, prefs_path: Path | None = None, idle_seconds_provider: Any = None,
+        cursor_pos_provider: Any = None, clock: Any = None, manifest_path: Path | None = None, auto_perch: bool = True,
     ) -> None:
         super().__init__(None)
         self._ws_worker = ws_worker
-        self._config_path = Path(config_path).resolve() if config_path is not None else (PROJECT_ROOT / "plugins.toml")
-        self._prefs_path = Path(prefs_path).resolve() if prefs_path is not None else DEFAULT_PREFS_PATH
-        self._viewer_proc: subprocess.Popen[bytes] | None = None
-        self._chat_proc: subprocess.Popen[bytes] | None = None
-        self._last_bubble_text: str = ""
-        self._logical_size = max(48, int(logical_size))
-        self._margin_right = int(margin_right)
-        self._margin_bottom = int(margin_bottom)
-        self._default_transition_ms = max(0, int(transition_ms))
-        self._transition_fps = max(1, int(transition_fps))
+        self._config_path = Path(config_path).resolve() if config_path else (PROJECT_ROOT / "plugins.toml")
+        self._prefs_path = Path(prefs_path).resolve() if prefs_path else DEFAULT_PREFS_PATH
+        self._manifest_path = Path(manifest_path).resolve() if manifest_path else DEFAULT_MANIFEST_PATH
+        self._idle_seconds_provider = idle_seconds_provider or get_desktop_idle_seconds
+        self._clock = clock or time.monotonic
+        self._cursor_pos_provider = cursor_pos_provider or (lambda: (self.cursor().pos().x(), self.cursor().pos().y()))
+        self._viewer_proc = self._chat_proc = self._quick_reply = self._bubble = self._pending_bubble = None
+        self._last_bubble_text = ""
+        self._logical_size, self._margin_right, self._margin_bottom = max(48, int(logical_size)), int(margin_right), int(margin_bottom)
+        self._default_transition_ms, self._transition_fps = max(0, int(transition_ms)), max(1, int(transition_fps))
         self._click_through_mode = "full" if click_through_mode == "full" else "alpha"
-
-        self._bubble_max_width = max(140, int(bubble_max_width))
-        self._default_bubble_duration_ms = max(500, int(bubble_duration_ms))
-        self._bubble_fade_in_ms = max(0, int(bubble_fade_in_ms))
-        self._bubble_fade_out_ms = max(0, int(bubble_fade_out_ms))
-        self._bubble_gap_px = max(2, int(bubble_gap_px))
-
+        self._bubble_max_width, self._default_bubble_duration_ms = max(140, int(bubble_max_width)), max(500, int(bubble_duration_ms))
+        self._bubble_fade_in_ms, self._bubble_fade_out_ms, self._bubble_gap_px = max(0, int(bubble_fade_in_ms)), max(0, int(bubble_fade_out_ms)), max(2, int(bubble_gap_px))
         self._pose = default_pose if is_valid_pose(default_pose) else "chill"
-        self._manual_hidden = False
-        self._fullscreen_hidden = False
-        self._quitting = False
-        self._snark_locked = False
-        self._privacy_mode = False
+        self._manual_hidden = self._fullscreen_hidden = self._quitting = self._snark_locked = self._auto_grounded = self._privacy_mode = False
         self._allow_assistant_peek = bool(allow_assistant_peek)
-        self._active_contract_goal: str | None = None
-        self._quick_reply_hotkey = str(quick_reply_hotkey)
-        self._quick_reply_width = max(240, int(quick_reply_width))
-        self._chat_window_hotkey = str(chat_window_hotkey)
-        self._quick_reply: Any = None
-        self._hotkey_registered = False
-        self._hotkey_id = 0xDF01
-        self._chat_hotkey_registered = False
-        self._chat_hotkey_id = 0xDF02
-
+        self._active_contract_goal = None
+        self._quick_reply_hotkey, self._quick_reply_width, self._chat_window_hotkey = str(quick_reply_hotkey), max(240, int(quick_reply_width)), str(chat_window_hotkey)
+        self._hotkey_registered, self._hotkey_id, self._chat_hotkey_registered, self._chat_hotkey_id = False, 0xDF01, False, 0xDF02
         prefs = _load_overlay_prefs(self._prefs_path)
-        raw_offset = prefs.get("custom_offset")
-        self._custom_offset: tuple[int, int] | None = (
-            (int(raw_offset[0]), int(raw_offset[1]))
-            if isinstance(raw_offset, (list, tuple)) and len(raw_offset) == 2
-            else None
-        )
-        self._sfx_enabled: bool = bool(prefs.get("sfx_enabled", sfx_enabled))
-
-        self._blink_enabled = bool(blink_enabled)
-        self._blink_min_ms = max(500, int(blink_min_interval_ms))
-        self._blink_max_ms = max(self._blink_min_ms, int(blink_max_interval_ms))
-        self._blink_duration_ms = max(50, int(blink_duration_ms))
-        self._is_blinking = False
-
-        self._active_props: list[str] = []
-        self._prop_pixmaps: dict[str, QPixmap] = {}
-
-        self._press_global_pos: QPoint | None = None
-        self._press_window_pos: QPoint | None = None
-        self._last_drag_x: int = 0
-        self._dragging: bool = False
-        self._drag_tilt_deg: float = 0.0
-        self._drag_visual_pixmap: QPixmap | None = None
-        self._poke_timestamps: deque[float] = deque(maxlen=16)
-
-        self._bubble: SpeechBubbleWindow | None = None
-        self._pending_bubble: tuple[str, str, int] | None = None
+        ro = prefs.get("custom_offset")
+        self._custom_offset = (int(ro[0]), int(ro[1])) if isinstance(ro, (list, tuple)) and len(ro) == 2 else None
+        self._sfx_enabled, self._auto_perch = bool(prefs.get("sfx_enabled", sfx_enabled)), bool(prefs.get("auto_perch", auto_perch))
+        self._blink_enabled, self._blink_min_ms = bool(blink_enabled), max(500, int(blink_min_interval_ms))
+        self._blink_max_ms, self._blink_duration_ms = max(self._blink_min_ms, int(blink_max_interval_ms)), max(50, int(blink_duration_ms))
+        self._is_blinking, self._blink_stage = False, "open"
+        self._active_props, self._prop_pixmaps = [], {}
+        self._breath_period_ms, self._breath_phase, self._cadence_bpm, self._effective_cadence_bpm, self._cadence_phase = 4048, 0.0, 0, 0, 0.0
+        self._tint_name, self._tint_hex, self._tint_alpha, self._lamp_mode, self._posture_hint, self._tinkering_active = "daylight_neutral", "#000000", 0.0, "off", "normal", False
+        self._shadow_pixmap = self._tp_pm = self._tp_key = None
+        self._tp_alpha = 0.0
+        self._ml_cache = _load_manifest_pose_layers(self._manifest_path, self._pose)
+        now0 = float(self._clock())
+        self._paint_count, self._anim_fps, self._last_tick_ts, self._last_cursor_move_ts, self._show_idle_base = 0, 0, now0, now0, 0.0
+        self._lp_pos, self._prox, self._c_lean, self._c_iris, self._hovered = None, False, 0.0, (0.0, 0.0), False
+        self._spatial_mode = "free_pinned" if self._custom_offset is not None else "taskbar_dock"
+        self._requested_spatial_mode = "free_pinned" if self._custom_offset is not None else "auto"
+        self._win_rect_dip, self._win_is_maximized, self._win_is_shell, self._spatial_tilt_deg = None, False, False, 0.0
+        self._se_on, self._se_s, self._se_t, self._se_ts, self._se_d = False, (0, 0), (0, 0), 0.0, 0.25
+        self._lc_sample, self._dodge_offset_x, self._d_until, self._d_yield, self._dodge_restore_timer = None, 0, 0.0, False, None
+        self._press_gpos = self._press_wpos = self._drag_visual_pixmap = None
+        self._last_drag_x, self._dragging, self._drag_tilt_deg = 0, False, 0.0
+        self._drag_samples, self._poke_timestamps, self._pat_samples = deque(maxlen=4), deque(maxlen=16), deque(maxlen=24)
+        self._physics_active, self._phys_x, self._phys_y, self._vx, self._vy, self._bounced = False, 0.0, 0.0, 0.0, 0.0, False
+        self._recoil_active, self._recoil_ts, self._recoil_dur = False, 0.0, 0.15
+        self._recoil_dx = self._recoil_tilt = self._rp_dx = self._rp_tilt = 0.0
+        self._recoil_sx = self._recoil_scale_y = self._rp_sx = self._rp_sy = 1.0
+        self._last_pat_ts, self._pat_active, self._pat_until, self._pat_lean = -100.0, False, 0.0, 0.0
         self._bubble_delay_timer = QTimer(self)
         self._bubble_delay_timer.setSingleShot(True)
         self._bubble_delay_timer.timeout.connect(self._on_bubble_delay_ready)
-
-        # Set window flags and attributes ONCE so HWND is never recreated later.
         self.setWindowTitle(OVERLAY_WINDOW_TITLE)
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
-            | Qt.WindowType.WindowDoesNotAcceptFocus
-        )
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool | Qt.WindowType.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setMouseTracking(True)
         self.setFixedSize(self._logical_size, self._logical_size)
-
         self._current_pixmap = self._load_pose_pixmap(self._pose)
-        self._blink_pixmap: QPixmap | None = self._load_blink_pixmap(self._pose)
-        self._prev_pixmap: QPixmap | None = None
-        self._next_pixmap: QPixmap | None = None
-        self._anim_progress = 1.0
-        self._anim_start_ts = 0.0
-        self._anim_duration_s = 0.22
-
-        interval_ms = max(16, int(round(1000 / max(1, int(transition_fps)))))
+        self._blink_path = ASSETS_DIR / f"{self._pose}_blink.png"
+        self._has_blink_asset = self._blink_path.is_file()
+        self._blink_pixmap = None
+        self._prev_pixmap = self._next_pixmap = None
+        self._anim_progress, self._anim_start_ts, self._anim_duration_s = 1.0, 0.0, 0.22
+        iv = max(16, int(round(1000 / max(1, int(transition_fps)))))
+        self._tier3_interval_ms, self._tier2_interval_ms = iv, 100
         self._anim_timer = QTimer(self)
-        self._anim_timer.setInterval(interval_ms)
+        self._anim_timer.setInterval(iv)
         self._anim_timer.timeout.connect(self._on_anim_tick)
-
-        self._blink_wait_timer = QTimer(self)
-        self._blink_wait_timer.setSingleShot(True)
-        self._blink_wait_timer.timeout.connect(self._on_blink_start)
-
-        self._blink_close_timer = QTimer(self)
-        self._blink_close_timer.setSingleShot(True)
-        self._blink_close_timer.timeout.connect(self._on_blink_end)
-
-        self._screen_connected: Any = None
-        self._connect_screen_signals()
-        self.reanchor()
-
-        self._tray = self._create_tray_icon()
-
-        # Connect WebSocket worker signals
-        self._ws_worker.connected.connect(self._on_ws_connected)
-        self._ws_worker.disconnected.connect(self._on_ws_disconnected)
-        self._ws_worker.sync_received.connect(self._on_sync_msg)
-        self._ws_worker.pose_received.connect(self._on_pose_msg)
-        self._ws_worker.props_received.connect(self._on_props_msg)
-        self._ws_worker.visibility_received.connect(self._on_visibility_msg)
-        self._ws_worker.bubble_show_received.connect(self._on_bubble_show_msg)
-        self._ws_worker.bubble_clear_received.connect(self._on_bubble_clear_msg)
-        self._ws_worker.shutdown_received.connect(self._on_shutdown_msg)
-
-    def _load_pose_pixmap(self, pose: str) -> QPixmap:
-        path = ASSETS_DIR / f"{pose}.png"
-        pm = QPixmap(str(path)) if path.exists() else QPixmap()
-        if pm.isNull():
-            pm = QPixmap(self._logical_size * 2, self._logical_size * 2)
-            pm.fill(Qt.GlobalColor.transparent)
-            p = QPainter(pm)
-            p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            p.setBrush(QColor(66, 133, 244, 230))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.drawEllipse(24, 24, pm.width() - 48, pm.height() - 48)
-            p.end()
-        pm.setDevicePixelRatio(2.0)
-        return pm
-
-    def _load_blink_pixmap(self, pose: str) -> QPixmap | None:
-        path = ASSETS_DIR / f"{pose}_blink.png"
-        if not path.is_file():
-            return None
-        pm = QPixmap(str(path))
-        if pm.isNull():
-            return None
-        pm.setDevicePixelRatio(2.0)
-        return pm
-
-    def _load_prop_pixmap(self, prop: str) -> QPixmap | None:
-        path = ASSETS_DIR / "props" / f"{prop}.png"
-        if not path.is_file():
-            return None
-        pm = QPixmap(str(path))
-        if pm.isNull():
-            return None
-        pm.setDevicePixelRatio(2.0)
-        return pm
-
-    def _load_drag_pixmap(self) -> QPixmap:
-        surprised_path = ASSETS_DIR / "surprised.png"
-        if surprised_path.is_file():
-            pm = QPixmap(str(surprised_path))
-            if not pm.isNull():
-                pm.setDevicePixelRatio(2.0)
-                return pm
-        return self._load_pose_pixmap("exasperated")
-
-    def _save_prefs(self) -> None:
-        _save_overlay_prefs(
-            self._prefs_path,
-            {
-                "custom_offset": list(self._custom_offset) if self._custom_offset is not None else None,
-                "sfx_enabled": bool(self._sfx_enabled),
-            },
-        )
-
-    def _connect_screen_signals(self) -> None:
-        app = QGuiApplication.instance()
-        if app is not None:
+        self._blink_wait_timer, self._blink_close_timer = QTimer(self), QTimer(self)
+        for bt, bfn in ((self._blink_wait_timer, self._on_blink_start), (self._blink_close_timer, self._on_blink_stage_tick)):
+            bt.setSingleShot(True)
+            bt.timeout.connect(bfn)
+        self._screen_connected = None
+        if (app := QGuiApplication.instance()) is not None:
             app.primaryScreenChanged.connect(self._on_primary_screen_changed)
         self._hook_primary_screen(QGuiApplication.primaryScreen())
+        self.reanchor()
+        self._tray = self._create_tray_icon()
+        for sig, slot in (
+            (self._ws_worker.connected, lambda: (self._status_action.setText("Status: Connected"), self._tray.setToolTip("Desktop Friend (Connected)"))),
+            (self._ws_worker.disconnected, lambda: (self._status_action.setText("Status: Reconnecting..."), self._tray.setToolTip("Desktop Friend (Reconnecting...)"))),
+            (self._ws_worker.sync_received, self._on_sync_msg),
+            (self._ws_worker.pose_received, lambda m: self.set_pose(str(m.get("pose", "")), transition_ms=int(m.get("transition_ms", self._default_transition_ms)))),
+            (self._ws_worker.props_received, lambda m: self.set_props(m["props"]) if isinstance(m.get("props"), list) else None),
+            (self._ws_worker.visibility_received, self._on_visibility_msg),
+            (self._ws_worker.bubble_show_received, self._on_bubble_show_msg),
+            (self._ws_worker.bubble_clear_received, lambda _m: self._clear_bubble()),
+            (self._ws_worker.v2_msg_received, self._on_v2_msg),
+            (self._ws_worker.shutdown_received, self._shutdown_local),
+        ):
+            sig.connect(slot)
+
+    def _scale_pixmap_if_needed(self, pm: QPixmap) -> QPixmap:
+        max_px = self._logical_size * 2
+        if pm.width() > max_px or pm.height() > max_px:
+            pm = pm.scaled(max_px, max_px, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        pm.setDevicePixelRatio(2.0)
+        return pm
+
+    def _load_pose_pixmap(self, pose: str) -> QPixmap:
+        for p in (ASSETS_DIR / f"{pose}.png", ASSETS_DIR / "chill.png"):
+            if p.is_file():
+                pm = QPixmap(str(p))
+                if not pm.isNull():
+                    return self._scale_pixmap_if_needed(pm)
+        pm = QPixmap(self._logical_size * 2, self._logical_size * 2)
+        pm.fill(Qt.GlobalColor.transparent)
+        pm.setDevicePixelRatio(2.0)
+        return pm
+
+    def _load_opt_pixmap(self, path: Path) -> QPixmap | None:
+        if not path.is_file():
+            return None
+        pm = QPixmap(str(path))
+        if pm.isNull():
+            return None
+        return self._scale_pixmap_if_needed(pm)
+
+    def _save_prefs(self) -> None:
+        _save_overlay_prefs(self._prefs_path, {"custom_offset": list(self._custom_offset) if self._custom_offset is not None else None, "sfx_enabled": bool(self._sfx_enabled), "auto_perch": bool(self._auto_perch)})
 
     def _hook_primary_screen(self, screen: Any) -> None:
         if self._screen_connected is not None:
@@ -1229,90 +1021,149 @@ class AvatarOverlay(QWidget):
         self.reanchor()
 
     def _screen_available_rect(self) -> tuple[int, int, int, int]:
-        screen = self.screen() or QGuiApplication.primaryScreen()
-        if screen is None:
+        scr = self.screen() or QGuiApplication.primaryScreen()
+        if scr is None:
             return (0, 0, 1920, 1080)
-        avail = screen.availableGeometry()
-        return (avail.x(), avail.y(), avail.width(), avail.height())
+        a = scr.availableGeometry()
+        return (a.x(), a.y(), a.width(), a.height())
 
-    def _avatar_rect_tuple(self) -> tuple[int, int, int, int]:
+    def _emit_spatial_event(self, event_name: str, *, x: int | None = None, y: int | None = None, edge: str = "") -> None:
+        fn = getattr(_proto, "msg_avatar_spatial_event", None)
+        ax, ay = (self.x() if x is None else int(x)), (self.y() if y is None else int(y))
+        self._ws_worker.send(fn(event=event_name, x=ax, y=ay, edge=edge) if callable(fn) else {"type": "avatar_spatial_event", "event": str(event_name), "x": ax, "y": ay, "edge": str(edge), "ts": time.time()})
+
+    def _reposition_attachments(self) -> None:
+        avail = self._screen_available_rect()
         g = self.geometry()
-        return (g.x(), g.y(), g.width(), g.height())
+        arect = (g.x(), g.y(), g.width(), g.height())
+        if self._bubble is not None and self._bubble.isVisible():
+            self._bubble.reposition(arect, avail)
+        if self._quick_reply is not None and self._quick_reply.isVisible():
+            self._quick_reply.reposition(arect, avail)
+
+    def _apply_spatial_placement(self, *, animate: bool = True) -> None:
+        if self._dragging or self._physics_active:
+            return
+        avail = self._screen_available_rect()
+        try:
+            raw_idle = max(0.0, float(self._idle_seconds_provider()))
+            if raw_idle < self._show_idle_base:
+                self._show_idle_base = 0.0
+            idle_s = raw_idle - self._show_idle_base
+        except Exception:
+            idle_s = 0.0
+        prev_mode = self._spatial_mode
+        req = "free_pinned" if (self._custom_offset is not None and (self._requested_spatial_mode == "free_pinned" or not self._auto_perch)) else self._requested_spatial_mode
+        eff, tx, ty, tilt = compute_spatial_target(req, avatar_size=(self.width(), self.height()), avail_rect=avail, win_rect_dip=self._win_rect_dip, is_maximized=self._win_is_maximized, is_shell=self._win_is_shell, custom_offset=self._custom_offset, margin_right=self._margin_right, margin_bottom=self._margin_bottom, hovered=self._hovered, idle_s=idle_s, auto_perch=self._auto_perch)
+        if eff == "perched_window" and self._dodge_offset_x:
+            tx = max(avail[0], min(tx + self._dodge_offset_x, avail[0] + avail[2] - self.width()))
+        self._spatial_mode, self._spatial_tilt_deg = eff, tilt
+        if eff != prev_mode and self.isVisible() and eff in ("perched_window", "edge_peek", "taskbar_dock"):
+            self._emit_spatial_event({"perched_window": "perched", "edge_peek": "peeking", "taskbar_dock": "docked"}[eff], x=tx, y=ty)
+        cx, cy = self.x(), self.y()
+        if cx == tx and cy == ty:
+            self._reposition_attachments()
+            return
+        if animate and self.isVisible() and (abs(tx - cx) > 2 or abs(ty - cy) > 2):
+            self._se_on, self._se_s, self._se_t, self._se_ts = True, (cx, cy), (tx, ty), float(self._clock())
+            self._update_scheduler(now=self._se_ts)
+        else:
+            self._se_on = False
+            self.move(tx, ty)
+            self._reposition_attachments()
+            if self.isVisible():
+                self.update()
+
+    def set_spatial_mode(self, mode: str, *, reason: str = "user") -> None:
+        del reason
+        clean = str(mode or "").strip().lower()
+        if clean in (*VALID_SPATIAL_MODES, "auto"):
+            self._requested_spatial_mode = clean
+            if clean != "free_pinned":
+                self._dodge_offset_x = 0
+            self._apply_spatial_placement(animate=self.isVisible())
 
     def reanchor(self, _rect: QRect | None = None) -> None:
-        screen = self.screen() or QGuiApplication.primaryScreen()
-        if screen is None:
+        scr = self.screen() or QGuiApplication.primaryScreen()
+        if scr is None:
             return
-        avail = screen.availableGeometry()
+        a = scr.availableGeometry()
+        if self._win_rect_dip is not None and self._auto_perch and self._requested_spatial_mode != "free_pinned" and self._spatial_mode != "free_pinned":
+            self._apply_spatial_placement(animate=False)
+            return
         if self._custom_offset is not None:
-            ox, oy = self._custom_offset
-            raw_x = avail.x() + ox
-            raw_y = avail.y() + oy
-            max_x = max(avail.left(), avail.right() - self.width() + 1)
-            max_y = max(avail.top(), avail.bottom() - self.height() + 1)
-            x = max(avail.left(), min(raw_x, max_x))
-            y = max(avail.top(), min(raw_y, max_y))
+            x = max(a.left(), min(a.x() + self._custom_offset[0], max(a.left(), a.right() - self.width() + 1)))
+            y = max(a.top(), min(a.y() + self._custom_offset[1], max(a.top(), a.bottom() - self.height() + 1)))
         else:
-            x = avail.right() - self.width() + 1 - self._margin_right
-            y = avail.bottom() - self.height() + 1 - self._margin_bottom
+            x, y = a.right() - self.width() + 1 - self._margin_right, a.bottom() - self.height() + 1 - self._margin_bottom
         self.move(x, y)
-        if self._bubble is not None and self._bubble.isVisible():
-            self._bubble.reposition(self._avatar_rect_tuple(), self._screen_available_rect())
-        if self._quick_reply is not None and self._quick_reply.isVisible():
-            self._quick_reply.reposition(self._avatar_rect_tuple(), self._screen_available_rect())
+        self._reposition_attachments()
 
     def reset_position(self) -> None:
-        """Snap avatar back to the default bottom-right anchor and clear saved offset."""
-        self._custom_offset = None
+        self._custom_offset, self._requested_spatial_mode, self._spatial_mode = None, "auto", "taskbar_dock"
+        self._dodge_offset_x, self._physics_active, self._se_on = 0, False, False
         self._save_prefs()
         self.reanchor()
 
-    def _ensure_win32_styles(self) -> None:
-        _apply_overlay_ex_styles(
-            int(self.winId()),
-            click_through_full=(self._click_through_mode == "full"),
-        )
-
     def _register_hotkey(self) -> None:
-        if sys.platform != "win32" or _user32 is None:
+        if sys.platform != "win32" or _user32 is None or not (hwnd := int(self.winId())):
             return
-        hwnd = int(self.winId())
-        if not hwnd:
-            return
-        if not self._hotkey_registered:
-            parsed = parse_win32_hotkey(self._quick_reply_hotkey)
-            if parsed is not None:
-                mods, vk = parsed
-                if _user32.RegisterHotKey(ctypes.c_void_p(hwnd), self._hotkey_id, mods, vk):
-                    self._hotkey_registered = True
-        if not self._chat_hotkey_registered:
-            parsed_chat = parse_win32_hotkey(self._chat_window_hotkey)
-            if parsed_chat is not None:
-                mods, vk = parsed_chat
-                if _user32.RegisterHotKey(ctypes.c_void_p(hwnd), self._chat_hotkey_id, mods, vk):
-                    self._chat_hotkey_registered = True
+        for flag_attr, hid, spec in (("_hotkey_registered", self._hotkey_id, self._quick_reply_hotkey), ("_chat_hotkey_registered", self._chat_hotkey_id, self._chat_window_hotkey)):
+            if not getattr(self, flag_attr) and (parsed := parse_win32_hotkey(spec)) is not None:
+                if _user32.RegisterHotKey(ctypes.c_void_p(hwnd), hid, parsed[0], parsed[1]):
+                    setattr(self, flag_attr, True)
 
     def _unregister_hotkey(self) -> None:
         if sys.platform != "win32" or _user32 is None:
             return
         hwnd = int(self.winId())
-        if self._hotkey_registered and hwnd:
-            _user32.UnregisterHotKey(ctypes.c_void_p(hwnd), self._hotkey_id)
-        self._hotkey_registered = False
-        if self._chat_hotkey_registered and hwnd:
-            _user32.UnregisterHotKey(ctypes.c_void_p(hwnd), self._chat_hotkey_id)
-        self._chat_hotkey_registered = False
+        for flag_attr, hid in (("_hotkey_registered", self._hotkey_id), ("_chat_hotkey_registered", self._chat_hotkey_id)):
+            if getattr(self, flag_attr) and hwnd:
+                _user32.UnregisterHotKey(ctypes.c_void_p(hwnd), hid)
+            setattr(self, flag_attr, False)
 
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
-        self._ensure_win32_styles()
+        now = float(self._clock())
+        self._last_cursor_move_ts = self._last_tick_ts = now
+        try:
+            self._show_idle_base = max(0.0, float(self._idle_seconds_provider()))
+        except Exception:
+            self._show_idle_base = 0.0
+        _apply_overlay_ex_styles(int(self.winId()), click_through_full=(self._click_through_mode == "full"))
         self._register_hotkey()
+        if self._blink_pixmap is None and self._has_blink_asset:
+            self._blink_pixmap = self._load_opt_pixmap(self._blink_path)
         self._schedule_next_blink()
+        self._update_scheduler(now=now)
 
     def closeEvent(self, event: Any) -> None:
+        self._anim_timer.stop()
+        self._anim_fps = 0
+        if self._dodge_restore_timer is not None:
+            self._dodge_restore_timer.stop()
         self._pause_blinking()
         self._unregister_hotkey()
         super().closeEvent(event)
+
+    def enterEvent(self, event: Any) -> None:
+        self._hovered, now = True, float(self._clock())
+        self._last_cursor_move_ts = now
+        if self._spatial_mode == "edge_peek":
+            self._apply_spatial_placement(animate=True)
+        self._schedule_next_blink()
+        self._update_scheduler(now=now)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: Any) -> None:
+        self._hovered = self._prox = False
+        self._c_lean, self._c_iris = 0.0, (0.0, 0.0)
+        if self._spatial_mode == "edge_peek":
+            self._apply_spatial_placement(animate=True)
+        self._update_scheduler(now=float(self._clock()))
+        if self.isVisible():
+            self.update()
+        super().leaveEvent(event)
 
     def nativeEvent(self, eventType: Any, message: Any) -> tuple[bool, int]:
         if sys.platform == "win32" and eventType == b"windows_generic_MSG" and message is not None:
@@ -1320,13 +1171,11 @@ class AvatarOverlay(QWidget):
                 win_msg = wt.MSG.from_address(int(message))
                 if win_msg.message == _WM_HOTKEY:
                     wp = int(win_msg.wParam)
-                    if wp == self._hotkey_id:
-                        if not self._fullscreen_hidden and not self._manual_hidden:
-                            self.toggle_quick_reply()
+                    if wp == self._hotkey_id and not self._fullscreen_hidden and not self._manual_hidden:
+                        self.toggle_quick_reply()
                         return True, 0
-                    if wp == self._chat_hotkey_id:
-                        if not self._fullscreen_hidden:
-                            self.open_chat_window()
+                    if wp == self._chat_hotkey_id and not self._fullscreen_hidden:
+                        self.open_chat_window()
                         return True, 0
             except Exception:
                 pass
@@ -1334,52 +1183,60 @@ class AvatarOverlay(QWidget):
 
     def set_click_through_mode(self, mode: str) -> None:
         self._click_through_mode = "full" if mode == "full" else "alpha"
-        self._ensure_win32_styles()
+        _apply_overlay_ex_styles(int(self.winId()), click_through_full=(self._click_through_mode == "full"))
         if self._bubble is not None:
             self._bubble.set_click_through(self._click_through_mode == "full")
-        if hasattr(self, "_alpha_action") and hasattr(self, "_full_action"):
+        if hasattr(self, "_alpha_action"):
             self._alpha_action.setChecked(self._click_through_mode == "alpha")
             self._full_action.setChecked(self._click_through_mode == "full")
+
+    def _can_blink(self) -> bool:
+        return self._blink_enabled and not self._fullscreen_hidden and not self._manual_hidden and not self._dragging and self.isVisible() and (self._blink_pixmap is not None or self._has_blink_asset)
 
     def _pause_blinking(self) -> None:
         self._blink_wait_timer.stop()
         self._blink_close_timer.stop()
-        if self._is_blinking:
-            self._is_blinking = False
-            if self.isVisible():
-                self.update()
+        was = self._is_blinking or self._blink_stage != "open"
+        self._is_blinking, self._blink_stage = False, "open"
+        if was and self.isVisible():
+            self.update()
 
     def _schedule_next_blink(self) -> None:
         self._blink_wait_timer.stop()
-        if (
-            not self._blink_enabled
-            or self._fullscreen_hidden
-            or self._manual_hidden
-            or self._dragging
-            or not self.isVisible()
-            or self._blink_pixmap is None
-        ):
-            return
-        wait_ms = random.randint(self._blink_min_ms, self._blink_max_ms)
-        self._blink_wait_timer.start(wait_ms)
+        if self._can_blink():
+            self._blink_wait_timer.start(random.randint(self._blink_min_ms, self._blink_max_ms))
 
     def _on_blink_start(self) -> None:
-        if (
-            not self._blink_enabled
-            or self._fullscreen_hidden
-            or self._manual_hidden
-            or self._dragging
-            or not self.isVisible()
-            or self._blink_pixmap is None
-        ):
-            self._is_blinking = False
+        if not self._can_blink():
+            self._is_blinking, self._blink_stage = False, "open"
             return
-        self._is_blinking = True
+        if self._blink_pixmap is None and self._has_blink_asset:
+            self._blink_pixmap = self._load_opt_pixmap(self._blink_path)
+            if self._blink_pixmap is None:
+                self._has_blink_asset = False
+                self._is_blinking, self._blink_stage = False, "open"
+                return
+        self._is_blinking, self._blink_stage = True, "closing"
         self.update()
-        self._blink_close_timer.start(self._blink_duration_ms)
+        self._blink_close_timer.start(33)
+
+    def _on_blink_stage_tick(self) -> None:
+        if self._fullscreen_hidden or self._manual_hidden or self._dragging or not self.isVisible():
+            self._on_blink_end()
+        elif self._blink_stage == "closing":
+            self._blink_stage = "closed"
+            self.update()
+            self._blink_close_timer.start(max(40, self._blink_duration_ms - 35))
+        elif self._blink_stage == "closed":
+            self._blink_stage = "opening"
+            self.update()
+            self._blink_close_timer.start(33)
+        else:
+            self._on_blink_end()
 
     def _on_blink_end(self) -> None:
-        self._is_blinking = False
+        self._blink_close_timer.stop()
+        self._is_blinking, self._blink_stage = False, "open"
         if self.isVisible():
             self.update()
         self._schedule_next_blink()
@@ -1395,160 +1252,464 @@ class AvatarOverlay(QWidget):
 
         self._pause_blinking()
         target_pm = self._load_pose_pixmap(pose)
-        self._blink_pixmap = self._load_blink_pixmap(pose)
+        self._blink_path = ASSETS_DIR / f"{pose}_blink.png"
+        self._blink_pixmap = self._load_opt_pixmap(self._blink_path)
+        self._has_blink_asset = self._blink_pixmap is not None
+        self._ml_cache = _load_manifest_pose_layers(self._manifest_path, pose)
+        self._tp_key = None
         dur_ms = self._default_transition_ms if transition_ms is None else max(0, int(transition_ms))
         if dur_ms <= 0 or not self.isVisible():
-            self._anim_timer.stop()
-            self._prev_pixmap = None
-            self._next_pixmap = None
-            self._anim_progress = 1.0
-            self._current_pixmap = target_pm
+            self._prev_pixmap = self._next_pixmap = None
+            self._anim_progress, self._current_pixmap = 1.0, target_pm
             if self.isVisible():
                 self.update()
             self._schedule_next_blink()
+            self._update_scheduler(now=float(self._clock()))
             return
-
-        self._prev_pixmap = self._current_pixmap
-        self._next_pixmap = target_pm
-        self._anim_progress = 0.0
-        self._anim_start_ts = time.monotonic()
-        self._anim_duration_s = dur_ms / 1000.0
-        if not self._anim_timer.isActive():
-            self._anim_timer.start()
+        self._prev_pixmap, self._next_pixmap, self._anim_progress = self._current_pixmap, target_pm, 0.0
+        self._anim_start_ts, self._anim_duration_s = float(self._clock()), dur_ms / 1000.0
         self._schedule_next_blink()
+        self._update_scheduler(now=self._anim_start_ts)
 
     def set_props(self, props: Iterable[str]) -> None:
-        """Update active layered prop PNGs, keeping only currently active props in RAM."""
-        normalized = normalize_props(props)
-        if normalized == self._active_props:
+        norm = normalize_props(props)
+        if norm == self._active_props:
             return
-        self._active_props = normalized
-        keep = set(normalized)
-        for existing in list(self._prop_pixmaps):
-            if existing not in keep:
-                del self._prop_pixmaps[existing]
-        for prop in normalized:
-            if prop not in self._prop_pixmaps:
-                pm = self._load_prop_pixmap(prop)
-                if pm is not None:
-                    self._prop_pixmaps[prop] = pm
+        self._active_props = norm
+        for k in [x for x in self._prop_pixmaps if x not in norm]:
+            del self._prop_pixmaps[k]
+        for p in norm:
+            if p not in self._prop_pixmaps and (pm := self._load_opt_pixmap(ASSETS_DIR / "props" / f"{p}.png")) is not None:
+                self._prop_pixmaps[p] = pm
         if self.isVisible():
             self.update()
 
     def reload_sprites(self) -> None:
-        """Clear Qt pixmap cache and reload ui/assets/*.png (including blinks & props) live."""
         QPixmapCache.clear()
         self._anim_timer.stop()
+        self._anim_fps = 0
         self._pause_blinking()
-        self._prev_pixmap = None
-        self._next_pixmap = None
+        self._prev_pixmap = self._next_pixmap = self._tp_pm = self._tp_key = None
         self._anim_progress = 1.0
         self._current_pixmap = self._load_pose_pixmap(self._pose)
-        self._blink_pixmap = self._load_blink_pixmap(self._pose)
+        self._blink_path = ASSETS_DIR / f"{self._pose}_blink.png"
+        self._blink_pixmap = self._load_opt_pixmap(self._blink_path)
+        self._has_blink_asset = self._blink_pixmap is not None
+        self._ml_cache = _load_manifest_pose_layers(self._manifest_path, self._pose)
         self._prop_pixmaps.clear()
-        for prop in self._active_props:
-            pm = self._load_prop_pixmap(prop)
-            if pm is not None:
-                self._prop_pixmaps[prop] = pm
-        icon_path = ASSETS_DIR / "chill.png"
-        if icon_path.exists():
-            self._tray.setIcon(QIcon(str(icon_path)))
+        for p in self._active_props:
+            if (pm := self._load_opt_pixmap(ASSETS_DIR / "props" / f"{p}.png")) is not None:
+                self._prop_pixmaps[p] = pm
+        self._tray.setIcon(self._build_tray_icon())
         if self.isVisible():
             self.update()
         self._schedule_next_blink()
+        self._update_scheduler(now=float(self._clock()))
+
+    def _trigger_recoil(self, *, dx: float = 0.0, scale_x: float = 1.0, scale_y: float = 1.0, tilt_deg: float = 0.0, duration_s: float = 0.16) -> None:
+        now = float(self._clock())
+        self._recoil_active, self._recoil_ts, self._recoil_dur = True, now, max(0.05, float(duration_s))
+        self._rp_dx = self._recoil_dx = float(dx)
+        self._rp_sx = self._recoil_sx = float(scale_x)
+        self._rp_sy = self._recoil_scale_y = float(scale_y)
+        self._rp_tilt = self._recoil_tilt = float(tilt_deg)
+        self._update_scheduler(now=now)
+
+    def evaluate_scheduler_tier(self, *, now: float | None = None) -> int:
+        cur = float(self._clock()) if now is None else float(now)
+        if self._fullscreen_hidden or self._manual_hidden or not self.isVisible():
+            self._effective_cadence_bpm = 0
+            return 0
+        cross = self._prev_pixmap is not None and self._next_pixmap is not None and self._anim_progress < 1.0
+        try:
+            raw_idle = max(0.0, float(self._idle_seconds_provider()))
+            if raw_idle < self._show_idle_base:
+                self._show_idle_base = 0.0
+            idle_s = raw_idle - self._show_idle_base
+        except Exception:
+            idle_s = 0.0
+        stat_s = max(0.0, cur - self._last_cursor_move_ts)
+        if self._dragging or self._physics_active or self._recoil_active or cross or self._se_on or self._pat_active or (self._prox and stat_s <= 1.2 and idle_s < _DESKTOP_IDLE_STOP_S):
+            self._effective_cadence_bpm = self._cadence_bpm
+            return 30
+        if idle_s >= _DESKTOP_IDLE_STOP_S or stat_s > _CURSOR_STATIONARY_IDLE_S:
+            self._effective_cadence_bpm = 0
+            return 0
+        self._effective_cadence_bpm = self._cadence_bpm
+        return 10
+
+    def _update_scheduler(self, *, now: float | None = None) -> int:
+        cur = float(self._clock()) if now is None else float(now)
+        fps = self.evaluate_scheduler_tier(now=cur)
+        prev, self._anim_fps = self._anim_fps, fps
+        if fps == 0:
+            if self._anim_timer.isActive():
+                self._anim_timer.stop()
+            self._breath_phase = self._cadence_phase = self._c_lean = 0.0
+            self._c_iris = (0.0, 0.0)
+            self._pause_blinking()
+            self._blink_pixmap = self._shadow_pixmap = self._tp_pm = self._tp_key = None
+            if prev != 0:
+                QPixmapCache.clear()
+                gc.collect()
+                if self.isVisible():
+                    self.update()
+            return 0
+        iv = self._tier3_interval_ms if fps >= 30 else self._tier2_interval_ms
+        if self._anim_timer.interval() != iv:
+            self._anim_timer.setInterval(iv)
+        if not self._anim_timer.isActive():
+            self._last_tick_ts = cur
+            self._anim_timer.start()
+        if not self._blink_wait_timer.isActive() and not self._is_blinking:
+            self._schedule_next_blink()
+        return fps
+
+    def _step_gravity(self, dt: float) -> None:
+        if not self._physics_active:
+            return
+        avail = self._screen_available_rect()
+        vx0, vy0, vw, vh = avail
+        aw, ah = self.width(), self.height()
+        max_x, floor_y = float(max(vx0, vx0 + vw - aw)), float(max(vy0, vy0 + vh - ah - self._margin_bottom))
+        if self._auto_perch and self._win_rect_dip is not None and not self._win_is_maximized and not self._win_is_shell:
+            wx, wy, ww, _ = self._win_rect_dip
+            if ww >= 240.0 and (wy - vy0) >= 96.0 and (wx <= self._phys_x + aw * 0.5 <= wx + ww - _CAPTION_EXCLUSION_DIP) and self._phys_y <= (wy - ah + 14.0):
+                floor_y = min(floor_y, wy - ah + 2.0)
+        self._vx *= 0.94 ** max(0.2, dt / 0.033)
+        self._vy += _GRAVITY_DIP_S2 * dt
+        nx, ny = self._phys_x + self._vx * dt, self._phys_y + self._vy * dt
+        if nx < vx0 or nx > max_x:
+            nx = float(vx0) if nx < vx0 else max_x
+            self._vx = (abs(self._vx) if nx == float(vx0) else -abs(self._vx)) * 0.4
+        imp = self._vy
+        if ny >= floor_y:
+            ny = floor_y
+            if not self._bounced and abs(imp) > 160.0:
+                self._vy, self._bounced, self._phys_x, self._phys_y = -0.25 * imp, True, nx, ny
+                self.move(int(round(nx)), int(round(ny)))
+                self._trigger_recoil(scale_x=1.14, scale_y=0.86, duration_s=0.18)
+                play_micro_sfx("drop", enabled=self._sfx_enabled, assets_dir=ASSETS_DIR)
+                self._reposition_attachments()
+                return
+            self._phys_x, self._phys_y, self._vx, self._vy, self._physics_active = nx, ny, 0.0, 0.0, False
+            ix, iy = int(round(nx)), int(round(ny))
+            self.move(ix, iy)
+            if imp > 80.0:
+                self._trigger_recoil(scale_x=1.14, scale_y=0.86, duration_s=0.18)
+                play_micro_sfx("drop", enabled=self._sfx_enabled, assets_dir=ASSETS_DIR)
+            ox, oy = ix - vx0, iy - vy0
+            self._custom_offset, self._requested_spatial_mode, self._spatial_mode = (ox, oy), "free_pinned", "free_pinned"
+            self._save_prefs()
+            edge = classify_edge(ix, iy, aw, ah, avail)
+            self._emit_spatial_event("dropped", x=ix, y=iy, edge=edge)
+            self._ws_worker.send(msg_avatar_moved(x=ix, y=iy, edge=edge, offset_x=ox, offset_y=oy))
+            self._reposition_attachments()
+            self._schedule_next_blink()
+            return
+        self._phys_x, self._phys_y = nx, ny
+        self.move(int(round(nx)), int(round(ny)))
+        self._reposition_attachments()
+
+    def drop_with_gravity(self, vx: float = 0.0, vy: float = 0.0) -> None:
+        self._phys_x, self._phys_y = float(self.x()), float(self.y())
+        self._vx, self._vy = max(-900.0, min(900.0, float(vx))), max(-900.0, min(900.0, float(vy)))
+        self._bounced, self._physics_active, self._se_on = False, True, False
+        self._update_scheduler(now=float(self._clock()))
 
     def _on_anim_tick(self) -> None:
-        elapsed = time.monotonic() - self._anim_start_ts
-        raw_t = min(1.0, elapsed / max(0.001, self._anim_duration_s))
-        if raw_t >= 1.0:
-            self._anim_timer.stop()
-            if self._next_pixmap is not None:
-                self._current_pixmap = self._next_pixmap
-            self._prev_pixmap = None
-            self._next_pixmap = None
-            self._anim_progress = 1.0
+        now = float(self._clock())
+        dt = max(0.001, min(0.15, now - self._last_tick_ts))
+        self._last_tick_ts = now
+        try:
+            pos = self._cursor_pos_provider()
+            cpos = (int(pos[0]), int(pos[1]))
+        except Exception:
+            cpos = None
+        if cpos is not None:
+            if self._lp_pos is None:
+                self._lp_pos = cpos
+            elif cpos != self._lp_pos:
+                self._lp_pos, self._last_cursor_move_ts = cpos, now
+                self.evaluate_cursor_proximity(float(cpos[0]), float(cpos[1]), now=now)
+        if self._prev_pixmap is not None and self._next_pixmap is not None and self._anim_progress < 1.0:
+            raw_t = min(1.0, (now - self._anim_start_ts) / max(0.001, self._anim_duration_s))
+            if raw_t >= 1.0:
+                self._current_pixmap, self._prev_pixmap, self._next_pixmap, self._anim_progress = self._next_pixmap, None, None, 1.0
+            else:
+                self._anim_progress = 1.0 - (1.0 - raw_t) ** 3
+        if self._physics_active:
+            self._step_gravity(dt)
+        if self._se_on:
+            t_e = min(1.0, (now - self._se_ts) / self._se_d)
+            e = 1.0 - (1.0 - t_e) ** 3
+            self.move(int(round(self._se_s[0] + (self._se_t[0] - self._se_s[0]) * e)), int(round(self._se_s[1] + (self._se_t[1] - self._se_s[1]) * e)))
+            self._reposition_attachments()
+            if t_e >= 1.0:
+                self._se_on = False
+        if self._recoil_active:
+            t_r = min(1.0, (now - self._recoil_ts) / self._recoil_dur)
+            if t_r >= 1.0:
+                self._recoil_active, self._recoil_dx, self._recoil_sx, self._recoil_scale_y, self._recoil_tilt = False, 0.0, 1.0, 1.0, 0.0
+            else:
+                d = (1.0 - t_r) ** 2 * math.cos(t_r * math.pi * 0.75)
+                self._recoil_dx, self._recoil_sx, self._recoil_scale_y, self._recoil_tilt = self._rp_dx * d, 1.0 + (self._rp_sx - 1.0) * d, 1.0 + (self._rp_sy - 1.0) * d, self._rp_tilt * d
+        if self._pat_active and now >= self._pat_until:
+            self._pat_active, self._pat_lean = False, 0.0
+        self._breath_phase = (self._breath_phase + 2.0 * math.pi * dt / max(2.0, float(self._breath_period_ms) / 1000.0)) % (2.0 * math.pi)
+        self._cadence_phase = (self._cadence_phase + 2.0 * math.pi * (self._effective_cadence_bpm / 60.0) * dt) % (2.0 * math.pi) if self._effective_cadence_bpm > 0 else 0.0
+        if self._update_scheduler(now=now) > 0 and self.isVisible():
             self.update()
-            return
-        self._anim_progress = 1.0 - (1.0 - raw_t) ** 3
-        self.update()
 
-    def _draw_active_props(self, painter: QPainter, target: QRect) -> None:
-        for prop in self._active_props:
-            pm = self._prop_pixmaps.get(prop)
-            if pm is not None:
-                painter.drawPixmap(target, pm)
+    def _get_tinted_pixmap(self, base_pm: QPixmap, *, is_blink: bool) -> QPixmap:
+        alpha = max(0.0, min(0.45, float(self._tint_alpha)))
+        if alpha <= 0.005 or not self._tint_hex:
+            self._tp_pm = self._tp_key = None
+            self._tp_alpha = 0.0
+            return base_pm
+        key = (self._pose, bool(is_blink), self._tint_hex, self._lamp_mode)
+        if self._tp_pm is not None and self._tp_key == key and abs(alpha - self._tp_alpha) <= 0.02:
+            return self._tp_pm
+        tc = QColor(self._tint_hex)
+        if not tc.isValid():
+            return base_pm
+        w, h = max(1, base_pm.width()), max(1, base_pm.height())
+        img = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+        p = QPainter(img)
+        p.drawPixmap(0, 0, w, h, base_pm)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)
+        tc.setAlphaF(alpha)
+        p.fillRect(0, 0, w, h, tc)
+        if self._lamp_mode in ("warm_amber", "warm_room"):
+            rim = QRadialGradient(0.0, 0.0, float(max(w, h)) * 0.75)
+            rim.setColorAt(0.0, QColor(255, 198, 120, int(round(alpha * 255 * 0.65))))
+            rim.setColorAt(1.0, QColor(255, 198, 120, 0))
+            p.fillRect(0, 0, w, h, rim)
+        p.end()
+        cached = QPixmap.fromImage(img)
+        cached.setDevicePixelRatio(base_pm.devicePixelRatio())
+        self._tp_pm, self._tp_key, self._tp_alpha = cached, key, alpha
+        return cached
 
     def paintEvent(self, event: Any) -> None:
         del event
+        self._paint_count += 1
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        w, h = float(self.width()), float(self.height())
         target = QRect(0, 0, self.width(), self.height())
-
+        def _props(rc: QRect) -> None:
+            for prop in self._active_props:
+                if (pm := self._prop_pixmaps.get(prop)) is not None:
+                    painter.drawPixmap(rc, pm)
         if self._dragging and self._drag_visual_pixmap is not None:
             painter.save()
-            cx = self.width() / 2.0
-            cy = self.height() / 2.0
-            painter.translate(cx, cy)
+            painter.translate(w * 0.5, h * 0.5)
             painter.rotate(self._drag_tilt_deg)
-            painter.translate(-cx, -cy)
+            painter.translate(-w * 0.5, -h * 0.5)
             painter.drawPixmap(target, self._drag_visual_pixmap)
-            self._draw_active_props(painter, target)
+            _props(target)
             painter.restore()
             return
-
+        bs = math.sin(self._breath_phase) if self._anim_fps > 0 else 0.0
+        cdy = 1.1 * math.sin(self._cadence_phase) if (self._effective_cadence_bpm > 0 and self._anim_fps > 0) else 0.0
+        ctilt = 1.4 * math.sin(self._cadence_phase * 0.5) if (self._effective_cadence_bpm > 0 and self._anim_fps > 0) else 0.0
+        if not self._dragging and not self._physics_active and self._spatial_mode != "edge_peek":
+            sw = max(24.0, w * 0.56 * (1.0 - 0.02 * bs))
+            if self._anim_fps > 0 and self._shadow_pixmap is None:
+                spm = QPixmap(80, 14)
+                spm.fill(Qt.GlobalColor.transparent)
+                sp = QPainter(spm)
+                grad = QRadialGradient(40.0, 7.0, 40.0)
+                grad.setColorAt(0.0, QColor(14, 12, 11, 76))
+                grad.setColorAt(0.65, QColor(14, 12, 11, 32))
+                grad.setColorAt(1.0, QColor(14, 12, 11, 0))
+                sp.setPen(Qt.PenStyle.NoPen)
+                sp.setBrush(grad)
+                sp.translate(40.0, 7.0)
+                sp.scale(1.0, 7.0 / 40.0)
+                sp.drawEllipse(QRectF(-40.0, -40.0, 80.0, 80.0))
+                sp.end()
+                self._shadow_pixmap = spm
+            if self._shadow_pixmap is not None:
+                painter.drawPixmap(QRectF(w * 0.5 + self._recoil_dx - sw * 0.5, h - 8.0, sw, 9.0), self._shadow_pixmap, QRectF(0.0, 0.0, 80.0, 14.0))
+            else:
+                painter.save()
+                grad = QRadialGradient(0.0, 0.0, 40.0)
+                grad.setColorAt(0.0, QColor(14, 12, 11, 76))
+                grad.setColorAt(0.65, QColor(14, 12, 11, 32))
+                grad.setColorAt(1.0, QColor(14, 12, 11, 0))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(grad)
+                painter.translate(w * 0.5 + self._recoil_dx, h - 3.5)
+                painter.scale(sw / 80.0, 9.0 / 80.0)
+                painter.drawEllipse(QRectF(-40.0, -40.0, 80.0, 80.0))
+                painter.restore()
+        tsx, tsy = self._recoil_sx * (1.0 - 0.004 * bs), self._recoil_scale_y * (1.0 + 0.008 * bs)
+        ttilt = self._spatial_tilt_deg + self._recoil_tilt + self._pat_lean + self._c_lean + ctilt
+        painter.save()
+        painter.translate(w * 0.5 + self._recoil_dx, h + 1.4 * bs + cdy)
+        if abs(ttilt) > 0.01:
+            painter.rotate(ttilt)
+        if abs(tsx - 1.0) > 0.0005 or abs(tsy - 1.0) > 0.0005:
+            painter.scale(tsx, tsy)
+        painter.translate(-w * 0.5, -h)
         if self._prev_pixmap is not None and self._next_pixmap is not None and self._anim_progress < 1.0:
             p = self._anim_progress
-            settle_y = int(round((1.0 - p) * 3.0))
+            shifted = target.translated(0, int(round((1.0 - p) * 3.0)))
             painter.setOpacity(1.0 - p)
-            painter.drawPixmap(target, self._prev_pixmap)
+            painter.drawPixmap(target, self._get_tinted_pixmap(self._prev_pixmap, is_blink=False))
             painter.setOpacity(p)
-            shifted = target.translated(0, settle_y)
-            painter.drawPixmap(shifted, self._next_pixmap)
-            self._draw_active_props(painter, shifted)
+            painter.drawPixmap(shifted, self._get_tinted_pixmap(self._next_pixmap, is_blink=False))
+            _props(shifted)
         else:
-            base_pm = (
-                self._blink_pixmap
-                if (self._is_blinking and self._blink_pixmap is not None)
-                else self._current_pixmap
-            )
-            painter.drawPixmap(target, base_pm)
-            self._draw_active_props(painter, target)
+            show_pat = self._pat_active and self._blink_pixmap is not None
+            blinking = bool((self._is_blinking or show_pat) and self._blink_pixmap is not None)
+            if (pack := self._ml_cache):
+                idx, idy = self._c_iris
+                for e in pack["layers"]:
+                    r, pm = e["role"], e["pixmap"]
+                    if not ((r == "eyelid_closed" and not blinking) or (r in ("eye_sclera", "iris_pair") and blinking)):
+                        painter.drawPixmap(target.translated(int(round(idx)), int(round(idy))) if r == "iris_pair" else target, pm)
+            elif show_pat or (self._is_blinking and self._blink_stage == "closed" and self._blink_pixmap is not None):
+                painter.drawPixmap(target, self._get_tinted_pixmap(self._blink_pixmap, is_blink=True))
+            elif self._is_blinking and self._blink_stage in ("closing", "opening") and self._blink_pixmap is not None:
+                painter.drawPixmap(target, self._get_tinted_pixmap(self._current_pixmap, is_blink=False))
+                painter.setOpacity(0.45)
+                painter.drawPixmap(target, self._get_tinted_pixmap(self._blink_pixmap, is_blink=True))
+                painter.setOpacity(1.0)
+            else:
+                painter.drawPixmap(target, self._get_tinted_pixmap(self._current_pixmap, is_blink=False))
+            _props(target)
+        painter.restore()
 
     def apply_visibility(self, *, visible: bool, suspend_render: bool) -> None:
         if not visible or suspend_render:
             self._anim_timer.stop()
+            self._anim_fps = self._effective_cadence_bpm = 0
             self._pause_blinking()
             self._clear_bubble()
             if self._quick_reply is not None and self._quick_reply.isVisible():
                 self._quick_reply.hide()
-            self._prev_pixmap = None
-            self._next_pixmap = None
+            self._prev_pixmap = self._next_pixmap = None
             self._anim_progress = 1.0
             if self.isVisible():
                 self.hide()
+            return
+        now = float(self._clock())
+        self._last_cursor_move_ts = now
+        self.reanchor()
+        if not self.isVisible():
+            self.show()
+        _apply_overlay_ex_styles(int(self.winId()), click_through_full=(self._click_through_mode == "full"))
+        self._schedule_next_blink()
+        self._update_scheduler(now=now)
+
+    def _on_dodge_restore(self) -> None:
+        had = self._dodge_offset_x != 0 or self._d_yield
+        self._dodge_offset_x = 0
+        if self._d_yield:
+            self._d_yield = False
+            self.setWindowOpacity(1.0)
+            _apply_overlay_ex_styles(int(self.winId()), click_through_full=(self._click_through_mode == "full"))
+        if had:
+            self._apply_spatial_placement(animate=True)
+
+    def evaluate_cursor_proximity(self, cursor_x: float, cursor_y: float, *, now: float | None = None) -> dict[str, Any]:
+        cur = float(self._clock()) if now is None else float(now)
+        wx, wy, ww, wh = float(self.x()), float(self.y()), float(self.width()), float(self.height())
+        cx, cy = wx + ww * 0.5, wy + wh * 0.5
+        dist_box = math.hypot(max(wx - cursor_x, 0.0, cursor_x - (wx + ww)), max(wy - cursor_y, 0.0, cursor_y - (wy + wh)))
+        dist_c = math.hypot(cursor_x - cx, cursor_y - cy)
+        speed = hvx = 0.0
+        if self._lc_sample is not None and (dt := cur - self._lc_sample[2]) > 0.001:
+            speed, hvx = math.hypot(cursor_x - self._lc_sample[0], cursor_y - self._lc_sample[1]) / dt, (cursor_x - self._lc_sample[0]) / dt
+        self._lc_sample = (cursor_x, cursor_y, cur)
+        in_prox = dist_c < _CURSOR_PROXIMITY_DIP
+        self._prox = in_prox
+        if in_prox:
+            nx_p, ny_p = max(-1.0, min(1.0, (cursor_x - cx) / _CURSOR_PROXIMITY_DIP)), max(-1.0, min(1.0, (cursor_y - cy) / _CURSOR_PROXIMITY_DIP))
+            self._c_lean, self._c_iris = nx_p * 2.5, (nx_p * 2.5, ny_p * 1.5)
         else:
-            self.reanchor()
-            if not self.isVisible():
-                self.show()
-            # Re-ensure WS_EX_NOACTIVATE and WS_EX_TRANSPARENT after restore.
-            self._ensure_win32_styles()
-            self._schedule_next_blink()
+            self._c_lean, self._c_iris = 0.0, (0.0, 0.0)
+        dodged = False
+        if self._spatial_mode == "perched_window" and not self._dragging and not self._physics_active and self._press_gpos is None:
+            in_chrome = self._win_rect_dip is not None and (self._win_rect_dip[1] - 6.0 <= cursor_y <= self._win_rect_dip[1] + 48.0)
+            if dist_box <= 24.0 and (speed > 120.0 or (in_chrome and abs(hvx) > 40.0)) and self._dodge_offset_x == 0 and not self._d_yield:
+                hop, avail = (44 if cursor_x <= cx else -44), self._screen_available_rect()
+                if avail[0] <= self.x() + hop <= avail[0] + avail[2] - self.width():
+                    self._dodge_offset_x = hop
+                    self._apply_spatial_placement(animate=True)
+                else:
+                    self._d_yield = True
+                    self.setWindowOpacity(0.35)
+                    if self.testAttribute(Qt.WidgetAttribute.WA_WState_Created):
+                        _apply_overlay_ex_styles(int(self.winId()), click_through_full=True)
+                self._d_until = cur + 1.2
+                if self._dodge_restore_timer is None:
+                    self._dodge_restore_timer = QTimer(self)
+                    self._dodge_restore_timer.setSingleShot(True)
+                    self._dodge_restore_timer.timeout.connect(self._on_dodge_restore)
+                self._dodge_restore_timer.start(1200)
+                self._emit_spatial_event("dodged", x=self.x(), y=self.y())
+                dodged = True
+            elif (self._dodge_offset_x or self._d_yield) and dist_box > 60.0 and cur >= self._d_until:
+                if self._dodge_restore_timer is not None:
+                    self._dodge_restore_timer.stop()
+                self._on_dodge_restore()
+        self._update_scheduler(now=cur)
+        return {"in_proximity": in_prox, "dist_box": dist_box, "speed": speed, "dodged": dodged, "dodge_offset_x": self._dodge_offset_x}
+
+    def _process_crown_pat(self, local_x: float, local_y: float, *, now: float | None = None) -> bool:
+        cur = float(self._clock()) if now is None else float(now)
+        w, h = max(1.0, float(self.width())), max(1.0, float(self.height()))
+        if not (0.21 * w <= local_x <= 0.79 * w and 0.07 * h <= local_y <= 0.36 * h):
+            return False
+        self._pat_samples.append((local_x, cur))
+        while self._pat_samples and (cur - self._pat_samples[0][1]) > 2.0:
+            self._pat_samples.popleft()
+        if len(self._pat_samples) < 2:
+            return False
+        tot = rev = ldir = 0
+        px = self._pat_samples[0][0]
+        for sx, _ in list(self._pat_samples)[1:]:
+            dx, px = sx - px, sx
+            tot += abs(dx)
+            if abs(dx) >= 4.0:
+                cd = 1 if dx > 0 else -1
+                if ldir and cd != ldir:
+                    rev += 1
+                ldir = cd
+        if tot >= 90.0 and rev >= 2 and (cur - self._last_pat_ts) >= _PAT_COOLDOWN_S:
+            dur = round(max(0.1, cur - self._pat_samples[0][1]), 2)
+            self._last_pat_ts, self._pat_active, self._pat_until = cur, True, cur + 0.9
+            if self._blink_pixmap is None and self._has_blink_asset:
+                self._blink_pixmap = self._load_opt_pixmap(self._blink_path)
+            self._pat_samples.clear()
+            self._pat_lean = 3.0 if ldir >= 0 else -3.0
+            self._trigger_recoil(scale_x=1.03, scale_y=0.96, tilt_deg=self._pat_lean, duration_s=0.22)
+            fn = getattr(_proto, "msg_avatar_patted", None)
+            self._ws_worker.send(fn(pat_count=1, duration_s=dur) if callable(fn) else {"type": "avatar_patted", "pat_count": 1, "duration_s": dur, "ts": time.time()})
+            self._update_scheduler(now=cur)
+            return True
+        return False
 
     def mousePressEvent(self, event: Any) -> None:
         if self._click_through_mode == "full":
             event.ignore()
             return
         if event.button() == Qt.MouseButton.LeftButton:
-            gpos = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else self.pos()
-            self._press_global_pos = gpos
-            self._press_window_pos = self.pos()
-            self._last_drag_x = gpos.x()
-            self._dragging = False
+            gp = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else self.pos()
+            now = float(self._clock())
+            self._press_gpos, self._press_wpos, self._last_drag_x, self._last_cursor_move_ts = gp, self.pos(), gp.x(), now
+            self._dragging = self._physics_active = False
+            self._drag_samples.clear()
+            self._drag_samples.append((float(gp.x()), float(gp.y()), now))
             event.accept()
         elif event.button() == Qt.MouseButton.RightButton:
             self._ws_worker.send(msg_avatar_clicked("right"))
-            pos = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else QPoint(0, 0)
-            self._context_menu.popup(pos)
+            self._context_menu.popup(event.globalPosition().toPoint() if hasattr(event, "globalPosition") else QPoint(0, 0))
             event.accept()
         else:
             super().mousePressEvent(event)
@@ -1557,50 +1718,39 @@ class AvatarOverlay(QWidget):
         if self._click_through_mode == "full":
             event.ignore()
             return
-        if (
-            self._press_global_pos is None
-            or self._press_window_pos is None
-            or not (event.buttons() & Qt.MouseButton.LeftButton)
-        ):
+        now = float(self._clock())
+        self._last_cursor_move_ts = now
+        if self._press_gpos is None or self._press_wpos is None or not (event.buttons() & Qt.MouseButton.LeftButton):
+            gp = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else QPoint(self.x(), self.y())
+            lx, ly = (float(event.position().x()), float(event.position().y())) if hasattr(event, "position") else (float(gp.x() - self.x()), float(gp.y() - self.y()))
+            self._process_crown_pat(lx, ly, now=now)
+            self.evaluate_cursor_proximity(float(gp.x()), float(gp.y()), now=now)
             super().mouseMoveEvent(event)
             return
-
-        gpos = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else self._press_global_pos
-        dx_total = gpos.x() - self._press_global_pos.x()
-        dy_total = gpos.y() - self._press_global_pos.y()
+        gp = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else self._press_gpos
+        self._drag_samples.append((float(gp.x()), float(gp.y()), now))
+        dxt, dyt = gp.x() - self._press_gpos.x(), gp.y() - self._press_gpos.y()
         if not self._dragging:
-            if (dx_total * dx_total + dy_total * dy_total) <= (_DRAG_THRESHOLD_PX * _DRAG_THRESHOLD_PX):
+            if (dxt * dxt + dyt * dyt) <= (_DRAG_THRESHOLD_PX * _DRAG_THRESHOLD_PX):
                 event.accept()
                 return
-            self._dragging = True
+            self._dragging, self._se_on, self._dodge_offset_x = True, False, 0
             self._pause_blinking()
-            self._drag_visual_pixmap = self._load_drag_pixmap()
+            self._drag_visual_pixmap = self._load_opt_pixmap(ASSETS_DIR / "surprised.png") or self._load_pose_pixmap("exasperated")
             self._drag_tilt_deg = -6.0
             if self._quick_reply is not None and self._quick_reply.isVisible():
                 self._quick_reply.dismiss()
-
-        screen = QGuiApplication.screenAt(gpos) or self.screen() or QGuiApplication.primaryScreen()
-        if screen is not None:
-            avail = screen.availableGeometry()
-            vx, vy, vw, vh = avail.x(), avail.y(), avail.width(), avail.height()
-        else:
-            vx, vy, vw, vh = self._screen_available_rect()
-
-        raw_x = self._press_window_pos.x() + dx_total
-        raw_y = self._press_window_pos.y() + dy_total
-        max_x = max(vx, vx + vw - self.width())
-        max_y = max(vy, vy + vh - self.height())
-        nx = max(vx, min(raw_x, max_x))
-        ny = max(vy, min(raw_y, max_y))
-
-        step_dx = gpos.x() - self._last_drag_x
-        self._last_drag_x = gpos.x()
-        if step_dx != 0:
-            self._drag_tilt_deg = max(-10.0, min(10.0, float(step_dx) * 0.8))
-
+            self._update_scheduler(now=now)
+        scr = QGuiApplication.screenAt(gp) or self.screen() or QGuiApplication.primaryScreen()
+        vx, vy, vw, vh = (scr.availableGeometry().x(), scr.availableGeometry().y(), scr.availableGeometry().width(), scr.availableGeometry().height()) if scr is not None else self._screen_available_rect()
+        nx = max(vx, min(self._press_wpos.x() + dxt, max(vx, vx + vw - self.width())))
+        ny = max(vy, min(self._press_wpos.y() + dyt, max(vy, vy + vh - self.height())))
+        sdx, self._last_drag_x = gp.x() - self._last_drag_x, gp.x()
+        if sdx:
+            self._drag_tilt_deg = max(-10.0, min(10.0, float(sdx) * 0.8))
         self.move(nx, ny)
         if self._bubble is not None and self._bubble.isVisible():
-            self._bubble.reposition(self._avatar_rect_tuple(), (vx, vy, vw, vh))
+            self._bubble.reposition((nx, ny, self.width(), self.height()), (vx, vy, vw, vh))
         self.update()
         event.accept()
 
@@ -1608,81 +1758,78 @@ class AvatarOverlay(QWidget):
         if self._click_through_mode == "full":
             event.ignore()
             return
-        if event.button() != Qt.MouseButton.LeftButton or self._press_global_pos is None:
+        if event.button() != Qt.MouseButton.LeftButton or self._press_gpos is None:
             super().mouseReleaseEvent(event)
             return
-
-        was_dragging = self._dragging
-        self._press_global_pos = None
-        self._press_window_pos = None
-        self._dragging = False
-        self._drag_tilt_deg = 0.0
-        self._drag_visual_pixmap = None
-
-        if was_dragging:
-            self._ensure_win32_styles()
+        now, was_drag = float(self._clock()), self._dragging
+        self._last_cursor_move_ts, self._press_gpos, self._press_wpos, self._drag_visual_pixmap = now, None, None, None
+        self._dragging, self._drag_tilt_deg = False, 0.0
+        if was_drag:
+            _apply_overlay_ex_styles(int(self.winId()), click_through_full=(self._click_through_mode == "full"))
             avail = self._screen_available_rect()
-            ox = self.x() - avail[0]
-            oy = self.y() - avail[1]
-            self._custom_offset = (ox, oy)
+            vx = vy = 0.0
+            if len(self._drag_samples) >= 3 and (dt := self._drag_samples[-1][2] - self._drag_samples[0][2]) >= 0.015:
+                vx = max(-900.0, min(900.0, (self._drag_samples[-1][0] - self._drag_samples[0][0]) / dt))
+                vy = max(-900.0, min(900.0, (self._drag_samples[-1][1] - self._drag_samples[0][1]) / dt))
+            if self._auto_perch and self._win_rect_dip is not None and not self._win_is_maximized and not self._win_is_shell:
+                wx, wy, ww, _ = self._win_rect_dip
+                if ww >= 240.0 and (wy - avail[1]) >= 96.0 and abs(self.y() + self.height() - wy) <= 40.0 and (wx <= self.x() + self.width() * 0.5 <= wx + ww - _CAPTION_EXCLUSION_DIP):
+                    self._custom_offset, self._requested_spatial_mode = None, "auto"
+                    self._save_prefs()
+                    self._apply_spatial_placement(animate=True)
+                    self._trigger_recoil(scale_x=1.10, scale_y=0.90, duration_s=0.16)
+                    play_micro_sfx("drop", enabled=self._sfx_enabled, assets_dir=ASSETS_DIR)
+                    self._emit_spatial_event("perched", x=self.x(), y=self.y())
+                    self._schedule_next_blink()
+                    event.accept()
+                    return
+            if math.hypot(vx, vy) >= 220.0:
+                self.drop_with_gravity(vx=vx, vy=vy)
+                event.accept()
+                return
+            ox, oy = self.x() - avail[0], self.y() - avail[1]
+            self._custom_offset, self._requested_spatial_mode, self._spatial_mode = (ox, oy), "free_pinned", "free_pinned"
             self._save_prefs()
             edge = classify_edge(self.x(), self.y(), self.width(), self.height(), avail)
+            self._trigger_recoil(scale_x=1.08, scale_y=0.92, duration_s=0.14)
             play_micro_sfx("drop", enabled=self._sfx_enabled, assets_dir=ASSETS_DIR)
-            self._ws_worker.send(
-                msg_avatar_moved(
-                    x=self.x(),
-                    y=self.y(),
-                    edge=edge,
-                    offset_x=ox,
-                    offset_y=oy,
-                )
-            )
+            self._emit_spatial_event("dropped", x=self.x(), y=self.y(), edge=edge)
+            self._ws_worker.send(msg_avatar_moved(x=self.x(), y=self.y(), edge=edge, offset_x=ox, offset_y=oy))
             self.update()
             self._schedule_next_blink()
             event.accept()
             return
-
-        now = time.monotonic()
         while self._poke_timestamps and (now - self._poke_timestamps[0]) > _POKE_WINDOW_S:
             self._poke_timestamps.popleft()
         self._poke_timestamps.append(now)
-
+        lx = float(event.position().x()) if hasattr(event, "position") else (self.width() * 0.5)
+        away = 1.0 if lx < (self.width() * 0.5) else -1.0
+        self._trigger_recoil(dx=5.0 * away, scale_x=1.06, scale_y=0.92, tilt_deg=6.0 * away, duration_s=0.14)
         if len(self._poke_timestamps) >= _POKE_THRESHOLD:
             if self._quick_reply is not None and self._quick_reply.isVisible():
                 self._quick_reply.dismiss()
             play_micro_sfx("poke", enabled=self._sfx_enabled, assets_dir=ASSETS_DIR)
             self._ws_worker.send(msg_avatar_poked(poke_count=len(self._poke_timestamps)))
-            event.accept()
-            return
-
-        self._ws_worker.send(msg_avatar_clicked("left"))
-        self.toggle_quick_reply()
+        else:
+            self._ws_worker.send(msg_avatar_clicked("left"))
+            self.toggle_quick_reply()
         event.accept()
 
+    def _build_tray_icon(self) -> QIcon:
+        base = self._current_pixmap if self._pose == "chill" else self._load_pose_pixmap("chill")
+        return QIcon(base.scaled(32, 32, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
     def _create_tray_icon(self) -> QSystemTrayIcon:
-        icon_path = ASSETS_DIR / "chill.png"
-        icon = QIcon(str(icon_path)) if icon_path.exists() else QIcon()
-        tray = QSystemTrayIcon(icon, self)
+        tray = QSystemTrayIcon(self._build_tray_icon(), self)
         tray.setToolTip("Desktop Friend (Connecting...)")
-
         menu = QMenu()
-        self._status_action = QAction("Status: Connecting...", menu)
+        self._status_action = menu.addAction("Status: Connecting...")
         self._status_action.setEnabled(False)
-        menu.addAction(self._status_action)
         menu.addSeparator()
-
-        self._quick_reply_action = QAction("Quick Reply...", menu)
-        self._quick_reply_action.triggered.connect(self.open_quick_reply)
-        menu.addAction(self._quick_reply_action)
-
-        self._open_chat_action = QAction("Open Chat Window...", menu)
-        self._open_chat_action.triggered.connect(self.open_chat_window)
-        menu.addAction(self._open_chat_action)
-
-        self._copy_last_action = QAction("Copy Last Message", menu)
+        self._quick_reply_action = menu.addAction("Quick Reply...", self.open_quick_reply)
+        self._open_chat_action = menu.addAction("Open Chat Window...", self.open_chat_window)
+        self._copy_last_action = menu.addAction("Copy Last Message", self.copy_last_bubble_text)
         self._copy_last_action.setEnabled(False)
-        self._copy_last_action.triggered.connect(self.copy_last_bubble_text)
-        menu.addAction(self._copy_last_action)
 
         pose_menu = menu.addMenu("Pose")
         pose_group = QActionGroup(pose_menu)
@@ -1705,124 +1852,61 @@ class AvatarOverlay(QWidget):
         self._full_action.setChecked(self._click_through_mode == "full")
         self._alpha_action.triggered.connect(lambda: self.set_click_through_mode("alpha"))
         self._full_action.triggered.connect(lambda: self.set_click_through_mode("full"))
-        ct_group.addAction(self._alpha_action)
-        ct_group.addAction(self._full_action)
-        ct_menu.addAction(self._alpha_action)
-        ct_menu.addAction(self._full_action)
+        for a in (self._alpha_action, self._full_action):
+            ct_group.addAction(a)
+            ct_menu.addAction(a)
 
-        self._toggle_hide_action = QAction("Hide Avatar", menu)
-        self._toggle_hide_action.triggered.connect(self._on_toggle_manual_hide)
-        menu.addAction(self._toggle_hide_action)
-
+        self._toggle_hide_action = menu.addAction("Hide Avatar", self._on_toggle_manual_hide)
         focus_menu = menu.addMenu("Focus Session")
-        self._focus_status_action = QAction("Active: None", focus_menu)
+        self._focus_status_action = focus_menu.addAction("Active: None")
         self._focus_status_action.setEnabled(False)
-        focus_menu.addAction(self._focus_status_action)
         focus_menu.addSeparator()
-
         for goal_label, keywords, processes in FOCUS_SESSION_PRESETS:
-            preset_act = QAction(f"Start: {goal_label}", focus_menu)
-            preset_act.triggered.connect(
-                lambda checked=False, g=goal_label, kw=list(keywords), pr=list(processes): self._on_start_focus_session(g, kw, pr)
-            )
-            focus_menu.addAction(preset_act)
-
-        custom_focus = QAction("Custom Focus Goal...", focus_menu)
-        custom_focus.triggered.connect(self._on_custom_focus_session)
-        focus_menu.addAction(custom_focus)
+            focus_menu.addAction(f"Start: {goal_label}", lambda checked=False, g=goal_label, kw=list(keywords), pr=list(processes): (self._update_focus_menu_state(g), self._ws_worker.send(msg_set_contract(goal=g, keywords=kw, processes=pr))))
+        focus_menu.addAction("Custom Focus Goal...", self._on_custom_focus_session)
         focus_menu.addSeparator()
-
-        self._complete_focus_action = QAction("Complete Focus Session", focus_menu)
+        self._complete_focus_action = focus_menu.addAction("Complete Focus Session", lambda: (self._update_focus_menu_state(None), self._ws_worker.send(msg_set_contract(clear=True, completed=True))))
+        self._cancel_focus_action = focus_menu.addAction("Cancel Focus Session", lambda: (self._update_focus_menu_state(None), self._ws_worker.send(msg_set_contract(clear=True, completed=False))))
         self._complete_focus_action.setEnabled(False)
-        self._complete_focus_action.triggered.connect(lambda: self._on_end_focus_session(completed=True))
-        focus_menu.addAction(self._complete_focus_action)
-
-        self._cancel_focus_action = QAction("Cancel Focus Session", focus_menu)
         self._cancel_focus_action.setEnabled(False)
-        self._cancel_focus_action.triggered.connect(lambda: self._on_end_focus_session(completed=False))
-        focus_menu.addAction(self._cancel_focus_action)
 
-        self._snark_lock_action = QAction("Rough Day / Chill Mode (0% Snark)", menu, checkable=True)
-        self._snark_lock_action.setChecked(self._snark_locked)
-        self._snark_lock_action.triggered.connect(self._on_toggle_snark_lock)
-        menu.addAction(self._snark_lock_action)
+        def _chk(label: str, state: bool, slot: Any) -> QAction:
+            a = QAction(label, menu, checkable=True)
+            a.setChecked(state)
+            a.triggered.connect(slot)
+            menu.addAction(a)
+            return a
 
-        self._privacy_mode_action = QAction("Privacy Mode (Local Ollama Only)", menu, checkable=True)
-        self._privacy_mode_action.setChecked(self._privacy_mode)
-        self._privacy_mode_action.triggered.connect(self._on_toggle_privacy_mode)
-        menu.addAction(self._privacy_mode_action)
-
-        self._screen_peek_action = QAction("Allow Screen Peek", menu, checkable=True)
-        self._screen_peek_action.setChecked(self._allow_assistant_peek)
-        self._screen_peek_action.triggered.connect(self._on_toggle_screen_peek)
-        menu.addAction(self._screen_peek_action)
-
-        self._mute_sfx_action = QAction("Mute Micro-SFX", menu, checkable=True)
-        self._mute_sfx_action.setChecked(not self._sfx_enabled)
-        self._mute_sfx_action.triggered.connect(self._on_toggle_mute_sfx)
-        menu.addAction(self._mute_sfx_action)
-
-        self._reset_pos_action = QAction("Reset Avatar Position", menu)
-        self._reset_pos_action.triggered.connect(self.reset_position)
-        menu.addAction(self._reset_pos_action)
-
-        self._test_bubble_action = QAction("Trigger Test Bubble", menu)
-        self._test_bubble_action.triggered.connect(self._on_trigger_test_bubble)
-        menu.addAction(self._test_bubble_action)
-
-        self._memory_viewer_action = QAction("View / Edit Memories...", menu)
-        self._memory_viewer_action.triggered.connect(self._on_open_memory_viewer)
-        menu.addAction(self._memory_viewer_action)
-
-        self._reload_sprites_action = QAction("Reload Sprites", menu)
-        self._reload_sprites_action.triggered.connect(self.reload_sprites)
-        menu.addAction(self._reload_sprites_action)
+        self._snark_lock_action = _chk("Rough Day / Chill Mode (0% Snark)", self._snark_locked, self._on_toggle_snark_lock)
+        self._privacy_mode_action = _chk("Privacy Mode (Local Ollama Only)", self._privacy_mode, lambda c: (setattr(self, "_privacy_mode", bool(c)), self._ws_worker.send(msg_toggle_privacy_mode(enabled=self._privacy_mode, reason="tray_toggle"))))
+        self._screen_peek_action = _chk("Allow Screen Peek", self._allow_assistant_peek, lambda c: (setattr(self, "_allow_assistant_peek", bool(c)), self._ws_worker.send(msg_toggle_screen_peek(enabled=self._allow_assistant_peek, reason="tray_toggle"))))
+        self._mute_sfx_action = _chk("Mute Micro-SFX", not self._sfx_enabled, lambda c: (setattr(self, "_sfx_enabled", not bool(c)), self._save_prefs()))
+        self._auto_perch_action = _chk("Auto-Perch on Windows", self._auto_perch, self._on_toggle_auto_perch)
+        self._reset_pos_action = menu.addAction("Reset Avatar Position", self.reset_position)
+        self._test_bubble_action = menu.addAction("Trigger Test Bubble", self._on_trigger_test_bubble)
+        self._memory_viewer_action = menu.addAction("View / Edit Memories...", self._on_open_memory_viewer)
+        self._reload_sprites_action = menu.addAction("Reload Sprites", self.reload_sprites)
         menu.addSeparator()
-
-        quit_action = QAction("Quit", menu)
-        quit_action.triggered.connect(self._on_quit_requested)
-        menu.addAction(quit_action)
-
+        menu.addAction("Quit", self._on_quit_requested)
         self._context_menu = menu
         tray.setContextMenu(menu)
-        tray.activated.connect(self._on_tray_activated)
+        tray.activated.connect(lambda r: self.open_chat_window() if r == QSystemTrayIcon.ActivationReason.DoubleClick else None)
         tray.show()
         return tray
 
-    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
-        if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
-            self.open_chat_window()
-
     def _update_focus_menu_state(self, goal: str | None) -> None:
         self._active_contract_goal = goal
-        if goal:
-            self._focus_status_action.setText(f"Active: {goal}")
-            self._complete_focus_action.setEnabled(True)
-            self._cancel_focus_action.setEnabled(True)
-        else:
-            self._focus_status_action.setText("Active: None")
-            self._complete_focus_action.setEnabled(False)
-            self._cancel_focus_action.setEnabled(False)
-
-    def _on_start_focus_session(self, goal: str, keywords: list[str], processes: list[str]) -> None:
-        self._update_focus_menu_state(goal)
-        self._ws_worker.send(msg_set_contract(goal=goal, keywords=keywords, processes=processes))
+        self._focus_status_action.setText(f"Active: {goal}" if goal else "Active: None")
+        self._complete_focus_action.setEnabled(bool(goal))
+        self._cancel_focus_action.setEnabled(bool(goal))
 
     def _on_custom_focus_session(self) -> None:
         from PySide6.QtWidgets import QInputDialog
-
-        goal, ok = QInputDialog.getText(
-            None,
-            "Desktop Friend - Focus Session",
-            "What are you focusing on?",
-        )
+        goal, ok = QInputDialog.getText(None, "Desktop Friend - Focus Session", "What are you focusing on?")
         clean = goal.strip()
         if ok and clean:
-            self._on_start_focus_session(clean, [w.lower() for w in clean.split() if len(w) >= 3], [])
-
-    def _on_end_focus_session(self, *, completed: bool) -> None:
-        self._update_focus_menu_state(None)
-        self._ws_worker.send(msg_set_contract(clear=True, completed=completed))
+            self._update_focus_menu_state(clean)
+            self._ws_worker.send(msg_set_contract(goal=clean, keywords=[w.lower() for w in clean.split() if len(w) >= 3], processes=[]))
 
     def _on_toggle_snark_lock(self, checked: bool) -> None:
         self._snark_locked = bool(checked)
@@ -1830,29 +1914,19 @@ class AvatarOverlay(QWidget):
             self.set_pose("grounded")
         self._ws_worker.send(msg_toggle_snark_lock(locked=self._snark_locked, reason="tray_toggle"))
 
-    def _on_toggle_privacy_mode(self, checked: bool) -> None:
-        self._privacy_mode = bool(checked)
-        self._ws_worker.send(msg_toggle_privacy_mode(enabled=self._privacy_mode, reason="tray_toggle"))
-
-    def _on_toggle_screen_peek(self, checked: bool) -> None:
-        self._allow_assistant_peek = bool(checked)
-        self._ws_worker.send(msg_toggle_screen_peek(enabled=self._allow_assistant_peek, reason="tray_toggle"))
-
-    def _on_toggle_mute_sfx(self, checked: bool) -> None:
-        self._sfx_enabled = not bool(checked)
+    def _on_toggle_auto_perch(self, checked: bool) -> None:
+        self._auto_perch = bool(checked)
+        if not self._auto_perch:
+            self._dodge_offset_x = 0
+        elif self._requested_spatial_mode == "free_pinned" and self._custom_offset is None:
+            self._requested_spatial_mode = "auto"
         self._save_prefs()
+        self._apply_spatial_placement(animate=self.isVisible())
 
     def _on_trigger_test_bubble(self) -> None:
         if not self._ws_worker.send(msg_trigger_test_bubble()):
-            self._on_bubble_show_msg(
-                {
-                    "text": "Standing by. Local bubble check looks good.",
-                    "pose": "grounded" if self._snark_locked else "side_eye",
-                    "mood": "grounded" if self._snark_locked else "side_eye",
-                    "delay_seconds": 0.4,
-                    "duration_ms": self._default_bubble_duration_ms,
-                }
-            )
+            pose = "grounded" if self._snark_locked else "side_eye"
+            self._on_bubble_show_msg({"text": "Standing by. Local bubble check looks good.", "pose": pose, "mood": pose, "delay_seconds": 0.4, "duration_ms": self._default_bubble_duration_ms})
 
     def _on_tray_pose(self, pose: str) -> None:
         if not self._ws_worker.send(msg_request_pose(pose)):
@@ -1866,50 +1940,30 @@ class AvatarOverlay(QWidget):
         elif not self._fullscreen_hidden:
             self.apply_visibility(visible=True, suspend_render=False)
 
-    def _on_ws_connected(self) -> None:
-        self._status_action.setText("Status: Connected")
-        self._tray.setToolTip("Desktop Friend (Connected)")
-
-    def _on_ws_disconnected(self) -> None:
-        self._status_action.setText("Status: Reconnecting...")
-        self._tray.setToolTip("Desktop Friend (Reconnecting...)")
-
     def _on_sync_msg(self, msg: dict[str, Any]) -> None:
         pose = str(msg.get("pose", self._pose))
         if is_valid_pose(pose):
             self.set_pose(pose, transition_ms=0)
-        if "snark_locked" in msg:
-            self._snark_locked = bool(msg["snark_locked"])
-            self._snark_lock_action.setChecked(self._snark_locked)
-        if "privacy_mode" in msg:
-            self._privacy_mode = bool(msg["privacy_mode"])
-            self._privacy_mode_action.setChecked(self._privacy_mode)
-        if "allow_assistant_peek" in msg:
-            self._allow_assistant_peek = bool(msg["allow_assistant_peek"])
-            self._screen_peek_action.setChecked(self._allow_assistant_peek)
+        for key, attr, act in (("snark_locked", "_snark_locked", self._snark_lock_action), ("privacy_mode", "_privacy_mode", self._privacy_mode_action), ("allow_assistant_peek", "_allow_assistant_peek", self._screen_peek_action)):
+            if key in msg:
+                setattr(self, attr, bool(msg[key]))
+                act.setChecked(bool(msg[key]))
+        if "auto_grounded" in msg:
+            self._auto_grounded = bool(msg["auto_grounded"])
         if "active_contract" in msg:
-            contract = msg["active_contract"]
-            goal = str(contract.get("goal", "")) if isinstance(contract, dict) else ""
-            self._update_focus_menu_state(goal or None)
-        if "props" in msg and isinstance(msg["props"], list):
+            c = msg["active_contract"]
+            self._update_focus_menu_state(str(c.get("goal", "")) or None if isinstance(c, dict) else None)
+        if isinstance(msg.get("props"), list):
             self.set_props(msg["props"])
+        if isinstance(msg.get("state_vector"), dict):
+            self._on_v2_msg({"type": "set_inner_state", **msg["state_vector"]})
+        if isinstance(msg.get("ambient_env"), dict):
+            self._on_ambient_env_msg(msg["ambient_env"])
+        if isinstance(msg.get("spatial_mode"), str) and msg["spatial_mode"] in VALID_SPATIAL_MODES and (self._custom_offset is None or msg["spatial_mode"] == "free_pinned"):
+            self._requested_spatial_mode = msg["spatial_mode"]
         visible = bool(msg.get("visible", True))
-        suspend = bool(msg.get("suspend_render", not visible))
         self._fullscreen_hidden = not visible
-        self.apply_visibility(
-            visible=visible and not self._manual_hidden,
-            suspend_render=suspend or self._manual_hidden,
-        )
-
-    def _on_pose_msg(self, msg: dict[str, Any]) -> None:
-        pose = str(msg.get("pose", ""))
-        transition_ms = msg.get("transition_ms", self._default_transition_ms)
-        self.set_pose(pose, transition_ms=int(transition_ms))
-
-    def _on_props_msg(self, msg: dict[str, Any]) -> None:
-        raw = msg.get("props", [])
-        if isinstance(raw, list):
-            self.set_props(raw)
+        self.apply_visibility(visible=visible and not self._manual_hidden, suspend_render=bool(msg.get("suspend_render", not visible)) or self._manual_hidden)
 
     def _on_visibility_msg(self, msg: dict[str, Any]) -> None:
         visible = bool(msg.get("visible", True))
@@ -1919,52 +1973,112 @@ class AvatarOverlay(QWidget):
             self._fullscreen_hidden = True
         elif reason == "fullscreen_exited":
             self._fullscreen_hidden = False
-        self.apply_visibility(
-            visible=visible and not self._manual_hidden,
-            suspend_render=suspend or self._manual_hidden,
-        )
+        self.apply_visibility(visible=visible and not self._manual_hidden, suspend_render=suspend or self._manual_hidden)
+
+    def _on_v2_msg(self, msg: dict[str, Any]) -> None:
+        mtype = msg.get("type")
+        if mtype == "set_inner_state":
+            derived = msg.get("derived")
+            if isinstance(derived, dict):
+                if "breath_period_ms" in derived:
+                    self._breath_period_ms = max(2000, min(8000, int(derived["breath_period_ms"])))
+                if "blink_interval_ms" in derived:
+                    b_ms = max(2000, min(15000, int(derived["blink_interval_ms"])))
+                    self._blink_min_ms = max(1500, int(round(b_ms * 0.75)))
+                    self._blink_max_ms = max(self._blink_min_ms + 500, int(round(b_ms * 1.25)))
+            self._update_scheduler(now=float(self._clock()))
+        elif mtype == "set_ambient_env":
+            self._on_ambient_env_msg(msg)
+        elif mtype == "window_geometry":
+            self._on_window_geometry_msg(msg)
+        elif mtype == "set_spatial_mode":
+            self.set_spatial_mode(str(msg.get("mode", "")).strip().lower(), reason=str(msg.get("reason", "server")))
+        elif mtype == "get_perf_stats":
+            self._on_perf_stats_requested(msg)
+
+    def _on_ambient_env_msg(self, msg: dict[str, Any]) -> None:
+        if "tint_name" in msg:
+            self._tint_name = str(msg.get("tint_name") or "daylight_neutral")
+        if "tint_hex" in msg:
+            self._tint_hex = str(msg.get("tint_hex") or "#000000")
+        if "tint_alpha" in msg:
+            new_alpha = max(0.0, min(0.45, float(msg["tint_alpha"])))
+            if new_alpha <= 0.005:
+                self._tp_pm = self._tp_key = None
+                self._tp_alpha = 0.0
+            self._tint_alpha = new_alpha
+        if "lamp_mode" in msg:
+            self._lamp_mode = str(msg.get("lamp_mode") or "off")
+        if "posture_hint" in msg:
+            self._posture_hint = str(msg.get("posture_hint") or "normal")
+        if "cadence_bpm" in msg or "music_bpm_hint" in msg:
+            self._cadence_bpm = max(0, min(240, int(msg.get("cadence_bpm", msg.get("music_bpm_hint", 0)))))
+        if "tinkering_active" in msg:
+            self._tinkering_active = bool(msg["tinkering_active"])
+        self._update_scheduler(now=float(self._clock()))
+        if self.isVisible():
+            self.update()
+
+    def _on_window_geometry_msg(self, msg: dict[str, Any]) -> None:
+        rect_phys = msg.get("rect_phys")
+        if not isinstance(rect_phys, (list, tuple)) or len(rect_phys) != 4:
+            return
+        mon_rc = msg.get("mon_rc_phys") if isinstance(msg.get("mon_rc_phys"), (list, tuple)) and len(msg.get("mon_rc_phys")) == 4 else rect_phys
+        screens = QGuiApplication.screens()
+        scr = None
+        if screens:
+            mw, mh = max(1, int(mon_rc[2]) - int(mon_rc[0])), max(1, int(mon_rc[3]) - int(mon_rc[1]))
+            scr = min(screens, key=lambda s: abs(s.geometry().width() * max(0.5, float(s.devicePixelRatio())) - mw) + abs(s.geometry().height() * max(0.5, float(s.devicePixelRatio())) - mh) - (50.0 if int(mon_rc[0]) == 0 and s.geometry().x() == 0 else 0.0))
+        scr = scr or self.screen() or QGuiApplication.primaryScreen()
+        geo = scr.geometry() if scr is not None else QRect(0, 0, 1920, 1080)
+        dpr = max(0.5, float(scr.devicePixelRatio())) if scr is not None else 1.0
+        self._win_rect_dip = phys_rect_to_dip(rect_phys, mon_rc, (geo.x(), geo.y(), geo.width(), geo.height()), dpr)
+        self._win_is_maximized = bool(msg.get("is_maximized", False))
+        self._win_is_shell = bool(msg.get("is_shell", False))
+        if self._requested_spatial_mode != "free_pinned" and self._auto_perch:
+            self._apply_spatial_placement(animate=self.isVisible())
+
+    def _on_perf_stats_requested(self, msg: dict[str, Any]) -> None:
+        timers = [self._anim_timer, self._blink_wait_timer, self._blink_close_timer, self._bubble_delay_timer]
+        if self._dodge_restore_timer is not None:
+            timers.append(self._dodge_restore_timer)
+        if self._bubble is not None:
+            timers.extend([self._bubble._fade_timer, self._bubble._hold_timer, self._bubble._copied_timer])
+        active_timers = sum(1 for t in timers if t.isActive())
+        builder, req_id = getattr(_proto, "msg_perf_stats", None), msg.get("request_id")
+        if callable(builder):
+            payload = builder(paint_count=int(self._paint_count), active_timers=active_timers, anim_fps=int(self._anim_fps), request_id=str(req_id) if req_id is not None else None)
+        else:
+            payload = {"type": "perf_stats", "paint_count": int(self._paint_count), "active_timers": active_timers, "anim_fps": int(self._anim_fps), "ts": time.time()}
+            if req_id is not None:
+                payload["request_id"] = req_id
+        self._ws_worker.send(payload)
 
     def _ensure_quick_reply(self) -> Any:
         if self._quick_reply is None:
             from ui.quick_reply import QuickReplyBar
-
             bar = QuickReplyBar(width=self._quick_reply_width, gap_px=self._bubble_gap_px)
-            bar.submitted.connect(self._on_quick_reply_submitted)
+            bar.submitted.connect(lambda t, v: self._ws_worker.send(msg_quick_reply(text=t, include_vision=v)))
             bar.open_chat_requested.connect(self.open_chat_window)
             self._quick_reply = bar
         return self._quick_reply
-
-    def _on_quick_reply_submitted(self, text: str, include_vision: bool) -> None:
-        self._ws_worker.send(msg_quick_reply(text=text, include_vision=include_vision))
 
     def open_quick_reply(self) -> None:
         if self._fullscreen_hidden or self._manual_hidden:
             return
         self.reanchor()
-        bar = self._ensure_quick_reply()
-        bar.show_anchored(
-            self._avatar_rect_tuple(),
-            self._screen_available_rect(),
-            privacy_mode=self._privacy_mode,
-            snark_locked=self._snark_locked,
-        )
+        g = self.geometry()
+        self._ensure_quick_reply().show_anchored((g.x(), g.y(), g.width(), g.height()), self._screen_available_rect(), privacy_mode=self._privacy_mode, snark_locked=self._snark_locked)
 
     def toggle_quick_reply(self) -> None:
         if self._quick_reply is not None and self._quick_reply.isVisible():
             self._quick_reply.dismiss()
-            return
-        self.open_quick_reply()
+        else:
+            self.open_quick_reply()
 
     def _ensure_bubble(self) -> SpeechBubbleWindow:
         if self._bubble is None:
-            self._bubble = SpeechBubbleWindow(
-                max_width=self._bubble_max_width,
-                fade_in_ms=self._bubble_fade_in_ms,
-                fade_out_ms=self._bubble_fade_out_ms,
-                gap_px=self._bubble_gap_px,
-                fps=self._transition_fps,
-                click_through_full=(self._click_through_mode == "full"),
-            )
+            self._bubble = SpeechBubbleWindow(max_width=self._bubble_max_width, fade_in_ms=self._bubble_fade_in_ms, fade_out_ms=self._bubble_fade_out_ms, gap_px=self._bubble_gap_px, fps=self._transition_fps, click_through_full=(self._click_through_mode == "full"))
             self._bubble.open_chat_requested.connect(self.open_chat_window)
         return self._bubble
 
@@ -1986,19 +2100,16 @@ class AvatarOverlay(QWidget):
         mood = str(msg.get("mood") or (pose if isinstance(pose, str) else self._pose))
         if not is_valid_pose(mood):
             mood = self._pose
-        duration_ms = int(msg.get("duration_ms", self._default_bubble_duration_ms))
-        delay_s = max(0.0, float(msg.get("delay_seconds", 0.0)))
-
         self._bubble_delay_timer.stop()
-        self._pending_bubble = (text, mood, duration_ms)
+        self._pending_bubble = (text, mood, int(msg.get("duration_ms", self._default_bubble_duration_ms)))
+        delay_s = max(0.0, float(msg.get("delay_seconds", 0.0)))
         if delay_s > 0.0:
             self._bubble_delay_timer.start(int(round(delay_s * 1000.0)))
         else:
             self._on_bubble_delay_ready()
 
     def _on_bubble_delay_ready(self) -> None:
-        pending = self._pending_bubble
-        self._pending_bubble = None
+        pending, self._pending_bubble = self._pending_bubble, None
         if pending is None or self._manual_hidden or self._fullscreen_hidden:
             return
         text, mood, duration_ms = pending
@@ -2008,79 +2119,44 @@ class AvatarOverlay(QWidget):
         self.reanchor()
         bubble = self._ensure_bubble()
         play_micro_sfx("pop", enabled=self._sfx_enabled, assets_dir=ASSETS_DIR)
-        bubble.show_message(
-            text=text,
-            mood=mood,
-            duration_ms=duration_ms,
-            avatar_rect=self._avatar_rect_tuple(),
-            avail_rect=self._screen_available_rect(),
-        )
-
-    def _on_bubble_clear_msg(self, msg: dict[str, Any]) -> None:
-        del msg
-        self._clear_bubble()
+        g = self.geometry()
+        bubble.show_message(text=text, mood=mood, duration_ms=duration_ms, avatar_rect=(g.x(), g.y(), g.width(), g.height()), avail_rect=self._screen_available_rect())
 
     def copy_last_bubble_text(self) -> bool:
-        """Copy the most recent assistant speech-bubble text to the clipboard."""
-        if not self._last_bubble_text:
-            return False
-        return _copy_to_clipboard(self._last_bubble_text)
+        return _copy_to_clipboard(self._last_bubble_text) if self._last_bubble_text else False
 
     def open_chat_window(self) -> None:
         if self._chat_proc is not None and self._chat_proc.poll() is None:
             _focus_window_by_title(CHAT_WINDOW_TITLE)
             return
-        cmd = [
-            sys.executable,
-            str(PROJECT_ROOT / "ui" / "chat_window.py"),
-            "--ws-url",
-            self._ws_worker.ws_url,
-            "--config",
-            str(self._config_path),
-        ]
-        self._chat_proc = subprocess.Popen(cmd, cwd=str(PROJECT_ROOT))
+        self._chat_proc = subprocess.Popen([sys.executable, str(PROJECT_ROOT / "ui" / "chat_window.py"), "--ws-url", self._ws_worker.ws_url, "--config", str(self._config_path)], cwd=str(PROJECT_ROOT))
+
+    def _terminate_proc(self, attr: str) -> None:
+        proc = getattr(self, attr, None)
+        if proc is None:
+            return
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        setattr(self, attr, None)
 
     def _terminate_chat_window(self) -> None:
-        if self._chat_proc is not None:
-            if self._chat_proc.poll() is None:
-                self._chat_proc.terminate()
-                try:
-                    self._chat_proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    self._chat_proc.kill()
-                    try:
-                        self._chat_proc.wait(timeout=1.0)
-                    except subprocess.TimeoutExpired:
-                        pass
-            self._chat_proc = None
+        self._terminate_proc("_chat_proc")
 
     def _on_open_memory_viewer(self) -> None:
         if self._viewer_proc is not None and self._viewer_proc.poll() is None:
             return
-        cmd = [
-            sys.executable,
-            str(PROJECT_ROOT / "ui" / "memory_viewer.py"),
-            "--config",
-            str(self._config_path),
-        ]
-        self._viewer_proc = subprocess.Popen(cmd, cwd=str(PROJECT_ROOT))
+        self._viewer_proc = subprocess.Popen([sys.executable, str(PROJECT_ROOT / "ui" / "memory_viewer.py"), "--config", str(self._config_path)], cwd=str(PROJECT_ROOT))
 
     def _terminate_viewer(self) -> None:
-        if self._viewer_proc is not None:
-            if self._viewer_proc.poll() is None:
-                self._viewer_proc.terminate()
-                try:
-                    self._viewer_proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    self._viewer_proc.kill()
-                    try:
-                        self._viewer_proc.wait(timeout=1.0)
-                    except subprocess.TimeoutExpired:
-                        pass
-            self._viewer_proc = None
-
-    def _on_shutdown_msg(self) -> None:
-        self._shutdown_local()
+        self._terminate_proc("_viewer_proc")
 
     def _on_quit_requested(self) -> None:
         if self._quitting:
@@ -2095,6 +2171,9 @@ class AvatarOverlay(QWidget):
     def _shutdown_local(self) -> None:
         self._unregister_hotkey()
         self._anim_timer.stop()
+        self._anim_fps = 0
+        if self._dodge_restore_timer is not None:
+            self._dodge_restore_timer.stop()
         self._pause_blinking()
         self._clear_bubble()
         if self._quick_reply is not None and self._quick_reply.isVisible():
@@ -2117,62 +2196,32 @@ def _load_overlay_config(config_path: Path) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Desktop Friend PySide6 Overlay")
-    parser.add_argument("--ws-url", default=None, help="WebSocket server URL")
-    parser.add_argument("--config", default=str(PROJECT_ROOT / "plugins.toml"), help="Path to plugins.toml")
-    parser.add_argument("--pose", default=None, help="Initial pose")
-    args = parser.parse_args(argv)
-
-    config_path = Path(args.config).resolve()
-    cfg = _load_overlay_config(config_path)
-    app_cfg = cfg.get("app", {})
-    ws_cfg = cfg.get("ws", {})
-    overlay_cfg = cfg.get("overlay", {})
-    vision_cfg = cfg.get("vision", {})
-
-    ws_url = args.ws_url or f"ws://{ws_cfg.get('host', '127.0.0.1')}:{int(ws_cfg.get('port', 8765))}"
-    initial_pose = args.pose or str(app_cfg.get("default_pose", "chill"))
-
+    ap = argparse.ArgumentParser(description="Desktop Friend PySide6 Overlay")
+    ap.add_argument("--ws-url", default=None)
+    ap.add_argument("--config", default=str(PROJECT_ROOT / "plugins.toml"))
+    ap.add_argument("--pose", default=None)
+    args = ap.parse_args(argv)
+    cp = Path(args.config).resolve()
+    cfg = _load_overlay_config(cp)
+    ac, wc, ov, vc = cfg.get("app", {}), cfg.get("ws", {}), cfg.get("overlay", {}), cfg.get("vision", {})
+    pose0 = args.pose or str(ac.get("default_pose", "chill"))
     app = QApplication(sys.argv if argv is None else [sys.argv[0], *argv])
     app.setQuitOnLastWindowClosed(False)
-    QPixmapCache.setCacheLimit(512)
-
-    worker = WsClientWorker(ws_url=ws_url, initial_pose=initial_pose)
-    overlay = AvatarOverlay(
-        ws_worker=worker,
-        config_path=config_path,
-        logical_size=int(overlay_cfg.get("logical_size", 128)),
-        margin_right=int(overlay_cfg.get("margin_right", 16)),
-        margin_bottom=int(overlay_cfg.get("margin_bottom", 0)),
-        transition_ms=int(overlay_cfg.get("transition_ms", 220)),
-        transition_fps=int(overlay_cfg.get("transition_fps", 30)),
-        default_pose=initial_pose,
-        click_through_mode=str(overlay_cfg.get("click_through_mode", "alpha")),
-        bubble_max_width=int(overlay_cfg.get("bubble_max_width", 240)),
-        bubble_duration_ms=int(overlay_cfg.get("bubble_duration_ms", 5500)),
-        bubble_fade_in_ms=int(overlay_cfg.get("bubble_fade_in_ms", 160)),
-        bubble_fade_out_ms=int(overlay_cfg.get("bubble_fade_out_ms", 240)),
-        bubble_gap_px=int(overlay_cfg.get("bubble_gap_px", 8)),
-        quick_reply_hotkey=str(overlay_cfg.get("quick_reply_hotkey", "ctrl+alt+space")),
-        quick_reply_width=int(overlay_cfg.get("quick_reply_width", 310)),
-        chat_window_hotkey=str(overlay_cfg.get("chat_window_hotkey", "ctrl+alt+c")),
-        blink_enabled=bool(overlay_cfg.get("blink_enabled", True)),
-        blink_min_interval_ms=int(overlay_cfg.get("blink_min_interval_ms", 5000)),
-        blink_max_interval_ms=int(overlay_cfg.get("blink_max_interval_ms", 10000)),
-        blink_duration_ms=int(overlay_cfg.get("blink_duration_ms", 130)),
-        sfx_enabled=bool(overlay_cfg.get("sfx_enabled", True)),
-        allow_assistant_peek=bool(vision_cfg.get("allow_assistant_peek", True)),
-    )
-    overlay.show()
+    QPixmapCache.setCacheLimit(128)
+    wk = WsClientWorker(ws_url=args.ws_url or f"ws://{wc.get('host', '127.0.0.1')}:{int(wc.get('port', 8765))}", initial_pose=pose0)
+    kw = {k: ov[k] for k in ("logical_size", "margin_right", "margin_bottom", "transition_ms", "transition_fps", "click_through_mode", "bubble_max_width", "bubble_duration_ms", "bubble_fade_in_ms", "bubble_fade_out_ms", "bubble_gap_px", "quick_reply_hotkey", "quick_reply_width", "chat_window_hotkey", "blink_enabled", "blink_min_interval_ms", "blink_max_interval_ms", "blink_duration_ms", "sfx_enabled") if k in ov}
+    o = AvatarOverlay(ws_worker=wk, config_path=cp, default_pose=pose0, allow_assistant_peek=bool(vc.get("allow_assistant_peek", True)), **kw)
+    del cfg, ac, wc, ov, vc, kw
+    o.show()
     gc.collect()
-    worker.start()
-
+    _trim_process_working_set()
+    wk.start()
     try:
         return int(app.exec())
     finally:
-        overlay._terminate_chat_window()
-        overlay._terminate_viewer()
-        worker.stop()
+        o._terminate_chat_window()
+        o._terminate_viewer()
+        wk.stop()
 
 
 if __name__ == "__main__":

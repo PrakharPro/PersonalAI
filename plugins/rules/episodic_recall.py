@@ -7,12 +7,20 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
-from core.brain import BrainContext
 from core.bus import Event, Priority
-from core.episodic import EpisodicEngine
+from core.episodic import (
+    EpisodicEngine,
+    _get_activity_log_trusted,
+    _get_v2_tier,
+    _is_grounded_locked,
+    _make_brain_context,
+    resolve_open_loop,
+    select_next_open_loop_to_surface,
+)
 from core.gate import ReactionIntent
 from core.loader import PluginContext, rule
 from core.memory import fetch_unprompted_self_log
+from core.offpeak import is_deepseek_offpeak
 from core.state import CompanionState
 from plugins.rules.brain_chat import _resolve_event_provenance
 from plugins.rules.late_night import is_late_night_time
@@ -42,26 +50,27 @@ def _inspect_local_self_check_candidates(
     *,
     now_wall: float,
 ) -> tuple[bool, tuple[str, ...]]:
-    """Inspect 24h activity log & focus sessions locally (0 tokens) before any LLM call."""
+    """Inspect 24h trusted activity log & focus sessions locally (0 tokens) before any LLM call."""
     if memory is None:
         return False, ()
     meaningful = False
-    if hasattr(memory, "get_activity_log"):
-        try:
-            recent_acts = memory.get_activity_log(since_hours=24, limit=15, now=now_wall)
-            if any(
-                str(row.get("action_type", "")).strip().lower() in _MEANINGFUL_SELF_CHECK_TYPES
-                for row in recent_acts
-            ):
-                meaningful = True
-        except Exception:
-            logger.debug("Local self-check activity_log inspection failed", exc_info=True)
+    try:
+        recent_acts = _get_activity_log_trusted(memory, since_hours=24, limit=15, now=now_wall)
+        if any(
+            str(row.get("action_type", "")).strip().lower() in _MEANINGFUL_SELF_CHECK_TYPES
+            for row in recent_acts
+        ):
+            meaningful = True
+    except Exception:
+        logger.debug("Local self-check activity_log inspection failed", exc_info=True)
 
     if not meaningful and hasattr(memory, "list_focus_sessions"):
         try:
             cutoff = now_wall - 86400.0
             sessions = memory.list_focus_sessions(days=1, limit=10, now=now_wall)
             for sess in sessions:
+                if getattr(sess, "source_trust", "system_observed") == "external_untrusted":
+                    continue
                 ref_ts = float(sess.ended_at if sess.ended_at is not None else sess.started_at)
                 if ref_ts < cutoff:
                     continue
@@ -95,14 +104,15 @@ def _inspect_local_self_check_candidates(
         "sense.idle.threshold",
         "sense.idle.resumed",
         "sense.fullscreen.exited",
+        "state.contract.set",
         "state.contract.cleared",
         "user.quick_reply",
     ),
     priority=Priority.LOW,
-    description="End-of-day episodic digest, next-day morning recall callback, and daily familiarity stats",
+    description="Sleep-time episodic diary consolidation, open_loops morning recall, and genuine engagement tracking",
 )
 class EpisodicRecallRule:
-    """Zero-polling orchestrator for episodic digests, next-day morning recall, and familiarity counters."""
+    """Zero-polling orchestrator for sleep-time diary consolidation, morning recall, and engagement stats."""
 
     def __init__(
         self,
@@ -111,11 +121,13 @@ class EpisodicRecallRule:
         wall_clock: Callable[[], float] = time.time,
         clock: Callable[[], float] = time.monotonic,
         idle_provider: Callable[[], float] = get_idle_seconds,
+        now_utc_provider: Callable[[], datetime] | None = None,
     ) -> None:
         self._now_dt_provider = now_dt_provider
         self._wall_clock = wall_clock
         self._clock = clock
         self._idle_provider = idle_provider
+        self._now_utc_provider = now_utc_provider
 
         self._ctx: PluginContext | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -125,6 +137,7 @@ class EpisodicRecallRule:
         self._recorded_active_date: str = ""
         self._recorded_late_night_date: str = ""
         self._morning_checked_date: str = ""
+        self._contract_started_wall_ts: float | None = None
         self._morning_timer: asyncio.TimerHandle | None = None
         self._pending_tasks: set[asyncio.Task[Any]] = set()
         self._self_check_away_seconds: float = 1800.0
@@ -144,12 +157,14 @@ class EpisodicRecallRule:
             ctx.config,
             now_dt_provider=self._now_dt_provider,
             wall_clock=self._wall_clock,
+            now_utc_provider=self._now_utc_provider,
         )
         self._boot_or_return_ts = self._clock()
         self._session_date = self._now_dt_provider().strftime("%Y-%m-%d")
         self._recorded_active_date = ""
         self._recorded_late_night_date = ""
         self._morning_checked_date = ""
+        self._contract_started_wall_ts = None
         self._self_check_away_seconds = max(60.0, float(ctx.config.get("self_check_away_seconds", 1800.0)))
         self._self_check_cooldown_seconds = max(0.0, float(ctx.config.get("self_check_cooldown_seconds", 14400.0)))
         self._self_check_armed = False
@@ -173,15 +188,11 @@ class EpisodicRecallRule:
                 has_act = await asyncio.to_thread(engine.has_meaningful_activity, ctx.memory)
                 if has_act:
                     await asyncio.wait_for(
-                        engine.maybe_generate_daily_digest(
-                            ctx.memory,
-                            ctx.brain,
-                            state=self._state(),
-                        ),
+                        self._run_digest(),
                         timeout=engine.config.llm_timeout_s + 0.5,
                     )
             except Exception:
-                logger.debug("Graceful shutdown episodic digest skipped/failed", exc_info=True)
+                logger.debug("Graceful shutdown episodic digest/diary skipped/failed", exc_info=True)
 
         if self._pending_tasks:
             await asyncio.gather(*list(self._pending_tasks), return_exceptions=True)
@@ -210,6 +221,16 @@ class EpisodicRecallRule:
             bus.track_task(task)
         return task
 
+    def _is_late_night(self, *, now_dt: datetime, state: CompanionState | None) -> bool:
+        ctx = self._ctx
+        late_cfg = ctx.global_config.get("rules", {}).get("late_night", {}) if ctx is not None else {}
+        return (state is not None and state.has_fact("late_night.pose_applied")) or is_late_night_time(
+            now_dt,
+            bedtime_hour=int(late_cfg.get("bedtime_hour", 1)),
+            bedtime_minute=int(late_cfg.get("bedtime_minute", 0)),
+            morning_cutoff_hour=int(late_cfg.get("morning_cutoff_hour", 5)),
+        )
+
     def _record_daily_familiarity(self, *, now_dt: datetime, state: CompanionState | None) -> None:
         ctx = self._ctx
         if ctx is None or ctx.memory is None:
@@ -218,13 +239,7 @@ class EpisodicRecallRule:
         today_str = now_dt.strftime("%Y-%m-%d")
 
         need_active = self._recorded_active_date != today_str
-        late_cfg = ctx.global_config.get("rules", {}).get("late_night", {})
-        is_late = (state is not None and state.has_fact("late_night.pose_applied")) or is_late_night_time(
-            now_dt,
-            bedtime_hour=int(late_cfg.get("bedtime_hour", 1)),
-            bedtime_minute=int(late_cfg.get("bedtime_minute", 0)),
-            morning_cutoff_hour=int(late_cfg.get("morning_cutoff_hour", 5)),
-        )
+        is_late = self._is_late_night(now_dt=now_dt, state=state)
         need_late = is_late and self._recorded_late_night_date != today_str
         if not need_active and not need_late:
             return
@@ -245,18 +260,32 @@ class EpisodicRecallRule:
 
         self._spawn_tracked(_persist(), name="episodic_recall:familiarity")
 
+    def _has_pending_morning_candidate(self, memory: Any, *, today_str: str, now_wall: float) -> bool:
+        engine = self._engine
+        if engine is None or memory is None:
+            return False
+        if engine.find_pending_morning_note(memory, today_str=today_str) is not None:
+            return True
+        if memory.get_meta("last_morning_callback_date") == today_str:
+            return False
+        if _get_v2_tier(memory) in ("settled", "old_roommate"):
+            return select_next_open_loop_to_surface(memory, now_wall=now_wall) is not None
+        return False
+
     async def _arm_morning_timer_if_pending(self) -> None:
         ctx = self._ctx
         engine = self._engine
         if ctx is None or engine is None or ctx.memory is None or not engine.config.enabled:
             return
         today_str = self._now_dt_provider().strftime("%Y-%m-%d")
-        pending = await asyncio.to_thread(
-            engine.find_pending_morning_note,
+        now_wall = float(self._wall_clock())
+        has_pending = await asyncio.to_thread(
+            self._has_pending_morning_candidate,
             ctx.memory,
             today_str=today_str,
+            now_wall=now_wall,
         )
-        if pending is None or self._ctx is None:
+        if not has_pending or self._ctx is None:
             return
 
         elapsed = max(0.0, self._clock() - self._boot_or_return_ts)
@@ -299,11 +328,17 @@ class EpisodicRecallRule:
         if idle_s >= engine.config.away_idle_cap_s:
             return
 
-        res = await engine.build_and_consume_morning_callback(
+        res: tuple[str, str, Any] | None = await engine.build_and_consume_morning_callback(
             ctx.memory,
             ctx.brain,
             state=state,
         )
+        if res is None and self._ctx is not None:
+            res = await engine.build_and_consume_open_loop_callback(
+                ctx.memory,
+                ctx.brain,
+                state=state,
+            )
         if res is None or self._ctx is None:
             return
 
@@ -313,6 +348,8 @@ class EpisodicRecallRule:
         state_after = self._state()
         if state_after is not None and state_after.fullscreen_active:
             return
+        if _is_grounded_locked(state_after):
+            pose = "grounded"
 
         intent = ReactionIntent(
             rule_id="episodic_recall",
@@ -362,7 +399,7 @@ class EpisodicRecallRule:
                     return "morning_fired", ()
                 if memory.get_meta("last_morning_callback_date") == today_str:
                     return "morning_fired", ()
-                if engine.find_pending_morning_note(memory, today_str=today_str) is not None:
+                if self._has_pending_morning_candidate(memory, today_str=today_str, now_wall=now_wall):
                     return "morning_pending", ()
 
                 last_ts = self._last_self_check_wall_ts
@@ -396,7 +433,12 @@ class EpisodicRecallRule:
             if not can_ok:
                 return
 
-            snark_locked = bool(state and (state.snark_locked or state.frustration_active))
+            grounded_locked = _is_grounded_locked(state)
+            auto_grounded = bool(
+                state.is_auto_grounded()
+                if (state is not None and hasattr(state, "is_auto_grounded"))
+                else getattr(state, "auto_grounded", False)
+            )
             fam_line = ""
             try:
                 fam_line = await asyncio.to_thread(lambda: memory.get_companion_stats().to_context_line())
@@ -405,13 +447,14 @@ class EpisodicRecallRule:
 
             cur_win = state.current_window if state is not None else None
             active_contract = state.active_contract if state is not None else None
-            brain_ctx = BrainContext(
+            brain_ctx = _make_brain_context(
                 local_time_str=self._now_dt_provider().strftime("%Y-%m-%d %H:%M (%A)"),
                 active_window_process=cur_win.process if cur_win is not None else "",
                 active_window_title=cur_win.title if cur_win is not None else "",
                 contract_goal=active_contract.goal if active_contract is not None else None,
-                snark_locked=snark_locked,
+                snark_locked=bool(state and state.snark_locked),
                 frustration_active=bool(state and state.frustration_active),
+                auto_grounded=auto_grounded,
                 privacy_mode=bool(state and state.privacy_mode),
                 contract_keywords=active_contract.target_keywords if active_contract is not None else (),
                 actions_allowed=False,
@@ -438,12 +481,13 @@ class EpisodicRecallRule:
             state_after = self._state()
             if state_after is not None and state_after.fullscreen_active:
                 return
+            grounded_after = _is_grounded_locked(state_after)
 
             self._last_self_check_wall_ts = now_wall
             clean_bubble = " ".join(str(resp.bubble).split())
             if len(clean_bubble) > 180:
                 clean_bubble = clean_bubble[:177].rstrip() + "..."
-            pose = "grounded" if snark_locked else (resp.mood if is_valid_pose(resp.mood) else "chill")
+            pose = "grounded" if grounded_after else (resp.mood if is_valid_pose(resp.mood) else "chill")
 
             def _record_check() -> None:
                 memory.set_meta("last_self_check_ts", str(now_wall))
@@ -488,13 +532,27 @@ class EpisodicRecallRule:
         if ctx is None or engine is None or ctx.memory is None or not engine.config.enabled:
             return
         try:
-            await engine.maybe_generate_daily_digest(
-                ctx.memory,
-                ctx.brain,
-                state=self._state(),
-            )
+            now_utc = engine._resolve_now_utc()
+            if (
+                hasattr(ctx.memory, "upsert_episodic_diary")
+                and hasattr(ctx.brain, "call_deepseek_json")
+                and is_deepseek_offpeak(now_utc, holidays=engine.config.offpeak_holidays)
+            ):
+                await engine.maybe_consolidate_sleep_time_diary(
+                    ctx.memory,
+                    ctx.brain,
+                    state=self._state(),
+                    now_utc=now_utc,
+                    create_legacy_followup=True,
+                )
+            else:
+                await engine.maybe_generate_daily_digest(
+                    ctx.memory,
+                    ctx.brain,
+                    state=self._state(),
+                )
         except Exception:
-            logger.debug("Episodic digest run failed", exc_info=True)
+            logger.debug("Episodic diary/digest run failed", exc_info=True)
 
     async def on_event(self, event: Event) -> None:
         if self._ctx is None or self._engine is None or self._ctx.memory is None:
@@ -520,7 +578,7 @@ class EpisodicRecallRule:
             self._boot_or_return_ts = self._clock()
             self._session_date = today_str
             self._engine.record_activity()
-            self._record_daily_familiarity(now_dt=now_dt, state=state)
+            # Zero passive uptime inflation: do NOT increment days_active or daily_engagement on boot.
             self._self_check_armed = True
             self._spawn_tracked(self._arm_morning_timer_if_pending(), name="episodic_recall:boot_arm")
             if state is None or not state.fullscreen_active:
@@ -545,7 +603,6 @@ class EpisodicRecallRule:
 
         if topic == "sense.idle.resumed":
             self._engine.record_idle_resumed()
-            self._record_daily_familiarity(now_dt=now_dt, state=state)
             away_s = max(
                 float(event.payload.get("was_idle_seconds", 0.0) or 0.0),
                 float(event.payload.get("reached_threshold", 0.0) or 0.0),
@@ -566,7 +623,6 @@ class EpisodicRecallRule:
 
         if topic in ("sense.window.changed", "sense.fullscreen.exited"):
             self._engine.record_activity()
-            self._record_daily_familiarity(now_dt=now_dt, state=state)
             if self._self_check_armed and (state is None or not state.fullscreen_active):
                 self._spawn_tracked(
                     self._maybe_run_unprompted_self_check(),
@@ -579,10 +635,67 @@ class EpisodicRecallRule:
                 )
             return
 
+        if topic == "state.contract.set":
+            self._contract_started_wall_ts = float(self._wall_clock())
+            return
+
         if topic == "state.contract.cleared":
-            self._engine.record_focus_session()
-            self._engine.record_activity()
-            self._record_daily_familiarity(now_dt=now_dt, state=state)
+            now_wall = float(self._wall_clock())
+            completed = bool(event.payload.get("completed", False))
+            inferred = bool(event.payload.get("inferred", False))
+            dismissed = bool(event.payload.get("dismissed", False))
+            goal = str(event.payload.get("goal", "") or "").strip()
+
+            focus_minutes = 0.0
+            if event.payload.get("focus_minutes") is not None:
+                try:
+                    focus_minutes = float(event.payload["focus_minutes"])
+                except (TypeError, ValueError):
+                    focus_minutes = 0.0
+            elif event.payload.get("duration_s") is not None:
+                try:
+                    focus_minutes = float(event.payload["duration_s"]) / 60.0
+                except (TypeError, ValueError):
+                    focus_minutes = 0.0
+            else:
+                start_epoch = (
+                    float(state.contract_started_epoch)
+                    if (state is not None and state.contract_started_epoch is not None)
+                    else self._contract_started_wall_ts
+                )
+                if start_epoch is not None and now_wall >= start_epoch:
+                    focus_minutes = (now_wall - start_epoch) / 60.0
+            self._contract_started_wall_ts = None
+            focus_minutes = max(0.0, min(720.0, focus_minutes))
+
+            is_real_focus = completed or (not inferred and not dismissed and focus_minutes >= 1.0)
+            if is_real_focus:
+                self._engine.record_focus_session()
+                self._engine.record_activity()
+                self._record_daily_familiarity(now_dt=now_dt, state=state)
+                memory = self._ctx.memory
+                is_late = self._is_late_night(now_dt=now_dt, state=state)
+
+                def _record_focus_engagement() -> None:
+                    if hasattr(memory, "record_daily_engagement"):
+                        memory.record_daily_engagement(
+                            today_str,
+                            sessions_completed_delta=1 if completed else 0,
+                            focus_minutes_delta=focus_minutes,
+                            late_night_shared=is_late,
+                            now=now_wall,
+                        )
+                    if completed and goal and hasattr(memory, "list_open_loops") and hasattr(memory, "resolve_open_loop"):
+                        goal_norm = " ".join(goal.split()).casefold()
+                        for lp in memory.list_open_loops(statuses=("open", "surfaced"), limit=20):
+                            lp_topic = " ".join(str(lp.get("topic", "")).split()).casefold()
+                            if lp_topic and (lp_topic == goal_norm or lp_topic in goal_norm or goal_norm in lp_topic):
+                                resolve_open_loop(memory, int(lp["id"]), status="resolved", now=now_wall)
+
+                self._spawn_tracked(
+                    asyncio.to_thread(_record_focus_engagement),
+                    name="episodic_recall:focus_engagement",
+                )
             return
 
         if topic == "user.quick_reply":

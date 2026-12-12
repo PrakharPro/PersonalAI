@@ -32,6 +32,7 @@ class ToolTier(str, Enum):
     """Execution risk tier enforced by ToolRegistry and HybridBrain."""
 
     READ_ONLY = "READ_ONLY"
+    SAFE_WRITE = "SAFE_WRITE"
     APPROVAL_REQUIRED = "APPROVAL_REQUIRED"
     BLOCKED = "BLOCKED"
 
@@ -157,9 +158,16 @@ class ToolContext:
     allow_screen_peek: bool = True
     peek_denylist: tuple[str, ...] = ()
     on_memory_mutated: Callable[[], None] | None = None
+    loaded_plugins: dict[str, Any] | None = None
+    load_errors: tuple[str, ...] = ()
+    session_tainted: bool = False
 
 
 ToolHandler = Callable[[dict[str, Any], ToolContext], Awaitable[ToolResult] | ToolResult]
+PreconditionChecker = Callable[
+    [dict[str, Any], ToolContext],
+    Awaitable[ToolResult | None] | ToolResult | None,
+]
 
 
 @dataclass(slots=True)
@@ -176,6 +184,9 @@ class ToolSpec:
     is_dev_tool: bool = False
     source: str = "builtin"
     tier_resolver: Callable[[dict[str, Any]], ToolTier] | None = None
+    untrusted_output: bool = False
+    precondition_checker: PreconditionChecker | None = None
+    max_output_chars: int | None = None
 
     def to_openai_tool(self) -> dict[str, Any]:
         return {
@@ -286,6 +297,59 @@ class ToolRegistry:
         except Exception:
             logger.debug("Failed logging tool_denied for %s", name, exc_info=True)
 
+    async def check_preconditions(
+        self,
+        name: str,
+        args: Mapping[str, Any] | None,
+        ctx: ToolContext,
+    ) -> ToolResult | None:
+        """Run tool precondition checks without consuming user approval or touching approval ledgers."""
+        spec = self.get(name)
+        if spec is None or spec.precondition_checker is None:
+            return None
+        arg_dict = dict(args or {})
+        eff_tier = self.resolve_tier(name, arg_dict)
+        out_limit = (
+            spec.max_output_chars
+            if (spec.max_output_chars is not None and spec.max_output_chars > 0)
+            else MAX_TOOL_OUTPUT_CHARS
+        )
+        try:
+            raw_res = spec.precondition_checker(arg_dict, ctx)
+            res = await raw_res if inspect.isawaitable(raw_res) else raw_res
+        except Exception as exc:
+            logger.warning("Precondition checker for '%s' raised unhandled error", name, exc_info=True)
+            res = ToolResult(
+                ok=False,
+                output=json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}),
+                summary=f"precondition check error: {type(exc).__name__}",
+                tier=eff_tier,
+                denied=False,
+                is_dev_tool=spec.is_dev_tool,
+            )
+        if res is None:
+            return None
+        res.tier = eff_tier
+        res.is_dev_tool = bool(res.is_dev_tool or spec.is_dev_tool)
+        res.denied = False
+        res.output = truncate_tool_output(res.output, out_limit)
+        if ctx.memory is not None and hasattr(ctx.memory, "log_activity"):
+            src = ctx.trigger_source if ctx.trigger_source in (
+                "user_chat", "study_copilot", "proactive_rule", "system", "worker", "rsi"
+            ) else "user_chat"
+            safe_desc = _safe_summary(res.summary or "precondition failed", max_len=140)
+            log_summary = _safe_summary(f"{name} [{eff_tier.value}] err: {safe_desc}", max_len=240)
+            try:
+                await asyncio.to_thread(
+                    ctx.memory.log_activity,
+                    "tool_call",
+                    log_summary,
+                    trigger_source=src,
+                )
+            except Exception:
+                logger.debug("Failed logging precondition failure for %s", name, exc_info=True)
+        return res
+
     async def execute(
         self,
         name: str,
@@ -331,6 +395,29 @@ class ToolRegistry:
                 is_dev_tool=spec.is_dev_tool,
             )
 
+        if ctx.session_tainted and spec.mutating:
+            await self.log_denial(name, eff_tier, "tainted_turn_mutation_blocked", ctx)
+            return ToolResult(
+                ok=False,
+                output=json.dumps(
+                    {
+                        "ok": False,
+                        "error": f"Tool '{name}' is blocked on a tainted turn.",
+                        "reason": "tainted_turn_mutation_blocked",
+                    }
+                ),
+                summary=f"{name} blocked (tainted_turn_mutation_blocked)",
+                tier=eff_tier,
+                denied=True,
+                is_dev_tool=spec.is_dev_tool,
+                metadata={"reason": "tainted_turn_mutation_blocked"},
+            )
+
+        if eff_tier == ToolTier.APPROVAL_REQUIRED:
+            pre_fail = await self.check_preconditions(name, arg_dict, ctx)
+            if pre_fail is not None:
+                return pre_fail
+
         if eff_tier == ToolTier.APPROVAL_REQUIRED and not approved:
             await self.log_denial(name, eff_tier, "missing_approval", ctx)
             return ToolResult(
@@ -341,6 +428,11 @@ class ToolRegistry:
                 denied=True,
                 is_dev_tool=spec.is_dev_tool,
             )
+
+        if eff_tier != ToolTier.APPROVAL_REQUIRED:
+            pre_fail = await self.check_preconditions(name, arg_dict, ctx)
+            if pre_fail is not None:
+                return pre_fail
 
         try:
             raw_res = spec.handler(arg_dict, ctx)
@@ -357,7 +449,12 @@ class ToolRegistry:
 
         result.tier = eff_tier
         result.is_dev_tool = bool(result.is_dev_tool or spec.is_dev_tool)
-        result.output = truncate_tool_output(result.output, MAX_TOOL_OUTPUT_CHARS)
+        out_limit = (
+            spec.max_output_chars
+            if (spec.max_output_chars is not None and spec.max_output_chars > 0)
+            else MAX_TOOL_OUTPUT_CHARS
+        )
+        result.output = truncate_tool_output(result.output, out_limit)
 
         if ctx.memory is not None and hasattr(ctx.memory, "log_activity"):
             src = ctx.trigger_source if ctx.trigger_source in (

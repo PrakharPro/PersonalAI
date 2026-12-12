@@ -2,11 +2,15 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import fnmatch
+import math
 import os
 from pathlib import Path
 import re
 import subprocess
 from typing import Any
+
+from core.tools.workspace import build_sanitized_subprocess_env
 
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+", flags=re.IGNORECASE)
@@ -82,6 +86,71 @@ def is_forbidden_secret_path(rel_path: str) -> bool:
     return False
 
 
+PROTECTED_SAFETY_PATHS: tuple[str, ...] = (
+    "core/rsi/config.py",
+    "core/rsi/analyzer.py",
+    "core/rsi/agy_session.py",
+    "core/rsi/verifier.py",
+    "core/rsi/deployer.py",
+    "core/rsi/orchestrator.py",
+    "core/tools/approval.py",
+    "core/tools/workspace.py",
+    "core/tools/registry.py",
+    "core/tools/rsi_tools.py",
+    "core/memory.py",
+    "evals/run_evals.py",
+    "evals/cases/*.json",
+    "scripts/verify_phase1_resources.py",
+    "scripts/verify_v2_resources.py",
+)
+
+_PROTECTED_SAFETY_EXACT: frozenset[str] = frozenset(
+    p.lower() for p in PROTECTED_SAFETY_PATHS if "*" not in p and "?" not in p
+)
+_PROTECTED_SAFETY_GLOBS: tuple[str, ...] = tuple(
+    p.lower() for p in PROTECTED_SAFETY_PATHS if "*" in p or "?" in p
+)
+_PROTECTED_SAFETY_DIRS: frozenset[str] = frozenset({"core/rsi", "evals/cases"})
+
+
+def is_protected_safety_path(rel_path: str) -> bool:
+    """Return True if `rel_path` targets an immutable safety, guardrail, eval, or verification path."""
+    raw_in = str(rel_path or "")
+    if "\x00" in raw_in:
+        return True
+    raw = raw_in.strip()
+    if not raw:
+        return False
+    norm = raw.replace("\\", "/")
+    if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+        return False
+    raw_parts = [p for p in norm.split("/") if p]
+    stack: list[str] = []
+    for raw_part in raw_parts:
+        stripped = raw_part.strip()
+        if not stripped or stripped == ".":
+            continue
+        win_norm = stripped.rstrip(". ")
+        if stripped == ".." or win_norm == "..":
+            if stack:
+                stack.pop()
+            else:
+                return False
+            continue
+        if not win_norm:
+            return False
+        stack.append(win_norm.lower())
+    if not stack:
+        return False
+    canon = "/".join(stack)
+    if canon in _PROTECTED_SAFETY_EXACT or canon in _PROTECTED_SAFETY_DIRS:
+        return True
+    for pat in _PROTECTED_SAFETY_GLOBS:
+        if fnmatch.fnmatchcase(canon, pat):
+            return True
+    return False
+
+
 def assert_git_repo_root(expected_root: Path) -> Path:
     """Assert `git rev-parse --show-toplevel` resolves strictly to `expected_root`."""
     expected = Path(expected_root).resolve()
@@ -113,6 +182,51 @@ def assert_git_repo_root(expected_root: Path) -> Path:
     return actual
 
 
+_UNLIMITED_CAP_STRINGS: frozenset[str] = frozenset(
+    {"unlimited", "inf", "infinity", "none", "no_limit", "nolimit"}
+)
+
+
+def _parse_cap_int(raw_val: Any, default: int) -> int:
+    """Parse a daily cap integer; `-1` or `'unlimited'` means unlimited, `0` hard-blocks."""
+    if raw_val is None or isinstance(raw_val, bool):
+        return default
+    if isinstance(raw_val, str):
+        cleaned = raw_val.strip().lower()
+        if not cleaned:
+            return default
+        if cleaned in _UNLIMITED_CAP_STRINGS:
+            return -1
+        raw_val = cleaned
+    try:
+        val = int(raw_val)
+    except (TypeError, ValueError):
+        return default
+    return -1 if val < 0 else val
+
+
+def _parse_cap_float(raw_val: Any, default: float) -> float:
+    """Parse a daily cap float; `< 0` or `'unlimited'` means unlimited, `0.0` hard-blocks."""
+    if raw_val is None or isinstance(raw_val, bool):
+        return default
+    if isinstance(raw_val, str):
+        cleaned = raw_val.strip().lower()
+        if not cleaned:
+            return default
+        if cleaned in _UNLIMITED_CAP_STRINGS:
+            return -1.0
+        raw_val = cleaned
+    try:
+        val = float(raw_val)
+    except (TypeError, ValueError):
+        return default
+    if math.isnan(val):
+        return default
+    if math.isinf(val) or val < 0.0:
+        return -1.0
+    return val
+
+
 @dataclass(slots=True)
 class RSIConfig:
     """Configuration for the Safe Autonomous Self-Improvement (RSI) Engine from [rsi]."""
@@ -122,6 +236,11 @@ class RSIConfig:
     max_rsi_runs_per_day: int = 2
     max_auto_rsi_runs_per_day: int = 1
     max_user_rsi_runs_per_day: int = 1
+    max_diagnosis_attempts_per_day: int = 3
+    max_daily_rsi_tokens: int = 80000
+    max_daily_rsi_cost_usd: float = 0.25
+    max_curiosity_wonderings_per_day: int = 1
+    max_curiosity_tokens_per_day: int = 4000
     max_plan_turns: int = 2
     max_repair_turns: int = 1
     agy_binary: str = ""
@@ -149,21 +268,37 @@ class RSIConfig:
         )
         raw_effort = str(raw.get("analyzer_reasoning_effort", "medium") or "medium").strip().lower()
         effort = raw_effort if raw_effort in ("none", "low", "medium") else "medium"
-        max_total = max(0, int(raw.get("max_rsi_runs_per_day", 2)))
-        max_auto = max(0, int(raw.get("max_auto_rsi_runs_per_day", 1)))
-        max_user = max(0, int(raw.get("max_user_rsi_runs_per_day", max(1, max_total - max_auto))))
+        max_total = _parse_cap_int(raw.get("max_rsi_runs_per_day"), 2)
+        max_auto = _parse_cap_int(raw.get("max_auto_rsi_runs_per_day"), 1)
+        default_user = -1 if max_total < 0 else (max(1, max_total - max_auto) if max_auto >= 0 else max_total)
+        max_user = _parse_cap_int(raw.get("max_user_rsi_runs_per_day"), default_user)
+        max_diag = _parse_cap_int(raw.get("max_diagnosis_attempts_per_day"), 3)
+        max_tokens = _parse_cap_int(raw.get("max_daily_rsi_tokens"), 80000)
+        max_cost = _parse_cap_float(raw.get("max_daily_rsi_cost_usd"), 0.25)
+        max_curiosity_wonderings = max(0, int(raw.get("max_curiosity_wonderings_per_day", 1)))
+        max_curiosity_tokens = max(0, int(raw.get("max_curiosity_tokens_per_day", 4000)))
+        raw_cooldown = raw.get("cooldown_minutes", 180)
+        if isinstance(raw_cooldown, str) and raw_cooldown.strip().lower() in _UNLIMITED_CAP_STRINGS:
+            cooldown_minutes = 0
+        else:
+            cooldown_minutes = max(0, int(raw_cooldown))
         return cls(
             enabled=bool(raw.get("enabled", True)),
             auto_diagnose_offpeak=bool(raw.get("auto_diagnose_offpeak", False)),
             max_rsi_runs_per_day=max_total,
             max_auto_rsi_runs_per_day=max_auto,
             max_user_rsi_runs_per_day=max_user,
+            max_diagnosis_attempts_per_day=max_diag,
+            max_daily_rsi_tokens=max_tokens,
+            max_daily_rsi_cost_usd=max_cost,
+            max_curiosity_wonderings_per_day=max_curiosity_wonderings,
+            max_curiosity_tokens_per_day=max_curiosity_tokens,
             max_plan_turns=max(1, int(raw.get("max_plan_turns", 2))),
             max_repair_turns=max(0, int(raw.get("max_repair_turns", 1))),
             agy_binary=str(raw.get("agy_binary", "") or "").strip(),
             agy_model=str(raw.get("agy_model", "") or "").strip(),
             agy_turn_timeout_s=max(5.0, float(raw.get("agy_turn_timeout_s", 420.0))),
-            cooldown_minutes=max(0, int(raw.get("cooldown_minutes", 180))),
+            cooldown_minutes=cooldown_minutes,
             analyzer_reasoning_effort=effort,
             worktrees_parent_dir=str(raw.get("worktrees_parent_dir", "") or "").strip(),
             offpeak_holidays=holidays,

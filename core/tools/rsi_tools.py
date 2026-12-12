@@ -1,12 +1,50 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import json
+from pathlib import Path
 from typing import Any
 
 from core.memory import VALID_RSI_STATUSES
 from core.rsi.config import sanitize_rsi_text
+from core.rsi.deployer import MergePreconditionError
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        norm = text[:-1] + "+00:00" if text.endswith("Z") else text
+        dt = datetime.fromisoformat(norm)
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _elapsed_seconds(iso_ts: Any, now_utc: datetime) -> int | None:
+    dt = _parse_iso_utc(iso_ts)
+    if dt is None:
+        return None
+    return max(0, int((now_utc - dt).total_seconds()))
+
+
+def _get_rsi_runtime_info(ctx: ToolContext) -> tuple[datetime, int | None, str | None]:
+    orch = getattr(ctx, "rsi_orchestrator", None)
+    now_fn = getattr(orch, "_now_utc", None) if orch is not None else None
+    if callable(now_fn):
+        raw_now = now_fn()
+        now_utc = raw_now.astimezone(timezone.utc) if raw_now.tzinfo else raw_now.replace(tzinfo=timezone.utc)
+    else:
+        now_utc = datetime.now(timezone.utc)
+    is_busy = bool(orch.is_busy()) if orch is not None and callable(getattr(orch, "is_busy", None)) else False
+    active_run_id = getattr(orch, "_active_run_id", None) if is_busy else None
+    active_stage = getattr(orch, "_active_stage", None) if is_busy else None
+    return now_utc, active_run_id, active_stage
 
 
 def _parse_run_id(raw: Any) -> int | None:
@@ -46,6 +84,7 @@ async def _handle_rsi_list_runs(args: dict[str, Any], ctx: ToolContext) -> ToolR
     except (TypeError, ValueError):
         limit = 15
 
+    now_utc, active_run_id, active_stage = _get_rsi_runtime_info(ctx)
     runs = await asyncio.to_thread(ctx.memory.list_rsi_runs, status=status, limit=limit)
     compact = [
         {
@@ -54,9 +93,13 @@ async def _handle_rsi_list_runs(args: dict[str, Any], ctx: ToolContext) -> ToolR
             "title": r["title"],
             "trigger_source": r["trigger_source"],
             "status": r["status"],
+            "is_active": bool(active_run_id is not None and int(r["id"]) == active_run_id),
+            "active_stage": active_stage if (active_run_id is not None and int(r["id"]) == active_run_id) else None,
             "branch_name": r.get("branch_name"),
             "created_at": r["created_at"],
             "updated_at": r["updated_at"],
+            "age_seconds": _elapsed_seconds(r.get("created_at"), now_utc),
+            "seconds_since_update": _elapsed_seconds(r.get("updated_at"), now_utc),
             "verification_summary": (r.get("verification") or {}).get("summary", ""),
             "error": r.get("error"),
         }
@@ -64,7 +107,15 @@ async def _handle_rsi_list_runs(args: dict[str, Any], ctx: ToolContext) -> ToolR
     ]
     return ToolResult(
         ok=True,
-        output=json.dumps({"ok": True, "count": len(compact), "runs": compact}, ensure_ascii=True),
+        output=json.dumps(
+            {
+                "ok": True,
+                "now_utc": now_utc.isoformat().replace("+00:00", "Z"),
+                "count": len(compact),
+                "runs": compact,
+            },
+            ensure_ascii=True,
+        ),
         summary=f"listed {len(compact)} rsi runs",
     )
 
@@ -92,6 +143,21 @@ async def _handle_rsi_inspect_run(args: dict[str, Any], ctx: ToolContext) -> Too
             summary=f"rsi #{rid} missing",
         )
 
+    now_utc, active_run_id, active_stage = _get_rsi_runtime_info(ctx)
+    run_id = int(run["id"])
+    is_active = bool(active_run_id is not None and run_id == active_run_id)
+    raw_wt = str(run.get("worktree_path") or "").strip()
+    worktree_workspace: str | None = None
+    if raw_wt:
+        try:
+            if Path(raw_wt).resolve().is_dir():
+                worktree_workspace = f"rsi_run_{run_id}"
+        except OSError:
+            worktree_workspace = None
+    diff_reviewed = bool(
+        hasattr(ctx.memory, "has_rsi_diff_reviewed")
+        and await asyncio.to_thread(ctx.memory.has_rsi_diff_reviewed, run_id)
+    )
     transcript_preview = [
         {
             "role": str(item.get("role", "")),
@@ -103,15 +169,24 @@ async def _handle_rsi_inspect_run(args: dict[str, Any], ctx: ToolContext) -> Too
     ]
     payload = {
         "ok": True,
+        "now_utc": now_utc.isoformat().replace("+00:00", "Z"),
         "run": {
-            "id": int(run["id"]),
+            "id": run_id,
             "slug": run["slug"],
             "title": run["title"],
             "trigger_source": run["trigger_source"],
             "status": run["status"],
+            "is_active": is_active,
+            "active_stage": active_stage if is_active else None,
             "branch_name": run.get("branch_name"),
             "base_sha": run.get("base_sha"),
+            "worktree_workspace": worktree_workspace,
+            "diff_reviewed": diff_reviewed,
             "agy_conversation_id": run.get("agy_conversation_id"),
+            "created_at": run.get("created_at"),
+            "updated_at": run.get("updated_at"),
+            "age_seconds": _elapsed_seconds(run.get("created_at"), now_utc),
+            "seconds_since_update": _elapsed_seconds(run.get("updated_at"), now_utc),
             "proposal": run.get("proposal") or {},
             "diff_stat": run.get("diff_stat") or "",
             "verification": run.get("verification") or {},
@@ -123,6 +198,100 @@ async def _handle_rsi_inspect_run(args: dict[str, Any], ctx: ToolContext) -> Too
         ok=True,
         output=json.dumps(payload, ensure_ascii=True),
         summary=f"inspected rsi #{rid} ({run['status']})",
+    )
+
+
+async def _handle_rsi_read_diff(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    deployer = getattr(ctx, "rsi_deployer", None)
+    if deployer is None or not hasattr(deployer, "read_run_diff"):
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": "RSI deployer diff reader is unavailable."}),
+            summary="rsi deployer unavailable",
+            is_dev_tool=True,
+        )
+    rid = _parse_run_id(args.get("run_id"))
+    if rid is None:
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": "Invalid positive integer run_id."}),
+            summary="invalid run_id",
+            is_dev_tool=True,
+        )
+    raw_path = args.get("path")
+    path_arg = str(raw_path).strip() if isinstance(raw_path, str) and raw_path.strip() else None
+    try:
+        res = await deployer.read_run_diff(
+            rid,
+            rel_path=path_arg,
+            record_review=True,
+            trigger_source=ctx.trigger_source,
+        )
+    except Exception as exc:
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=True),
+            summary=f"read rsi #{rid} diff failed",
+            is_dev_tool=True,
+        )
+    return ToolResult(
+        ok=True,
+        output=json.dumps(res, ensure_ascii=True),
+        summary=f"read diff for rsi #{rid} ({len(res.get('changed_files', []))} files)",
+        is_dev_tool=True,
+    )
+
+
+async def _check_rsi_merge_preconditions(args: dict[str, Any], ctx: ToolContext) -> ToolResult | None:
+    rid = _parse_run_id(args.get("run_id"))
+    if rid is None:
+        return ToolResult(
+            ok=False,
+            denied=False,
+            output=json.dumps(
+                {
+                    "ok": False,
+                    "error_code": "INVALID_RUN_ID",
+                    "failed_codes": ["INVALID_RUN_ID"],
+                    "error": "Invalid positive integer run_id.",
+                },
+                ensure_ascii=True,
+            ),
+            summary="invalid run_id",
+            metadata={"precondition_failed": True, "error_code": "INVALID_RUN_ID"},
+        )
+    deployer = getattr(ctx, "rsi_deployer", None)
+    if deployer is None or not hasattr(deployer, "check_merge_preconditions"):
+        return ToolResult(
+            ok=False,
+            denied=False,
+            output=json.dumps(
+                {
+                    "ok": False,
+                    "run_id": rid,
+                    "error_code": "DEPLOYER_UNAVAILABLE",
+                    "failed_codes": ["DEPLOYER_UNAVAILABLE"],
+                    "error": "RSI deployer is unavailable.",
+                },
+                ensure_ascii=True,
+            ),
+            summary="rsi deployer unavailable",
+            metadata={"precondition_failed": True, "error_code": "DEPLOYER_UNAVAILABLE"},
+        )
+    report = await deployer.check_merge_preconditions(rid)
+    if report.get("ok"):
+        return None
+    failed_codes = list(report.get("failed_codes") or [])
+    return ToolResult(
+        ok=False,
+        denied=False,
+        output=json.dumps(report, ensure_ascii=True),
+        summary=f"merge preconditions failed for rsi #{rid} ({', '.join(failed_codes)})",
+        metadata={
+            "precondition_failed": True,
+            "error_code": report.get("error_code"),
+            "failed_codes": failed_codes,
+        },
     )
 
 
@@ -180,6 +349,19 @@ async def _handle_rsi_merge_run(args: dict[str, Any], ctx: ToolContext) -> ToolR
 
     try:
         res = await deployer.merge_and_activate(rid)
+    except MergePreconditionError as exc:
+        failed_codes = list(exc.report.get("failed_codes") or [])
+        return ToolResult(
+            ok=False,
+            denied=False,
+            output=json.dumps(exc.report, ensure_ascii=True),
+            summary=f"merge preconditions failed for rsi #{rid} ({', '.join(failed_codes)})",
+            metadata={
+                "precondition_failed": True,
+                "error_code": exc.report.get("error_code"),
+                "failed_codes": failed_codes,
+            },
+        )
     except Exception as exc:
         return ToolResult(
             ok=False,
@@ -278,6 +460,35 @@ def register_rsi_tools(registry: ToolRegistry) -> None:
     )
     registry.register(
         ToolSpec(
+            name="rsi_read_diff",
+            description=(
+                "Read the full unified git diff, diff stat, changed files, and worktree workspace alias "
+                "(rsi_run_<id>) for an RSI upgrade run. Records a diff-review audit entry when reading the full diff."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "run_id": {
+                        "type": "integer",
+                        "description": "Numeric RSI run ID.",
+                    },
+                    "path": {
+                        "type": ["string", "null"],
+                        "description": "Optional relative file path filter inside the RSI branch.",
+                    },
+                },
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_rsi_read_diff,
+            mutating=False,
+            worker_allowed=True,
+            is_dev_tool=True,
+            source="rsi",
+            max_output_chars=128_000,
+        )
+    )
+    registry.register(
+        ToolSpec(
             name="rsi_start_upgrade",
             description=(
                 "Queue an asynchronous RSI upgrade run inside an isolated git worktree (never modifies main "
@@ -292,7 +503,7 @@ def register_rsi_tools(registry: ToolRegistry) -> None:
                     },
                 },
             },
-            tier=ToolTier.READ_ONLY,
+            tier=ToolTier.SAFE_WRITE,
             handler=_handle_rsi_start_upgrade,
             mutating=True,
             worker_allowed=False,
@@ -320,6 +531,7 @@ def register_rsi_tools(registry: ToolRegistry) -> None:
             mutating=True,
             worker_allowed=False,
             source="rsi",
+            precondition_checker=_check_rsi_merge_preconditions,
         )
     )
     registry.register(
@@ -339,7 +551,7 @@ def register_rsi_tools(registry: ToolRegistry) -> None:
                     },
                 },
             },
-            tier=ToolTier.READ_ONLY,
+            tier=ToolTier.SAFE_WRITE,
             handler=_handle_rsi_reject_run,
             mutating=True,
             worker_allowed=False,

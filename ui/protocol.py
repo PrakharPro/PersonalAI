@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
+
+PROTOCOL_VERSION: int = 2
 
 VALID_POSES: tuple[str, ...] = (
     "chill",
@@ -19,14 +21,36 @@ VALID_PROPS: tuple[str, ...] = (
     "headphones",
     "coffee",
     "notebook",
+    "rsi_wrench",
     "zzz",
+)
+
+VALID_SPATIAL_MODES: tuple[str, ...] = (
+    "perched_window",
+    "edge_peek",
+    "taskbar_dock",
+    "free_pinned",
+)
+
+VALID_ACTIVITY_KINDS: tuple[str, ...] = (
+    "idle",
+    "focus",
+    "worker_job",
+    "rsi",
+    "music",
 )
 
 OVERLAY_WINDOW_TITLE = "DesktopFriendOverlay"
 QUICK_REPLY_WINDOW_TITLE = "DesktopFriendQuickReply"
 CHAT_WINDOW_TITLE = "Desktop Friend — Chat"
+MEMORY_VIEWER_WINDOW_TITLE = "Desktop Friend — Memory Viewer"
 COMPANION_WINDOW_TITLES: frozenset[str] = frozenset(
-    {OVERLAY_WINDOW_TITLE, QUICK_REPLY_WINDOW_TITLE, CHAT_WINDOW_TITLE}
+    {
+        OVERLAY_WINDOW_TITLE,
+        QUICK_REPLY_WINDOW_TITLE,
+        CHAT_WINDOW_TITLE,
+        MEMORY_VIEWER_WINDOW_TITLE,
+    }
 )
 
 
@@ -38,6 +62,16 @@ def is_valid_pose(pose: str) -> bool:
 def is_valid_prop(prop: str) -> bool:
     """Return True if prop is one of the supported silent overlay props."""
     return prop in VALID_PROPS
+
+
+def is_valid_spatial_mode(mode: str) -> bool:
+    """Return True if mode is one of the supported v2 spatial anchoring modes."""
+    return mode in VALID_SPATIAL_MODES
+
+
+def is_valid_activity_kind(kind: str) -> bool:
+    """Return True if kind is one of the supported v2 chat activity status kinds."""
+    return kind in VALID_ACTIVITY_KINDS
 
 
 def normalize_props(props: Iterable[str]) -> list[str]:
@@ -78,10 +112,18 @@ def msg_sync(
     privacy_mode: bool | None = None,
     allow_assistant_peek: bool | None = None,
     props: list[str] | tuple[str, ...] | None = None,
+    protocol_version: int = PROTOCOL_VERSION,
+    auto_grounded: bool | None = None,
+    spatial_mode: str | None = None,
+    state_vector: Mapping[str, Any] | None = None,
+    ambient_env: Mapping[str, Any] | None = None,
+    familiarity: Mapping[str, Any] | None = None,
+    activity_status: Mapping[str, Any] | None = None,
     ts: float | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "type": "sync",
+        "protocol_version": int(protocol_version),
         "pose": pose,
         "visible": bool(visible),
         "suspend_render": bool(suspend_render),
@@ -98,6 +140,18 @@ def msg_sync(
         payload["allow_assistant_peek"] = bool(allow_assistant_peek)
     if props is not None:
         payload["props"] = normalize_props(props)
+    if auto_grounded is not None:
+        payload["auto_grounded"] = bool(auto_grounded)
+    if spatial_mode is not None:
+        payload["spatial_mode"] = str(spatial_mode)
+    if state_vector is not None:
+        payload["state_vector"] = dict(state_vector)
+    if ambient_env is not None:
+        payload["ambient_env"] = dict(ambient_env)
+    if familiarity is not None:
+        payload["familiarity"] = dict(familiarity)
+    if activity_status is not None:
+        payload["activity_status"] = dict(activity_status)
     return payload
 
 
@@ -427,3 +481,163 @@ def msg_chat_cleared(*, ts: float | None = None) -> dict[str, Any]:
         "type": "chat_cleared",
         "ts": time.time() if ts is None else ts,
     }
+
+
+def msg_set_inner_state(
+    *,
+    axes: Mapping[str, float],
+    derived: Mapping[str, Any],
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "set_inner_state",
+        "axes": {str(k): float(v) for k, v in axes.items()},
+        "derived": dict(derived),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_set_ambient_env(
+    *,
+    tint_name: str,
+    tint_hex: str,
+    tint_alpha: float,
+    lamp_mode: str,
+    posture_hint: str,
+    cadence_bpm: int,
+    tinkering_active: bool,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "set_ambient_env",
+        "tint_name": str(tint_name),
+        "tint_hex": str(tint_hex),
+        "tint_alpha": float(tint_alpha),
+        "lamp_mode": str(lamp_mode),
+        "posture_hint": str(posture_hint),
+        "cadence_bpm": int(cadence_bpm),
+        "tinkering_active": bool(tinkering_active),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_window_geometry(
+    *,
+    hwnd: int,
+    rect_phys: Sequence[int],
+    mon_rc_phys: Sequence[int],
+    is_maximized: bool,
+    is_shell: bool,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "window_geometry",
+        "hwnd": int(hwnd),
+        "rect_phys": [int(v) for v in rect_phys],
+        "mon_rc_phys": [int(v) for v in mon_rc_phys],
+        "is_maximized": bool(is_maximized),
+        "is_shell": bool(is_shell),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_set_spatial_mode(
+    *,
+    mode: str,
+    reason: str = "auto",
+    ts: float | None = None,
+) -> dict[str, Any]:
+    mode_norm = str(mode).strip()
+    if mode_norm not in VALID_SPATIAL_MODES:
+        raise ValueError(f"Invalid spatial_mode: {mode!r}. Expected one of {VALID_SPATIAL_MODES}")
+    return {
+        "type": "set_spatial_mode",
+        "mode": mode_norm,
+        "reason": str(reason),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_activity_status(
+    *,
+    kind: str,
+    label: str,
+    detail: str = "",
+    ts: float | None = None,
+) -> dict[str, Any]:
+    kind_norm = str(kind).strip()
+    if kind_norm not in VALID_ACTIVITY_KINDS:
+        raise ValueError(f"Invalid activity_status kind: {kind!r}. Expected one of {VALID_ACTIVITY_KINDS}")
+    return {
+        "type": "activity_status",
+        "kind": kind_norm,
+        "label": str(label),
+        "detail": str(detail),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_avatar_patted(
+    *,
+    pat_count: int = 1,
+    duration_s: float = 0.0,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "avatar_patted",
+        "pat_count": max(1, int(pat_count)),
+        "duration_s": max(0.0, float(duration_s)),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_avatar_spatial_event(
+    *,
+    event: str,
+    x: int = 0,
+    y: int = 0,
+    edge: str = "",
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "avatar_spatial_event",
+        "event": str(event),
+        "x": int(x),
+        "y": int(y),
+        "edge": str(edge),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_get_perf_stats(
+    *,
+    request_id: str | None = None,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "type": "get_perf_stats",
+        "ts": time.time() if ts is None else ts,
+    }
+    if request_id is not None:
+        payload["request_id"] = str(request_id)
+    return payload
+
+
+def msg_perf_stats(
+    *,
+    paint_count: int,
+    active_timers: int,
+    anim_fps: int,
+    request_id: str | None = None,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "type": "perf_stats",
+        "paint_count": max(0, int(paint_count)),
+        "active_timers": max(0, int(active_timers)),
+        "anim_fps": max(0, int(anim_fps)),
+        "ts": time.time() if ts is None else ts,
+    }
+    if request_id is not None:
+        payload["request_id"] = str(request_id)
+    return payload

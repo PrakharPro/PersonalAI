@@ -106,7 +106,7 @@ def test_chat_turns_table_pruning_and_chronological_query(tmp_path: Path) -> Non
     )
     store.initialize()
     try:
-        assert store.get_meta("schema_version") == "2"
+        assert store.get_meta("schema_version") == "3"
 
         # Add 6 turns with max_rows=4 -> keeps newest 4 in chronological order
         for idx in range(6):
@@ -914,9 +914,7 @@ def test_overlay_zero_new_imports_and_prompt_prefix_invariance() -> None:
     assert ".env" in cfg["vision"]["peek_denylist"]
     assert cfg["memory"]["contract_resume_max_hours"] == 6
 
-    assert STATIC_SYSTEM_PROMPT.startswith(
-        "You are Desktop Friend, a candid, competent, deadpan roommate living on the user's desktop.\n"
-    )
+    assert STATIC_SYSTEM_PROMPT.startswith("You are Kiri, ")
     assert '"type": "screen_peek"' in STATIC_SYSTEM_PROMPT
     assert "data/memory.db" in STATIC_SYSTEM_PROMPT
     assert parse_brain_response(

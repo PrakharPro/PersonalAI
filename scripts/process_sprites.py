@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import json
+import math
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +16,8 @@ RAW_DIR = PROJECT_ROOT / "data" / "raw_sprites"
 RAW_PROPS_DIR = RAW_DIR / "props"
 ASSETS_DIR = PROJECT_ROOT / "ui" / "assets"
 PROPS_DIR = ASSETS_DIR / "props"
+KIRI_RIG_DIR = PROJECT_ROOT / "assets" / "kiri"
+KIRI_MANIFEST_PATH = KIRI_RIG_DIR / "manifest.json"
 QC_SHEET_PATH = PROJECT_ROOT / "data" / "sprite_qc_sheet.png"
 
 POSES: tuple[str, ...] = (
@@ -33,7 +37,7 @@ BLINK_POSES: tuple[str, ...] = (
     "grounded",
     "sleepy",
 )
-PROPS: tuple[str, ...] = ("coffee", "notebook", "zzz", "headphones")
+PROPS: tuple[str, ...] = ("coffee", "notebook", "zzz", "headphones", "rsi_wrench")
 
 TARGET_SIZE = 256
 TARGET_CROWN_Y = 22.0  # Tight ~8.6% headroom for strong 156px desktop presence
@@ -50,6 +54,7 @@ PROP_SLOTS: dict[str, tuple[int, int, int, int]] = {
     "notebook": (8, 168, 92, 248),
     "zzz": (176, 6, 248, 70),
     "headphones": (10, 14, 80, 92),
+    "rsi_wrench": (176, 92, 246, 160),
 }
 
 
@@ -631,14 +636,266 @@ def composite_blinks(aligned: dict[str, tuple[Image.Image, TransformInfo]]) -> l
     return stats_list
 
 
+def render_procedural_rsi_wrench(
+    *,
+    slot: tuple[int, int, int, int] = PROP_SLOTS["rsi_wrench"],
+    supersample: int = 4,
+) -> Image.Image:
+    """Procedurally render a 4x-supersampled anti-aliased rsi_wrench 256x256 RGBA prop."""
+    scale = max(2, int(supersample))
+    canvas_hi = TARGET_SIZE * scale
+    img = Image.new("RGBA", (canvas_hi, canvas_hi), (24, 22, 24, 0))
+
+    sx0, sy0, sx1, sy1 = slot
+    slot_w = max(8, sx1 - sx0)
+    slot_h = max(8, sy1 - sy0)
+
+    # Render wrench in local centered supersampled space, then rotate and place into slot.
+    local_sz = max(slot_w, slot_h) * scale
+    local = Image.new("RGBA", (local_sz, local_sz), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(local)
+
+    cx = local_sz * 0.5
+    cy = local_sz * 0.5
+    u = local_sz / 100.0  # normalized unit in local supersampled canvas
+
+    outline = (26, 24, 30, 255)
+    steel_dark = (128, 138, 156, 255)
+    steel_mid = (192, 202, 218, 255)
+    steel_hi = (234, 242, 252, 255)
+    amber_grip = (226, 148, 72, 255)
+    amber_dark = (168, 96, 36, 255)
+
+    # Horizontal wrench along x from -30u to +30u, then rotated -42 deg
+    # Shaft
+    shaft_x0, shaft_x1 = cx - 22.0 * u, cx + 21.0 * u
+    shaft_half_h = 5.4 * u
+    out_pad = 2.6 * u
+
+    draw.rounded_rectangle(
+        (shaft_x0 - out_pad, cy - shaft_half_h - out_pad, shaft_x1 + out_pad, cy + shaft_half_h + out_pad),
+        radius=4.0 * u,
+        fill=outline,
+    )
+    # Left box-end head outer
+    box_cx, box_cy = cx - 24.0 * u, cy
+    box_r = 10.2 * u
+    draw.ellipse(
+        (box_cx - box_r - out_pad, box_cy - box_r - out_pad, box_cx + box_r + out_pad, box_cy + box_r + out_pad),
+        fill=outline,
+    )
+    # Right open-end jaw outer
+    jaw_cx, jaw_cy = cx + 23.5 * u, cy
+    jaw_r = 12.2 * u
+    draw.ellipse(
+        (jaw_cx - jaw_r - out_pad, jaw_cy - jaw_r - out_pad, jaw_cx + jaw_r + out_pad, jaw_cy + jaw_r + out_pad),
+        fill=outline,
+    )
+
+    # Steel fill
+    draw.rounded_rectangle(
+        (shaft_x0, cy - shaft_half_h, shaft_x1, cy + shaft_half_h),
+        radius=3.0 * u,
+        fill=steel_mid,
+    )
+    draw.ellipse(
+        (box_cx - box_r, box_cy - box_r, box_cx + box_r, box_cy + box_r),
+        fill=steel_mid,
+    )
+    draw.ellipse(
+        (jaw_cx - jaw_r, jaw_cy - jaw_r, jaw_cx + jaw_r, jaw_cy + jaw_r),
+        fill=steel_mid,
+    )
+
+    # Subtle lower bevel shadow & upper highlight on shaft
+    draw.rounded_rectangle(
+        (shaft_x0 + 1.5 * u, cy + 1.2 * u, shaft_x1 - 1.5 * u, cy + shaft_half_h - 0.8 * u),
+        radius=1.5 * u,
+        fill=steel_dark,
+    )
+    draw.rounded_rectangle(
+        (shaft_x0 + 2.0 * u, cy - shaft_half_h + 1.1 * u, shaft_x1 - 2.0 * u, cy - 1.4 * u),
+        radius=1.4 * u,
+        fill=steel_hi,
+    )
+
+    # Warm amber RSI collar/grip on middle of shaft
+    grip_x0, grip_x1 = cx - 9.5 * u, cx + 8.5 * u
+    draw.rounded_rectangle(
+        (grip_x0, cy - shaft_half_h - 0.6 * u, grip_x1, cy + shaft_half_h + 0.6 * u),
+        radius=2.6 * u,
+        fill=amber_grip,
+        outline=outline,
+        width=max(2, int(round(1.6 * u))),
+    )
+    draw.rounded_rectangle(
+        (grip_x0 + 2.0 * u, cy + 0.8 * u, grip_x1 - 2.0 * u, cy + shaft_half_h - 0.6 * u),
+        radius=1.2 * u,
+        fill=amber_dark,
+    )
+
+    # Cutouts (jaw opening + box-end ring hole) via alpha mask subtraction
+    cut_mask = Image.new("L", (local_sz, local_sz), 0)
+    cut_draw = ImageDraw.Draw(cut_mask)
+    # Box-end hex/circle hole
+    hole_r = 4.6 * u
+    cut_draw.ellipse(
+        (box_cx - hole_r, box_cy - hole_r, box_cx + hole_r, box_cy + hole_r),
+        fill=255,
+    )
+    # Open-end jaw slot opening facing +x (slightly tilted -12 deg inside local frame)
+    jaw_slot_pts = [
+        (jaw_cx + 1.0 * u, jaw_cy - 5.2 * u),
+        (jaw_cx + jaw_r + out_pad + 3.0 * u, jaw_cy - 6.0 * u),
+        (jaw_cx + jaw_r + out_pad + 3.0 * u, jaw_cy + 6.0 * u),
+        (jaw_cx + 1.0 * u, jaw_cy + 5.2 * u),
+        (jaw_cx - 2.2 * u, jaw_cy),
+    ]
+    cut_draw.polygon(jaw_slot_pts, fill=255)
+
+    # Outline inside the cutouts before clearing interior
+    draw.ellipse(
+        (box_cx - hole_r - 1.6 * u, box_cy - hole_r - 1.6 * u, box_cx + hole_r + 1.6 * u, box_cy + hole_r + 1.6 * u),
+        outline=outline,
+        width=max(2, int(round(2.0 * u))),
+    )
+    draw.line(
+        [
+            (jaw_cx + jaw_r + 1.0 * u, jaw_cy - 5.4 * u),
+            (jaw_cx + 1.0 * u, jaw_cy - 5.0 * u),
+            (jaw_cx - 2.2 * u, jaw_cy),
+            (jaw_cx + 1.0 * u, jaw_cy + 5.0 * u),
+            (jaw_cx + jaw_r + 1.0 * u, jaw_cy + 5.4 * u),
+        ],
+        fill=outline,
+        width=max(2, int(round(2.2 * u))),
+        joint="curve",
+    )
+
+    local_arr = np.asarray(local, dtype=np.uint8).copy()
+    cut_arr = np.asarray(cut_mask, dtype=np.uint8) > 127
+    local_arr[cut_arr, 3] = 0
+    local = Image.fromarray(local_arr, mode="RGBA")
+
+    rotated = local.rotate(42.0, resample=Image.Resampling.BICUBIC, expand=True)
+    # Trim transparent bounds and fit cleanly into 4x slot
+    r_arr = np.asarray(rotated)
+    ys, xs = np.nonzero(r_arr[:, :, 3] > 15)
+    if len(xs) == 0:
+        raise RuntimeError("Procedural rsi_wrench rendered empty")
+    trimmed = rotated.crop((int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1))
+
+    slot_w_hi = slot_w * scale
+    slot_h_hi = slot_h * scale
+    tw, th = trimmed.size
+    fit = min((slot_w_hi - 4 * scale) / tw, (slot_h_hi - 4 * scale) / th)
+    nw = max(1, int(round(tw * fit)))
+    nh = max(1, int(round(th * fit)))
+    fitted = trimmed.resize((nw, nh), Image.Resampling.LANCZOS)
+
+    px_hi = sx0 * scale + (slot_w_hi - nw) // 2
+    py_hi = sy0 * scale + (slot_h_hi - nh) // 2
+    canvas_hi_img = canvas_hi
+    img.paste(fitted, (px_hi, py_hi), fitted)
+    down = img.resize((TARGET_SIZE, TARGET_SIZE), Image.Resampling.LANCZOS)
+    return _polish_256_edges(down, anchor_bottom=False)
+
+
+def compile_kiri_rig(
+    rig_dir: Path = KIRI_RIG_DIR,
+    manifest_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Compile optional assets/kiri/<pose>/{base,eyes_*,mouth_*}.png + props/*.png into manifest.json.
+
+    Returns None without writing manifest.json when no authored multi-layer pose assets exist,
+    keeping Portrait-First ui/assets/{pose}.png primary.
+    """
+    if not rig_dir.is_dir():
+        return None
+
+    poses_manifest: dict[str, Any] = {}
+    for pose in POSES:
+        pose_dir = rig_dir / pose
+        if not pose_dir.is_dir():
+            continue
+        base_file = pose_dir / "base.png"
+        if not base_file.is_file():
+            continue
+
+        layers: list[dict[str, Any]] = []
+        eyes: dict[str, str] = {}
+        mouths: dict[str, str] = {}
+
+        if (pose_dir / "hair_back.png").is_file():
+            layers.append({"name": "hair_back", "path": f"{pose}/hair_back.png", "z": 0})
+        layers.append({"name": "base", "path": f"{pose}/base.png", "z": 10})
+
+        for p in sorted(pose_dir.glob("eyes_*.png")):
+            key = p.stem[len("eyes_") :]
+            rel = f"{pose}/{p.name}"
+            eyes[key] = rel
+        if eyes:
+            default_eye = eyes.get("open") or next(iter(eyes.values()))
+            layers.append({"name": "eyes", "path": default_eye, "variants": eyes, "z": 20})
+
+        for p in sorted(pose_dir.glob("mouth_*.png")):
+            key = p.stem[len("mouth_") :]
+            rel = f"{pose}/{p.name}"
+            mouths[key] = rel
+        if mouths:
+            default_mouth = mouths.get("neutral") or next(iter(mouths.values()))
+            layers.append({"name": "mouth", "path": default_mouth, "variants": mouths, "z": 30})
+
+        if (pose_dir / "hair_front.png").is_file():
+            layers.append({"name": "hair_front", "path": f"{pose}/hair_front.png", "z": 40})
+
+        poses_manifest[pose] = {
+            "base": f"{pose}/base.png",
+            "eyes": eyes,
+            "mouths": mouths,
+            "layers": layers,
+        }
+
+    if not poses_manifest:
+        return None
+
+    props_manifest: dict[str, Any] = {}
+    rig_props_dir = rig_dir / "props"
+    if rig_props_dir.is_dir():
+        for prop in PROPS:
+            p_path = rig_props_dir / f"{prop}.png"
+            if p_path.is_file():
+                props_manifest[prop] = {
+                    "path": f"props/{prop}.png",
+                    "slot": list(PROP_SLOTS[prop]),
+                }
+
+    manifest: dict[str, Any] = {
+        "version": 2,
+        "design_size": TARGET_SIZE,
+        "fallback": "ui/assets",
+        "poses": poses_manifest,
+        "props": props_manifest,
+    }
+    out_path = manifest_path if manifest_path is not None else (rig_dir / "manifest.json")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return manifest
+
+
 def process_props() -> dict[str, Image.Image]:
-    """Clean, trim, and place all 4 props into aligned 256x256 RGBA overlays."""
+    """Clean, trim, and place all props into aligned 256x256 RGBA overlays."""
     PROPS_DIR.mkdir(parents=True, exist_ok=True)
     out_props: dict[str, Image.Image] = {}
 
     for prop in PROPS:
         raw_path = RAW_PROPS_DIR / f"{prop}.png"
         if not raw_path.is_file():
+            if prop == "rsi_wrench":
+                polished = render_procedural_rsi_wrench(slot=PROP_SLOTS[prop], supersample=4)
+                polished.save(PROPS_DIR / f"{prop}.png", format="PNG")
+                out_props[prop] = polished
+                continue
             raise FileNotFoundError(f"Missing raw prop sprite: {raw_path}")
         with Image.open(raw_path) as im:
             clean = remove_background_clean(im)
@@ -742,9 +999,9 @@ def generate_qc_sheet(
         ("chill + notebook", "chill", ("notebook",)),
         ("chill + zzz", "chill", ("zzz",)),
         ("chill + music", "chill", ("headphones",)),
-        ("chill + all props", "chill", ("headphones", "coffee", "notebook", "zzz")),
+        ("chill + all props", "chill", ("headphones", "coffee", "notebook", "zzz", "rsi_wrench")),
         ("sleepy + zzz", "sleepy", ("zzz",)),
-        ("copilot + coffee + note", "copilot", ("coffee", "notebook")),
+        ("copilot + wrench + note", "copilot", ("rsi_wrench", "notebook")),
     ]
     for idx, (label, base_pose, combo) in enumerate(prop_combos):
         x0 = pad + idx * (cell + pad)
@@ -857,7 +1114,33 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Process raw anime roommate sprites into 256x256 RGBA assets.")
     parser.add_argument("--verify", action="store_true", help="Verify final ui/assets PNGs without regenerating.")
     parser.add_argument("--qc-only", action="store_true", help="Regenerate data/sprite_qc_sheet.png from current assets.")
+    parser.add_argument("--rsi-wrench-only", action="store_true", help="Generate/update ui/assets/props/rsi_wrench.png only.")
+    parser.add_argument("--compile-rig", action="store_true", help="Compile optional assets/kiri/manifest.json if rig layers exist.")
     args = parser.parse_args(argv)
+
+    if args.rsi_wrench_only:
+        PROPS_DIR.mkdir(parents=True, exist_ok=True)
+        raw_wrench = RAW_PROPS_DIR / "rsi_wrench.png"
+        if raw_wrench.is_file():
+            process_props()
+        else:
+            img = render_procedural_rsi_wrench(slot=PROP_SLOTS["rsi_wrench"], supersample=4)
+            img.save(PROPS_DIR / "rsi_wrench.png", format="PNG")
+        failures = verify_outputs()
+        if failures:
+            for msg in failures:
+                print(f"FAIL: {msg}", file=sys.stderr)
+            return 1
+        print("OK: generated ui/assets/props/rsi_wrench.png and verified all sprites.")
+        return 0
+
+    if args.compile_rig:
+        manifest = compile_kiri_rig()
+        if manifest is None:
+            print("No assets/kiri/<pose>/base.png rig layers found; keeping Portrait-First ui/assets primary.")
+        else:
+            print(f"Compiled {len(manifest.get('poses', {}))} rig poses into {KIRI_MANIFEST_PATH}")
+        return 0
 
     if args.verify:
         _print_pose_lock_table()
@@ -866,7 +1149,7 @@ def main(argv: list[str] | None = None) -> int:
             for msg in failures:
                 print(f"FAIL: {msg}", file=sys.stderr)
             return 1
-        print("OK: all 18 production sprites (7 poses, 7 blinks, 4 props) passed verification.")
+        print(f"OK: all {len(POSES) * 2 + len(PROPS)} production sprites (7 poses, 7 blinks, {len(PROPS)} props) passed verification.")
         return 0
 
     if args.qc_only:
@@ -894,6 +1177,7 @@ def main(argv: list[str] | None = None) -> int:
     blink_stats = composite_blinks(aligned)
     props = process_props()
     qc_path = generate_qc_sheet(aligned, blink_stats, props)
+    compile_kiri_rig()
 
     _print_pose_lock_table()
     for st in blink_stats:
@@ -909,7 +1193,7 @@ def main(argv: list[str] | None = None) -> int:
         for msg in failures:
             print(f"FAIL: {msg}", file=sys.stderr)
         return 1
-    print("Verification PASSED for all 18 production sprites.")
+    print(f"Verification PASSED for all {len(POSES) * 2 + len(PROPS)} production sprites.")
     return 0
 
 

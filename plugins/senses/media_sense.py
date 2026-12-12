@@ -372,14 +372,16 @@ class MediaSense:
 
         if self._headphones_active and self._ctx is not None:
             self._headphones_active = False
-            self._ctx.bus.emit_nowait(
-                Event(
-                    topic="avatar.prop.set",
-                    payload={"prop": "headphones", "enabled": False, "reason": "media_sense_stop"},
-                    source="media_sense",
-                    priority=Priority.NORMAL,
+            state = self._ctx.state
+            if not (state is not None and hasattr(state, "has_fact") and state.has_fact("choreographer.active")):
+                self._ctx.bus.emit_nowait(
+                    Event(
+                        topic="avatar.prop.set",
+                        payload={"prop": "headphones", "enabled": False, "reason": "media_sense_stop"},
+                        source="media_sense",
+                        priority=Priority.NORMAL,
+                    )
                 )
-            )
 
         if self._backend is not None:
             try:
@@ -424,6 +426,9 @@ class MediaSense:
         if self._ctx is None or enabled == self._headphones_active:
             return
         self._headphones_active = enabled
+        state = self._ctx.state
+        if state is not None and hasattr(state, "has_fact") and state.has_fact("choreographer.active"):
+            return
         self._ctx.bus.emit_nowait(
             Event(
                 topic="avatar.prop.set",

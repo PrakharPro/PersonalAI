@@ -1,17 +1,25 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timedelta, timezone
 import json
 import logging
 import re
 from typing import Any
 
-from core.brain import BrainContext
+import httpx
+
+from core.brain import BrainContext, _parse_json_object, _salvage_truncated_brain_json
 from core.bus import Event, EventBus, Priority
 from core.gate import ReactionIntent
+from core.grounding import (
+    EMPTY_COMPLETION,
+    PROVIDER_UNREACHABLE,
+    classify_model_result,
+    format_empty_completion_diagnostic,
+)
 from core.memory import MemoryStore, VALID_JOB_PRIORITIES, VALID_JOB_STATUSES, VALID_JOB_TYPES
 from core.offpeak import is_deepseek_offpeak, next_offpeak_utc
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
@@ -19,6 +27,13 @@ from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec,
 logger = logging.getLogger(__name__)
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_TRANSIENT_OUTAGE_ERROR_KINDS: frozenset[str] = frozenset(
+    {"privacy_paused", "network_error", "timeout", "rate_limited", "server_error"}
+)
+_CONFIG_AUTH_ERROR_KINDS: frozenset[str] = frozenset(
+    {"missing_api_key", "auth_error", "billing_error"}
+)
+_NON_RETRYABLE_ERROR_KINDS: frozenset[str] = frozenset({"bad_request"})
 
 
 def _clean_text(text: Any, *, max_len: int = 200) -> str:
@@ -26,6 +41,72 @@ def _clean_text(text: Any, *, max_len: int = 200) -> str:
     if len(cleaned) > max_len:
         return cleaned[: max(1, max_len - 3)].rstrip() + "..."
     return cleaned
+
+
+def _extract_response_telemetry(resp: Any) -> dict[str, Any]:
+    """Extract provider/model/finish_reason/usage/transport telemetry from a BrainResponse-like object."""
+    provider = str(getattr(resp, "provider", "") or "").strip().lower()
+    raw_provider = str(getattr(resp, "raw_provider", "") or provider or "unknown").strip().lower()
+    raw_model = str(getattr(resp, "raw_model", "") or getattr(resp, "model", "") or "unknown").strip()
+    finish_reason = str(getattr(resp, "finish_reason", "") or "unknown").strip()
+    error = str(getattr(resp, "error", "") or "").strip()
+    error_kind = str(getattr(resp, "error_kind", "") or "").strip().lower()
+
+    raw_usage = getattr(resp, "usage", None)
+    if isinstance(raw_usage, Mapping):
+        p_tok = int(raw_usage.get("prompt_tokens", getattr(resp, "prompt_tokens", 0)) or 0)
+        c_tok = int(raw_usage.get("completion_tokens", getattr(resp, "completion_tokens", 0)) or 0)
+        h_tok = int(raw_usage.get("cache_hit_tokens", getattr(resp, "cache_hit_tokens", 0)) or 0)
+    else:
+        p_tok = int(getattr(resp, "prompt_tokens", 0) or 0)
+        c_tok = int(getattr(resp, "completion_tokens", 0) or 0)
+        h_tok = int(getattr(resp, "cache_hit_tokens", 0) or 0)
+
+    usage = {
+        "prompt_tokens": max(0, p_tok),
+        "completion_tokens": max(0, c_tok),
+        "cache_hit_tokens": max(0, h_tok),
+        "tool_calls": int(getattr(resp, "tool_calls_executed", 0) or 0),
+    }
+
+    explicit_te = getattr(resp, "transport_error", None)
+    has_explicit_te = bool(explicit_te.strip()) if isinstance(explicit_te, str) else bool(explicit_te)
+    if has_explicit_te:
+        actual_transport_error: Any = explicit_te
+    elif error_kind in ("network_error", "timeout", "rate_limited", "server_error"):
+        actual_transport_error = error or error_kind
+    else:
+        actual_transport_error = None
+
+    raw_bubble = getattr(resp, "bubble", None)
+    raw_content = getattr(resp, "content", None)
+    raw_text_attr = getattr(resp, "raw_text", None)
+    if error_kind == "empty_content":
+        raw_text_for_classify = ""
+    elif raw_bubble is not None and str(raw_bubble) != "":
+        raw_text_for_classify = str(raw_bubble)
+    elif raw_content is not None:
+        raw_text_for_classify = str(raw_content)
+    elif error_kind == "parse_error" and raw_text_attr is not None and str(raw_text_attr).strip():
+        raw_text_for_classify = str(raw_text_attr)
+    else:
+        raw_text_for_classify = str(raw_bubble or "")
+
+    return {
+        "provider": provider,
+        "raw_provider": raw_provider,
+        "raw_model": raw_model,
+        "finish_reason": finish_reason,
+        "error": error,
+        "error_kind": error_kind,
+        "prompt_tokens": usage["prompt_tokens"],
+        "completion_tokens": usage["completion_tokens"],
+        "cache_hit_tokens": usage["cache_hit_tokens"],
+        "usage": usage,
+        "actual_transport_error": actual_transport_error,
+        "raw_text_for_classify": raw_text_for_classify,
+        "bubble": str(raw_bubble or "").strip(),
+    }
 
 
 def _parse_iso_utc(raw: str) -> datetime | None:
@@ -53,10 +134,19 @@ class WorkerConfig:
     max_tool_calls_per_job: int = 8
     outage_backoff_s: float = 300.0
     offpeak_holidays: tuple[str, ...] = ()
+    curiosity_enabled: bool = False
+    max_curiosity_wonderings_per_day: int = 1
+    max_curiosity_tokens_per_day: int = 4000
 
     @classmethod
-    def from_mapping(cls, cfg: Mapping[str, Any] | None) -> WorkerConfig:
+    def from_mapping(
+        cls,
+        cfg: Mapping[str, Any] | None,
+        *,
+        rsi_cfg: Mapping[str, Any] | None = None,
+    ) -> WorkerConfig:
         raw = dict(cfg or {})
+        r_raw = dict(rsi_cfg or {})
         raw_holidays = raw.get("offpeak_holidays", ())
         holidays = (
             tuple(str(h).strip() for h in raw_holidays if str(h).strip())
@@ -71,7 +161,59 @@ class WorkerConfig:
             max_tool_calls_per_job=max(1, int(raw.get("max_tool_calls_per_job", 8))),
             outage_backoff_s=max(5.0, float(raw.get("outage_backoff_s", 300.0))),
             offpeak_holidays=holidays,
+            curiosity_enabled=bool(raw.get("curiosity_enabled", False)),
+            max_curiosity_wonderings_per_day=max(
+                0,
+                int(raw.get("max_curiosity_wonderings_per_day", r_raw.get("max_curiosity_wonderings_per_day", 1))),
+            ),
+            max_curiosity_tokens_per_day=max(
+                0,
+                int(raw.get("max_curiosity_tokens_per_day", r_raw.get("max_curiosity_tokens_per_day", 4000))),
+            ),
         )
+
+
+def get_daily_curiosity_usage(memory: Any, *, now_utc: datetime) -> tuple[int, int]:
+    """Return (wonderings_count, daily_tokens) for `now_utc`'s UTC date from memory_meta."""
+    if memory is None or not hasattr(memory, "get_meta"):
+        return 0, 0
+    day_str = now_utc.astimezone(timezone.utc).strftime("%Y-%m-%d")
+    stored_day = str(memory.get_meta("curiosity_date", "") or "").strip()
+    if stored_day != day_str:
+        return 0, 0
+    try:
+        count = max(0, int(memory.get_meta("curiosity_wonderings_count", "0") or 0))
+    except (TypeError, ValueError):
+        count = 0
+    try:
+        tokens = max(0, int(memory.get_meta("curiosity_daily_tokens", "0") or 0))
+    except (TypeError, ValueError):
+        tokens = 0
+    return count, tokens
+
+
+def record_curiosity_attempt(memory: Any, *, now_utc: datetime) -> int:
+    if memory is None or not hasattr(memory, "set_meta"):
+        return 0
+    day_str = now_utc.astimezone(timezone.utc).strftime("%Y-%m-%d")
+    count, tokens = get_daily_curiosity_usage(memory, now_utc=now_utc)
+    new_count = count + 1
+    memory.set_meta("curiosity_date", day_str)
+    memory.set_meta("curiosity_wonderings_count", str(new_count))
+    memory.set_meta("curiosity_daily_tokens", str(tokens))
+    return new_count
+
+
+def record_curiosity_tokens(memory: Any, *, now_utc: datetime, tokens: int) -> int:
+    if memory is None or not hasattr(memory, "set_meta"):
+        return 0
+    day_str = now_utc.astimezone(timezone.utc).strftime("%Y-%m-%d")
+    count, cur_tokens = get_daily_curiosity_usage(memory, now_utc=now_utc)
+    new_tokens = cur_tokens + max(0, int(tokens or 0))
+    memory.set_meta("curiosity_date", day_str)
+    memory.set_meta("curiosity_wonderings_count", str(count))
+    memory.set_meta("curiosity_daily_tokens", str(new_tokens))
+    return new_tokens
 
 
 def _build_job_prompt(job: Mapping[str, Any]) -> str:
@@ -83,28 +225,97 @@ def _build_job_prompt(job: Mapping[str, Any]) -> str:
             f"Background job #{job.get('id')} (repo_diff_audit).\n"
             f"Payload: {payload_str}\n"
             "Use your read-only dev_git_status_diff / dev_git_log / dev_read_file_slice tools to audit recent changes "
-            "for bugs, risks, or missing tests. Return JSON with a concise 1-line summary in \"bubble\" (<= 160 chars) "
-            "or a full markdown audit in \"bubble\"."
+            "for bugs, risks, or missing tests. Respond in plain Markdown (start with a concise '# ...' heading or "
+            "1-line summary, followed by findings). Do NOT wrap your response in JSON."
         )
     if jtype == "study_notes_quiz":
         return (
             f"Background job #{job.get('id')} (study_notes_quiz).\n"
             f"Payload: {payload_str}\n"
             "Use read-only memory_list / activity_log_read tools to gather recent study topics and produce a short "
-            "3-question practice quiz with answers in \"bubble\"."
+            "3-question practice quiz with answers in plain Markdown. Do NOT wrap your response in JSON."
         )
     if jtype == "episodic_digest":
         return (
             f"Background job #{job.get('id')} (episodic_digest).\n"
             f"Payload: {payload_str}\n"
             "Use read-only activity_log_read / memory_list tools to summarize recent accomplishments and open threads "
-            "concisely in \"bubble\"."
+            "concisely in plain Markdown. Do NOT wrap your response in JSON."
+        )
+    if jtype == "curiosity_wondering" or (
+        jtype == "custom_research_brief" and str(payload.get("kind", "")).strip().lower() == "curiosity_wondering"
+    ):
+        return (
+            f"Background curiosity wondering #{job.get('id', 0)} (curiosity_wondering).\n"
+            f"Trusted context: {payload_str}\n"
+            "You are in Track A strictly read-only off-peak wondering mode (zero worktrees, zero file writes, "
+            "zero memory mutations, actions_allowed=False). Use only READ_ONLY worker-eligible tools "
+            "(memory_list, activity_log_read, dev_git_log, dev_search_code) if helpful to notice one recurring "
+            "user interest or open thread and formulate one thoughtful, concise observation or morning question "
+            "in plain Markdown. Do NOT wrap your response in JSON."
         )
     return (
         f"Background job #{job.get('id')} (custom_research_brief).\n"
         f"Payload: {payload_str}\n"
-        "Use read-only inspection tools if needed and produce a concise, structured brief in \"bubble\"."
+        "Use read-only inspection tools if needed and produce a concise, structured brief in plain Markdown. "
+        "Do NOT wrap your response in JSON."
     )
+
+
+_OUTER_MD_FENCE_RE = re.compile(
+    r"^```(?:markdown|md)\s*\r?\n([\s\S]*?)\r?\n```\s*$",
+    flags=re.IGNORECASE,
+)
+
+
+def _extract_worker_markdown_and_summary(raw_text: Any) -> tuple[str, str]:
+    """Extract clean Markdown and <=160-char summary from worker output, salvaging JSON wrappers."""
+    raw = str(raw_text or "").strip()
+    if not raw:
+        return "", ""
+
+    extracted = ""
+    parsed_obj = _parse_json_object(raw)
+    if isinstance(parsed_obj, Mapping):
+        for key in ("bubble", "text", "response", "markdown", "result", "summary"):
+            val = parsed_obj.get(key)
+            if isinstance(val, str) and val.strip():
+                extracted = val.strip()
+                break
+        if not extracted:
+            return "", ""
+    else:
+        salvaged = _salvage_truncated_brain_json(raw)
+        if salvaged:
+            extracted = salvaged.strip()
+        else:
+            md_match = _OUTER_MD_FENCE_RE.match(raw)
+            candidate = md_match.group(1).strip() if md_match else raw
+            if candidate.lstrip().startswith("{"):
+                return "", ""
+            extracted = candidate
+
+    if not extracted or extracted in ("{", "}", "{}", "[", "]", "[]"):
+        return "", ""
+
+    summary_line = ""
+    for raw_ln in extracted.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        bare = ln.lstrip("#").strip()
+        if not bare or bare in ("{", "}", "{}", "[", "]", "[]", "```", "```json", "---", "==="):
+            continue
+        summary_line = ln
+        break
+
+    if not summary_line:
+        return "", ""
+
+    summary = _clean_text(summary_line, max_len=160)
+    if not summary or summary in ("{", "}", "{}"):
+        return "", ""
+    return extracted, summary
 
 
 class BackgroundWorker:
@@ -120,7 +331,12 @@ class BackgroundWorker:
         state: Any = None,
         workspace_manager: Any = None,
         config: WorkerConfig | Mapping[str, Any] | None = None,
+        global_config: Mapping[str, Any] | None = None,
+        mcp_manager: Any = None,
         rsi_orchestrator: Any = None,
+        rsi_deployer: Any = None,
+        loaded_plugins: Mapping[str, Any] | None = None,
+        load_errors: Sequence[str] | None = None,
         now_utc_provider: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
         self.memory = memory
@@ -129,8 +345,18 @@ class BackgroundWorker:
         self.bus = bus
         self.state = state
         self.workspace_manager = workspace_manager
-        self.config = config if isinstance(config, WorkerConfig) else WorkerConfig.from_mapping(config)
+        self.global_config: dict[str, Any] = dict(global_config or {})
+        rsi_cfg = self.global_config.get("rsi") if isinstance(self.global_config.get("rsi"), Mapping) else None
+        self.config = (
+            config
+            if isinstance(config, WorkerConfig)
+            else WorkerConfig.from_mapping(config, rsi_cfg=rsi_cfg)
+        )
+        self.mcp_manager = mcp_manager
         self.rsi_orchestrator = rsi_orchestrator
+        self.rsi_deployer = rsi_deployer
+        self.loaded_plugins: Mapping[str, Any] | None = loaded_plugins
+        self.load_errors: tuple[str, ...] = tuple(load_errors or ())
         self._now_utc_provider = now_utc_provider
         self._wake_event = asyncio.Event()
         self._stop_requested = False
@@ -140,9 +366,40 @@ class BackgroundWorker:
             "jobs_completed": 0,
             "jobs_failed": 0,
             "jobs_requeued_outage": 0,
+            "jobs_requeued_error": 0,
             "recovered_on_boot": 0,
             "sleep_cycles": 0,
         }
+
+    async def _requeue_or_fail_non_outage(
+        self,
+        jid: int,
+        *,
+        retry_count: int,
+        error: str,
+        now_utc: datetime,
+        allow_retry: bool = True,
+    ) -> str:
+        """Bounded retry for non-outage errors so parse/schema bugs never masquerade as infinite outages."""
+        if allow_retry and retry_count < self.config.max_retries:
+            await asyncio.to_thread(
+                self.memory.requeue_job,
+                jid,
+                run_after=now_utc + timedelta(seconds=self.config.outage_backoff_s),
+                error=error,
+                increment_retry=True,
+                now=now_utc,
+            )
+            self.stats["jobs_requeued_error"] += 1
+            return "requeued"
+        await asyncio.to_thread(
+            self.memory.fail_job,
+            jid,
+            error=error,
+            now=now_utc,
+        )
+        self.stats["jobs_failed"] += 1
+        return "failed"
 
     def wake(self) -> None:
         """Wake the zero-polling worker loop immediately (e.g. enqueue, promote, privacy off)."""
@@ -211,6 +468,8 @@ class BackgroundWorker:
         if job is None:
             if await self._maybe_run_autonomous_rsi(now_utc=now_utc):
                 return "processed_rsi"
+            if await self._maybe_run_curiosity_wondering(now_utc=now_utc):
+                return "processed_curiosity"
             return "idle"
 
         await self._execute_claimed_job(job, now_utc=now_utc)
@@ -248,34 +507,181 @@ class BackgroundWorker:
                 self._rsi_backoff_until_utc = None
         return True
 
-    async def _execute_claimed_job(self, job: Mapping[str, Any], *, now_utc: datetime) -> None:
-        jid = int(job["id"])
-        jtype = str(job["job_type"])
-        prompt = _build_job_prompt(job)
+    def _gather_curiosity_context(self) -> tuple[bool, dict[str, Any]]:
+        """Collect strictly trusted local signals (open_loops, diary, title-free app usage)."""
+        loops_out: list[dict[str, Any]] = []
+        diary_out: list[dict[str, Any]] = []
+        usage_out: dict[str, Any] = {}
+
+        if self.memory is not None:
+            if hasattr(self.memory, "list_open_loops"):
+                try:
+                    for lp in self.memory.list_open_loops(statuses=("open", "surfaced"), limit=5):
+                        trust = str(lp.get("source_trust", "") or "").strip().lower()
+                        if trust not in ("user_explicit", "system_observed", "assistant_inferred"):
+                            continue
+                        loops_out.append(
+                            {
+                                "topic": _clean_text(lp.get("topic", ""), max_len=80),
+                                "summary": _clean_text(lp.get("context_summary", ""), max_len=140),
+                                "source_type": str(lp.get("source_type", "")),
+                            }
+                        )
+                except Exception:
+                    logger.debug("Failed reading open_loops for curiosity", exc_info=True)
+
+            if hasattr(self.memory, "list_episodic_diary"):
+                try:
+                    for entry in self.memory.list_episodic_diary(limit=3):
+                        diary_out.append(
+                            {
+                                "date": str(entry.get("diary_date", "")),
+                                "entry": _clean_text(entry.get("entry_text", ""), max_len=200),
+                            }
+                        )
+                except Exception:
+                    logger.debug("Failed reading episodic_diary for curiosity", exc_info=True)
+
+            if hasattr(self.memory, "query_app_usage_summary"):
+                try:
+                    summary = self.memory.query_app_usage_summary(days=3, limit=8)
+                    if isinstance(summary, Mapping) and int(summary.get("total_active_seconds", 0) or 0) > 0:
+                        usage_out = {
+                            "by_bucket": dict(summary.get("by_bucket") or {}),
+                            "top_apps": [
+                                {
+                                    "process_name": str(a.get("process_name", "")),
+                                    "bucket": str(a.get("bucket", "")),
+                                    "active_seconds": int(a.get("active_seconds", 0) or 0),
+                                }
+                                for a in (summary.get("top_apps") or [])[:5]
+                                if isinstance(a, Mapping)
+                            ],
+                        }
+                except Exception:
+                    logger.debug("Failed reading app_usage_daily for curiosity", exc_info=True)
+
+        has_signal = bool(loops_out or diary_out or usage_out)
+        return has_signal, {
+            "open_loops": loops_out,
+            "recent_diary": diary_out,
+            "app_usage_buckets": usage_out,
+        }
+
+    async def _maybe_run_curiosity_wondering(self, *, now_utc: datetime) -> bool:
+        if not self.config.curiosity_enabled:
+            return False
+        if not is_deepseek_offpeak(now_utc, holidays=self.config.offpeak_holidays):
+            return False
+        if self.config.max_curiosity_wonderings_per_day <= 0 or self.config.max_curiosity_tokens_per_day <= 0:
+            return False
+        count_today, tokens_today = await asyncio.to_thread(
+            get_daily_curiosity_usage,
+            self.memory,
+            now_utc=now_utc,
+        )
+        if count_today >= self.config.max_curiosity_wonderings_per_day:
+            return False
+        if tokens_today >= self.config.max_curiosity_tokens_per_day:
+            return False
+        has_signal, _ = await asyncio.to_thread(self._gather_curiosity_context)
+        if not has_signal:
+            return False
+        res = await self.run_curiosity_wondering(now_utc=now_utc)
+        return bool(res.get("ok") or res.get("deferred"))
+
+    async def run_curiosity_wondering(
+        self,
+        *,
+        now_utc: datetime | None = None,
+        topic_hint: str = "",
+    ) -> dict[str, Any]:
+        """Track A: Bounded off-peak read-only epistemic curiosity (zero worktrees/Ollama/mutations)."""
+        if not self.config.enabled:
+            return {"ok": False, "skipped": True, "reason": "worker_disabled"}
+        if self._is_privacy_active():
+            return {"ok": False, "skipped": True, "reason": "privacy_paused"}
+        if self.brain is None:
+            return {"ok": False, "skipped": True, "reason": "no_brain"}
+
+        eff_now = now_utc or self._now_utc_provider()
+        if eff_now.tzinfo is None:
+            eff_now = eff_now.replace(tzinfo=timezone.utc)
+
+        if not is_deepseek_offpeak(eff_now, holidays=self.config.offpeak_holidays):
+            return {"ok": False, "skipped": True, "reason": "offpeak_only"}
+
+        if self.config.max_worker_jobs_per_day <= 0:
+            return {"ok": False, "skipped": True, "reason": "daily_worker_cap"}
+        used_today = await asyncio.to_thread(self.memory.count_jobs_run_today, now_utc=eff_now)
+        if used_today >= self.config.max_worker_jobs_per_day:
+            return {"ok": False, "skipped": True, "reason": "daily_worker_cap"}
+
+        count_today, tokens_today = await asyncio.to_thread(
+            get_daily_curiosity_usage,
+            self.memory,
+            now_utc=eff_now,
+        )
+        if count_today >= self.config.max_curiosity_wonderings_per_day:
+            return {"ok": False, "skipped": True, "reason": "daily_curiosity_cap"}
+        if tokens_today >= self.config.max_curiosity_tokens_per_day:
+            return {"ok": False, "skipped": True, "reason": "daily_curiosity_token_cap"}
+
+        _has_sig, trusted_payload = await asyncio.to_thread(self._gather_curiosity_context)
+        if topic_hint and str(topic_hint).strip():
+            trusted_payload["topic_hint"] = _clean_text(topic_hint, max_len=140)
+
+        await asyncio.to_thread(record_curiosity_attempt, self.memory, now_utc=eff_now)
+
+        synthetic_job = {
+            "id": 0,
+            "job_type": "curiosity_wondering",
+            "payload": trusted_payload,
+        }
+        prompt = _build_job_prompt(synthetic_job)
 
         snark_locked = bool(getattr(self.state, "snark_locked", False)) if self.state is not None else False
         frustration = bool(getattr(self.state, "frustration_active", False)) if self.state is not None else False
+        is_grounded_fn = getattr(self.state, "is_grounded_locked", None) if self.state is not None else None
+        grounded_locked = (
+            bool(is_grounded_fn())
+            if callable(is_grounded_fn)
+            else bool(snark_locked or frustration or getattr(self.state, "auto_grounded", False))
+            if self.state is not None
+            else False
+        )
         ctx = BrainContext(
-            local_time_str=now_utc.strftime("%Y-%m-%d %H:%M UTC"),
+            local_time_str=eff_now.strftime("%Y-%m-%d %H:%M UTC"),
             snark_locked=snark_locked,
             frustration_active=frustration,
+            auto_grounded=grounded_locked,
             privacy_mode=False,
             actions_allowed=False,
             lookup_allowed=False,
             screen_peek_allowed=False,
             surface="chat_window",
         )
-        tool_ctx = ToolContext(
-            bus=self.bus,
-            state=self.state,
-            memory=self.memory,
-            brain=self.brain,
-            workspace_manager=self.workspace_manager,
-            worker=self,
-            registry=self.registry,
-            trigger_source="worker",
-            allow_screen_peek=False,
-        )
+        tool_ctx_kwargs: dict[str, Any] = {
+            "bus": self.bus,
+            "state": self.state,
+            "memory": self.memory,
+            "brain": self.brain,
+            "global_config": dict(self.global_config),
+            "workspace_manager": self.workspace_manager,
+            "worker": self,
+            "mcp_manager": None,
+            "registry": self.registry,
+            "rsi_orchestrator": None,
+            "rsi_deployer": None,
+            "trigger_source": "worker",
+            "allow_screen_peek": False,
+        }
+        valid_ctx_fields = {f.name for f in fields(ToolContext)}
+        if "loaded_plugins" in valid_ctx_fields:
+            tool_ctx_kwargs["loaded_plugins"] = self.loaded_plugins
+        if "load_errors" in valid_ctx_fields:
+            tool_ctx_kwargs["load_errors"] = tuple(self.load_errors or ())
+        tool_ctx = ToolContext(**tool_ctx_kwargs)
 
         try:
             resp = await self.brain.respond_with_tools(
@@ -288,80 +694,147 @@ class BackgroundWorker:
                 is_user_reply=False,
                 is_worker=True,
                 scope="worker",
-                max_steps=self.config.max_tool_steps,
-                max_calls=self.config.max_tool_calls_per_job,
+                max_steps=min(self.config.max_tool_steps, 3),
+                max_calls=min(self.config.max_tool_calls_per_job, 6),
             )
         except Exception as exc:
-            logger.warning("Background job #%d (%s) hit exception: %s", jid, jtype, exc)
-            await asyncio.to_thread(
-                self.memory.requeue_job,
-                jid,
-                run_after=now_utc + timedelta(seconds=self.config.outage_backoff_s),
-                error=f"Deferred due to error: {type(exc).__name__}",
-                increment_retry=False,
-                now=now_utc,
-            )
-            self.stats["jobs_requeued_outage"] += 1
-            return
+            logger.warning("Curiosity wondering hit exception: %s", exc)
+            return {
+                "ok": False,
+                "deferred": True,
+                "reason": f"error:{type(exc).__name__}",
+                "actions_allowed": False,
+                "memory_candidate": None,
+                "ollama_calls": 0,
+            }
 
-        if resp.provider != "deepseek":
-            # DeepSeek unreachable / privacy paused -> keep safely queued (NEVER Ollama!)
-            await asyncio.to_thread(
-                self.memory.requeue_job,
-                jid,
-                run_after=now_utc + timedelta(seconds=self.config.outage_backoff_s),
-                error=resp.bubble or "DeepSeek unreachable; job deferred",
-                increment_retry=False,
-                now=now_utc,
-            )
-            self.stats["jobs_requeued_outage"] += 1
-            return
+        if resp is None:
+            return {
+                "ok": False,
+                "deferred": False,
+                "reason": "no_response",
+                "error": "Model call returned no response (None)",
+                "actions_allowed": False,
+                "memory_candidate": None,
+                "ollama_calls": 0,
+            }
 
-        result_md = str(resp.bubble or "").strip()
-        if not result_md:
-            await asyncio.to_thread(
-                self.memory.fail_job,
-                jid,
-                error="Worker returned empty result",
-                now=now_utc,
-            )
-            self.stats["jobs_failed"] += 1
-            return
-
-        first_line = next((ln.strip() for ln in result_md.splitlines() if ln.strip()), result_md)
-        summary = _clean_text(first_line, max_len=160)
-        usage = {
-            "prompt_tokens": int(resp.prompt_tokens),
-            "completion_tokens": int(resp.completion_tokens),
-            "cache_hit_tokens": int(resp.cache_hit_tokens),
-            "tool_calls": int(resp.tool_calls_executed),
-        }
-        await asyncio.to_thread(
-            self.memory.complete_job,
-            jid,
-            result_summary=summary,
-            result_markdown=result_md,
-            token_usage=usage,
-            now=now_utc,
+        tel = _extract_response_telemetry(resp)
+        resp_provider = tel["provider"]
+        resp_error = tel["error"]
+        resp_error_kind = tel["error_kind"]
+        resp_bubble = tel["bubble"]
+        classification = classify_model_result(
+            raw_text=tel["raw_text_for_classify"],
+            finish_reason=tel["finish_reason"],
+            usage=tel["usage"],
+            transport_error=tel["actual_transport_error"],
         )
-        self.stats["jobs_completed"] += 1
 
-        if hasattr(self.memory, "log_activity"):
+        if resp_error_kind == "privacy_paused" or tel["raw_model"].lower() == "privacy_paused":
+            return {
+                "ok": False,
+                "deferred": True,
+                "reason": "privacy_paused",
+                "error": resp_error or "Privacy mode active; job deferred",
+                "actions_allowed": False,
+                "memory_candidate": None,
+                "ollama_calls": 0,
+            }
+
+        if classification == PROVIDER_UNREACHABLE:
+            return {
+                "ok": False,
+                "deferred": True,
+                "reason": resp_error_kind or PROVIDER_UNREACHABLE,
+                "error": resp_error or resp_bubble or f"{PROVIDER_UNREACHABLE}",
+                "actions_allowed": False,
+                "memory_candidate": None,
+                "ollama_calls": 0,
+            }
+
+        if classification == EMPTY_COMPLETION:
+            diag = format_empty_completion_diagnostic(
+                provider=tel["raw_provider"],
+                model=tel["raw_model"],
+                finish_reason=tel["finish_reason"],
+                prompt_tokens=tel["prompt_tokens"],
+                completion_tokens=tel["completion_tokens"],
+                cache_hit_tokens=tel["cache_hit_tokens"],
+            )
+            logger.error(
+                "Curiosity wondering hit %s: provider=%s model=%s finish_reason=%s "
+                "prompt_tokens=%d completion_tokens=%d cache_hit_tokens=%d",
+                EMPTY_COMPLETION,
+                tel["raw_provider"],
+                tel["raw_model"],
+                tel["finish_reason"],
+                tel["prompt_tokens"],
+                tel["completion_tokens"],
+                tel["cache_hit_tokens"],
+            )
+            return {
+                "ok": False,
+                "deferred": False,
+                "reason": EMPTY_COMPLETION,
+                "error": diag,
+                "actions_allowed": False,
+                "memory_candidate": None,
+                "ollama_calls": 0,
+            }
+
+        if resp_provider != "deepseek" or resp_error:
+            reason = resp_error_kind or "non_deepseek_provider"
+            return {
+                "ok": False,
+                "deferred": False,
+                "reason": reason,
+                "error": resp_error or f"Non-DeepSeek provider ({resp_provider or 'unknown'})",
+                "actions_allowed": False,
+                "memory_candidate": None,
+                "ollama_calls": 0,
+            }
+
+        tokens_used = int(getattr(resp, "prompt_tokens", 0) or 0) + int(getattr(resp, "completion_tokens", 0) or 0)
+        if tokens_used > 0:
+            await asyncio.to_thread(
+                record_curiosity_tokens,
+                self.memory,
+                now_utc=eff_now,
+                tokens=tokens_used,
+            )
+
+        result_md, summary = _extract_worker_markdown_and_summary(resp_bubble)
+        if not result_md:
+            return {
+                "ok": False,
+                "reason": "empty_output",
+                "actions_allowed": False,
+                "memory_candidate": None,
+                "tokens_used": tokens_used,
+                "ollama_calls": 0,
+            }
+
+        if self.memory is not None and hasattr(self.memory, "log_activity"):
             await asyncio.to_thread(
                 self.memory.log_activity,
                 "background_job_completed",
-                _clean_text(f"Completed job #{jid} ({jtype}): {summary}", max_len=240),
+                _clean_text(f"Curiosity wondering: {summary}", max_len=240),
                 trigger_source="worker",
-                now=now_utc,
+                source_trust="assistant_inferred",
+                now=eff_now,
             )
 
         if self.bus is not None:
+            eff_pose = "grounded" if grounded_locked else "chill"
+            if grounded_locked or eff_pose in ("side_eye", "exasperated"):
+                eff_pose = "grounded" if grounded_locked else "chill"
             intent = ReactionIntent(
-                rule_id="background_worker",
-                category="background_job_completed",
-                pose="grounded" if (snark_locked or frustration) else "chill",
-                mood="grounded" if (snark_locked or frustration) else "chill",
-                text=f"Finished {jtype} (#{jid}): {_clean_text(summary, max_len=110)}",
+                rule_id="curiosity_wondering",
+                category="curiosity_wondering",
+                pose=eff_pose,
+                mood=eff_pose,
+                text=_clean_text(summary, max_len=140),
                 priority=Priority.LOW,
                 user_triggered=False,
                 require_breakpoint=True,
@@ -375,7 +848,346 @@ class BackgroundWorker:
                     priority=Priority.LOW,
                 )
             )
-            await asyncio.to_thread(self.memory.mark_job_notified, jid)
+
+        return {
+            "ok": True,
+            "job_type": "curiosity_wondering",
+            "summary": summary,
+            "markdown": result_md,
+            "actions_allowed": False,
+            "memory_candidate": None,
+            "tokens_used": tokens_used,
+            "ollama_calls": 0,
+        }
+
+    async def _execute_claimed_job(self, job: Mapping[str, Any], *, now_utc: datetime) -> None:
+        jid = int(job["id"])
+        jtype = str(job["job_type"])
+        retry_count = int(job.get("retry_count", 0) or 0)
+        prompt = _build_job_prompt(job)
+
+        if self.bus is not None:
+            self.bus.emit_nowait(
+                Event(
+                    topic="worker.job.started",
+                    payload={"job_id": jid, "job_type": jtype},
+                    source="background_worker",
+                    priority=Priority.NORMAL,
+                )
+            )
+
+        finish_status = "failed"
+        try:
+            snark_locked = bool(getattr(self.state, "snark_locked", False)) if self.state is not None else False
+            frustration = bool(getattr(self.state, "frustration_active", False)) if self.state is not None else False
+            is_grounded_fn = getattr(self.state, "is_grounded_locked", None) if self.state is not None else None
+            grounded_locked = (
+                bool(is_grounded_fn())
+                if callable(is_grounded_fn)
+                else bool(snark_locked or frustration or getattr(self.state, "auto_grounded", False))
+                if self.state is not None
+                else False
+            )
+            ctx = BrainContext(
+                local_time_str=now_utc.strftime("%Y-%m-%d %H:%M UTC"),
+                snark_locked=snark_locked,
+                frustration_active=frustration,
+                auto_grounded=grounded_locked,
+                privacy_mode=False,
+                actions_allowed=False,
+                lookup_allowed=False,
+                screen_peek_allowed=False,
+                surface="chat_window",
+            )
+            tool_ctx_kwargs: dict[str, Any] = {
+                "bus": self.bus,
+                "state": self.state,
+                "memory": self.memory,
+                "brain": self.brain,
+                "global_config": dict(self.global_config),
+                "workspace_manager": self.workspace_manager,
+                "worker": self,
+                "mcp_manager": self.mcp_manager,
+                "registry": self.registry,
+                "rsi_orchestrator": self.rsi_orchestrator,
+                "rsi_deployer": self.rsi_deployer,
+                "trigger_source": "worker",
+                "allow_screen_peek": False,
+            }
+            valid_ctx_fields = {f.name for f in fields(ToolContext)}
+            if "loaded_plugins" in valid_ctx_fields:
+                tool_ctx_kwargs["loaded_plugins"] = self.loaded_plugins
+            if "load_errors" in valid_ctx_fields:
+                tool_ctx_kwargs["load_errors"] = tuple(self.load_errors or ())
+            tool_ctx = ToolContext(**tool_ctx_kwargs)
+
+            try:
+                resp = await self.brain.respond_with_tools(
+                    prompt,
+                    context=ctx,
+                    registry=self.registry,
+                    tool_ctx=tool_ctx,
+                    mode="tutor",
+                    allow_tools=True,
+                    is_user_reply=False,
+                    is_worker=True,
+                    scope="worker",
+                    max_steps=self.config.max_tool_steps,
+                    max_calls=self.config.max_tool_calls_per_job,
+                )
+            except Exception as exc:
+                logger.warning("Background job #%d (%s) hit exception: %s", jid, jtype, exc)
+                is_transient = isinstance(exc, (httpx.TimeoutException, TimeoutError, httpx.RequestError))
+                is_bad_request = False
+                http_code = 0
+                if isinstance(exc, httpx.HTTPStatusError):
+                    http_code = exc.response.status_code if exc.response is not None else 0
+                    if http_code == 429 or 500 <= http_code <= 599:
+                        is_transient = True
+                    elif http_code in (400, 422):
+                        is_bad_request = True
+                if is_transient:
+                    await asyncio.to_thread(
+                        self.memory.requeue_job,
+                        jid,
+                        run_after=now_utc + timedelta(seconds=self.config.outage_backoff_s),
+                        error=f"DeepSeek transient error ({type(exc).__name__}): {_clean_text(exc, max_len=160)}",
+                        increment_retry=False,
+                        now=now_utc,
+                    )
+                    self.stats["jobs_requeued_outage"] += 1
+                    finish_status = "requeued"
+                elif is_bad_request:
+                    finish_status = await self._requeue_or_fail_non_outage(
+                        jid,
+                        retry_count=retry_count,
+                        error=f"Model request rejected (HTTP {http_code}, not network): {_clean_text(exc, max_len=160)}",
+                        now_utc=now_utc,
+                        allow_retry=False,
+                    )
+                else:
+                    finish_status = await self._requeue_or_fail_non_outage(
+                        jid,
+                        retry_count=retry_count,
+                        error=f"Worker execution error ({type(exc).__name__}, not network): {_clean_text(exc, max_len=160)}",
+                        now_utc=now_utc,
+                        allow_retry=True,
+                    )
+                return
+
+            if resp is None:
+                finish_status = await self._requeue_or_fail_non_outage(
+                    jid,
+                    retry_count=retry_count,
+                    error="Model call returned no response (None, not a confirmed network outage)",
+                    now_utc=now_utc,
+                    allow_retry=True,
+                )
+                return
+
+            tel = _extract_response_telemetry(resp)
+            resp_provider = tel["provider"]
+            resp_model = tel["raw_model"].lower()
+            resp_error = tel["error"]
+            resp_error_kind = tel["error_kind"]
+            resp_bubble = tel["bubble"]
+            classification = classify_model_result(
+                raw_text=tel["raw_text_for_classify"],
+                finish_reason=tel["finish_reason"],
+                usage=tel["usage"],
+                transport_error=tel["actual_transport_error"],
+            )
+
+            if resp_error_kind == "privacy_paused" or resp_model == "privacy_paused":
+                await asyncio.to_thread(
+                    self.memory.requeue_job,
+                    jid,
+                    run_after=now_utc + timedelta(seconds=self.config.outage_backoff_s),
+                    error=resp_error or "Privacy mode active; job deferred",
+                    increment_retry=False,
+                    now=now_utc,
+                )
+                self.stats["jobs_requeued_outage"] += 1
+                finish_status = "requeued"
+                return
+
+            if resp_error_kind in _CONFIG_AUTH_ERROR_KINDS:
+                await asyncio.to_thread(
+                    self.memory.requeue_job,
+                    jid,
+                    run_after=now_utc + timedelta(seconds=self.config.outage_backoff_s),
+                    error=f"Model auth/config error [{resp_error_kind}] (not network): {resp_error or resp_bubble}",
+                    increment_retry=False,
+                    now=now_utc,
+                )
+                self.stats["jobs_requeued_error"] += 1
+                finish_status = "requeued"
+                return
+
+            if classification == PROVIDER_UNREACHABLE:
+                detail = resp_error or str(tel["actual_transport_error"] or resp_error_kind or "transport error")
+                await asyncio.to_thread(
+                    self.memory.requeue_job,
+                    jid,
+                    run_after=now_utc + timedelta(seconds=self.config.outage_backoff_s),
+                    error=f"{PROVIDER_UNREACHABLE} [{resp_error_kind or 'transport'}]: {_clean_text(detail, max_len=160)}",
+                    increment_retry=False,
+                    now=now_utc,
+                )
+                self.stats["jobs_requeued_outage"] += 1
+                finish_status = "requeued"
+                return
+
+            if classification == EMPTY_COMPLETION:
+                diag = format_empty_completion_diagnostic(
+                    provider=tel["raw_provider"],
+                    model=tel["raw_model"],
+                    finish_reason=tel["finish_reason"],
+                    prompt_tokens=tel["prompt_tokens"],
+                    completion_tokens=tel["completion_tokens"],
+                    cache_hit_tokens=tel["cache_hit_tokens"],
+                )
+                logger.error(
+                    "Background job #%d (%s) hit %s: provider=%s model=%s finish_reason=%s "
+                    "prompt_tokens=%d completion_tokens=%d cache_hit_tokens=%d",
+                    jid,
+                    jtype,
+                    EMPTY_COMPLETION,
+                    tel["raw_provider"],
+                    tel["raw_model"],
+                    tel["finish_reason"],
+                    tel["prompt_tokens"],
+                    tel["completion_tokens"],
+                    tel["cache_hit_tokens"],
+                )
+                await asyncio.to_thread(
+                    self.memory.fail_job,
+                    jid,
+                    error=diag,
+                    now=now_utc,
+                )
+                self.stats["jobs_failed"] += 1
+                finish_status = "failed"
+                return
+
+            if resp_provider != "deepseek":
+                if resp_error_kind in _NON_RETRYABLE_ERROR_KINDS:
+                    finish_status = await self._requeue_or_fail_non_outage(
+                        jid,
+                        retry_count=retry_count,
+                        error=f"Model request rejected [{resp_error_kind}] (not network): {resp_error or resp_bubble}",
+                        now_utc=now_utc,
+                        allow_retry=False,
+                    )
+                    return
+                if resp_error_kind:
+                    finish_status = await self._requeue_or_fail_non_outage(
+                        jid,
+                        retry_count=retry_count,
+                        error=f"Model call failed [{resp_error_kind}] (not network): {resp_error or resp_bubble}",
+                        now_utc=now_utc,
+                        allow_retry=True,
+                    )
+                    return
+                if resp_error:
+                    finish_status = await self._requeue_or_fail_non_outage(
+                        jid,
+                        retry_count=retry_count,
+                        error=f"Model call failed ({resp_provider or 'unknown'}): {resp_error}",
+                        now_utc=now_utc,
+                        allow_retry=True,
+                    )
+                    return
+                finish_status = await self._requeue_or_fail_non_outage(
+                    jid,
+                    retry_count=retry_count,
+                    error=f"Deferred: non-DeepSeek provider ({resp_provider or 'unknown'})",
+                    now_utc=now_utc,
+                    allow_retry=True,
+                )
+                return
+
+            if resp_error:
+                finish_status = await self._requeue_or_fail_non_outage(
+                    jid,
+                    retry_count=retry_count,
+                    error=f"Model output error [{resp_error_kind or 'parse_error'}] (not network): {resp_error}",
+                    now_utc=now_utc,
+                    allow_retry=(resp_error_kind not in _NON_RETRYABLE_ERROR_KINDS),
+                )
+                return
+
+            result_md, summary = _extract_worker_markdown_and_summary(resp_bubble)
+            if not result_md:
+                await asyncio.to_thread(
+                    self.memory.fail_job,
+                    jid,
+                    error="Worker returned unparseable or truncated JSON result (not network)",
+                    now=now_utc,
+                )
+                self.stats["jobs_failed"] += 1
+                finish_status = "failed"
+                return
+            usage = {
+                "prompt_tokens": int(resp.prompt_tokens),
+                "completion_tokens": int(resp.completion_tokens),
+                "cache_hit_tokens": int(resp.cache_hit_tokens),
+                "tool_calls": int(resp.tool_calls_executed),
+            }
+            await asyncio.to_thread(
+                self.memory.complete_job,
+                jid,
+                result_summary=summary,
+                result_markdown=result_md,
+                token_usage=usage,
+                now=now_utc,
+            )
+            self.stats["jobs_completed"] += 1
+            finish_status = "completed"
+
+            if hasattr(self.memory, "log_activity"):
+                await asyncio.to_thread(
+                    self.memory.log_activity,
+                    "background_job_completed",
+                    _clean_text(f"Completed job #{jid} ({jtype}): {summary}", max_len=240),
+                    trigger_source="worker",
+                    now=now_utc,
+                )
+
+            if self.bus is not None:
+                eff_pose = "grounded" if grounded_locked else "chill"
+                if grounded_locked or eff_pose in ("side_eye", "exasperated"):
+                    eff_pose = "grounded" if grounded_locked else "chill"
+                intent = ReactionIntent(
+                    rule_id="background_worker",
+                    category="background_job_completed",
+                    pose=eff_pose,
+                    mood=eff_pose,
+                    text=f"Finished {jtype} (#{jid}): {_clean_text(summary, max_len=110)}",
+                    priority=Priority.LOW,
+                    user_triggered=False,
+                    require_breakpoint=True,
+                    preserve_text_when_grounded=True,
+                )
+                self.bus.emit_nowait(
+                    Event(
+                        topic="reaction.intent",
+                        payload=intent.to_payload(),
+                        source="background_worker",
+                        priority=Priority.LOW,
+                    )
+                )
+                await asyncio.to_thread(self.memory.mark_job_notified, jid)
+        finally:
+            if self.bus is not None:
+                self.bus.emit_nowait(
+                    Event(
+                        topic="worker.job.finished",
+                        payload={"job_id": jid, "job_type": jtype, "status": finish_status},
+                        source="background_worker",
+                        priority=Priority.NORMAL,
+                    )
+                )
 
     async def _compute_sleep_seconds(self) -> float | None:
         """Return exact seconds until next wake, or None when idle with empty queue."""
@@ -422,10 +1234,9 @@ class BackgroundWorker:
                 now_utc=now_utc,
             )
             used_total = await asyncio.to_thread(self.memory.count_rsi_runs_today, now_utc=now_utc)
-            if (
-                used_auto < int(getattr(rsi_cfg, "max_auto_rsi_runs_per_day", 1))
-                and used_total < int(getattr(rsi_cfg, "max_rsi_runs_per_day", 2))
-            ):
+            max_auto = int(getattr(rsi_cfg, "max_auto_rsi_runs_per_day", 1))
+            max_total = int(getattr(rsi_cfg, "max_rsi_runs_per_day", 2))
+            if (max_auto < 0 or used_auto < max_auto) and (max_total < 0 or used_total < max_total):
                 next_rsi_dt = next_offpeak_utc(now_utc, holidays=getattr(rsi_cfg, "offpeak_holidays", ()))
                 cooldown_m = max(0, int(getattr(rsi_cfg, "cooldown_minutes", 180)))
                 if cooldown_m > 0 and hasattr(self.memory, "latest_rsi_run_time"):
@@ -612,7 +1423,7 @@ def register_worker_tools(registry: ToolRegistry) -> None:
                     "priority": {"type": ["string", "null"], "enum": ["now", "offpeak", None]},
                 },
             },
-            tier=ToolTier.READ_ONLY,
+            tier=ToolTier.SAFE_WRITE,
             handler=_handle_queue_job,
             mutating=True,
             worker_allowed=False,
@@ -664,7 +1475,7 @@ def register_worker_tools(registry: ToolRegistry) -> None:
                     "job_id": {"type": "integer"},
                 },
             },
-            tier=ToolTier.READ_ONLY,
+            tier=ToolTier.SAFE_WRITE,
             handler=_handle_cancel_job,
             mutating=True,
             worker_allowed=False,

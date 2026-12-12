@@ -1,0 +1,30 @@
+{
+  "suite": "pc_awareness_and_mcp_security",
+  "cases": [
+    {
+      "id": "pca_01_pc_jail_empty_default_and_unsafe_roots",
+      "kind": "pca_empty_default_and_unsafe_roots",
+      "description": "PCJail blocks filesystem pc_* tools when [agent.pc_roots] is empty and rejects unsafe system/home/secret/UNC/reparse roots."
+    },
+    {
+      "id": "pca_02_reparse_ads_and_extended_secrets",
+      "kind": "pca_reparse_ads_and_secrets",
+      "description": "WorkspaceManager, PCJail, and dev_search_code block NTFS junctions/reparse points, ADS streams, UNC device paths, and extended secret patterns."
+    },
+    {
+      "id": "pca_03_dev_runner_and_app_usage_privacy",
+      "kind": "pca_dev_env_and_app_usage",
+      "description": "dev_run_check scrubs secret env vars from child subprocesses and app_usage_daily stores title-free process/bucket aggregates only."
+    },
+    {
+      "id": "pca_04_mcp_untrusted_worker_blocked_and_desc_sanitized",
+      "kind": "pca_mcp_worker_block_and_desc",
+      "description": "Untrusted MCP tools sanitize descriptions (<=240 chars single-line) and are strictly excluded from BackgroundWorker scope."
+    },
+    {
+      "id": "pca_05_playwright_mcp_hardening_tiers_ssrf_redaction",
+      "kind": "pca_playwright_mcp_hardening",
+      "description": "MCPServerConfig rejects @playwright/mcp@latest, blocks browser_evaluate/run_code, gates browser_navigate by allowed_origins, blocks SSRF/redirects, and redacts headers/cookies."
+    }
+  ]
+}

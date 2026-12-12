@@ -127,7 +127,7 @@ def test_plugins_toml_and_schema_migration_preserves_version_2(tmp_path: Path) -
     store.initialize()
     try:
         assert store.activity_log_max_rows == 500
-        assert store.get_meta("schema_version") == "2"
+        assert store.get_meta("schema_version") == "3"
         store.initialize()  # idempotent
         conn = store._require_conn()
         tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
@@ -188,7 +188,7 @@ def test_plugins_toml_and_schema_migration_preserves_version_2(tmp_path: Path) -
     migrated = MemoryStore(db_path=legacy_db, embedder=embedder)
     migrated.initialize()
     try:
-        assert migrated.get_meta("schema_version") == "2"
+        assert migrated.get_meta("schema_version") == "3"
         row_id = migrated.log_activity("memory_add", "Added first memory", target_ids=[1], trigger_source="user_chat")
         assert row_id > 0
         rows = migrated.get_activity_log(limit=10)
@@ -394,9 +394,7 @@ def test_restore_memory_resyncs_fts5_and_vec_and_guards_invalid_states(tmp_path:
 
 
 def test_brain_prompt_prefix_activity_context_and_restore_action() -> None:
-    assert STATIC_SYSTEM_PROMPT.startswith(
-        "You are Desktop Friend, a candid, competent, deadpan roommate living on the user's desktop.\n"
-    )
+    assert STATIC_SYSTEM_PROMPT.startswith("You are Kiri, ")
     assert '{"type": "memory_restore", "id": <int>}' in STATIC_SYSTEM_PROMPT
     assert "[ASSISTANT ACTIVITY LOG]" in STATIC_SYSTEM_PROMPT
 
