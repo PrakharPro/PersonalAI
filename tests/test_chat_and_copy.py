@@ -537,6 +537,7 @@ def test_speech_bubble_copy_hover_noactivate_and_overlay_chat_launch(
         assert bool(bubble.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
     finally:
         bubble.close()
+        app.processEvents()
 
     # 2. QuickReplyBar "Chat" button emits open_chat_requested and dismisses bar
     bar = QuickReplyBar(width=310)
@@ -555,6 +556,7 @@ def test_speech_bubble_copy_hover_noactivate_and_overlay_chat_launch(
         assert not bar.isVisible()
     finally:
         bar.close()
+        app.processEvents()
 
     # 3. AvatarOverlay tray actions ("Copy Last Message", "Open Chat Window..."), single-instance guard & isolation
     cfg_file = tmp_path / "plugins.toml"
@@ -610,6 +612,7 @@ def test_speech_bubble_copy_hover_noactivate_and_overlay_chat_launch(
             overlay._bubble.close()
         overlay._tray.hide()
         overlay.close()
+        app.processEvents()
 
     # 4. ui/overlay.py must NEVER import ui.chat_window
     overlay_src = (PROJECT_ROOT / "ui" / "overlay.py").read_text(encoding="utf-8")
@@ -757,6 +760,7 @@ def test_dedicated_chat_window_markdown_copy_controls_and_subprocess(tmp_path: P
         assert len(win._message_cards) == 0
     finally:
         win.close()
+        app.processEvents()
 
     # 3. Live subprocess smoke launch & clean teardown of ui/chat_window.py
     cfg_file = tmp_path / "smoke.toml"
