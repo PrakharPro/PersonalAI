@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import json
 import logging
 import re
@@ -10,7 +11,10 @@ from typing import Any
 import core.vision as _vision_mod
 from core.bus import Event, Priority
 from core.memory import format_activity_micro_entry
+from core.offpeak import is_deepseek_offpeak, next_offpeak_utc
+from core.tools.mcp_client import MCP_AVAILABLE, parse_mcp_servers
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
+from core.tools.workspace import WorkspaceManager
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +26,15 @@ _VALID_MEMORY_CATEGORIES: tuple[str, ...] = (
     "session_logs",
 )
 _VALID_CLEAR_CATEGORIES: tuple[str, ...] = (*_VALID_MEMORY_CATEGORIES, "all")
+_VALID_SELF_INSPECT_SECTIONS: tuple[str, ...] = (
+    "all",
+    "state",
+    "tools",
+    "workspaces",
+    "mcp",
+    "worker",
+    "budgets",
+)
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 
@@ -508,6 +521,232 @@ async def _handle_screen_peek(args: dict[str, Any], ctx: ToolContext) -> ToolRes
     )
 
 
+def _resolve_worker_utc_now(ctx: ToolContext) -> datetime:
+    now_provider = getattr(ctx.worker, "_now_utc_provider", None) if ctx.worker is not None else None
+    raw = now_provider() if callable(now_provider) else datetime.now(timezone.utc)
+    if raw.tzinfo is None:
+        return raw.replace(tzinfo=timezone.utc)
+    return raw.astimezone(timezone.utc)
+
+
+def _inspect_tools_section(registry: ToolRegistry | None) -> dict[str, Any]:
+    if registry is None:
+        return {
+            "total": 0,
+            "READ_ONLY": {"count": 0, "names": []},
+            "APPROVAL_REQUIRED": {"count": 0, "names": []},
+        }
+    specs = registry.list_specs(include_blocked=False)
+    ro_names = sorted(sp.name for sp in specs if sp.tier == ToolTier.READ_ONLY)
+    app_names = sorted(sp.name for sp in specs if sp.tier == ToolTier.APPROVAL_REQUIRED)
+    return {
+        "total": len(specs),
+        "READ_ONLY": {"count": len(ro_names), "names": ro_names},
+        "APPROVAL_REQUIRED": {"count": len(app_names), "names": app_names},
+    }
+
+
+def _inspect_workspaces_section(ctx: ToolContext) -> dict[str, Any]:
+    ws_mgr = getattr(ctx, "workspace_manager", None)
+    if ws_mgr is None and isinstance(ctx.global_config, Mapping):
+        agent_cfg = ctx.global_config.get("agent", {})
+        if isinstance(agent_cfg, Mapping) and isinstance(agent_cfg.get("workspaces"), Mapping):
+            ws_mgr = WorkspaceManager.from_global_config(ctx.global_config)
+    if ws_mgr is None:
+        return {
+            "aliases": [],
+            "default_workspace": None,
+            "override": None,
+            "active_workspace": None,
+            "resolution_note": "workspace manager unavailable",
+        }
+    aliases = sorted(ws_mgr.list_workspaces().keys())
+    resolved_alias, amb_err = ws_mgr.resolve_active_workspace(ctx.state)
+    override = getattr(ctx.state, "active_workspace_override", None) if ctx.state is not None else None
+    return {
+        "aliases": aliases,
+        "default_workspace": str(ws_mgr.default_workspace),
+        "override": override,
+        "active_workspace": resolved_alias,
+        "resolution_note": amb_err,
+    }
+
+
+def _inspect_mcp_section(ctx: ToolContext, registry: ToolRegistry | None) -> dict[str, Any]:
+    specs = registry.list_specs(include_blocked=False) if registry is not None else []
+    mcp_mgr = getattr(ctx, "mcp_manager", None)
+    servers_out: list[dict[str, Any]] = []
+    if mcp_mgr is not None:
+        configured = getattr(mcp_mgr, "configured_servers", {}) or {}
+        active_names = set(getattr(mcp_mgr, "active_server_names", ()) or ())
+        for srv_name in sorted(configured.keys()):
+            cfg_obj = configured[srv_name]
+            cached_count = sum(1 for sp in specs if sp.source == f"mcp:{srv_name}")
+            servers_out.append(
+                {
+                    "name": str(srv_name),
+                    "transport": str(getattr(cfg_obj, "transport", "stdio")),
+                    "cached_tool_count": cached_count,
+                    "status": "connected" if srv_name in active_names else "idle/lazy",
+                }
+            )
+    else:
+        for cfg_obj in sorted(parse_mcp_servers(ctx.global_config), key=lambda s: s.name):
+            cached_count = sum(1 for sp in specs if sp.source == f"mcp:{cfg_obj.name}")
+            servers_out.append(
+                {
+                    "name": cfg_obj.name,
+                    "transport": cfg_obj.transport,
+                    "cached_tool_count": cached_count,
+                    "status": "idle/lazy",
+                }
+            )
+    return {
+        "sdk_available": bool(MCP_AVAILABLE),
+        "enabled_count": len(servers_out),
+        "servers": servers_out,
+    }
+
+
+async def _handle_self_inspect(
+    args: dict[str, Any],
+    ctx: ToolContext,
+    *,
+    bound_registry: ToolRegistry | None = None,
+) -> ToolResult:
+    raw_section = args.get("section")
+    section = str(raw_section).strip().lower() if raw_section is not None and not isinstance(raw_section, bool) else "all"
+    if not section:
+        section = "all"
+    if section not in _VALID_SELF_INSPECT_SECTIONS:
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": f"Invalid section: {section!r}"}, ensure_ascii=True),
+            summary=f"invalid section {section}",
+        )
+
+    eff_registry = ctx.registry if ctx.registry is not None else bound_registry
+    want_all = section == "all"
+    payload: dict[str, Any] = {"ok": True, "section": section}
+
+    if want_all or section == "state":
+        state = ctx.state
+        privacy_mode = bool(getattr(ctx.brain, "privacy_mode", False)) or (
+            bool(getattr(state, "privacy_mode", False)) if state is not None else False
+        )
+        snark_locked = bool(getattr(state, "snark_locked", False)) if state is not None else False
+        allow_peek = bool(ctx.allow_screen_peek) and (
+            bool(getattr(state, "allow_assistant_peek", True)) if state is not None else True
+        )
+        raw_contract = getattr(state, "active_contract", None) if state is not None else None
+        contract_info: dict[str, Any] | None = None
+        if raw_contract is not None:
+            contract_info = {
+                "goal": str(getattr(raw_contract, "goal", "")),
+                "keywords": list(getattr(raw_contract, "target_keywords", ()) or ()),
+                "inferred": bool(getattr(raw_contract, "inferred", False)),
+                "source": str(getattr(raw_contract, "source", "user")),
+            }
+        work_info: dict[str, Any] = {"label": "unknown", "confidence": 0.0, "user_override": None}
+        if state is not None and hasattr(state, "work_assessment"):
+            if callable(getattr(state, "active_work_override", None)):
+                state.active_work_override()
+            wa = state.work_assessment
+            work_info = {
+                "label": str(getattr(wa, "label", "flowing")),
+                "confidence": float(getattr(wa, "confidence", 0.0)),
+                "user_override": getattr(wa, "user_override", None),
+            }
+        familiarity_tier = "unknown"
+        if ctx.memory is not None and hasattr(ctx.memory, "get_companion_stats"):
+            stats_obj = await asyncio.to_thread(ctx.memory.get_companion_stats)
+            familiarity_tier = str(getattr(stats_obj, "familiarity_tier", "unknown"))
+        payload["state"] = {
+            "privacy_mode": privacy_mode,
+            "snark_locked": snark_locked,
+            "allow_assistant_peek": allow_peek,
+            "active_contract": contract_info,
+            "work_assessment": work_info,
+            "familiarity_tier": familiarity_tier,
+        }
+
+    if want_all or section == "tools":
+        payload["tools"] = _inspect_tools_section(eff_registry)
+
+    if want_all or section == "workspaces":
+        payload["workspaces"] = _inspect_workspaces_section(ctx)
+
+    if want_all or section == "mcp":
+        payload["mcp"] = _inspect_mcp_section(ctx, eff_registry)
+
+    worker_cfg = getattr(ctx.worker, "config", None) if ctx.worker is not None else None
+    raw_worker_cfg = ctx.global_config.get("worker", {}) if isinstance(ctx.global_config, Mapping) else {}
+    if not isinstance(raw_worker_cfg, Mapping):
+        raw_worker_cfg = {}
+    now_utc = _resolve_worker_utc_now(ctx)
+
+    if want_all or section == "worker":
+        worker_enabled = bool(getattr(worker_cfg, "enabled", raw_worker_cfg.get("enabled", True)))
+        holidays = getattr(worker_cfg, "offpeak_holidays", raw_worker_cfg.get("offpeak_holidays", ()))
+        offpeak = bool(is_deepseek_offpeak(now_utc, holidays=holidays))
+        next_off = next_offpeak_utc(now_utc, holidays=holidays).isoformat()
+        if ctx.memory is not None and hasattr(ctx.memory, "count_jobs_by_status"):
+            job_counts = await asyncio.to_thread(ctx.memory.count_jobs_by_status)
+        else:
+            job_counts = {"queued": 0, "running": 0, "completed": 0, "failed": 0, "cancelled": 0}
+        payload["worker"] = {
+            "enabled": worker_enabled,
+            "is_offpeak": offpeak,
+            "next_offpeak_utc": next_off,
+            "jobs": job_counts,
+        }
+
+    if want_all or section == "budgets":
+        brain = ctx.brain
+        quips_info: dict[str, int] | None = None
+        fuse_info: dict[str, Any] | None = None
+        if brain is not None:
+            q_cap = max(0, int(brain.config.max_autonomous_quips_per_day))
+            q_used = await asyncio.to_thread(brain.autonomous_quips_used_today, memory=ctx.memory)
+            q_rem = await asyncio.to_thread(brain.autonomous_quips_remaining, memory=ctx.memory)
+            quips_info = {"cap": q_cap, "used_today": int(q_used), "remaining": int(q_rem)}
+
+            hops_cap = max(0, int(brain.config.max_daily_lookup_hops))
+            hops_used = int(brain.lookup_hops_used_today())
+            hops_rem = int(brain.lookup_hops_remaining())
+            fuse_info = {
+                "daily_lookup_hops": {"cap": hops_cap, "used_today": hops_used, "remaining": hops_rem},
+                "per_turn_tool_limits": {
+                    "max_tool_steps": int(brain.config.max_tool_steps),
+                    "max_tool_calls_per_turn": int(brain.config.max_tool_calls_per_turn),
+                },
+            }
+
+        w_cap = max(0, int(getattr(worker_cfg, "max_worker_jobs_per_day", raw_worker_cfg.get("max_worker_jobs_per_day", 10))))
+        if ctx.memory is not None and hasattr(ctx.memory, "count_jobs_run_today"):
+            w_used = int(await asyncio.to_thread(ctx.memory.count_jobs_run_today, now_utc=now_utc))
+        else:
+            w_used = 0
+        w_rem = max(0, w_cap - w_used)
+
+        active_mem_count = 0
+        if ctx.memory is not None and hasattr(ctx.memory, "count_active_memories"):
+            active_mem_count = int(await asyncio.to_thread(ctx.memory.count_active_memories))
+
+        payload["budgets"] = {
+            "autonomous_quips": quips_info,
+            "worker_jobs": {"cap": w_cap, "used_today": w_used, "remaining": w_rem},
+            "chat_safety_fuse": fuse_info,
+            "active_memories": active_mem_count,
+        }
+
+    return ToolResult(
+        ok=True,
+        output=json.dumps(payload, ensure_ascii=True, sort_keys=True),
+        summary=f"inspected {section}",
+    )
+
+
 def register_builtin_tools(registry: ToolRegistry) -> None:
     """Register Phase 3-6 built-in capabilities on `registry`."""
     registry.register(
@@ -706,6 +945,36 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
             handler=_handle_contract_manage,
             mutating=True,
             worker_allowed=False,
+            source="builtin",
+        )
+    )
+
+    async def _self_inspect_handler(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        return await _handle_self_inspect(args, ctx, bound_registry=registry)
+
+    registry.register(
+        ToolSpec(
+            name="self_inspect",
+            description=(
+                "Inspect live runtime state, registered tool tiers, configured workspace aliases, "
+                "MCP server connection status, off-peak worker status/queue counts, and remaining daily budgets."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "section": {
+                        "type": "string",
+                        "enum": list(_VALID_SELF_INSPECT_SECTIONS),
+                        "description": "Section to inspect ('all' for full live snapshot).",
+                    },
+                },
+                "required": ["section"],
+                "additionalProperties": False,
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_self_inspect_handler,
+            mutating=False,
+            worker_allowed=True,
             source="builtin",
         )
     )

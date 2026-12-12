@@ -1287,6 +1287,15 @@ class MemoryStore:
             rows = conn.execute(sql, params).fetchall()
         return [(int(r["id"]), str(r["category"]), str(r["content"])) for r in rows]
 
+    def count_active_memories(self) -> int:
+        """Return total count of active (non-deleted, current) memories."""
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute(
+                "SELECT COUNT(*) FROM memories WHERE is_deleted = 0 AND valid_to IS NULL"
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
+
     def supersede_memory(
         self,
         old_id: int,
@@ -2543,3 +2552,17 @@ class MemoryStore:
                 (f"{day_prefix}%",),
             ).fetchone()
         return int(row[0]) if row is not None else 0
+
+    def count_jobs_by_status(self) -> dict[str, int]:
+        """Return background_jobs counts keyed by every valid job status."""
+        counts: dict[str, int] = {st: 0 for st in VALID_JOB_STATUSES}
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM background_jobs GROUP BY status"
+            ).fetchall()
+        for row in rows:
+            st = str(row["status"] or "").strip().lower()
+            if st in counts:
+                counts[st] = int(row["cnt"] or 0)
+        return counts

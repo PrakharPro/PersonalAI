@@ -27,6 +27,7 @@ from core.bus import Event, EventBus, Priority
 from core.loader import PluginContext
 from core.memory import HashingEmbedder, MemoryStore, ProvenanceError
 from core.offpeak import is_deepseek_offpeak
+from core.self_model import build_static_capability_manifest
 from core.state import CompanionState
 from core.tools.builtins import register_builtin_tools
 from core.tools.dev_runner import register_dev_runner_tools
@@ -781,6 +782,172 @@ async def _dispatch_offline_kind(kind: str, case_dir: Path) -> str:
         finally:
             await brain.close()
             mem.close()
+
+    if kind == "self_model_capabilities":
+        cfg = {
+            "memory": {"enabled": True},
+            "vision": {"allow_assistant_peek": True},
+            "worker": {"enabled": True},
+            "brain": {"deepseek_model": "deepseek-flash", "local_fallback_policy": "emergency_only"},
+            "agent": {"workspaces": {"default_workspace": "desktop_friend", "desktop_friend": str(case_dir)}},
+            "mcp": {"servers": [{"name": "docs_mcp", "enabled": True, "transport": "stdio", "command": "echo"}]},
+        }
+        full_reg = _build_full_registry(cfg)
+        loaded_plugins = (
+            "sense.win32_window",
+            "sense.media_sense",
+            "sense.browser_bridge",
+            "rule.stuck_vs_dodging",
+            "rule.auto_focus",
+        )
+        manifest = build_static_capability_manifest(full_reg, cfg, loaded_plugins)
+        for expected in (
+            "[RUNTIME CAPABILITIES]",
+            "WAL SQLite",
+            "win32_window",
+            "media_sense",
+            "browser_bridge",
+            "stuck_vs_dodging",
+            "on-demand screen_peek",
+            "dev_*",
+            "docs_mcp",
+            "off-peak background job queue",
+            "self_inspect",
+        ):
+            assert expected in manifest, f"Missing {expected!r} in manifest"
+        seen_sys: list[str] = []
+
+        def _cap_handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            seen_sys.append(str(body["messages"][0]["content"]))
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": _json_bubble(
+                                    "I persist memory in WAL SQLite, sense window/media/Chrome study events, peek screen on demand, use dev_* tools, lazy-connect MCP, and run off-peak worker jobs."
+                                )
+                            }
+                        }
+                    ]
+                },
+            )
+
+        brain = HybridBrain(
+            {"api_key_env": "EVAL_OFFLINE_KEY"},
+            capability_manifest=manifest,
+            transport=httpx.MockTransport(_cap_handler),
+        )
+        try:
+            resp = await brain.respond_with_tools(
+                "what capabilities and senses do you actually have?",
+                context=BrainContext(),
+                registry=full_reg,
+                tool_ctx=ToolContext(brain=brain, registry=full_reg),
+            )
+            assert "[RUNTIME CAPABILITIES]" in seen_sys[-1]
+            assert "WAL SQLite" in resp.bubble
+            assert "off-peak" in resp.bubble
+            return "boot capability manifest grounded response accurately"
+        finally:
+            await brain.close()
+
+    if kind == "self_inspect_live_status":
+        mem = MemoryStore(db_path=case_dir / "si.db", embedder=HashingEmbedder(dim=256))
+        mem.initialize()
+        mem.add_memory("goals", "Verify self_inspect", provenance="user_explicit")
+        mem.enqueue_job("repo_diff_audit", priority="offpeak")
+        ws_dir = case_dir / "ws_eval"
+        ws_dir.mkdir(parents=True, exist_ok=True)
+        cfg = {"agent": {"workspaces": {"default_workspace": "ws_eval", "ws_eval": str(ws_dir)}}, "worker": {"enabled": True, "max_worker_jobs_per_day": 5}}
+        ws_mgr = WorkspaceManager.from_global_config(cfg)
+        state = CompanionState()
+        state.set_snark_lock(True, reason="eval")
+        called: list[str] = []
+        observed_tool_out: list[str] = []
+
+        def _si_handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            tmsgs = [m for m in body["messages"] if m["role"] == "tool"]
+            if not tmsgs:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "id": "si1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "self_inspect",
+                                                "arguments": '{"section": "all"}',
+                                            },
+                                        }
+                                    ],
+                                }
+                            }
+                        ]
+                    },
+                )
+            observed_tool_out.append(str(tmsgs[-1]["content"]))
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": _json_bubble("Live check: snark lock is on, workspace is ws_eval, 1 queued job.")}}]},
+            )
+
+        brain = HybridBrain({"api_key_env": "EVAL_OFFLINE_KEY"}, transport=httpx.MockTransport(_si_handler))
+        try:
+            resp = await brain.respond_with_tools(
+                "check your live status, budgets, and queued worker jobs",
+                context=BrainContext(snark_locked=True, workspace_hint="ws_eval"),
+                registry=reg,
+                tool_ctx=ToolContext(
+                    state=state,
+                    memory=mem,
+                    brain=brain,
+                    global_config=cfg,
+                    workspace_manager=ws_mgr,
+                    registry=reg,
+                ),
+                on_tool_start=lambda n: called.append(n),
+            )
+            assert called == ["self_inspect"]
+            parsed_out = json.loads(observed_tool_out[-1])
+            assert parsed_out["state"]["snark_locked"] is True
+            assert parsed_out["workspaces"]["active_workspace"] == "ws_eval"
+            assert parsed_out["worker"]["jobs"]["queued"] == 1
+            assert "EVAL_OFFLINE_KEY" not in observed_tool_out[-1]
+            assert "sk-eval-offline" not in observed_tool_out[-1]
+            assert "ws_eval" in resp.bubble
+            return "self_inspect invoked and returned live secret-free status"
+        finally:
+            await brain.close()
+            mem.close()
+
+    if kind == "manifest_prefix_frozen":
+        cfg = {
+            "memory": {"enabled": True},
+            "vision": {"allow_assistant_peek": True},
+            "worker": {"enabled": True},
+            "agent": {"workspaces": {"default_workspace": "repo_a", "repo_a": str(case_dir)}},
+        }
+        manifest = build_static_capability_manifest(reg, cfg, ("sense.win32_window", "rule.auto_focus"))
+        brain = HybridBrain({"api_key_env": "EVAL_OFFLINE_KEY"}, capability_manifest=manifest)
+        try:
+            m1 = brain.build_messages("t1", context=BrainContext(local_time_str="09:00", active_window_title="a.py", snark_locked=False))
+            m2 = brain.build_messages("t2", context=BrainContext(local_time_str="23:55", active_window_title="b.py", snark_locked=True, privacy_mode=True))
+            assert m1[0]["content"] == m2[0]["content"]
+            assert "[RUNTIME CAPABILITIES]" in m1[0]["content"]
+            assert "09:00" not in m1[0]["content"]
+            assert "sk-eval-offline" not in m1[0]["content"]
+            return "boot capability manifest prefix byte-identical across turns"
+        finally:
+            await brain.close()
 
     raise ValueError(f"Unknown eval case kind: {kind!r}")
 

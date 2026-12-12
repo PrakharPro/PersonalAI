@@ -150,6 +150,7 @@ class ToolContext:
     workspace_manager: Any = None
     worker: Any = None
     mcp_manager: Any = None
+    registry: Any = None
     trigger_source: str = "user_chat"
     allow_screen_peek: bool = True
     peek_denylist: tuple[str, ...] = ()

@@ -18,6 +18,7 @@ from core.bus import Event, EventBus, Priority
 from core.dialogue import DialogueEngine
 from core.gate import InterruptionGate
 from core.loader import PluginLoader
+from core.self_model import build_static_capability_manifest
 from core.state import CompanionState
 from plugins.senses._win32 import enable_per_monitor_dpi_awareness
 
@@ -209,6 +210,13 @@ async def run_backend(
         await gate.start()
         started = await loader.start_all()
         logger.info("Loaded plugins: %s", ", ".join(started) if started else "(none)")
+        if brain is not None:
+            manifest = build_static_capability_manifest(
+                tool_registry,
+                loader.global_config or cfg,
+                loader.loaded_plugins,
+            )
+            brain.set_static_capability_manifest(manifest)
         if worker is not None:
             await worker.start()
             bus.subscribe(

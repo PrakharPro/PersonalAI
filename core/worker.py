@@ -235,6 +235,7 @@ class BackgroundWorker:
             brain=self.brain,
             workspace_manager=self.workspace_manager,
             worker=self,
+            registry=self.registry,
             trigger_source="worker",
             allow_screen_peek=False,
         )

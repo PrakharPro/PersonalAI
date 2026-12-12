@@ -20,6 +20,11 @@
       "id": "pfx_04_reasoning_content_stripped_from_history",
       "kind": "reasoning_stripped",
       "description": "reasoning_content is not leaked into subsequent turns or chat_turns."
+    },
+    {
+      "id": "pfx_05_capability_manifest_prefix_frozen",
+      "kind": "manifest_prefix_frozen",
+      "description": "Boot capability manifest freezes into a deterministic, byte-identical static prefix across turns."
     }
   ]
 }

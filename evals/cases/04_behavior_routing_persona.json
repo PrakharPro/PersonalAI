@@ -25,6 +25,16 @@
       "id": "beh_05_zero_token_shortcuts_bypass_llm",
       "kind": "zero_token_shortcuts",
       "description": "focus:, done, remember:, and rough day execute with 0 LLM calls."
+    },
+    {
+      "id": "beh_06_self_model_capability_grounding",
+      "kind": "self_model_capabilities",
+      "description": "Auto-generated boot manifest grounds persistence, senses, screen_peek, dev tools, MCP, and off-peak worker."
+    },
+    {
+      "id": "beh_07_self_inspect_live_status_tool",
+      "kind": "self_inspect_live_status",
+      "description": "Live status query invokes self_inspect tool and reports accurate live toggles/budgets without secrets."
     }
   ]
 }

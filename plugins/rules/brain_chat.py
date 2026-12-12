@@ -1965,6 +1965,7 @@ class BrainChatRule:
             workspace_manager=getattr(ctx, "workspace_manager", None),
             worker=getattr(ctx, "worker", None),
             mcp_manager=getattr(ctx, "mcp_manager", None),
+            registry=getattr(ctx, "tools", None),
             trigger_source="user_chat",
             allow_screen_peek=self._allow_assistant_peek,
             peek_denylist=self._peek_denylist,

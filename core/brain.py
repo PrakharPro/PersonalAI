@@ -927,6 +927,7 @@ class HybridBrain:
         ollama_binary_finder: Callable[[str], str | None] = find_ollama_binary,
         sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
         monotonic_clock: Callable[[], float] = time.monotonic,
+        capability_manifest: str = "",
     ) -> None:
         self.config: BrainConfig = (
             config
@@ -955,6 +956,10 @@ class HybridBrain:
         self._autonomous_inflight: int = 0
         self._lookup_budget_date: str = ""
         self._lookup_hops_used: int = 0
+        self._capability_manifest: str = ""
+        self._system_prompt: str = STATIC_SYSTEM_PROMPT
+        if capability_manifest:
+            self.set_static_capability_manifest(capability_manifest)
         self.stats: dict[str, int] = {
             "requests": 0,
             "deepseek_calls": 0,
@@ -992,6 +997,24 @@ class HybridBrain:
     @property
     def privacy_mode(self) -> bool:
         return self._privacy_mode
+
+    @property
+    def capability_manifest(self) -> str:
+        return self._capability_manifest
+
+    @property
+    def system_prompt(self) -> str:
+        return self._system_prompt
+
+    def set_static_capability_manifest(self, manifest: str | None) -> None:
+        """Freeze the boot-time capability manifest onto the static system prompt prefix."""
+        clean = str(manifest or "").strip()
+        if clean:
+            self._capability_manifest = clean
+            self._system_prompt = f"{STATIC_SYSTEM_PROMPT}\n\n{clean}"
+        else:
+            self._capability_manifest = ""
+            self._system_prompt = STATIC_SYSTEM_PROMPT
 
     def set_privacy_mode(self, enabled: bool) -> None:
         self._privacy_mode = bool(enabled)
@@ -1442,7 +1465,7 @@ class HybridBrain:
         lines.append(f"User: {str(user_text).strip()}")
         dynamic_user_text = "\n".join(lines)
 
-        messages: list[dict[str, Any]] = [{"role": "system", "content": STATIC_SYSTEM_PROMPT}]
+        messages: list[dict[str, Any]] = [{"role": "system", "content": self._system_prompt}]
         if include_history:
             for prev_user, prev_assistant in self._history:
                 messages.append({"role": "user", "content": prev_user})
