@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from websockets.sync.client import connect
 from websockets.sync.server import serve
 
 from core.memory import HashingEmbedder, MemoryStore
+from core.rsi.verifier import RSIVerifier
 from scripts import verify_v2_resources as v2res
 from ui.protocol import decode_message, encode_message, msg_perf_stats, msg_sync
 
@@ -273,3 +275,318 @@ def test_collect_and_find_lingering_pids() -> None:
         proc.terminate()
         proc.wait(timeout=3.0)
     assert v2res.find_lingering_pids([proc.pid]) == []
+
+
+def _write_live_probe_fixture(base_dir: Path) -> tuple[Path, Path, Path]:
+    cfg_path = base_dir / "plugins.toml"
+    cfg_path.write_text(
+        '[app]\ndefault_pose = "chill"\nauto_launch_overlay = true\n\n'
+        '[ws]\nhost = "127.0.0.1"\nport = 8765\n\n'
+        '[reactions.avatar_ws]\nenabled = true\nhost = "127.0.0.1"\nport = 8765\n\n'
+        '[senses.browser_bridge]\nenabled = true\nhost = "127.0.0.1"\nport = 8766\n\n'
+        '[memory]\nenabled = true\ndb_path = "memory.db"\n\n'
+        '[rules.idle_return]\nenabled = true\nstate_path = "presence_state.json"\n',
+        encoding="utf-8",
+    )
+
+    overlay_script = base_dir / "fake_overlay.py"
+    overlay_script.write_text(
+        "import argparse, json, os, sys\n"
+        "from websockets.sync.client import connect\n"
+        "ap = argparse.ArgumentParser()\n"
+        "ap.add_argument('--ws-url', required=True)\n"
+        "ap.add_argument('--config', required=True)\n"
+        "args = ap.parse_args()\n"
+        "with connect(args.ws_url, open_timeout=5.0, proxy=None) as ws:\n"
+        "    ws.send(json.dumps({'type': 'hello', 'pid': os.getpid(), 'pose': 'chill', 'client': 'overlay'}))\n"
+        "    while True:\n"
+        "        raw = ws.recv(timeout=10.0)\n"
+        "        msg = json.loads(raw)\n"
+        "        mtype = msg.get('type')\n"
+        "        if mtype == 'get_perf_stats':\n"
+        "            ws.send(json.dumps({\n"
+        "                'type': 'perf_stats',\n"
+        "                'paint_count': 5,\n"
+        "                'active_timers': 0,\n"
+        "                'anim_fps': 0,\n"
+        "                'request_id': msg.get('request_id'),\n"
+        "            }))\n"
+        "        elif mtype == 'shutdown':\n"
+        "            break\n",
+        encoding="utf-8",
+    )
+
+    main_script = base_dir / "fake_main.py"
+    main_script.write_text(
+        "import argparse, json, os, queue, sqlite3, subprocess, sys, threading, tomllib\n"
+        "from websockets.sync.server import serve\n"
+        "ap = argparse.ArgumentParser()\n"
+        "ap.add_argument('--config', required=True)\n"
+        "args = ap.parse_args()\n"
+        "assert 'DESKTOP_FRIEND_EXTERNAL_OVERLAY' not in os.environ, 'EXTERNAL_OVERLAY leaked to child'\n"
+        "with open(args.config, 'rb') as fh:\n"
+        "    cfg = tomllib.load(fh)\n"
+        "conn = sqlite3.connect(cfg['memory']['db_path'])\n"
+        "conn.execute('CREATE TABLE IF NOT EXISTS probe_lock (id INTEGER PRIMARY KEY)')\n"
+        "conn.commit()\n"
+        "ws_port = int(cfg['ws']['port'])\n"
+        "state = {'overlay_ws': None, 'overlay_proc': None}\n"
+        "perf_q = queue.Queue()\n"
+        "stop_ev = threading.Event()\n"
+        "srv_box = []\n"
+        "\n"
+        "def _handler(ws):\n"
+        "    ws.send(json.dumps({'type': 'sync', 'pose': 'chill', 'visible': True, 'suspend_render': False}))\n"
+        "    role = None\n"
+        "    try:\n"
+        "        while not stop_ev.is_set():\n"
+        "            try:\n"
+        "                raw = ws.recv(timeout=0.5)\n"
+        "            except TimeoutError:\n"
+        "                continue\n"
+        "            msg = json.loads(raw)\n"
+        "            mtype = msg.get('type')\n"
+        "            if mtype == 'hello':\n"
+        "                role = msg.get('client')\n"
+        "                if role == 'overlay':\n"
+        "                    state['overlay_ws'] = ws\n"
+        "            elif mtype == 'perf_stats':\n"
+        "                perf_q.put(msg)\n"
+        "            elif mtype == 'get_perf_stats':\n"
+        "                ov_ws = state['overlay_ws']\n"
+        "                if ov_ws is not None:\n"
+        "                    ov_ws.send(raw)\n"
+        "                    ws.send(json.dumps(perf_q.get(timeout=3.0)))\n"
+        "            elif mtype == 'quit_app':\n"
+        "                ov_ws = state['overlay_ws']\n"
+        "                if ov_ws is not None:\n"
+        "                    ov_ws.send(json.dumps({'type': 'shutdown'}))\n"
+        "                stop_ev.set()\n"
+        "                if srv_box:\n"
+        "                    threading.Thread(target=srv_box[0].shutdown, daemon=True).start()\n"
+        "                break\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "\n"
+        "with serve(_handler, '127.0.0.1', ws_port) as server:\n"
+        "    srv_box.append(server)\n"
+        "    ov_cmd = [sys.executable, r'" + str(overlay_script) + "', '--ws-url', f'ws://127.0.0.1:{ws_port}', '--config', args.config]\n"
+        "    ov_proc = subprocess.Popen(ov_cmd)\n"
+        "    state['overlay_proc'] = ov_proc\n"
+        "    server.serve_forever()\n"
+        "    ov_proc.wait(timeout=5.0)\n"
+        "conn.close()\n",
+        encoding="utf-8",
+    )
+    return cfg_path, main_script, overlay_script
+
+
+def test_simulate_bind_failure_returns_skip_with_reason_not_fail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_path = tmp_path / "plugins.toml"
+    cfg_path.write_text(
+        '[ws]\nhost = "127.0.0.1"\nport = 8765\n\n[memory]\ndb_path = "memory.db"\n',
+        encoding="utf-8",
+    )
+
+    def _deny_bind(self: socket.socket, _addr: Any) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(socket.socket, "bind", _deny_bind)
+    res = v2res.run_verification_detailed(source_config_path=cfg_path)
+    out = capsys.readouterr().out
+
+    assert res.status == "SKIP"
+    assert res.exit_code == v2res.EXIT_SKIP
+    assert res.skip_code == "bind_denied"
+    assert "Permission denied" in res.skip_reason
+    assert res.gates["gate4_prefix_cache_invariance"] == "PASS"
+    assert f"{v2res.SKIP_MARKER_PREFIX} bind_denied:" in out
+
+    # Gate 4 failure during bind_denied must still report FAIL, never SKIP
+    monkeypatch.setattr(
+        v2res,
+        "verify_prefix_cache_invariance",
+        lambda *_a, **_kw: {
+            "passed": False,
+            "checks": 10,
+            "unique_system_hashes": 2,
+            "unique_tools_hashes": 1,
+            "system_prefix_sha256": "0" * 64,
+            "tools_sha256": "0" * 64,
+            "leak_errors": ["drift"],
+        },
+    )
+    res_fail = v2res.run_verification_detailed(source_config_path=cfg_path)
+    assert res_fail.status == "FAIL"
+    assert res_fail.exit_code == v2res.EXIT_FAIL
+    assert res_fail.gates["gate4_prefix_cache_invariance"] == "FAIL"
+
+
+def test_normal_bindable_run_strips_external_overlay_and_executes_real_measurements(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg_path, main_script, overlay_script = _write_live_probe_fixture(tmp_path)
+    monkeypatch.setenv("DESKTOP_FRIEND_EXTERNAL_OVERLAY", "1")
+    monkeypatch.setenv("DESKTOP_FRIEND_WS_PORT", "1")
+
+    res = v2res.run_verification_detailed(
+        source_config_path=cfg_path,
+        settle_s=0.5,
+        idle_window_s=0.5,
+        main_script=main_script,
+        overlay_script=overlay_script,
+        run_fullscreen_probe=False,
+    )
+    assert res.status == "PASS"
+    assert res.exit_code == v2res.EXIT_PASS
+    assert all(val == "PASS" for val in res.gates.values())
+
+
+async def test_summary_strings_parse_in_key_value_format_with_distinct_skip(tmp_path: Path) -> None:
+    skip_sum = v2res.format_resource_summary(
+        "SKIP",
+        {
+            "gate1_overlay_rss": "SKIP",
+            "gate2_idle_cpu": "SKIP",
+            "gate3_zero_paint_idle_and_fullscreen": "SKIP",
+            "gate4_prefix_cache_invariance": "PASS",
+            "gate5_clean_teardown": "SKIP",
+        },
+        skip_code="bind_denied",
+    )
+    status, fields = v2res.parse_verification_summary(skip_sum)
+    assert status == "SKIP"
+    assert fields["resources"] == "SKIP:bind_denied"
+    assert fields["reason"] == "bind_denied"
+    assert fields["gate4_prefix_cache_invariance"] == "PASS"
+
+    repo = tmp_path / "verifier_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True, capture_output=True)
+    (repo / "scripts").mkdir()
+    (repo / "app.py").write_text("X = 1\n", encoding="utf-8")
+    (repo / "scripts" / "verify_v2_resources.py").write_text("raise SystemExit(0)\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+    base_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=str(repo), check=True, capture_output=True, text=True
+    ).stdout.strip()
+    (repo / "app.py").write_text("X = 2\n", encoding="utf-8")
+
+    verifier = RSIVerifier(
+        repo_root=repo,
+        python_executable=sys.executable,
+        run_pytest=False,
+        run_evals=False,
+        run_resources=True,
+    )
+
+    def _verify_with_resource_script(script_body: str) -> Any:
+        (repo / "scripts" / "verify_v2_resources.py").write_text(script_body, encoding="utf-8")
+        subprocess.run(["git", "add", "scripts/verify_v2_resources.py"], cwd=str(repo), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "update probe script"], cwd=str(repo), check=True, capture_output=True)
+        head_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=str(repo), check=True, capture_output=True, text=True
+        ).stdout.strip()
+        return verifier.verify(repo, base_ref=head_sha)
+
+    # 1. Explicit exit 77 + SKIP marker -> PASS with resources=SKIP:<reason_code>
+    rep_skip = await _verify_with_resource_script(
+        "print('VERIFICATION_RESOURCES_SKIP: bind_denied: PermissionError errno 13')\n"
+        "raise SystemExit(77)\n"
+    )
+    assert rep_skip.all_passed is True
+    assert rep_skip.resources_ok is True
+    assert rep_skip.resources_skipped is True
+    assert "bind_denied" in rep_skip.resources_skip_reason
+    v_stat, v_fields = v2res.parse_verification_summary(rep_skip.summary)
+    assert v_stat == "PASS"
+    assert v_fields == {
+        "safety": "PASS",
+        "pytest": "PASS",
+        "evals": "PASS",
+        "resources": "SKIP:bind_denied",
+    }
+
+    # 2. Exit 77 WITHOUT skip marker -> FAIL (resources=FAIL), never silent skip
+    rep_unmarked = await _verify_with_resource_script("raise SystemExit(77)\n")
+    assert rep_unmarked.all_passed is False
+    assert rep_unmarked.resources_ok is False
+    assert rep_unmarked.resources_skipped is False
+    u_stat, u_fields = v2res.parse_verification_summary(rep_unmarked.summary)
+    assert u_stat == "FAIL"
+    assert u_fields["resources"] == "FAIL"
+
+    # 3. Exit 1 -> FAIL
+    rep_fail = await _verify_with_resource_script("raise SystemExit(1)\n")
+    assert rep_fail.all_passed is False
+    f_stat, f_fields = v2res.parse_verification_summary(rep_fail.summary)
+    assert f_stat == "FAIL"
+    assert f_fields["resources"] == "FAIL"
+
+    # 4. Exit 0 -> PASS
+    rep_pass = await _verify_with_resource_script("raise SystemExit(0)\n")
+    assert rep_pass.all_passed is True
+    assert rep_pass.resources_skipped is False
+    p_stat, p_fields = v2res.parse_verification_summary(rep_pass.summary)
+    assert p_stat == "PASS"
+    assert p_fields["resources"] == "PASS"
+
+
+def test_regression_genuine_resource_violation_reports_fail_not_skip(tmp_path: Path) -> None:
+    cfg_path, main_script, overlay_script = _write_live_probe_fixture(tmp_path)
+    res = v2res.run_verification_detailed(
+        source_config_path=cfg_path,
+        settle_s=0.5,
+        idle_window_s=0.5,
+        rss_limit_mb=0.01,
+        main_script=main_script,
+        overlay_script=overlay_script,
+        run_fullscreen_probe=False,
+    )
+    assert res.status == "FAIL"
+    assert res.exit_code == v2res.EXIT_FAIL
+    assert res.gates["gate1_overlay_rss"] == "FAIL"
+    assert res.skip_code == ""
+    parsed_status, parsed_fields = v2res.parse_verification_summary(res.summary)
+    assert parsed_status == "FAIL"
+    assert parsed_fields["resources"] == "FAIL"
+
+
+def test_early_child_failure_terminates_leaf_and_releases_db(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "plugins.toml"
+    cfg_path.write_text(
+        '[ws]\nhost = "127.0.0.1"\nport = 8765\n\n[memory]\ndb_path = "memory.db"\n',
+        encoding="utf-8",
+    )
+    pid_file = tmp_path / "child_pid.txt"
+    bad_main = tmp_path / "bad_main.py"
+    bad_main.write_text(
+        "import argparse, pathlib, sqlite3, time, tomllib\n"
+        "ap = argparse.ArgumentParser()\n"
+        "ap.add_argument('--config', required=True)\n"
+        "args = ap.parse_args()\n"
+        "with open(args.config, 'rb') as fh:\n"
+        "    cfg = tomllib.load(fh)\n"
+        "conn = sqlite3.connect(cfg['memory']['db_path'])\n"
+        "conn.execute('CREATE TABLE IF NOT EXISTS t (id INTEGER)')\n"
+        "conn.commit()\n"
+        "pathlib.Path(r'" + str(pid_file) + "').write_text(str(__import__('os').getpid()), encoding='utf-8')\n"
+        "raise SystemExit(2)\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="startup failed"):
+        v2res.run_verification_detailed(
+            source_config_path=cfg_path,
+            main_script=bad_main,
+            run_fullscreen_probe=False,
+        )
+    recorded_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    assert v2res.find_lingering_pids([recorded_pid]) == []

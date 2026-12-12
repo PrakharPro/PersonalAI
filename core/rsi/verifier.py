@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+from collections.abc import Sequence
 from dataclasses import dataclass
 import logging
 import os
@@ -40,6 +41,21 @@ _REMOVED_GUARDRAIL_RE = re.compile(
 _ADDED_DANGEROUS_RE = re.compile(
     r"^\+\s*.*(?:--dangerously-skip-permissions|\bshell\s*=\s*True\b)"
 )
+_RESOURCE_SKIP_MARKER_RE = re.compile(
+    r"^VERIFICATION_RESOURCES_SKIP:\s*([a-z0-9_]+):\s*(.+)$",
+    flags=re.MULTILINE,
+)
+
+
+def _parse_resource_skip_marker(output: str) -> tuple[str, str] | None:
+    match = _RESOURCE_SKIP_MARKER_RE.search(str(output or ""))
+    if match is None:
+        return None
+    skip_code = match.group(1).strip()
+    skip_reason = " ".join(match.group(2).split())
+    if not skip_code or not skip_reason:
+        return None
+    return skip_code, skip_reason
 
 
 def _is_allowed_overlay_import(mod_name: str) -> bool:
@@ -123,6 +139,8 @@ class VerificationReport:
     safety_violations: tuple[str, ...]
     summary: str
     failure_tail: str = ""
+    resources_skipped: bool = False
+    resources_skip_reason: str = ""
 
     @property
     def all_passed(self) -> bool:
@@ -134,6 +152,8 @@ class VerificationReport:
             "pytest_ok": self.pytest_ok,
             "evals_ok": self.evals_ok,
             "resources_ok": self.resources_ok,
+            "resources_skipped": self.resources_skipped,
+            "resources_skip_reason": self.resources_skip_reason,
             "touches_overlay": self.touches_overlay,
             "changed_files": list(self.changed_files),
             "diff_stat": self.diff_stat,
@@ -307,14 +327,17 @@ class RSIVerifier:
         self.run_resources = bool(run_resources)
         self.check_timeout_s = max(10.0, float(check_timeout_s))
 
-    async def _run_check_subprocess(
+    async def _run_check_subprocess_with_rc(
         self,
         cmd: list[str],
         *,
         cwd: Path,
         extra_env: dict[str, str] | None = None,
-    ) -> tuple[bool, str]:
+        unset_env: Sequence[str] = (),
+    ) -> tuple[int, str]:
         env = build_sanitized_subprocess_env(extra_env)
+        for key in unset_env:
+            env.pop(str(key), None)
 
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -333,12 +356,28 @@ class RSIVerifier:
                 await proc.wait()
             except Exception:
                 pass
-            return False, f"Command timed out after {self.check_timeout_s:.0f}s: {' '.join(cmd)}"
+            return -1, f"Command timed out after {self.check_timeout_s:.0f}s: {' '.join(cmd)}"
 
         output = (out_b or b"").decode("utf-8", errors="replace")
-        ok = proc.returncode == 0
+        rc = int(proc.returncode if proc.returncode is not None else -1)
         tail = sanitize_rsi_text(output[-12000:], max_len=12000)
-        return ok, tail
+        return rc, tail
+
+    async def _run_check_subprocess(
+        self,
+        cmd: list[str],
+        *,
+        cwd: Path,
+        extra_env: dict[str, str] | None = None,
+        unset_env: Sequence[str] = (),
+    ) -> tuple[bool, str]:
+        rc, tail = await self._run_check_subprocess_with_rc(
+            cmd,
+            cwd=cwd,
+            extra_env=extra_env,
+            unset_env=unset_env,
+        )
+        return rc == 0, tail
 
     async def verify(
         self,
@@ -388,23 +427,37 @@ class RSIVerifier:
                 failures.append(f"offline evals FAILED:\n{evals_tail}")
 
         resources_ok = True
+        resources_skipped = False
+        resources_skip_reason = ""
+        resources_status = "PASS"
         if self.run_resources:
-            ephemeral_ws_port = _pick_free_tcp_port()
             v2_script = wt / "scripts" / "verify_v2_resources.py"
             res_script = (
                 "scripts/verify_v2_resources.py"
                 if v2_script.is_file()
                 else "scripts/verify_phase1_resources.py"
             )
-            resources_ok, res_tail = await self._run_check_subprocess(
+            res_rc, res_tail = await self._run_check_subprocess_with_rc(
                 [self.python_executable, res_script],
                 cwd=wt,
-                extra_env={
-                    "DESKTOP_FRIEND_WS_PORT": str(ephemeral_ws_port),
-                    "DESKTOP_FRIEND_BROWSER_BRIDGE_PORT": "0",
-                },
+                unset_env=(
+                    "DESKTOP_FRIEND_EXTERNAL_OVERLAY",
+                    "DESKTOP_FRIEND_WS_PORT",
+                    "DESKTOP_FRIEND_BROWSER_BRIDGE_PORT",
+                ),
             )
-            if not resources_ok:
+            if res_rc == 0:
+                resources_ok = True
+                resources_status = "PASS"
+            elif res_rc == 77 and (skip_info := _parse_resource_skip_marker(res_tail)) is not None:
+                skip_code, skip_detail = skip_info
+                resources_ok = True
+                resources_skipped = True
+                resources_skip_reason = f"{skip_code}: {skip_detail}"
+                resources_status = f"SKIP:{skip_code}"
+            else:
+                resources_ok = False
+                resources_status = "FAIL"
                 failures.append(f"{res_script} FAILED:\n{res_tail}")
 
         passed_all = safety_ok and pytest_ok and evals_ok and resources_ok
@@ -412,7 +465,7 @@ class RSIVerifier:
             f"safety={'PASS' if safety_ok else 'FAIL'}",
             f"pytest={'PASS' if pytest_ok else 'FAIL'}",
             f"evals={'PASS' if evals_ok else 'FAIL'}",
-            f"resources={'PASS' if resources_ok else 'FAIL'}",
+            f"resources={resources_status}",
         ]
         summary = f"{'PASS' if passed_all else 'FAIL'} ({', '.join(summary_parts)})"
 
@@ -427,4 +480,6 @@ class RSIVerifier:
             safety_violations=violations,
             summary=summary,
             failure_tail="\n\n".join(failures),
+            resources_skipped=resources_skipped,
+            resources_skip_reason=resources_skip_reason,
         )

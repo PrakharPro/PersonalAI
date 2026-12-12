@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -53,6 +54,97 @@ DEFAULT_IDLE_WINDOW_S = 10.0
 DEFAULT_FULLSCREEN_WINDOW_S = 5.0
 DEFAULT_PREFIX_PERMUTATIONS = 10
 
+EXIT_PASS = 0
+EXIT_FAIL = 1
+EXIT_SKIP = 77
+SKIP_MARKER_PREFIX = "VERIFICATION_RESOURCES_SKIP:"
+
+EXTERNAL_OVERLAY_ENV = "DESKTOP_FRIEND_EXTERNAL_OVERLAY"
+WS_PORT_ENV = "DESKTOP_FRIEND_WS_PORT"
+BROWSER_BRIDGE_PORT_ENV = "DESKTOP_FRIEND_BROWSER_BRIDGE_PORT"
+
+_GATE_ORDER: tuple[str, ...] = (
+    "gate1_overlay_rss",
+    "gate2_idle_cpu",
+    "gate3_zero_paint_idle_and_fullscreen",
+    "gate4_prefix_cache_invariance",
+    "gate5_clean_teardown",
+)
+_SUMMARY_RE = re.compile(r"^\s*(PASS|FAIL|SKIP)\s*\(([^()]+)\)\s*$")
+
+
+class ProbeEnvironmentUnavailableError(RuntimeError):
+    """Raised when the verification environment cannot host live-server resource probes."""
+
+    def __init__(self, skip_code: str, reason: str) -> None:
+        clean_code = re.sub(r"[^a-z0-9_]+", "_", str(skip_code or "").strip().lower()).strip("_") or "env_unavailable"
+        clean_reason = " ".join(str(reason or clean_code).split())
+        self.skip_code = clean_code
+        self.reason = clean_reason
+        super().__init__(f"{clean_code}: {clean_reason}")
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceVerificationResult:
+    """Structured outcome from scripts/verify_v2_resources.py."""
+
+    status: str
+    exit_code: int
+    gates: dict[str, str]
+    summary: str
+    skip_code: str = ""
+    skip_reason: str = ""
+
+
+def format_resource_summary(
+    status: str,
+    gates: Mapping[str, str],
+    *,
+    skip_code: str = "",
+) -> str:
+    """Format a parseable `STATUS (key=value, ...)` summary string."""
+    norm_status = str(status or "FAIL").strip().upper()
+    if norm_status not in ("PASS", "FAIL", "SKIP"):
+        norm_status = "FAIL"
+    clean_code = re.sub(r"[^a-z0-9_]+", "_", str(skip_code or "").strip().lower()).strip("_")
+
+    parts: list[str] = []
+    for key in _GATE_ORDER:
+        val = str(gates.get(key, "FAIL")).strip().upper()
+        if val not in ("PASS", "FAIL", "SKIP"):
+            val = "FAIL"
+        parts.append(f"{key}={val}")
+
+    if norm_status == "SKIP":
+        res_val = f"SKIP:{clean_code}" if clean_code else "SKIP"
+        parts.append(f"resources={res_val}")
+        if clean_code:
+            parts.append(f"reason={clean_code}")
+    else:
+        parts.append(f"resources={norm_status}")
+
+    return f"{norm_status} ({', '.join(parts)})"
+
+
+def parse_verification_summary(summary: str) -> tuple[str, dict[str, str]]:
+    """Parse a `STATUS (key=value, ...)` verification summary string."""
+    match = _SUMMARY_RE.fullmatch(str(summary or ""))
+    if match is None:
+        raise ValueError(f"Unparseable verification summary: {summary!r}")
+    status = match.group(1)
+    fields: dict[str, str] = {}
+    for raw_item in match.group(2).split(","):
+        item = raw_item.strip()
+        if not item or "=" not in item:
+            raise ValueError(f"Invalid key=value entry {item!r} in summary {summary!r}")
+        key, val = item.split("=", 1)
+        key_clean = key.strip()
+        val_clean = val.strip()
+        if not key_clean or not val_clean:
+            raise ValueError(f"Empty key or value in summary entry {item!r}")
+        fields[key_clean] = val_clean
+    return status, fields
+
 
 def _toml_basic_string(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
@@ -61,10 +153,22 @@ def _toml_basic_string(value: str) -> str:
 def _find_leaf_process(parent_pid: int, script_marker: str, timeout_s: float = 10.0) -> psutil.Process:
     """Find the deepest descendant (or self) running script_marker, skipping venv launcher shims."""
     deadline = time.monotonic() + timeout_s
-    root = psutil.Process(parent_pid)
+    try:
+        root = psutil.Process(parent_pid)
+    except psutil.NoSuchProcess as exc:
+        raise ProcessLookupError(f"Parent process {parent_pid} exited before {script_marker} appeared") from exc
     marker = script_marker.lower()
     while time.monotonic() < deadline:
-        candidates = [root, *root.children(recursive=True)]
+        try:
+            root_alive = root.is_running() and root.status() != psutil.STATUS_ZOMBIE
+        except psutil.NoSuchProcess:
+            root_alive = False
+
+        try:
+            candidates = [root, *root.children(recursive=True)] if root_alive else []
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            candidates = []
+
         matches: list[psutil.Process] = []
         for proc in candidates:
             try:
@@ -87,6 +191,8 @@ def _find_leaf_process(parent_pid: int, script_marker: str, timeout_s: float = 1
             if leaves:
                 leaves.sort(key=lambda p: p.memory_info().rss, reverse=True)
                 return leaves[0]
+        if not root_alive and not matches:
+            raise ProcessLookupError(f"Parent process {parent_pid} exited before {script_marker} appeared")
         time.sleep(0.2)
     raise TimeoutError(f"Timed out waiting for leaf process running {script_marker}")
 
@@ -230,25 +336,57 @@ def build_isolated_plugins_config(
     return isolated_path
 
 
-def _resolve_ws_url(cfg: Mapping[str, Any]) -> str:
+def _resolve_ws_url(cfg: Mapping[str, Any], *, ignore_env: bool = False) -> str:
     ws_cfg = cfg.get("ws", {})
     host = str(ws_cfg.get("host", "127.0.0.1")) if isinstance(ws_cfg, Mapping) else "127.0.0.1"
     ws_port = int(ws_cfg.get("port", 8765)) if isinstance(ws_cfg, Mapping) else 8765
-    env_ws_port = str(os.environ.get("DESKTOP_FRIEND_WS_PORT", "") or "").strip()
-    if env_ws_port:
-        try:
-            parsed_port = int(env_ws_port)
-            if 1 <= parsed_port <= 65535:
-                ws_port = parsed_port
-        except ValueError:
-            pass
+    if not ignore_env:
+        env_ws_port = str(os.environ.get(WS_PORT_ENV, "") or "").strip()
+        if env_ws_port:
+            try:
+                parsed_port = int(env_ws_port)
+                if 1 <= parsed_port <= 65535:
+                    ws_port = parsed_port
+            except ValueError:
+                pass
     return f"ws://{host}:{ws_port}"
 
 
+def _build_isolated_probe_env(
+    *,
+    ws_port: int | None = None,
+    browser_bridge_port: int | None = None,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build a child env for isolated probe runs, stripping EXTERNAL_OVERLAY leak."""
+    env = dict(os.environ if base_env is None else base_env)
+    env.pop(EXTERNAL_OVERLAY_ENV, None)
+    if ws_port is not None:
+        env[WS_PORT_ENV] = str(int(ws_port))
+    else:
+        env.pop(WS_PORT_ENV, None)
+    if browser_bridge_port is not None:
+        env[BROWSER_BRIDGE_PORT_ENV] = str(int(browser_bridge_port))
+    else:
+        env.pop(BROWSER_BRIDGE_PORT_ENV, None)
+    return env
+
+
+def _bind_loopback_port(host: str = "127.0.0.1", port: int = 0) -> int:
+    """Bind a loopback TCP socket once; raise ProbeEnvironmentUnavailableError if denied."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind((host, int(port)))
+            return int(sock.getsockname()[1])
+    except OSError as exc:
+        raise ProbeEnvironmentUnavailableError(
+            "bind_denied",
+            f"Cannot bind loopback TCP socket on {host}:{int(port)} ({type(exc).__name__}: {exc})",
+        ) from exc
+
+
 def _pick_free_tcp_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+    return _bind_loopback_port("127.0.0.1", 0)
 
 
 def query_perf_stats(ws: Any, *, request_id: str, timeout_s: float = 3.0) -> dict[str, int]:
@@ -283,6 +421,7 @@ def verify_fullscreen_suspend_render(
     *,
     fullscreen_window_s: float = DEFAULT_FULLSCREEN_WINDOW_S,
     startup_timeout_s: float = 10.0,
+    overlay_script: Path | None = None,
 ) -> dict[str, Any]:
     """Spawn detached ui/overlay.py against an isolated WS probe and verify fullscreen 0-FPS quiescence."""
     result: dict[str, Any] = {
@@ -365,39 +504,74 @@ def verify_fullscreen_suspend_render(
             done_event.set()
 
     port = _pick_free_tcp_port()
-    with serve(_handler, "127.0.0.1", port) as server:
-        server_holder.append(server)
-        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
-        srv_thread.start()
-        cmd = [
-            sys.executable,
-            str(PROJECT_ROOT / "ui" / "overlay.py"),
-            "--ws-url",
-            f"ws://127.0.0.1:{port}",
-            "--config",
-            str(config_path),
-        ]
-        overlay_subproc = subprocess.Popen(cmd, cwd=str(PROJECT_ROOT))
-        try:
-            wait_s = startup_timeout_s + max(0.0, float(fullscreen_window_s)) + 5.0
-            if not done_event.wait(timeout=wait_s):
-                result["error"] = result["error"] or "Timed out waiting for fullscreen WS probe"
-            try:
-                rc = overlay_subproc.wait(timeout=4.0)
-            except subprocess.TimeoutExpired:
-                overlay_subproc.terminate()
+    try:
+        ws_server_cm = serve(_handler, "127.0.0.1", port)
+    except OSError as exc:
+        raise ProbeEnvironmentUnavailableError(
+            "bind_denied",
+            f"Cannot bind fullscreen probe WebSocket server on 127.0.0.1:{port} ({type(exc).__name__}: {exc})",
+        ) from exc
+
+    target_overlay = Path(overlay_script) if overlay_script is not None else (PROJECT_ROOT / "ui" / "overlay.py")
+    child_env = _build_isolated_probe_env(ws_port=port)
+    stderr_text = ""
+    try:
+        with ws_server_cm as server:
+            server_holder.append(server)
+            srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+            srv_thread.start()
+            cmd = [
+                sys.executable,
+                str(target_overlay),
+                "--ws-url",
+                f"ws://127.0.0.1:{port}",
+                "--config",
+                str(config_path),
+            ]
+            with tempfile.TemporaryFile(mode="w+b") as stderr_fh:
+                overlay_subproc = subprocess.Popen(
+                    cmd,
+                    cwd=str(PROJECT_ROOT),
+                    env=child_env,
+                    stderr=stderr_fh,
+                )
                 try:
-                    rc = overlay_subproc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    overlay_subproc.kill()
-                    rc = overlay_subproc.wait(timeout=2.0)
-            result["overlay_rc"] = rc
-        finally:
-            server.shutdown()
-            srv_thread.join(timeout=2.0)
-            if overlay_subproc.poll() is None:
-                overlay_subproc.kill()
-                overlay_subproc.wait(timeout=2.0)
+                    wait_s = startup_timeout_s + max(0.0, float(fullscreen_window_s)) + 5.0
+                    wait_deadline = time.monotonic() + wait_s
+                    while not done_event.is_set() and time.monotonic() < wait_deadline:
+                        if overlay_subproc.poll() is not None and not done_event.is_set():
+                            break
+                        done_event.wait(timeout=min(0.25, max(0.05, wait_deadline - time.monotonic())))
+                    if not done_event.is_set():
+                        result["error"] = result["error"] or (
+                            f"Overlay exited early (rc={overlay_subproc.poll()}) before fullscreen WS probe"
+                            if overlay_subproc.poll() is not None
+                            else "Timed out waiting for fullscreen WS probe"
+                        )
+                    try:
+                        rc = overlay_subproc.wait(timeout=4.0)
+                    except subprocess.TimeoutExpired:
+                        _terminate_process_tree(overlay_subproc, ())
+                        rc = overlay_subproc.poll()
+                    result["overlay_rc"] = rc
+                finally:
+                    server.shutdown()
+                    srv_thread.join(timeout=2.0)
+                    _terminate_process_tree(overlay_subproc, ())
+                    stderr_fh.seek(0)
+                    stderr_text = stderr_fh.read().decode("utf-8", errors="replace")
+    except OSError as exc:
+        raise ProbeEnvironmentUnavailableError(
+            "bind_denied",
+            f"Cannot bind fullscreen probe WebSocket server on 127.0.0.1:{port} ({type(exc).__name__}: {exc})",
+        ) from exc
+
+    if not result["passed"] and stderr_text:
+        env_err = _classify_child_env_unavailable(stderr_text)
+        if env_err is not None:
+            raise env_err
+        if not result["error"]:
+            result["error"] = stderr_text.strip()[-400:]
 
     return result
 
@@ -742,107 +916,322 @@ def evaluate_v2_gates(
 
 
 def _pick_ephemeral_ports() -> tuple[int, int]:
-    """Choose unused ephemeral loopback ports for WS and browser_bridge (honoring env override if set)."""
+    """Choose unused ephemeral loopback ports for WS and browser_bridge without port-rotation loops."""
     ws_port: int | None = None
-    env_ws = str(os.environ.get("DESKTOP_FRIEND_WS_PORT", "") or "").strip()
+    env_ws = str(os.environ.get(WS_PORT_ENV, "") or "").strip()
     if env_ws:
         try:
             parsed = int(env_ws)
             if 1 <= parsed <= 65535:
-                ws_port = parsed
+                ws_port = _bind_loopback_port("127.0.0.1", parsed)
         except ValueError:
             pass
     if ws_port is None:
-        ws_port = _pick_free_tcp_port()
+        ws_port = _bind_loopback_port("127.0.0.1", 0)
 
     bridge_port: int | None = None
-    env_bridge = str(os.environ.get("DESKTOP_FRIEND_BROWSER_BRIDGE_PORT", "") or "").strip()
+    env_bridge = str(os.environ.get(BROWSER_BRIDGE_PORT_ENV, "") or "").strip()
     if env_bridge:
         try:
             parsed_b = int(env_bridge)
-            if 1 <= parsed_b <= 65535 and parsed_b != ws_port:
-                bridge_port = parsed_b
+            if 1 <= parsed_b <= 65535:
+                bridge_port = _bind_loopback_port("127.0.0.1", parsed_b)
         except ValueError:
             pass
     if bridge_port is None:
-        bridge_port = _pick_free_tcp_port()
-        while bridge_port == ws_port:
-            bridge_port = _pick_free_tcp_port()
+        bridge_port = _bind_loopback_port("127.0.0.1", 0)
+
+    if bridge_port == ws_port:
+        raise ProbeEnvironmentUnavailableError(
+            "bind_denied",
+            f"WS and browser_bridge resolved to colliding loopback port {ws_port}",
+        )
     return ws_port, bridge_port
 
 
-def run_verification(
+def _check_headless_display_prereq() -> None:
+    if sys.platform.startswith("linux"):
+        has_display = any(
+            str(os.environ.get(var, "") or "").strip()
+            for var in ("DISPLAY", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM")
+        )
+        if not has_display:
+            raise ProbeEnvironmentUnavailableError(
+                "headless_display_unavailable",
+                "Linux environment has no DISPLAY, WAYLAND_DISPLAY, or QT_QPA_PLATFORM configured for PySide6 overlay.",
+            )
+
+
+def _classify_child_env_unavailable(stderr_text: str) -> ProbeEnvironmentUnavailableError | None:
+    """Classify narrow socket-bind or headless-display errors from child stderr; never mask code bugs."""
+    raw = str(stderr_text or "").strip()
+    if not raw:
+        return None
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    low = raw.lower()
+
+    bind_contexts = (
+        "avatar_ws",
+        "browser_bridge",
+        "websockets",
+        "attempting to bind on address",
+        "start_server",
+        "sock.bind",
+    )
+    bind_errors = (
+        "winerror 10013",
+        "wsaeacces",
+        "permissionerror",
+        "eacces",
+        "eperm",
+        "eaddrnotavail",
+        "winerror 10049",
+        "address already in use",
+        "winerror 10048",
+        "operation not permitted",
+        "permission denied",
+    )
+    if any(ctx in low for ctx in bind_contexts) and any(err in low for err in bind_errors):
+        detail = next(
+            (ln for ln in reversed(lines) if any(err in ln.lower() for err in bind_errors)),
+            lines[-1],
+        )
+        return ProbeEnvironmentUnavailableError("bind_denied", detail)
+
+    headless_markers = (
+        "qt.qpa.plugin",
+        "could not load the qt platform plugin",
+        "could not connect to display",
+        "no qt platform plugin could be initialized",
+        "cannot open display",
+        "failed to connect to wayland display",
+    )
+    if any(marker in low for marker in headless_markers):
+        detail = next(
+            (ln for ln in reversed(lines) if any(marker in ln.lower() for marker in headless_markers)),
+            lines[-1],
+        )
+        return ProbeEnvironmentUnavailableError("headless_display_unavailable", detail)
+
+    return None
+
+
+def _terminate_process_tree(
+    subproc: subprocess.Popen[Any] | None,
+    extra_pids: Iterable[int] = (),
+) -> None:
+    """Terminate and reap a subprocess and all surviving descendant processes."""
+    candidate_pids: set[int] = {int(pid) for pid in extra_pids if pid and int(pid) > 0}
+    if subproc is not None and subproc.pid:
+        candidate_pids.add(int(subproc.pid))
+        try:
+            root = psutil.Process(subproc.pid)
+            for child in root.children(recursive=True):
+                candidate_pids.add(int(child.pid))
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+    procs: list[psutil.Process] = []
+    for pid in sorted(candidate_pids):
+        try:
+            proc = psutil.Process(pid)
+            if proc.is_running():
+                procs.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+
+    for proc in procs:
+        try:
+            proc.terminate()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+    if procs:
+        _gone, alive = psutil.wait_procs(procs, timeout=3.0)
+        for proc in alive:
+            try:
+                proc.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        if alive:
+            psutil.wait_procs(alive, timeout=2.0)
+
+    if subproc is not None and subproc.poll() is None:
+        try:
+            subproc.kill()
+            subproc.wait(timeout=2.0)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def _read_stderr_tail(stderr_path: Path, max_chars: int = 4000) -> str:
+    try:
+        text = stderr_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    if len(text) > max_chars:
+        return text[-max_chars:]
+    return text
+
+
+def run_verification_detailed(
     *,
     source_config_path: Path | None = None,
     settle_s: float = DEFAULT_SETTLE_S,
     idle_window_s: float = DEFAULT_IDLE_WINDOW_S,
     fullscreen_window_s: float = DEFAULT_FULLSCREEN_WINDOW_S,
-) -> int:
+    rss_limit_mb: float = DEFAULT_RSS_LIMIT_MB,
+    cpu_limit_pct: float = DEFAULT_CPU_LIMIT_PCT,
+    main_script: Path | None = None,
+    overlay_script: Path | None = None,
+    run_fullscreen_probe: bool = True,
+) -> ResourceVerificationResult:
     src_cfg = Path(source_config_path) if source_config_path is not None else (PROJECT_ROOT / "plugins.toml")
+    target_main = Path(main_script) if main_script is not None else (PROJECT_ROOT / "main.py")
+
+    # Gate 4 (10/10 SHA-256 prefix-cache invariance) runs in-process and must ALWAYS execute.
+    cache_result = verify_prefix_cache_invariance(src_cfg, permutations=DEFAULT_PREFIX_PERMUTATIONS)
+    gate4_ok = bool(cache_result.get("passed", False)) and int(cache_result.get("checks", 0)) >= 10
 
     with tempfile.TemporaryDirectory(prefix="df_v2_res_") as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
-        ws_port, bridge_port = _pick_ephemeral_ports()
-        config_path = build_isolated_plugins_config(
-            src_cfg,
-            tmp_dir,
-            copy_live_db=True,
-            ws_port=ws_port,
-            browser_bridge_port=bridge_port,
-        )
-        with config_path.open("rb") as fh:
-            cfg = tomllib.load(fh)
-        ws_url = _resolve_ws_url(cfg)
-
-        cmd = [
-            sys.executable,
-            str(PROJECT_ROOT / "main.py"),
-            "--config",
-            str(config_path),
-        ]
-        backend_subproc = subprocess.Popen(cmd, cwd=str(PROJECT_ROOT))
+        backend_subproc: subprocess.Popen[Any] | None = None
+        main_stderr_fh: Any = None
+        main_stderr_path = tmp_dir / "main_stderr.log"
         overlay_pid: int | None = None
         tracked_pids: set[int] = set()
 
+        def _emit_skip(err: ProbeEnvironmentUnavailableError) -> ResourceVerificationResult:
+            gate4_label = "PASS" if gate4_ok else "FAIL"
+            gate_map = {
+                "gate1_overlay_rss": "SKIP",
+                "gate2_idle_cpu": "SKIP",
+                "gate3_zero_paint_idle_and_fullscreen": "SKIP",
+                "gate4_prefix_cache_invariance": gate4_label,
+                "gate5_clean_teardown": "SKIP",
+            }
+            overall = "SKIP" if gate4_ok else "FAIL"
+            exit_code = EXIT_FAIL if not gate4_ok else EXIT_SKIP
+            summary = format_resource_summary(
+                overall,
+                gate_map,
+                skip_code=err.skip_code if overall == "SKIP" else "",
+            )
+            print("=== Sentient Home v2 Resource & Cache Report ===")
+            print(
+                f"Gate 4 Prefix Cache  : {cache_result['checks']}/{cache_result['checks']} checks, "
+                f"unique_sys={cache_result['unique_system_hashes']}, unique_tools={cache_result['unique_tools_hashes']}, "
+                f"sys_sha256={cache_result['system_prefix_sha256'][:16]}... -> {gate4_label}"
+            )
+            if overall == "SKIP":
+                print(f"{SKIP_MARKER_PREFIX} {err.skip_code}: {err.reason}")
+                print(f"Verification Summary : {summary}")
+                print(f"Overall Result       : SKIP ({err.skip_code}: {err.reason})")
+            else:
+                print(f"Live-server probe    : SKIP ({err.skip_code}: {err.reason})")
+                print(f"Verification Summary : {summary}")
+                print("Overall Result       : FAIL")
+            return ResourceVerificationResult(
+                status=overall,
+                exit_code=exit_code,
+                gates=gate_map,
+                summary=summary,
+                skip_code=err.skip_code if overall == "SKIP" else "",
+                skip_reason=err.reason if overall == "SKIP" else "",
+            )
+
         try:
-            backend_proc = _find_leaf_process(backend_subproc.pid, "main.py", timeout_s=15.0)
-            overlay_proc = _find_leaf_process(backend_subproc.pid, "overlay.py", timeout_s=15.0)
-            overlay_pid = overlay_proc.pid
+            _check_headless_display_prereq()
+            ws_port, bridge_port = _pick_ephemeral_ports()
+            config_path = build_isolated_plugins_config(
+                src_cfg,
+                tmp_dir,
+                copy_live_db=True,
+                ws_port=ws_port,
+                browser_bridge_port=bridge_port,
+            )
+            with config_path.open("rb") as fh:
+                cfg = tomllib.load(fh)
+            ws_url = _resolve_ws_url(cfg, ignore_env=True)
+            child_env = _build_isolated_probe_env(ws_port=ws_port, browser_bridge_port=bridge_port)
+
+            cmd = [
+                sys.executable,
+                str(target_main),
+                "--config",
+                str(config_path),
+            ]
+            main_stderr_fh = main_stderr_path.open("w+", encoding="utf-8", errors="replace")
+            backend_subproc = subprocess.Popen(
+                cmd,
+                cwd=str(PROJECT_ROOT),
+                env=child_env,
+                stderr=main_stderr_fh,
+            )
+
+            try:
+                backend_proc = _find_leaf_process(backend_subproc.pid, target_main.name, timeout_s=15.0)
+                tracked_pids.update(collect_descendant_pids([psutil.Process(backend_subproc.pid), backend_proc]))
+                overlay_marker = Path(overlay_script).name if overlay_script is not None else "overlay.py"
+                overlay_proc = _find_leaf_process(backend_subproc.pid, overlay_marker, timeout_s=15.0)
+                overlay_pid = overlay_proc.pid
+                tracked_pids.update(collect_descendant_pids([psutil.Process(backend_subproc.pid), backend_proc, overlay_proc]))
+            except (ProcessLookupError, TimeoutError) as exc:
+                _terminate_process_tree(backend_subproc, tracked_pids)
+                if main_stderr_fh is not None:
+                    main_stderr_fh.flush()
+                stderr_text = _read_stderr_tail(main_stderr_path)
+                env_err = _classify_child_env_unavailable(stderr_text)
+                if env_err is not None:
+                    return _emit_skip(env_err)
+                if stderr_text:
+                    sys.stderr.write(stderr_text + ("\n" if not stderr_text.endswith("\n") else ""))
+                raise RuntimeError(f"Resource probe child startup failed: {exc}") from exc
 
             # Gate 2/3 settle: wait past the 4.0s stationary cursor threshold before sampling.
             time.sleep(max(0.5, float(settle_s)))
 
-            with connect(ws_url, open_timeout=5.0, proxy=None) as ws:
-                initial_sync = ws.recv(timeout=5.0)
-                ws.send(encode_message(msg_hello(pid=os.getpid(), pose="chill", client="diagnostic")))
+            try:
+                with connect(ws_url, open_timeout=5.0, proxy=None) as ws:
+                    initial_sync = ws.recv(timeout=5.0)
+                    ws.send(encode_message(msg_hello(pid=os.getpid(), pose="chill", client="diagnostic")))
 
-                idle_start = query_perf_stats(ws, request_id="v2-idle-start", timeout_s=3.0)
-                if idle_start["anim_fps"] != 0:
-                    settle_deadline = time.monotonic() + 2.0
-                    while time.monotonic() < settle_deadline and idle_start["anim_fps"] != 0:
-                        time.sleep(0.25)
-                        idle_start = query_perf_stats(ws, request_id="v2-idle-settle", timeout_s=3.0)
+                    idle_start = query_perf_stats(ws, request_id="v2-idle-start", timeout_s=3.0)
+                    if idle_start["anim_fps"] != 0:
+                        settle_deadline = time.monotonic() + 2.0
+                        while time.monotonic() < settle_deadline and idle_start["anim_fps"] != 0:
+                            time.sleep(0.25)
+                            idle_start = query_perf_stats(ws, request_id="v2-idle-settle", timeout_s=3.0)
 
-                cpu_count = psutil.cpu_count(logical=True) or 1
-                backend_proc.cpu_percent(interval=None)
-                overlay_proc.cpu_percent(interval=None)
+                    cpu_count = psutil.cpu_count(logical=True) or 1
+                    backend_proc.cpu_percent(interval=None)
+                    overlay_proc.cpu_percent(interval=None)
 
-                time.sleep(max(0.5, float(idle_window_s)))
+                    time.sleep(max(0.5, float(idle_window_s)))
 
-                overlay_cpu_raw = overlay_proc.cpu_percent(interval=None)
-                backend_cpu_raw = backend_proc.cpu_percent(interval=None)
-                overlay_cpu_norm = overlay_cpu_raw / cpu_count
-                backend_cpu_norm = backend_cpu_raw / cpu_count
+                    overlay_cpu_raw = overlay_proc.cpu_percent(interval=None)
+                    backend_cpu_raw = backend_proc.cpu_percent(interval=None)
+                    overlay_cpu_norm = overlay_cpu_raw / cpu_count
+                    backend_cpu_norm = backend_cpu_raw / cpu_count
 
-                overlay_rss_mb = overlay_proc.memory_info().rss / (1024 * 1024)
-                backend_rss_mb = backend_proc.memory_info().rss / (1024 * 1024)
+                    overlay_rss_mb = overlay_proc.memory_info().rss / (1024 * 1024)
+                    backend_rss_mb = backend_proc.memory_info().rss / (1024 * 1024)
 
-                idle_end = query_perf_stats(ws, request_id="v2-idle-end", timeout_s=3.0)
-                idle_delta_paint_count = idle_end["paint_count"] - idle_start["paint_count"]
+                    idle_end = query_perf_stats(ws, request_id="v2-idle-end", timeout_s=3.0)
+                    idle_delta_paint_count = idle_end["paint_count"] - idle_start["paint_count"]
 
-                tracked_pids = collect_descendant_pids([psutil.Process(backend_subproc.pid), backend_proc, overlay_proc])
+                    tracked_pids = collect_descendant_pids([psutil.Process(backend_subproc.pid), backend_proc, overlay_proc])
 
-                ws.send(encode_message(msg_quit_app()))
+                    ws.send(encode_message(msg_quit_app()))
+            except OSError as exc:
+                _terminate_process_tree(backend_subproc, tracked_pids)
+                if main_stderr_fh is not None:
+                    main_stderr_fh.flush()
+                stderr_text = _read_stderr_tail(main_stderr_path)
+                env_err = _classify_child_env_unavailable(stderr_text)
+                if env_err is not None:
+                    return _emit_skip(env_err)
+                raise RuntimeError(f"Resource probe WebSocket connection failed: {exc}") from exc
 
             backend_rc = backend_subproc.wait(timeout=8.0)
             overlay_alive = psutil.pid_exists(overlay_pid)
@@ -856,13 +1245,21 @@ def run_verification(
             orphan_children = len(lingering)
 
             # Gate 3 (Fullscreen / suspend_render) against detached overlay.py
-            fullscreen_result = verify_fullscreen_suspend_render(
-                config_path,
-                fullscreen_window_s=fullscreen_window_s,
-            )
-
-            # Gate 4 (10/10 SHA-256 prefix-cache invariance)
-            cache_result = verify_prefix_cache_invariance(config_path, permutations=DEFAULT_PREFIX_PERMUTATIONS)
+            if run_fullscreen_probe:
+                fullscreen_result = verify_fullscreen_suspend_render(
+                    config_path,
+                    fullscreen_window_s=fullscreen_window_s,
+                    overlay_script=overlay_script,
+                )
+            else:
+                fullscreen_result = {
+                    "passed": True,
+                    "delta_paint_count": 0,
+                    "anim_fps": 0,
+                    "active_timers": 0,
+                    "overlay_rc": 0,
+                    "error": "",
+                }
 
             gates = evaluate_v2_gates(
                 overlay_rss_mb=overlay_rss_mb,
@@ -875,17 +1272,25 @@ def run_verification(
                 backend_rc=backend_rc,
                 overlay_alive=overlay_alive,
                 orphan_children=orphan_children,
+                rss_limit_mb=rss_limit_mb,
+                cpu_limit_pct=cpu_limit_pct,
             )
+            gate_labels = {
+                key: ("PASS" if gates[key] else "FAIL")
+                for key in _GATE_ORDER
+            }
+            overall_status = "PASS" if gates["all_passed"] else "FAIL"
+            summary = format_resource_summary(overall_status, gate_labels)
 
             print("=== Sentient Home v2 Resource & Cache Report ===")
             print(f"Logical CPUs         : {cpu_count}")
             print(f"WS sync check        : {initial_sync}")
-            print(f"Gate 1 Overlay RSS   : {overlay_rss_mb:.2f} MB (target < 60.00 MB) -> {'PASS' if gates['gate1_overlay_rss'] else 'FAIL'}")
+            print(f"Gate 1 Overlay RSS   : {overlay_rss_mb:.2f} MB (target < {rss_limit_mb:.2f} MB) -> {gate_labels['gate1_overlay_rss']}")
             print(f"Backend RSS          : {backend_rss_mb:.2f} MB")
             print(
                 f"Gate 2 Idle CPU      : Overlay {overlay_cpu_norm:.3f}% (1-core {overlay_cpu_raw:.2f}%), "
-                f"Backend {backend_cpu_norm:.3f}% (1-core {backend_cpu_raw:.2f}%) (target < 1.0%) -> "
-                f"{'PASS' if gates['gate2_idle_cpu'] else 'FAIL'}"
+                f"Backend {backend_cpu_norm:.3f}% (1-core {backend_cpu_raw:.2f}%) (target < {cpu_limit_pct:.1f}%) -> "
+                f"{gate_labels['gate2_idle_cpu']}"
             )
             print(
                 f"Gate 3a Idle Paint   : delta_paint_count={idle_delta_paint_count} "
@@ -896,37 +1301,51 @@ def run_verification(
                 f"Gate 3b Fullscreen   : delta_paint_count={fullscreen_result['delta_paint_count']}, "
                 f"anim_fps={fullscreen_result['anim_fps']}, active_timers={fullscreen_result['active_timers']}, "
                 f"overlay_rc={fullscreen_result['overlay_rc']} -> "
-                f"{'PASS' if gates['gate3_zero_paint_idle_and_fullscreen'] else 'FAIL'}"
+                f"{gate_labels['gate3_zero_paint_idle_and_fullscreen']}"
             )
             print(
                 f"Gate 4 Prefix Cache  : {cache_result['checks']}/{cache_result['checks']} checks, "
                 f"unique_sys={cache_result['unique_system_hashes']}, unique_tools={cache_result['unique_tools_hashes']}, "
                 f"sys_sha256={cache_result['system_prefix_sha256'][:16]}... -> "
-                f"{'PASS' if gates['gate4_prefix_cache_invariance'] else 'FAIL'}"
+                f"{gate_labels['gate4_prefix_cache_invariance']}"
             )
             print(
                 f"Gate 5 Teardown      : backend_rc={backend_rc}, overlay_alive={overlay_alive}, "
-                f"orphan_children={orphan_children} -> {'PASS' if gates['gate5_clean_teardown'] else 'FAIL'}"
+                f"orphan_children={orphan_children} -> {gate_labels['gate5_clean_teardown']}"
             )
-            print(f"Overall Result       : {'PASS' if gates['all_passed'] else 'FAIL'}")
-            return 0 if gates["all_passed"] else 1
+            print(f"Verification Summary : {summary}")
+            print(f"Overall Result       : {overall_status}")
+            return ResourceVerificationResult(
+                status=overall_status,
+                exit_code=EXIT_PASS if gates["all_passed"] else EXIT_FAIL,
+                gates=gate_labels,
+                summary=summary,
+            )
+        except ProbeEnvironmentUnavailableError as exc:
+            return _emit_skip(exc)
         finally:
-            for pid in find_lingering_pids(tracked_pids):
+            if main_stderr_fh is not None:
                 try:
-                    psutil.Process(pid).kill()
-                except psutil.NoSuchProcess:
+                    main_stderr_fh.close()
+                except OSError:
                     pass
-            if overlay_pid is not None and psutil.pid_exists(overlay_pid):
-                try:
-                    psutil.Process(overlay_pid).kill()
-                except psutil.NoSuchProcess:
-                    pass
-            if backend_subproc.poll() is None:
-                backend_subproc.terminate()
-                try:
-                    backend_subproc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    backend_subproc.kill()
+            extra = [*tracked_pids, *([overlay_pid] if overlay_pid is not None else [])]
+            _terminate_process_tree(backend_subproc, extra)
+
+
+def run_verification(
+    *,
+    source_config_path: Path | None = None,
+    settle_s: float = DEFAULT_SETTLE_S,
+    idle_window_s: float = DEFAULT_IDLE_WINDOW_S,
+    fullscreen_window_s: float = DEFAULT_FULLSCREEN_WINDOW_S,
+) -> int:
+    return run_verification_detailed(
+        source_config_path=source_config_path,
+        settle_s=settle_s,
+        idle_window_s=idle_window_s,
+        fullscreen_window_s=fullscreen_window_s,
+    ).exit_code
 
 
 def main(argv: list[str] | None = None) -> int:
