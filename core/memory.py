@@ -4483,6 +4483,105 @@ class MemoryStore:
             )
             return int(cur.rowcount or 0)
 
+    def prune_minor_unresolved_tensions(self, *, threshold: float = 0.25) -> dict[str, int]:
+        """NREM interference pruning: zero unresolved_tension < threshold on trusted memories & active open_loops (§7.1)."""
+        thr = max(0.0, min(1.0, float(threshold) if math.isfinite(float(threshold)) else 0.25))
+        with self._write_tx() as conn:
+            cur_mem = conn.execute(
+                """
+                UPDATE memories
+                SET unresolved_tension = 0.0
+                WHERE provenance != 'external_untrusted'
+                  AND unresolved_tension > 0.0
+                  AND unresolved_tension < ?
+                """,
+                (thr,),
+            )
+            cur_loops = conn.execute(
+                """
+                UPDATE open_loops
+                SET unresolved_tension = 0.0
+                WHERE status IN ('open', 'surfaced')
+                  AND unresolved_tension > 0.0
+                  AND unresolved_tension < ?
+                """,
+                (thr,),
+            )
+        return {
+            "memories_pruned": int(cur_mem.rowcount or 0),
+            "open_loops_pruned": int(cur_loops.rowcount or 0),
+        }
+
+    def update_open_loop_affect(
+        self,
+        loop_id: int,
+        *,
+        unresolved_tension: float | None = None,
+        tension_scale: float | None = None,
+        subvocal_seed: str | None = None,
+        increment_rumination: bool = False,
+    ) -> dict[str, Any] | None:
+        """Update unresolved_tension, subvocal_seed, and/or rumination_count on an active open_loop."""
+        lid = int(loop_id)
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM open_loops WHERE id = ? AND status IN ('open', 'surfaced')",
+                (lid,),
+            ).fetchone()
+            if row is None:
+                return None
+            cur_u = float(row["unresolved_tension"] if row["unresolved_tension"] is not None else 0.0)
+            new_u = cur_u
+            if unresolved_tension is not None and not isinstance(unresolved_tension, bool):
+                val = float(unresolved_tension)
+                if math.isfinite(val):
+                    new_u = max(0.0, min(1.0, val))
+            elif tension_scale is not None and not isinstance(tension_scale, bool):
+                sc = float(tension_scale)
+                if math.isfinite(sc) and sc >= 0.0:
+                    new_u = max(0.0, min(1.0, cur_u * sc))
+
+            sets: list[str] = ["unresolved_tension = ?"]
+            params: list[Any] = [new_u]
+            if subvocal_seed is not None:
+                clean_seed = _normalize_activity_summary(subvocal_seed, max_len=320)
+                sets.append("subvocal_seed = ?")
+                params.append(clean_seed)
+            if increment_rumination:
+                sets.append("rumination_count = rumination_count + 1")
+
+            params.append(lid)
+            conn.execute(
+                f"UPDATE open_loops SET {', '.join(sets)} WHERE id = ?",
+                params,
+            )
+            updated = conn.execute("SELECT * FROM open_loops WHERE id = ?", (lid,)).fetchone()
+        return self._row_to_open_loop_dict(updated) if updated is not None else None
+
+    def get_daily_engagement(self, date_str: str) -> dict[str, Any] | None:
+        """Fetch a single calendar day's trusted daily_engagement record, or None if absent."""
+        clean_date = str(date_str or "").strip()
+        if not clean_date:
+            return None
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute(
+                "SELECT * FROM daily_engagement WHERE date_str = ?",
+                (clean_date,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "date_str": str(row["date_str"]),
+            "trusted_chats": int(row["trusted_chats"] or 0),
+            "meaningful_chats": int(row["meaningful_chats"] or 0),
+            "focus_minutes": float(row["focus_minutes"] or 0.0),
+            "sessions_completed": int(row["sessions_completed"] or 0),
+            "late_night_shared": bool(row["late_night_shared"]),
+            "qualified": bool(row["qualified"]),
+            "updated_at": float(row["updated_at"] or 0.0),
+        }
+
     def record_daily_engagement(
         self,
         date_str: str,

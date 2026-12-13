@@ -623,3 +623,183 @@ def build_capabilities_catalog(
             "never deny installed features or invent nonexistent ones."
         ),
     }
+
+
+def build_affective_self_digest(
+    *,
+    state: Any = None,
+    memory: Any = None,
+    diary_limit: int = 5,
+    loop_limit: int = 5,
+) -> dict[str, Any]:
+    """Build a secret-free, path-free digest of Kiri's consolidated affective self-model (§7.1)."""
+    from core.affect import KiriAffectEngine
+
+    aff_eng: KiriAffectEngine | None = None
+    if state is not None:
+        cand = getattr(state, "affect_engine", None)
+        if isinstance(cand, KiriAffectEngine):
+            aff_eng = cand
+    if aff_eng is None and memory is not None and hasattr(memory, "load_affect_state"):
+        try:
+            row = memory.load_affect_state()
+            if isinstance(row, Mapping):
+                aff_eng = KiriAffectEngine.from_db_dict(row)
+        except Exception:
+            aff_eng = None
+
+    beliefs: list[str] = []
+    if aff_eng is not None:
+        for raw_b in aff_eng.autobiographical_beliefs[-12:]:
+            clean_b = _clean_short_desc(raw_b, max_len=220)
+            if clean_b:
+                beliefs.append(clean_b)
+
+    eff_diary_limit = max(0, min(14, int(diary_limit)))
+    recent_diary: list[dict[str, Any]] = []
+    if memory is not None and eff_diary_limit > 0 and hasattr(memory, "list_episodic_diary"):
+        try:
+            for entry in memory.list_episodic_diary(limit=eff_diary_limit):
+                if not isinstance(entry, Mapping):
+                    continue
+                trust = str(entry.get("source_trust", "trusted_only") or "trusted_only").strip().lower()
+                if trust == "external_untrusted":
+                    continue
+                entry_txt = _clean_short_desc(entry.get("entry_text", ""), max_len=480)
+                if not entry_txt:
+                    continue
+                raw_hls = entry.get("highlights")
+                hls = [
+                    _clean_short_desc(h, max_len=140)
+                    for h in (raw_hls if isinstance(raw_hls, (list, tuple)) else ())
+                    if _clean_short_desc(h, max_len=140)
+                ][:4]
+                raw_sb = entry.get("self_belief_delta")
+                sb_delta = [
+                    _clean_short_desc(s, max_len=220)
+                    for s in (raw_sb if isinstance(raw_sb, (list, tuple)) else ())
+                    if _clean_short_desc(s, max_len=220)
+                ][:2]
+                recent_diary.append(
+                    {
+                        "diary_date": str(entry.get("diary_date", "") or "").strip(),
+                        "entry_text": entry_txt,
+                        "highlights": hls,
+                        "valence": round(float(entry.get("valence", 0.0) or 0.0), 3),
+                        "arousal": round(float(entry.get("arousal", 0.35) or 0.35), 3),
+                        "unresolved_tension": round(float(entry.get("unresolved_tension", 0.0) or 0.0), 3),
+                        "self_belief_delta": sb_delta,
+                    }
+                )
+        except Exception:
+            recent_diary = []
+
+    eff_loop_limit = max(0, min(10, int(loop_limit)))
+    active_loops: list[dict[str, Any]] = []
+    if memory is not None and eff_loop_limit > 0 and hasattr(memory, "list_open_loops"):
+        try:
+            for lp in memory.list_open_loops(statuses=("open", "surfaced"), limit=eff_loop_limit):
+                if not isinstance(lp, Mapping):
+                    continue
+                trust = str(lp.get("source_trust", "") or "").strip().lower()
+                if trust == "external_untrusted":
+                    continue
+                topic = _clean_short_desc(lp.get("topic", ""), max_len=100)
+                if not topic:
+                    continue
+                active_loops.append(
+                    {
+                        "id": int(lp.get("id", 0) or 0),
+                        "topic": topic,
+                        "context_summary": _clean_short_desc(lp.get("context_summary", ""), max_len=180),
+                        "source_type": str(lp.get("source_type", "") or "").strip().lower(),
+                        "priority": int(lp.get("priority", 5) or 5),
+                        "unresolved_tension": round(float(lp.get("unresolved_tension", 0.0) or 0.0), 3),
+                        "rumination_count": int(lp.get("rumination_count", 0) or 0),
+                        "subvocal_seed": _clean_short_desc(lp.get("subvocal_seed", ""), max_len=240),
+                    }
+                )
+        except Exception:
+            active_loops = []
+
+    relational_baseline: dict[str, Any] = {}
+    if aff_eng is not None:
+        snap = aff_eng.snapshot()
+        relational_baseline = {
+            "affect_summary": aff_eng.affect_summary(),
+            "valence": round(float(snap.valence), 3),
+            "arousal": round(float(snap.arousal), 3),
+            "dominance": round(float(snap.dominance), 3),
+            "vagal_stability": round(float(snap.b_vagal), 3),
+            "allostatic_load": round(float(snap.allostatic_load), 3),
+            "stamina": round(float(snap.tanks[0]), 3),
+            "relational_security": round(float(snap.s_att), 3),
+            "relational_anxiety": round(float(snap.a_att), 3),
+            "tonic_baselines": {
+                "S": round(float(aff_eng.mu_n[0]), 3),
+                "D": round(float(aff_eng.mu_n[1]), 3),
+                "N": round(float(aff_eng.mu_n[2]), 3),
+                "C": round(float(aff_eng.mu_n[3]), 3),
+                "O": round(float(aff_eng.mu_n[4]), 3),
+            },
+            "axes_5d": {str(k): round(float(v), 3) for k, v in snap.axes_5d.items()},
+        }
+
+    return {
+        "autobiographical_beliefs": beliefs,
+        "recent_diary": recent_diary,
+        "active_open_loops": active_loops,
+        "relational_baseline": relational_baseline,
+        "grounding_note": (
+            "Ground introspective answers in these verified 1st-person consolidated diary entries, "
+            "autobiographical self-beliefs, and active open loops. Cite lived moments candidly; "
+            "never recite raw numeric variables or claim to act out a scripted mood variable."
+        ),
+    }
+
+
+def format_affective_self_digest_lines(digest: Mapping[str, Any]) -> tuple[str, ...]:
+    """Render concise, experiential 1st-person self-model lines for dynamic introspection grounding."""
+    if not isinstance(digest, Mapping):
+        return ()
+    lines: list[str] = []
+    beliefs = digest.get("autobiographical_beliefs")
+    if isinstance(beliefs, (list, tuple)) and beliefs:
+        for b in beliefs[-6:]:
+            clean_b = _clean_short_desc(b, max_len=200)
+            if clean_b:
+                lines.append(f"self_belief: {clean_b}")
+    else:
+        lines.append("self_belief: (none consolidated yet)")
+
+    diary = digest.get("recent_diary")
+    if isinstance(diary, (list, tuple)) and diary:
+        for entry in diary[:5]:
+            if not isinstance(entry, Mapping):
+                continue
+            dt = str(entry.get("diary_date", "") or "").strip()
+            txt = _clean_short_desc(entry.get("entry_text", ""), max_len=260)
+            if txt:
+                lines.append(f"journal [{dt}]: {txt}" if dt else f"journal: {txt}")
+    else:
+        lines.append("journal: (no consolidated diary entries yet)")
+
+    loops = digest.get("active_open_loops")
+    if isinstance(loops, (list, tuple)) and loops:
+        for lp in loops[:4]:
+            if not isinstance(lp, Mapping):
+                continue
+            topic = _clean_short_desc(lp.get("topic", ""), max_len=90)
+            seed = _clean_short_desc(lp.get("subvocal_seed", ""), max_len=160)
+            if not topic:
+                continue
+            if seed:
+                lines.append(f"unresolved_thread ({topic}): {seed}")
+            else:
+                ctx_sum = _clean_short_desc(lp.get("context_summary", ""), max_len=140)
+                lines.append(f"unresolved_thread ({topic}): {ctx_sum}" if ctx_sum else f"unresolved_thread: {topic}")
+
+    lines.append(
+        "grounding: Answer from actual consolidated experiences and diary entries above—never recite raw floats or pretend to follow a mood variable."
+    )
+    return tuple(lines)

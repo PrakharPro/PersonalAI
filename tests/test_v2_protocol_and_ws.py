@@ -470,3 +470,88 @@ async def test_avatar_ws_get_perf_stats_relay_and_timeout_fallback() -> None:
         await reaction.stop()
         state.detach()
         await bus.shutdown()
+
+
+async def test_avatar_ws_somatic_vagal_kinematics_affect_summary_and_recoil_routing() -> None:
+    bus = EventBus()
+    bus.bind_loop(asyncio.get_running_loop())
+    state = CompanionState()
+    state.attach(bus)
+
+    # Configure non-default affect_engine state so vagal kinematics differ distinctly from legacy defaults
+    state.affect_engine.n = [0.68, 0.72, 0.78, 0.25, 0.74]
+    state.affect_engine.s_att = 0.77
+    expected_breath = state.affect_engine.breath_period_ms()
+    expected_blink = state.affect_engine.blink_interval_ms()
+
+    reaction = AvatarWsReaction()
+    ctx = PluginContext(
+        bus=bus,
+        config={"host": "127.0.0.1", "port": 0},
+        global_config={"app": {"default_pose": "chill"}, "overlay": {"transition_ms": 220}},
+        stop_event=asyncio.Event(),
+        logger=logging.getLogger("test.v2_ws_somatic"),
+        state=state,
+    )
+    await reaction.start(ctx)
+    port = reaction.bound_port
+
+    try:
+        from websockets.asyncio.client import connect as async_connect
+
+        async with async_connect(f"ws://127.0.0.1:{port}", proxy=None) as ws:
+            sync_msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
+            sv_derived = sync_msg["state_vector"]["derived"]
+            assert sv_derived["breath_period_ms"] == expected_breath
+            assert sv_derived["blink_interval_ms"] == expected_blink
+            assert 3400 <= sv_derived["breath_period_ms"] <= 5600
+            assert 3500 <= sv_derived["blink_interval_ms"] <= 9000
+            assert "Valence:" in sv_derived["affect_summary"]
+            assert "Relational Security: 77%" in sv_derived["affect_summary"]
+            assert "recoil_seq" not in sv_derived
+
+            # Emit state.vector.updated carrying transient recoil_seq + recoil_kind
+            await bus.publish(
+                Event(
+                    topic="state.vector.updated",
+                    payload={
+                        "derived": {
+                            "breath_period_ms": expected_breath,
+                            "blink_interval_ms": expected_blink,
+                            "recoil_seq": 5,
+                            "recoil_kind": "flinch",
+                        }
+                    },
+                    source="sensory_choreographer",
+                )
+            )
+            inner_msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
+            assert inner_msg["type"] == "set_inner_state"
+            assert inner_msg["derived"]["recoil_seq"] == 5
+            assert inner_msg["derived"]["recoil_kind"] == "flinch"
+            assert "Valence:" in inner_msg["derived"]["affect_summary"]
+
+            # Subsequent non-recoil state.vector.updated does NOT leak stale recoil_seq
+            await bus.publish(Event(topic="state.vector.updated", payload={}))
+            inner_plain = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
+            assert inner_plain["type"] == "set_inner_state"
+            assert "recoil_seq" not in inner_plain["derived"]
+
+            # Fullscreen suppresses recoil_seq forwarding
+            await bus.publish(Event(topic="sense.fullscreen.entered", priority=Priority.CRITICAL))
+            vis_msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
+            assert vis_msg["type"] == "set_visibility"
+            await bus.publish(
+                Event(
+                    topic="state.vector.updated",
+                    payload={"derived": {"recoil_seq": 6, "recoil_kind": "orient"}},
+                    source="sensory_choreographer",
+                )
+            )
+            inner_fs = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
+            assert inner_fs["type"] == "set_inner_state"
+            assert "recoil_seq" not in inner_fs["derived"]
+    finally:
+        await reaction.stop()
+        state.detach()
+        await bus.shutdown()

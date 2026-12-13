@@ -886,3 +886,156 @@ async def test_rsi_tools_report_now_utc_elapsed_seconds_and_active_stage(tmp_pat
         state.detach()
         await bus.shutdown()
         mem.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. Phase E4: Curiosity Config, Affect Epistemic Readiness Gate & Reward Feedback
+# ---------------------------------------------------------------------------
+
+
+async def test_e4_curiosity_plugins_toml_affect_gating_and_epistemic_reward(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_E4_CUR_KEY", "sk-e4-cur")
+
+    # 1. Verify plugins.toml [worker] enables curiosity with 1/day & 4000 tok/day budgets
+    cfg = tomllib.loads((PROJECT_ROOT / "plugins.toml").read_text(encoding="utf-8"))
+    assert cfg["worker"]["curiosity_enabled"] is True
+    assert cfg["worker"]["max_curiosity_wonderings_per_day"] == 1
+    assert cfg["worker"]["max_curiosity_tokens_per_day"] == 4000
+    w_cfg = WorkerConfig.from_mapping(cfg["worker"], rsi_cfg=cfg.get("rsi"))
+    assert w_cfg.curiosity_enabled is True
+    assert w_cfg.max_curiosity_wonderings_per_day == 1
+    assert w_cfg.max_curiosity_tokens_per_day == 4000
+
+    mem = MemoryStore(db_path=tmp_path / "e4_curiosity.db", embedder=HashingEmbedder(dim=256))
+    mem.initialize()
+    mem.create_open_loop(
+        topic="SQLite WAL checkpoint tuning",
+        context_summary="Exploring passive vs truncate checkpoints",
+        source_type="user_chat",
+        source_trust="user_explicit",
+        priority=6,
+    )
+
+    reg = ToolRegistry()
+    register_builtin_tools(reg)
+    register_dev_tools(reg)
+
+    score_to_return = [5]
+    ds_calls = [0]
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        ds_calls[0] += 1
+        sc = score_to_return[0]
+        body_md = (
+            f"# Quiet Curiosity Note ({sc}/10)\n"
+            f"Noticed a clean way to benchmark WAL autocheckpoint intervals.\n"
+            f"Interest Score: {sc}/10"
+        )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"finish_reason": "stop", "message": {"content": body_md}}],
+                "usage": {"prompt_tokens": 220, "completion_tokens": 80},
+            },
+            request=req,
+        )
+
+    brain = HybridBrain(
+        {"api_key_env": "TEST_E4_CUR_KEY", "deepseek_retry_429_attempts": 0},
+        transport=httpx.MockTransport(_handler),
+    )
+    bus = EventBus()
+    bus.bind_loop(asyncio.get_running_loop())
+    state = CompanionState()
+    state.attach(bus)
+
+    sat_offpeak = datetime(2026, 12, 12, 14, 0, tzinfo=timezone.utc)
+    worker = BackgroundWorker(
+        memory=mem,
+        brain=brain,
+        registry=reg,
+        bus=bus,
+        state=state,
+        config=WorkerConfig(
+            enabled=True,
+            curiosity_enabled=True,
+            max_curiosity_wonderings_per_day=5,
+            max_curiosity_tokens_per_day=4000,
+        ),
+        now_utc_provider=lambda: sat_offpeak,
+    )
+
+    try:
+        aff = state.affect_engine
+
+        # 2a. Blocked when exhausted (l_E < 0.35)
+        aff.tanks[0] = 0.28
+        aff.n[1] = 0.65
+        aff.n[3] = 0.20
+        assert await worker._maybe_run_curiosity_wondering(now_utc=sat_offpeak) is False
+        assert ds_calls[0] == 0
+
+        # 2b. Blocked when acutely stressed (C >= 0.62)
+        aff.tanks[0] = 0.78
+        aff.n[1] = 0.65
+        aff.n[3] = 0.65
+        assert await worker._maybe_run_curiosity_wondering(now_utc=sat_offpeak) is False
+        assert ds_calls[0] == 0
+
+        # 2c. Blocked when neither epistemic urge (u_K >= 0.08) nor Dopamine (D >= 0.48) is active
+        aff.tanks[0] = 0.78
+        aff.tanks[4] = 0.62  # u_K = 0.03^1.5 = 0.005 < 0.08
+        aff.n[1] = 0.38      # D < 0.48
+        aff.n[3] = 0.20
+        assert await worker._maybe_run_curiosity_wondering(now_utc=sat_offpeak) is False
+        assert ds_calls[0] == 0
+
+        # 3. Low-score discovery (5/10) allowed by epistemic urge u_K >= 0.08 -> runs, but no curiosity open_loop or reward
+        aff.tanks[4] = 0.35  # u_K = 0.30^1.5 = 0.164 >= 0.08
+        aff.n[1] = 0.40
+        aff.n[3] = 0.20
+        score_to_return[0] = 5
+        pre_lk_low = aff.tanks[4]
+        pre_d_low = aff.n[1]
+        ran_low = await worker._maybe_run_curiosity_wondering(now_utc=sat_offpeak)
+        assert ran_low is True
+        assert ds_calls[0] == 1
+        assert aff.tanks[4] == pytest.approx(pre_lk_low)
+        assert aff.n[1] == pytest.approx(pre_d_low)
+        curiosity_loops_low = [
+            lp for lp in mem.list_open_loops(statuses=("open", "surfaced"), limit=10)
+            if lp["source_type"] == "curiosity"
+        ]
+        assert curiosity_loops_low == []
+
+        # 4. High-score discovery (>= 7/10) -> creates open_loop(source_type='curiosity') & feeds back Delta l_K + +0.10 D
+        score_to_return[0] = 8
+        aff.tanks[4] = 0.40
+        aff.n[1] = 0.52  # ready via D >= 0.48
+        aff.tanks[0] = 0.75
+        aff.n[3] = 0.20
+        expected_lk = 0.40 + 0.28 * (1.0 - 0.40)
+        expected_d = 0.52 + 0.10
+
+        res_hi = await worker.run_curiosity_wondering(now_utc=sat_offpeak)
+        assert res_hi["ok"] is True
+        assert res_hi["curiosity_score"] == 8
+        assert res_hi["epistemic_reward_applied"] is True
+        assert res_hi["created_open_loop"] is not None
+        assert res_hi["created_open_loop"]["source_type"] == "curiosity"
+        assert res_hi["created_open_loop"]["source_trust"] == "assistant_inferred"
+        assert aff.tanks[4] == pytest.approx(expected_lk, abs=1e-6)
+        assert aff.n[1] == pytest.approx(expected_d, abs=1e-6)
+
+        saved_aff = mem.load_affect_state()
+        assert saved_aff is not None
+        assert saved_aff["tanks"][4] == pytest.approx(expected_lk, abs=1e-5)
+        assert saved_aff["dopamine"] == pytest.approx(expected_d, abs=1e-5)
+    finally:
+        state.detach()
+        await brain.close()
+        await bus.shutdown()
+        mem.close()

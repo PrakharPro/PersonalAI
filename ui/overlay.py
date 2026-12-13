@@ -932,6 +932,7 @@ class AvatarOverlay(QWidget):
         self._recoil_active, self._recoil_ts, self._recoil_dur = False, 0.0, 0.15
         self._recoil_dx = self._recoil_tilt = self._rp_dx = self._rp_tilt = 0.0
         self._recoil_sx = self._recoil_scale_y = self._rp_sx = self._rp_sy = 1.0
+        self._last_recoil_seq = 0
         self._last_pat_ts, self._pat_active, self._pat_until, self._pat_lean = -100.0, False, 0.0, 0.0
         self._bubble_delay_timer = QTimer(self)
         self._bubble_delay_timer.setSingleShot(True)
@@ -1978,7 +1979,9 @@ class AvatarOverlay(QWidget):
     def _on_v2_msg(self, msg: dict[str, Any]) -> None:
         mtype = msg.get("type")
         if mtype == "set_inner_state":
+            now = float(self._clock())
             derived = msg.get("derived")
+            triggered_recoil = False
             if isinstance(derived, dict):
                 if "breath_period_ms" in derived:
                     self._breath_period_ms = max(2000, min(8000, int(derived["breath_period_ms"])))
@@ -1986,7 +1989,19 @@ class AvatarOverlay(QWidget):
                     b_ms = max(2000, min(15000, int(derived["blink_interval_ms"])))
                     self._blink_min_ms = max(1500, int(round(b_ms * 0.75)))
                     self._blink_max_ms = max(self._blink_min_ms + 500, int(round(b_ms * 1.25)))
-            self._update_scheduler(now=float(self._clock()))
+                raw_seq = derived.get("recoil_seq")
+                if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq > 0:
+                    if raw_seq != self._last_recoil_seq:
+                        self._last_recoil_seq = raw_seq
+                        if self.evaluate_scheduler_tier(now=now) > 0:
+                            recoil_kind = str(derived.get("recoil_kind", "flinch") or "flinch").strip().lower()
+                            if recoil_kind == "orient":
+                                self._trigger_recoil(scale_x=0.97, scale_y=1.04, tilt_deg=1.8, duration_s=0.14)
+                            else:
+                                self._trigger_recoil(scale_x=0.96, scale_y=1.04, tilt_deg=-1.8, duration_s=0.14)
+                            triggered_recoil = True
+            if not triggered_recoil:
+                self._update_scheduler(now=now)
         elif mtype == "set_ambient_env":
             self._on_ambient_env_msg(msg)
         elif mtype == "window_geometry":

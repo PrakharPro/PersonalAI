@@ -605,6 +605,7 @@ class BrainContext:
     autonomic_delta_unanswered: bool = False
     autonomic_continuity_trace: str = ""
     affect_modulation: AffectInferenceModulation | None = None
+    affective_self_digest: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2029,6 +2030,14 @@ class HybridBrain:
             ]
             if rd_items:
                 lines.extend(["recent_diary:", *rd_items])
+        if ctx.affective_self_digest:
+            asd_items = [
+                f"- {clean_asd}"
+                for raw_asd in ctx.affective_self_digest
+                if (clean_asd := " ".join(_UNPROMPTED_CTRL_RE.sub(" ", str(raw_asd or "")).split()).strip())
+            ]
+            if asd_items:
+                lines.extend(["[AFFECTIVE SELF-MODEL & CONSOLIDATED JOURNAL]", *asd_items])
         lines.extend(["retrieved_memories:", mem_block])
         if ctx.persistent_goals_prefs:
             gp_lines = [f"- {str(item).strip()}" for item in ctx.persistent_goals_prefs if str(item).strip()]

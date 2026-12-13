@@ -665,3 +665,198 @@ async def test_self_inspect_projects_pc_awareness_and_capabilities_catalog(
             assert forbidden not in res_all.output
     finally:
         mem.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. Phase E4: Affective Self-Model Digest, self_inspect(section='affect') & Introspection
+# ---------------------------------------------------------------------------
+
+
+async def test_e4_affective_self_digest_self_inspect_affect_and_introspection_wiring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import httpx
+    from core.bus import Event, EventBus, Priority
+    from core.dialogue import DialogueEngine
+    from core.gate import InterruptionGate
+    from core.loader import PluginContext
+    from core.self_model import build_affective_self_digest
+    from core.tools.builtins import _VALID_SELF_INSPECT_SECTIONS
+    from plugins.rules.brain_chat import BrainChatRule, is_affective_introspection_intent
+
+    assert "affect" in _VALID_SELF_INSPECT_SECTIONS
+
+    # 1. Intent detector precision & recall
+    for positive in (
+        "How have you been feeling lately?",
+        "Did I annoy you yesterday?",
+        "Are you mad at me?",
+        "Why were you so clipped just now?",
+        "How has living on my desktop felt this month?",
+        "Are you acting out a mood variable right now?",
+    ):
+        assert is_affective_introspection_intent(positive) is True, positive
+
+    for negative in (
+        "Write a Python regex for ISO-8601 dates",
+        "Fix line 42 in core/affect.py",
+        "Run pytest on tests/test_self_model.py",
+        "Check git status",
+    ):
+        assert is_affective_introspection_intent(negative) is False, negative
+
+    mem = MemoryStore(db_path=tmp_path / "e4_self_affect.db", embedder=HashingEmbedder(dim=256))
+    mem.initialize()
+    state = CompanionState()
+    state.affect_engine.add_autobiographical_belief(
+        "Late-night silence during a build usually means deep focus, not irritation with me.",
+        provenance="assistant_inferred",
+    )
+    mem.upsert_episodic_diary(
+        diary_date="2026-12-12",
+        entry_text="I stayed steady while we untangled that async bug and felt relieved when the tests turned green.",
+        highlights=["Async bug solved"],
+        valence=0.58,
+        arousal=0.44,
+        unresolved_tension=0.12,
+        self_belief_delta=["Late-night silence during a build usually means deep focus, not irritation with me."],
+    )
+    mem.create_open_loop(
+        topic="Yesterday's abrupt close",
+        context_summary="Laptop shut mid-sentence",
+        source_type="affective_residue",
+        source_trust="assistant_inferred",
+        priority=6,
+        unresolved_tension=0.55,
+        subvocal_seed="Check in lightly without assuming the worst.",
+    )
+
+    reg = _full_registry({})
+    ctx = ToolContext(state=state, memory=mem, registry=reg)
+
+    try:
+        # 2. Direct digest & self_inspect(section="affect") + section="all"
+        digest = build_affective_self_digest(state=state, memory=mem)
+        assert len(digest["autobiographical_beliefs"]) == 1
+        assert len(digest["recent_diary"]) == 1
+        assert digest["recent_diary"][0]["diary_date"] == "2026-12-12"
+        assert len(digest["active_open_loops"]) == 1
+        assert "affect_summary" in digest["relational_baseline"]
+
+        res_aff = await reg.execute("self_inspect", {"section": "affect"}, ctx)
+        assert res_aff.ok is True
+        aff_payload = json.loads(res_aff.output)
+        assert aff_payload["section"] == "affect"
+        assert aff_payload["affect"]["autobiographical_beliefs"] == digest["autobiographical_beliefs"]
+        assert aff_payload["affect"]["recent_diary"][0]["entry_text"].startswith("I stayed steady")
+        assert ".env" not in res_aff.output
+
+        res_all = await reg.execute("self_inspect", {"section": "all"}, ctx)
+        assert res_all.ok is True
+        assert "affect" in json.loads(res_all.output)
+
+        # Static capability manifest line budget preserved (8..12 lines)
+        manifest_lines = [ln for ln in build_static_capability_manifest(reg, {}, []).splitlines() if ln.strip()]
+        assert 8 <= len(manifest_lines) <= 12
+
+        # 3. End-to-end BrainChatRule introspection wiring + Prefix KV-Cache Invariance
+        monkeypatch.setenv("TEST_E4_INTRO_KEY", "sk-e4-intro")
+        seen_requests: list[dict[str, Any]] = []
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            seen_requests.append(body)
+            reply = {
+                "subvocal": "Checking my own recent notes before answering straight.",
+                "mood": "chill",
+                "delay_seconds": 0.4,
+                "bubble": "Pretty steady—felt good getting that async bug across the line.",
+                "follow_up_mode": "none",
+                "memory_candidate": None,
+                "actions": [],
+                "lookup": None,
+            }
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": json.dumps(reply)}}]},
+                request=req,
+            )
+
+        bus = EventBus()
+        bus.bind_loop(asyncio.get_running_loop())
+        state.attach(bus)
+        dialogue = DialogueEngine.from_file(Path(__file__).resolve().parents[1] / "data" / "dialogue_pool.json")
+        gate = InterruptionGate(bus=bus, state=state, dialogue=dialogue, config={"debounce_window_s": 0.0, "silence_floor_s": 0.0})
+        await gate.start()
+        brain = HybridBrain(
+            {"api_key_env": "TEST_E4_INTRO_KEY", "deepseek_retry_429_attempts": 0},
+            transport=httpx.MockTransport(_handler),
+        )
+        rule = BrainChatRule()
+        import logging
+        pctx = PluginContext(
+            bus=bus,
+            state=state,
+            config={},
+            global_config={},
+            stop_event=asyncio.Event(),
+            logger=logging.getLogger("test.e4.self_model"),
+            gate=gate,
+            dialogue=dialogue,
+            memory=mem,
+            brain=brain,
+            tools=reg,
+        )
+        await rule.start(pctx)
+        unsub = bus.subscribe("user.quick_reply", rule.on_event, priority=Priority.HIGH)
+        try:
+            # Turn 1: Routine non-introspective message
+            await bus.publish(
+                Event(
+                    topic="user.quick_reply",
+                    payload={"text": "Write a Python regex for dates", "provenance": "user_explicit"},
+                    source="avatar_ws",
+                    priority=Priority.HIGH,
+                )
+            )
+            await bus.drain()
+            if rule._active_task is not None:
+                await asyncio.wait_for(rule._active_task, timeout=3.0)
+
+            # Turn 2: Affective introspection meta-question
+            await bus.publish(
+                Event(
+                    topic="user.quick_reply",
+                    payload={"text": "How have you been feeling lately?", "provenance": "user_explicit"},
+                    source="avatar_ws",
+                    priority=Priority.HIGH,
+                )
+            )
+            await bus.drain()
+            if rule._active_task is not None:
+                await asyncio.wait_for(rule._active_task, timeout=3.0)
+
+            assert len(seen_requests) == 2
+            sys0 = seen_requests[0]["messages"][0]["content"]
+            sys1 = seen_requests[1]["messages"][0]["content"]
+            # Invariant 1: messages[0] SHA-256 is 100% invariant across routine and introspective turns
+            assert hashlib.sha256(sys0.encode("utf-8")).hexdigest() == hashlib.sha256(sys1.encode("utf-8")).hexdigest()
+            assert "[AFFECTIVE SELF-MODEL & CONSOLIDATED JOURNAL]" not in sys1
+
+            user_msg_routine = seen_requests[0]["messages"][-1]["content"]
+            user_msg_intro = seen_requests[1]["messages"][-1]["content"]
+            assert "[AFFECTIVE SELF-MODEL & CONSOLIDATED JOURNAL]" not in user_msg_routine
+            assert "[AFFECTIVE SELF-MODEL & CONSOLIDATED JOURNAL]" in user_msg_intro
+            assert "Late-night silence during a build usually means deep focus" in user_msg_intro
+            assert "I stayed steady while we untangled that async bug" in user_msg_intro
+        finally:
+            unsub()
+            await rule.stop()
+            await gate.stop()
+            state.detach()
+            await brain.close()
+            await bus.shutdown()
+    finally:
+        mem.close()

@@ -14,7 +14,7 @@ from core.memory import format_activity_micro_entry
 from core.offpeak import is_deepseek_offpeak, next_offpeak_utc
 from core.projects.config import ProjectsConfig
 from core.rsi.config import RSIConfig, _parse_cap_int
-from core.self_model import build_capabilities_catalog
+from core.self_model import build_affective_self_digest, build_capabilities_catalog
 from core.tools.dev_runner import load_dev_presets
 from core.tools.mcp_client import MCP_AVAILABLE, parse_mcp_servers
 from core.tools.pc_awareness import PCJail
@@ -35,6 +35,7 @@ _VALID_SELF_INSPECT_SECTIONS: tuple[str, ...] = (
     "all",
     "capabilities",
     "state",
+    "affect",
     "tools",
     "workspaces",
     "pc_awareness",
@@ -1064,6 +1065,13 @@ async def _handle_self_inspect(
             "familiarity_tier": familiarity_tier,
         }
 
+    if want_all or section == "affect":
+        payload["affect"] = await asyncio.to_thread(
+            build_affective_self_digest,
+            state=ctx.state,
+            memory=ctx.memory,
+        )
+
     if want_all or section == "tools":
         payload["tools"] = _inspect_tools_section(eff_registry, ctx.global_config)
 
@@ -1444,8 +1452,9 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
             name="self_inspect",
             description=(
                 "Inspect live runtime capabilities, installed/configured features, registered tool groups & dev check presets, "
-                "state toggles, workspaces, PC awareness roots, agy projects & runs, MCP servers, off-peak worker, "
-                "RSI, plugins, and budgets. Call this whenever asked what features/tools were added or what you can do."
+                "state toggles, consolidated affective self-model (diary, self-beliefs, open loops), workspaces, "
+                "PC awareness roots, agy projects & runs, MCP servers, off-peak worker, RSI, plugins, and budgets. "
+                "Call this whenever asked what features/tools were added, what you can do, or how you have been feeling lately."
             ),
             parameters={
                 "type": "object",

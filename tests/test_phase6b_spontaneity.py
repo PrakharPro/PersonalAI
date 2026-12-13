@@ -913,7 +913,7 @@ async def test_episodic_shutdown_generates_digest_when_active_20m_without_idle(t
         for _ in range(5):
             wall_now[0] += 250.0
             engine.record_activity()
-        store.add_memory("goals", "Ship Phase 6B cleanly", provenance="user_explicit")
+        store.add_memory("goals", "Ship Phase 6B cleanly", provenance="user_explicit", now=wall_now[0])
 
         rec = await engine.maybe_generate_daily_digest(store, brain)
         assert rec is not None

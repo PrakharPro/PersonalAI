@@ -139,6 +139,7 @@ class EpisodicRecallRule:
         self._morning_checked_date: str = ""
         self._contract_started_wall_ts: float | None = None
         self._morning_timer: asyncio.TimerHandle | None = None
+        self._self_check_timer: asyncio.TimerHandle | None = None
         self._pending_tasks: set[asyncio.Task[Any]] = set()
         self._self_check_away_seconds: float = 1800.0
         self._self_check_cooldown_seconds: float = 14400.0
@@ -171,9 +172,11 @@ class EpisodicRecallRule:
         self._last_self_check_wall_ts = 0.0
         self._self_check_lock = asyncio.Lock()
         self._cancel_morning_timer()
+        self._cancel_self_check_timer()
 
     async def stop(self) -> None:
         self._cancel_morning_timer()
+        self._cancel_self_check_timer()
         ctx = self._ctx
         engine = self._engine
 
@@ -210,6 +213,32 @@ class EpisodicRecallRule:
         if self._morning_timer is not None:
             self._morning_timer.cancel()
             self._morning_timer = None
+
+    def _cancel_self_check_timer(self) -> None:
+        if self._self_check_timer is not None:
+            self._self_check_timer.cancel()
+            self._self_check_timer = None
+
+    def _arm_boot_self_check_timer(self) -> None:
+        self._cancel_self_check_timer()
+        if self._engine is None:
+            return
+        delay_s = max(0.0, float(self._engine.config.morning_settle_seconds))
+        loop = self._loop or asyncio.get_running_loop()
+
+        def _fire() -> None:
+            self._self_check_timer = None
+            state = self._state()
+            if self._ctx is None or not self._self_check_armed:
+                return
+            if state is not None and state.fullscreen_active:
+                return
+            self._spawn_tracked(
+                self._maybe_run_unprompted_self_check(),
+                name="episodic_recall:boot_self_check",
+            )
+
+        self._self_check_timer = loop.call_later(delay_s, _fire)
 
     def _spawn_tracked(self, coro: Any, *, name: str) -> asyncio.Task[Any]:
         loop = self._loop or asyncio.get_running_loop()
@@ -526,11 +555,11 @@ class EpisodicRecallRule:
                 )
             )
 
-    async def _run_digest(self) -> None:
+    async def _run_digest(self, *, idle_seconds: float | None = None) -> Any:
         ctx = self._ctx
         engine = self._engine
         if ctx is None or engine is None or ctx.memory is None or not engine.config.enabled:
-            return
+            return None
         try:
             now_utc = engine._resolve_now_utc()
             if (
@@ -538,21 +567,44 @@ class EpisodicRecallRule:
                 and hasattr(ctx.brain, "call_deepseek_json")
                 and is_deepseek_offpeak(now_utc, holidays=engine.config.offpeak_holidays)
             ):
-                await engine.maybe_consolidate_sleep_time_diary(
+                return await engine.maybe_consolidate_sleep_time_diary(
                     ctx.memory,
                     ctx.brain,
                     state=self._state(),
                     now_utc=now_utc,
                     create_legacy_followup=True,
+                    idle_seconds=idle_seconds,
                 )
             else:
-                await engine.maybe_generate_daily_digest(
+                return await engine.maybe_generate_daily_digest(
                     ctx.memory,
                     ctx.brain,
                     state=self._state(),
                 )
         except Exception:
             logger.debug("Episodic diary/digest run failed", exc_info=True)
+            return None
+
+    async def _run_idle_tasks(self, idle_s: float) -> None:
+        ctx = self._ctx
+        engine = self._engine
+        if ctx is None or engine is None or ctx.memory is None or not engine.config.enabled:
+            return
+        digest_ran: Any = None
+        if idle_s >= engine.config.digest_idle_seconds:
+            digest_ran = await self._run_digest(idle_seconds=idle_s)
+        if digest_ran is None and idle_s >= 900.0 and hasattr(engine, "maybe_run_zeigarnik_rumination"):
+            try:
+                now_utc = engine._resolve_now_utc()
+                await engine.maybe_run_zeigarnik_rumination(
+                    ctx.memory,
+                    ctx.brain,
+                    state=self._state(),
+                    idle_seconds=idle_s,
+                    now_utc=now_utc,
+                )
+            except Exception:
+                logger.debug("Idle Zeigarnik rumination failed", exc_info=True)
 
     async def on_event(self, event: Event) -> None:
         if self._ctx is None or self._engine is None or self._ctx.memory is None:
@@ -582,10 +634,7 @@ class EpisodicRecallRule:
             self._self_check_armed = True
             self._spawn_tracked(self._arm_morning_timer_if_pending(), name="episodic_recall:boot_arm")
             if state is None or not state.fullscreen_active:
-                self._spawn_tracked(
-                    self._maybe_run_unprompted_self_check(),
-                    name="episodic_recall:boot_self_check",
-                )
+                self._arm_boot_self_check_timer()
             return
 
         if topic == "system.stopping":
@@ -597,8 +646,8 @@ class EpisodicRecallRule:
                 event.payload.get("idle_seconds", event.payload.get("threshold_seconds", 0.0)) or 0.0
             )
             self._engine.record_idle_threshold(idle_s)
-            if idle_s >= self._engine.config.digest_idle_seconds:
-                self._spawn_tracked(self._run_digest(), name="episodic_recall:idle_digest")
+            if idle_s >= 900.0 or idle_s >= self._engine.config.digest_idle_seconds:
+                self._spawn_tracked(self._run_idle_tasks(idle_s), name="episodic_recall:idle_tasks")
             return
 
         if topic == "sense.idle.resumed":

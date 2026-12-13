@@ -410,7 +410,12 @@ class AvatarWsReaction:
                 fam["v2_tier"] = fact_v2.strip()
         return fam
 
-    def _build_state_vector_payload(self, state: Any) -> dict[str, Any] | None:
+    def _build_state_vector_payload(
+        self,
+        state: Any,
+        *,
+        derived_overrides: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
         sv = getattr(state, "state_vector", None)
         if sv is None:
             return None
@@ -454,6 +459,54 @@ class AvatarWsReaction:
             )
         else:
             derived = {}
+
+        eng = getattr(state, "affect_engine", None)
+        if eng is not None:
+            posture_hint = str(self._ambient_env.get("posture_hint", "normal") or "normal")
+            grounded_locked = bool(
+                getattr(state, "snark_locked", False)
+                or getattr(state, "frustration_active", False)
+                or auto_grounded
+            )
+            if hasattr(eng, "breath_period_ms"):
+                breath_ms = max(3400, min(5600, int(eng.breath_period_ms())))
+                if grounded_locked and posture_hint == "grounded_fatigue":
+                    breath_ms = max(breath_ms, 5400)
+                derived["breath_period_ms"] = max(3400, min(5600, breath_ms))
+            if hasattr(eng, "blink_interval_ms"):
+                blink_ms = max(3500, min(9000, int(eng.blink_interval_ms())))
+                if grounded_locked and posture_hint == "grounded_tender":
+                    blink_ms = max(blink_ms, 7800)
+                derived["blink_interval_ms"] = max(3500, min(9000, blink_ms))
+            if hasattr(eng, "affect_summary"):
+                summary_txt = str(eng.affect_summary() or "").strip()
+                if summary_txt:
+                    derived["affect_summary"] = summary_txt
+
+        if isinstance(derived_overrides, Mapping):
+            if "breath_period_ms" in derived_overrides and not isinstance(derived_overrides["breath_period_ms"], bool):
+                try:
+                    derived["breath_period_ms"] = max(3400, min(5600, int(derived_overrides["breath_period_ms"])))
+                except (TypeError, ValueError):
+                    pass
+            if "blink_interval_ms" in derived_overrides and not isinstance(derived_overrides["blink_interval_ms"], bool):
+                try:
+                    derived["blink_interval_ms"] = max(3500, min(9000, int(derived_overrides["blink_interval_ms"])))
+                except (TypeError, ValueError):
+                    pass
+            if "affect_summary" in derived_overrides:
+                raw_sum = derived_overrides["affect_summary"]
+                if isinstance(raw_sum, str) and raw_sum.strip():
+                    derived["affect_summary"] = raw_sum.strip()
+                elif isinstance(raw_sum, Mapping) and raw_sum:
+                    derived["affect_summary"] = dict(raw_sum)
+            if not self._fullscreen_hidden:
+                raw_seq = derived_overrides.get("recoil_seq")
+                if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq > 0:
+                    derived["recoil_seq"] = raw_seq
+                    raw_kind = str(derived_overrides.get("recoil_kind", "flinch") or "flinch").strip().lower()
+                    derived["recoil_kind"] = "orient" if raw_kind == "orient" else "flinch"
+
         return {
             "version": 2,
             "axes": axes,
@@ -465,17 +518,31 @@ class AvatarWsReaction:
         sv_payload: Mapping[str, Any],
     ) -> tuple[tuple[tuple[str, float], ...], tuple[tuple[str, Any], ...]]:
         axes = tuple(sorted((str(k), round(float(v), 6)) for k, v in sv_payload.get("axes", {}).items()))
-        derived = tuple(sorted((str(k), v) for k, v in sv_payload.get("derived", {}).items()))
-        return (axes, derived)
+        derived_items: list[tuple[str, Any]] = []
+        for k, v in sorted(sv_payload.get("derived", {}).items()):
+            ks = str(k)
+            if ks in ("recoil_seq", "recoil_kind"):
+                continue
+            if isinstance(v, Mapping):
+                derived_items.append((ks, tuple(sorted((str(sk), sv_v) for sk, sv_v in v.items()))))
+            else:
+                derived_items.append((ks, v))
+        return (axes, tuple(derived_items))
 
-    async def _maybe_broadcast_inner_state(self, *, force: bool = False) -> None:
+    async def _maybe_broadcast_inner_state(
+        self,
+        *,
+        force: bool = False,
+        derived_overrides: Mapping[str, Any] | None = None,
+    ) -> None:
         if self._ctx is None or self._ctx.state is None:
             return
-        sv_payload = self._build_state_vector_payload(self._ctx.state)
+        sv_payload = self._build_state_vector_payload(self._ctx.state, derived_overrides=derived_overrides)
         if sv_payload is None:
             return
         key = self._inner_state_key(sv_payload)
-        if not force and key == self._last_inner_state_key:
+        has_recoil = isinstance(sv_payload.get("derived"), Mapping) and "recoil_seq" in sv_payload["derived"]
+        if not force and not has_recoil and key == self._last_inner_state_key:
             return
         self._last_inner_state_key = key
         await self._broadcast(
@@ -1408,8 +1475,11 @@ class AvatarWsReaction:
         await self._maybe_broadcast_inner_state(force=True)
 
     async def _on_state_vector_updated(self, event: Event) -> None:
-        del event
-        await self._maybe_broadcast_inner_state(force=True)
+        raw_derived = event.payload.get("derived") if isinstance(event.payload, Mapping) else None
+        overrides = raw_derived if isinstance(raw_derived, Mapping) else None
+        has_recoil = bool(overrides and "recoil_seq" in overrides)
+        force = (event.source != "sensory_choreographer") or has_recoil
+        await self._maybe_broadcast_inner_state(force=force, derived_overrides=overrides)
 
     async def _on_approval_requested(self, event: Event) -> None:
         p = event.payload

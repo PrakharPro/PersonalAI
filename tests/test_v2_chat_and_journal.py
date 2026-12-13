@@ -494,3 +494,87 @@ def test_chat_ws_worker_v2_signal_routing_into_window() -> None:
         win.close()
         app.processEvents()
         srv_thread.join(timeout=2.0)
+
+
+def test_mood_strip_tooltip_enriches_affect_summary_and_keeps_5_bars(tmp_path: Path) -> None:
+    from ui.chat_window import DedicatedChatWindow
+
+    app = _get_qapp()
+    cfg_path = tmp_path / "plugins.toml"
+    cfg_path.write_text("[app]\ndefault_pose = 'chill'\n", encoding="utf-8")
+
+    win = DedicatedChatWindow(ws_worker=None, initial_pose="chill", config_path=cfg_path)
+    try:
+        # 1. String affect_summary over sync preserves 5 E/C/W/F/R bars & enriches tooltip
+        win._on_sync_msg(
+            {
+                "type": "sync",
+                "pose": "chill",
+                "state_vector": {
+                    "axes": {
+                        "energy": 0.64,
+                        "curiosity": 0.58,
+                        "warmth": 0.71,
+                        "focus_sync": 0.45,
+                        "restlessness": 0.22,
+                    },
+                    "derived": {
+                        "band": "warm_chill",
+                        "tone_mode": "normal",
+                        "breath_period_ms": 4450,
+                        "blink_interval_ms": 6350,
+                        "affect_summary": (
+                            "Valence: +0.34 | Arousal: 42% | "
+                            "Vagal Stability: 1.32 | Relational Security: 68%"
+                        ),
+                    },
+                },
+            }
+        )
+        assert set(win._mood_axis_fills.keys()) == {
+            "energy",
+            "curiosity",
+            "warmth",
+            "focus_sync",
+            "restlessness",
+        }
+        tip1 = win._mood_strip.toolTip()
+        assert "Energy: 64%" in tip1
+        assert "Warmth: 71%" in tip1
+        assert "Valence: +0.34" in tip1
+        assert "Arousal: 42%" in tip1
+        assert "Vagal Stability: 1.32" in tip1
+        assert "Relational Security: 68%" in tip1
+
+        # 2. Dict affect_summary over set_inner_state also formats cleanly
+        win._on_inner_state_msg(
+            {
+                "type": "set_inner_state",
+                "axes": {
+                    "energy": 0.35,
+                    "curiosity": 0.40,
+                    "warmth": 0.52,
+                    "focus_sync": 0.30,
+                    "restlessness": 0.48,
+                },
+                "derived": {
+                    "band": "quiet_sleepy",
+                    "tone_mode": "normal",
+                    "affect_summary": {
+                        "valence": -0.25,
+                        "arousal": 0.61,
+                        "vagal_stability": 0.94,
+                        "relational_security": 0.62,
+                    },
+                },
+            }
+        )
+        tip2 = win._mood_strip.toolTip()
+        assert "Energy: 35%" in tip2
+        assert "Valence: -0.25" in tip2
+        assert "Arousal: 61%" in tip2
+        assert "Vagal Stability: 0.94" in tip2
+        assert "Relational Security: 62%" in tip2
+    finally:
+        win.close()
+        app.processEvents()

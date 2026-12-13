@@ -7,11 +7,13 @@ from collections.abc import Callable, Mapping
 from datetime import date, datetime, timedelta
 from typing import Any, Final
 
+from core.affect import compute_struggle, normalize_presence
 from core.bus import Event, Priority
 from core.gate import apply_jitter
 from core.loader import PluginContext, rule
 from core.state import CompanionState
 from plugins.rules.late_night import is_late_night_time
+from ui.protocol import is_valid_pose
 
 CHOREO_VALID_PROPS: Final[tuple[str, ...]] = (
     "headphones",
@@ -53,6 +55,28 @@ _LATE_NIGHT_AMBIENT: Final[dict[str, Any]] = {
     "tint_alpha": 0.12,
     "lamp_mode": "warm_amber",
 }
+_GROUNDED_FATIGUE_AMBIENT: Final[dict[str, Any]] = {
+    "tint_name": "grounded_fatigue_dim",
+    "tint_hex": "#241E1B",
+    "tint_alpha": 0.10,
+    "lamp_mode": "dim",
+}
+_GROUNDED_TENDER_AMBIENT: Final[dict[str, Any]] = {
+    "tint_name": "grounded_tender_glow",
+    "tint_hex": "#FFB86C",
+    "tint_alpha": 0.08,
+    "lamp_mode": "warm_amber",
+}
+
+_AFFECT_POSE_SOFTEN_MAP: Final[dict[str, str]] = {
+    "exasperated": "side_eye",
+    "hype": "copilot",
+}
+_AFFECT_INERTIA_THRESHOLD: Final[float] = 0.22
+_AFFECT_INERTIA_MIN_S: Final[float] = 25.0
+_AFFECT_INERTIA_MAX_S: Final[float] = 180.0
+_RECOIL_ORIENT_THRESHOLD: Final[float] = 0.55
+_RECOIL_FLINCH_THRESHOLD: Final[float] = 0.50
 
 _THINKING_CHAT_STATUSES: Final[frozenset[str]] = frozenset(
     {"thinking", "tool_calling", "streaming", "busy", "working"}
@@ -143,6 +167,9 @@ class SensoryChoreographerRule:
         self._speech_hold_s: float = 5.5
         self._touch_hold_s: float = 3.0
         self._chat_thinking_hold_s: float = 30.0
+        self._affect_inertia_min_s: float = _AFFECT_INERTIA_MIN_S
+        self._affect_inertia_max_s: float = _AFFECT_INERTIA_MAX_S
+        self._affect_inertia_time_scale: float = 1.0
 
         self._bedtime_hour: int = 1
         self._bedtime_minute: int = 0
@@ -157,6 +184,17 @@ class SensoryChoreographerRule:
         self._bubble_active: bool = False
         self._chat_thinking: bool = False
         self._touch_active: bool = False
+        self._affect_pose_hold: str | None = None
+        self._affect_pose_soften_target: str | None = None
+        self._affect_pose_remaining_s: float = 0.0
+        self._pending_affect_pose: str | None = None
+        self._pending_affect_tau_s: float = 0.0
+        self._debug_spiral_active: bool = False
+        self._recoil_seq: int = 0
+        self._recoil_orient_armed: bool = False
+        self._recoil_flinch_armed: bool = False
+        self._last_recoil_r_orient: float = 0.0
+        self._last_recoil_r_flinch: float = 0.0
 
         self._active_worker_jobs: set[Any] = set()
         self._active_rsi_runs: set[Any] = set()
@@ -202,12 +240,14 @@ class SensoryChoreographerRule:
         self._bubble_timer: asyncio.TimerHandle | None = None
         self._touch_timer: asyncio.TimerHandle | None = None
         self._chat_thinking_timer: asyncio.TimerHandle | None = None
+        self._affect_inertia_timer: asyncio.TimerHandle | None = None
 
         # Last emitted snapshots (dedup)
         self._last_ambient: dict[str, Any] | None = None
         self._last_pose: str | None = None
         self._last_props: tuple[str, ...] = ()
         self._last_activity: tuple[str, str, str] | None = None
+        self._last_inner_state_sig: tuple[Any, ...] | None = None
 
     async def start(self, ctx: PluginContext) -> None:
         self._ctx = ctx
@@ -228,6 +268,12 @@ class SensoryChoreographerRule:
         self._speech_hold_s = max(0.05, float(cfg.get("speech_hold_s", 5.5)))
         self._touch_hold_s = max(0.05, float(cfg.get("touch_hold_s", 3.0)))
         self._chat_thinking_hold_s = max(0.5, float(cfg.get("chat_thinking_hold_s", 30.0)))
+        self._affect_inertia_min_s = max(0.0, float(cfg.get("affect_inertia_min_s", _AFFECT_INERTIA_MIN_S)))
+        self._affect_inertia_max_s = max(
+            self._affect_inertia_min_s,
+            float(cfg.get("affect_inertia_max_s", _AFFECT_INERTIA_MAX_S)),
+        )
+        self._affect_inertia_time_scale = max(0.0001, min(10.0, float(cfg.get("affect_inertia_time_scale", 1.0))))
 
         self._bedtime_hour = int(cfg.get("bedtime_hour", late_cfg.get("bedtime_hour", 1)))
         self._bedtime_minute = int(cfg.get("bedtime_minute", late_cfg.get("bedtime_minute", 0)))
@@ -275,6 +321,17 @@ class SensoryChoreographerRule:
         self._bubble_active = False
         self._chat_thinking = False
         self._touch_active = False
+        self._affect_pose_hold = None
+        self._affect_pose_soften_target = None
+        self._affect_pose_remaining_s = 0.0
+        self._pending_affect_pose = None
+        self._pending_affect_tau_s = 0.0
+        self._debug_spiral_active = False
+        self._recoil_seq = 0
+        self._recoil_orient_armed = False
+        self._recoil_flinch_armed = False
+        self._last_recoil_r_orient = 0.0
+        self._last_recoil_r_flinch = 0.0
         self._active_worker_jobs.clear()
         self._active_rsi_runs.clear()
         self._active_project_runs.clear()
@@ -304,6 +361,7 @@ class SensoryChoreographerRule:
         self._last_pose = None
         self._last_props = ()
         self._last_activity = None
+        self._last_inner_state_sig = None
 
     @staticmethod
     def _cancel_timer(handle: asyncio.TimerHandle | None) -> None:
@@ -324,6 +382,7 @@ class SensoryChoreographerRule:
             "_bubble_timer",
             "_touch_timer",
             "_chat_thinking_timer",
+            "_affect_inertia_timer",
         ):
             self._cancel_timer(getattr(self, attr))
             setattr(self, attr, None)
@@ -681,11 +740,208 @@ class SensoryChoreographerRule:
         self._coffee_active = False
         self._reconcile(reason="coffee_timeout")
 
+    def compute_pose_inertia_s(self, state: CompanionState | None) -> float:
+        """Compute Tier P2.5 post-bubble pose inertia duration in [25, 180]s (0s if I_aff < 0.22)."""
+        if state is None:
+            return 0.0
+        eng = getattr(state, "affect_engine", None)
+        if eng is None:
+            return 0.0
+        val, arousal, _dom = eng.core_affect()
+        cortisol = float(eng.n[3]) if len(eng.n) > 3 else 0.20
+        _pv, _pa, p_ache = eng.phasic_net()
+        i_aff = max(abs(float(val)), float(arousal) - 0.45, cortisol - 0.35, float(p_ache))
+        if i_aff < _AFFECT_INERTIA_THRESHOLD:
+            return 0.0
+        raw_tau = 18.0 + 145.0 * i_aff
+        return max(self._affect_inertia_min_s, min(self._affect_inertia_max_s, raw_tau))
+
+    def _clear_affect_inertia(self, *, clear_pending: bool = True) -> None:
+        self._cancel_timer(self._affect_inertia_timer)
+        self._affect_inertia_timer = None
+        self._affect_pose_hold = None
+        self._affect_pose_soften_target = None
+        self._affect_pose_remaining_s = 0.0
+        if clear_pending:
+            self._pending_affect_pose = None
+            self._pending_affect_tau_s = 0.0
+
+    def _arm_affect_inertia(self, pose: str, tau_s: float) -> None:
+        self._cancel_timer(self._affect_inertia_timer)
+        self._affect_inertia_timer = None
+        eff_total = max(0.01, float(tau_s) * self._affect_inertia_time_scale)
+        self._affect_pose_hold = pose
+        soften_target = _AFFECT_POSE_SOFTEN_MAP.get(pose)
+        if soften_target is not None:
+            half = max(0.005, eff_total * 0.5)
+            self._affect_pose_soften_target = soften_target
+            self._affect_pose_remaining_s = half
+            first_delay = half
+        else:
+            self._affect_pose_soften_target = None
+            self._affect_pose_remaining_s = 0.0
+            first_delay = eff_total
+        loop = self._get_loop()
+        if loop is not None:
+            self._affect_inertia_timer = loop.call_later(first_delay, self._on_affect_inertia_tick)
+
+    def _on_affect_inertia_tick(self) -> None:
+        self._affect_inertia_timer = None
+        if self._ctx is None:
+            return
+        state = self._state()
+        if state is not None and (state.fullscreen_active or _is_grounded_locked(state)):
+            self._clear_affect_inertia(clear_pending=True)
+            self._reconcile(reason="affect_inertia_cancelled")
+            return
+        if self._affect_pose_soften_target is not None:
+            self._affect_pose_hold = self._affect_pose_soften_target
+            self._affect_pose_soften_target = None
+            rem = max(0.005, self._affect_pose_remaining_s)
+            self._affect_pose_remaining_s = 0.0
+            loop = self._get_loop()
+            if loop is not None:
+                self._affect_inertia_timer = loop.call_later(rem, self._on_affect_inertia_tick)
+            self._reconcile(reason="affect_inertia_soften")
+            return
+        self._affect_pose_hold = None
+        self._reconcile(reason="affect_inertia_expired")
+
+    def _resolve_grounded_posture_hint(self, state: CompanionState | None, eff_idle: float) -> str | None:
+        """Differentiate internal phenomenology under safety locks without weakening pose='grounded'."""
+        if state is None:
+            return None
+        eng = getattr(state, "affect_engine", None)
+        z_pres = normalize_presence(eff_idle)
+        wa = getattr(state, "work_assessment", None)
+        work_label = str(getattr(wa, "label", "") or "").strip().lower()
+        work_friction = float(getattr(wa, "friction_score", 0.0) or 0.0)
+        has_spiral = self._debug_spiral_active or state.has_fact("debug_spiral.cooldown")
+        live_struggle = compute_struggle(
+            z_pres=z_pres,
+            friction_score=work_friction,
+            debug_spiral=(work_label == "stuck" or has_spiral),
+            chat_age_s=0.0,
+        )
+        z_hat_struggle = float(eng.z_hat[8]) if (eng is not None and len(eng.z_hat) > 8) else 0.0
+        z_struggle = max(live_struggle, z_hat_struggle)
+        if z_struggle > 0.4:
+            return "grounded_solidarity"
+        l_e = float(eng.tanks[0]) if (eng is not None and len(eng.tanks) > 0) else 0.78
+        if l_e < 0.30:
+            return "grounded_fatigue"
+        oxytocin = float(eng.n[4]) if (eng is not None and len(eng.n) > 4) else 0.50
+        if oxytocin > 0.60:
+            return "grounded_tender"
+        return None
+
+    def _emit_somatic_state_update(
+        self,
+        state: CompanionState | None,
+        *,
+        fullscreen: bool,
+        grounded_locked: bool,
+        posture_hint: str,
+        eff_idle: float,
+        reason: str,
+    ) -> None:
+        """Emit vagal breath/blink kinematics, affect_summary, and T0 recoil_seq over state.vector.updated."""
+        if self._ctx is None or state is None or fullscreen:
+            return
+        eng = getattr(state, "affect_engine", None)
+        sv = getattr(state, "state_vector", None)
+        if eng is None or sv is None:
+            return
+        dt = self._now_dt_provider()
+        late_night = (1 <= dt.hour < 5) or self._late_night_effective or state.has_fact("late_night.pose_applied")
+        derived = dict(
+            sv.derived(
+                snark_locked=bool(state.snark_locked),
+                frustration_active=bool(state.frustration_active),
+                auto_grounded=bool(state.is_auto_grounded()),
+                late_night=late_night,
+            )
+        )
+        breath_ms = max(3400, min(5600, int(eng.breath_period_ms())))
+        blink_ms = max(3500, min(9000, int(eng.blink_interval_ms())))
+        if grounded_locked:
+            if posture_hint == "grounded_fatigue":
+                breath_ms = max(breath_ms, 5400)
+            elif posture_hint == "grounded_tender":
+                blink_ms = max(blink_ms, 7800)
+        derived["breath_period_ms"] = max(3400, min(5600, breath_ms))
+        derived["blink_interval_ms"] = max(3500, min(9000, blink_ms))
+        derived["affect_summary"] = eng.affect_summary()
+
+        r_orient = float(eng.r_reflex[0]) if len(eng.r_reflex) > 0 else 0.0
+        r_flinch = float(eng.r_reflex[1]) if len(eng.r_reflex) > 1 else 0.0
+        if r_orient <= _RECOIL_ORIENT_THRESHOLD:
+            self._recoil_orient_armed = False
+            self._last_recoil_r_orient = r_orient
+        if r_flinch <= _RECOIL_FLINCH_THRESHOLD:
+            self._recoil_flinch_armed = False
+            self._last_recoil_r_flinch = r_flinch
+
+        recoil_kind: str | None = None
+        if eff_idle < 20.0:
+            flinch_hit = r_flinch > _RECOIL_FLINCH_THRESHOLD and (
+                not self._recoil_flinch_armed or r_flinch > self._last_recoil_r_flinch + 0.10
+            )
+            orient_hit = r_orient > _RECOIL_ORIENT_THRESHOLD and (
+                not self._recoil_orient_armed or r_orient > self._last_recoil_r_orient + 0.10
+            )
+            if flinch_hit:
+                recoil_kind = "flinch"
+                self._recoil_flinch_armed = True
+                self._last_recoil_r_flinch = r_flinch
+                if orient_hit:
+                    self._recoil_orient_armed = True
+                    self._last_recoil_r_orient = r_orient
+            elif orient_hit:
+                recoil_kind = "orient"
+                self._recoil_orient_armed = True
+                self._last_recoil_r_orient = r_orient
+
+        if recoil_kind is not None:
+            self._recoil_seq += 1
+            derived["recoil_seq"] = self._recoil_seq
+            derived["recoil_kind"] = recoil_kind
+
+        axes = {str(k): float(v) for k, v in dict(sv.axes).items()}
+        steady_sig = (
+            tuple(sorted((k, round(v, 4)) for k, v in axes.items())),
+            tuple(sorted((str(k), v) for k, v in derived.items() if k not in ("recoil_seq", "recoil_kind"))),
+        )
+        if recoil_kind is None and steady_sig == self._last_inner_state_sig:
+            return
+        self._last_inner_state_sig = steady_sig
+        self._ctx.bus.emit_nowait(
+            Event(
+                topic="state.vector.updated",
+                payload={
+                    "axes": axes,
+                    "derived": derived,
+                    "reason": f"choreo:{reason}",
+                },
+                source="sensory_choreographer",
+                priority=Priority.LOW,
+            )
+        )
+
     def _on_bubble_timeout(self) -> None:
         self._bubble_timer = None
         if self._ctx is None:
             return
         self._bubble_active = False
+        state = self._state()
+        fullscreen = bool(state.fullscreen_active) if state is not None else False
+        grounded_locked = _is_grounded_locked(state)
+        pend_pose = self._pending_affect_pose
+        pend_tau = self._pending_affect_tau_s
+        self._pending_affect_pose = None
+        self._pending_affect_tau_s = 0.0
+        if pend_pose is not None and pend_tau > 0.0 and not fullscreen and not grounded_locked:
+            self._arm_affect_inertia(pend_pose, pend_tau)
         self._reconcile(reason="bubble_timeout")
 
     def _on_touch_timeout(self) -> None:
@@ -752,7 +1008,9 @@ class SensoryChoreographerRule:
         grounded_locked = _is_grounded_locked(state)
         tone_mode = "grounded" if grounded_locked else "normal"
 
-        # Ambient tint & lamp mode: P4 > P5 > P6 > daylight_neutral
+        eff_idle = self._effective_idle_seconds()
+
+        # Ambient tint & lamp mode: P4 > P5 > P6 > grounded nuance > daylight_neutral
         if self._high_load_effective:
             amb_base = _WARM_LOAD_AMBIENT
         elif self._low_battery_effective:
@@ -762,8 +1020,16 @@ class SensoryChoreographerRule:
         else:
             amb_base = _DAYLIGHT_AMBIENT
 
-        # Posture hint: P3 > P4 > P5 > contract > normal
-        if self._tinkering_effective:
+        # Posture hint: grounded nuance (under safety locks) or P3 > P4 > P5 > contract > normal
+        grounded_hint = self._resolve_grounded_posture_hint(state, eff_idle) if grounded_locked else None
+        if grounded_hint is not None:
+            posture_hint = grounded_hint
+            if amb_base is _DAYLIGHT_AMBIENT:
+                if grounded_hint == "grounded_fatigue":
+                    amb_base = _GROUNDED_FATIGUE_AMBIENT
+                elif grounded_hint == "grounded_tender":
+                    amb_base = _GROUNDED_TENDER_AMBIENT
+        elif self._tinkering_effective:
             posture_hint = "focused"
         elif self._high_load_effective:
             posture_hint = "curious"
@@ -775,7 +1041,6 @@ class SensoryChoreographerRule:
             posture_hint = "normal"
 
         # Cadence & tinkering: P0 hard hide forces 0/False; P7 clamps on idle >= 20s or stationary cursor
-        eff_idle = self._effective_idle_seconds()
         tinkering_active = bool(self._tinkering_effective and not fullscreen)
         if fullscreen:
             cadence_bpm = 0
@@ -827,13 +1092,15 @@ class SensoryChoreographerRule:
         if fullscreen:
             return
 
-        # Pose arbitration: P1 > P2(hold) > P3 > P4 > P5 > P6 > contract > chill
+        # Pose arbitration: P1 > P2(hold) > P2.5(affect inertia) > P3 > P4 > P5 > P6 > contract > chill
         p2_hold = self._bubble_active or self._chat_thinking or self._touch_active
         desired_pose: str | None
         if grounded_locked:
             desired_pose = "grounded"
         elif p2_hold:
             desired_pose = None
+        elif self._affect_pose_hold is not None:
+            desired_pose = self._affect_pose_hold
         elif self._tinkering_effective or self._high_load_effective:
             desired_pose = "copilot"
         elif self._low_battery_effective or self._late_night_effective:
@@ -869,6 +1136,16 @@ class SensoryChoreographerRule:
                 )
             )
 
+        # Vagal breath/blink kinematics, affect_summary, and active-desktop T0 recoil_seq
+        self._emit_somatic_state_update(
+            state,
+            fullscreen=fullscreen,
+            grounded_locked=grounded_locked,
+            posture_hint=posture_hint,
+            eff_idle=eff_idle,
+            reason=reason,
+        )
+
     # ------------------------------------------------------------------
     # EventBus Handler
     # ------------------------------------------------------------------
@@ -892,6 +1169,8 @@ class SensoryChoreographerRule:
             return
 
         if topic in ("sense.fullscreen.entered", "sense.fullscreen.exited"):
+            if topic == "sense.fullscreen.entered":
+                self._clear_affect_inertia(clear_pending=True)
             self._evaluate_late_night(dt)
             self._forward_state_vector(state)
             self._reconcile(reason=topic)
@@ -980,6 +1259,13 @@ class SensoryChoreographerRule:
         elif topic == "avatar.bubble.show":
             self._bubble_active = True
             self._cancel_timer(self._bubble_timer)
+            self._clear_affect_inertia(clear_pending=True)
+            raw_pose = p.get("pose") or p.get("mood")
+            if isinstance(raw_pose, str) and is_valid_pose(raw_pose) and raw_pose != "chill":
+                tau = self.compute_pose_inertia_s(state)
+                if tau > 0.0:
+                    self._pending_affect_pose = raw_pose
+                    self._pending_affect_tau_s = tau
             raw_dur = p.get("duration_ms")
             if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and raw_dur > 0:
                 hold_s = max(0.05, float(raw_dur) / 1000.0)
@@ -992,6 +1278,7 @@ class SensoryChoreographerRule:
             self._cancel_timer(self._bubble_timer)
             self._bubble_timer = None
             self._bubble_active = False
+            self._clear_affect_inertia(clear_pending=True)
         elif topic == "chat.status":
             st_val = str(p.get("status", "idle") or "idle").strip().lower()
             if st_val in _THINKING_CHAT_STATUSES:
@@ -1011,6 +1298,32 @@ class SensoryChoreographerRule:
             self._cancel_timer(self._chat_thinking_timer)
             self._chat_thinking_timer = None
             self._chat_thinking = False
+            raw_pose = p.get("pose") or p.get("mood")
+            fullscreen_now = bool(state.fullscreen_active) if state is not None else False
+            grounded_now = _is_grounded_locked(state)
+            if (
+                isinstance(raw_pose, str)
+                and is_valid_pose(raw_pose)
+                and raw_pose != "chill"
+                and not fullscreen_now
+                and not grounded_now
+            ):
+                tau = self.compute_pose_inertia_s(state)
+                if tau > 0.0:
+                    if self._bubble_active:
+                        self._pending_affect_pose = raw_pose
+                        self._pending_affect_tau_s = tau
+                    else:
+                        self._arm_affect_inertia(raw_pose, tau)
+                elif not self._bubble_active:
+                    self._clear_affect_inertia(clear_pending=True)
+            elif not self._bubble_active:
+                self._clear_affect_inertia(clear_pending=True)
+        elif topic in ("state.snark_lock.set", "state.frustration.set", "state.auto_grounded.set"):
+            if _is_grounded_locked(state):
+                self._clear_affect_inertia(clear_pending=True)
+        elif topic == "state.contract.cleared":
+            self._debug_spiral_active = False
         elif topic == "worker.job.started":
             jid = p.get("job_id", "default")
             self._active_worker_jobs.add(jid)
@@ -1046,13 +1359,24 @@ class SensoryChoreographerRule:
             if "run_id" not in p:
                 self._active_project_runs.clear()
             self._maybe_exit_tinkering()
-        elif topic in ("rule.self_corrected", "rule.debug_spiral"):
+        elif topic == "rule.self_corrected":
+            self._debug_spiral_active = False
+            sv_topic = topic
+            sv_payload = p
+        elif topic == "rule.debug_spiral":
+            self._debug_spiral_active = True
             sv_topic = topic
             sv_payload = p
         elif topic == "sense.work.debug_spiral":
+            self._debug_spiral_active = True
             sv_topic = "rule.debug_spiral"
             sv_payload = p
         elif topic == "state.work_assessment.changed":
+            wa_label = str(p.get("label", "") or "").strip().lower()
+            if wa_label == "stuck":
+                self._debug_spiral_active = True
+            elif wa_label == "flowing":
+                self._debug_spiral_active = False
             sv_topic = "work_assessment"
             sv_payload = p
         elif topic == "reaction.intent":

@@ -24,6 +24,7 @@ from core.bus import Event, Priority
 from core.gate import ReactionIntent
 from core.loader import PluginContext, rule
 from core.memory import DEFAULT_CHAT_TURNS_MAX_ROWS, format_activity_micro_entry, format_familiarity_context
+from core.self_model import build_affective_self_digest, format_affective_self_digest_lines
 from core.somatic import SomaticTransducer
 from core.state import CompanionState
 from core.tools.approval import DEFAULT_APPROVAL_TTL_S, PendingApproval, classify_approval_reply
@@ -224,6 +225,19 @@ _ACTIVITY_PHRASE_RE = re.compile(
     r"did you (?:change|delete|remove|forget|clear|save|add|help|restore))\b",
     flags=re.IGNORECASE,
 )
+_AFFECT_INTROSPECTION_RE = re.compile(
+    r"(?:"
+    r"\bhow\s+(?:have\s+you\s+been\s+feeling|are\s+you\s+feeling|have\s+you\s+felt|do\s+you\s+feel|"
+    r"has\s+(?:living|being|things)\s+(?:on\s+my\s+desktop\s+)?felt)\b|"
+    r"\bdid\s+i\s+(?:annoy|upset|bother|hurt|offend|ignore|frustrate|piss\s+off)\s+you\b|"
+    r"\bare\s+you\s+(?:mad|angry|upset|annoyed|hurt|okay|ok|alright|good)\s+(?:at|with)\s+me\b|"
+    r"\bwhy\s+(?:were|are)\s+you\s+(?:so\s+)?(?:quiet|clipped|short|cold|distant|terse|off|weird|tense|guarded)\b|"
+    r"\bwhat(?:'s|s|\s+has)\s+been\s+on\s+your\s+mind\b|"
+    r"\b(?:acting\s+out|faking|roleplaying)\s+(?:a\s+)?(?:mood|emotion|feeling|script|variable)\b|"
+    r"\b(?:your\s+(?:feelings|mood|headspace|journal|diary|inner\s+life|self[- ]beliefs?))\b"
+    r")",
+    flags=re.IGNORECASE,
+)
 _BASE64_DATA_URI_RE = re.compile(
     r"data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+",
     flags=re.IGNORECASE,
@@ -247,6 +261,14 @@ def is_activity_log_intent(text: str) -> bool:
     if not raw:
         return False
     return bool(_ACTIVITY_WORD_RE.search(raw) or _ACTIVITY_PHRASE_RE.search(raw))
+
+
+def is_affective_introspection_intent(text: str) -> bool:
+    """Return True when user text asks relational/introspective meta-questions about Kiri's feelings or history."""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    return bool(_AFFECT_INTROSPECTION_RE.search(raw))
 
 
 def is_project_intent(text: str) -> bool:
@@ -3495,6 +3517,7 @@ class BrainChatRule:
             trusted_user_turn = bool(allow_actions and provenance == "user_explicit" and is_user_reply)
             is_mgmt_turn = bool(allow_actions and is_memory_management_intent(clean_text))
             is_activity_turn = bool(allow_actions and is_activity_log_intent(clean_text))
+            is_introspection_turn = bool(trusted_user_turn and is_affective_introspection_intent(clean_text))
 
             # Pre-turn lazy ODE advancement & 10D interoceptive observation (§3.2 / §5.1 / §5.3)
             aff_eng = getattr(state, "affect_engine", None) if state is not None else None
@@ -3624,6 +3647,7 @@ class BrainChatRule:
             persistent_goals_prefs: tuple[str, ...] | None = None
             open_loops_lines: tuple[str, ...] = ()
             recent_diary_lines: tuple[str, ...] = ()
+            affective_self_digest: tuple[str, ...] | None = None
             if ctx.memory is not None:
                 try:
                     summary_obj = await asyncio.to_thread(ctx.memory.get_rolling_summary, 7)
@@ -3669,6 +3693,15 @@ class BrainChatRule:
                             for d in raw_diary
                             if str(d.get("entry_text", "")).strip()
                         )
+                    if is_introspection_turn:
+                        raw_digest = await asyncio.to_thread(
+                            build_affective_self_digest,
+                            state=state,
+                            memory=ctx.memory,
+                            diary_limit=5,
+                            loop_limit=5,
+                        )
+                        affective_self_digest = format_affective_self_digest_lines(raw_digest)
                     mem_limit = int(brain.config.memory_retrieval_limit)
                     if mem_limit > 0:
                         ret_kw: dict[str, Any] = {"limit": mem_limit}
@@ -3771,6 +3804,13 @@ class BrainChatRule:
                         recent_self_log = tuple(format_activity_micro_entry(r) for r in ordered_rows[:8])
                 except Exception:
                     logger.warning("On-demand memory retrieval failed", exc_info=True)
+
+            if is_introspection_turn and affective_self_digest is None:
+                try:
+                    raw_digest = build_affective_self_digest(state=state, memory=None)
+                    affective_self_digest = format_affective_self_digest_lines(raw_digest)
+                except Exception:
+                    logger.debug("Fallback affective self digest build failed", exc_info=True)
 
             if gen != self._generation or self._ctx is None:
                 return
@@ -3883,6 +3923,7 @@ class BrainChatRule:
                 autonomic_delta_unanswered=autonomic_delta_unanswered,
                 autonomic_continuity_trace=autonomic_continuity_trace,
                 affect_modulation=affect_modulation,
+                affective_self_digest=affective_self_digest,
             )
 
             effort_override: str | None = None

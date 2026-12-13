@@ -562,3 +562,114 @@ def test_click_dodge_gravity_ballistics_and_head_pat(
     finally:
         overlay._tray.hide()
         overlay.close()
+
+
+def test_overlay_somatic_recoil_seq_gated_on_active_scheduler_tier(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ui.overlay as ov
+
+    app = _get_qapp()
+    cfg_file = tmp_path / "plugins.toml"
+    cfg_file.write_text("[overlay]\n", encoding="utf-8")
+
+    fake_now = [800.0]
+    fake_idle = [0.0]
+    fake_cursor = [(20, 20)]
+    worker = ov.WsClientWorker(ws_url="ws://127.0.0.1:0")
+    monkeypatch.setattr(worker, "send", lambda _payload: True)
+
+    overlay = ov.AvatarOverlay(
+        ws_worker=worker,
+        config_path=cfg_file,
+        prefs_path=tmp_path / "prefs.json",
+        logical_size=156,
+        blink_enabled=False,
+        sfx_enabled=False,
+        idle_seconds_provider=lambda: fake_idle[0],
+        cursor_pos_provider=lambda: fake_cursor[0],
+        clock=lambda: fake_now[0],
+    )
+    try:
+        overlay.show()
+        app.processEvents()
+        assert overlay.evaluate_scheduler_tier(now=fake_now[0]) > 0
+
+        # 1. New flinch recoil_seq while active triggers subtle involuntary flinch
+        overlay._on_v2_msg(
+            {
+                "type": "set_inner_state",
+                "derived": {
+                    "breath_period_ms": 3650,
+                    "blink_interval_ms": 4800,
+                    "recoil_seq": 1,
+                    "recoil_kind": "flinch",
+                },
+            }
+        )
+        assert overlay._breath_period_ms == 3650
+        assert overlay._last_recoil_seq == 1
+        assert overlay._recoil_active is True
+        assert overlay._recoil_sx == pytest.approx(0.96)
+        assert overlay._recoil_scale_y == pytest.approx(1.04)
+        assert overlay._recoil_tilt == pytest.approx(-1.8)
+        assert overlay._recoil_dur == pytest.approx(0.14)
+
+        # Let recoil settle, then duplicate recoil_seq=1 must NOT re-trigger
+        overlay._recoil_active = False
+        overlay._on_v2_msg(
+            {
+                "type": "set_inner_state",
+                "derived": {"recoil_seq": 1, "recoil_kind": "flinch"},
+            }
+        )
+        assert overlay._recoil_active is False
+
+        # 2. New orient recoil_seq while active triggers positive perk tilt
+        overlay._on_v2_msg(
+            {
+                "type": "set_inner_state",
+                "derived": {"recoil_seq": 2, "recoil_kind": "orient"},
+            }
+        )
+        assert overlay._last_recoil_seq == 2
+        assert overlay._recoil_active is True
+        assert overlay._recoil_tilt == pytest.approx(1.8)
+
+        # 3. Stationary cursor > 4.0s (Tier 1 0-FPS idle) -> recoil_seq MUST NOT wake overlay!
+        overlay._recoil_active = False
+        fake_now[0] += 5.0
+        overlay._on_anim_tick()
+        assert overlay.evaluate_scheduler_tier(now=fake_now[0]) == 0
+        assert overlay._anim_fps == 0
+        assert overlay._anim_timer.isActive() is False
+
+        overlay._on_v2_msg(
+            {
+                "type": "set_inner_state",
+                "derived": {"recoil_seq": 3, "recoil_kind": "flinch"},
+            }
+        )
+        assert overlay._last_recoil_seq == 3
+        assert overlay._recoil_active is False
+        assert overlay._anim_fps == 0
+        assert overlay._anim_timer.isActive() is False
+
+        # 4. Desktop idle >= 20s -> recoil_seq MUST NOT wake overlay!
+        fake_idle[0] = 25.0
+        overlay._last_cursor_move_ts = fake_now[0]
+        assert overlay.evaluate_scheduler_tier(now=fake_now[0]) == 0
+        overlay._on_v2_msg(
+            {
+                "type": "set_inner_state",
+                "derived": {"recoil_seq": 4, "recoil_kind": "orient"},
+            }
+        )
+        assert overlay._last_recoil_seq == 4
+        assert overlay._recoil_active is False
+        assert overlay._anim_fps == 0
+        assert overlay._anim_timer.isActive() is False
+    finally:
+        overlay._tray.hide()
+        overlay.close()

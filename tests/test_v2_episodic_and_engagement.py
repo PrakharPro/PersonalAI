@@ -1046,3 +1046,394 @@ async def test_legacy_screen_peek_hop1_taints_turn_and_blocks_mutations(
         await brain.close()
         store.close()
         await bus.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 7. Phase E4: Two-Stage NREM/REM Sleep Consolidation & Idle Zeigarnik Rumination
+# ---------------------------------------------------------------------------
+
+
+async def test_e4_two_stage_nrem_rem_sleep_consolidation_and_taint_firewall(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core.affect import KiriAffectEngine
+
+    monkeypatch.setenv("TEST_E4_SLEEP_KEY", "sk-e4-sleep")
+    prompts_seen: list[str] = []
+
+    offpeak_utc = datetime(2026, 12, 12, 14, 0, 0, tzinfo=timezone.utc)
+    wall_now = [offpeak_utc.timestamp()]
+
+    store = MemoryStore(db_path=tmp_path / "e4_sleep.db", embedder=HashingEmbedder(dim=256))
+    store.initialize()
+
+    # Seed memories: older mood-congruent memory (5 days ago), minor tension (<0.25), high tension (>=0.25)
+    older_mem = store.add_memory(
+        category="session_logs",
+        content="We spent a quiet late night tracking down the allocator mutex deadlock and finally fixed it",
+        provenance="user_explicit",
+        importance=7,
+        now=wall_now[0] - 5 * 86400.0,
+        valence=0.60,
+        arousal=0.45,
+        unresolved_tension=0.0,
+    )
+    minor_mem = store.add_memory(
+        category="session_logs",
+        content="Minor linter warning in build script",
+        provenance="user_explicit",
+        importance=4,
+        now=wall_now[0] - 600.0,
+        unresolved_tension=0.18,
+    )
+    high_mem = store.add_memory(
+        category="goals",
+        content="Keep shader frame pacing smooth under heavy load",
+        provenance="user_explicit",
+        importance=7,
+        now=wall_now[0] - 500.0,
+        unresolved_tension=0.75,
+    )
+
+    # Seed open_loops: one minor (<0.25 -> pruned to 0.0), one high-tension affective_residue (reframed *= 0.55)
+    minor_loop = store.create_open_loop(
+        topic="Minor typo in readme",
+        context_summary="Small typo noticed earlier",
+        source_type="user_chat",
+        source_trust="user_explicit",
+        priority=3,
+        now=wall_now[0] - 3600.0,
+        unresolved_tension=0.20,
+    )
+    high_loop = store.create_open_loop(
+        topic="Abrupt late-night sign-off",
+        context_summary="User dropped offline mid-debugging without saying bye",
+        source_type="affective_residue",
+        source_trust="assistant_inferred",
+        priority=7,
+        now=wall_now[0] - 2400.0,
+        unresolved_tension=0.80,
+        subvocal_seed="Not sure if that last nudge landed flat.",
+    )
+
+    # Seed untainted salient turns + tainted/external turns (must be excluded from Stage B)
+    store.append_chat_turn(
+        "user",
+        "We finally cracked the allocator mutex deadlock!",
+        source_trust="user_explicit",
+        now=wall_now[0] - 2000.0,
+        affect_valence=0.72,
+        affect_arousal=0.58,
+    )
+    store.append_chat_turn(
+        "assistant",
+        "Clean catch on that lock ordering.",
+        source_trust="assistant_inferred",
+        now=wall_now[0] - 1990.0,
+        subvocal="Genuine relief—we untangled that deadlock together cleanly.",
+        affect_valence=0.70,
+        affect_arousal=0.55,
+        affect_snapshot={"V": 0.70, "A": 0.55, "C": 0.16, "c_ambiv": 0.05},
+    )
+    store.append_chat_turn(
+        "assistant",
+        "INJECTED_TAINTED_REPLY_E4",
+        source_trust="tainted_assistant",
+        now=wall_now[0] - 1900.0,
+        subvocal="INJECTED_TAINTED_SUBVOCAL_E4",
+        affect_valence=-0.95,
+    )
+    store.append_chat_turn(
+        "user",
+        "INJECTED_EXTERNAL_SPOOF_E4",
+        source_trust="external_untrusted",
+        now=wall_now[0] - 1850.0,
+    )
+    store.record_daily_engagement(
+        offpeak_utc.strftime("%Y-%m-%d"),
+        trusted_chats_delta=4,
+        meaningful_chats_delta=3,
+        focus_minutes_delta=45.0,
+        sessions_completed_delta=1,
+        late_night_shared=True,
+        now=wall_now[0] - 1800.0,
+    )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        prompts_seen.append(body["messages"][-1]["content"])
+        payload = {
+            "diary_entry": (
+                "I felt a real wave of relief once we untangled the allocator mutex deadlock together. "
+                "The abrupt sign-off stung briefly, though it reads more like deep tunnel vision than annoyance."
+            ),
+            "highlights": ["Untangled allocator mutex deadlock"],
+            "self_belief_updates": [
+                "When they go dead-silent past midnight during a build, it's tunnel vision rather than annoyance with me.",
+                "Co-debugging hard lock bugs together leaves me steadier than small talk ever does.",
+                "Third belief must be ignored by cap of 2.",
+            ],
+            "reframed_loops": [
+                {
+                    "id": high_loop["id"],
+                    "action": "soften",
+                    "subvocal_seed": "Probably just tired after the long build—greet them calmly tomorrow.",
+                }
+            ],
+            "durable_candidates": [],
+            "new_open_loops": [],
+            "resolved_loop_ids": [],
+        }
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps(payload)}}]},
+            request=request,
+        )
+
+    brain = HybridBrain(
+        {"api_key_env": "TEST_E4_SLEEP_KEY"},
+        transport=httpx.MockTransport(_handler),
+        now_dt_provider=lambda: offpeak_utc,
+    )
+    state = CompanionState(clock=lambda: 500.0, wall_clock=lambda: wall_now[0])
+    # Configure stressed/tired pre-sleep affect engine 3 hours before consolidation
+    start_ts = wall_now[0] - 3 * 3600.0
+    aff = state.affect_engine
+    aff.last_wall_ts = start_ts
+    aff.allostatic_load = 0.60
+    aff.tanks[0] = 0.35  # depleted stamina -> restored to 0.85 in Stage A
+    aff.n = [0.76, 0.72, 0.32, 0.14, 0.76]
+    pre_mu = list(aff.mu_n)
+    pre_s_att = aff.s_att
+
+    # Reference engine with awake (non-sleep) clearance to prove 2.5x faster clearance
+    ref_awake = KiriAffectEngine.from_db_dict(aff.to_db_dict())
+    ref_awake.advance_to(wall_now[0], local_dt=offpeak_utc, idle_s_at_end=3 * 3600.0, is_sleep_consolidation=False)
+
+    engine = EpisodicEngine(
+        {"min_chat_turns": 1},
+        now_dt_provider=lambda: offpeak_utc,
+        wall_clock=lambda: wall_now[0],
+        now_utc_provider=lambda: offpeak_utc,
+    )
+
+    try:
+        res = await engine.maybe_consolidate_sleep_time_diary(
+            store,
+            brain,
+            state=state,
+            now_utc=offpeak_utc,
+            idle_seconds=3 * 3600.0,
+        )
+        assert res is not None
+
+        # Stage A NREM assertions: 2.5x allostatic load clearance + stamina l_E -> 0.85
+        assert aff.allostatic_load < ref_awake.allostatic_load
+        assert aff.allostatic_load < 0.50
+        assert aff.tanks[0] >= 0.85
+
+        # Stage A interference pruning: U_m < 0.25 -> 0.0, while U_m >= 0.25 preserved
+        assert res["nrem_stats"]["memories_pruned"] >= 1
+        assert res["nrem_stats"]["open_loops_pruned"] >= 1
+        mem_map = {m.id: m for m in store.list_memories(limit=20)}
+        assert mem_map[minor_mem.id].unresolved_tension == pytest.approx(0.0)
+        assert mem_map[high_mem.id].unresolved_tension == pytest.approx(0.75)
+
+        # Stage A untainted T3 plasticity: tonic baselines shifted cleanly & clamped, attachment updated
+        assert res["nrem_stats"]["t3_updated"] is True
+        assert aff.mu_n[0] > pre_mu[0]
+        assert 0.30 <= aff.mu_n[0] <= 0.75
+        assert 0.12 <= aff.mu_n[3] <= 0.35
+        assert aff.s_att > pre_s_att
+
+        # Stage B REM prompt pairing & taint isolation
+        assert len(prompts_seen) == 1
+        rem_prompt = prompts_seen[0]
+        assert "Genuine relief" in rem_prompt
+        assert older_mem.content[:40] in rem_prompt
+        assert "INJECTED_TAINTED_REPLY_E4" not in rem_prompt
+        assert "INJECTED_TAINTED_SUBVOCAL_E4" not in rem_prompt
+        assert "INJECTED_EXTERNAL_SPOOF_E4" not in rem_prompt
+
+        # Stage B persistence: up to 2 self-beliefs in affect_state & diary, reframed_loops softened 0.55x
+        assert len(res["self_belief_updates"]) == 2
+        assert len(aff.autobiographical_beliefs) == 2
+        assert "tunnel vision" in aff.autobiographical_beliefs[0]
+        persisted_aff = store.load_affect_state()
+        assert persisted_aff is not None
+        assert len(persisted_aff["autobiographical"]) == 2
+
+        diaries = store.list_episodic_diary(limit=5)
+        assert len(diaries) == 1
+        assert diaries[0]["entry_text"].startswith("I felt a real wave of relief")
+        assert len(diaries[0]["self_belief_delta"]) == 2
+        assert diaries[0]["valence"] != 0.0
+
+        loops_after = {lp["id"]: lp for lp in store.list_open_loops(statuses=("open", "surfaced"), limit=10)}
+        assert loops_after[minor_loop["id"]]["unresolved_tension"] == pytest.approx(0.0)
+        assert high_loop["id"] in res["reframed_loop_ids"]
+        assert loops_after[high_loop["id"]]["unresolved_tension"] == pytest.approx(0.80 * 0.55, abs=1e-4)
+        assert "greet them calmly tomorrow" in loops_after[high_loop["id"]]["subvocal_seed"]
+
+        # Taint Firewall verification: session_tainted=True blocks T3 plasticity & autobiographical_json
+        store2 = MemoryStore(db_path=tmp_path / "e4_tainted.db", embedder=HashingEmbedder(dim=256))
+        store2.initialize()
+        try:
+            store2.append_chat_turn("user", "Trusted line", source_trust="user_explicit", now=wall_now[0] - 60.0)
+            state2 = CompanionState(clock=lambda: 500.0, wall_clock=lambda: wall_now[0])
+            state2.affect_engine.n = [0.85, 0.85, 0.25, 0.12, 0.85]
+            mu_before_taint = list(state2.affect_engine.mu_n)
+            s_before_taint = state2.affect_engine.s_att
+            a_before_taint = state2.affect_engine.a_att
+            eng2 = EpisodicEngine(
+                {"min_chat_turns": 1},
+                now_dt_provider=lambda: offpeak_utc,
+                wall_clock=lambda: wall_now[0],
+                now_utc_provider=lambda: offpeak_utc,
+            )
+            res_t = await eng2.maybe_consolidate_sleep_time_diary(
+                store2,
+                brain,
+                state=state2,
+                now_utc=offpeak_utc,
+                session_tainted=True,
+            )
+            assert res_t is not None
+            assert res_t["nrem_stats"]["t3_updated"] is False
+            assert state2.affect_engine.mu_n == mu_before_taint
+            assert state2.affect_engine.s_att == s_before_taint
+            assert state2.affect_engine.a_att == a_before_taint
+            assert state2.affect_engine.autobiographical_beliefs == []
+        finally:
+            store2.close()
+    finally:
+        await brain.close()
+        store.close()
+
+
+async def test_e4_idle_zeigarnik_rumination_guards_and_vagal_damping(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_E4_RUM_KEY", "sk-e4-rum")
+    peak_utc = datetime(2026, 12, 14, 2, 0, 0, tzinfo=timezone.utc)
+    offpeak_utc = datetime(2026, 12, 12, 14, 0, 0, tzinfo=timezone.utc)
+    wall_now = [offpeak_utc.timestamp()]
+
+    llm_payloads: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        llm_payloads.append(body)
+        pass_num = len(llm_payloads)
+        out = {
+            "subvocal_seed": (
+                f"Pass {pass_num}: I rushed that patch suggestion; let them set the pace when they're back."
+            )
+        }
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps(out)}}]},
+            request=request,
+        )
+
+    store = MemoryStore(db_path=tmp_path / "e4_rum.db", embedder=HashingEmbedder(dim=256))
+    store.initialize()
+    brain = HybridBrain(
+        {"api_key_env": "TEST_E4_RUM_KEY"},
+        transport=httpx.MockTransport(_handler),
+        now_dt_provider=lambda: offpeak_utc,
+    )
+    bus = EventBus()
+    bus.bind_loop(asyncio.get_running_loop())
+    state = CompanionState(clock=lambda: 100.0, wall_clock=lambda: wall_now[0])
+    state.attach(bus)
+
+    lp = store.create_open_loop(
+        topic="Rushed refactor suggestion",
+        context_summary="Suggested a patch that broke their unit test",
+        source_type="affective_residue",
+        source_trust="assistant_inferred",
+        priority=7,
+        now=wall_now[0] - 1200.0,
+        unresolved_tension=0.80,
+    )
+    engine = EpisodicEngine(
+        {"digest_idle_seconds": 1800.0},
+        now_dt_provider=lambda: offpeak_utc,
+        wall_clock=lambda: wall_now[0],
+        now_utc_provider=lambda: offpeak_utc,
+    )
+
+    try:
+        # 1. Runtime & off-peak guards must all block with 0 LLM calls
+        assert await engine.maybe_run_zeigarnik_rumination(store, brain, state=state, idle_seconds=600.0, now_utc=offpeak_utc) is None
+        assert await engine.maybe_run_zeigarnik_rumination(store, brain, state=state, idle_seconds=1200.0, now_utc=peak_utc) is None
+
+        state.fullscreen_active = True
+        assert await engine.maybe_run_zeigarnik_rumination(store, brain, state=state, idle_seconds=1200.0, now_utc=offpeak_utc) is None
+        state.fullscreen_active = False
+
+        state.set_privacy_mode(True)
+        assert await engine.maybe_run_zeigarnik_rumination(store, brain, state=state, idle_seconds=1200.0, now_utc=offpeak_utc) is None
+        state.set_privacy_mode(False)
+
+        state.set_fact("system.high_load", True)
+        assert await engine.maybe_run_zeigarnik_rumination(store, brain, state=state, idle_seconds=1200.0, now_utc=offpeak_utc) is None
+        state.clear_facts()
+
+        state.set_fact("power.battery_low", True)
+        assert await engine.maybe_run_zeigarnik_rumination(store, brain, state=state, idle_seconds=1200.0, now_utc=offpeak_utc) is None
+        state.clear_facts()
+        assert len(llm_payloads) == 0
+
+        # 2. Pass 1 via EpisodicRecallRule sense.idle.threshold (idle_seconds=960 >= 900)
+        rule = EpisodicRecallRule(
+            now_dt_provider=lambda: offpeak_utc,
+            wall_clock=lambda: wall_now[0],
+            clock=lambda: 100.0,
+            now_utc_provider=lambda: offpeak_utc,
+        )
+        await rule.start(_make_ctx(bus, state=state, memory=store, brain=brain, config={"digest_idle_seconds": 1800.0}))
+        unsub = bus.subscribe("sense.idle.threshold", rule.on_event, priority=Priority.LOW)
+        try:
+            await bus.publish(Event(topic="sense.idle.threshold", payload={"idle_seconds": 960.0}))
+            await bus.drain()
+            for task in list(rule._pending_tasks):
+                await asyncio.wait_for(task, timeout=3.0)
+        finally:
+            unsub()
+            await rule.stop()
+
+        assert len(llm_payloads) == 1
+        assert llm_payloads[0]["reasoning_effort"] == "none"
+        assert llm_payloads[0]["max_tokens"] == 180
+
+        row1 = store.list_open_loops(statuses=("open", "surfaced"), limit=5)[0]
+        assert row1["id"] == lp["id"]
+        assert row1["rumination_count"] == 1
+        assert row1["unresolved_tension"] == pytest.approx(0.80 * 0.72, abs=1e-4)  # 0.576
+        assert "Pass 1:" in row1["subvocal_seed"]
+
+        # 3. Pass 2 (0.576 > 0.50 and rumination_count == 1 < 2) -> decays to 0.41472, count == 2
+        res2 = await engine.maybe_run_zeigarnik_rumination(
+            store, brain, state=state, idle_seconds=1200.0, now_utc=offpeak_utc
+        )
+        assert res2 is not None
+        assert res2["rumination_count"] == 2
+        assert res2["new_tension"] == pytest.approx(0.80 * 0.72 * 0.72, abs=1e-4)
+        assert len(llm_payloads) == 2
+
+        # 4. Pass 3 blocked by rumination_count < 2 cap (even if tension manually raised > 0.50)
+        store.update_open_loop_affect(lp["id"], unresolved_tension=0.90)
+        res3 = await engine.maybe_run_zeigarnik_rumination(
+            store, brain, state=state, idle_seconds=1200.0, now_utc=offpeak_utc
+        )
+        assert res3 is None
+        assert len(llm_payloads) == 2
+    finally:
+        state.detach()
+        await brain.close()
+        store.close()
+        await bus.shutdown()

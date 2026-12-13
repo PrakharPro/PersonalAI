@@ -1265,6 +1265,73 @@ class KiriAffectEngine:
                 self.autobiographical_beliefs = self.autobiographical_beliefs[-MAX_AUTOBIOGRAPHICAL_BELIEFS:]
         return True
 
+    def apply_nrem_downscaling(
+        self,
+        *,
+        now_wall: float,
+        local_dt: datetime | None = None,
+        idle_s: float = 1800.0,
+        target_stamina: float = 0.85,
+    ) -> dict[str, float]:
+        """Stage A deterministic NREM sleep downscaling: 2.5x allostatic clearance & stamina recovery (§7.1)."""
+        pre_allo = float(self.allostatic_load)
+        pre_l_e = float(self.tanks[0])
+        eff_idle = max(0.0, _clamp(idle_s, 0.0, 1e8, default=1800.0))
+        prev_ts = float(self.last_wall_ts)
+        now_f = float(now_wall) if (not isinstance(now_wall, bool) and math.isfinite(float(now_wall))) else prev_ts
+        elapsed_s = max(0.0, now_f - prev_ts)
+
+        if elapsed_s > 0.0:
+            self.advance_to(
+                now_f,
+                local_dt=local_dt,
+                idle_s_at_end=max(eff_idle, elapsed_s),
+                is_sleep_consolidation=True,
+            )
+
+        # Ensure at least one 30-min equivalent NREM 2.5x clearance pass even if last_wall_ts was freshly synced
+        min_nrem_s = max(eff_idle, 1800.0)
+        rem_nrem_s = max(0.0, min_nrem_s - elapsed_s)
+        if rem_nrem_s > 0.0:
+            decay = math.exp(-min(700.0, _R_L_DN_SLEEP * rem_nrem_s))
+            self.allostatic_load = _clamp(self.allostatic_load * decay, 0.0, 1.0)
+
+        # Restore cognitive stamina toward target_stamina (0.85) without reducing higher rested stamina
+        tgt_e = _clamp(target_stamina, 0.0, 1.0, default=0.85)
+        if self.tanks[0] < tgt_e:
+            self.tanks[0] = tgt_e
+
+        return {
+            "pre_allostatic_load": pre_allo,
+            "post_allostatic_load": float(self.allostatic_load),
+            "pre_stamina": pre_l_e,
+            "post_stamina": float(self.tanks[0]),
+            "elapsed_s": elapsed_s,
+        }
+
+    def apply_epistemic_discovery_reward(
+        self,
+        *,
+        provenance: str = "assistant_inferred",
+        session_tainted: bool = False,
+    ) -> tuple[float, float]:
+        """Feed back epistemic satisfaction on >= 7/10 curiosity discovery (§7.2).
+
+        Applies Delta l_K = +0.28 * (1 - l_K), +0.10 phasic Dopamine impulse, and gentle +0.10 T1 valence lift.
+        Strictly blocked for external_untrusted or session_tainted calls.
+        """
+        prov = str(provenance or "assistant_inferred").strip().lower()
+        if session_tainted or prov == "external_untrusted":
+            return 0.0, 0.0
+        lk_prev = float(self.tanks[4])
+        delta_lk = 0.28 * (1.0 - lk_prev)
+        self.tanks[4] = _clamp(lk_prev + delta_lk, 0.0, 1.0)
+        d_prev = float(self.n[1])
+        self.n[1] = _clamp(d_prev + 0.10, 0.0, 1.0)
+        delta_d = float(self.n[1]) - d_prev
+        self.p_a[0] = _clamp(self.p_a[0] + 0.10, -1.0, 1.0)
+        return float(self.tanks[4]) - lk_prev, delta_d
+
     def apply_as_if_memory_impulse(
         self,
         *,
@@ -1432,6 +1499,15 @@ class KiriAffectEngine:
         _m_res, m_sel, m_sec = self.cognitive_modulators()
         _p_pos, _p_neg, c_ambiv = self.bivariate_pulls()
         return max(3500, min(9000, round(6200 + 2200 * m_sel - 2400 * m_sec - 900 * c_ambiv)))
+
+    def affect_summary(self) -> str:
+        """User-facing transparency summary for MoodStrip tooltip (§6.2, zero banned labels)."""
+        val, arousal, _dom = self.core_affect()
+        b_vagal = self.vagal_brake()
+        return (
+            f"Valence: {val:+.2f} | Arousal: {int(round(arousal * 100))}% | "
+            f"Vagal Stability: {b_vagal:.2f} | Relational Security: {int(round(self.s_att * 100))}%"
+        )
 
     def project_to_5axes(self, *, active_contract: bool = False) -> dict[str, float]:
         """Backward-compatible projection onto legacy KiriStateVector 5 axes (§3.5 eq. 4)."""

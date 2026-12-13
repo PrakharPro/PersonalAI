@@ -219,6 +219,9 @@ max_tool_steps = -1
 max_tool_calls_per_job = -1
 outage_backoff_s = 300.0
 offpeak_holidays = []
+curiosity_enabled = true
+max_curiosity_wonderings_per_day = 1
+max_curiosity_tokens_per_day = 4000
 
 [rsi]
 # Daily caps: -1 = unlimited, 0 = hard block, >0 = finite daily cap; cooldown_minutes = 0 disables cooldown.

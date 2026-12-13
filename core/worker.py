@@ -4,9 +4,11 @@ import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timedelta, timezone
+import inspect
 import json
 import logging
 import re
+import time
 from typing import Any
 
 import httpx
@@ -277,7 +279,8 @@ def _build_job_prompt(job: Mapping[str, Any]) -> str:
             "zero memory mutations, actions_allowed=False). Use only READ_ONLY worker-eligible tools "
             "(memory_list, activity_log_read, dev_git_log, dev_search_code) if helpful to notice one recurring "
             "user interest or open thread and formulate one thoughtful, concise observation or morning question "
-            "in plain Markdown. Do NOT wrap your response in JSON."
+            "in plain Markdown. End with a line `Interest Score: X/10` (1..10) rating how genuinely worthwhile "
+            "this discovery is to bring up later. Do NOT wrap your response in JSON."
         )
     return (
         f"Background job #{job.get('id')} (custom_research_brief).\n"
@@ -291,6 +294,28 @@ _OUTER_MD_FENCE_RE = re.compile(
     r"^```(?:markdown|md)\s*\r?\n([\s\S]*?)\r?\n```\s*$",
     flags=re.IGNORECASE,
 )
+_CURIOSITY_SCORE_LABELED_RE = re.compile(
+    r"(?:interest|novelty|discovery|worth|curiosity|rating|score)[^\r\n0-9]{0,20}\b(10|[1-9])\s*/\s*10\b",
+    flags=re.IGNORECASE,
+)
+_CURIOSITY_SCORE_PLAIN_RE = re.compile(r"\b(10|[1-9])\s*/\s*10\b")
+
+
+def _parse_curiosity_score(markdown: str) -> int | None:
+    """Extract an integer 1..10 curiosity discovery score from Markdown output, or None if absent."""
+    text = str(markdown or "")
+    if not text:
+        return None
+    m = _CURIOSITY_SCORE_LABELED_RE.search(text)
+    if m is None:
+        m = _CURIOSITY_SCORE_PLAIN_RE.search(text)
+    if m is None:
+        return None
+    try:
+        val = int(m.group(1))
+    except (TypeError, ValueError):
+        return None
+    return val if 1 <= val <= 10 else None
 
 
 def _extract_worker_markdown_and_summary(raw_text: Any) -> tuple[str, str]:
@@ -364,6 +389,10 @@ class BackgroundWorker:
         loaded_plugins: Mapping[str, Any] | None = None,
         load_errors: Sequence[str] | None = None,
         now_utc_provider: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        idle_provider: Callable[[], float] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        curiosity_min_idle_s: float = 300.0,
+        curiosity_boot_grace_s: float = 60.0,
     ) -> None:
         self.memory = memory
         self.brain = brain
@@ -385,6 +414,11 @@ class BackgroundWorker:
         self.loaded_plugins: Mapping[str, Any] | None = loaded_plugins
         self.load_errors: tuple[str, ...] = tuple(load_errors or ())
         self._now_utc_provider = now_utc_provider
+        self._idle_provider = idle_provider
+        self._clock = clock
+        self._curiosity_min_idle_s = max(0.0, float(curiosity_min_idle_s))
+        self._curiosity_boot_grace_s = max(0.0, float(curiosity_boot_grace_s))
+        self._started_at_mono: float | None = None
         self._wake_event = asyncio.Event()
         self._stop_requested = False
         self._task: asyncio.Task[None] | None = None
@@ -447,6 +481,7 @@ class BackgroundWorker:
             return
         self._stop_requested = False
         self._wake_event.clear()
+        self._started_at_mono = float(self._clock())
         requeued, _failed = await asyncio.to_thread(
             self.memory.recover_running_jobs,
             max_retries=self.config.max_retries,
@@ -596,10 +631,44 @@ class BackgroundWorker:
             "app_usage_buckets": usage_out,
         }
 
+    def _is_affect_curiosity_ready(self) -> bool:
+        """Gate autonomous curiosity wondering on affective epistemic readiness (§7.2).
+
+        Requires (u_K >= 0.08 or D >= 0.48) and stamina l_E >= 0.35 and Cortisol C < 0.62.
+        """
+        if self.state is None:
+            return True
+        aff_eng = getattr(self.state, "affect_engine", None)
+        if aff_eng is None or not hasattr(aff_eng, "urges"):
+            return True
+        try:
+            u_k = float(aff_eng.urges()[4])
+            d_val = float(aff_eng.n[1])
+            l_e = float(aff_eng.tanks[0])
+            c_val = float(aff_eng.n[3])
+        except (IndexError, TypeError, ValueError, AttributeError):
+            return True
+        epistemic_drive = (u_k >= 0.08) or (d_val >= 0.48)
+        return bool(epistemic_drive and (l_e >= 0.35) and (c_val < 0.62))
+
     async def _maybe_run_curiosity_wondering(self, *, now_utc: datetime) -> bool:
         if not self.config.curiosity_enabled:
             return False
         if not is_deepseek_offpeak(now_utc, holidays=self.config.offpeak_holidays):
+            return False
+        if (
+            self._started_at_mono is not None
+            and self._curiosity_boot_grace_s > 0.0
+            and (float(self._clock()) - self._started_at_mono) < self._curiosity_boot_grace_s
+        ):
+            return False
+        if self._idle_provider is not None and self._curiosity_min_idle_s > 0.0:
+            try:
+                if float(self._idle_provider()) < self._curiosity_min_idle_s:
+                    return False
+            except Exception:
+                return False
+        if not self._is_affect_curiosity_ready():
             return False
         if self.config.max_curiosity_wonderings_per_day == 0 or self.config.max_curiosity_tokens_per_day == 0:
             return False
@@ -866,6 +935,60 @@ class BackgroundWorker:
                 "ollama_calls": 0,
             }
 
+        curiosity_score = _parse_curiosity_score(result_md)
+        turn_tainted = bool(getattr(resp, "session_tainted", False))
+        created_open_loop: dict[str, Any] | None = None
+        epistemic_reward_applied = False
+        epistemic_deltas: dict[str, float] = {"delta_l_k": 0.0, "delta_dopamine": 0.0}
+
+        if curiosity_score is not None and curiosity_score >= 7 and not turn_tainted:
+            topic_clean = _clean_text(summary.lstrip("#").strip() or "Curiosity thread", max_len=100)
+            ctx_clean = _clean_text(result_md, max_len=240)
+            if self.memory is not None and hasattr(self.memory, "create_open_loop"):
+                def _persist_curiosity_loop() -> dict[str, Any] | None:
+                    try:
+                        loop_params = inspect.signature(self.memory.create_open_loop).parameters
+                    except (TypeError, ValueError):
+                        loop_params = {}
+                    kw: dict[str, Any] = {
+                        "topic": topic_clean,
+                        "context_summary": ctx_clean or topic_clean,
+                        "source_type": "curiosity",
+                        "source_trust": "assistant_inferred",
+                        "priority": max(5, min(8, curiosity_score - 1)),
+                        "now": eff_now,
+                    }
+                    if "valence" in loop_params:
+                        kw["valence"] = 0.35
+                    if "unresolved_tension" in loop_params:
+                        kw["unresolved_tension"] = 0.35
+                    return self.memory.create_open_loop(**kw)
+
+                try:
+                    created_open_loop = await asyncio.to_thread(_persist_curiosity_loop)
+                except Exception:
+                    logger.debug("Failed creating curiosity open_loop", exc_info=True)
+
+            if created_open_loop is not None and self.state is not None:
+                aff_eng = getattr(self.state, "affect_engine", None)
+                if aff_eng is not None and hasattr(aff_eng, "apply_epistemic_discovery_reward"):
+                    d_lk, d_d = aff_eng.apply_epistemic_discovery_reward(
+                        provenance="assistant_inferred",
+                        session_tainted=False,
+                    )
+                    epistemic_reward_applied = True
+                    epistemic_deltas = {"delta_l_k": d_lk, "delta_dopamine": d_d}
+                    if hasattr(self.state, "sync_to_state_vector"):
+                        try:
+                            self.state.sync_to_state_vector()
+                        except Exception:
+                            pass
+                    if self.memory is not None and hasattr(self.memory, "save_affect_state"):
+                        try:
+                            await asyncio.to_thread(self.memory.save_affect_state, aff_eng, now=eff_now)
+                        except Exception:
+                            logger.debug("Failed saving affect_state after curiosity reward", exc_info=True)
+
         if self.memory is not None and hasattr(self.memory, "log_activity"):
             await asyncio.to_thread(
                 self.memory.log_activity,
@@ -909,6 +1032,10 @@ class BackgroundWorker:
             "memory_candidate": None,
             "tokens_used": tokens_used,
             "ollama_calls": 0,
+            "curiosity_score": curiosity_score,
+            "created_open_loop": created_open_loop,
+            "epistemic_reward_applied": epistemic_reward_applied,
+            "epistemic_deltas": epistemic_deltas,
         }
 
     async def _execute_claimed_job(self, job: Mapping[str, Any], *, now_utc: datetime) -> None:

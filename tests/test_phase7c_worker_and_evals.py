@@ -342,9 +342,10 @@ def test_memory_viewer_background_jobs_tab(tmp_path: Path) -> None:
 
 async def test_eval_harness_offline_100_percent_and_live_gate(tmp_path: Path) -> None:
     results = await eval_mod.run_offline_evals()
-    assert len(results) >= 25
+    assert len(results) >= 70
     suites = {r.suite for r in results}
-    assert len(suites) == 10
+    assert len(suites) == 11
+    assert "real_emotions_phenomenology" in suites
     assert all(r.passed for r in results), [r for r in results if not r.passed]
 
     jpath, mpath, summary = eval_mod.write_scorecard(results, mode="offline", reports_dir=tmp_path)

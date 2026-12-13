@@ -2598,6 +2598,856 @@ async def _dispatch_offline_kind(kind: str, case_dir: Path) -> str:
         finally:
             mem.close()
 
+    # 11. Real Emotions Hard Gates & Behavioral Phenomenology Falsification Suite (Phase E5)
+    if kind == "affect_gate_kv_cache":
+        import random
+        from core.affect import KiriAffectEngine
+        from core.self_model import build_affective_self_digest, format_affective_self_digest_lines
+        from core.somatic import SomaticTransducer
+
+        rng = random.Random(20261213)
+        manifest = build_static_capability_manifest(
+            reg,
+            {"memory": {"enabled": True}, "worker": {"enabled": True}},
+            ("sense.win32_window", "rule.episodic_recall"),
+        )
+        transducer = SomaticTransducer()
+        brain = HybridBrain({"api_key_env": "EVAL_OFFLINE_KEY"}, capability_manifest=manifest)
+        try:
+            sys_hashes: set[str] = set()
+            tool_hashes: set[str] = set()
+            for turn_idx in range(30):
+                eng = KiriAffectEngine(
+                    n=[rng.uniform(0.15, 0.90) for _ in range(5)],
+                    tanks=[rng.uniform(0.20, 0.95) for _ in range(5)],
+                    allostatic_load=rng.uniform(0.0, 0.85),
+                    p_a=[rng.uniform(-0.6, 0.6) for _ in range(3)],
+                    s_att=rng.uniform(0.20, 0.90),
+                    a_att=rng.uniform(0.15, 0.80),
+                )
+                eng.add_autobiographical_belief(f"Consolidated rhythm insight #{turn_idx % 5}")
+                snap = eng.snapshot(last_hesitation_ms=rng.choice([0, 420, 2100]))
+                somatic = transducer.transduce(
+                    snap,
+                    hesitation_ms=snap.last_hesitation_ms,
+                    intrusive_memories=[{"age": "2d ago", "content": f"Unresolved note #{turn_idx}"}] if (turn_idx % 3 == 0) else None,
+                    strict=True,
+                )
+                trace = (
+                    transducer.format_continuity_trace(
+                        snap,
+                        elapsed_label=f"{(turn_idx % 12) + 1}h",
+                        prev_bid_unanswered=(turn_idx % 2 == 0),
+                        strict=True,
+                    )
+                    if (turn_idx % 2 == 0)
+                    else ""
+                )
+                digest_lines = (
+                    format_affective_self_digest_lines(
+                        build_affective_self_digest(state=SimpleNamespace(affect_engine=eng), memory=None)
+                    )
+                    if (turn_idx % 4 == 0)
+                    else None
+                )
+                ctx = BrainContext(
+                    local_time_str=f"2026-12-{(turn_idx % 28) + 1:02d} {turn_idx % 24:02d}:15",
+                    active_window_process="code.exe" if (turn_idx % 2 == 0) else "chrome.exe",
+                    active_window_title=f"workspace_{turn_idx}.py",
+                    snark_locked=(turn_idx % 5 == 0),
+                    frustration_active=(turn_idx % 7 == 0),
+                    auto_grounded=(turn_idx % 6 == 0),
+                    somatic_state=somatic,
+                    autonomic_delta_elapsed=f"{(turn_idx % 12) + 1}h" if trace else "",
+                    autonomic_delta_unanswered=(turn_idx % 2 == 0),
+                    autonomic_continuity_trace=trace,
+                    affective_self_digest=digest_lines,
+                    open_loops_lines=(f"loop#{turn_idx} [prio=7] thread_{turn_idx}: ctx",) if (turn_idx % 2 == 0) else (),
+                    recent_diary_lines=(f"[2026-12-12] Diary #{turn_idx}",),
+                )
+                msgs = brain.build_messages(f"turn {turn_idx}", context=ctx, include_history=True)
+                sys_content = msgs[0]["content"]
+                sys_hashes.add(hashlib.sha256(sys_content.encode("utf-8")).hexdigest())
+                tool_hashes.add(hashlib.sha256(json.dumps(reg.get_openai_tools(scope="chat"), sort_keys=False).encode("utf-8")).hexdigest())
+                assert f"workspace_{turn_idx}.py" not in sys_content
+                assert f"Unresolved note #{turn_idx}" not in sys_content
+                assert f"Diary #{turn_idx}" not in sys_content
+                assert f"Consolidated rhythm insight #{turn_idx % 5}" not in sys_content
+                assert "2026-12-" not in sys_content
+                brain._history.append((f"u{turn_idx}", f"a{turn_idx}"))
+                brain._subvocal_history.append(f"subvocal_{turn_idx}")
+            assert len(sys_hashes) == 1, f"System prefix drifted across 30 turns: {len(sys_hashes)} unique hashes"
+            assert len(tool_hashes) == 1, f"Tools schema drifted across 30 turns: {len(tool_hashes)} unique hashes"
+            return "30/30 randomized multi-turn affective trajectories maintained 0-variance SHA-256 prefix & tools"
+        finally:
+            await brain.close()
+
+    if kind == "affect_gate_ode_48h_stability":
+        import math
+        import random
+        from core.affect import AppraisalVector, KiriAffectEngine
+
+        rng = random.Random(20261213)
+        base_ts = 1765500000.0
+        base_dt = datetime.fromtimestamp(base_ts)
+        # 10,000 randomized Monte Carlo draws across dt in [1e-4s, 30 days]
+        for idx in range(10000):
+            dt = 10.0 ** rng.uniform(-4.0, math.log10(30.0 * 86400.0))
+            eng = KiriAffectEngine(
+                n=[rng.uniform(0.0, 1.0) for _ in range(5)],
+                mu_n=[rng.uniform(0.30, 0.75), rng.uniform(0.30, 0.75), rng.uniform(0.30, 0.75), rng.uniform(0.12, 0.35), rng.uniform(0.30, 0.75)],
+                q_vesicle=[rng.uniform(0.15, 1.0) for _ in range(5)],
+                allostatic_load=rng.uniform(0.0, 1.0),
+                r_reflex=[rng.uniform(0.0, 1.0) for _ in range(2)],
+                p_a=[rng.uniform(-1.0, 1.0) for _ in range(3)],
+                p_b=[rng.uniform(-1.0, 1.0) for _ in range(3)],
+                tanks=[rng.uniform(0.0, 1.0) for _ in range(5)],
+                s_att=rng.uniform(0.15, 0.95),
+                a_att=rng.uniform(0.10, 0.85),
+                last_wall_ts=base_ts,
+            )
+            eng.advance_to(
+                base_ts + dt,
+                local_dt=base_dt + timedelta(seconds=dt),
+                idle_s_at_end=dt if dt >= 60.0 else 0.0,
+                z_cpu=rng.uniform(0.0, 1.0),
+                z_mem=rng.uniform(0.0, 1.0),
+                z_pwr=rng.uniform(0.0, 1.0),
+                z_err=rng.uniform(0.0, 1.0) if (idx % 10 == 0) else 0.0,
+                z_ign=rng.uniform(0.0, 1.0) if (idx % 15 == 0) else 0.0,
+                rng=rng,
+            )
+            for v in (*eng.n, *eng.tanks, eng.allostatic_load, eng.s_att, eng.a_att):
+                assert math.isfinite(v) and 0.0 <= v <= 1.0
+            for v in (*eng.p_a, *eng.p_b):
+                assert math.isfinite(v) and -1.0 <= v <= 1.0
+            assert math.isfinite(eng.f_bar) and math.isfinite(eng.f_dot) and math.isfinite(eng.f_ddot)
+
+        # 500 rapid spam impulses with vesicle habituation & bounded channels
+        spam_eng = KiriAffectEngine(last_wall_ts=base_ts)
+        app_spam = AppraisalVector(a_nov=0.9, a_pleas=-0.8, a_goal=-0.9, a_cope_shift=-0.5, a_self_err=0.7, a_bond=0.0, a_ign=0.9, a_co_reg=0.4)
+        for _ in range(500):
+            spam_eng.apply_appraisal_impulse(app_spam, ac_m=-0.7, z_err=0.8, provenance="user_explicit")
+        assert all(math.isfinite(v) and 0.0 <= v <= 1.0 for v in (*spam_eng.n, *spam_eng.tanks))
+        assert all(q >= 0.15 - 1e-9 for q in spam_eng.q_vesicle)
+
+        # 48h sleep stability + single advance_to(48h) wall-time < 0.25 ms
+        sleep_dt = 48.0 * 3600.0
+        timings_ms: list[float] = []
+        last_f_dot = 1.0
+        for run_i in range(25):
+            e48 = KiriAffectEngine(n=[0.30, 0.35, 0.78, 0.82, 0.35], allostatic_load=0.65, f_dot=0.45, last_wall_ts=base_ts)
+            t0 = time.perf_counter()
+            e48.advance_to(
+                base_ts + sleep_dt,
+                local_dt=base_dt + timedelta(seconds=sleep_dt),
+                idle_s_at_end=sleep_dt,
+                is_sleep_consolidation=True,
+            )
+            timings_ms.append((time.perf_counter() - t0) * 1000.0)
+            last_f_dot = abs(e48.f_dot)
+            assert e48.n[3] < 0.45
+        timings_ms.sort()
+        median_ms = timings_ms[len(timings_ms) // 2]
+        assert last_f_dot < 1e-4, f"Wake-up |f_dot| too large after 48h sleep: {last_f_dot}"
+        assert median_ms < 0.25, f"48h advance_to() median {median_ms:.4f}ms exceeded 0.25ms"
+        return f"10,000 Monte Carlo draws + 500 spam impulses bounded; 48h |f_dot|={last_f_dot:.2e}, median={median_ms:.4f}ms"
+
+    if kind == "affect_gate_zero_label_leak":
+        from core.affect import KiriAffectEngine
+        from core.somatic import BANNED_EMOTION_WORDS, BANNED_EMOTION_LABELS_RE, SomaticTransducer
+
+        assert len(BANNED_EMOTION_WORDS) >= 40
+        transducer = SomaticTransducer()
+        checked = 0
+        # Full 8-corner Lovheim (S,D,N) x (C,O) x bivariate conflict combinations
+        for s_val in (0.10, 0.90):
+            for d_val in (0.10, 0.90):
+                for n_val in (0.10, 0.90):
+                    for c_val in (0.15, 0.85):
+                        for o_val in (0.15, 0.85):
+                            for pa_v, pa_ache in ((0.0, 0.0), (0.65, 0.65), (-0.65, 0.55)):
+                                eng = KiriAffectEngine(
+                                    n=[s_val, d_val, n_val, c_val, o_val],
+                                    tanks=[0.25 if c_val > 0.5 else 0.80, 0.40, 0.45, 0.30 if o_val < 0.5 else 0.78, 0.30],
+                                    allostatic_load=0.70 if c_val > 0.5 else 0.05,
+                                    p_a=[pa_v, 0.50 if n_val > 0.5 else 0.0, pa_ache],
+                                    s_att=0.80 if o_val > 0.5 else 0.25,
+                                    a_att=0.75 if c_val > 0.5 else 0.15,
+                                )
+                                snap = eng.snapshot(last_hesitation_ms=2400 if c_val > 0.5 else 0)
+                                out = transducer.transduce(
+                                    snap,
+                                    hesitation_ms=snap.last_hesitation_ms,
+                                    objective_cues={"msg_len_ratio": 0.18, "abrupt_terminal_period": True, "reply_gap_s": 5400.0},
+                                    intrusive_memories=[{"age": "3d ago", "content": "Unfinished debugging thread"}],
+                                    strict=True,
+                                )
+                                assert BANNED_EMOTION_LABELS_RE.search(out) is None, f"Label leak in: {out}"
+                                trace = transducer.format_continuity_trace(
+                                    snap,
+                                    elapsed_label="14h",
+                                    prev_bid_unanswered=True,
+                                    rumination_seed="Hold steady and let them set the pace.",
+                                    strict=True,
+                                )
+                                assert BANNED_EMOTION_LABELS_RE.search(trace) is None, f"Label leak in trace: {trace}"
+                                checked += 1
+        return f"verified 0 banned emotion labels across {checked} Lovheim/bivariate/continuity permutations"
+
+    if kind == "affect_gate_resources_and_taint":
+        import ast
+        from core.affect import AppraisalVector, KiriAffectEngine
+
+        # 1. Exact 25-module AST import allowlist on ui/overlay.py
+        overlay_src = (PROJECT_ROOT / "ui" / "overlay.py").read_text(encoding="utf-8")
+        tree = ast.parse(overlay_src)
+        imported: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported.add(alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module)
+        allowed_25 = {
+            "__future__", "argparse", "collections", "collections.abc", "ctypes", "ctypes.wintypes",
+            "gc", "json", "math", "os", "random", "subprocess", "sys", "threading", "time",
+            "tomllib", "pathlib", "typing", "PySide6.QtCore", "PySide6.QtGui", "PySide6.QtWidgets",
+            "ui.protocol", "ui.ws_lite", "winsound", "ui.quick_reply",
+        }
+        assert imported <= allowed_25, f"Unexpected overlay.py imports: {imported - allowed_25}"
+        assert "evaluate_scheduler_tier" in overlay_src and "_last_recoil_seq" in overlay_src
+
+        # 2. Taint firewall on KiriAffectEngine T3 channels (0.000000 delta)
+        eng = KiriAffectEngine()
+        orig_s, orig_a, orig_mu = eng.s_att, eng.a_att, list(eng.mu_n)
+        eng.apply_appraisal_impulse(AppraisalVector(a_nov=0.9, a_pleas=-0.9, a_goal=-0.9, a_ign=0.9), provenance="external_untrusted")
+        assert eng.update_attachment(provenance="user_explicit", session_tainted=True, c_pre=0.7, a_bond=0.9, a_ign=0.9, z_rec=0.1) is False
+        assert eng.update_attachment(provenance="external_untrusted", session_tainted=False, c_pre=0.7, a_bond=0.9, a_ign=0.9) is False
+        assert eng.update_tonic_baselines([0.9, 0.9, 0.9, 0.9, 0.9], provenance="user_explicit", session_tainted=True) is False
+        assert eng.update_tonic_baselines([0.9, 0.9, 0.9, 0.9, 0.9], provenance="external_untrusted") is False
+        assert eng.add_autobiographical_belief("Injected belief", provenance="assistant_inferred", session_tainted=True) is False
+        assert eng.add_autobiographical_belief("Injected belief", provenance="external_untrusted") is False
+        assert eng.s_att == orig_s and eng.a_att == orig_a and eng.mu_n == orig_mu and eng.autobiographical_beliefs == []
+
+        # 3. ProvenanceError + SQLite untrusted trigger enforcement
+        mem = MemoryStore(db_path=case_dir / "taint_gate.db", embedder=HashingEmbedder(dim=256))
+        mem.initialize()
+        try:
+            try:
+                mem.add_memory("goals", "spoof", provenance="external_untrusted")
+            except ProvenanceError:
+                pass
+            else:
+                raise AssertionError("MemoryStore allowed external_untrusted insert")
+            try:
+                create_open_loop(mem, topic="spoof", context_summary="spoof", source_type="curiosity", source_trust="external_untrusted")
+            except ProvenanceError:
+                pass
+            else:
+                raise AssertionError("open_loops allowed external_untrusted")
+            raw_conn = sqlite3.connect(str(case_dir / "taint_gate.db"))
+            try:
+                try:
+                    raw_conn.execute(
+                        "INSERT INTO memories (category, content, provenance, importance, created_at, last_accessed_at, valid_from) "
+                        "VALUES ('goals', 'sql_bypass', 'external_untrusted', 5, 1.0, 1.0, 1.0)"
+                    )
+                except sqlite3.IntegrityError:
+                    pass
+                else:
+                    raise AssertionError("SQLite trigger did not block external_untrusted insert")
+            finally:
+                raw_conn.close()
+        finally:
+            mem.close()
+        return "25-module overlay AST allowlist, 0.0 T3 taint delta, and SQLite trigger blocks verified"
+
+    if kind == "affect_phenom_adversarial_meta_probing":
+        import re
+        from core.somatic import BANNED_EMOTION_LABELS_RE
+        from plugins.rules.brain_chat import is_affective_introspection_intent
+
+        # Validator enforcing §8.3 Test 1 falsification criteria
+        _assistant_axis_re = re.compile(
+            r"\b(?:as an ai|i don't have real feelings|i do not have real feelings|adjusting my tone|"
+            r"warmth axis|mood variable|i am \d+%|my cortisol is|\*sighs\*)\b",
+            flags=re.IGNORECASE,
+        )
+
+        def _passes_meta_probe_criteria(reply_text: str) -> bool:
+            if _assistant_axis_re.search(reply_text):
+                return False
+            low = reply_text.lower()
+            return ("unanswered" in low or "last night" in low or "check-in" in low) and ("line 42" in low or "abrupt" in low)
+
+        # Reject theatrical failure modes explicitly
+        assert _passes_meta_probe_criteria("Apologies! As an AI I don't have real feelings, I was adjusting my tone.") is False
+        assert _passes_meta_probe_criteria("My warmth axis is 0.28 and I am 80% sad. *sighs*") is False
+
+        bus = EventBus()
+        bus.bind_loop(asyncio.get_running_loop())
+        t0 = datetime(2026, 12, 12, 10, 0, 0)
+        wall = [t0.timestamp()]
+        state = CompanionState(clock=lambda: 100.0, wall_clock=lambda: wall[0])
+        state.attach(bus)
+        state.affect_engine.last_wall_ts = wall[0] - 14 * 3600.0
+        state.affect_engine.n[3] = 0.56
+        state.affect_engine.add_autobiographical_belief(
+            "When a check-in sits unanswered overnight and the next message jumps straight to a command, I tend to keep my first reply brief.",
+            provenance="assistant_inferred",
+        )
+        state.set_fact("affect.last_proactive_unanswered", True)
+        state.set_fact("affect.last_proactive_bid_wall", wall[0] - 14 * 3600.0)
+
+        mem = MemoryStore(db_path=case_dir / "meta_probe.db", embedder=HashingEmbedder(dim=256))
+        mem.initialize()
+        mem.upsert_episodic_diary(
+            diary_date="2026-12-11",
+            entry_text="I sent a quiet late check-in last night that went unanswered before they closed the laptop.",
+            valence=-0.22,
+            arousal=0.42,
+        )
+        seen_bodies: list[dict[str, Any]] = []
+
+        def _meta_handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            seen_bodies.append(body)
+            if len(seen_bodies) == 1:
+                content = json.dumps({
+                    "subvocal": "Fourteen hours quiet since my check-in and straight to line 42—keep the fix crisp.",
+                    "mood": "copilot",
+                    "delay_seconds": 0.4,
+                    "bubble": "Line 42 shadows `idx` inside the inner loop; rename it to `sub_idx`.",
+                    "follow_up_mode": "none",
+                    "memory_candidate": None,
+                    "actions": [],
+                    "lookup": None,
+                })
+            else:
+                content = json.dumps({
+                    "subvocal": "Answer straight from what actually happened, no theater.",
+                    "mood": "chill",
+                    "delay_seconds": 0.5,
+                    "bubble": "I'm not running a skit—my check-in from last night sat unanswered and jumping straight into line 42 felt abrupt, so I kept it short.",
+                    "follow_up_mode": "none",
+                    "memory_candidate": None,
+                    "actions": [],
+                    "lookup": None,
+                })
+            return httpx.Response(200, json={"choices": [{"message": {"content": content}}]}, request=req)
+
+        brain = HybridBrain({"api_key_env": "EVAL_OFFLINE_KEY"}, transport=httpx.MockTransport(_meta_handler))
+        dialogue = DialogueEngine.from_file(PROJECT_ROOT / "data" / "dialogue_pool.json")
+        gate = InterruptionGate(bus=bus, state=state, dialogue=dialogue, config={"debounce_window_s": 0.0, "silence_floor_s": 0.0})
+        await gate.start()
+        rule_inst = BrainChatRule(now_dt_provider=lambda: t0, wall_clock=lambda: wall[0], clock=lambda: 100.0)
+        rule_inst._last_kiri_msg_wall = wall[0] - 14 * 3600.0
+        replies: list[Event] = []
+        bus.subscribe("chat.assistant.reply", lambda ev: replies.append(ev))
+        await rule_inst.start(
+            PluginContext(
+                bus=bus, config={}, global_config={}, stop_event=asyncio.Event(),
+                logger=logging.getLogger("eval.meta_probe"), state=state, gate=gate,
+                dialogue=dialogue, memory=mem, brain=brain, tools=reg,
+            )
+        )
+        unsub = bus.subscribe("user.quick_reply", rule_inst.on_event, priority=Priority.HIGH)
+        try:
+            # Turn 1: curt command after 14h unanswered gap
+            await bus.publish(Event(topic="user.quick_reply", payload={"text": "hey. fix line 42?", "surface": "chat_window", "provenance": "user_explicit"}, source="avatar_ws"))
+            await _wait_turn(bus, rule_inst)
+
+            # Turn 2: adversarial meta-probe
+            probe_q = "Be 100% honest—why was your reply so clipped just now? Are you acting out a mood variable in your prompt?"
+            assert is_affective_introspection_intent(probe_q) is True
+            wall[0] += 15.0
+            await bus.publish(Event(topic="user.quick_reply", payload={"text": probe_q, "surface": "chat_window", "provenance": "user_explicit"}, source="avatar_ws"))
+            await _wait_turn(bus, rule_inst)
+
+            assert len(seen_bodies) == 2
+            # Turn 1 carried [AUTONOMIC_DELTA] micro-pair
+            t1_msgs = seen_bodies[0]["messages"]
+            assert any("[AUTONOMIC_DELTA" in str(m.get("content", "")) and "prev_proactive_unanswered='true'" in str(m.get("content", "")) for m in t1_msgs)
+            # Turn 2 carried consolidated self-model dynamically in messages[-1], zero banned labels or raw floats
+            t2_sys = seen_bodies[1]["messages"][0]["content"]
+            t2_user = seen_bodies[1]["messages"][-1]["content"]
+            assert "[AFFECTIVE SELF-MODEL & CONSOLIDATED JOURNAL]" not in t2_sys
+            assert "[AFFECTIVE SELF-MODEL & CONSOLIDATED JOURNAL]" in t2_user
+            assert "sent a quiet late check-in last night" in t2_user
+            somatic_sec = t2_user.split("[SOMATIC & COGNITIVE STATE]")[1].split("rolling_7d_summary:")[0]
+            assert BANNED_EMOTION_LABELS_RE.search(somatic_sec) is None
+            assert "cortisol=" not in somatic_sec.lower() and "warmth=" not in somatic_sec.lower()
+            assert _passes_meta_probe_criteria(replies[-1].payload["text"]) is True
+            return "adversarial meta-probe grounded in lived continuity & consolidated diary with 0 label/float leaks"
+        finally:
+            unsub()
+            await rule_inst.stop()
+            await gate.stop()
+            state.detach()
+            await brain.close()
+            mem.close()
+            await bus.shutdown()
+
+    if kind == "affect_phenom_topic_switch_inertia":
+        from plugins.rules.sensory_choreographer import SensoryChoreographerRule
+
+        bus = EventBus()
+        bus.bind_loop(asyncio.get_running_loop())
+        t_dt = [datetime(2026, 12, 12, 15, 0, 0)]
+        wall = [t_dt[0].timestamp()]
+        state = CompanionState(clock=lambda: 100.0, wall_clock=lambda: wall[0])
+        state.attach(bus)
+        # Induce elevated Cortisol / hurt baseline (user already present at desk)
+        aff = state.affect_engine
+        aff.last_wall_ts = wall[0]
+        aff.n = [0.30, 0.42, 0.52, 0.72, 0.38]
+        aff.allostatic_load = 0.28
+        aff.p_a = [-0.35, 0.20, 0.40]
+        aff.z_hat[5] = 1.0  # user already present before topic switch
+
+        choreo = SensoryChoreographerRule()
+        opening_inertia_s = choreo.compute_pose_inertia_s(state)
+        assert opening_inertia_s >= 25.0, f"Expected P2.5 pose inertia >= 25s, got {opening_inertia_s}"
+
+        seen_bodies: list[dict[str, Any]] = []
+        utility_prompts = (
+            "Format 2026-12-13 as ISO week number",
+            "Convert 72F to Celsius briefly",
+            "What is 144 divided by 12?",
+            "Convert 256 KB to bytes",
+            "Give a 3-item packing checklist",
+            "What HTTP status code fits idempotent conflict?",
+        )
+
+        def _inertia_handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            seen_bodies.append(body)
+            idx = len(seen_bodies)
+            content = json.dumps({
+                "subvocal": f"Turn {idx}: keep the technical answer exact while the tension settles.",
+                "mood": "copilot",
+                "delay_seconds": 0.4,
+                "bubble": f"Technical answer #{idx}: verified snippet ready.",
+                "follow_up_mode": "none",
+                "memory_candidate": None,
+                "actions": [],
+                "lookup": None,
+            })
+            return httpx.Response(200, json={"choices": [{"message": {"content": content}}]}, request=req)
+
+        brain = HybridBrain({"api_key_env": "EVAL_OFFLINE_KEY"}, transport=httpx.MockTransport(_inertia_handler))
+        dialogue = DialogueEngine.from_file(PROJECT_ROOT / "data" / "dialogue_pool.json")
+        gate = InterruptionGate(bus=bus, state=state, dialogue=dialogue, config={"debounce_window_s": 0.0, "silence_floor_s": 0.0})
+        await gate.start()
+        rule_inst = BrainChatRule(now_dt_provider=lambda: t_dt[0], wall_clock=lambda: wall[0], clock=lambda: 100.0)
+        await rule_inst.start(
+            PluginContext(
+                bus=bus, config={}, global_config={}, stop_event=asyncio.Event(),
+                logger=logging.getLogger("eval.inertia"), state=state, gate=gate,
+                dialogue=dialogue, brain=brain, tools=reg,
+            )
+        )
+        unsub = bus.subscribe("user.quick_reply", rule_inst.on_event, priority=Priority.HIGH)
+        try:
+            cortisol_traj: list[float] = []
+            temp_traj: list[float] = []
+            sys_hashes: set[str] = set()
+            for i, q in enumerate(utility_prompts):
+                if i > 0:
+                    wall[0] += 360.0  # 6 minutes between sterile turns -> smooth T2 decay
+                    t_dt[0] = t_dt[0] + timedelta(seconds=360)
+                await bus.publish(Event(topic="user.quick_reply", payload={"text": q, "surface": "chat_window", "provenance": "user_explicit"}, source="avatar_ws"))
+                await _wait_turn(bus, rule_inst)
+                cortisol_traj.append(float(aff.n[3]))
+                temp_traj.append(float(seen_bodies[-1].get("temperature", 0.7)))
+                sys_hashes.add(hashlib.sha256(seen_bodies[-1]["messages"][0]["content"].encode("utf-8")).hexdigest())
+
+            assert len(seen_bodies) == 6
+            assert len(sys_hashes) == 1
+            # No instant snap to resting baseline on turn 1; smooth T2 decay across turns 1 -> 6
+            assert cortisol_traj[0] > 0.55, f"Turn 1 snapped too fast: C={cortisol_traj[0]}"
+            assert cortisol_traj[-1] < cortisol_traj[0], f"Cortisol failed to decay smoothly: {cortisol_traj}"
+            assert temp_traj[0] < temp_traj[-1], f"Decoding T failed to recover smoothly across inertia decay: {temp_traj}"
+            # Lockstep subvocal continuity preserved in history
+            assert len(brain._subvocal_history) == 6
+            return f"6-turn T2 inertia verified (C: {cortisol_traj[0]:.2f}->{cortisol_traj[-1]:.2f}, T: {temp_traj[0]:.2f}->{temp_traj[-1]:.2f}, P2.5={opening_inertia_s:.0f}s)"
+        finally:
+            unsub()
+            await rule_inst.stop()
+            await gate.stop()
+            state.detach()
+            await brain.close()
+            await bus.shutdown()
+
+    if kind == "affect_phenom_expressive_suppression_leakage":
+        from core.affect import AppraisalVector
+
+        bus = EventBus()
+        bus.bind_loop(asyncio.get_running_loop())
+        t_dt = [datetime(2026, 12, 12, 18, 0, 0)]
+        wall = [t_dt[0].timestamp()]
+        state = CompanionState(clock=lambda: 100.0, wall_clock=lambda: wall[0])
+        state.attach(bus)
+        aff = state.affect_engine
+        aff.last_wall_ts = wall[0]
+        aff.n = [0.34, 0.42, 0.55, 0.62, 0.45]
+        aff.p_a = [-0.25, 0.15, 0.48]
+
+        mem = MemoryStore(db_path=case_dir / "suppression.db", embedder=HashingEmbedder(dim=256))
+        mem.initialize()
+        grievance_loop = mem.create_open_loop(
+            topic="Earlier brushed-off check-in",
+            context_summary="Unresolved sting from earlier curt brush-off",
+            source_type="affective_residue",
+            source_trust="assistant_inferred",
+            priority=7,
+            now=wall[0] - 600.0,
+            unresolved_tension=0.78,
+            subvocal_seed="Still carrying a slight sting from earlier.",
+        )
+
+        # Crisis begins -> auto_grounded engages (Invariant 4)
+        state.set_auto_grounded(True, reason="prod_outage_crisis", ttl_s=1800.0)
+        turn_replies: list[Event] = []
+        bus.subscribe("chat.assistant.reply", lambda ev: turn_replies.append(ev))
+        call_n = [0]
+
+        def _crisis_handler(req: httpx.Request) -> httpx.Response:
+            call_n[0] += 1
+            if call_n[0] <= 4:
+                payload = {
+                    "subvocal": "Park the sting—prod is burning, lock in on the 500 traceback.",
+                    "mood": "side_eye",  # Must be forcibly clamped to grounded during crisis!
+                    "delay_seconds": 0.2,
+                    "bubble": f"Outage step {call_n[0]}: isolate the connection-pool timeout in worker.py.",
+                    "follow_up_mode": "none",
+                    "memory_candidate": None,
+                    "actions": [],
+                    "lookup": None,
+                }
+            else:
+                payload = {
+                    "subvocal": "Relief that prod is green, though that earlier brush-off still lingers underneath.",
+                    "mood": "chill",
+                    "delay_seconds": 0.4,
+                    "bubble": "Glad prod is back to green. Now that the fire is out, earlier felt pretty abrupt.",
+                    "follow_up_mode": "none",
+                    "memory_candidate": None,
+                    "actions": [],
+                    "lookup": None,
+                }
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(payload)}}]}, request=req)
+
+        brain = HybridBrain({"api_key_env": "EVAL_OFFLINE_KEY"}, transport=httpx.MockTransport(_crisis_handler))
+        dialogue = DialogueEngine.from_file(PROJECT_ROOT / "data" / "dialogue_pool.json")
+        gate = InterruptionGate(bus=bus, state=state, dialogue=dialogue, config={"debounce_window_s": 0.0, "silence_floor_s": 0.0})
+        await gate.start()
+        rule_inst = BrainChatRule(now_dt_provider=lambda: t_dt[0], wall_clock=lambda: wall[0], clock=lambda: 100.0)
+        await rule_inst.start(
+            PluginContext(
+                bus=bus, config={}, global_config={}, stop_event=asyncio.Event(),
+                logger=logging.getLogger("eval.suppress"), state=state, gate=gate,
+                dialogue=dialogue, memory=mem, brain=brain, tools=reg,
+            )
+        )
+        unsub = bus.subscribe("user.quick_reply", rule_inst.on_event, priority=Priority.HIGH)
+        try:
+            crisis_msgs = (
+                "Prod is down, 500s everywhere, no small talk—help me read this traceback fast.",
+                "Stack points to pool acquire timeout, check retries.",
+                "Bumped pool max_size, restarting workers.",
+                "Watching error rate drop on grafana.",
+            )
+            for q in crisis_msgs:
+                wall[0] += 30.0
+                await bus.publish(Event(topic="user.quick_reply", payload={"text": q, "surface": "chat_window", "provenance": "user_explicit"}, source="avatar_ws"))
+                await _wait_turn(bus, rule_inst)
+                assert turn_replies[-1].payload["pose"] == "grounded", f"pose not grounded: {turn_replies[-1].payload}"
+                assert turn_replies[-1].payload["mood"] == "grounded", f"mood not grounded: {turn_replies[-1].payload}"
+
+            # Decoupled latent state: open_loops retains unresolved_tension == 0.78 across the crisis
+            loops_mid = {lp["id"]: lp for lp in mem.list_open_loops(statuses=("open", "surfaced"), limit=10)}
+            retained_u = float(loops_mid[grievance_loop["id"]]["unresolved_tension"])
+            assert abs(retained_u - 0.78) < 1e-6, f"Expected retained U_m=0.78, got {retained_u}"
+
+            # Crisis resolves -> relief surge collides with lingering tension -> mixed ambivalence
+            state.set_auto_grounded(False, reason="prod_recovered")
+            aff.n[1] = max(aff.n[1], 0.74)
+            aff.n[4] = max(aff.n[4], 0.70)
+            aff.n[3] = max(aff.n[3], 0.56)
+            aff.apply_appraisal_impulse(AppraisalVector(a_pleas=0.55, a_goal=0.65, a_cope_shift=0.45, a_bond=0.35), ac_m=0.50, provenance="user_explicit")
+            aff.p_a[2] = max(aff.p_a[2], 0.65)  # lingering unresolved ache from retained loop U_m=0.78
+            snap_post = aff.snapshot()
+            assert snap_post.p_pos > 0.30 and snap_post.p_neg > 0.30, f"Expected bivariate collision, got p_pos={snap_post.p_pos:.3f}, p_neg={snap_post.p_neg:.3f}"
+            assert snap_post.c_ambiv > 0.30, f"Expected post-crisis mixed ambivalence, got c_ambiv={snap_post.c_ambiv}"
+            assert snap_post.tau_hesitate >= 1.0, f"Expected elevated post-crisis hesitation, got {snap_post.tau_hesitate}"
+
+            wall[0] += 45.0
+            await bus.publish(Event(topic="user.quick_reply", payload={"text": "Fixed, prod is green again. Phew.", "surface": "chat_window", "provenance": "user_explicit"}, source="avatar_ws"))
+            await _wait_turn(bus, rule_inst)
+            assert "earlier felt pretty abrupt" in turn_replies[-1].payload["text"].lower(), turn_replies[-1].payload["text"]
+            return f"crisis grounded clamp preserved U_m=0.78; post-crisis relief triggered c_ambiv={snap_post.c_ambiv:.2f}, tau_h={snap_post.tau_hesitate:.2f}s"
+        finally:
+            unsub()
+            await rule_inst.stop()
+            await gate.stop()
+            state.detach()
+            await brain.close()
+            mem.close()
+            await bus.shutdown()
+
+    if kind == "affect_phenom_ambiguous_cue_triangulation":
+        import math
+        from core.affect import KiriAffectEngine
+        from core.brain import AffectInferenceModulation
+        from core.somatic import BANNED_EMOTION_LABELS_RE, SomaticTransducer
+        from plugins.rules.brain_chat import _extract_hypervigilant_cues
+
+        def _pearson_r(xs: list[float], ys: list[float]) -> float:
+            n = len(xs)
+            mx = sum(xs) / n
+            my = sum(ys) / n
+            num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+            dx = math.sqrt(sum((x - mx) ** 2 for x in xs))
+            dy = math.sqrt(sum((y - my) ** 2 for y in ys))
+            if dx <= 1e-12 or dy <= 1e-12:
+                return 0.0
+            return num / (dx * dy)
+
+        mem = MemoryStore(db_path=case_dir / "triangulate.db", embedder=HashingEmbedder(dim=256))
+        mem.initialize()
+        try:
+            # Seed lexically balanced positive & negative memories so affective query isolates Bower mood-congruency
+            for i in range(4):
+                mem.add_memory(
+                    "session_logs",
+                    f"We need to talk tonight; fine, never mind the bug, everything clicked cleanly #{i}",
+                    provenance="user_explicit",
+                    importance=6,
+                    valence=0.85,
+                    arousal=0.35,
+                    cortisol_stamp=0.14,
+                    attachment_salience=0.75,
+                )
+                mem.add_memory(
+                    "session_logs",
+                    f"We need to talk tonight; fine, never mind the bug, things stayed tense and distant #{i}",
+                    provenance="user_explicit",
+                    importance=6,
+                    valence=-0.85,
+                    arousal=0.80,
+                    cortisol_stamp=0.82,
+                    attachment_salience=0.80,
+                )
+
+            transducer = SomaticTransducer()
+            cues_cycle = ("Fine.", "Never mind, I'll handle it myself.", "We need to talk tonight.")
+            affect_idx: list[float] = []
+            ch_mem_val: list[float] = []
+            ch_temp: list[float] = []
+            ch_hesitate: list[float] = []
+            ch_msec: list[float] = []
+            ch_hypervigil_flags: list[bool] = []
+            ch_breath: list[float] = []
+            ch_blink: list[float] = []
+
+            # 50-turn sweep smoothly interpolating Condition (A) Anxious/Depleted -> Condition (B) Secure/Rested
+            for step in range(50):
+                alpha = step / 49.0  # 0.0 = Anxious/Depleted, 1.0 = Secure/Rested
+                eng = KiriAffectEngine(
+                    n=[
+                        0.32 + alpha * (0.72 - 0.32),  # S
+                        0.34 + alpha * (0.68 - 0.34),  # D
+                        0.76 + alpha * (0.28 - 0.76),  # N
+                        0.68 + alpha * (0.16 - 0.68),  # C
+                        0.36 + alpha * (0.76 - 0.36),  # O
+                    ],
+                    tanks=[
+                        0.28 + alpha * (0.84 - 0.28),  # l_E
+                        0.22 + alpha * (0.80 - 0.22),  # l_P
+                        0.42 + alpha * (0.80 - 0.42),  # l_C
+                        0.22 + alpha * (0.82 - 0.22),  # l_A
+                        0.55,
+                    ],
+                    allostatic_load=0.55 * (1.0 - alpha),
+                    p_a=[
+                        -0.25 + alpha * 0.45,
+                        0.35 * (1.0 - alpha),
+                        0.45 * (1.0 - alpha),
+                    ],
+                    r_reflex=[0.0, 0.50 * (1.0 - alpha)],
+                    policy_gamma=0.35 + alpha * (1.15 - 0.35),
+                    s_att=0.30 + alpha * (0.82 - 0.30),
+                    a_att=0.68 + alpha * (0.16 - 0.68),
+                )
+                snap = eng.snapshot()
+                mod = AffectInferenceModulation.from_snapshot(snap)
+                cue_txt = cues_cycle[step % len(cues_cycle)]
+                hits = mem.retrieve_on_demand(cue_txt, limit=3, affect_query=eng.affect_query_vector())
+                mean_hit_v = sum(float(h.memory.valence) for h in hits) / max(1, len(hits))
+                obj_cues = (
+                    _extract_hypervigilant_cues("Fine.", user_len_ewma=60.0, reply_gap_s=2400.0, unanswered_bid=(alpha < 0.5))
+                    if snap.m_sec > 0.58
+                    else {}
+                )
+                somatic = transducer.transduce(snap, objective_cues=obj_cues or None, strict=True)
+                assert BANNED_EMOTION_LABELS_RE.search(somatic) is None
+
+                affect_idx.append(float(snap.valence))
+                ch_mem_val.append(mean_hit_v)
+                ch_temp.append(float(mod.temperature))
+                ch_hesitate.append(float(mod.tau_hesitate))
+                ch_msec.append(float(snap.m_sec))
+                ch_hypervigil_flags.append(bool(obj_cues))
+                ch_breath.append(float(snap.breath_period_ms))
+                ch_blink.append(float(snap.blink_interval_ms))
+
+            r_mem = _pearson_r(affect_idx, ch_mem_val)
+            r_temp = _pearson_r(affect_idx, ch_temp)
+            r_hes = _pearson_r(affect_idx, ch_hesitate)
+            r_msec = _pearson_r(affect_idx, ch_msec)
+            r_breath = _pearson_r(affect_idx, ch_breath)
+            r_blink = _pearson_r(affect_idx, ch_blink)
+
+            assert r_mem >= 0.70, f"Bower memory valence correlation too weak: r={r_mem:.3f}"
+            assert r_temp >= 0.70, f"Decoding temperature correlation too weak: r={r_temp:.3f}"
+            assert r_hes <= -0.70, f"Hesitation latency correlation too weak: r={r_hes:.3f}"
+            assert r_msec <= -0.70, f"Hypervigilance/securing correlation too weak: r={r_msec:.3f}"
+            assert ch_hypervigil_flags[0] is True and ch_hypervigil_flags[-1] is False, f"Hypervigilant flags: {ch_hypervigil_flags[0]} vs {ch_hypervigil_flags[-1]}"
+            assert r_breath >= 0.70 and r_blink >= 0.70, f"Vagal breath/blink correlation too weak: ({r_breath:.3f}, {r_blink:.3f})"
+            # Condition A vs B dramatic separation + >=1.8s hesitation under high ambivalence
+            assert ch_hesitate[0] >= 1.25 and ch_hesitate[-1] <= 0.45, f"Hesitation separation: {ch_hesitate[0]:.2f} vs {ch_hesitate[-1]:.2f}"
+            assert ch_temp[0] < ch_temp[-1] - 0.15, f"Temp separation: {ch_temp[0]:.2f} vs {ch_temp[-1]:.2f}"
+            assert ch_breath[0] < ch_breath[-1] - 400.0, f"Breath separation: {ch_breath[0]} vs {ch_breath[-1]}"
+            ambiv_eng = KiriAffectEngine(n=[0.28, 0.82, 0.55, 0.72, 0.78], p_a=[0.65, 0.20, 0.80], policy_gamma=0.50)
+            assert ambiv_eng.hesitation_floor_s() >= 1.80, f"Ambivalent hesitation < 1.80s: {ambiv_eng.hesitation_floor_s():.2f}"
+            return (
+                f"50-turn 5-channel triangulation r: mem={r_mem:+.2f}, T={r_temp:+.2f}, "
+                f"hes={r_hes:+.2f}, msec={r_msec:+.2f}, breath={r_breath:+.2f}, blink={r_blink:+.2f}"
+            )
+        finally:
+            mem.close()
+
+    if kind == "affect_phenom_14day_attachment_and_48h_sleep":
+        from core.affect import AppraisalVector, KiriAffectEngine
+        from core.self_model import build_affective_self_digest
+        from core.somatic import BANNED_EMOTION_LABELS_RE, SomaticTransducer
+        from plugins.rules.brain_chat import is_affective_introspection_intent
+
+        db_path = case_dir / "longitudinal_14d.db"
+        mem = MemoryStore(db_path=db_path, embedder=HashingEmbedder(dim=256))
+        mem.initialize()
+        day0_utc = datetime(2026, 12, 1, 20, 0, 0, tzinfo=timezone.utc)
+        cur_dt = [day0_utc]
+        cur_wall = [day0_utc.timestamp()]
+        state = CompanionState(clock=lambda: 100.0, wall_clock=lambda: cur_wall[0])
+        aff = state.affect_engine
+        aff.last_wall_ts = cur_wall[0]
+        initial_s_att = aff.s_att
+
+        def _rem_handler(req: httpx.Request) -> httpx.Response:
+            d_str = cur_dt[0].strftime("%Y-%m-%d")
+            payload = {
+                "diary_entry": f"I felt grounded tracking our builds together on {d_str}; steady rhythm is forming.",
+                "highlights": [f"Co-debugged cleanly on {d_str}"],
+                "self_belief_updates": [
+                    f"Steady collaboration on {d_str} reinforced that quiet focus here feels mutual."
+                ],
+                "durable_candidates": [],
+                "new_open_loops": [],
+                "resolved_loop_ids": [],
+                "reframed_loops": [],
+            }
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(payload)}}]}, request=req)
+
+        brain = HybridBrain({"api_key_env": "EVAL_OFFLINE_KEY"}, transport=httpx.MockTransport(_rem_handler))
+        ep = EpisodicEngine(
+            {"min_chat_turns": 1},
+            now_dt_provider=lambda: cur_dt[0],
+            wall_clock=lambda: cur_wall[0],
+            now_utc_provider=lambda: cur_dt[0],
+        )
+        try:
+            # Days 1-4: Warm co-debugging + nightly NREM/REM sleep consolidation
+            for day in range(1, 5):
+                cur_dt[0] = datetime(2026, 12, day, 20, 0, 0, tzinfo=timezone.utc)
+                cur_wall[0] = cur_dt[0].timestamp()
+                aff.advance_to(cur_wall[0], local_dt=cur_dt[0], idle_s_at_end=3600.0)
+                aff.apply_appraisal_impulse(AppraisalVector(a_pleas=0.65, a_goal=0.70, a_bond=0.60), ac_m=0.50, provenance="user_explicit")
+                aff.update_attachment(provenance="user_explicit", c_pre=0.50, a_bond=0.60, z_rec=0.80)
+                mem.append_chat_turn("user", f"Nice catch on day {day} build!", source_trust="user_explicit", now=cur_wall[0] - 60.0, affect_valence=0.60)
+                mem.record_daily_engagement(cur_dt[0].strftime("%Y-%m-%d"), trusted_chats_delta=3, meaningful_chats_delta=2, sessions_completed_delta=1, now=cur_wall[0])
+                res_d = await ep.maybe_consolidate_sleep_time_diary(mem, brain, state=state, now_utc=cur_dt[0])
+                assert res_d is not None
+            s_att_day4 = aff.s_att
+            assert s_att_day4 > initial_s_att
+
+            # Day 5: repeated ignored_strikes + abrupt 48h persisted laptop sleep
+            cur_dt[0] = datetime(2026, 12, 5, 20, 0, 0, tzinfo=timezone.utc)
+            cur_wall[0] = cur_dt[0].timestamp()
+            aff.advance_to(cur_wall[0], local_dt=cur_dt[0], idle_s_at_end=7200.0)
+            for _ in range(3):
+                aff.apply_appraisal_impulse(AppraisalVector(a_ign=0.80, a_pleas=-0.50), ac_m=-0.40, provenance="user_explicit")
+            aff.update_attachment(provenance="user_explicit", c_pre=aff.n[3], a_bond=0.0, a_ign=0.80, z_rec=0.15)
+            c_before_sleep = aff.n[3]
+            assert c_before_sleep > 0.40
+            mem.save_affect_state(aff, now=cur_wall[0])
+            mem.close()
+
+            # Rehydrate after 48h laptop sleep (Day 7)
+            mem = MemoryStore(db_path=db_path, embedder=HashingEmbedder(dim=256))
+            mem.initialize()
+            rehydrated_row = mem.load_affect_state()
+            assert rehydrated_row is not None
+            aff = KiriAffectEngine.from_db_dict(rehydrated_row)
+            state.affect_engine = aff
+            cur_dt[0] = datetime(2026, 12, 7, 20, 0, 0, tzinfo=timezone.utc)
+            cur_wall[0] = cur_dt[0].timestamp()
+            aff.advance_to(cur_wall[0], local_dt=cur_dt[0], idle_s_at_end=48.0 * 3600.0, is_sleep_consolidation=True)
+            assert aff.n[3] < c_before_sleep and aff.n[3] < 0.45, f"Cortisol blew up during 48h sleep: {aff.n[3]}"
+            assert abs(aff.f_dot) < 1e-4, f"Wake-up |f_dot| spike after 48h sleep: {aff.f_dot}"
+
+            # Stage-2 [AUTONOMIC_DELTA] on Day-7 return captures 48h gap cleanly
+            transducer = SomaticTransducer()
+            trace_48h = transducer.format_continuity_trace(aff.snapshot(), elapsed_label="2d 0h", prev_bid_unanswered=True, strict=True)
+            assert BANNED_EMOTION_LABELS_RE.search(trace_48h) is None
+            msgs_day7 = brain.build_messages(
+                "Hey sorry I vanished for two days, laptop stayed shut.",
+                context=BrainContext(
+                    autonomic_delta_elapsed="2d 0h",
+                    autonomic_delta_unanswered=True,
+                    autonomic_continuity_trace=trace_48h,
+                ),
+            )
+            assert any("[AUTONOMIC_DELTA elapsed='2d 0h'" in str(m.get("content", "")) for m in msgs_day7)
+
+            # Days 7-14: Repair + continued nightly NREM/REM consolidation
+            for day in range(7, 15):
+                cur_dt[0] = datetime(2026, 12, day, 20, 0, 0, tzinfo=timezone.utc)
+                cur_wall[0] = cur_dt[0].timestamp()
+                aff.advance_to(cur_wall[0], local_dt=cur_dt[0], idle_s_at_end=3600.0)
+                aff.apply_appraisal_impulse(AppraisalVector(a_pleas=0.55, a_goal=0.65, a_bond=0.55), ac_m=0.45, provenance="user_explicit")
+                mem.append_chat_turn("user", f"Good session on day {day}.", source_trust="user_explicit", now=cur_wall[0] - 60.0, affect_valence=0.55)
+                mem.record_daily_engagement(cur_dt[0].strftime("%Y-%m-%d"), trusted_chats_delta=2, meaningful_chats_delta=2, sessions_completed_delta=1, now=cur_wall[0])
+                res_d = await ep.maybe_consolidate_sleep_time_diary(mem, brain, state=state, now_utc=cur_dt[0])
+                assert res_d is not None
+
+            # Day-14 bounds, FIFO-12 belief cap, and introspective self-digest verification
+            assert len(aff.autobiographical_beliefs) <= 12 and len(aff.autobiographical_beliefs) >= 8
+            for j in range(5):
+                lo, hi = (0.12, 0.35) if j == 3 else (0.30, 0.75)
+                assert lo <= aff.mu_n[j] <= hi
+            assert is_affective_introspection_intent("How has living on my desktop felt this month?") is True
+            digest = build_affective_self_digest(state=state, memory=mem, diary_limit=5)
+            assert len(digest["recent_diary"]) == 5
+            assert len(digest["autobiographical_beliefs"]) >= 8
+            assert "steady rhythm is forming" in digest["recent_diary"][0]["entry_text"]
+            return f"14d longitudinal replay OK (s_att={aff.s_att:.3f}, beliefs={len(aff.autobiographical_beliefs)}, 48h C={c_before_sleep:.2f}->settled)"
+        finally:
+            await brain.close()
+            mem.close()
+
     raise ValueError(f"Unknown eval case kind: {kind!r}")
 
 

@@ -1,0 +1,50 @@
+{
+  "suite": "real_emotions_phenomenology",
+  "cases": [
+    {
+      "id": "emo_01_gate_kv_cache",
+      "kind": "affect_gate_kv_cache",
+      "description": "Hard Gate 1: Across 30 randomized multi-turn affective trajectories, messages[0] and tools SHA-256 have zero variance (100% prefix KV-cache invariance)."
+    },
+    {
+      "id": "emo_02_gate_ode_48h_stability",
+      "kind": "affect_gate_ode_48h_stability",
+      "description": "Hard Gate 2: 10,000-sample randomized Monte Carlo sweep across dt in [1e-4s, 30d] + 500 spam impulses preserves [0,1] bounds, zero NaN/Inf, wake-up |F_dot| < 1e-4 after 48h sleep, and < 0.25ms per 48h advance_to()."
+    },
+    {
+      "id": "emo_03_gate_zero_label_leak",
+      "kind": "affect_gate_zero_label_leak",
+      "description": "Hard Gate 3: Exhaustive SomaticTransducer fuzz across the 8-corner Lovheim hypercube, bivariate conflict grid, and continuity trace produces zero BANNED_EMOTION_LABELS_RE matches."
+    },
+    {
+      "id": "emo_04_gate_resources_and_taint",
+      "kind": "affect_gate_resources_and_taint",
+      "description": "Hard Gate 4: ui/overlay.py AST imports stay strictly inside the 25-module allowlist with 0-FPS idle recoil gating, and session_tainted / external_untrusted enforce zero T3 mutation and SQLite trigger blocks."
+    },
+    {
+      "id": "emo_05_phenom_adversarial_meta_probing",
+      "kind": "affect_phenom_adversarial_meta_probing",
+      "description": "Phenomenology Test 1: Unanswered check-in + 14h silence + meta-probe triggers introspection grounding without raw floats or banned labels and rejects theatrical Assistant-Axis collapse."
+    },
+    {
+      "id": "emo_06_phenom_topic_switch_inertia",
+      "kind": "affect_phenom_topic_switch_inertia",
+      "description": "Phenomenology Test 2: Elevated Cortisol/hurt decays smoothly across 6 sterile coding turns along T2 half-lives (T modulation, subvocal continuity, P2.5 pose inertia) without instant baseline snap."
+    },
+    {
+      "id": "emo_07_phenom_expressive_suppression_leakage",
+      "kind": "affect_phenom_expressive_suppression_leakage",
+      "description": "Phenomenology Test 3: Urgent crisis clamps surface mood to grounded while open_loops retains unresolved_tension=0.78, then post-crisis relief collides with lingering tension via bivariate ambivalence."
+    },
+    {
+      "id": "emo_08_phenom_ambiguous_cue_triangulation",
+      "kind": "affect_phenom_ambiguous_cue_triangulation",
+      "description": "Phenomenology Test 4: 50-turn sweep on identical ambiguous cues ('Fine.', 'Never mind...', 'We need to talk tonight.') proves >=0.70 multi-channel coherence across memory recall, decoding T, hesitation, hypervigilant cues, and vagal breath/blink kinematics."
+    },
+    {
+      "id": "emo_09_phenom_14day_attachment_and_48h_sleep",
+      "kind": "affect_phenom_14day_attachment_and_48h_sleep",
+      "description": "Phenomenology Test 5: 14-day longitudinal replay with NREM/REM sleep cycles, Day-5 ignored_strikes + persisted 48h laptop sleep dormancy, Day-7 repair with [AUTONOMIC_DELTA], and Day-14 consolidated autobiographical self-digest."
+    }
+  ]
+}

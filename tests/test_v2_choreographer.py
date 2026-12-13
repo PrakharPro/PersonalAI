@@ -789,3 +789,244 @@ async def test_choreographer_state_vector_forwarding_zero_llm_and_plugin_loader(
         assert state2.has_fact("choreographer.active") is False
         state2.detach()
         await bus2.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 5. Phase E3: Tier P2.5 Pose Inertia, Grounded Nuance, Vagal Cadence & Recoil
+# ---------------------------------------------------------------------------
+
+
+async def test_choreographer_p25_pose_inertia_softening_and_cancellation() -> None:
+    now = [200.0]
+    fake_dt = [datetime(2026, 12, 13, 14, 0, 0)]
+    bus = EventBus()
+    bus.bind_loop(asyncio.get_running_loop())
+    state = CompanionState(clock=lambda: now[0], wall_clock=lambda: now[0])
+    state.attach(bus)
+
+    rule = SensoryChoreographerRule(now_dt_provider=lambda: fake_dt[0], clock=lambda: now[0])
+    time_scale = 0.004  # ~90s -> ~0.36s (~180ms per stage, immune to Windows 15ms timer jitter)
+    await rule.start(
+        _make_ctx(
+            bus,
+            config={
+                "speech_hold_s": 0.05,
+                "affect_inertia_time_scale": time_scale,
+            },
+            state=state,
+        )
+    )
+    unsubs = _subscribe_choreo(bus, rule)
+
+    try:
+        await bus.drain()
+        # 1. Resting baseline affect (I_aff < 0.22) -> tau_pose_inertia == 0.0
+        assert rule.compute_pose_inertia_s(state) == 0.0
+
+        # 2. High affective intensity -> tau strictly clamped in [25.0, 180.0]
+        state.affect_engine.n[3] = 0.85  # Cortisol -> I_aff >= 0.50
+        tau_high = rule.compute_pose_inertia_s(state)
+        assert 25.0 <= tau_high <= 180.0
+
+        # Extreme intensity (opponent rebound p_net_ache = 1.35) caps at 180.0
+        state.affect_engine.n[0] = 0.05
+        state.affect_engine.n[3] = 0.99
+        state.affect_engine.p_a[2] = 0.95
+        state.affect_engine.p_b[2] = -0.40
+        assert rule.compute_pose_inertia_s(state) == pytest.approx(180.0)
+
+        # Moderate intensity (~90s -> ~0.36s scaled) for live bubble -> P2.5 softening test
+        state.affect_engine.n = [0.45, 0.45, 0.45, 0.82, 0.45]
+        state.affect_engine.p_a = [0.0, 0.0, 0.0]
+        state.affect_engine.p_b = [0.0, 0.0, 0.0]
+        tau_mod = rule.compute_pose_inertia_s(state)
+        assert 25.0 <= tau_mod <= 180.0
+        half_s = tau_mod * time_scale * 0.5
+
+        # 3. Bubble timeout enters P2.5: retains "exasperated", softens -> "side_eye" at midpoint, restores "chill"
+        state.set_mood("exasperated")
+        await bus.publish(
+            Event(topic="avatar.bubble.show", payload={"pose": "exasperated", "text": "hold on", "duration_ms": 50})
+        )
+        await bus.drain()
+        assert state.mood == "exasperated"
+
+        # Wait past bubble timeout (50ms), still well inside first half of P2.5 hold
+        await asyncio.sleep(0.08)
+        await bus.drain()
+        assert rule._bubble_active is False
+        assert rule._affect_pose_hold == "exasperated"
+        assert rule._affect_inertia_timer is not None
+        assert state.mood == "exasperated"
+
+        # Wait past midpoint -> softens exasperated -> side_eye (still inside second half)
+        await asyncio.sleep(half_s)
+        await bus.drain()
+        assert rule._affect_pose_hold == "side_eye"
+        assert state.mood == "side_eye"
+
+        # Wait past second half -> expires back to chill
+        await asyncio.sleep(half_s + 0.06)
+        await bus.drain()
+        assert rule._affect_pose_hold is None
+        assert rule._affect_inertia_timer is None
+        assert state.mood == "chill"
+
+        # 4. chat.assistant.reply with "hype" -> holds hype, softens -> copilot, expires -> chill
+        await bus.publish(Event(topic="chat.assistant.reply", payload={"pose": "hype", "text": "shipped!"}))
+        await bus.drain()
+        assert rule._affect_pose_hold == "hype"
+        assert state.mood == "hype"
+
+        await asyncio.sleep(half_s + 0.04)
+        await bus.drain()
+        assert rule._affect_pose_hold == "copilot"
+        assert state.mood == "copilot"
+
+        await asyncio.sleep(half_s + 0.06)
+        await bus.drain()
+        assert rule._affect_pose_hold is None
+        assert state.mood == "chill"
+
+        # 5. Fullscreen cancels _affect_inertia_timer immediately
+        await bus.publish(Event(topic="chat.assistant.reply", payload={"pose": "exasperated", "text": "oof"}))
+        await bus.drain()
+        assert rule._affect_inertia_timer is not None
+        await bus.publish(Event(topic="sense.fullscreen.entered", priority=Priority.CRITICAL))
+        await bus.drain()
+        assert rule._affect_inertia_timer is None
+        assert rule._affect_pose_hold is None
+        await bus.publish(Event(topic="sense.fullscreen.exited", priority=Priority.HIGH))
+        await bus.drain()
+
+        # 6. Safety lock overrides P2.5 unconditionally to "grounded" and cancels inertia timer
+        await bus.publish(Event(topic="chat.assistant.reply", payload={"pose": "hype", "text": "yay"}))
+        await bus.drain()
+        assert rule._affect_inertia_timer is not None
+        await bus.publish(Event(topic="state.snark_lock.set", payload={"locked": True, "reason": "rough_day"}))
+        await bus.drain()
+        assert state.mood == "grounded"
+        assert rule._affect_inertia_timer is None
+        assert rule._affect_pose_hold is None
+    finally:
+        for u in unsubs:
+            u()
+        await rule.stop()
+        assert rule._affect_inertia_timer is None
+        state.detach()
+        await bus.shutdown()
+
+
+async def test_choreographer_grounded_posture_nuance_vagal_cadence_and_recoil_seq() -> None:
+    from core.somatic import BANNED_EMOTION_LABELS_RE
+
+    now = [500.0]
+    fake_dt = [datetime(2026, 12, 13, 15, 0, 0)]
+    bus = EventBus()
+    bus.bind_loop(asyncio.get_running_loop())
+    state = CompanionState(clock=lambda: now[0], wall_clock=lambda: now[0])
+    state.attach(bus)
+
+    ambients: list[Event] = []
+    sv_updates: list[Event] = []
+    bus.subscribe("avatar.ambient.set", lambda ev: ambients.append(ev))
+    bus.subscribe("state.vector.updated", lambda ev: sv_updates.append(ev))
+
+    rule = SensoryChoreographerRule(now_dt_provider=lambda: fake_dt[0], clock=lambda: now[0])
+    await rule.start(_make_ctx(bus, config={}, state=state))
+    unsubs = _subscribe_choreo(bus, rule)
+
+    try:
+        await bus.drain()
+        assert sv_updates, "Initial reconcile should emit somatic state.vector.updated"
+        init_derived = sv_updates[-1].payload["derived"]
+        assert 3400 <= init_derived["breath_period_ms"] <= 5600
+        assert 3500 <= init_derived["blink_interval_ms"] <= 9000
+        assert "Valence:" in init_derived["affect_summary"]
+        assert "Arousal:" in init_derived["affect_summary"]
+        assert "Vagal Stability:" in init_derived["affect_summary"]
+        assert "Relational Security:" in init_derived["affect_summary"]
+        assert BANNED_EMOTION_LABELS_RE.search(init_derived["affect_summary"]) is None
+        assert "recoil_seq" not in init_derived
+
+        # 1. Grounded + z_struggle > 0.4 -> pose="grounded", posture_hint="grounded_solidarity"
+        state.affect_engine.z_hat[8] = 0.65
+        await bus.publish(Event(topic="state.snark_lock.set", payload={"locked": True, "reason": "debug"}))
+        await bus.drain()
+        assert state.mood == "grounded"
+        assert ambients[-1].payload["posture_hint"] == "grounded_solidarity"
+        assert ambients[-1].payload["tone_mode"] == "grounded"
+
+        # 2. Grounded + l_E < 0.30 -> pose="grounded", posture_hint="grounded_fatigue", breath >= 5400ms
+        state.affect_engine.z_hat[8] = 0.0
+        state.affect_engine.tanks[0] = 0.22
+        await bus.publish(Event(topic="sense.window.changed", payload={"process": "Code.exe", "title": "a.py"}))
+        await bus.drain()
+        assert state.mood == "grounded"
+        assert ambients[-1].payload["posture_hint"] == "grounded_fatigue"
+        assert ambients[-1].payload["lamp_mode"] == "dim"
+        assert 5400 <= sv_updates[-1].payload["derived"]["breath_period_ms"] <= 5600
+
+        # 3. Grounded + O > 0.60 -> pose="grounded", posture_hint="grounded_tender", warm_amber, blink >= 7800ms
+        state.affect_engine.tanks[0] = 0.80
+        state.affect_engine.n[4] = 0.75
+        await bus.publish(Event(topic="sense.window.changed", payload={"process": "Code.exe", "title": "b.py"}))
+        await bus.drain()
+        assert state.mood == "grounded"
+        assert ambients[-1].payload["posture_hint"] == "grounded_tender"
+        assert ambients[-1].payload["lamp_mode"] == "warm_amber"
+        assert 7800 <= sv_updates[-1].payload["derived"]["blink_interval_ms"] <= 9000
+
+        # Release safety lock before recoil checks
+        await bus.publish(Event(topic="state.snark_lock.set", payload={"locked": False, "reason": "clear"}))
+        await bus.drain()
+
+        # 4. Active T0 startle/flinch emits monotonic recoil_seq & recoil_kind
+        state.affect_engine.r_reflex = [0.72, 0.0]
+        await bus.publish(Event(topic="sense.window.changed", payload={"process": "Code.exe", "title": "c.py"}))
+        await bus.drain()
+        assert sv_updates[-1].payload["derived"]["recoil_seq"] == 1
+        assert sv_updates[-1].payload["derived"]["recoil_kind"] == "orient"
+
+        # Repeated event while r_orient stays at same decaying level does NOT re-fire recoil_seq
+        prev_count = len(sv_updates)
+        await bus.publish(Event(topic="sense.window.changed", payload={"process": "Code.exe", "title": "d.py"}))
+        await bus.drain()
+        assert len(sv_updates) == prev_count
+
+        # Flinch threshold (> 0.50) fires recoil_seq == 2
+        state.affect_engine.r_reflex = [0.0, 0.68]
+        await bus.publish(Event(topic="sense.window.changed", payload={"process": "Code.exe", "title": "e.py"}))
+        await bus.drain()
+        assert sv_updates[-1].payload["derived"]["recoil_seq"] == 2
+        assert sv_updates[-1].payload["derived"]["recoil_kind"] == "flinch"
+
+        # 5. Idle >= 20s suppresses recoil_seq emission
+        state.affect_engine.r_reflex = [0.0, 0.0]
+        await bus.publish(Event(topic="sense.idle.threshold", payload={"idle_seconds": 25.0}))
+        await bus.drain()
+        state.affect_engine.r_reflex = [0.90, 0.90]
+        sv_updates.clear()
+        await bus.publish(Event(topic="sense.idle.threshold", payload={"idle_seconds": 30.0}))
+        await bus.drain()
+        assert all("recoil_seq" not in ev.payload.get("derived", {}) for ev in sv_updates)
+
+        # 6. Fullscreen suppresses recoil_seq & state.vector.updated completely
+        await bus.publish(Event(topic="sense.idle.resumed", payload={"was_idle_seconds": 30.0}))
+        await bus.drain()
+        state.affect_engine.r_reflex = [0.0, 0.0]
+        await bus.publish(Event(topic="sense.window.changed", payload={"process": "Code.exe", "title": "f.py"}))
+        await bus.drain()
+        await bus.publish(Event(topic="sense.fullscreen.entered", priority=Priority.CRITICAL))
+        await bus.drain()
+        sv_updates.clear()
+        state.affect_engine.r_reflex = [0.95, 0.95]
+        await bus.publish(Event(topic="sense.system.high_load", payload={"cpu_percent": 95.0}))
+        await bus.drain()
+        assert sv_updates == []
+    finally:
+        for u in unsubs:
+            u()
+        await rule.stop()
+        state.detach()
+        await bus.shutdown()

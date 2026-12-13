@@ -24,6 +24,7 @@ from core.loader import PluginLoader
 from core.self_model import build_static_capability_manifest
 from core.state import CompanionState
 from plugins.senses._win32 import enable_per_monitor_dpi_awareness
+from plugins.senses.idle_hook import get_idle_seconds
 
 logger = logging.getLogger("desktop_friend.main")
 
@@ -325,6 +326,7 @@ async def run_backend(
             rsi_orchestrator=rsi_orchestrator,
             rsi_deployer=rsi_deployer,
             project_orchestrator=project_orchestrator,
+            idle_provider=get_idle_seconds,
         )
 
     gate.attach_intelligence(brain=brain, memory=memory_store)
@@ -395,6 +397,12 @@ async def run_backend(
                 lambda ev: worker.wake() if not bool(ev.payload.get("enabled", False)) else None,
                 priority=Priority.LOW,
                 name="main.worker_privacy_wake",
+            )
+            bus.subscribe(
+                "sense.idle.threshold",
+                lambda _ev: worker.wake(),
+                priority=Priority.LOW,
+                name="main.worker_idle_wake",
             )
 
         avatar_reaction = loader.loaded_plugins.get("reaction.avatar_ws")

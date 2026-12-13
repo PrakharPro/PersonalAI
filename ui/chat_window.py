@@ -388,6 +388,45 @@ def _clamp_axis(value: Any, default: float) -> float:
     return max(0.0, min(1.0, num))
 
 
+def _format_affect_summary(raw: Any) -> str:
+    """Format optional derived['affect_summary'] (string or dict) for MoodStrip tooltip."""
+    if isinstance(raw, str):
+        return " ".join(raw.split()).strip()
+    if isinstance(raw, dict):
+        parts: list[str] = []
+        if "valence" in raw and not isinstance(raw["valence"], bool):
+            try:
+                val = max(-1.0, min(1.0, float(raw["valence"])))
+                if val == val:
+                    parts.append(f"Valence: {val:+.2f}")
+            except (TypeError, ValueError):
+                pass
+        if "arousal" in raw:
+            ar = _clamp_axis(raw["arousal"], 0.5)
+            parts.append(f"Arousal: {int(round(ar * 100))}%")
+        vagal_key = "vagal_stability" if "vagal_stability" in raw else ("b_vagal" if "b_vagal" in raw else None)
+        if vagal_key is not None and not isinstance(raw[vagal_key], bool):
+            try:
+                bv = float(raw[vagal_key])
+                if bv == bv:
+                    parts.append(f"Vagal Stability: {bv:.2f}")
+            except (TypeError, ValueError):
+                pass
+        sec_key = (
+            "relational_security"
+            if "relational_security" in raw
+            else ("s_att" if "s_att" in raw else None)
+        )
+        if sec_key is not None:
+            sec = _clamp_axis(raw[sec_key], 0.55)
+            parts.append(f"Relational Security: {int(round(sec * 100))}%")
+        if parts:
+            return " | ".join(parts)
+        fallback = [f"{k}: {v}" for k, v in raw.items() if v is not None and str(v).strip()]
+        return " | ".join(fallback)
+    return ""
+
+
 def split_message_segments(text: str) -> list[tuple[str, str, str]]:
     """Split message text into ('text', '', body) and ('code', lang, code) segments."""
     raw = str(text or "")
@@ -1651,7 +1690,12 @@ class DedicatedChatWindow(QMainWindow):
             tooltip_parts.append(f"{full_lbl}: {pct}%")
         tooltip_parts.append(f"band: {band}")
         tooltip_parts.append(f"tone: {tone_mode}")
-        self._mood_strip.setToolTip(" | ".join(tooltip_parts))
+        base_tooltip = " | ".join(tooltip_parts)
+        affect_summary = _format_affect_summary(self._state_derived.get("affect_summary"))
+        if affect_summary:
+            self._mood_strip.setToolTip(f"{base_tooltip}\n{affect_summary}")
+        else:
+            self._mood_strip.setToolTip(base_tooltip)
 
     def _update_activity_pill(self) -> None:
         kind = str(self._activity_status.get("kind", "idle") or "idle").strip().lower()
@@ -1933,7 +1977,7 @@ class DedicatedChatWindow(QMainWindow):
                     self._state_axes[key] = _clamp_axis(axes[key], default_val)
         derived = state_payload.get("derived")
         if isinstance(derived, dict):
-            for key in ("band", "tone_mode", "breath_period_ms", "blink_interval_ms"):
+            for key in ("band", "tone_mode", "breath_period_ms", "blink_interval_ms", "affect_summary"):
                 if key in derived:
                     self._state_derived[key] = derived[key]
 

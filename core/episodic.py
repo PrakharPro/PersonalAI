@@ -13,9 +13,11 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Final
 
+from core.affect import KiriAffectEngine
 from core.brain import BrainContext
 from core.memory import MemoryRecord, MemoryStore, ProvenanceError, fetch_unprompted_self_log
 from core.offpeak import is_deepseek_offpeak
+from core.somatic import SomaticTransducer
 from core.state import CompanionState
 from ui.protocol import is_valid_pose
 
@@ -450,9 +452,12 @@ class EpisodicEngine:
         self._is_idle: bool = False
         self._last_digest_date: str = ""
         self._last_diary_date: str = ""
+        self._last_nrem_date: str = ""
+        self._somatic_transducer = SomaticTransducer()
 
         self._digest_lock = asyncio.Lock()
         self._callback_lock = asyncio.Lock()
+        self._rumination_lock = asyncio.Lock()
 
     def _today_str(self) -> str:
         return self._now_dt_provider().strftime("%Y-%m-%d")
@@ -673,6 +678,213 @@ class EpisodicEngine:
 
         return session_lines, memory_lines, activity_lines, fam_line
 
+    @staticmethod
+    def _resolve_affect_engine(
+        memory: Any,
+        state: CompanionState | None,
+    ) -> tuple[KiriAffectEngine | None, bool]:
+        """Resolve active KiriAffectEngine from state, or rehydrate from SQLite affect_state if persisted."""
+        if state is not None:
+            eng = getattr(state, "affect_engine", None)
+            if isinstance(eng, KiriAffectEngine):
+                return eng, True
+        if memory is not None and hasattr(memory, "load_affect_state"):
+            try:
+                row = memory.load_affect_state()
+                if isinstance(row, Mapping):
+                    return KiriAffectEngine.from_db_dict(row), False
+            except Exception:
+                logger.debug("Failed loading affect_state during consolidation", exc_info=True)
+        return None, False
+
+    def _gather_trusted_salient_turns(
+        self,
+        memory: Any,
+        *,
+        now_wall: float,
+        active_loops: Sequence[Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        """Collect strictly untainted salient turns (top 8) and subvocal inner reactions from the last 24h."""
+        if memory is None or not hasattr(memory, "get_recent_chat_turns"):
+            return {
+                "salient_turns": [],
+                "trusted_subvocals": [],
+                "trusted_user_turn_count": 0,
+                "turn_valences": [],
+                "turn_c_samples": [],
+            }
+        try:
+            rows = memory.get_recent_chat_turns(limit=40, max_age_hours=24.0, now=now_wall)
+        except TypeError:
+            try:
+                rows = memory.get_recent_chat_turns(limit=40)
+            except Exception:
+                rows = []
+        except Exception:
+            rows = []
+
+        loop_topics: list[tuple[str, float]] = []
+        for lp in active_loops:
+            topic_norm = _clean_text(lp.get("topic", ""), max_len=80).casefold()
+            if topic_norm:
+                loop_topics.append((topic_norm, float(lp.get("unresolved_tension", 0.0) or 0.0)))
+
+        candidates: list[tuple[float, int, dict[str, Any]]] = []
+        trusted_subvocals: list[str] = []
+        seen_sub: set[str] = set()
+        trusted_user_turn_count = 0
+        turn_valences: list[float] = []
+        turn_c_samples: list[float] = []
+
+        for idx, row in enumerate(rows or ()):
+            if not isinstance(row, Mapping):
+                continue
+            role = str(row.get("role", "") or "").strip().lower()
+            trust = str(row.get("source_trust", "") or "").strip().lower()
+            # Strict taint firewall: never admit tainted_assistant or external_untrusted turns
+            if role == "user":
+                if trust != "user_explicit":
+                    continue
+                trusted_user_turn_count += 1
+            elif role == "assistant":
+                if trust != "assistant_inferred":
+                    continue
+            else:
+                continue
+
+            content = _clean_text(row.get("content", ""), max_len=180)
+            if not content:
+                continue
+
+            raw_val = row.get("affect_valence", 0.0)
+            raw_aro = row.get("affect_arousal", 0.35)
+            try:
+                val_f = max(-1.0, min(1.0, float(raw_val)))
+            except (TypeError, ValueError):
+                val_f = 0.0
+            try:
+                aro_f = max(0.0, min(1.0, float(raw_aro)))
+            except (TypeError, ValueError):
+                aro_f = 0.35
+
+            snap = row.get("affect_snapshot") if isinstance(row.get("affect_snapshot"), Mapping) else {}
+            try:
+                c_ambiv = max(0.0, min(1.0, float(snap.get("c_ambiv", 0.0) or 0.0)))
+            except (TypeError, ValueError):
+                c_ambiv = 0.0
+            raw_c = snap.get("C")
+            c_val_opt: float | None = None
+            if raw_c is not None and not isinstance(raw_c, bool):
+                try:
+                    c_val_opt = max(0.0, min(1.0, float(raw_c)))
+                except (TypeError, ValueError):
+                    c_val_opt = None
+            if c_val_opt is not None:
+                turn_c_samples.append(c_val_opt)
+            if abs(val_f) > 1e-6 or role == "assistant":
+                turn_valences.append(val_f)
+
+            sub_clean = ""
+            if role == "assistant":
+                sub_clean = _clean_text(row.get("subvocal", ""), max_len=180)
+                if sub_clean:
+                    sub_key = sub_clean.casefold()
+                    if sub_key not in seen_sub:
+                        seen_sub.add(sub_key)
+                        trusted_subvocals.append(sub_clean)
+
+            content_cf = content.casefold()
+            matched_loop_u = 0.0
+            for topic_cf, u_val in loop_topics:
+                if topic_cf in content_cf:
+                    if u_val > matched_loop_u:
+                        matched_loop_u = u_val
+
+            c_stress = max(0.0, (c_val_opt if c_val_opt is not None else 0.20) - 0.25)
+            turn_tension = min(1.0, c_ambiv + c_stress + max(0.0, aro_f - 0.45) + matched_loop_u)
+            salience = abs(val_f) + turn_tension + (0.15 if sub_clean else 0.0)
+
+            entry: dict[str, Any] = {
+                "role": role,
+                "content": content,
+                "valence": round(val_f, 3),
+                "unresolved_tension": round(turn_tension, 3),
+            }
+            if sub_clean:
+                entry["subvocal"] = sub_clean
+            candidates.append((salience, idx, entry))
+
+        # Top 8 highest-salience trusted turns, restored to chronological order
+        top_eight = sorted(candidates, key=lambda item: (item[0], item[1]), reverse=True)[:8]
+        top_eight.sort(key=lambda item: item[1])
+        salient_turns = [item[2] for item in top_eight]
+
+        return {
+            "salient_turns": salient_turns,
+            "trusted_subvocals": trusted_subvocals[-6:],
+            "trusted_user_turn_count": trusted_user_turn_count,
+            "turn_valences": turn_valences,
+            "turn_c_samples": turn_c_samples,
+        }
+
+    def _gather_older_mood_congruent_memories(
+        self,
+        memory: Any,
+        *,
+        today_str: str,
+        aff_eng: KiriAffectEngine | None,
+        query_seed: str,
+    ) -> list[str]:
+        """Pull up to 3 older trusted mood-congruent memories via retrieve_on_demand() for REM synthesis."""
+        if memory is None or not hasattr(memory, "retrieve_on_demand"):
+            return []
+        clean_query = _clean_text(query_seed, max_len=240)
+        if not clean_query:
+            return []
+
+        ret_kw: dict[str, Any] = {"limit": 8}
+        if aff_eng is not None:
+            try:
+                sig_params = inspect.signature(memory.retrieve_on_demand).parameters
+            except (TypeError, ValueError):
+                sig_params = {}
+            if "affect_query" in sig_params:
+                ret_kw["affect_query"] = aff_eng.affect_query_vector()
+        try:
+            hits = memory.retrieve_on_demand(clean_query, **ret_kw)
+        except Exception:
+            logger.debug("Mood-congruent REM memory retrieval failed", exc_info=True)
+            return []
+
+        older: list[str] = []
+        seen: set[str] = set()
+        for item in hits or ():
+            rec = getattr(item, "memory", item)
+            prov = str(getattr(rec, "provenance", "") or "").strip().lower()
+            if prov not in _TRUSTED_DIGEST_PROVENANCES:
+                continue
+            created_at = getattr(rec, "created_at", None)
+            if created_at is None:
+                continue
+            try:
+                mem_date = datetime.fromtimestamp(float(created_at)).strftime("%Y-%m-%d")
+            except (TypeError, ValueError, OSError):
+                continue
+            if mem_date >= today_str:
+                continue
+            content = _clean_text(getattr(rec, "content", ""), max_len=160)
+            if not content:
+                continue
+            key = content.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            cat = str(getattr(rec, "category", "memory") or "memory").strip().lower()
+            older.append(f"[{cat} | {mem_date}] {content}")
+            if len(older) >= 3:
+                break
+        return older
+
     def _gather_trusted_consolidation_inputs(
         self,
         memory: MemoryStore,
@@ -706,6 +918,19 @@ class EpisodicEngine:
             except Exception:
                 logger.debug("Failed reading active open_loops for consolidation", exc_info=True)
 
+        salience_bundle = self._gather_trusted_salient_turns(
+            memory,
+            now_wall=now_wall,
+            active_loops=active_loops,
+        )
+
+        daily_engagement: dict[str, Any] | None = None
+        if hasattr(memory, "get_daily_engagement"):
+            try:
+                daily_engagement = memory.get_daily_engagement(today_str)
+            except Exception:
+                daily_engagement = None
+
         return {
             "turn_ids": turn_ids,
             "chat_lines": chat_lines,
@@ -714,6 +939,12 @@ class EpisodicEngine:
             "activity_lines": activity_lines,
             "active_loops": active_loops,
             "fam_line": fam_line,
+            "salient_turns": salience_bundle["salient_turns"],
+            "trusted_subvocals": salience_bundle["trusted_subvocals"],
+            "trusted_user_turn_count": salience_bundle["trusted_user_turn_count"],
+            "turn_valences": salience_bundle["turn_valences"],
+            "turn_c_samples": salience_bundle["turn_c_samples"],
+            "daily_engagement": daily_engagement,
         }
 
     async def maybe_consolidate_sleep_time_diary(
@@ -724,8 +955,16 @@ class EpisodicEngine:
         state: CompanionState | None = None,
         now_utc: datetime | None = None,
         create_legacy_followup: bool = False,
+        idle_seconds: float | None = None,
+        session_tainted: bool = False,
     ) -> dict[str, Any] | None:
-        """Run off-peak DeepSeek-only sleep-time consolidation into episodic_diary + open_loops + deduped memories."""
+        """Run Two-Stage off-peak DeepSeek NREM/REM sleep-time consolidation (§7.1).
+
+        Stage A (Deterministic NREM, zero tokens): 2.5x allostatic load clearance + stamina l_E -> 0.85,
+        minor tension pruning (U_m < 0.25 -> 0.0), and strictly untainted T3 baseline/attachment plasticity.
+        Stage B (REM Synthesis via call_deepseek_json): 1st-person desk-journal entry, up to 2
+        autobiographical self-belief updates, reframed/softened open_loops (U_m *= 0.55), and deduped memories.
+        """
         if not self.config.enabled:
             return None
 
@@ -770,6 +1009,12 @@ class EpisodicEngine:
                 return None
 
             now_wall = float(self._wall_clock())
+            local_dt = self._now_dt_provider()
+            eff_idle = (
+                max(0.0, float(idle_seconds))
+                if (idle_seconds is not None and not isinstance(idle_seconds, bool))
+                else float(self.config.digest_idle_seconds)
+            )
             inputs = await asyncio.to_thread(
                 self._gather_trusted_consolidation_inputs,
                 memory,
@@ -784,32 +1029,224 @@ class EpisodicEngine:
             ):
                 return None
 
+            # ------------------------------------------------------------------
+            # Stage A: Deterministic NREM Downscaling, Pruning & Untainted T3 Plasticity
+            # ------------------------------------------------------------------
+            def _run_stage_a_nrem() -> tuple[KiriAffectEngine | None, dict[str, Any], list[dict[str, Any]], list[str]]:
+                prune_stats = {"memories_pruned": 0, "open_loops_pruned": 0}
+                if hasattr(memory, "prune_minor_unresolved_tensions"):
+                    try:
+                        prune_stats = memory.prune_minor_unresolved_tensions(threshold=0.25)
+                    except Exception:
+                        logger.debug("NREM tension pruning failed", exc_info=True)
+                expired_loops = expire_stale_open_loops(memory, now=now_wall)
+
+                aff_eng, _attached = self._resolve_affect_engine(memory, state)
+                nrem_info: dict[str, Any] = {
+                    "memories_pruned": int(prune_stats.get("memories_pruned", 0)),
+                    "open_loops_pruned": int(prune_stats.get("open_loops_pruned", 0)),
+                    "expired_loops": int(expired_loops),
+                    "t3_updated": False,
+                    "downscaled": False,
+                }
+
+                nrem_already_done = (
+                    self._last_nrem_date == today_str
+                    or memory.get_meta("last_nrem_consolidation_date") == today_str
+                )
+                if aff_eng is not None and not nrem_already_done:
+                    pre_c = float(aff_eng.n[3])
+                    pre_n = [float(x) for x in aff_eng.n]
+                    ds_stats = aff_eng.apply_nrem_downscaling(
+                        now_wall=now_wall,
+                        local_dt=local_dt,
+                        idle_s=eff_idle,
+                        target_stamina=0.85,
+                    )
+                    nrem_info["downscaled"] = True
+                    nrem_info.update(ds_stats)
+
+                    daily_eng = inputs.get("daily_engagement")
+                    trusted_user_turns = int(inputs.get("trusted_user_turn_count", 0) or 0)
+                    has_trusted_eng = bool(
+                        isinstance(daily_eng, Mapping)
+                        and (
+                            bool(daily_eng.get("qualified", False))
+                            or int(daily_eng.get("meaningful_chats", 0) or 0) > 0
+                            or int(daily_eng.get("sessions_completed", 0) or 0) > 0
+                            or int(daily_eng.get("trusted_chats", 0) or 0) > 0
+                        )
+                    )
+                    has_trusted_day_signal = (
+                        (not session_tainted)
+                        and (trusted_user_turns > 0 or has_trusted_eng or bool(inputs["session_lines"]))
+                    )
+                    if has_trusted_day_signal:
+                        turn_valences = list(inputs.get("turn_valences") or ())
+                        turn_c_samples = list(inputs.get("turn_c_samples") or ())
+                        waking_n = list(pre_n)
+                        if turn_c_samples:
+                            mean_c = sum(turn_c_samples) / len(turn_c_samples)
+                            waking_n[3] = 0.5 * pre_n[3] + 0.5 * mean_c
+                        if turn_valences:
+                            mean_v = sum(turn_valences) / len(turn_valences)
+                            v_shifted = max(0.0, min(1.0, 0.50 + 0.35 * mean_v))
+                            waking_n[0] = 0.70 * pre_n[0] + 0.30 * v_shifted
+                            waking_n[4] = 0.75 * pre_n[4] + 0.25 * v_shifted
+                        aff_eng.update_tonic_baselines(
+                            waking_n,
+                            provenance="user_explicit",
+                            session_tainted=False,
+                            eta_mu=0.04,
+                        )
+
+                        eng_map = daily_eng if isinstance(daily_eng, Mapping) else {}
+                        meaningful_chats = int(eng_map.get("meaningful_chats", 0) or 0)
+                        sessions_done = int(eng_map.get("sessions_completed", 0) or 0) + len(inputs["session_lines"])
+                        late_night_shared = bool(eng_map.get("late_night_shared", False))
+                        qualified_day = bool(
+                            eng_map.get("qualified", False)
+                            or meaningful_chats >= 2
+                            or sessions_done >= 1
+                            or trusted_user_turns >= 2
+                        )
+                        if qualified_day:
+                            mean_v = (sum(turn_valences) / len(turn_valences)) if turn_valences else 0.0
+                            max_loop_u = max(
+                                (float(lp.get("unresolved_tension", 0.0) or 0.0) for lp in inputs["active_loops"]),
+                                default=0.0,
+                            )
+                            a_bond = max(
+                                0.0,
+                                min(
+                                    1.0,
+                                    0.28
+                                    + 0.25 * max(0.0, mean_v)
+                                    + (0.15 if sessions_done >= 1 else 0.0)
+                                    + (0.10 if late_night_shared else 0.0),
+                                ),
+                            )
+                            z_rec = max(
+                                0.20,
+                                min(
+                                    0.95,
+                                    0.58 + 0.04 * min(6, meaningful_chats + trusted_user_turns) + 0.15 * mean_v,
+                                ),
+                            )
+                            a_ign = (
+                                max(0.0, min(0.75, 0.45 * max_loop_u))
+                                if (max_loop_u > 0.65 and mean_v < -0.25)
+                                else 0.0
+                            )
+                            aff_eng.update_attachment(
+                                provenance="user_explicit",
+                                session_tainted=False,
+                                c_pre=pre_c,
+                                a_bond=a_bond,
+                                a_ign=a_ign,
+                                z_rec=z_rec,
+                            )
+                        nrem_info["t3_updated"] = True
+
+                    if state is not None and hasattr(state, "sync_to_state_vector"):
+                        try:
+                            state.sync_to_state_vector()
+                        except Exception:
+                            pass
+                    if hasattr(memory, "save_affect_state"):
+                        try:
+                            memory.save_affect_state(aff_eng, now=now_wall)
+                        except Exception:
+                            logger.debug("Failed persisting Stage A affect_state", exc_info=True)
+                    memory.set_meta("last_nrem_consolidation_date", today_str)
+                    self._last_nrem_date = today_str
+
+                # Refresh active loops after pruning/expiry
+                refreshed_loops: list[dict[str, Any]] = []
+                if hasattr(memory, "list_open_loops"):
+                    try:
+                        for loop in memory.list_open_loops(statuses=("open", "surfaced"), limit=8):
+                            trust = str(loop.get("source_trust", "") or "").strip().lower()
+                            if trust not in OPEN_LOOP_TRUSTED_SOURCES:
+                                continue
+                            refreshed_loops.append(dict(loop))
+                    except Exception:
+                        refreshed_loops = list(inputs["active_loops"])
+                else:
+                    refreshed_loops = list(inputs["active_loops"])
+
+                # Build query seed from today's trusted signals for older mood-congruent REM memories
+                seed_parts: list[str] = []
+                for lp in refreshed_loops[:2]:
+                    t_txt = _clean_text(lp.get("topic", ""), max_len=60)
+                    if t_txt:
+                        seed_parts.append(t_txt)
+                for st in inputs["salient_turns"][:2]:
+                    c_txt = _clean_text(st.get("content", ""), max_len=80)
+                    if c_txt:
+                        seed_parts.append(c_txt)
+                if not seed_parts:
+                    seed_parts.extend(inputs["chat_lines"][-2:])
+                if not seed_parts:
+                    seed_parts.extend(inputs["session_lines"][:2])
+                if not seed_parts:
+                    seed_parts.extend(inputs["memory_lines"][:2])
+
+                older_mood_mems = self._gather_older_mood_congruent_memories(
+                    memory,
+                    today_str=today_str,
+                    aff_eng=aff_eng,
+                    query_seed=" ".join(seed_parts),
+                )
+                return aff_eng, nrem_info, refreshed_loops, older_mood_mems
+
+            aff_eng, nrem_stats, refreshed_loops, older_mood_memories = await asyncio.to_thread(_run_stage_a_nrem)
+
+            # ------------------------------------------------------------------
+            # Stage B: REM 1st-Person Autobiographical Journal & Belief Synthesis
+            # ------------------------------------------------------------------
             active_loop_summary = [
                 {
                     "id": int(lp["id"]),
                     "topic": _clean_text(lp.get("topic", ""), max_len=100),
                     "status": str(lp.get("status", "open")),
+                    "unresolved_tension": round(float(lp.get("unresolved_tension", 0.0) or 0.0), 3),
                 }
-                for lp in inputs["active_loops"]
+                for lp in refreshed_loops
                 if lp.get("id") is not None
             ]
             active_loop_ids = {item["id"] for item in active_loop_summary}
 
+            existing_beliefs = (
+                list(aff_eng.autobiographical_beliefs[-6:])
+                if aff_eng is not None
+                else []
+            )
             prompt = (
-                f"End-of-day episodic summary for {today_str}.\n"
+                f"End-of-day REM sleep consolidation & 1st-person desk journal for {today_str}.\n"
                 f"Trusted focus sessions: {json.dumps(inputs['session_lines'], ensure_ascii=True)}\n"
                 f"Trusted persistent goals/prefs/habits: {json.dumps(inputs['memory_lines'], ensure_ascii=True)}\n"
                 f"Trusted assistant activity (last 24h): {json.dumps(inputs['activity_lines'], ensure_ascii=True)}\n"
                 f"Trusted user chats: {json.dumps(inputs['chat_lines'], ensure_ascii=True)}\n"
+                f"High-salience trusted turns (top 8): {json.dumps(inputs['salient_turns'], ensure_ascii=True)}\n"
+                f"Untainted inner subvocal reactions today: {json.dumps(inputs['trusted_subvocals'], ensure_ascii=True)}\n"
+                f"Older mood-congruent memories: {json.dumps(older_mood_memories, ensure_ascii=True)}\n"
+                f"Current 1st-person self-beliefs: {json.dumps(existing_beliefs, ensure_ascii=True)}\n"
                 f"Active open_loops: {json.dumps(active_loop_summary, ensure_ascii=True)}\n"
                 "Return ONLY a single JSON object with:\n"
-                "- \"diary_entry\": 1-3 sentence plain-English Kiri journal reflection (<= 480 chars)\n"
+                "- \"diary_entry\": 1-3 sentence candid 1st-person Kiri desk-journal reflection (\"I ...\", <= 480 chars) "
+                "capturing how today actually felt from your window-sill (no corporate bullets, no fake mysticism)\n"
                 "- \"highlights\": array of short trusted bullet strings\n"
+                "- \"self_belief_updates\": up to 2 concise 1st-person relational/self-insights (<= 220 chars each) "
+                "grounded in today's trusted interactions (empty array if none earned)\n"
                 "- \"durable_candidates\": up to 3 objects {\"category\": \"goals|habits|preferences|running_jokes\", "
                 "\"content\": \"<short durable fact>\", \"importance\": 1..7}\n"
                 "- \"new_open_loops\": up to 2 unfinished thread objects {\"topic\": \"<short label>\", "
                 "\"context_summary\": \"<1 line>\", \"priority\": 1..10}\n"
-                "- \"resolved_loop_ids\": array of integer IDs from Active open_loops clearly resolved today."
+                "- \"resolved_loop_ids\": array of integer IDs from Active open_loops clearly resolved today\n"
+                "- \"reframed_loops\": optional array of up to 3 objects {\"id\": <int from Active open_loops>, "
+                "\"action\": \"soften\"|\"resolve\", \"subvocal_seed\": \"<calm 1st-person reframe>\"} "
+                "to soften or resolve lingering open loops."
             )
 
             snark_locked = bool(state and state.snark_locked)
@@ -837,8 +1274,15 @@ class EpisodicEngine:
                     except Exception:
                         inner_life_summary = ""
 
+            somatic_state = ""
+            if aff_eng is not None:
+                try:
+                    somatic_state = self._somatic_transducer.transduce(aff_eng.snapshot(), strict=True)
+                except Exception:
+                    somatic_state = ""
+
             brain_ctx = _make_brain_context(
-                local_time_str=self._now_dt_provider().strftime("%Y-%m-%d %H:%M (%A)"),
+                local_time_str=local_dt.strftime("%Y-%m-%d %H:%M (%A)"),
                 snark_locked=snark_locked,
                 frustration_active=frustration,
                 auto_grounded=auto_grounded,
@@ -849,6 +1293,7 @@ class EpisodicEngine:
                 active_memory_inventory=None,
                 familiarity_summary=inputs["fam_line"],
                 inner_life_summary=inner_life_summary,
+                somatic_state=somatic_state,
             )
             messages = brain.build_messages(
                 prompt,
@@ -909,20 +1354,147 @@ class EpisodicEngine:
                             mood_snapshot = {str(k): float(v) for k, v in axes.items()}
                     except Exception:
                         mood_snapshot = {}
+            if not mood_snapshot and aff_eng is not None:
+                mood_snapshot = {str(k): float(v) for k, v in aff_eng.project_to_5axes().items()}
 
             def _persist_consolidation() -> dict[str, Any]:
+                # 1. Persist up to 2 consolidated 1st-person self-belief updates (taint-blocked)
+                applied_beliefs: list[str] = []
+                raw_beliefs = data.get("self_belief_updates")
+                if (
+                    not session_tainted
+                    and isinstance(raw_beliefs, Sequence)
+                    and not isinstance(raw_beliefs, (str, bytes))
+                ):
+                    for raw_b in raw_beliefs:
+                        if len(applied_beliefs) >= 2:
+                            break
+                        clean_b = _clean_text(raw_b, max_len=220)
+                        if not clean_b:
+                            continue
+                        if aff_eng is not None:
+                            if aff_eng.add_autobiographical_belief(
+                                clean_b,
+                                provenance="assistant_inferred",
+                                session_tainted=False,
+                            ):
+                                applied_beliefs.append(clean_b)
+                        else:
+                            applied_beliefs.append(clean_b)
+
+                # 2. Resolve and reframe/soften open_loops (U_m *= 0.55)
+                resolved_ids: list[int] = []
+                raw_resolved = data.get("resolved_loop_ids")
+                if (
+                    hasattr(memory, "resolve_open_loop")
+                    and isinstance(raw_resolved, Sequence)
+                    and not isinstance(raw_resolved, (str, bytes))
+                ):
+                    for raw_lid in raw_resolved:
+                        if isinstance(raw_lid, bool):
+                            continue
+                        try:
+                            lid = int(raw_lid)
+                        except (TypeError, ValueError):
+                            continue
+                        if lid not in active_loop_ids:
+                            continue
+                        if memory.resolve_open_loop(lid, status="resolved", now=now_wall):
+                            resolved_ids.append(lid)
+
+                reframed_ids: list[int] = []
+                raw_reframed = data.get("reframed_loops")
+                if isinstance(raw_reframed, Sequence) and not isinstance(raw_reframed, (str, bytes)):
+                    for item in raw_reframed:
+                        if len(reframed_ids) >= 3:
+                            break
+                        lid_raw: Any = None
+                        action = "soften"
+                        seed_opt: str | None = None
+                        if isinstance(item, Mapping):
+                            lid_raw = item.get("id")
+                            action = str(item.get("action", "soften") or "soften").strip().lower()
+                            raw_seed = item.get("subvocal_seed")
+                            if isinstance(raw_seed, str) and raw_seed.strip():
+                                seed_opt = _clean_text(raw_seed, max_len=240)
+                        elif not isinstance(item, bool):
+                            lid_raw = item
+                        if isinstance(lid_raw, bool) or lid_raw is None:
+                            continue
+                        try:
+                            lid = int(lid_raw)
+                        except (TypeError, ValueError):
+                            continue
+                        if lid not in active_loop_ids or lid in resolved_ids:
+                            continue
+                        if action == "resolve" and hasattr(memory, "resolve_open_loop"):
+                            if memory.resolve_open_loop(lid, status="resolved", now=now_wall):
+                                resolved_ids.append(lid)
+                                reframed_ids.append(lid)
+                        elif hasattr(memory, "update_open_loop_affect"):
+                            upd = memory.update_open_loop_affect(
+                                lid,
+                                tension_scale=0.55,
+                                subvocal_seed=seed_opt,
+                            )
+                            if upd is not None:
+                                reframed_ids.append(lid)
+
+                # 3. Compute post-consolidation affective diary stamps & persist diary
+                diary_val = 0.0
+                diary_aro = 0.35
+                if aff_eng is not None:
+                    diary_val, diary_aro, _dom = aff_eng.core_affect()
+                remaining_tension = 0.0
+                if hasattr(memory, "list_open_loops"):
+                    try:
+                        rem_loops = memory.list_open_loops(statuses=("open", "surfaced"), limit=10)
+                        remaining_tension = max(
+                            (float(lp.get("unresolved_tension", 0.0) or 0.0) for lp in rem_loops),
+                            default=0.0,
+                        )
+                    except Exception:
+                        remaining_tension = 0.0
+
                 diary_row: dict[str, Any] | None = None
                 if hasattr(memory, "upsert_episodic_diary"):
-                    diary_row = memory.upsert_episodic_diary(
-                        diary_date=today_str,
-                        entry_text=diary_text,
-                        mood_snapshot=mood_snapshot,
-                        highlights=highlights,
-                        source_turn_ids=inputs["turn_ids"],
-                        now=now_wall,
-                    )
+                    diary_kw: dict[str, Any] = {
+                        "diary_date": today_str,
+                        "entry_text": diary_text,
+                        "mood_snapshot": mood_snapshot,
+                        "highlights": highlights,
+                        "source_turn_ids": inputs["turn_ids"],
+                        "now": now_wall,
+                    }
+                    try:
+                        sig_params = inspect.signature(memory.upsert_episodic_diary).parameters
+                    except (TypeError, ValueError):
+                        sig_params = {}
+                    if "valence" in sig_params:
+                        diary_kw["valence"] = diary_val
+                    if "arousal" in sig_params:
+                        diary_kw["arousal"] = diary_aro
+                    if "unresolved_tension" in sig_params:
+                        diary_kw["unresolved_tension"] = remaining_tension
+                    if "self_belief_delta" in sig_params:
+                        diary_kw["self_belief_delta"] = applied_beliefs
+                    diary_row = memory.upsert_episodic_diary(**diary_kw)
                 memory.set_meta("last_episodic_diary_date", today_str)
 
+                # 4. Persist updated affect_state (including new autobiographical beliefs)
+                if aff_eng is not None:
+                    if state is not None and hasattr(state, "sync_to_state_vector"):
+                        try:
+                            state.sync_to_state_vector()
+                        except Exception:
+                            pass
+                    if hasattr(memory, "save_affect_state"):
+                        try:
+                            memory.save_affect_state(aff_eng, now=now_wall)
+                        except Exception:
+                            logger.debug("Failed persisting Stage B affect_state", exc_info=True)
+
+                # 5. Deduped durable memory candidates
                 promoted: list[MemoryRecord] = []
                 raw_cands = data.get("durable_candidates")
                 if isinstance(raw_cands, Sequence) and not isinstance(raw_cands, (str, bytes)):
@@ -959,6 +1531,7 @@ class EpisodicEngine:
                         except Exception:
                             logger.debug("Failed adding consolidated durable candidate", exc_info=True)
 
+                # 6. New open_loops from REM consolidation
                 created_loops: list[dict[str, Any]] = []
                 raw_loops = data.get("new_open_loops")
                 if (
@@ -993,25 +1566,6 @@ class EpisodicEngine:
                         except Exception:
                             logger.debug("Failed creating open_loop from diary consolidation", exc_info=True)
 
-                resolved_ids: list[int] = []
-                raw_resolved = data.get("resolved_loop_ids")
-                if (
-                    hasattr(memory, "resolve_open_loop")
-                    and isinstance(raw_resolved, Sequence)
-                    and not isinstance(raw_resolved, (str, bytes))
-                ):
-                    for raw_lid in raw_resolved:
-                        if isinstance(raw_lid, bool):
-                            continue
-                        try:
-                            lid = int(raw_lid)
-                        except (TypeError, ValueError):
-                            continue
-                        if lid not in active_loop_ids:
-                            continue
-                        if memory.resolve_open_loop(lid, status="resolved", now=now_wall):
-                            resolved_ids.append(lid)
-
                 legacy_rec: MemoryRecord | None = None
                 if create_legacy_followup and not has_v2_diary:
                     if memory.get_meta("last_episodic_digest_date") != today_str:
@@ -1033,6 +1587,9 @@ class EpisodicEngine:
                     "promoted_memories": promoted,
                     "created_loops": created_loops,
                     "resolved_loop_ids": resolved_ids,
+                    "reframed_loop_ids": reframed_ids,
+                    "self_belief_updates": applied_beliefs,
+                    "nrem_stats": nrem_stats,
                     "legacy_record": legacy_rec,
                 }
 
@@ -1040,6 +1597,177 @@ class EpisodicEngine:
             self._last_diary_date = today_str
             self._last_digest_date = today_str
             return result
+
+    async def maybe_run_zeigarnik_rumination(
+        self,
+        memory: MemoryStore,
+        brain: Any,
+        *,
+        state: CompanionState | None = None,
+        idle_seconds: float = 900.0,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Run at most one short off-peak 1st-person Zeigarnik rumination pass with vagal damping (§5.3).
+
+        Triggers on idle_seconds >= 900 when is_deepseek_offpeak() and runtime/resource guards hold
+        (not fullscreen, not privacy_mode, not high_load, battery healthy), selecting the highest-tension
+        trusted open_loop with unresolved_tension > 0.50 and rumination_count < 2, storing the private
+        1st-person reflection in open_loops.subvocal_seed, incrementing rumination_count, and decaying
+        unresolved_tension *= 0.72.
+        """
+        if not self.config.enabled:
+            return None
+        try:
+            idle_s = float(idle_seconds)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(idle_s) or idle_s < 900.0:
+            return None
+
+        eff_utc = self._resolve_now_utc(now_utc)
+        if not is_deepseek_offpeak(eff_utc, holidays=self.config.offpeak_holidays):
+            return None
+
+        if brain is None or not hasattr(brain, "call_deepseek_json"):
+            return None
+        privacy_active = bool(getattr(brain, "privacy_mode", False)) or (
+            bool(getattr(state, "privacy_mode", False)) if state is not None else False
+        )
+        if privacy_active:
+            return None
+        if state is not None:
+            if bool(getattr(state, "fullscreen_active", False)):
+                return None
+            if hasattr(state, "has_fact"):
+                if state.has_fact("power.battery_low") or state.has_fact("ambient.low_battery.cooldown"):
+                    return None
+                if state.has_fact("system.high_load") or state.has_fact("ambient.high_load.cooldown"):
+                    return None
+        if hasattr(brain, "config") and not bool(getattr(brain.config, "enabled", True)):
+            return None
+        if hasattr(brain, "_resolve_api_key") and not brain._resolve_api_key():
+            return None
+        if memory is None or not hasattr(memory, "list_open_loops") or not hasattr(memory, "update_open_loop_affect"):
+            return None
+
+        async with self._rumination_lock:
+            def _pick_target() -> dict[str, Any] | None:
+                loops = memory.list_open_loops(statuses=("open", "surfaced"), limit=10)
+                eligible: list[dict[str, Any]] = []
+                for lp in loops:
+                    trust = str(lp.get("source_trust", "") or "").strip().lower()
+                    if trust not in OPEN_LOOP_TRUSTED_SOURCES:
+                        continue
+                    rum_cnt = int(lp.get("rumination_count", 0) or 0)
+                    u_val = float(lp.get("unresolved_tension", 0.0) or 0.0)
+                    if rum_cnt < 2 and u_val > 0.50:
+                        eligible.append(dict(lp))
+                if not eligible:
+                    return None
+                eligible.sort(
+                    key=lambda item: (
+                        float(item.get("unresolved_tension", 0.0) or 0.0),
+                        int(item.get("priority", 5) or 5),
+                        float(item.get("created_at", 0.0) or 0.0),
+                    ),
+                    reverse=True,
+                )
+                return eligible[0]
+
+            target = await asyncio.to_thread(_pick_target)
+            if target is None:
+                return None
+
+            loop_id = int(target["id"])
+            old_tension = float(target.get("unresolved_tension", 0.0) or 0.0)
+            topic = _clean_text(target.get("topic", ""), max_len=100)
+            ctx_sum = _clean_text(target.get("context_summary", ""), max_len=180)
+            prev_seed = _clean_text(target.get("subvocal_seed", ""), max_len=180)
+
+            aff_eng, _attached = self._resolve_affect_engine(memory, state)
+            somatic_state = ""
+            if aff_eng is not None:
+                try:
+                    somatic_state = self._somatic_transducer.transduce(aff_eng.snapshot(), strict=True)
+                except Exception:
+                    somatic_state = ""
+
+            snark_locked = bool(state and state.snark_locked)
+            frustration = bool(state and state.frustration_active)
+            auto_grounded = bool(
+                state.is_auto_grounded()
+                if (state is not None and hasattr(state, "is_auto_grounded"))
+                else getattr(state, "auto_grounded", False)
+            )
+            brain_ctx = _make_brain_context(
+                local_time_str=self._now_dt_provider().strftime("%Y-%m-%d %H:%M (%A)"),
+                snark_locked=snark_locked,
+                frustration_active=frustration,
+                auto_grounded=auto_grounded,
+                privacy_mode=privacy_active,
+                actions_allowed=False,
+                lookup_allowed=False,
+                screen_peek_allowed=False,
+                somatic_state=somatic_state,
+            )
+            prompt = (
+                f"Quiet idle reflection ({int(idle_s // 60)}m quiet) on an unresolved thread.\n"
+                f"Thread topic: {topic!r}\n"
+                f"Context: {ctx_sum!r}\n"
+                f"Prior inner thought: {prev_seed!r}\n"
+                "Return ONLY a single JSON object:\n"
+                "- \"subvocal_seed\": 1-2 short, grounded 1st-person private sentences (<= 200 chars, ~60 tokens) "
+                "processing what lingered and how to meet them steadily when they return (no melodrama, no emotion-variable jargon)."
+            )
+            messages = brain.build_messages(
+                prompt,
+                context=brain_ctx,
+                mode="banter",
+                include_history=False,
+            )
+            try:
+                call_res = await brain.call_deepseek_json(
+                    messages,
+                    reasoning_effort="none",
+                    max_tokens=180,
+                    timeout_s=max(1.0, self.config.llm_timeout_s),
+                )
+            except Exception as exc:
+                logger.warning("Idle Zeigarnik rumination DeepSeek call failed (%s); skipping.", exc)
+                return None
+
+            data = call_res.get("data") if isinstance(call_res, Mapping) else None
+            if not isinstance(data, Mapping):
+                return None
+            raw_seed = (
+                data.get("subvocal_seed")
+                or data.get("subvocal")
+                or data.get("reflection")
+                or data.get("thought")
+                or data.get("bubble")
+                or ""
+            )
+            seed_clean = _clean_text(raw_seed, max_len=280)
+            if not seed_clean:
+                return None
+
+            updated_loop = await asyncio.to_thread(
+                memory.update_open_loop_affect,
+                loop_id,
+                tension_scale=0.72,
+                subvocal_seed=seed_clean,
+                increment_rumination=True,
+            )
+            if updated_loop is None:
+                return None
+            return {
+                "loop": updated_loop,
+                "loop_id": loop_id,
+                "subvocal_seed": seed_clean,
+                "old_tension": old_tension,
+                "new_tension": float(updated_loop.get("unresolved_tension", old_tension * 0.72)),
+                "rumination_count": int(updated_loop.get("rumination_count", 1)),
+            }
 
     async def maybe_generate_daily_digest(
         self,
