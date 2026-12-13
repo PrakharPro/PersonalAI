@@ -6,18 +6,28 @@ import logging
 import re
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from typing import Any
 
-from core.brain import BrainContext, BrainResponse
+from core.affect import (
+    AppraisalClassifier,
+    KiriAffectEngine,
+    compute_late_night,
+    compute_ostracism,
+    compute_reciprocity,
+    compute_struggle,
+)
+from core.brain import AffectInferenceModulation, BrainContext, BrainResponse
 from core.bus import Event, Priority
 from core.gate import ReactionIntent
 from core.loader import PluginContext, rule
 from core.memory import DEFAULT_CHAT_TURNS_MAX_ROWS, format_activity_micro_entry, format_familiarity_context
+from core.somatic import SomaticTransducer
 from core.state import CompanionState
 from core.tools.approval import DEFAULT_APPROVAL_TTL_S, PendingApproval, classify_approval_reply
+from core.tools.approval_cards import build_approval_card
 from core.tools.registry import ToolContext
 from core.vision import DEFAULT_PEEK_DENYLIST, capture_screen_on_demand, check_sensitive_window
 from plugins.rules.late_night import is_late_night_time
@@ -129,6 +139,8 @@ _RSI_STATUS_EXACT = frozenset({"rsi status", "/rsi status"})
 _RSI_DIFF_RE = re.compile(r"^(?:/?rsi\s+diff)\s+#?(\d+)$", flags=re.IGNORECASE)
 _RSI_MERGE_RE = re.compile(r"^(?:/?merge\s+rsi)\s+#?(\d+)$", flags=re.IGNORECASE)
 _RSI_REJECT_RE = re.compile(r"^(?:/?reject\s+rsi)\s+#?(\d+)$", flags=re.IGNORECASE)
+_PROJECTS_LIST_EXACT = frozenset({"projects", "/projects"})
+_PROJECT_CANCEL_RE = re.compile(r"^(?:/?project\s+cancel)\s+#?(\d+)$", flags=re.IGNORECASE)
 _CODING_PROCESS_HINTS: tuple[str, ...] = (
     "code.exe",
     "cursor.exe",
@@ -190,6 +202,15 @@ _UNBACKED_MUTATION_RE = re.compile(
     r".{0,48}\b(?:memor(?:y|ies)|goal(?:s)?|habit(?:s)?|preference(?:s)?|joke(?:s)?|session|contract|focus|snark|privacy)\b",
     flags=re.IGNORECASE,
 )
+_PROJECT_INTENT_RE = re.compile(
+    r"\b(create|make|new|start|scaffold|build|set up)\b.{0,32}\b(folder|directory|project|app|repo)\b",
+    flags=re.IGNORECASE,
+)
+_UNBACKED_PROJECT_CLAIM_RE = re.compile(
+    r"\b(?:created|made|set up|initiali[sz]ed|scaffolded|built|wrote|generated|implemented|finished|completed)\b"
+    r".{0,48}\b(?:folder|directory|project|repo(?:sitory)?|files?|app|scaffold|feature)\b",
+    flags=re.IGNORECASE,
+)
 _UNBACKED_NEGATION_RE = re.compile(
     r"\b(?:no|none|nothing|already|empty|haven't|have not|didn't|did not|couldn't|could not|can't|cannot|not)\b",
     flags=re.IGNORECASE,
@@ -226,6 +247,14 @@ def is_activity_log_intent(text: str) -> bool:
     if not raw:
         return False
     return bool(_ACTIVITY_WORD_RE.search(raw) or _ACTIVITY_PHRASE_RE.search(raw))
+
+
+def is_project_intent(text: str) -> bool:
+    """Return True when user text asks to create, scaffold, build, or start a project/folder."""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    return bool(_PROJECT_INTENT_RE.search(raw))
 
 
 def _sanitize_activity_text(text: Any, *, max_len: int = 200) -> str:
@@ -620,6 +649,24 @@ def classify_quick_reply(
             argument=rsi_reject_m.group(1),
         )
 
+    if low_norm in _PROJECTS_LIST_EXACT:
+        return QuickReplyClassification(
+            kind="projects_list",
+            mode="banter",
+            needs_vision=False,
+            clean_text=raw,
+        )
+
+    proj_cancel_m = _PROJECT_CANCEL_RE.fullmatch(low_norm)
+    if proj_cancel_m:
+        return QuickReplyClassification(
+            kind="project_cancel",
+            mode="banter",
+            needs_vision=False,
+            clean_text=raw,
+            argument=proj_cancel_m.group(1),
+        )
+
     matched_ws, ws_alias = _strip_ci_prefix(raw, _WORKSPACE_SET_PREFIXES)
     if matched_ws:
         return QuickReplyClassification(
@@ -715,6 +762,74 @@ def _format_rolling_summary(summary: Any) -> str:
     )
 
 
+_LOOP_PRIO_RE = re.compile(r"\[prio=(\d+)\]")
+
+
+def _format_elapsed_label(elapsed_s: float) -> str:
+    secs = max(0, int(round(float(elapsed_s))))
+    if secs >= 86400:
+        days = secs // 86400
+        hours = (secs % 86400) // 3600
+        return f"{days}d {hours}h" if hours > 0 else f"{days}d"
+    if secs >= 3600:
+        hours = secs // 3600
+        mins = (secs % 3600) // 60
+        return f"{hours}h {mins}m" if mins > 0 else f"{hours}h"
+    if secs >= 60:
+        return f"{secs // 60}m"
+    return f"{secs}s"
+
+
+def _format_memory_age(age_s: float) -> str:
+    secs = max(0, int(round(float(age_s))))
+    if secs < 60:
+        return "just now"
+    if secs < 3600:
+        return f"{secs // 60}m ago"
+    if secs < 86400:
+        return f"{secs // 3600}h ago"
+    return f"{secs // 86400}d ago"
+
+
+def _extract_loop_priority(loop_line: str) -> int:
+    m = _LOOP_PRIO_RE.search(str(loop_line or ""))
+    if m is None:
+        return 5
+    try:
+        return int(m.group(1))
+    except ValueError:
+        return 5
+
+
+def _extract_hypervigilant_cues(
+    clean_text: str,
+    *,
+    user_len_ewma: float,
+    reply_gap_s: float | None,
+    unanswered_bid: bool,
+) -> dict[str, Any]:
+    """Extract purely objective conversational deltas for M_sec > 0.58 micro-cue sensitivity (§5.3)."""
+    cues: dict[str, Any] = {}
+    txt = str(clean_text or "").strip()
+    if user_len_ewma >= 16.0 and txt:
+        ratio = len(txt) / float(user_len_ewma)
+        if ratio < 0.25:
+            cues["msg_len_ratio"] = round(ratio, 2)
+    if (
+        txt
+        and len(txt) <= 18
+        and txt.endswith(".")
+        and not txt.endswith("...")
+        and len(txt.split()) <= 3
+    ):
+        cues["abrupt_period"] = True
+    if reply_gap_s is not None and reply_gap_s >= 180.0:
+        cues["reply_gap"] = _format_elapsed_label(reply_gap_s)
+    if unanswered_bid:
+        cues["unanswered_bid"] = True
+    return cues
+
+
 @rule(
     "brain_chat",
     subscribes=(
@@ -731,6 +846,7 @@ def _format_rolling_summary(summary: Any) -> str:
         "system.stopping",
         "chat.clear",
         "chat.cancel",
+        "chat.approval_response",
     ),
     priority=Priority.HIGH,
     description="Routes quick replies and brain queries through HybridBrain with shortcuts, vision, and memory",
@@ -744,12 +860,14 @@ class BrainChatRule:
         now_dt_provider: Callable[[], datetime] = datetime.now,
         wall_clock: Callable[[], float] = time.time,
         clock: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
         state_persist_debounce_s: float = 0.05,
         state_vector_flush_debounce_s: float = STATE_VECTOR_FLUSH_DEBOUNCE_S,
     ) -> None:
         self._now_dt_provider = now_dt_provider
         self._wall_clock = wall_clock
         self._clock = clock
+        self._sleep_fn = sleep_fn
         self._state_persist_debounce_s = max(0.0, float(state_persist_debounce_s))
         self._sv_debounce_s = max(0.0, float(state_vector_flush_debounce_s))
         self._ctx: PluginContext | None = None
@@ -773,12 +891,21 @@ class BrainChatRule:
         self._last_meaningful_mono: float | None = None
         self._last_meaningful_wall: float | None = None
         self._meaningful_hour_window: deque[tuple[float, float]] = deque()
+        self._recent_approval_resolution: tuple[str, str, float] | None = None
+        self._somatic_transducer: SomaticTransducer = SomaticTransducer()
+        self._last_user_msg_wall: float | None = None
+        self._last_kiri_msg_wall: float | None = None
+        self._last_kiri_msg_len: int = 0
+        self._user_msg_len_ewma: float = 0.0
+        self._neg_valence_since_wall: float | None = None
+        self._last_turn_hesitation_ms: int = 0
 
     async def start(self, ctx: PluginContext) -> None:
         self._ctx = ctx
         self._generation = 0
         self._active_task = None
         self._core_memories_cache = None
+        self._recent_approval_resolution = None
         self._cancel_persist_timer()
         self._cancel_sv_persist_timer()
         self._persist_dirty = False
@@ -789,6 +916,12 @@ class BrainChatRule:
         self._last_meaningful_mono = None
         self._last_meaningful_wall = None
         self._meaningful_hour_window.clear()
+        self._last_user_msg_wall = None
+        self._last_kiri_msg_wall = None
+        self._last_kiri_msg_len = 0
+        self._user_msg_len_ewma = 0.0
+        self._neg_valence_since_wall = None
+        self._last_turn_hesitation_ms = 0
 
         vision_cfg = ctx.global_config.get("vision", {}) if isinstance(ctx.global_config, Mapping) else {}
         if not isinstance(vision_cfg, Mapping):
@@ -867,6 +1000,24 @@ class BrainChatRule:
                             self._sv_last_flushed_axes = dict(state.state_vector.axes)
                 except Exception:
                     logger.debug("Failed loading inner_life_state", exc_info=True)
+
+            if (
+                state is not None
+                and not bool(getattr(state, "_affect_rehydrated", False))
+                and hasattr(state, "rehydrate_affect_state")
+                and hasattr(ctx.memory, "load_affect_state")
+            ):
+                try:
+                    aff_row = await asyncio.to_thread(ctx.memory.load_affect_state)
+                    if isinstance(aff_row, Mapping):
+                        state.rehydrate_affect_state(
+                            aff_row,
+                            now_wall=float(self._wall_clock()),
+                            local_dt=self._now_dt_provider(),
+                        )
+                        setattr(state, "_affect_rehydrated", True)
+                except Exception:
+                    logger.debug("Failed loading affect_state", exc_info=True)
 
             if (
                 ctx.brain is not None
@@ -1054,6 +1205,13 @@ class BrainChatRule:
                 if hasattr(sv, "mark_flushed"):
                     sv.mark_flushed()
                 self._sv_last_flushed_axes = dict(axes)
+                aff_eng = getattr(state, "affect_engine", None)
+                if aff_eng is not None and hasattr(ctx.memory, "save_affect_state"):
+                    await asyncio.to_thread(
+                        ctx.memory.save_affect_state,
+                        aff_eng.to_db_dict(),
+                        now=now_wall,
+                    )
             except Exception:
                 logger.debug("Failed persisting inner_life_state", exc_info=True)
 
@@ -1225,6 +1383,119 @@ class BrainChatRule:
             )
         )
 
+    def _emit_approval_requested(self, pending: PendingApproval, ctx: PluginContext) -> None:
+        card = build_approval_card(
+            pending,
+            global_config=ctx.global_config,
+            memory=ctx.memory,
+        )
+        ctx.bus.emit_nowait(
+            Event(
+                topic="approval.requested",
+                payload=card,
+                source="brain_chat",
+                priority=Priority.HIGH,
+            )
+        )
+
+    def _emit_approval_resolved(self, approval_id: str, outcome: str) -> None:
+        clean_id = str(approval_id or "").strip()
+        if self._ctx is None or not clean_id:
+            return
+        self._ctx.bus.emit_nowait(
+            Event(
+                topic="approval.resolved",
+                payload={"approval_id": clean_id, "outcome": str(outcome)},
+                source="brain_chat",
+                priority=Priority.HIGH,
+            )
+        )
+
+    async def _resolve_pending_approval(
+        self,
+        *,
+        pending: PendingApproval,
+        decision: str,
+        surface: str,
+        snark_locked_now: bool,
+    ) -> bool:
+        if self._ctx is None:
+            return False
+        state = self._state()
+        if state is None:
+            return False
+
+        now_mono = self._clock()
+        approval_id = str(getattr(pending, "tool_call_id", "") or "").strip()
+        if pending.is_expired(now_mono):
+            state.clear_pending_approval()
+            self._recent_approval_resolution = (approval_id, "expired", now_mono)
+            self._emit_approval_resolved(approval_id, "expired")
+            await self._log_activity(
+                self._ctx.memory,
+                "tool_denied",
+                f"{pending.tool_name} denied: approval expired",
+                trigger_source="user_chat",
+            )
+            if decision == "approve":
+                self._emit_reply_intent(
+                    text=f"Approval for `{pending.tool_name}` expired—ask again if you still want me to run it.",
+                    pose="grounded" if snark_locked_now else "chill",
+                    surface=surface,
+                )
+                return True
+            return False
+
+        if decision == "approve":
+            state.clear_pending_approval()
+            self._recent_approval_resolution = (approval_id, "approved", now_mono)
+            self._emit_approval_resolved(approval_id, "approved")
+            if self._ctx.brain is not None and self._ctx.tools is not None:
+                self._generation += 1
+                gen = self._generation
+                prev_task = self._active_task
+                if prev_task is not None and not prev_task.done():
+                    prev_task.cancel()
+                task = asyncio.create_task(
+                    self._run_approved_tool_turn(
+                        gen=gen,
+                        pending=pending,
+                        surface=surface,
+                    ),
+                    name=f"brain_chat:approve:{gen}",
+                )
+                self._active_task = task
+                return True
+            return False
+
+        if decision == "deny":
+            state.clear_pending_approval()
+            self._recent_approval_resolution = (approval_id, "denied", now_mono)
+            self._emit_approval_resolved(approval_id, "denied")
+            await self._log_activity(
+                self._ctx.memory,
+                "tool_denied",
+                f"{pending.tool_name} denied by user",
+                trigger_source="user_chat",
+            )
+            self._emit_reply_intent(
+                text=f"Cancelled `{pending.tool_name}`.",
+                pose="grounded" if snark_locked_now else "chill",
+                surface=surface,
+            )
+            return True
+
+        state.clear_pending_approval()
+        self._recent_approval_resolution = (approval_id, "superseded", now_mono)
+        self._emit_approval_resolved(approval_id, "superseded")
+        await self._log_activity(
+            self._ctx.memory,
+            "tool_denied",
+            f"{pending.tool_name} denied (unrelated reply)",
+            trigger_source="user_chat",
+        )
+        return False
+
     def _emit_reply_intent(
         self,
         *,
@@ -1301,6 +1572,14 @@ class BrainChatRule:
             return
 
         if event.topic == "system.stopping":
+            self._recent_approval_resolution = None
+            state = self._state()
+            if state is not None:
+                pending = state.clear_pending_approval()
+                if pending is not None:
+                    old_id = str(getattr(pending, "tool_call_id", "") or "").strip()
+                    if old_id:
+                        self._emit_approval_resolved(old_id, "superseded")
             self._cancel_persist_timer()
             self._cancel_sv_persist_timer()
             await self.flush_runtime_state()
@@ -1344,10 +1623,18 @@ class BrainChatRule:
 
         if event.topic == "chat.clear":
             self._generation += 1
+            self._recent_approval_resolution = None
             prev_task = self._active_task
             self._active_task = None
             if prev_task is not None and not prev_task.done():
                 prev_task.cancel()
+            state = self._state()
+            if state is not None:
+                pending = state.clear_pending_approval()
+                if pending is not None:
+                    old_id = str(getattr(pending, "tool_call_id", "") or "").strip()
+                    if old_id:
+                        self._emit_approval_resolved(old_id, "superseded")
             if self._ctx.brain is not None and hasattr(self._ctx.brain, "clear_history"):
                 self._ctx.brain.clear_history()
             if self._ctx.memory is not None and hasattr(self._ctx.memory, "clear_chat_turns"):
@@ -1365,6 +1652,41 @@ class BrainChatRule:
             if prev_task is not None and not prev_task.done():
                 prev_task.cancel()
             self._emit_chat_status("cancelled", "Cancelled")
+            return
+
+        if event.topic == "chat.approval_response":
+            source = str(event.source or "").strip().lower()
+            raw_prov = event.payload.get("provenance")
+            prov_str = str(raw_prov).strip().lower() if raw_prov is not None else ""
+            if (
+                source in _UNTRUSTED_EVENT_SOURCES
+                or source.startswith(("browser", "external", "webhook"))
+                or bool(event.payload.get("untrusted", False))
+                or prov_str != "user_explicit"
+            ):
+                logger.warning("Blocked untrusted chat.approval_response (source=%s, provenance=%s)", source, prov_str)
+                return
+            approval_id = str(event.payload.get("approval_id", "") or "").strip()
+            decision = str(event.payload.get("decision", "") or "").strip().lower()
+            if not approval_id or decision not in ("approve", "deny"):
+                return
+            state = self._state()
+            pending = getattr(state, "pending_approval", None) if state is not None else None
+            if pending is None or str(getattr(pending, "tool_call_id", "") or "").strip() != approval_id:
+                self._emit_approval_resolved(approval_id, "stale")
+                return
+            surface = (
+                "chat_window"
+                if str(event.payload.get("surface", "chat_window")).strip().lower() == "chat_window"
+                else "bubble"
+            )
+            snark_locked_now = _is_grounded_locked(state)
+            await self._resolve_pending_approval(
+                pending=pending,
+                decision=decision,
+                surface=surface,
+                snark_locked_now=snark_locked_now,
+            )
             return
 
         if event.topic not in ("user.quick_reply", "brain.query"):
@@ -1471,63 +1793,27 @@ class BrainChatRule:
         if is_trusted_user and event.topic == "user.quick_reply" and state is not None:
             pending = getattr(state, "pending_approval", None)
             if pending is not None:
-                now_mono = self._clock()
                 decision = classify_approval_reply(text)
-                if pending.is_expired(now_mono):
-                    state.clear_pending_approval()
-                    await self._log_activity(
-                        self._ctx.memory,
-                        "tool_denied",
-                        f"{pending.tool_name} denied: approval expired",
-                        trigger_source="user_chat",
-                    )
-                    if decision == "approve":
-                        self._emit_reply_intent(
-                            text=f"Approval for `{pending.tool_name}` expired—ask again if you still want me to run it.",
-                            pose="grounded" if snark_locked_now else "chill",
-                            surface=surface,
-                        )
-                        return
-                elif decision == "approve":
-                    state.clear_pending_approval()
-                    if self._ctx.brain is not None and self._ctx.tools is not None:
-                        self._generation += 1
-                        gen = self._generation
-                        prev_task = self._active_task
-                        if prev_task is not None and not prev_task.done():
-                            prev_task.cancel()
-                        task = asyncio.create_task(
-                            self._run_approved_tool_turn(
-                                gen=gen,
-                                pending=pending,
-                                surface=surface,
-                            ),
-                            name=f"brain_chat:approve:{gen}",
-                        )
-                        self._active_task = task
-                        return
-                elif decision == "deny":
-                    state.clear_pending_approval()
-                    await self._log_activity(
-                        self._ctx.memory,
-                        "tool_denied",
-                        f"{pending.tool_name} denied by user",
-                        trigger_source="user_chat",
-                    )
-                    self._emit_reply_intent(
-                        text=f"Cancelled `{pending.tool_name}`.",
-                        pose="grounded" if snark_locked_now else "chill",
-                        surface=surface,
-                    )
+                if await self._resolve_pending_approval(
+                    pending=pending,
+                    decision=decision,
+                    surface=surface,
+                    snark_locked_now=snark_locked_now,
+                ):
                     return
-                else:
-                    state.clear_pending_approval()
-                    await self._log_activity(
-                        self._ctx.memory,
-                        "tool_denied",
-                        f"{pending.tool_name} denied (unrelated reply)",
-                        trigger_source="user_chat",
+            elif self._recent_approval_resolution is not None:
+                decision = classify_approval_reply(text)
+                norm_tok = " ".join(text.lower().rstrip(".!").split())
+                if decision in ("approve", "deny") or norm_tok in ("y", "n"):
+                    recent_id, _recent_outcome, recent_ts = self._recent_approval_resolution
+                    approved_task_active = (
+                        self._active_task is not None
+                        and not self._active_task.done()
+                        and self._active_task.get_name().startswith("brain_chat:approve:")
                     )
+                    if approved_task_active or (self._clock() - recent_ts) <= 5.0:
+                        self._emit_approval_resolved(recent_id, "stale")
+                        return
 
         if is_trusted_user:
             if classified.kind == "jobs_list":
@@ -1742,6 +2028,61 @@ class BrainChatRule:
                         msg_text = f"Rejected RSI #{rid} ({res_dict.get('title', '')}) and removed its worktree."
                     except Exception as exc:
                         msg_text = f"Reject RSI #{rid} failed: {exc}"
+                self._emit_reply_intent(
+                    text=msg_text,
+                    pose="grounded" if snark_locked_now else "chill",
+                    surface=surface,
+                )
+                return
+
+            if classified.kind == "projects_list":
+                if self._ctx.memory is None or not hasattr(self._ctx.memory, "list_project_runs"):
+                    msg_text = "Project ledger is unavailable."
+                else:
+                    runs = await asyncio.to_thread(self._ctx.memory.list_project_runs, limit=8)
+                    if not runs:
+                        msg_text = "No project runs recorded yet."
+                    else:
+                        proj_cache: dict[int, str] = {}
+                        lines: list[str] = []
+                        for r in runs:
+                            pid = int(r["project_id"])
+                            if pid not in proj_cache and hasattr(self._ctx.memory, "get_project"):
+                                proj = await asyncio.to_thread(self._ctx.memory.get_project, pid)
+                                proj_cache[pid] = (
+                                    str(proj.get("slug", f"project_{pid}"))
+                                    if isinstance(proj, Mapping)
+                                    else f"project_{pid}"
+                                )
+                            slug = proj_cache.get(pid, f"project_{pid}")
+                            task_snip = _sanitize_activity_text(r.get("task", ""), max_len=60)
+                            lines.append(f"#{r['id']} {slug} [{r['status']}/{r['mode']}] {task_snip}")
+                        msg_text = (
+                            "Project Runs:\n" + "\n".join(lines)
+                            if surface == "chat_window"
+                            else "Projects: " + "; ".join(lines[:3])
+                        )
+                self._emit_reply_intent(
+                    text=msg_text,
+                    pose="grounded" if snark_locked_now else "chill",
+                    surface=surface,
+                )
+                return
+
+            if classified.kind == "project_cancel":
+                rid = int(classified.argument)
+                if rid <= 0:
+                    msg_text = "Specify a valid positive project run id to cancel."
+                else:
+                    await self._ctx.bus.publish(
+                        Event(
+                            topic="project.cancel.requested",
+                            payload={"run_id": rid, "provenance": "user_explicit"},
+                            source="brain_chat",
+                            priority=Priority.HIGH,
+                        )
+                    )
+                    msg_text = f"Requested cancellation of project run #{rid}."
                 self._emit_reply_intent(
                     text=msg_text,
                     pose="grounded" if snark_locked_now else "chill",
@@ -2209,11 +2550,23 @@ class BrainChatRule:
                 {"mode": mode, "provenance": provenance},
             )
 
+        self._recent_approval_resolution = None
         self._generation += 1
         gen = self._generation
         prev_task = self._active_task
         if prev_task is not None and not prev_task.done():
             prev_task.cancel()
+
+        unanswered_bid_snap = (
+            bool(state.get_fact("affect.last_proactive_unanswered", False))
+            if state is not None
+            else False
+        )
+        unanswered_wall_snap = (
+            state.get_fact("affect.last_proactive_bid_wall")
+            if state is not None
+            else None
+        )
 
         task = asyncio.create_task(
             self._run_brain_turn(
@@ -2225,6 +2578,8 @@ class BrainChatRule:
                 allow_actions=is_trusted_user,
                 is_user_reply=(event.topic == "user.quick_reply"),
                 surface=surface,
+                unanswered_bid_override=unanswered_bid_snap,
+                unanswered_wall_override=unanswered_wall_snap,
             ),
             name=f"brain_chat:turn:{gen}",
         )
@@ -2583,6 +2938,8 @@ class BrainChatRule:
         accepts_var_kw = any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
         )
+        if accepts_var_kw or "project_orchestrator" in tool_fields or "project_orchestrator" in sig_params:
+            kwargs["project_orchestrator"] = getattr(ctx, "project_orchestrator", None)
         if accepts_var_kw or "loaded_plugins" in tool_fields or "loaded_plugins" in sig_params:
             kwargs["loaded_plugins"] = getattr(ctx, "loaded_plugins", None)
         if accepts_var_kw or "load_errors" in tool_fields or "load_errors" in sig_params:
@@ -2605,6 +2962,20 @@ class BrainChatRule:
         active_contract = state.active_contract if state is not None else None
         work_signal = state.format_work_signal() if state is not None else ""
         inner_life_summary = self._evaluate_inner_life_summary(state)
+        somatic_state = ""
+        affect_modulation: AffectInferenceModulation | None = None
+        aff_eng = getattr(state, "affect_engine", None) if state is not None else None
+        if aff_eng is not None:
+            try:
+                snap = aff_eng.snapshot(last_hesitation_ms=self._last_turn_hesitation_ms)
+                somatic_state = self._somatic_transducer.transduce(
+                    snap,
+                    hesitation_ms=self._last_turn_hesitation_ms,
+                    strict=True,
+                )
+                affect_modulation = AffectInferenceModulation.from_snapshot(snap)
+            except Exception:
+                logger.debug("Failed building snapshot somatic state", exc_info=True)
         return _make_brain_context(
             local_time_str=self._now_dt_provider().strftime("%Y-%m-%d %H:%M (%A)"),
             active_window_process=cur_win.process if cur_win is not None else "",
@@ -2622,6 +2993,8 @@ class BrainChatRule:
             work_signal=work_signal,
             surface=surface,
             inner_life_summary=inner_life_summary,
+            somatic_state=somatic_state,
+            affect_modulation=affect_modulation,
         )
 
     async def _finalize_brain_response(
@@ -2641,6 +3014,7 @@ class BrainChatRule:
         is_activity_turn: bool,
         eff_surface: str,
         force_tainted: bool = False,
+        affect_turn_meta: Mapping[str, Any] | None = None,
     ) -> None:
         if gen != self._generation or self._ctx is None:
             return
@@ -2656,7 +3030,15 @@ class BrainChatRule:
             pending.needs_vision = needs_vision
             pending.allow_actions = allow_actions
             pending.provenance = provenance
+            old_pending = getattr(state_after, "pending_approval", None)
+            if old_pending is not None:
+                old_id = str(getattr(old_pending, "tool_call_id", "") or "").strip()
+                new_id = str(getattr(pending, "tool_call_id", "") or "").strip()
+                if old_id and old_id != new_id:
+                    self._emit_approval_resolved(old_id, "superseded")
+            self._recent_approval_resolution = None
             state_after.set_pending_approval(pending)
+            self._emit_approval_requested(pending, ctx)
             locked_now = _is_grounded_locked(state_after)
             self._emit_reply_intent(
                 text=resp.bubble,
@@ -2707,6 +3089,21 @@ class BrainChatRule:
             ):
                 final_bubble = "No changes were applied—no valid update action was emitted."
                 brain.replace_last_assistant_reply(final_bubble)
+
+        if (
+            provenance == "user_explicit"
+            and not turn_tainted
+            and getattr(resp, "pending_approval", None) is None
+            and getattr(resp, "tool_calls_executed", 0) == 0
+            and is_project_intent(clean_text)
+            and _UNBACKED_PROJECT_CLAIM_RE.search(final_bubble)
+            and not _UNBACKED_NEGATION_RE.search(final_bubble)
+        ):
+            final_bubble = (
+                "Nothing was created yet—no project tool ran. "
+                "Say the word and I'll set it up with project_create (you'll get an approval card)."
+            )
+            brain.replace_last_assistant_reply(final_bubble)
 
         if (
             resp.memory_candidate is not None
@@ -2773,6 +3170,135 @@ class BrainChatRule:
         reply_pose = "grounded" if locked_after else resp.mood
         reply_mood = "grounded" if locked_after else resp.mood
 
+        post_snap: Any = None
+        turn_hesitation_ms = int(getattr(resp, "hesitation_ms", 0) or 0)
+        if turn_hesitation_ms <= 0 and float(getattr(resp, "delay_seconds", 0.0) or 0.0) > 0.0:
+            turn_hesitation_ms = int(round(float(resp.delay_seconds) * 1000.0))
+
+        aff_eng = getattr(state_final, "affect_engine", None) if state_final is not None else None
+        if aff_eng is not None:
+            prov_norm = str(provenance or "user_explicit").strip().lower()
+            now_wall_post = float(self._wall_clock())
+            meta = affect_turn_meta if isinstance(affect_turn_meta, Mapping) else {}
+            if prov_norm != "external_untrusted":
+                pre_tanks = meta.get("pre_tanks", tuple(aff_eng.tanks))
+                pre_c = float(meta.get("pre_c", aff_eng.n[3]))
+                expected_f = float(meta.get("expected_f", aff_eng.current_free_energy()))
+                err_norm = float(meta.get("err_norm", aff_eng.last_err_norm))
+                z_rec = float(meta.get("z_rec", 0.5))
+                z_ign = float(meta.get("z_ign", 0.0))
+                z_struggle = float(meta.get("z_struggle", 0.0))
+                z_night = float(meta.get("z_night", 0.0))
+                prev_gap_s = meta.get("prev_gap_s")
+                tool_fail_count = len(getattr(resp, "turn_tool_failures", ()) or ())
+                truncated = str(getattr(resp, "finish_reason", "") or "").strip().lower() == "length"
+                delta_tanks = tuple(
+                    float(aff_eng.tanks[i]) - float(pre_tanks[i])
+                    for i in range(5)
+                )
+                realized_f = aff_eng.current_free_energy()
+                ac_m = KiriAffectEngine.compute_affective_charge(expected_f, realized_f)
+                appraisal = AppraisalClassifier.classify_turn_outcome(
+                    err_norm=err_norm,
+                    delta_tanks=delta_tanks,
+                    f_dot=aff_eng.f_dot,
+                    ac_m=ac_m,
+                    l_c=aff_eng.tanks[2],
+                    l_e=aff_eng.tanks[0],
+                    policy_gamma=aff_eng.policy_gamma,
+                    z_rec=z_rec,
+                    z_ign=z_ign,
+                    z_struggle=z_struggle,
+                    z_night=z_night,
+                    provenance=prov_norm,
+                    session_tainted=turn_tainted,
+                    user_text=clean_text,
+                    turn_tool_failures=tool_fail_count,
+                    truncated=truncated,
+                    idle_resumed_over_1800s=bool(prev_gap_s is not None and float(prev_gap_s) >= 1800.0),
+                )
+                aff_eng.apply_appraisal_impulse(
+                    appraisal,
+                    ac_m=ac_m,
+                    z_err=min(1.0, 0.40 * tool_fail_count),
+                    provenance=prov_norm,
+                    session_tainted=turn_tainted,
+                )
+                aff_eng.replenish_affiliation(
+                    z_rec=z_rec,
+                    z_struggle=z_struggle,
+                    z_night=z_night,
+                    provenance=prov_norm,
+                    session_tainted=turn_tainted,
+                )
+                # Strict T3 taint firewall (Invariant 3): only non-tainted user_explicit turns may touch T3 attachment
+                if prov_norm == "user_explicit" and not turn_tainted:
+                    aff_eng.replenish_curiosity(appraisal.a_nov)
+                    aff_eng.update_attachment(
+                        provenance=prov_norm,
+                        session_tainted=False,
+                        c_pre=pre_c,
+                        a_bond=appraisal.a_bond,
+                        a_ign=appraisal.a_ign,
+                        z_rec=z_rec,
+                    )
+                    aff_eng.last_hesitation_ms = turn_hesitation_ms
+                    self._last_turn_hesitation_ms = turn_hesitation_ms
+                    self._last_user_msg_wall = now_wall_post
+                    self._last_kiri_msg_wall = now_wall_post
+                    self._last_kiri_msg_len = len(str(final_bubble or ""))
+                    if clean_text:
+                        if self._user_msg_len_ewma <= 0.0:
+                            self._user_msg_len_ewma = float(len(clean_text))
+                        else:
+                            self._user_msg_len_ewma = 0.80 * self._user_msg_len_ewma + 0.20 * float(len(clean_text))
+                    if state_final is not None:
+                        state_final.set_fact("affect.last_proactive_unanswered", False)
+                    # Record Zeigarnik affective_residue open loop on high prediction error or self-fault
+                    if (
+                        trusted_user_turn
+                        and ctx.memory is not None
+                        and hasattr(ctx.memory, "create_open_loop")
+                        and resp.provider != "local_fallback"
+                        and (err_norm > 0.70 or appraisal.a_self_err > 0.45)
+                    ):
+                        tension_val = max(0.50, min(0.95, max(err_norm * 0.85, appraisal.a_self_err)))
+                        seed_txt = str(getattr(resp, "subvocal", "") or "")[:240]
+                        topic_snip = _sanitize_activity_text(clean_text, max_len=90) or "Unsettled turn"
+                        try:
+                            loop_params = inspect.signature(ctx.memory.create_open_loop).parameters
+                            loop_kw: dict[str, Any] = {
+                                "topic": topic_snip,
+                                "context_summary": _sanitize_activity_text(final_bubble, max_len=140),
+                                "source_type": "affective_residue",
+                                "source_trust": "assistant_inferred",
+                                "priority": 6,
+                                "now": now_wall_post,
+                            }
+                            if "unresolved_tension" in loop_params:
+                                loop_kw["unresolved_tension"] = tension_val
+                            if "subvocal_seed" in loop_params and seed_txt:
+                                loop_kw["subvocal_seed"] = seed_txt
+                            await asyncio.to_thread(ctx.memory.create_open_loop, **loop_kw)
+                        except Exception:
+                            logger.debug("Failed recording affective_residue open loop", exc_info=True)
+                if state_final is not None and hasattr(state_final, "sync_to_state_vector"):
+                    state_final.sync_to_state_vector()
+                    self._schedule_inner_life_flush()
+            post_snap = aff_eng.snapshot(last_hesitation_ms=self._last_turn_hesitation_ms)
+
+        # Human start-pause-send hesitation rhythm on chat_window when tau_hesitate >= 1.60s (§5.2)
+        if (
+            eff_surface == "chat_window"
+            and not turn_tainted
+            and resp.provider != "local_fallback"
+            and float(resp.delay_seconds) >= 1.60
+        ):
+            pause_s = min(1.5, max(0.25, float(resp.delay_seconds) - 1.0))
+            self._emit_chat_status("thinking", "...")
+            await self._sleep_fn(pause_s)
+            self._emit_chat_status("idle", "")
+
         if (
             trusted_user_turn
             and ctx.memory is not None
@@ -2783,9 +3309,10 @@ class BrainChatRule:
             def _persist_turns() -> None:
                 t0 = self._wall_clock()
                 try:
-                    supports_trust = "source_trust" in inspect.signature(ctx.memory.append_chat_turn).parameters
+                    sig_params = inspect.signature(ctx.memory.append_chat_turn).parameters
                 except (TypeError, ValueError):
-                    supports_trust = False
+                    sig_params = {}
+                supports_trust = "source_trust" in sig_params
                 user_kw: dict[str, Any] = {
                     "used_vision": bool(needs_vision),
                     "max_rows": self._chat_turns_max_rows,
@@ -2800,6 +3327,24 @@ class BrainChatRule:
                 if supports_trust:
                     user_kw["source_trust"] = "user_explicit"
                     asst_kw["source_trust"] = "tainted_assistant" if turn_tainted else "assistant_inferred"
+                if "subvocal" in sig_params:
+                    asst_kw["subvocal"] = str(getattr(resp, "subvocal", "") or "")
+                if "hesitation_ms" in sig_params:
+                    asst_kw["hesitation_ms"] = int(turn_hesitation_ms)
+                if post_snap is not None:
+                    if "affect_valence" in sig_params:
+                        asst_kw["affect_valence"] = float(post_snap.valence)
+                    if "affect_arousal" in sig_params:
+                        asst_kw["affect_arousal"] = float(post_snap.arousal)
+                    if "affect_snapshot" in sig_params:
+                        asst_kw["affect_snapshot"] = {
+                            "V": round(float(post_snap.valence), 4),
+                            "A": round(float(post_snap.arousal), 4),
+                            "D": round(float(post_snap.dominance), 4),
+                            "C": round(float(post_snap.n[3]), 4),
+                            "c_ambiv": round(float(post_snap.c_ambiv), 4),
+                            "gamma": round(float(post_snap.policy_gamma), 4),
+                        }
                 ctx.memory.append_chat_turn("user", clean_text, **user_kw)
                 ctx.memory.append_chat_turn("assistant", final_bubble, **asst_kw)
 
@@ -2887,6 +3432,8 @@ class BrainChatRule:
         allow_actions: bool = True,
         is_user_reply: bool = False,
         surface: str = "bubble",
+        unanswered_bid_override: bool | None = None,
+        unanswered_wall_override: Any = None,
     ) -> None:
         eff_surface = "chat_window" if str(surface).strip().lower() == "chat_window" else "bubble"
         try:
@@ -2948,9 +3495,129 @@ class BrainChatRule:
             trusted_user_turn = bool(allow_actions and provenance == "user_explicit" and is_user_reply)
             is_mgmt_turn = bool(allow_actions and is_memory_management_intent(clean_text))
             is_activity_turn = bool(allow_actions and is_activity_log_intent(clean_text))
+
+            # Pre-turn lazy ODE advancement & 10D interoceptive observation (§3.2 / §5.1 / §5.3)
+            aff_eng = getattr(state, "affect_engine", None) if state is not None else None
+            now_wall = float(self._wall_clock())
+            local_dt = self._now_dt_provider()
+            prov_norm = str(provenance or "user_explicit").strip().lower()
+            prev_gap_s: float | None = None
+            if self._last_kiri_msg_wall is not None:
+                prev_gap_s = max(0.0, now_wall - self._last_kiri_msg_wall)
+            elif self._last_user_msg_wall is not None:
+                prev_gap_s = max(0.0, now_wall - self._last_user_msg_wall)
+
+            unanswered_bid = (
+                bool(unanswered_bid_override)
+                if unanswered_bid_override is not None
+                else (bool(state.get_fact("affect.last_proactive_unanswered", False)) if state is not None else False)
+            )
+            unanswered_wall = (
+                unanswered_wall_override
+                if unanswered_wall_override is not None
+                else (state.get_fact("affect.last_proactive_bid_wall") if state is not None else None)
+            )
+            unanswered_s = (
+                max(0.0, now_wall - float(unanswered_wall))
+                if (unanswered_bid and unanswered_wall is not None)
+                else 0.0
+            )
+            z_pres = 1.0
+            z_night = compute_late_night(local_dt, z_pres)
+            work_label = str(getattr(getattr(state, "work_assessment", None), "label", "") or "") if state is not None else ""
+            work_friction = float(getattr(getattr(state, "work_assessment", None), "friction_score", 0.0) or 0.0) if state is not None else 0.0
+            z_struggle = compute_struggle(
+                z_pres=z_pres,
+                friction_score=work_friction,
+                debug_spiral=(work_label == "stuck" or (state is not None and bool(state.frustration_active))),
+                chat_age_s=0.0,
+            )
+            ignored_strikes = int(getattr(state, "ignored_strikes", 0) or 0) if state is not None else 0
+            z_ign = compute_ostracism(
+                unanswered_s=unanswered_s,
+                z_pres=z_pres,
+                ignored_strikes=ignored_strikes,
+            )
+            z_rec = (
+                compute_reciprocity(
+                    len(clean_text),
+                    self._last_kiri_msg_len,
+                    prev_gap_s if prev_gap_s is not None else 15.0,
+                )
+                if trusted_user_turn
+                else 0.5
+            )
+            z_pwr = 0.25 if (state is not None and state.has_fact("power.battery_low")) else 1.0
+            affect_turn_meta: dict[str, Any] = {}
+            affect_query_vec: tuple[float, float, float, float] | None = None
+            vagal_mood_repair = False
+
+            if aff_eng is not None:
+                if prov_norm != "external_untrusted":
+                    aff_eng.advance_to(
+                        now_wall,
+                        local_dt=local_dt,
+                        idle_s_at_end=0.0,
+                        z_pwr=z_pwr,
+                        z_ign=z_ign,
+                    )
+                pre_tanks = tuple(aff_eng.tanks)
+                pre_c = float(aff_eng.n[3])
+                expected_f = aff_eng.current_free_energy()
+                err_norm = float(aff_eng.last_err_norm)
+                if prov_norm != "external_untrusted":
+                    dt_obs = max(1.0, min(3600.0, prev_gap_s if prev_gap_s is not None else 15.0))
+                    z_obs_10d = (
+                        0.15,       # z_cpu (structural default when no live sense sample attached)
+                        0.20,       # z_mem
+                        z_pwr,      # z_pwr
+                        0.15,       # z_lat
+                        0.0,        # z_err
+                        z_pres,     # z_pres
+                        z_rec,      # z_rec
+                        z_ign,      # z_ign
+                        z_struggle, # z_struggle
+                        z_night,    # z_night
+                    )
+                    err_norm = aff_eng.update_interoceptive_errors(z_obs_10d, dt_obs, local_dt=local_dt)
+                    if trusted_user_turn:
+                        aff_eng.update_circadian_prior(local_dt, True, provenance=prov_norm, session_tainted=False)
+                val_now, _ar_now, _dom_now = aff_eng.core_affect()
+                if val_now < -0.25:
+                    if self._neg_valence_since_wall is None:
+                        self._neg_valence_since_wall = now_wall
+                else:
+                    self._neg_valence_since_wall = None
+                neg_dur = (
+                    max(0.0, now_wall - self._neg_valence_since_wall)
+                    if self._neg_valence_since_wall is not None
+                    else 0.0
+                )
+                vagal_mood_repair = bool(
+                    neg_dur >= 2700.0
+                    and val_now < -0.25
+                    and aff_eng.n[3] < 0.35
+                    and aff_eng.vagal_brake() > 1.05
+                )
+                if aff_eng.affective_deviation_norm() > 0.25 or vagal_mood_repair:
+                    affect_query_vec = aff_eng.affect_query_vector()
+                affect_turn_meta = {
+                    "pre_tanks": pre_tanks,
+                    "pre_c": pre_c,
+                    "expected_f": expected_f,
+                    "err_norm": err_norm,
+                    "z_rec": z_rec,
+                    "z_ign": z_ign,
+                    "z_struggle": z_struggle,
+                    "z_night": z_night,
+                    "prev_gap_s": prev_gap_s,
+                }
+
             rolling_summary = ""
             familiarity_summary = ""
             retrieved_memories: tuple[str, ...] = ()
+            intrusive_mem_payloads: list[dict[str, str]] = []
+            rumination_seed = ""
             active_memory_inventory: tuple[str, ...] | None = None
             activity_log: tuple[str, ...] | None = None
             recent_self_log: tuple[str, ...] | None = None
@@ -2986,6 +3653,15 @@ class BrainChatRule:
                             for lp in raw_loops
                             if lp.get("id") is not None
                         )
+                        best_seed_tension = -1.0
+                        for lp in raw_loops:
+                            raw_seed = str(lp.get("subvocal_seed", "") or "").strip()
+                            if not raw_seed:
+                                continue
+                            t_val = float(lp.get("unresolved_tension", 0.0) or 0.0)
+                            if t_val > best_seed_tension:
+                                best_seed_tension = t_val
+                                rumination_seed = raw_seed
                     if trusted_user_turn and hasattr(ctx.memory, "list_episodic_diary"):
                         raw_diary = await asyncio.to_thread(ctx.memory.list_episodic_diary, limit=3)
                         recent_diary_lines = tuple(
@@ -2995,15 +3671,53 @@ class BrainChatRule:
                         )
                     mem_limit = int(brain.config.memory_retrieval_limit)
                     if mem_limit > 0:
+                        ret_kw: dict[str, Any] = {"limit": mem_limit}
+                        if affect_query_vec is not None:
+                            try:
+                                ret_params = inspect.signature(ctx.memory.retrieve_on_demand).parameters
+                            except (TypeError, ValueError):
+                                ret_params = {}
+                            if "affect_query" in ret_params:
+                                ret_kw["affect_query"] = affect_query_vec
+                            if "vagal_mood_repair" in ret_params:
+                                ret_kw["vagal_mood_repair"] = vagal_mood_repair
                         hits = await asyncio.to_thread(
                             ctx.memory.retrieve_on_demand,
                             clean_text,
-                            limit=mem_limit,
+                            **ret_kw,
                         )
-                        retrieved_memories = tuple(
-                            f"id={item.memory.id} [{item.memory.category}] {' '.join(item.memory.content.split())}"
-                            for item in hits
-                        )
+                        normal_mems: list[str] = []
+                        as_if_applied = 0
+                        for item in hits:
+                            if bool(getattr(item, "intrusive", False)) and len(intrusive_mem_payloads) < 2:
+                                age_s = max(0.0, now_wall - float(getattr(item.memory, "created_at", now_wall)))
+                                intrusive_mem_payloads.append(
+                                    {
+                                        "age": _format_memory_age(age_s),
+                                        "content": " ".join(str(item.memory.content).split()),
+                                    }
+                                )
+                            else:
+                                normal_mems.append(
+                                    f"id={item.memory.id} [{item.memory.category}] {' '.join(item.memory.content.split())}"
+                                )
+                            # Damasio (1996) 25% As-If Body Loop before prompt assembly (trusted turns only)
+                            if (
+                                aff_eng is not None
+                                and trusted_user_turn
+                                and as_if_applied < 2
+                            ):
+                                applied = aff_eng.apply_as_if_memory_impulse(
+                                    valence=float(getattr(item.memory, "valence", 0.0)),
+                                    arousal=float(getattr(item.memory, "arousal", 0.35)),
+                                    cortisol_stamp=float(getattr(item.memory, "cortisol_stamp", 0.20)),
+                                    attachment_salience=float(getattr(item.memory, "attachment_salience", 0.0)),
+                                    provenance=prov_norm,
+                                    session_tainted=False,
+                                )
+                                if applied:
+                                    as_if_applied += 1
+                        retrieved_memories = tuple(normal_mems)
                     if is_mgmt_turn:
                         compact_rows = await asyncio.to_thread(ctx.memory.list_active_compact, 30)
                         active_memory_inventory = tuple(
@@ -3083,8 +3797,59 @@ class BrainChatRule:
                 elif amb_err:
                     workspace_hint = amb_err
 
+            if state is not None and aff_eng is not None and hasattr(state, "sync_to_state_vector"):
+                state.sync_to_state_vector()
             inner_life_summary = self._evaluate_inner_life_summary(state)
             auto_grounded_now = _is_auto_grounded(state)
+            somatic_state = ""
+            affect_modulation: AffectInferenceModulation | None = None
+            autonomic_delta_elapsed = ""
+            autonomic_delta_seconds: float | None = None
+            autonomic_delta_unanswered = False
+            autonomic_continuity_trace = ""
+            eff_open_loops = open_loops_lines
+            eff_recent_diary = recent_diary_lines
+
+            if aff_eng is not None:
+                pre_snap = aff_eng.snapshot(last_hesitation_ms=self._last_turn_hesitation_ms)
+                # Easterbrook (1959) high-arousal tunnel vision (§5.3)
+                if pre_snap.arousal > 0.78 and pre_snap.m_res < 0.42:
+                    eff_recent_diary = ()
+                    eff_open_loops = tuple(
+                        ln for ln in eff_open_loops if _extract_loop_priority(ln) >= 7
+                    )
+                # Mathews & MacLeod (2005) hyper-vigilant micro-cues (§5.3)
+                obj_cues: dict[str, Any] | None = None
+                if pre_snap.m_sec > 0.58 and trusted_user_turn:
+                    extracted = _extract_hypervigilant_cues(
+                        clean_text,
+                        user_len_ewma=self._user_msg_len_ewma,
+                        reply_gap_s=prev_gap_s,
+                        unanswered_bid=unanswered_bid,
+                    )
+                    if extracted:
+                        obj_cues = extracted
+                somatic_state = self._somatic_transducer.transduce(
+                    pre_snap,
+                    hesitation_ms=self._last_turn_hesitation_ms,
+                    objective_cues=obj_cues,
+                    intrusive_memories=intrusive_mem_payloads,
+                    strict=True,
+                )
+                affect_modulation = AffectInferenceModulation.from_snapshot(pre_snap)
+                if (prev_gap_s is not None and prev_gap_s >= 1800.0) or unanswered_bid:
+                    gap_val = prev_gap_s if prev_gap_s is not None else unanswered_s
+                    autonomic_delta_seconds = gap_val
+                    autonomic_delta_elapsed = _format_elapsed_label(gap_val)
+                    autonomic_delta_unanswered = unanswered_bid
+                    autonomic_continuity_trace = self._somatic_transducer.format_continuity_trace(
+                        pre_snap,
+                        elapsed_label=autonomic_delta_elapsed,
+                        prev_bid_unanswered=unanswered_bid,
+                        rumination_seed=rumination_seed if trusted_user_turn else "",
+                        strict=True,
+                    )
+
             brain_ctx = _make_brain_context(
                 local_time_str=self._now_dt_provider().strftime("%Y-%m-%d %H:%M (%A)"),
                 active_window_process=cur_win.process if cur_win is not None else "",
@@ -3110,8 +3875,14 @@ class BrainChatRule:
                 surface=eff_surface,
                 workspace_hint=workspace_hint,
                 inner_life_summary=inner_life_summary,
-                open_loops_lines=open_loops_lines,
-                recent_diary_lines=recent_diary_lines,
+                open_loops_lines=eff_open_loops,
+                recent_diary_lines=eff_recent_diary,
+                somatic_state=somatic_state,
+                autonomic_delta_elapsed=autonomic_delta_elapsed,
+                autonomic_delta_seconds=autonomic_delta_seconds,
+                autonomic_delta_unanswered=autonomic_delta_unanswered,
+                autonomic_continuity_trace=autonomic_continuity_trace,
+                affect_modulation=affect_modulation,
             )
 
             effort_override: str | None = None
@@ -3277,6 +4048,8 @@ class BrainChatRule:
                             inner_life_summary=getattr(brain_ctx, "inner_life_summary", ""),
                             open_loops_lines=getattr(brain_ctx, "open_loops_lines", ()),
                             recent_diary_lines=getattr(brain_ctx, "recent_diary_lines", ()),
+                            somatic_state=getattr(brain_ctx, "somatic_state", ""),
+                            affect_modulation=getattr(brain_ctx, "affect_modulation", None),
                         )
                         try:
                             respond_kw: dict[str, Any] = {
@@ -3339,6 +4112,7 @@ class BrainChatRule:
                 is_activity_turn=is_activity_turn,
                 eff_surface=eff_surface,
                 force_tainted=hop1_tainted,
+                affect_turn_meta=affect_turn_meta,
             )
         except asyncio.CancelledError:
             raise

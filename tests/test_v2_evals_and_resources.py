@@ -66,7 +66,7 @@ def test_build_isolated_plugins_config_preserves_source_db_and_ws(tmp_path: Path
     store = MemoryStore(db_path=Path(cfg["memory"]["db_path"]), embedder=HashingEmbedder(dim=256))
     try:
         store.initialize()
-        assert store.get_meta("schema_version") == "3"
+        assert store.get_meta("schema_version") == "4"
     finally:
         store.close()
 

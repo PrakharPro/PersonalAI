@@ -19,6 +19,7 @@ from core.tools.builtins import _VALID_SELF_INSPECT_SECTIONS, register_builtin_t
 from core.tools.dev_runner import register_dev_runner_tools
 from core.tools.dev_tools import _python_search_code, _run_exec, register_dev_tools
 from core.tools.mcp_client import MCPClientManager, MCPServerConfig
+from core.tools.project_tools import register_project_tools
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 from core.tools.rsi_tools import register_rsi_tools
 from core.tools.workspace import (
@@ -38,6 +39,7 @@ def _build_full_registry() -> ToolRegistry:
     register_dev_runner_tools(reg, {})
     register_worker_tools(reg)
     register_rsi_tools(reg)
+    register_project_tools(reg)
     return reg
 
 
@@ -70,10 +72,26 @@ def test_safe_write_tier_labels_and_worker_exclusion() -> None:
         assert reg.is_worker_eligible(spec) is False
 
     # Strictly preserved APPROVAL_REQUIRED gates
-    for name in ("memory_clear_category", "rsi_merge_run"):
+    for name in ("memory_clear_category", "rsi_merge_run", "project_create"):
         spec = reg.get(name)
         assert spec is not None
         assert spec.tier == ToolTier.APPROVAL_REQUIRED
+        assert reg.is_worker_eligible(spec) is False
+
+    # Defensive project_cancel_run: SAFE_WRITE, mutating=False, excluded from worker
+    cancel_spec = reg.get("project_cancel_run")
+    assert cancel_spec is not None
+    assert cancel_spec.tier == ToolTier.SAFE_WRITE
+    assert cancel_spec.mutating is False
+    assert cancel_spec.worker_allowed is False
+    assert reg.is_worker_eligible(cancel_spec) is False
+
+    # Dynamic tier_resolver project tools: excluded from worker
+    for name in ("project_run_task", "project_continue_task"):
+        spec = reg.get(name)
+        assert spec is not None
+        assert spec.mutating is True
+        assert spec.worker_allowed is False
         assert reg.is_worker_eligible(spec) is False
 
     # screen_peek carries untrusted_output=True
@@ -95,7 +113,20 @@ def test_safe_write_tier_labels_and_worker_exclusion() -> None:
     assert reg.is_worker_eligible(synthetic) is False
 
     worker_tool_names = {t["function"]["name"] for t in reg.get_openai_tools(scope="worker")}
-    for name in (*expected_safe_write, "synthetic_safe_write", "memory_clear_category", "rsi_merge_run", "screen_peek"):
+    for name in (
+        *expected_safe_write,
+        "synthetic_safe_write",
+        "memory_clear_category",
+        "rsi_merge_run",
+        "screen_peek",
+        "project_list_roots",
+        "project_create",
+        "project_run_task",
+        "project_continue_task",
+        "project_inspect_run",
+        "project_list_runs",
+        "project_cancel_run",
+    ):
         assert name not in worker_tool_names
 
 

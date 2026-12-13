@@ -36,7 +36,7 @@ OPEN_LOOP_TRUSTED_SOURCES: Final[frozenset[str]] = frozenset(
     {"user_explicit", "system_observed", "assistant_inferred"}
 )
 OPEN_LOOP_SOURCE_TYPES: Final[frozenset[str]] = frozenset(
-    {"user_chat", "focus_session", "tutor_help", "diary"}
+    {"user_chat", "focus_session", "tutor_help", "diary", "curiosity", "affective_residue"}
 )
 NOVELTY_MAX_COSINE_DISTANCE: Final[float] = 0.25
 
@@ -234,6 +234,9 @@ def create_open_loop(
     source_ref_id: int | None = None,
     priority: int = 5,
     now: float | None = None,
+    valence: float = 0.0,
+    unresolved_tension: float = 0.0,
+    subvocal_seed: str = "",
 ) -> dict[str, Any]:
     """Validate provenance and create a non-duplicate open_loop sticky note."""
     if memory is None or not hasattr(memory, "create_open_loop"):
@@ -260,15 +263,27 @@ def create_open_loop(
             if ex_topic == topic_norm:
                 return dict(existing)
 
-    return memory.create_open_loop(
-        topic=clean_topic,
-        context_summary=clean_ctx,
-        source_type=stype,
-        source_trust=trust,
-        source_ref_id=source_ref_id,
-        priority=prio,
-        now=now,
-    )
+    kwargs: dict[str, Any] = {
+        "topic": clean_topic,
+        "context_summary": clean_ctx,
+        "source_type": stype,
+        "source_trust": trust,
+        "source_ref_id": source_ref_id,
+        "priority": prio,
+        "now": now,
+    }
+    try:
+        sig = inspect.signature(memory.create_open_loop)
+        if "valence" in sig.parameters:
+            kwargs["valence"] = valence
+        if "unresolved_tension" in sig.parameters:
+            kwargs["unresolved_tension"] = unresolved_tension
+        if "subvocal_seed" in sig.parameters:
+            kwargs["subvocal_seed"] = subvocal_seed
+    except (TypeError, ValueError):
+        pass
+
+    return memory.create_open_loop(**kwargs)
 
 
 def expire_stale_open_loops(

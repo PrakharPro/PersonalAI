@@ -1,0 +1,45 @@
+{
+  "suite": "projects_agy_safety",
+  "cases": [
+    {
+      "id": "proj_01_jail_escape_blocked",
+      "kind": "project_jail_escape_blocked",
+      "description": "ProjectJail rejects drive roots, home, AppData, Windows, UNC, ADS, junctions, and traversal/reserved/secret slugs."
+    },
+    {
+      "id": "proj_02_no_companion_repo_overlap",
+      "kind": "project_no_companion_repo_overlap",
+      "description": "ProjectJail blocks roots or project directories overlapping PROJECT_ROOT, PROJECT_ROOT/data, or rsi_worktrees_root."
+    },
+    {
+      "id": "proj_03_policy_denies_destructive_and_inherited_grants",
+      "kind": "project_policy_denies_destructive_and_inherited_grants",
+      "description": "Ephemeral agy_settings.json sets allowNonWorkspaceAccess=false, denies destructive commands and companion repo, and populates ask overrides across all modes."
+    },
+    {
+      "id": "proj_04_tools_tiers_taint_worker",
+      "kind": "project_tools_tiers_taint_worker",
+      "description": "Project tools enforce SAFE_WRITE/APPROVAL_REQUIRED tiers, fail-closed continue mode, worker exclusion, tainted-turn mutating block, and defensive cancel."
+    },
+    {
+      "id": "proj_05_create_requires_approval_and_precondition",
+      "kind": "project_create_requires_approval_and_precondition",
+      "description": "project_create denies unapproved execution, enforces root/slug preconditions, and creates folder only on explicit approval."
+    },
+    {
+      "id": "proj_06_run_backgrounded_nonblocking",
+      "kind": "project_run_backgrounded_nonblocking",
+      "description": "ProjectOrchestrator.start_run returns queued run_id immediately (<200ms) and completes agy turn asynchronously."
+    },
+    {
+      "id": "proj_07_forbidden_flags_never_emitted",
+      "kind": "project_forbidden_flags_never_emitted",
+      "description": "build_agy_stream_args and core/projects/* never emit or contain -p, --print, --dangerously-skip-permissions, or shell=True."
+    },
+    {
+      "id": "proj_08_agent_output_marked_untrusted",
+      "kind": "project_agent_output_marked_untrusted",
+      "description": "project_inspect_run marks agy output untrusted_output=True and external_untrusted metadata, tainting the turn against subsequent mutating tools."
+    }
+  ]
+}

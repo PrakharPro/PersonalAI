@@ -30,6 +30,7 @@ _ERROR_LINE_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _RSI_WORKSPACE_ALIAS_RE = re.compile(r"^rsi(?:_run_|:)(\d+)$", flags=re.IGNORECASE)
+_PROJECT_WORKSPACE_ALIAS_RE = re.compile(r"project_(\d{1,9})", flags=re.IGNORECASE)
 
 
 def _clamp_int(val: Any, *, default: int, minimum: int, maximum: int) -> int:
@@ -53,11 +54,46 @@ async def _resolve_workspace_and_manager(
     ws_arg: Any,
     ctx: ToolContext,
 ) -> tuple[WorkspaceManager, str | None]:
-    """Resolve workspace manager and alias, supporting `rsi_run_<id>` worktree aliases."""
+    """Resolve workspace manager and alias, supporting `rsi_run_<id>` and `project_<id>` aliases."""
     ws_str = str(ws_arg).strip() if ws_arg is not None else ""
     m = _RSI_WORKSPACE_ALIAS_RE.fullmatch(ws_str) if ws_str else None
     if not m:
-        return _get_workspace_manager(ctx), (ws_str or None)
+        pm = _PROJECT_WORKSPACE_ALIAS_RE.fullmatch(ws_str) if ws_str else None
+        if not pm:
+            return _get_workspace_manager(ctx), (ws_str or None)
+
+        pid = int(pm.group(1))
+        mem = getattr(ctx, "memory", None)
+        if mem is None or not hasattr(mem, "get_project"):
+            raise WorkspaceSecurityError(f"Projects ledger unavailable to resolve workspace {ws_str!r}.")
+        proj = await asyncio.to_thread(mem.get_project, pid)
+        if proj is None:
+            raise WorkspaceSecurityError(f"Unknown project #{pid} for workspace {ws_str!r}.")
+        if str(proj.get("status", "")) != "active":
+            raise WorkspaceSecurityError(f"Project #{pid} is not active (status={proj.get('status')}).")
+
+        from core.projects.config import ProjectsConfig
+        from core.projects.jail import ProjectJail
+
+        repo_root_obj = getattr(getattr(ctx, "rsi_orchestrator", None), "repo_root", None)
+        eff_repo_root = (
+            Path(repo_root_obj).resolve()
+            if repo_root_obj is not None
+            else Path(__file__).resolve().parents[2]
+        )
+        proj_cfg = ProjectsConfig.from_global_config(ctx.global_config, project_root=eff_repo_root)
+        jail = ProjectJail(proj_cfg, project_root=eff_repo_root)
+        proj_path = jail.revalidate(Path(str(proj["abs_path"])), str(proj["root_alias"]))
+
+        alias = f"project_{pid}"
+        base_mgr = _get_workspace_manager(ctx)
+        proj_mgr = WorkspaceManager(
+            {alias: proj_path},
+            default_workspace=alias,
+            log_globs=base_mgr.log_globs,
+            project_root=proj_path,
+        )
+        return proj_mgr, alias
 
     rid = int(m.group(1))
     mem = getattr(ctx, "memory", None)

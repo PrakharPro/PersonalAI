@@ -113,6 +113,23 @@ _RSI_QUOTA_ELIGIBLE_SQL: str = (
     "AND (transcript_json IS NULL OR TRIM(transcript_json) IN ('', '[]'))"
     ")"
 )
+VALID_PROJECT_ORIGINS: tuple[str, ...] = ("created", "adopted")
+VALID_PROJECT_MODES: tuple[str, ...] = ("plan", "accept-edits", "auto")
+VALID_PROJECT_RUN_STATUSES: tuple[str, ...] = (
+    "queued",
+    "starting",
+    "running",
+    "succeeded",
+    "failed",
+    "cancelled",
+    "timed_out",
+    "quota_exhausted",
+    "interrupted",
+)
+VALID_PROJECT_STATUSES: tuple[str, ...] = ("active", "archived", "missing")
+VALID_PROJECT_TRANSPORTS: tuple[str, ...] = ("stream", "acp")
+VALID_PROJECT_TRIGGER_SOURCES: tuple[str, ...] = ("user_chat", "system")
+_PROJECT_UNSET: Any = object()
 DEFAULT_ACTIVITY_LOG_MAX_ROWS: int = 500
 DEFAULT_CHAT_HISTORY_MAX_ROWS: int = 200
 VALID_CHAT_ROLES: tuple[str, ...] = ("user", "assistant", "system")
@@ -148,6 +165,8 @@ VALID_OPEN_LOOP_SOURCE_TYPES: tuple[str, ...] = (
     "focus_session",
     "tutor_help",
     "diary",
+    "curiosity",
+    "affective_residue",
 )
 VALID_OPEN_LOOP_TRUSTS: tuple[str, ...] = (
     "user_explicit",
@@ -549,6 +568,11 @@ class MemoryRecord:
     is_deleted: bool
     pending_followup: int = 0
     metadata: str = "{}"
+    valence: float = 0.0
+    arousal: float = 0.35
+    cortisol_stamp: float = 0.20
+    attachment_salience: float = 0.0
+    unresolved_tension: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -619,6 +643,8 @@ class MemorySearchResult:
     importance_score: float
     fts_rank: int | None = None
     vec_rank: int | None = None
+    affective_resonance: float = 0.0
+    intrusive: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -879,6 +905,31 @@ def _row_to_memory_record(row: sqlite3.Row) -> MemoryRecord:
             str(row["metadata"])
             if "metadata" in keys and row["metadata"] is not None
             else "{}"
+        ),
+        valence=(
+            float(row["valence"])
+            if "valence" in keys and row["valence"] is not None
+            else 0.0
+        ),
+        arousal=(
+            float(row["arousal"])
+            if "arousal" in keys and row["arousal"] is not None
+            else 0.35
+        ),
+        cortisol_stamp=(
+            float(row["cortisol_stamp"])
+            if "cortisol_stamp" in keys and row["cortisol_stamp"] is not None
+            else 0.20
+        ),
+        attachment_salience=(
+            float(row["attachment_salience"])
+            if "attachment_salience" in keys and row["attachment_salience"] is not None
+            else 0.0
+        ),
+        unresolved_tension=(
+            float(row["unresolved_tension"])
+            if "unresolved_tension" in keys and row["unresolved_tension"] is not None
+            else 0.0
         ),
     )
 
@@ -1248,6 +1299,60 @@ class MemoryStore:
                     ON rsi_runs(status, updated_at DESC)
                 """,
                 """
+                CREATE TABLE IF NOT EXISTS projects (
+                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at      TEXT NOT NULL,
+                    updated_at      TEXT NOT NULL,
+                    root_alias      TEXT NOT NULL,
+                    slug            TEXT NOT NULL,
+                    abs_path        TEXT NOT NULL,
+                    description     TEXT NOT NULL DEFAULT '',
+                    origin          TEXT NOT NULL CHECK (origin IN ('created', 'adopted')),
+                    git_initialized INTEGER NOT NULL DEFAULT 0 CHECK (git_initialized IN (0, 1)),
+                    status          TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived', 'missing')),
+                    UNIQUE (root_alias, slug)
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS project_runs (
+                    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_id          INTEGER NOT NULL REFERENCES projects(id),
+                    parent_run_id       INTEGER NULL REFERENCES project_runs(id),
+                    created_at          TEXT NOT NULL,
+                    updated_at          TEXT NOT NULL,
+                    started_at          TEXT NULL,
+                    finished_at         TEXT NULL,
+                    trigger_source      TEXT NOT NULL CHECK (trigger_source IN ('user_chat', 'system')),
+                    mode                TEXT NOT NULL CHECK (mode IN ('plan', 'accept-edits', 'auto')),
+                    transport           TEXT NOT NULL DEFAULT 'stream' CHECK (transport IN ('stream', 'acp')),
+                    status              TEXT NOT NULL CHECK (status IN (
+                                            'queued', 'starting', 'running', 'succeeded', 'failed',
+                                            'cancelled', 'timed_out', 'quota_exhausted', 'interrupted')),
+                    task                TEXT NOT NULL,
+                    agy_conversation_id TEXT NULL,
+                    agy_version         TEXT NULL,
+                    settings_json       TEXT NOT NULL DEFAULT '{}',
+                    steps_json          TEXT NOT NULL DEFAULT '[]',
+                    soft_denials_json   TEXT NOT NULL DEFAULT '[]',
+                    response            TEXT NOT NULL DEFAULT '',
+                    error               TEXT NULL,
+                    exit_code           INTEGER NULL,
+                    duration_s          REAL NULL,
+                    num_turns           INTEGER NULL,
+                    pre_snapshot_json   TEXT NULL,
+                    changed_files_json  TEXT NULL,
+                    notified            INTEGER NOT NULL DEFAULT 0 CHECK (notified IN (0, 1))
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_project_runs_status
+                    ON project_runs(status, updated_at DESC)
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_project_runs_project
+                    ON project_runs(project_id, created_at DESC)
+                """,
+                """
                 CREATE TABLE IF NOT EXISTS inner_life_state (
                     id                 INTEGER PRIMARY KEY CHECK (id = 1),
                     energy             REAL NOT NULL DEFAULT 0.72 CHECK (energy BETWEEN 0.0 AND 1.0),
@@ -1261,17 +1366,52 @@ class MemoryStore:
                 )
                 """,
                 """
+                CREATE TABLE IF NOT EXISTS affect_state (
+                    id                    INTEGER PRIMARY KEY CHECK (id = 1),
+                    serotonin             REAL NOT NULL DEFAULT 0.55 CHECK (serotonin BETWEEN 0.0 AND 1.0),
+                    dopamine              REAL NOT NULL DEFAULT 0.50 CHECK (dopamine BETWEEN 0.0 AND 1.0),
+                    noradrenaline         REAL NOT NULL DEFAULT 0.35 CHECK (noradrenaline BETWEEN 0.0 AND 1.0),
+                    cortisol              REAL NOT NULL DEFAULT 0.20 CHECK (cortisol BETWEEN 0.0 AND 1.0),
+                    oxytocin              REAL NOT NULL DEFAULT 0.50 CHECK (oxytocin BETWEEN 0.0 AND 1.0),
+                    allostatic_load       REAL NOT NULL DEFAULT 0.05 CHECK (allostatic_load BETWEEN 0.0 AND 1.0),
+                    mu_neuro_json         TEXT NOT NULL DEFAULT '[0.55,0.50,0.35,0.20,0.50]',
+                    q_vesicle_json        TEXT NOT NULL DEFAULT '[1.0,1.0,1.0,1.0,1.0]',
+                    tanks_json            TEXT NOT NULL DEFAULT '[0.78,0.75,0.72,0.72,0.60]',
+                    z_hat_json            TEXT NOT NULL DEFAULT '[0.10,0.10,1.00,0.15,0.00,0.50,0.50,0.00,0.00,0.00]',
+                    last_err_norm         REAL NOT NULL DEFAULT 0.0,
+                    r_reflex_json         TEXT NOT NULL DEFAULT '[0.0,0.0]',
+                    p_a_json              TEXT NOT NULL DEFAULT '[0.0,0.0,0.0]',
+                    p_b_json              TEXT NOT NULL DEFAULT '[0.0,0.0,0.0]',
+                    f_bar                 REAL NOT NULL DEFAULT 0.08,
+                    f_dot                 REAL NOT NULL DEFAULT 0.0,
+                    f_dot_bar             REAL NOT NULL DEFAULT 0.0,
+                    f_ddot                REAL NOT NULL DEFAULT 0.0,
+                    policy_gamma          REAL NOT NULL DEFAULT 1.0 CHECK (policy_gamma BETWEEN 0.2 AND 2.0),
+                    s_att                 REAL NOT NULL DEFAULT 0.55 CHECK (s_att BETWEEN 0.0 AND 1.0),
+                    a_att                 REAL NOT NULL DEFAULT 0.30 CHECK (a_att BETWEEN 0.0 AND 1.0),
+                    rec_var_ewma          REAL NOT NULL DEFAULT 0.04,
+                    circadian_prior_json  TEXT NOT NULL DEFAULT '{}',
+                    autobiographical_json TEXT NOT NULL DEFAULT '[]',
+                    last_wall_ts          REAL NOT NULL,
+                    updated_at            TEXT NOT NULL
+                )
+                """,
+                """
                 CREATE TABLE IF NOT EXISTS episodic_diary (
-                    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
-                    diary_date           TEXT NOT NULL UNIQUE,
-                    entry_text           TEXT NOT NULL,
-                    mood_snapshot_json   TEXT NOT NULL DEFAULT '{}',
-                    highlights_json      TEXT NOT NULL DEFAULT '[]',
-                    source_turn_ids_json TEXT NOT NULL DEFAULT '[]',
-                    source_trust         TEXT NOT NULL DEFAULT 'trusted_only'
-                                         CHECK (source_trust = 'trusted_only'),
-                    surfaced_at          TEXT NULL,
-                    created_at           TEXT NOT NULL
+                    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+                    diary_date             TEXT NOT NULL UNIQUE,
+                    entry_text             TEXT NOT NULL,
+                    mood_snapshot_json     TEXT NOT NULL DEFAULT '{}',
+                    highlights_json        TEXT NOT NULL DEFAULT '[]',
+                    source_turn_ids_json   TEXT NOT NULL DEFAULT '[]',
+                    source_trust           TEXT NOT NULL DEFAULT 'trusted_only'
+                                           CHECK (source_trust = 'trusted_only'),
+                    surfaced_at            TEXT NULL,
+                    created_at             TEXT NOT NULL,
+                    valence                REAL NOT NULL DEFAULT 0.0,
+                    arousal                REAL NOT NULL DEFAULT 0.35,
+                    unresolved_tension     REAL NOT NULL DEFAULT 0.0,
+                    self_belief_delta_json TEXT NOT NULL DEFAULT '[]'
                 )
                 """,
                 """
@@ -1280,25 +1420,30 @@ class MemoryStore:
                 """,
                 """
                 CREATE TABLE IF NOT EXISTS open_loops (
-                    id               INTEGER PRIMARY KEY AUTOINCREMENT,
-                    topic            TEXT NOT NULL,
-                    context_summary  TEXT NOT NULL,
-                    source_type      TEXT NOT NULL CHECK (source_type IN (
-                        'user_chat', 'focus_session', 'tutor_help', 'diary'
+                    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+                    topic              TEXT NOT NULL,
+                    context_summary    TEXT NOT NULL,
+                    source_type        TEXT NOT NULL CHECK (source_type IN (
+                        'user_chat', 'focus_session', 'tutor_help', 'diary',
+                        'curiosity', 'affective_residue'
                     )),
-                    source_ref_id    INTEGER NULL,
-                    source_trust     TEXT NOT NULL CHECK (source_trust IN (
+                    source_ref_id      INTEGER NULL,
+                    source_trust       TEXT NOT NULL CHECK (source_trust IN (
                         'user_explicit', 'system_observed', 'assistant_inferred'
                     )),
-                    status           TEXT NOT NULL DEFAULT 'open' CHECK (status IN (
+                    status             TEXT NOT NULL DEFAULT 'open' CHECK (status IN (
                         'open', 'surfaced', 'resolved', 'expired', 'dismissed'
                     )),
-                    priority         INTEGER NOT NULL DEFAULT 5 CHECK (priority BETWEEN 1 AND 10),
-                    surface_count    INTEGER NOT NULL DEFAULT 0 CHECK (surface_count >= 0),
-                    created_at       REAL NOT NULL,
-                    last_surfaced_at REAL NULL,
-                    cooldown_until   REAL NULL,
-                    resolved_at      REAL NULL
+                    priority           INTEGER NOT NULL DEFAULT 5 CHECK (priority BETWEEN 1 AND 10),
+                    surface_count      INTEGER NOT NULL DEFAULT 0 CHECK (surface_count >= 0),
+                    valence            REAL NOT NULL DEFAULT 0.0 CHECK (valence BETWEEN -1.0 AND 1.0),
+                    unresolved_tension REAL NOT NULL DEFAULT 0.0 CHECK (unresolved_tension BETWEEN 0.0 AND 1.0),
+                    rumination_count   INTEGER NOT NULL DEFAULT 0 CHECK (rumination_count >= 0),
+                    subvocal_seed      TEXT NOT NULL DEFAULT '',
+                    created_at         REAL NOT NULL,
+                    last_surfaced_at   REAL NULL,
+                    cooldown_until     REAL NULL,
+                    resolved_at        REAL NULL
                 )
                 """,
                 """
@@ -1494,6 +1639,158 @@ class MemoryStore:
                             "WHERE role = 'assistant' AND source_trust = 'user_explicit'"
                         )
 
+                    # v3 -> v4 idempotent affective column migrations
+                    if "valence" not in mem_cols:
+                        conn.execute(
+                            "ALTER TABLE memories ADD COLUMN valence "
+                            "REAL NOT NULL DEFAULT 0.0 CHECK (valence BETWEEN -1.0 AND 1.0)"
+                        )
+                    if "arousal" not in mem_cols:
+                        conn.execute(
+                            "ALTER TABLE memories ADD COLUMN arousal "
+                            "REAL NOT NULL DEFAULT 0.35 CHECK (arousal BETWEEN 0.0 AND 1.0)"
+                        )
+                    if "cortisol_stamp" not in mem_cols:
+                        conn.execute(
+                            "ALTER TABLE memories ADD COLUMN cortisol_stamp "
+                            "REAL NOT NULL DEFAULT 0.20 CHECK (cortisol_stamp BETWEEN 0.0 AND 1.0)"
+                        )
+                    if "attachment_salience" not in mem_cols:
+                        conn.execute(
+                            "ALTER TABLE memories ADD COLUMN attachment_salience "
+                            "REAL NOT NULL DEFAULT 0.0 CHECK (attachment_salience BETWEEN 0.0 AND 1.0)"
+                        )
+                    if "unresolved_tension" not in mem_cols:
+                        conn.execute(
+                            "ALTER TABLE memories ADD COLUMN unresolved_tension "
+                            "REAL NOT NULL DEFAULT 0.0 CHECK (unresolved_tension BETWEEN 0.0 AND 1.0)"
+                        )
+
+                    ed_cols = {
+                        str(r["name"])
+                        for r in conn.execute("PRAGMA table_info(episodic_diary)").fetchall()
+                    }
+                    if "valence" not in ed_cols:
+                        conn.execute(
+                            "ALTER TABLE episodic_diary ADD COLUMN valence REAL NOT NULL DEFAULT 0.0"
+                        )
+                    if "arousal" not in ed_cols:
+                        conn.execute(
+                            "ALTER TABLE episodic_diary ADD COLUMN arousal REAL NOT NULL DEFAULT 0.35"
+                        )
+                    if "unresolved_tension" not in ed_cols:
+                        conn.execute(
+                            "ALTER TABLE episodic_diary ADD COLUMN unresolved_tension REAL NOT NULL DEFAULT 0.0"
+                        )
+                    if "self_belief_delta_json" not in ed_cols:
+                        conn.execute(
+                            "ALTER TABLE episodic_diary ADD COLUMN self_belief_delta_json "
+                            "TEXT NOT NULL DEFAULT '[]'"
+                        )
+
+                    if "subvocal" not in ct_cols:
+                        conn.execute(
+                            "ALTER TABLE chat_turns ADD COLUMN subvocal TEXT NOT NULL DEFAULT ''"
+                        )
+                    if "hesitation_ms" not in ct_cols:
+                        conn.execute(
+                            "ALTER TABLE chat_turns ADD COLUMN hesitation_ms "
+                            "INTEGER NOT NULL DEFAULT 0 CHECK (hesitation_ms >= 0)"
+                        )
+                    if "affect_valence" not in ct_cols:
+                        conn.execute(
+                            "ALTER TABLE chat_turns ADD COLUMN affect_valence "
+                            "REAL NOT NULL DEFAULT 0.0 CHECK (affect_valence BETWEEN -1.0 AND 1.0)"
+                        )
+                    if "affect_arousal" not in ct_cols:
+                        conn.execute(
+                            "ALTER TABLE chat_turns ADD COLUMN affect_arousal "
+                            "REAL NOT NULL DEFAULT 0.35 CHECK (affect_arousal BETWEEN 0.0 AND 1.0)"
+                        )
+                    if "affect_snapshot_json" not in ct_cols:
+                        conn.execute(
+                            "ALTER TABLE chat_turns ADD COLUMN affect_snapshot_json "
+                            "TEXT NOT NULL DEFAULT '{}'"
+                        )
+
+                    # Atomic open_loops table rebuild to widen source_type CHECK & add Zeigarnik columns
+                    ol_tbl_row = conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'open_loops'"
+                    ).fetchone()
+                    ol_sql = str(ol_tbl_row["sql"] or "") if ol_tbl_row is not None else ""
+                    ol_cols = {
+                        str(r["name"])
+                        for r in conn.execute("PRAGMA table_info(open_loops)").fetchall()
+                    }
+                    if (
+                        "'curiosity'" not in ol_sql
+                        or "'affective_residue'" not in ol_sql
+                        or not {"valence", "unresolved_tension", "rumination_count", "subvocal_seed"}.issubset(ol_cols)
+                    ):
+                        conn.execute("DROP TABLE IF EXISTS open_loops_new")
+                        conn.execute(
+                            """
+                            CREATE TABLE open_loops_new (
+                                id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+                                topic              TEXT NOT NULL,
+                                context_summary    TEXT NOT NULL,
+                                source_type        TEXT NOT NULL CHECK (source_type IN (
+                                    'user_chat', 'focus_session', 'tutor_help', 'diary',
+                                    'curiosity', 'affective_residue'
+                                )),
+                                source_ref_id      INTEGER NULL,
+                                source_trust       TEXT NOT NULL CHECK (source_trust IN (
+                                    'user_explicit', 'system_observed', 'assistant_inferred'
+                                )),
+                                status             TEXT NOT NULL DEFAULT 'open' CHECK (status IN (
+                                    'open', 'surfaced', 'resolved', 'expired', 'dismissed'
+                                )),
+                                priority           INTEGER NOT NULL DEFAULT 5 CHECK (priority BETWEEN 1 AND 10),
+                                surface_count      INTEGER NOT NULL DEFAULT 0 CHECK (surface_count >= 0),
+                                valence            REAL NOT NULL DEFAULT 0.0 CHECK (valence BETWEEN -1.0 AND 1.0),
+                                unresolved_tension REAL NOT NULL DEFAULT 0.0 CHECK (unresolved_tension BETWEEN 0.0 AND 1.0),
+                                rumination_count   INTEGER NOT NULL DEFAULT 0 CHECK (rumination_count >= 0),
+                                subvocal_seed      TEXT NOT NULL DEFAULT '',
+                                created_at         REAL NOT NULL,
+                                last_surfaced_at   REAL NULL,
+                                cooldown_until     REAL NULL,
+                                resolved_at        REAL NULL
+                            )
+                            """
+                        )
+                        base_ol_cols = [
+                            "id",
+                            "topic",
+                            "context_summary",
+                            "source_type",
+                            "source_ref_id",
+                            "source_trust",
+                            "status",
+                            "priority",
+                            "surface_count",
+                            "created_at",
+                            "last_surfaced_at",
+                            "cooldown_until",
+                            "resolved_at",
+                        ]
+                        for extra_col in ("valence", "unresolved_tension", "rumination_count", "subvocal_seed"):
+                            if extra_col in ol_cols:
+                                base_ol_cols.append(extra_col)
+                        col_csv = ", ".join(base_ol_cols)
+                        conn.execute(
+                            f"INSERT INTO open_loops_new ({col_csv}) SELECT {col_csv} FROM open_loops"
+                        )
+                        conn.execute("DROP TABLE open_loops")
+                        conn.execute("ALTER TABLE open_loops_new RENAME TO open_loops")
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS idx_open_loops_active "
+                            "ON open_loops(status, priority DESC, created_at DESC)"
+                        )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_open_loops_zeigarnik "
+                        "ON open_loops(status, unresolved_tension DESC, created_at DESC)"
+                    )
+
                     # Idempotent Job #1 '{' backfill
                     bad_job_rows = conn.execute(
                         """
@@ -1567,7 +1864,7 @@ class MemoryStore:
                         )
 
                     conn.execute(
-                        "INSERT OR REPLACE INTO memory_meta(key, value) VALUES ('schema_version', '3')"
+                        "INSERT OR REPLACE INTO memory_meta(key, value) VALUES ('schema_version', '4')"
                     )
             except BaseException:
                 if opened_here:
@@ -1626,6 +1923,11 @@ class MemoryStore:
         now: float | None = None,
         pending_followup: int | bool = 0,
         metadata: Mapping[str, Any] | str | None = None,
+        valence: float = 0.0,
+        arousal: float = 0.35,
+        cortisol_stamp: float = 0.20,
+        attachment_salience: float = 0.0,
+        unresolved_tension: float = 0.0,
     ) -> MemoryRecord:
         clean_content = str(content).strip()
         if not clean_content:
@@ -1637,6 +1939,11 @@ class MemoryStore:
         ts = float(self._clock() if now is None else now)
         pending_int = 1 if bool(pending_followup) else 0
         meta_json = _serialize_metadata(metadata)
+        val_c = max(-1.0, min(1.0, float(valence) if math.isfinite(float(valence)) else 0.0))
+        aro_c = max(0.0, min(1.0, float(arousal) if math.isfinite(float(arousal)) else 0.35))
+        cort_c = max(0.0, min(1.0, float(cortisol_stamp) if math.isfinite(float(cortisol_stamp)) else 0.20))
+        att_c = max(0.0, min(1.0, float(attachment_salience) if math.isfinite(float(attachment_salience)) else 0.0))
+        tens_c = max(0.0, min(1.0, float(unresolved_tension) if math.isfinite(float(unresolved_tension)) else 0.0))
         vec = self._embedder.embed(clean_content)
         serialized_vec = sqlite_vec.serialize_float32(vec)
 
@@ -1646,11 +1953,27 @@ class MemoryStore:
                 INSERT INTO memories (
                     category, content, provenance, importance,
                     created_at, last_accessed_at, valid_from, valid_to,
-                    superseded_by, is_deleted, pending_followup, metadata
+                    superseded_by, is_deleted, pending_followup, metadata,
+                    valence, arousal, cortisol_stamp, attachment_salience, unresolved_tension
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (cat, clean_content, prov, importance, ts, ts, ts, pending_int, meta_json),
+                (
+                    cat,
+                    clean_content,
+                    prov,
+                    importance,
+                    ts,
+                    ts,
+                    ts,
+                    pending_int,
+                    meta_json,
+                    val_c,
+                    aro_c,
+                    cort_c,
+                    att_c,
+                    tens_c,
+                ),
             )
             mem_id = int(cur.lastrowid)
             conn.execute(
@@ -2135,6 +2458,8 @@ class MemoryStore:
         touch_accessed: bool = True,
         now: float | None = None,
         max_vec_distance: float | None = None,
+        affect_query: Sequence[float] | None = None,
+        vagal_mood_repair: bool = False,
     ) -> list[MemorySearchResult]:
         eff_limit = self._default_limit if limit is None else int(limit)
         eff_max_vec_distance = (
@@ -2145,6 +2470,36 @@ class MemoryStore:
         cat_list = _normalize_categories_filter(categories)
         if not str(query).strip() or eff_limit <= 0 or cat_list == []:
             return []
+
+        a_t: tuple[float, float, float, float] | None = None
+        a_eff: tuple[float, float, float, float] | None = None
+        a_t_norm = 0.0
+        w_aff = 0.0
+        if affect_query is not None:
+            if len(affect_query) != 4:
+                raise ValueError(f"affect_query must have length 4, got {len(affect_query)}")
+            coerced: list[float] = []
+            for raw_c in affect_query:
+                if isinstance(raw_c, bool):
+                    coerced.append(0.0)
+                    continue
+                try:
+                    vf = float(raw_c)
+                except (TypeError, ValueError):
+                    vf = 0.0
+                if not math.isfinite(vf):
+                    vf = 0.0
+                coerced.append(max(-1.0, min(1.0, vf)))
+            a_t = (coerced[0], coerced[1], coerced[2], coerced[3])
+            norm_sq = sum(c * c for c in a_t)
+            a_t_norm = math.sqrt(norm_sq)
+            w_aff = max(0.0, min(0.28, 0.28 * norm_sq))
+            if vagal_mood_repair:
+                # Josephson, Singer, & Salovey (1996) vagal mood-repair target vector (§5.1.2)
+                a_eff = (0.65, -0.30, -0.60, 0.50)
+                w_aff = max(w_aff, 0.20)
+            else:
+                a_eff = a_t
 
         ts = float(self._clock() if now is None else now)
         tokens = _WORD_RE.findall(str(query))
@@ -2161,11 +2516,25 @@ class MemoryStore:
 
         fts_ranks: dict[int, int] = {}
         vec_ranks: dict[int, int] = {}
-        meta_by_id: dict[int, tuple[int, float, float]] = {}
+        affect_pool_ids: list[int] = []
+        # (importance, last_accessed_at, created_at, valence, arousal, cortisol_stamp, attachment_salience, unresolved_tension)
+        meta_by_id: dict[int, tuple[int, float, float, float, float, float, float, float]] = {}
         q_vec = self._embedder.embed(str(query))
         q_norm_sq = sum(float(v) * float(v) for v in q_vec)
         has_valid_q_vec = bool(q_vec) and math.isfinite(q_norm_sq) and q_norm_sq > 1e-12
         q_vec_bytes = sqlite_vec.serialize_float32(q_vec) if has_valid_q_vec else None
+
+        def _extract_meta(row: sqlite3.Row) -> tuple[int, float, float, float, float, float, float, float]:
+            return (
+                int(row["importance"]),
+                float(row["last_accessed_at"]),
+                float(row["created_at"]),
+                float(row["valence"]) if row["valence"] is not None else 0.0,
+                float(row["arousal"]) if row["arousal"] is not None else 0.35,
+                float(row["cortisol_stamp"]) if row["cortisol_stamp"] is not None else 0.20,
+                float(row["attachment_salience"]) if row["attachment_salience"] is not None else 0.0,
+                float(row["unresolved_tension"]) if row["unresolved_tension"] is not None else 0.0,
+            )
 
         with self._lock:
             conn = self._require_conn()
@@ -2175,7 +2544,8 @@ class MemoryStore:
                 fts_pool = max(eff_limit * 6, 40)
                 fts_sql = (
                     f"SELECT m.id, bm25(memories_fts) AS bm25_score, "
-                    f"m.importance, m.last_accessed_at, m.created_at "
+                    f"m.importance, m.last_accessed_at, m.created_at, "
+                    f"m.valence, m.arousal, m.cortisol_stamp, m.attachment_salience, m.unresolved_tension "
                     f"FROM memories_fts "
                     f"JOIN memories m ON m.id = memories_fts.rowid "
                     f"WHERE memories_fts MATCH ? AND {filter_sql} "
@@ -2185,11 +2555,7 @@ class MemoryStore:
                 for idx, r in enumerate(fts_rows, start=1):
                     mid = int(r["id"])
                     fts_ranks[mid] = idx
-                    meta_by_id[mid] = (
-                        int(r["importance"]),
-                        float(r["last_accessed_at"]),
-                        float(r["created_at"]),
-                    )
+                    meta_by_id[mid] = _extract_meta(r)
 
             if has_valid_q_vec and q_vec_bytes is not None:
                 try:
@@ -2201,7 +2567,8 @@ class MemoryStore:
                     k = min(target_vec_hits, total_vec_rows, _SQLITE_VEC_MAX_K)
                     knn_sql = (
                         f"SELECT v.memory_id AS id, v.distance AS distance, "
-                        f"m.importance, m.last_accessed_at, m.created_at "
+                        f"m.importance, m.last_accessed_at, m.created_at, "
+                        f"m.valence, m.arousal, m.cortisol_stamp, m.attachment_salience, m.unresolved_tension "
                         f"FROM vec_memories v "
                         f"JOIN memories m ON m.id = v.memory_id "
                         f"WHERE v.embedding MATCH ? AND k = ? AND {filter_sql} "
@@ -2225,7 +2592,8 @@ class MemoryStore:
                     ):
                         fallback_sql = (
                             f"SELECT m.id AS id, vec_distance_cosine(v.embedding, ?) AS distance, "
-                            f"m.importance, m.last_accessed_at, m.created_at "
+                            f"m.importance, m.last_accessed_at, m.created_at, "
+                            f"m.valence, m.arousal, m.cortisol_stamp, m.attachment_salience, m.unresolved_tension "
                             f"FROM memories m "
                             f"JOIN vec_memories v ON v.memory_id = m.id "
                             f"WHERE {filter_sql} "
@@ -2245,26 +2613,49 @@ class MemoryStore:
                     for idx, r in enumerate(filtered_vec_rows, start=1):
                         mid = int(r["id"])
                         vec_ranks[mid] = idx
-                        meta_by_id.setdefault(
-                            mid,
-                            (
-                                int(r["importance"]),
-                                float(r["last_accessed_at"]),
-                                float(r["created_at"]),
-                            ),
-                        )
+                        meta_by_id.setdefault(mid, _extract_meta(r))
 
-            candidate_ids = list(dict.fromkeys([*fts_ranks.keys(), *vec_ranks.keys()]))
+            if a_t is not None and (a_t_norm > 0.35 or vagal_mood_repair):
+                affect_sql = (
+                    f"SELECT m.id, m.importance, m.last_accessed_at, m.created_at, "
+                    f"m.valence, m.arousal, m.cortisol_stamp, m.attachment_salience, m.unresolved_tension "
+                    f"FROM memories m "
+                    f"WHERE {filter_sql} "
+                    f"AND (ABS(m.valence) > 0.05 OR m.attachment_salience > 0.05 "
+                    f"OR m.unresolved_tension > 0.05 OR m.cortisol_stamp > 0.35) "
+                    f"ORDER BY (ABS(m.valence) + m.attachment_salience + m.unresolved_tension) DESC, m.id DESC "
+                    f"LIMIT 20"
+                )
+                affect_rows = conn.execute(affect_sql, [*filter_params]).fetchall()
+                for r in affect_rows:
+                    mid = int(r["id"])
+                    affect_pool_ids.append(mid)
+                    meta_by_id.setdefault(mid, _extract_meta(r))
+
+            candidate_ids = list(dict.fromkeys([*fts_ranks.keys(), *vec_ranks.keys(), *affect_pool_ids]))
             if not candidate_ids:
                 return []
 
             max_rrf = 2.0 / (self._rrf_k + 1.0)
-            scored_meta: list[tuple[int, float, float, float, float, int | None, int | None, float]] = []
+            a_eff_norm = math.sqrt(sum(c * c for c in a_eff)) if a_eff is not None else 0.0
+            # (mid, final_score, rrf_score, recency_score, importance_score, fts_rank, vec_rank, created_at, res, intrusive, valence, cortisol)
+            scored_meta: list[
+                tuple[int, float, float, float, float, int | None, int | None, float, float, bool, float, float]
+            ] = []
             for mid in candidate_ids:
                 meta = meta_by_id.get(mid)
                 if meta is None:
                     continue
-                importance, last_accessed_at, created_at = meta
+                (
+                    importance,
+                    last_accessed_at,
+                    created_at,
+                    v_m,
+                    a_m,
+                    c_m,
+                    b_m,
+                    u_m,
+                ) = meta
                 fts_rank = fts_ranks.get(mid)
                 vec_rank = vec_ranks.get(mid)
                 rrf_raw = (
@@ -2275,11 +2666,42 @@ class MemoryStore:
                 hours = max(0.0, (ts - last_accessed_at) / 3600.0)
                 recency_score = self._recency_decay ** hours
                 importance_score = (max(1, min(10, importance)) - 1) / 9.0
-                final_score = (
+                base_score = (
                     self._weight_rrf * rrf_score
                     + self._weight_recency * recency_score
                     + self._weight_importance * importance_score
                 )
+
+                if a_eff is None:
+                    final_score = base_score
+                    res = 0.0
+                    is_intrusive = False
+                else:
+                    v_c = max(-1.0, min(1.0, v_m))
+                    a_c = max(0.0, min(1.0, a_m))
+                    c_c = max(0.0, min(1.0, c_m))
+                    b_c = max(0.0, min(1.0, b_m))
+                    u_c = max(0.0, min(1.0, u_m))
+                    a_mem = (v_c, 2.0 * a_c - 1.0, 2.0 * c_c - 1.0, 2.0 * b_c - 1.0)
+                    mem_norm = math.sqrt(sum(c * c for c in a_mem))
+                    if a_eff_norm > 1e-9 and mem_norm > 1e-9:
+                        dot = sum(x * y for x, y in zip(a_eff, a_mem))
+                        cos_sim = max(-1.0, min(1.0, dot / (a_eff_norm * mem_norm)))
+                        res = 0.5 * (1.0 + cos_sim)
+                    else:
+                        res = 0.5
+                    base_weight = max(0.0, 1.0 - w_aff - 0.10 * u_c)
+                    zeigarnik_term = 0.10 * u_c if rrf_score > 0.12 else 0.0
+                    final_score = base_weight * base_score + w_aff * res + zeigarnik_term
+                    has_affective_stamp = (
+                        abs(v_c) >= 0.25 or u_c >= 0.25 or b_c >= 0.25 or c_c >= 0.55
+                    )
+                    is_intrusive = bool(
+                        has_affective_stamp
+                        and (w_aff * res + 0.10 * u_c > 0.40 * rrf_score)
+                        and (rrf_score < 0.35)
+                    )
+
                 scored_meta.append(
                     (
                         mid,
@@ -2290,6 +2712,10 @@ class MemoryStore:
                         fts_rank,
                         vec_rank,
                         created_at,
+                        res,
+                        is_intrusive,
+                        v_m,
+                        c_m,
                     )
                 )
 
@@ -2303,6 +2729,24 @@ class MemoryStore:
                 reverse=True,
             )
             top_scored = scored_meta[:eff_limit]
+
+            # Josephson / Damasio 25% incongruent soothing mood-repair sample when mood-repair is active
+            if vagal_mood_repair and a_eff is not None and eff_limit >= 2 and len(scored_meta) > eff_limit:
+                repair_quota = max(1, eff_limit // 4)
+                existing_soothing = sum(
+                    1 for item in top_scored if item[10] > 0.35 and item[11] <= 0.45
+                )
+                if existing_soothing < repair_quota:
+                    repair_candidates = [
+                        item
+                        for item in scored_meta[eff_limit:]
+                        if item[10] > 0.35 and item[11] <= 0.45 and item[8] >= 0.65
+                    ]
+                    repair_candidates.sort(key=lambda item: (item[8], item[1]), reverse=True)
+                    needed = min(repair_quota - existing_soothing, len(repair_candidates))
+                    if needed > 0:
+                        top_scored = [*top_scored[: eff_limit - needed], *repair_candidates[:needed]]
+
             top_ids = [item[0] for item in top_scored]
 
             rows_by_id: dict[int, MemoryRecord] = {}
@@ -2328,6 +2772,10 @@ class MemoryStore:
             fts_rank,
             vec_rank,
             _created_at,
+            aff_res,
+            is_intrusive,
+            _v_m,
+            _c_m,
         ) in top_scored:
             rec = rows_by_id.get(mid)
             if rec is None:
@@ -2341,6 +2789,8 @@ class MemoryStore:
                     importance_score=importance_score,
                     fts_rank=fts_rank,
                     vec_rank=vec_rank,
+                    affective_resonance=aff_res,
+                    intrusive=is_intrusive,
                 )
             )
 
@@ -2597,6 +3047,11 @@ class MemoryStore:
         source_trust: str = "user_explicit",
         max_rows: int = DEFAULT_CHAT_TURNS_MAX_ROWS,
         now: float | int | datetime | str | None = None,
+        subvocal: str = "",
+        hesitation_ms: int = 0,
+        affect_valence: float = 0.0,
+        affect_arousal: float = 0.35,
+        affect_snapshot: Mapping[str, Any] | str | None = None,
     ) -> int:
         """Append a chat turn with BEGIN IMMEDIATE...COMMIT and prune rows beyond max_rows."""
         clean_role = str(role).strip().lower()
@@ -2614,14 +3069,34 @@ class MemoryStore:
         pose_val = str(pose).strip() if pose is not None and str(pose).strip() else None
         vision_int = 1 if used_vision else 0
         created_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        subvocal_clean = str(subvocal or "").strip()[:360]
+        hes_ms = 0 if isinstance(hesitation_ms, bool) else max(0, int(hesitation_ms))
+        aff_v = max(-1.0, min(1.0, float(affect_valence) if math.isfinite(float(affect_valence)) else 0.0))
+        aff_a = max(0.0, min(1.0, float(affect_arousal) if math.isfinite(float(affect_arousal)) else 0.35))
+        aff_snap_json = _serialize_metadata(affect_snapshot)
 
         with self._write_tx() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO chat_turns (created_at, role, content, pose, used_vision, source_trust)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO chat_turns (
+                    created_at, role, content, pose, used_vision, source_trust,
+                    subvocal, hesitation_ms, affect_valence, affect_arousal, affect_snapshot_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (created_iso, clean_role, clean_content, pose_val, vision_int, trust),
+                (
+                    created_iso,
+                    clean_role,
+                    clean_content,
+                    pose_val,
+                    vision_int,
+                    trust,
+                    subvocal_clean,
+                    hes_ms,
+                    aff_v,
+                    aff_a,
+                    aff_snap_json,
+                ),
             )
             row_id = int(cur.lastrowid)
             conn.execute(
@@ -2659,7 +3134,8 @@ class MemoryStore:
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = (
-            f"SELECT id, created_at, role, content, pose, used_vision, source_trust "
+            "SELECT id, created_at, role, content, pose, used_vision, source_trust, "
+            "subvocal, hesitation_ms, affect_valence, affect_arousal, affect_snapshot_json "
             f"FROM chat_turns {where_sql} "
             "ORDER BY created_at DESC, id DESC LIMIT ?"
         )
@@ -2672,6 +3148,11 @@ class MemoryStore:
         out: list[dict[str, Any]] = []
         for row in reversed(rows):
             pose_str = str(row["pose"]).strip() if row["pose"] is not None and str(row["pose"]).strip() else None
+            raw_snap = str(row["affect_snapshot_json"] or "{}")
+            try:
+                parsed_snap = json.loads(raw_snap)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                parsed_snap = {}
             out.append(
                 {
                     "id": int(row["id"]),
@@ -2681,6 +3162,12 @@ class MemoryStore:
                     "pose": pose_str,
                     "used_vision": bool(row["used_vision"]),
                     "source_trust": str(row["source_trust"] or "user_explicit"),
+                    "subvocal": str(row["subvocal"] or ""),
+                    "hesitation_ms": int(row["hesitation_ms"] or 0),
+                    "affect_valence": float(row["affect_valence"] if row["affect_valence"] is not None else 0.0),
+                    "affect_arousal": float(row["affect_arousal"] if row["affect_arousal"] is not None else 0.35),
+                    "affect_snapshot": parsed_snap if isinstance(parsed_snap, dict) else {},
+                    "affect_snapshot_json": raw_snap,
                 }
             )
         return out
@@ -3456,8 +3943,168 @@ class MemoryStore:
                 ),
             )
 
+    def load_affect_state(self) -> dict[str, Any] | None:
+        """Load persisted v4 multi-timescale affect_state singleton, or None if not yet stored."""
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute("SELECT * FROM affect_state WHERE id = 1").fetchone()
+        if row is None:
+            return None
+
+        def _load_json(raw: Any, fallback: Any) -> Any:
+            try:
+                return json.loads(str(raw))
+            except (json.JSONDecodeError, TypeError, ValueError):
+                return fallback
+
+        mu_neuro = _load_json(row["mu_neuro_json"], [0.55, 0.50, 0.35, 0.20, 0.50])
+        q_vesicle = _load_json(row["q_vesicle_json"], [1.0, 1.0, 1.0, 1.0, 1.0])
+        tanks = _load_json(row["tanks_json"], [0.78, 0.75, 0.72, 0.72, 0.60])
+        z_hat = _load_json(row["z_hat_json"], [0.10, 0.10, 1.00, 0.15, 0.00, 0.50, 0.50, 0.00, 0.00, 0.00])
+        r_reflex = _load_json(row["r_reflex_json"], [0.0, 0.0])
+        p_a = _load_json(row["p_a_json"], [0.0, 0.0, 0.0])
+        p_b = _load_json(row["p_b_json"], [0.0, 0.0, 0.0])
+        circadian_prior = _load_json(row["circadian_prior_json"], {})
+        autobiographical = _load_json(row["autobiographical_json"], [])
+
+        return {
+            "id": int(row["id"]),
+            "serotonin": float(row["serotonin"]),
+            "dopamine": float(row["dopamine"]),
+            "noradrenaline": float(row["noradrenaline"]),
+            "cortisol": float(row["cortisol"]),
+            "oxytocin": float(row["oxytocin"]),
+            "allostatic_load": float(row["allostatic_load"]),
+            "mu_neuro": mu_neuro if isinstance(mu_neuro, list) else [0.55, 0.50, 0.35, 0.20, 0.50],
+            "mu_neuro_json": str(row["mu_neuro_json"]),
+            "q_vesicle": q_vesicle if isinstance(q_vesicle, list) else [1.0, 1.0, 1.0, 1.0, 1.0],
+            "q_vesicle_json": str(row["q_vesicle_json"]),
+            "tanks": tanks if isinstance(tanks, list) else [0.78, 0.75, 0.72, 0.72, 0.60],
+            "tanks_json": str(row["tanks_json"]),
+            "z_hat": z_hat if isinstance(z_hat, list) else [0.10, 0.10, 1.00, 0.15, 0.00, 0.50, 0.50, 0.00, 0.00, 0.00],
+            "z_hat_json": str(row["z_hat_json"]),
+            "last_err_norm": float(row["last_err_norm"]),
+            "r_reflex": r_reflex if isinstance(r_reflex, list) else [0.0, 0.0],
+            "r_reflex_json": str(row["r_reflex_json"]),
+            "p_a": p_a if isinstance(p_a, list) else [0.0, 0.0, 0.0],
+            "p_a_json": str(row["p_a_json"]),
+            "p_b": p_b if isinstance(p_b, list) else [0.0, 0.0, 0.0],
+            "p_b_json": str(row["p_b_json"]),
+            "f_bar": float(row["f_bar"]),
+            "f_dot": float(row["f_dot"]),
+            "f_dot_bar": float(row["f_dot_bar"]),
+            "f_ddot": float(row["f_ddot"]),
+            "policy_gamma": float(row["policy_gamma"]),
+            "s_att": float(row["s_att"]),
+            "a_att": float(row["a_att"]),
+            "rec_var_ewma": float(row["rec_var_ewma"]),
+            "circadian_prior": circadian_prior if isinstance(circadian_prior, dict) else {},
+            "circadian_prior_json": str(row["circadian_prior_json"]),
+            "autobiographical": autobiographical if isinstance(autobiographical, list) else [],
+            "autobiographical_json": str(row["autobiographical_json"]),
+            "last_wall_ts": float(row["last_wall_ts"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def save_affect_state(
+        self,
+        state: Mapping[str, Any] | Any,
+        *,
+        now: Any = None,
+    ) -> None:
+        """Persist v4 affect_state singleton from a KiriAffectEngine or mapping."""
+        if hasattr(state, "to_db_dict") and callable(state.to_db_dict):
+            data: Mapping[str, Any] = state.to_db_dict()
+        elif isinstance(state, Mapping):
+            data = state
+        else:
+            raise TypeError(f"Expected Mapping or KiriAffectEngine with to_db_dict(), got {type(state).__name__}")
+
+        def _req_float(key: str, default: float, lo: float, hi: float) -> float:
+            raw = data.get(key, default)
+            if isinstance(raw, bool):
+                raise ValueError(f"affect_state field {key!r} must be numeric, got {raw!r}")
+            val = float(raw)
+            if not math.isfinite(val):
+                raise ValueError(f"affect_state field {key!r} must be finite, got {raw!r}")
+            return max(lo, min(hi, val))
+
+        def _encode_json_field(parsed_key: str, json_key: str, default_val: Any) -> str:
+            if parsed_key in data and data[parsed_key] is not None:
+                return json.dumps(data[parsed_key], ensure_ascii=True, separators=(",", ":"))
+            if json_key in data and isinstance(data[json_key], str) and data[json_key].strip():
+                return data[json_key].strip()
+            return json.dumps(default_val, ensure_ascii=True, separators=(",", ":"))
+
+        raw_ts = data.get("last_wall_ts")
+        if raw_ts is None:
+            last_wall_ts = float(self._clock())
+        else:
+            if isinstance(raw_ts, bool):
+                raise ValueError(f"last_wall_ts must be numeric, got {raw_ts!r}")
+            last_wall_ts = float(raw_ts)
+            if not math.isfinite(last_wall_ts):
+                raise ValueError(f"last_wall_ts must be finite, got {raw_ts!r}")
+
+        updated_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+
+        params = (
+            _req_float("serotonin", 0.55, 0.0, 1.0),
+            _req_float("dopamine", 0.50, 0.0, 1.0),
+            _req_float("noradrenaline", 0.35, 0.0, 1.0),
+            _req_float("cortisol", 0.20, 0.0, 1.0),
+            _req_float("oxytocin", 0.50, 0.0, 1.0),
+            _req_float("allostatic_load", 0.05, 0.0, 1.0),
+            _encode_json_field("mu_neuro", "mu_neuro_json", [0.55, 0.50, 0.35, 0.20, 0.50]),
+            _encode_json_field("q_vesicle", "q_vesicle_json", [1.0, 1.0, 1.0, 1.0, 1.0]),
+            _encode_json_field("tanks", "tanks_json", [0.78, 0.75, 0.72, 0.72, 0.60]),
+            _encode_json_field(
+                "z_hat", "z_hat_json", [0.10, 0.10, 1.00, 0.15, 0.00, 0.50, 0.50, 0.00, 0.00, 0.00]
+            ),
+            _req_float("last_err_norm", 0.0, 0.0, 1e6),
+            _encode_json_field("r_reflex", "r_reflex_json", [0.0, 0.0]),
+            _encode_json_field("p_a", "p_a_json", [0.0, 0.0, 0.0]),
+            _encode_json_field("p_b", "p_b_json", [0.0, 0.0, 0.0]),
+            _req_float("f_bar", 0.08, 0.0, 1e6),
+            _req_float("f_dot", 0.0, -2.0, 2.0),
+            _req_float("f_dot_bar", 0.0, -2.0, 2.0),
+            _req_float("f_ddot", 0.0, -2.0, 2.0),
+            _req_float("policy_gamma", 1.0, 0.20, 2.00),
+            _req_float("s_att", 0.55, 0.0, 1.0),
+            _req_float("a_att", 0.30, 0.0, 1.0),
+            _req_float("rec_var_ewma", 0.04, 0.0, 1.0),
+            _encode_json_field("circadian_prior", "circadian_prior_json", {}),
+            _encode_json_field("autobiographical", "autobiographical_json", []),
+            last_wall_ts,
+            updated_iso,
+        )
+
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO affect_state (
+                    id, serotonin, dopamine, noradrenaline, cortisol, oxytocin,
+                    allostatic_load, mu_neuro_json, q_vesicle_json, tanks_json,
+                    z_hat_json, last_err_norm, r_reflex_json, p_a_json, p_b_json,
+                    f_bar, f_dot, f_dot_bar, f_ddot, policy_gamma,
+                    s_att, a_att, rec_var_ewma, circadian_prior_json,
+                    autobiographical_json, last_wall_ts, updated_at
+                )
+                VALUES (
+                    1, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?
+                )
+                """,
+                params,
+            )
+
     @staticmethod
     def _row_to_episodic_diary_dict(row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
         try:
             mood_snap = json.loads(str(row["mood_snapshot_json"] or "{}"))
         except (json.JSONDecodeError, TypeError, ValueError):
@@ -3470,6 +4117,11 @@ class MemoryStore:
             turn_ids = json.loads(str(row["source_turn_ids_json"] or "[]"))
         except (json.JSONDecodeError, TypeError, ValueError):
             turn_ids = []
+        raw_sb = str(row["self_belief_delta_json"] or "[]") if "self_belief_delta_json" in keys else "[]"
+        try:
+            sb_deltas = json.loads(raw_sb)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            sb_deltas = []
         return {
             "id": int(row["id"]),
             "diary_date": str(row["diary_date"]),
@@ -3487,6 +4139,15 @@ class MemoryStore:
             "source_trust": str(row["source_trust"] or "trusted_only"),
             "surfaced_at": str(row["surfaced_at"]) if row["surfaced_at"] is not None else None,
             "created_at": str(row["created_at"]),
+            "valence": float(row["valence"]) if "valence" in keys and row["valence"] is not None else 0.0,
+            "arousal": float(row["arousal"]) if "arousal" in keys and row["arousal"] is not None else 0.35,
+            "unresolved_tension": (
+                float(row["unresolved_tension"])
+                if "unresolved_tension" in keys and row["unresolved_tension"] is not None
+                else 0.0
+            ),
+            "self_belief_delta": [str(s) for s in sb_deltas] if isinstance(sb_deltas, list) else [],
+            "self_belief_delta_json": raw_sb,
         }
 
     def upsert_episodic_diary(
@@ -3499,6 +4160,10 @@ class MemoryStore:
         source_turn_ids: Sequence[int] = (),
         surfaced_at: str | None = None,
         now: Any = None,
+        valence: float = 0.0,
+        arousal: float = 0.35,
+        unresolved_tension: float = 0.0,
+        self_belief_delta: Sequence[str] = (),
     ) -> dict[str, Any]:
         clean_date = str(diary_date or "").strip()
         if not clean_date:
@@ -3517,6 +4182,11 @@ class MemoryStore:
             if not isinstance(tid, bool) and int(tid) > 0
         ]
         turns_json = json.dumps(norm_turns, separators=(",", ":"))
+        sb_list = [str(s).strip() for s in self_belief_delta if str(s).strip()]
+        sb_json = json.dumps(sb_list, ensure_ascii=True, separators=(",", ":"))
+        val_c = max(-1.0, min(1.0, float(valence) if math.isfinite(float(valence)) else 0.0))
+        aro_c = max(0.0, min(1.0, float(arousal) if math.isfinite(float(arousal)) else 0.35))
+        tens_c = max(0.0, min(1.0, float(unresolved_tension) if math.isfinite(float(unresolved_tension)) else 0.0))
         created_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
         surfaced_val = str(surfaced_at).strip() if surfaced_at is not None and str(surfaced_at).strip() else None
 
@@ -3525,15 +4195,20 @@ class MemoryStore:
                 """
                 INSERT INTO episodic_diary (
                     diary_date, entry_text, mood_snapshot_json, highlights_json,
-                    source_turn_ids_json, source_trust, surfaced_at, created_at
+                    source_turn_ids_json, source_trust, surfaced_at, created_at,
+                    valence, arousal, unresolved_tension, self_belief_delta_json
                 )
-                VALUES (?, ?, ?, ?, ?, 'trusted_only', ?, ?)
+                VALUES (?, ?, ?, ?, ?, 'trusted_only', ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(diary_date) DO UPDATE SET
                     entry_text = excluded.entry_text,
                     mood_snapshot_json = excluded.mood_snapshot_json,
                     highlights_json = excluded.highlights_json,
                     source_turn_ids_json = excluded.source_turn_ids_json,
-                    surfaced_at = COALESCE(excluded.surfaced_at, episodic_diary.surfaced_at)
+                    surfaced_at = COALESCE(excluded.surfaced_at, episodic_diary.surfaced_at),
+                    valence = excluded.valence,
+                    arousal = excluded.arousal,
+                    unresolved_tension = excluded.unresolved_tension,
+                    self_belief_delta_json = excluded.self_belief_delta_json
                 """,
                 (
                     clean_date,
@@ -3543,6 +4218,10 @@ class MemoryStore:
                     turns_json,
                     surfaced_val,
                     created_iso,
+                    val_c,
+                    aro_c,
+                    tens_c,
+                    sb_json,
                 ),
             )
             row = conn.execute(
@@ -3577,6 +4256,7 @@ class MemoryStore:
 
     @staticmethod
     def _row_to_open_loop_dict(row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
         return {
             "id": int(row["id"]),
             "topic": str(row["topic"]),
@@ -3587,6 +4267,22 @@ class MemoryStore:
             "status": str(row["status"]),
             "priority": int(row["priority"]),
             "surface_count": int(row["surface_count"]),
+            "valence": float(row["valence"]) if "valence" in keys and row["valence"] is not None else 0.0,
+            "unresolved_tension": (
+                float(row["unresolved_tension"])
+                if "unresolved_tension" in keys and row["unresolved_tension"] is not None
+                else 0.0
+            ),
+            "rumination_count": (
+                int(row["rumination_count"])
+                if "rumination_count" in keys and row["rumination_count"] is not None
+                else 0
+            ),
+            "subvocal_seed": (
+                str(row["subvocal_seed"] or "")
+                if "subvocal_seed" in keys and row["subvocal_seed"] is not None
+                else ""
+            ),
             "created_at": float(row["created_at"]),
             "last_surfaced_at": (
                 float(row["last_surfaced_at"]) if row["last_surfaced_at"] is not None else None
@@ -3607,6 +4303,10 @@ class MemoryStore:
         source_ref_id: int | None = None,
         priority: int = 5,
         now: Any = None,
+        valence: float = 0.0,
+        unresolved_tension: float = 0.0,
+        rumination_count: int = 0,
+        subvocal_seed: str = "",
     ) -> dict[str, Any]:
         clean_topic = _normalize_activity_summary(topic, max_len=100)
         if not clean_topic:
@@ -3630,6 +4330,11 @@ class MemoryStore:
                 raise ValueError(f"Invalid source_ref_id: {source_ref_id!r}")
             ref_id = int(source_ref_id)
 
+        val_c = max(-1.0, min(1.0, float(valence) if math.isfinite(float(valence)) else 0.0))
+        tens_c = max(0.0, min(1.0, float(unresolved_tension) if math.isfinite(float(unresolved_tension)) else 0.0))
+        rum_c = 0 if isinstance(rumination_count, bool) else max(0, int(rumination_count))
+        seed_clean = _normalize_activity_summary(subvocal_seed, max_len=320) if subvocal_seed else ""
+
         ts = _to_unix_ts(now, self._clock)
         with self._write_tx() as conn:
             active_rows = conn.execute(
@@ -3651,11 +4356,24 @@ class MemoryStore:
                 """
                 INSERT INTO open_loops (
                     topic, context_summary, source_type, source_ref_id, source_trust,
-                    status, priority, surface_count, created_at
+                    status, priority, surface_count,
+                    valence, unresolved_tension, rumination_count, subvocal_seed, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, 'open', ?, 0, ?)
+                VALUES (?, ?, ?, ?, ?, 'open', ?, 0, ?, ?, ?, ?, ?)
                 """,
-                (clean_topic, clean_ctx, stype, ref_id, strust, priority, ts),
+                (
+                    clean_topic,
+                    clean_ctx,
+                    stype,
+                    ref_id,
+                    strust,
+                    priority,
+                    val_c,
+                    tens_c,
+                    rum_c,
+                    seed_clean,
+                    ts,
+                ),
             )
             lid = int(cur.lastrowid)
             row = conn.execute("SELECT * FROM open_loops WHERE id = ?", (lid,)).fetchone()
@@ -3997,3 +4715,479 @@ class MemoryStore:
             "by_bucket": by_bucket,
             "top_apps": top_apps,
         }
+
+    # ------------------------------------------------------------------
+    # Projects & Persistent Project Runs Ledger
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_project_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+            "root_alias": str(row["root_alias"]),
+            "slug": str(row["slug"]),
+            "abs_path": str(row["abs_path"]),
+            "description": str(row["description"] or ""),
+            "origin": str(row["origin"]),
+            "git_initialized": bool(row["git_initialized"]),
+            "status": str(row["status"]),
+        }
+
+    @staticmethod
+    def _row_to_project_run_dict(row: sqlite3.Row) -> dict[str, Any]:
+        settings_raw = str(row["settings_json"] or "{}")
+        try:
+            settings = json.loads(settings_raw)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            settings = {}
+
+        steps_raw = str(row["steps_json"] or "[]")
+        try:
+            steps = json.loads(steps_raw)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            steps = []
+
+        denials_raw = str(row["soft_denials_json"] or "[]")
+        try:
+            soft_denials = json.loads(denials_raw)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            soft_denials = []
+
+        pre_snap_raw = row["pre_snapshot_json"]
+        pre_snapshot: dict[str, Any] | None = None
+        if pre_snap_raw is not None:
+            try:
+                loaded_pre = json.loads(str(pre_snap_raw))
+                if isinstance(loaded_pre, dict):
+                    pre_snapshot = loaded_pre
+            except (json.JSONDecodeError, TypeError, ValueError):
+                pre_snapshot = None
+
+        changed_raw = row["changed_files_json"]
+        changed_files: list[str] | None = None
+        if changed_raw is not None:
+            try:
+                loaded_ch = json.loads(str(changed_raw))
+                if isinstance(loaded_ch, list):
+                    changed_files = [str(x) for x in loaded_ch]
+            except (json.JSONDecodeError, TypeError, ValueError):
+                changed_files = None
+
+        return {
+            "id": int(row["id"]),
+            "project_id": int(row["project_id"]),
+            "parent_run_id": int(row["parent_run_id"]) if row["parent_run_id"] is not None else None,
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+            "started_at": str(row["started_at"]) if row["started_at"] is not None else None,
+            "finished_at": str(row["finished_at"]) if row["finished_at"] is not None else None,
+            "trigger_source": str(row["trigger_source"]),
+            "mode": str(row["mode"]),
+            "transport": str(row["transport"]),
+            "status": str(row["status"]),
+            "task": str(row["task"]),
+            "agy_conversation_id": (
+                str(row["agy_conversation_id"]) if row["agy_conversation_id"] is not None else None
+            ),
+            "agy_version": str(row["agy_version"]) if row["agy_version"] is not None else None,
+            "settings_json": settings_raw,
+            "settings": settings if isinstance(settings, dict) else {},
+            "steps_json": steps_raw,
+            "steps": steps if isinstance(steps, list) else [],
+            "soft_denials_json": denials_raw,
+            "soft_denials": soft_denials if isinstance(soft_denials, list) else [],
+            "response": str(row["response"] or ""),
+            "error": str(row["error"]) if row["error"] is not None else None,
+            "exit_code": int(row["exit_code"]) if row["exit_code"] is not None else None,
+            "duration_s": float(row["duration_s"]) if row["duration_s"] is not None else None,
+            "num_turns": int(row["num_turns"]) if row["num_turns"] is not None else None,
+            "pre_snapshot_json": str(pre_snap_raw) if pre_snap_raw is not None else None,
+            "pre_snapshot": pre_snapshot,
+            "changed_files_json": str(changed_raw) if changed_raw is not None else None,
+            "changed_files": changed_files,
+            "notified": bool(row["notified"]),
+        }
+
+    def create_project(
+        self,
+        *,
+        root_alias: str,
+        slug: str,
+        abs_path: str | Path,
+        description: str = "",
+        origin: str = "created",
+        git_initialized: bool = False,
+        status: str = "active",
+        now: float | int | datetime | str | None = None,
+    ) -> dict[str, Any]:
+        alias = str(root_alias or "").strip().lower()
+        if not alias:
+            raise ValueError("root_alias must not be empty.")
+        clean_slug = str(slug or "").strip()
+        if not clean_slug:
+            raise ValueError("slug must not be empty.")
+        clean_origin = str(origin or "").strip().lower()
+        if clean_origin not in VALID_PROJECT_ORIGINS:
+            raise ValueError(f"Invalid project origin: {origin!r}")
+        clean_status = str(status or "").strip().lower()
+        if clean_status not in VALID_PROJECT_STATUSES:
+            raise ValueError(f"Invalid project status: {status!r}")
+        now_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        git_init_int = 1 if git_initialized else 0
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO projects (
+                    created_at, updated_at, root_alias, slug, abs_path,
+                    description, origin, git_initialized, status
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now_iso,
+                    now_iso,
+                    alias,
+                    clean_slug,
+                    str(abs_path),
+                    str(description or ""),
+                    clean_origin,
+                    git_init_int,
+                    clean_status,
+                ),
+            )
+            pid = int(cur.lastrowid)
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone()
+        return self._row_to_project_dict(row)
+
+    def get_project(self, project_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (int(project_id),)).fetchone()
+        return self._row_to_project_dict(row) if row is not None else None
+
+    def get_project_by_slug(self, root_alias: str, slug: str) -> dict[str, Any] | None:
+        alias = str(root_alias or "").strip().lower()
+        clean_slug = str(slug or "").strip()
+        if not alias or not clean_slug:
+            return None
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute(
+                "SELECT * FROM projects WHERE root_alias = ? AND slug = ?",
+                (alias, clean_slug),
+            ).fetchone()
+        return self._row_to_project_dict(row) if row is not None else None
+
+    def list_projects(
+        self,
+        *,
+        status: str | None = "active",
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        eff_limit = max(0, int(limit))
+        if eff_limit <= 0:
+            return []
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None and str(status).strip() and str(status).strip().lower() != "all":
+            st = str(status).strip().lower()
+            if st not in VALID_PROJECT_STATUSES:
+                raise ValueError(f"Invalid project status filter: {status!r}")
+            clauses.append("status = ?")
+            params.append(st)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM projects {where_sql} ORDER BY id DESC LIMIT ?"
+        params.append(eff_limit)
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(sql, params).fetchall()
+        return [self._row_to_project_dict(r) for r in rows]
+
+    def update_project(
+        self,
+        project_id: int,
+        *,
+        abs_path: Any = _PROJECT_UNSET,
+        description: Any = _PROJECT_UNSET,
+        git_initialized: Any = _PROJECT_UNSET,
+        status: Any = _PROJECT_UNSET,
+        now: float | int | datetime | str | None = None,
+    ) -> dict[str, Any] | None:
+        now_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        sets: list[str] = ["updated_at = ?"]
+        params: list[Any] = [now_iso]
+
+        if abs_path is not _PROJECT_UNSET:
+            sets.append("abs_path = ?")
+            params.append(str(abs_path))
+        if description is not _PROJECT_UNSET:
+            sets.append("description = ?")
+            params.append(str(description or ""))
+        if git_initialized is not _PROJECT_UNSET:
+            sets.append("git_initialized = ?")
+            params.append(1 if git_initialized else 0)
+        if status is not _PROJECT_UNSET:
+            st = str(status or "").strip().lower()
+            if st not in VALID_PROJECT_STATUSES:
+                raise ValueError(f"Invalid project status: {status!r}")
+            sets.append("status = ?")
+            params.append(st)
+
+        params.append(int(project_id))
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                f"UPDATE projects SET {', '.join(sets)} WHERE id = ?",
+                params,
+            )
+            if cur.rowcount <= 0:
+                return None
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (int(project_id),)).fetchone()
+        return self._row_to_project_dict(row) if row is not None else None
+
+    def create_project_run(
+        self,
+        *,
+        project_id: int,
+        task: str,
+        mode: str,
+        trigger_source: str = "user_chat",
+        transport: str = "stream",
+        status: str = "queued",
+        parent_run_id: int | None = None,
+        agy_conversation_id: str | None = None,
+        settings_json: Mapping[str, Any] | str = "{}",
+        now: float | int | datetime | str | None = None,
+    ) -> dict[str, Any]:
+        clean_mode = str(mode or "").strip().lower()
+        if clean_mode not in VALID_PROJECT_MODES:
+            raise ValueError(f"Invalid project mode: {mode!r}")
+        clean_src = str(trigger_source or "").strip().lower()
+        if clean_src not in VALID_PROJECT_TRIGGER_SOURCES:
+            raise ValueError(f"Invalid project trigger_source: {trigger_source!r}")
+        clean_transport = str(transport or "").strip().lower()
+        if clean_transport not in VALID_PROJECT_TRANSPORTS:
+            raise ValueError(f"Invalid project transport: {transport!r}")
+        clean_status = str(status or "").strip().lower()
+        if clean_status not in VALID_PROJECT_RUN_STATUSES:
+            raise ValueError(f"Invalid project run status: {status!r}")
+
+        settings_str = (
+            json.dumps(dict(settings_json), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+            if isinstance(settings_json, Mapping)
+            else str(settings_json or "{}")
+        )
+        now_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        conv_str = str(agy_conversation_id).strip() if agy_conversation_id else None
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO project_runs (
+                    project_id, parent_run_id, created_at, updated_at,
+                    trigger_source, mode, transport, status, task,
+                    agy_conversation_id, settings_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(project_id),
+                    int(parent_run_id) if parent_run_id is not None else None,
+                    now_iso,
+                    now_iso,
+                    clean_src,
+                    clean_mode,
+                    clean_transport,
+                    clean_status,
+                    str(task or ""),
+                    conv_str,
+                    settings_str,
+                ),
+            )
+            rid = int(cur.lastrowid)
+            row = conn.execute("SELECT * FROM project_runs WHERE id = ?", (rid,)).fetchone()
+        return self._row_to_project_run_dict(row)
+
+    def update_project_run(
+        self,
+        run_id: int,
+        *,
+        status: Any = _PROJECT_UNSET,
+        started_at: Any = _PROJECT_UNSET,
+        finished_at: Any = _PROJECT_UNSET,
+        agy_conversation_id: Any = _PROJECT_UNSET,
+        agy_version: Any = _PROJECT_UNSET,
+        settings_json: Any = _PROJECT_UNSET,
+        steps: Any = _PROJECT_UNSET,
+        soft_denials: Any = _PROJECT_UNSET,
+        response: Any = _PROJECT_UNSET,
+        error: Any = _PROJECT_UNSET,
+        exit_code: Any = _PROJECT_UNSET,
+        duration_s: Any = _PROJECT_UNSET,
+        num_turns: Any = _PROJECT_UNSET,
+        pre_snapshot: Any = _PROJECT_UNSET,
+        changed_files: Any = _PROJECT_UNSET,
+        notified: Any = _PROJECT_UNSET,
+        now: float | int | datetime | str | None = None,
+    ) -> dict[str, Any] | None:
+        now_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        sets: list[str] = ["updated_at = ?"]
+        params: list[Any] = [now_iso]
+
+        if status is not _PROJECT_UNSET:
+            st = str(status or "").strip().lower()
+            if st not in VALID_PROJECT_RUN_STATUSES:
+                raise ValueError(f"Invalid project run status: {status!r}")
+            sets.append("status = ?")
+            params.append(st)
+        if started_at is not _PROJECT_UNSET:
+            sets.append("started_at = ?")
+            params.append(
+                None if started_at is None else _format_utc_iso(_to_utc_datetime(started_at, self._clock))
+            )
+        if finished_at is not _PROJECT_UNSET:
+            sets.append("finished_at = ?")
+            params.append(
+                None if finished_at is None else _format_utc_iso(_to_utc_datetime(finished_at, self._clock))
+            )
+        if agy_conversation_id is not _PROJECT_UNSET:
+            sets.append("agy_conversation_id = ?")
+            params.append(None if agy_conversation_id is None else str(agy_conversation_id))
+        if agy_version is not _PROJECT_UNSET:
+            sets.append("agy_version = ?")
+            params.append(None if agy_version is None else str(agy_version))
+        if settings_json is not _PROJECT_UNSET:
+            s_str = (
+                json.dumps(dict(settings_json), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+                if isinstance(settings_json, Mapping)
+                else str(settings_json or "{}")
+            )
+            sets.append("settings_json = ?")
+            params.append(s_str)
+        if steps is not _PROJECT_UNSET:
+            steps_str = (
+                "[]"
+                if steps is None
+                else (steps if isinstance(steps, str) else json.dumps(list(steps), ensure_ascii=True, separators=(",", ":")))
+            )
+            sets.append("steps_json = ?")
+            params.append(steps_str)
+        if soft_denials is not _PROJECT_UNSET:
+            denials_str = (
+                "[]"
+                if soft_denials is None
+                else (
+                    soft_denials
+                    if isinstance(soft_denials, str)
+                    else json.dumps(list(soft_denials), ensure_ascii=True, separators=(",", ":"))
+                )
+            )
+            sets.append("soft_denials_json = ?")
+            params.append(denials_str)
+        if response is not _PROJECT_UNSET:
+            sets.append("response = ?")
+            params.append("" if response is None else str(response))
+        if error is not _PROJECT_UNSET:
+            sets.append("error = ?")
+            params.append(None if error is None else str(error))
+        if exit_code is not _PROJECT_UNSET:
+            sets.append("exit_code = ?")
+            params.append(None if exit_code is None else int(exit_code))
+        if duration_s is not _PROJECT_UNSET:
+            sets.append("duration_s = ?")
+            params.append(None if duration_s is None else float(duration_s))
+        if num_turns is not _PROJECT_UNSET:
+            sets.append("num_turns = ?")
+            params.append(None if num_turns is None else int(num_turns))
+        if pre_snapshot is not _PROJECT_UNSET:
+            pre_str = (
+                None
+                if pre_snapshot is None
+                else (
+                    pre_snapshot
+                    if isinstance(pre_snapshot, str)
+                    else json.dumps(dict(pre_snapshot), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+                )
+            )
+            sets.append("pre_snapshot_json = ?")
+            params.append(pre_str)
+        if changed_files is not _PROJECT_UNSET:
+            ch_str = (
+                None
+                if changed_files is None
+                else (
+                    changed_files
+                    if isinstance(changed_files, str)
+                    else json.dumps(list(changed_files), ensure_ascii=True, separators=(",", ":"))
+                )
+            )
+            sets.append("changed_files_json = ?")
+            params.append(ch_str)
+        if notified is not _PROJECT_UNSET:
+            sets.append("notified = ?")
+            params.append(1 if notified else 0)
+
+        params.append(int(run_id))
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                f"UPDATE project_runs SET {', '.join(sets)} WHERE id = ?",
+                params,
+            )
+            if cur.rowcount <= 0:
+                return None
+            row = conn.execute("SELECT * FROM project_runs WHERE id = ?", (int(run_id),)).fetchone()
+        return self._row_to_project_run_dict(row) if row is not None else None
+
+    def get_project_run(self, run_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute("SELECT * FROM project_runs WHERE id = ?", (int(run_id),)).fetchone()
+        return self._row_to_project_run_dict(row) if row is not None else None
+
+    def list_project_runs(
+        self,
+        *,
+        project_id: int | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        eff_limit = max(0, int(limit))
+        if eff_limit <= 0:
+            return []
+        clauses: list[str] = []
+        params: list[Any] = []
+        if project_id is not None:
+            clauses.append("project_id = ?")
+            params.append(int(project_id))
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM project_runs {where_sql} ORDER BY id DESC LIMIT ?"
+        params.append(eff_limit)
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(sql, params).fetchall()
+        return [self._row_to_project_run_dict(r) for r in rows]
+
+    def count_project_runs_since(self, dt: datetime) -> int:
+        since_iso = _format_utc_iso(_to_utc_datetime(dt, self._clock))
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute(
+                "SELECT COUNT(*) FROM project_runs WHERE created_at >= ?",
+                (since_iso,),
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def recover_interrupted_project_runs(self, now: datetime | None = None) -> int:
+        now_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE project_runs
+                SET status = 'interrupted',
+                    finished_at = ?,
+                    updated_at = ?,
+                    error = 'Interrupted by restart before completion.'
+                WHERE status IN ('queued', 'starting', 'running')
+                """,
+                (now_iso, now_iso),
+            )
+            return int(cur.rowcount)

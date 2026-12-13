@@ -616,7 +616,7 @@ def test_phase3_memory_db_migration_preserves_data_and_adds_followup_columns(tmp
     store = MemoryStore(db_path=db_path, embedder=embedder)
     store.initialize()
     try:
-        assert store.get_meta("schema_version") == "3"
+        assert store.get_meta("schema_version") == "4"
         legacy = store.get_memory(1)
         assert legacy is not None
         assert legacy.content == "Finish compiler lab safely"

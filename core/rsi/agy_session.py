@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import json
 import logging
@@ -23,6 +23,7 @@ AGY_QUOTA_EXIT_CODE: int = 3
 AGY_AUTH_TIMEOUT_S: float = 5.0
 _MAX_TEXT_DELTA_FALLBACK_BYTES: int = 256 * 1024
 _FORBIDDEN_FLAGS: frozenset[str] = frozenset({"-p", "--print", "--dangerously-skip-permissions"})
+VALID_AGY_MODES: frozenset[str] = frozenset({"auto", "accept-edits", "plan"})
 
 
 class AgyError(RuntimeError):
@@ -56,6 +57,18 @@ class AgyTurnResult:
     duration_seconds: float = 0.0
     num_turns: int = 0
     step_updates: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class AgyStepEvent:
+    """Structured live step event emitted during `AgyStreamSession.send_turn`."""
+
+    index: int
+    summary: str
+    step_type: str
+    tool_name: str
+    state: str
+    conversation_id: str | None
 
 
 def resolve_agy_command_prefix(
@@ -97,18 +110,45 @@ def resolve_agy_command_prefix(
     return [resolved]
 
 
+def _validate_cli_abs_path(raw: Path | str, *, label: str) -> str:
+    if isinstance(raw, bool) or not isinstance(raw, (str, os.PathLike)):
+        raise TypeError(f"{label} must be a Path or str, got {type(raw).__name__}")
+    raw_str = os.fspath(raw)
+    if isinstance(raw_str, bytes):
+        raise TypeError(f"{label} must be a Path or str, not bytes")
+    if not raw_str or not raw_str.strip():
+        raise ValueError(f"{label} must not be empty")
+    if any(ch in raw_str for ch in ("\x00", "\n", "\r")):
+        raise ValueError(f"{label} contains forbidden control characters")
+    clean = raw_str.strip()
+    if clean.startswith("-"):
+        raise ValueError(f"{label} must not start with '-': {clean!r}")
+    if not Path(clean).is_absolute():
+        raise ValueError(f"{label} must be an absolute path: {clean!r}")
+    return clean
+
+
 def build_agy_stream_args(
     *,
     model: str = "",
     conversation_id: str | None = None,
+    mode: str = "auto",
+    settings_path: Path | str | None = None,
+    add_dirs: Sequence[Path | str] = (),
+    log_file: Path | str | None = None,
 ) -> list[str]:
     """Build official unmodified `agy` streaming CLI arguments."""
+    if not isinstance(mode, str) or mode not in VALID_AGY_MODES:
+        raise ValueError(f"Invalid agy mode {mode!r}; expected one of {sorted(VALID_AGY_MODES)}")
+    if isinstance(add_dirs, (str, bytes, os.PathLike)):
+        raise TypeError("add_dirs must be a sequence of paths, not a bare string/bytes/Path")
+
     args = [
         "--input-format",
         "stream-json",
         "--output-format",
         "stream-json",
-        "--mode=auto",
+        f"--mode={mode}",
         "--disable-slash-commands",
     ]
     clean_model = str(model or "").strip()
@@ -117,6 +157,12 @@ def build_agy_stream_args(
     clean_conv = str(conversation_id or "").strip()
     if clean_conv:
         args.extend(["--conversation", clean_conv])
+    if settings_path is not None:
+        args.extend(["--settings", _validate_cli_abs_path(settings_path, label="settings_path")])
+    for idx, d in enumerate(add_dirs):
+        args.extend(["--add-dir", _validate_cli_abs_path(d, label=f"add_dirs[{idx}]")])
+    if log_file is not None:
+        args.extend(["--log-file", _validate_cli_abs_path(log_file, label="log_file")])
 
     for arg in args:
         if arg in _FORBIDDEN_FLAGS:
@@ -269,7 +315,15 @@ class AgyStreamSession:
         auth_timeout_s: float = AGY_AUTH_TIMEOUT_S,
         command_prefix: Sequence[str] | None = None,
         skip_auth_preflight: bool = False,
+        mode: str = "auto",
+        settings_path: Path | str | None = None,
+        add_dirs: Sequence[Path | str] = (),
+        log_file: Path | str | None = None,
     ) -> None:
+        if not isinstance(mode, str) or mode not in VALID_AGY_MODES:
+            raise ValueError(f"Invalid agy mode {mode!r}; expected one of {sorted(VALID_AGY_MODES)}")
+        if isinstance(add_dirs, (str, bytes, os.PathLike)):
+            raise TypeError("add_dirs must be a sequence of paths, not a bare string/bytes/Path")
         self.cwd = Path(cwd).resolve()
         self.repo_root = Path(repo_root).resolve() if repo_root is not None else None
         self.agy_binary = str(agy_binary or "").strip()
@@ -279,6 +333,10 @@ class AgyStreamSession:
         self.auth_timeout_s = max(0.5, float(auth_timeout_s))
         self._command_prefix = list(command_prefix) if command_prefix is not None else None
         self._skip_auth_preflight = bool(skip_auth_preflight)
+        self.mode = mode
+        self.settings_path = settings_path
+        self.add_dirs: tuple[Path | str, ...] = tuple(add_dirs)
+        self.log_file = log_file
 
         self._proc: asyncio.subprocess.Process | None = None
         self._turn_lock = asyncio.Lock()
@@ -290,6 +348,10 @@ class AgyStreamSession:
     @property
     def is_running(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
+
+    @property
+    def pid(self) -> int | None:
+        return self._proc.pid if self._proc is not None else None
 
     def _stderr_tail(self) -> str:
         return sanitize_rsi_text("\n".join(self._stderr_lines), max_len=600)
@@ -331,6 +393,10 @@ class AgyStreamSession:
         args = build_agy_stream_args(
             model=self.model,
             conversation_id=self.conversation_id,
+            mode=self.mode,
+            settings_path=self.settings_path,
+            add_dirs=self.add_dirs,
+            log_file=self.log_file,
         )
         cmd = [*prefix, *args]
         logger.info("Starting agy stream-json session in %s", self.cwd)
@@ -357,6 +423,7 @@ class AgyStreamSession:
         content: str,
         *,
         timeout_s: float | None = None,
+        on_step: Callable[[AgyStepEvent], None] | None = None,
     ) -> AgyTurnResult:
         """Send one user message over NDJSON stdin and wait strictly for its `result` event."""
         text = str(content or "").strip()
@@ -395,6 +462,7 @@ class AgyStreamSession:
             t0 = time.monotonic()
             deadline = t0 + eff_timeout
             step_updates: list[str] = []
+            step_event_index: int = 0
             text_deltas: list[str] = []
             text_delta_chars: int = 0
 
@@ -457,9 +525,24 @@ class AgyStreamSession:
                         text_delta_chars += len(delta)
                     summary = _extract_step_update_summary(step_payload)
                     clean_step = sanitize_rsi_text(summary, max_len=200, single_line=True)
-                    if clean_step and len(step_updates) < 40:
-                        if not (step_updates and step_updates[-1] == clean_step):
-                            step_updates.append(clean_step)
+                    if clean_step:
+                        if len(step_updates) < 40:
+                            if not (step_updates and step_updates[-1] == clean_step):
+                                step_updates.append(clean_step)
+                        step_event_index += 1
+                        if on_step is not None:
+                            step_ev = AgyStepEvent(
+                                index=step_event_index,
+                                summary=clean_step,
+                                step_type=str(step_payload.get("step_type", "") or "").strip(),
+                                tool_name=str(step_payload.get("tool_name", "") or "").strip(),
+                                state=str(step_payload.get("state", "") or "").strip(),
+                                conversation_id=self.conversation_id,
+                            )
+                            try:
+                                on_step(step_ev)
+                            except Exception:
+                                logger.debug("on_step callback failed", exc_info=True)
                     continue
                 if ev_type == "result":
                     res_payload = ev["result"] if isinstance(ev.get("result"), Mapping) else ev

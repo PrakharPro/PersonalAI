@@ -360,6 +360,7 @@ class BackgroundWorker:
         mcp_manager: Any = None,
         rsi_orchestrator: Any = None,
         rsi_deployer: Any = None,
+        project_orchestrator: Any = None,
         loaded_plugins: Mapping[str, Any] | None = None,
         load_errors: Sequence[str] | None = None,
         now_utc_provider: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
@@ -380,6 +381,7 @@ class BackgroundWorker:
         self.mcp_manager = mcp_manager
         self.rsi_orchestrator = rsi_orchestrator
         self.rsi_deployer = rsi_deployer
+        self.project_orchestrator = project_orchestrator
         self.loaded_plugins: Mapping[str, Any] | None = loaded_plugins
         self.load_errors: tuple[str, ...] = tuple(load_errors or ())
         self._now_utc_provider = now_utc_provider
@@ -722,6 +724,8 @@ class BackgroundWorker:
             "allow_screen_peek": False,
         }
         valid_ctx_fields = {f.name for f in fields(ToolContext)}
+        if "project_orchestrator" in valid_ctx_fields:
+            tool_ctx_kwargs["project_orchestrator"] = self.project_orchestrator
         if "loaded_plugins" in valid_ctx_fields:
             tool_ctx_kwargs["loaded_plugins"] = self.loaded_plugins
         if "load_errors" in valid_ctx_fields:
@@ -962,6 +966,8 @@ class BackgroundWorker:
                 "allow_screen_peek": False,
             }
             valid_ctx_fields = {f.name for f in fields(ToolContext)}
+            if "project_orchestrator" in valid_ctx_fields:
+                tool_ctx_kwargs["project_orchestrator"] = self.project_orchestrator
             if "loaded_plugins" in valid_ctx_fields:
                 tool_ctx_kwargs["loaded_plugins"] = self.loaded_plugins
             if "load_errors" in valid_ctx_fields:

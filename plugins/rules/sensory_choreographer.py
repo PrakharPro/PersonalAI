@@ -107,6 +107,8 @@ def _is_grounded_locked(state: CompanionState | None) -> bool:
         "worker.job.finished",
         "rsi.run.started",
         "rsi.run.finished",
+        "project.run.started",
+        "project.run.finished",
     ),
     priority=Priority.LOW,
     description="Single deterministic 9-tier EventBus arbiter for pose, props, ambient lighting, and micro-motion cadence",
@@ -158,8 +160,10 @@ class SensoryChoreographerRule:
 
         self._active_worker_jobs: set[Any] = set()
         self._active_rsi_runs: set[Any] = set()
+        self._active_project_runs: set[Any] = set()
         self._last_worker_job_type: str = ""
         self._last_rsi_slug: str = ""
+        self._last_project_slug: str = ""
         self._tinkering_effective: bool = False
         self._tinkering_entered_at: float = 0.0
 
@@ -273,8 +277,10 @@ class SensoryChoreographerRule:
         self._touch_active = False
         self._active_worker_jobs.clear()
         self._active_rsi_runs.clear()
+        self._active_project_runs.clear()
         self._last_worker_job_type = ""
         self._last_rsi_slug = ""
+        self._last_project_slug = ""
         self._tinkering_effective = False
         self._tinkering_entered_at = 0.0
         self._high_load_raw = False
@@ -410,7 +416,7 @@ class SensoryChoreographerRule:
             self._tinkering_entered_at = self._clock()
 
     def _maybe_exit_tinkering(self) -> None:
-        if self._active_worker_jobs or self._active_rsi_runs or not self._tinkering_effective:
+        if self._active_worker_jobs or self._active_rsi_runs or self._active_project_runs or not self._tinkering_effective:
             return
         elapsed = max(0.0, self._clock() - self._tinkering_entered_at)
         remaining = self._tinkering_min_hold_s - elapsed
@@ -426,7 +432,7 @@ class SensoryChoreographerRule:
         self._tinkering_hold_timer = None
         if self._ctx is None:
             return
-        if not self._active_worker_jobs and not self._active_rsi_runs:
+        if not self._active_worker_jobs and not self._active_rsi_runs and not self._active_project_runs:
             self._tinkering_effective = False
         self._reconcile(reason="tinkering_hold_expired")
 
@@ -725,6 +731,9 @@ class SensoryChoreographerRule:
         if self._active_rsi_runs:
             detail = self._last_rsi_slug or "self-upgrade"
             return ("rsi", f"RSI: {detail[:48]}", detail)
+        if self._active_project_runs:
+            detail = self._last_project_slug or "project"
+            return ("project", f"Project: {detail[:48]}", detail)
         if self._active_worker_jobs:
             detail = self._last_worker_job_type or "background_job"
             return ("worker_job", f"Worker: {detail[:48]}", detail)
@@ -1025,6 +1034,17 @@ class SensoryChoreographerRule:
             self._active_rsi_runs.discard(rid)
             if "run_id" not in p:
                 self._active_rsi_runs.clear()
+            self._maybe_exit_tinkering()
+        elif topic == "project.run.started":
+            rid = p.get("run_id", "default")
+            self._active_project_runs.add(rid)
+            self._last_project_slug = str(p.get("slug", "") or "").strip()
+            self._enter_tinkering()
+        elif topic == "project.run.finished":
+            rid = p.get("run_id", "default")
+            self._active_project_runs.discard(rid)
+            if "run_id" not in p:
+                self._active_project_runs.clear()
             self._maybe_exit_tinkering()
         elif topic in ("rule.self_corrected", "rule.debug_spiral"):
             sv_topic = topic

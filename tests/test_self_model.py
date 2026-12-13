@@ -421,3 +421,247 @@ async def test_self_inspect_schema_and_live_sections(
         await brain.close()
     finally:
         mem.close()
+
+
+# ---------------------------------------------------------------------------
+# 3. Auto-Discovery, Projects, PC Awareness, and Capabilities Catalog
+# ---------------------------------------------------------------------------
+
+
+def test_capability_manifest_auto_discovers_pc_projects_tools_and_plugins(
+    tmp_path: Path,
+) -> None:
+    from core.loader import PluginSpec, _LoadedPlugin
+    from core.tools.pc_awareness import register_pc_awareness_tools
+    from core.tools.project_tools import register_project_tools
+
+    pc_dir = tmp_path / "private_pc_parent" / "docs"
+    pc_dir.mkdir(parents=True)
+    proj_parent = tmp_path / "private_proj_parent"
+    proj_parent.mkdir(parents=True)
+
+    reg = _full_registry({})
+    register_pc_awareness_tools(reg)
+    register_project_tools(reg)
+    reg.register(
+        ToolSpec(
+            name="calendar_upcoming",
+            description="Read upcoming events.",
+            parameters={"type": "object", "properties": {}},
+            tier=ToolTier.READ_ONLY,
+            handler=lambda _a, _c: ToolResult(ok=True, output="{}"),
+            source="calendar_ext",
+        )
+    )
+
+    loaded_plugins = {
+        "rule.brain_chat": _LoadedPlugin(
+            spec=PluginSpec(kind="rule", name="brain_chat", target=object(), description="Chat router")
+        ),
+        "rule.inner_life": _LoadedPlugin(
+            spec=PluginSpec(kind="rule", name="inner_life", target=object(), description="Circadian props")
+        ),
+        "rule.custom_tracker": _LoadedPlugin(
+            spec=PluginSpec(kind="rule", name="custom_tracker", target=object(), description="Tracks focus milestones")
+        ),
+    }
+
+    cfg_unconfigured: dict[str, Any] = {
+        "memory": {"enabled": True},
+        "projects": {"enabled": True},
+    }
+    m_unconf = build_static_capability_manifest(reg, cfg_unconfigured, loaded_plugins)
+    lines_unconf = m_unconf.splitlines()
+    assert 8 <= len(lines_unconf) <= 12
+    assert "rsi_runs, projects, project_runs" in m_unconf
+    assert "app usage (pc_usage_summary) ready; pc_* folder browsing installed but no [agent.pc_roots]" in m_unconf
+    assert "project_* tools, Approval Cards, and live progress/Cancel UI are installed" in m_unconf
+    assert "calendar_ext" in m_unconf
+    assert "inner_life" in m_unconf
+    assert "custom_tracker (Tracks focus milestones)" in m_unconf
+    assert "brain_chat" not in m_unconf
+
+    cfg_configured: dict[str, Any] = {
+        "memory": {"enabled": True},
+        "agent": {"pc_roots": {"docs": str(pc_dir)}},
+        "projects": {"enabled": True, "roots": {"dev": str(proj_parent)}},
+    }
+    m_conf_a = build_static_capability_manifest(reg, cfg_configured, loaded_plugins)
+    m_conf_b = build_static_capability_manifest(reg, cfg_configured, list(reversed(list(loaded_plugins.keys()))))
+    # Deterministic on label names when built from mapping vs iterable
+    assert len(m_conf_a.splitlines()) <= 12
+    assert len(m_conf_b.splitlines()) <= 12
+    assert m_conf_a == build_static_capability_manifest(reg, cfg_configured, dict(reversed(list(loaded_plugins.items()))))
+    assert "in [agent.pc_roots] (docs)" in m_conf_a
+    assert "create/adopt folders only under configured project roots (dev)" in m_conf_a
+    assert "private_pc_parent" not in m_conf_a
+    assert "private_proj_parent" not in m_conf_a
+    assert ".env" not in m_conf_a
+
+
+async def test_self_inspect_projects_pc_awareness_and_capabilities_catalog(
+    tmp_path: Path,
+) -> None:
+    from core.loader import PluginSpec, _LoadedPlugin
+    from core.projects.config import ProjectsConfig
+    from core.tools.pc_awareness import register_pc_awareness_tools
+    from core.tools.project_tools import register_project_tools
+
+    pc_ok = tmp_path / "private_pc_root" / "notes"
+    pc_ok.mkdir(parents=True)
+    proj_ok = tmp_path / "private_projects_root"
+    proj_ok.mkdir(parents=True)
+
+    global_cfg: dict[str, Any] = {
+        "agent": {
+            "workspaces": {"default_workspace": "repo", "repo": str(tmp_path)},
+            "pc_roots": {
+                "notes": str(pc_ok),
+                "bad_unc": r"\\server\private_share\pc_path",
+            },
+        },
+        "projects": {
+            "enabled": True,
+            "roots": {
+                "dev": str(proj_ok),
+                "bad_proj": r"C:\Windows\System32\private_proj_bad",
+            },
+            "default_root": "dev",
+            "default_mode": "accept-edits",
+            "allow_auto_mode": False,
+        },
+        "rsi": {"enabled": True},
+        "worker": {"enabled": True},
+    }
+
+    reg = _full_registry(global_cfg)
+    register_pc_awareness_tools(reg)
+    register_project_tools(reg)
+    reg.register(
+        ToolSpec(
+            name="custom_ping",
+            description="Ping custom extension and inspect .env safety scrubbing.",
+            parameters={"type": "object", "properties": {}},
+            tier=ToolTier.READ_ONLY,
+            handler=lambda _a, _c: ToolResult(ok=True, output="{}"),
+            source="custom_ext",
+        )
+    )
+
+    mem = MemoryStore(db_path=tmp_path / "caps.db", embedder=HashingEmbedder(dim=256))
+    mem.initialize()
+    try:
+        proj_abs = proj_ok / "demo-app"
+        proj_abs.mkdir()
+        proj_row = mem.create_project(
+            root_alias="dev",
+            slug="demo-app",
+            abs_path=str(proj_abs),
+            description="Demo",
+        )
+        run_row = mem.create_project_run(
+            project_id=int(proj_row["id"]),
+            task="Add unit tests",
+            mode="plan",
+            transport="stream",
+            status="running",
+            now=datetime.now(timezone.utc),
+        )
+
+        class _StubProjectOrch:
+            config = ProjectsConfig.from_global_config(global_cfg)
+
+            def is_busy(self, project_id: int | None = None) -> bool:
+                return True
+
+            def active_run_ids(self) -> tuple[int, ...]:
+                return (int(run_row["id"]),)
+
+        loaded_plugins = {
+            "sense.win32_window": _LoadedPlugin(
+                spec=PluginSpec(kind="sense", name="win32_window", target=object(), description="Window hook")
+            ),
+            "rule.app_usage_tracker": _LoadedPlugin(
+                spec=PluginSpec(
+                    kind="rule",
+                    name="app_usage_tracker",
+                    target=object(),
+                    description="Title-free usage rollup",
+                )
+            ),
+        }
+
+        ctx = ToolContext(
+            state=CompanionState(),
+            memory=mem,
+            global_config=global_cfg,
+            workspace_manager=WorkspaceManager.from_global_config(global_cfg),
+            registry=reg,
+            project_orchestrator=_StubProjectOrch(),
+            loaded_plugins=loaded_plugins,
+        )
+
+        # 1. Projects section
+        res_proj = await reg.execute("self_inspect", {"section": "projects"}, ctx)
+        assert res_proj.ok is True
+        proj_data = json.loads(res_proj.output)["projects"]
+        assert proj_data["status"] == "ready"
+        assert proj_data["configured_roots"] == ["dev"]
+        assert proj_data["rejected_roots"] == ["bad_proj"]
+        assert proj_data["orchestrator_available"] is True
+        assert proj_data["is_busy"] is True
+        assert proj_data["active_run_ids"] == [int(run_row["id"])]
+        assert proj_data["used_today"] >= 1
+        assert proj_data["registered_projects"][0]["workspace_alias"] == f"project_{proj_row['id']}"
+        assert "abs_path" not in proj_data["registered_projects"][0]
+        assert proj_data["recent_runs"][0]["id"] == int(run_row["id"])
+
+        # 2. PC awareness section
+        res_pc = await reg.execute("self_inspect", {"section": "pc_awareness"}, ctx)
+        assert res_pc.ok is True
+        pc_data = json.loads(res_pc.output)["pc_awareness"]
+        assert pc_data["status"] == "ready"
+        assert pc_data["configured_pc_roots"] == ["notes"]
+        assert pc_data["rejected_pc_roots"] == ["bad_unc"]
+        assert pc_data["app_usage_tracker_loaded"] is True
+
+        # 3. Tools & plugins enrichments
+        res_tools = await reg.execute("self_inspect", {"section": "tools"}, ctx)
+        tools_data = json.loads(res_tools.output)["tools"]
+        assert "projects" in tools_data["by_source"]
+        assert "pc_awareness" in tools_data["by_source"]
+        assert "custom_ext" in tools_data["by_source"]
+        assert any(p["name"] == "pytest" for p in tools_data["dev_check_presets"])
+        assert "plan" in tools_data["dynamic_tier_notes"]["project_run_task"]
+
+        res_plugins = await reg.execute("self_inspect", {"section": "plugins"}, ctx)
+        plugins_data = json.loads(res_plugins.output)["plugins"]
+        assert plugins_data["descriptions"]["sense.win32_window"] == "Window hook"
+        assert plugins_data["descriptions"]["rule.app_usage_tracker"] == "Title-free usage rollup"
+
+        # 4. Capabilities section + full section="all" hygiene
+        res_caps = await reg.execute("self_inspect", {"section": "capabilities"}, ctx)
+        assert res_caps.ok is True
+        caps_data = json.loads(res_caps.output)["capabilities"]
+        assert caps_data["subsystems"]["projects_agy"]["status"] == "ready"
+        assert caps_data["subsystems"]["pc_awareness"]["status"] == "ready"
+        assert "custom_ext" in caps_data["tool_groups"]
+        assert "/projects" in caps_data["chat_shortcuts"]
+        assert "honesty_contract" in caps_data
+
+        res_all = await reg.execute("self_inspect", {"section": "all"}, ctx)
+        assert res_all.ok is True
+        all_data = json.loads(res_all.output)
+        for sec in ("capabilities", "projects", "pc_awareness", "tools", "plugins"):
+            assert sec in all_data
+        for forbidden in (
+            "private_pc_root",
+            "private_projects_root",
+            "private_share",
+            "private_proj_bad",
+            "System32",
+            ".env",
+        ):
+            assert forbidden not in res_all.output
+    finally:
+        mem.close()

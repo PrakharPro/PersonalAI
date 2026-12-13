@@ -23,6 +23,8 @@ from ui.protocol import (
     is_valid_prop,
     is_valid_spatial_mode,
     msg_activity_status,
+    msg_approval_request,
+    msg_approval_resolved,
     msg_chat_cleared,
     msg_chat_history,
     msg_chat_message,
@@ -30,6 +32,7 @@ from ui.protocol import (
     msg_clear_bubble,
     msg_get_perf_stats,
     msg_perf_stats,
+    msg_project_progress,
     msg_set_ambient_env,
     msg_set_inner_state,
     msg_set_pose,
@@ -97,6 +100,9 @@ class AvatarWsReaction:
         self._perf_tasks: set[asyncio.Task[None]] = set()
         self._perf_seq: int = 0
         self._last_inner_state_key: tuple[tuple[tuple[str, float], ...], tuple[tuple[str, Any], ...]] | None = None
+        self._pending_approval_card: dict[str, Any] | None = None
+        self._pending_approval_expires_at: float = 0.0
+        self._active_project_run: dict[str, Any] | None = None
 
     def suppress_shutdown_broadcast(self, suppress: bool = True) -> None:
         """Skip broadcasting msg_shutdown() during zero-blink upgrade restarts."""
@@ -297,6 +303,36 @@ class AvatarWsReaction:
                 priority=Priority.NORMAL,
                 name="avatar_ws.state_vector_updated",
             ),
+            ctx.bus.subscribe(
+                "approval.requested",
+                self._on_approval_requested,
+                priority=Priority.HIGH,
+                name="avatar_ws.approval_requested",
+            ),
+            ctx.bus.subscribe(
+                "approval.resolved",
+                self._on_approval_resolved,
+                priority=Priority.HIGH,
+                name="avatar_ws.approval_resolved",
+            ),
+            ctx.bus.subscribe(
+                "project.run.started",
+                self._on_project_run_started,
+                priority=Priority.NORMAL,
+                name="avatar_ws.project_run_started",
+            ),
+            ctx.bus.subscribe(
+                "project.run.progress",
+                self._on_project_run_progress,
+                priority=Priority.NORMAL,
+                name="avatar_ws.project_run_progress",
+            ),
+            ctx.bus.subscribe(
+                "project.run.finished",
+                self._on_project_run_finished,
+                priority=Priority.NORMAL,
+                name="avatar_ws.project_run_finished",
+            ),
         ]
         logger.info("Avatar WebSocket server listening on ws://%s:%d", host, self.bound_port)
 
@@ -325,6 +361,9 @@ class AvatarWsReaction:
         self._chat_clients.clear()
         self._overlay_clients.clear()
         self._diag_clients.clear()
+        self._pending_approval_card = None
+        self._pending_approval_expires_at = 0.0
+        self._active_project_run = None
 
     @staticmethod
     def _read_familiarity_sync(memory: Any) -> dict[str, Any]:
@@ -526,6 +565,31 @@ class AvatarWsReaction:
                 history_slice = list(self._chat_history)[-limit:]
                 try:
                     await ws.send(encode_message(msg_chat_history(messages=history_slice)))
+                    if self._pending_approval_card is not None:
+                        remaining = self._pending_approval_expires_at - time.monotonic()
+                        if remaining <= 0.0:
+                            self._pending_approval_card = None
+                            self._pending_approval_expires_at = 0.0
+                        else:
+                            card_msg = msg_approval_request(
+                                approval_id=self._pending_approval_card["approval_id"],
+                                tool_name=self._pending_approval_card["tool_name"],
+                                title=self._pending_approval_card["title"],
+                                summary=self._pending_approval_card["summary"],
+                                details=self._pending_approval_card["details"],
+                                risk=self._pending_approval_card["risk"],
+                                expires_in_s=remaining,
+                            )
+                            await ws.send(encode_message(card_msg))
+                    if self._active_project_run is not None:
+                        prog_msg = msg_project_progress(
+                            run_id=int(self._active_project_run["run_id"]),
+                            index=int(self._active_project_run["index"]),
+                            summary=str(self._active_project_run["summary"]),
+                            status=str(self._active_project_run["status"]),
+                            slug=str(self._active_project_run["slug"]),
+                        )
+                        await ws.send(encode_message(prog_msg))
                 except Exception:
                     self._chat_clients.discard(ws)
                     self._clients.discard(ws)
@@ -562,6 +626,8 @@ class AvatarWsReaction:
             if ws is not None:
                 self._chat_clients.add(ws)
             self._chat_history.clear()
+            self._pending_approval_card = None
+            self._pending_approval_expires_at = 0.0
             if self._ctx.memory is not None and hasattr(self._ctx.memory, "clear_chat_messages"):
                 try:
                     await asyncio.to_thread(self._ctx.memory.clear_chat_messages)
@@ -587,6 +653,45 @@ class AvatarWsReaction:
                     priority=Priority.HIGH,
                 )
             )
+        elif msg_type == "approval_response":
+            if ws is not None:
+                self._chat_clients.add(ws)
+            approval_id = msg.get("approval_id")
+            decision = str(msg.get("decision", "") or "").strip().lower()
+            if (
+                isinstance(approval_id, str)
+                and 1 <= len(approval_id.strip()) <= 128
+                and decision in ("approve", "deny")
+            ):
+                await self._ctx.bus.publish(
+                    Event(
+                        topic="chat.approval_response",
+                        payload={
+                            "approval_id": approval_id.strip(),
+                            "decision": decision,
+                            "provenance": "user_explicit",
+                            "surface": "chat_window",
+                        },
+                        source="avatar_ws",
+                        priority=Priority.HIGH,
+                    )
+                )
+        elif msg_type == "project_cancel":
+            if ws is not None:
+                self._chat_clients.add(ws)
+            raw_run_id = msg.get("run_id")
+            if isinstance(raw_run_id, int) and not isinstance(raw_run_id, bool) and raw_run_id > 0:
+                await self._ctx.bus.publish(
+                    Event(
+                        topic="project.cancel.requested",
+                        payload={
+                            "run_id": int(raw_run_id),
+                            "provenance": "user_explicit",
+                        },
+                        source="avatar_ws",
+                        priority=Priority.HIGH,
+                    )
+                )
         elif msg_type == "avatar_clicked":
             button = str(msg.get("button", "left"))
             await self._ctx.bus.publish(
@@ -1305,3 +1410,146 @@ class AvatarWsReaction:
     async def _on_state_vector_updated(self, event: Event) -> None:
         del event
         await self._maybe_broadcast_inner_state(force=True)
+
+    async def _on_approval_requested(self, event: Event) -> None:
+        p = event.payload
+        try:
+            payload = msg_approval_request(
+                approval_id=str(p.get("approval_id", "") or ""),
+                tool_name=str(p.get("tool_name", "") or ""),
+                title=str(p.get("title", "") or ""),
+                summary=str(p.get("summary", "") or ""),
+                details=p.get("details") or (),
+                risk=str(p.get("risk", "medium") or "medium"),
+                expires_in_s=float(p.get("expires_in_s", 90.0)),
+            )
+        except (TypeError, ValueError) as exc:
+            logger.warning("Ignoring invalid approval.requested payload: %s", exc)
+            return
+
+        self._pending_approval_card = {
+            "approval_id": payload["approval_id"],
+            "tool_name": payload["tool_name"],
+            "title": payload["title"],
+            "summary": payload["summary"],
+            "details": [dict(d) for d in payload["details"]],
+            "risk": payload["risk"],
+        }
+        self._pending_approval_expires_at = time.monotonic() + float(payload["expires_in_s"])
+        if self._chat_order_lock is None:
+            self._chat_order_lock = asyncio.Lock()
+        async with self._chat_order_lock:
+            await self._broadcast_chat(payload)
+
+    async def _on_approval_resolved(self, event: Event) -> None:
+        p = event.payload
+        try:
+            payload = msg_approval_resolved(
+                approval_id=str(p.get("approval_id", "") or ""),
+                outcome=str(p.get("outcome", "") or ""),
+            )
+        except (TypeError, ValueError) as exc:
+            logger.warning("Ignoring invalid approval.resolved payload: %s", exc)
+            return
+
+        if (
+            self._pending_approval_card is not None
+            and self._pending_approval_card.get("approval_id") == payload["approval_id"]
+        ):
+            self._pending_approval_card = None
+            self._pending_approval_expires_at = 0.0
+        if self._chat_order_lock is None:
+            self._chat_order_lock = asyncio.Lock()
+        async with self._chat_order_lock:
+            await self._broadcast_chat(payload)
+
+    async def _on_project_run_started(self, event: Event) -> None:
+        p = event.payload
+        raw_rid = p.get("run_id")
+        if isinstance(raw_rid, bool) or raw_rid is None:
+            return
+        try:
+            run_id = int(raw_rid)
+        except (TypeError, ValueError):
+            return
+        slug = str(p.get("slug", "") or "")
+        mode = str(p.get("mode", "") or "").strip()
+        summary = f"Starting ({mode})..." if mode else "Starting..."
+        self._active_project_run = {
+            "run_id": run_id,
+            "slug": slug,
+            "index": 0,
+            "summary": summary,
+            "status": "running",
+        }
+        payload = msg_project_progress(
+            run_id=run_id,
+            index=0,
+            summary=summary,
+            status="running",
+            slug=slug,
+        )
+        if self._chat_order_lock is None:
+            self._chat_order_lock = asyncio.Lock()
+        async with self._chat_order_lock:
+            await self._broadcast_chat(payload)
+
+    async def _on_project_run_progress(self, event: Event) -> None:
+        p = event.payload
+        raw_rid = p.get("run_id")
+        raw_idx = p.get("index", 0)
+        if isinstance(raw_rid, bool) or raw_rid is None or isinstance(raw_idx, bool):
+            return
+        try:
+            run_id = int(raw_rid)
+            index = int(raw_idx)
+        except (TypeError, ValueError):
+            return
+        slug = str(p.get("slug", "") or "")
+        if not slug and self._active_project_run is not None and self._active_project_run.get("run_id") == run_id:
+            slug = str(self._active_project_run.get("slug", "") or "")
+        summary = str(p.get("summary", "") or "")
+        self._active_project_run = {
+            "run_id": run_id,
+            "slug": slug,
+            "index": index,
+            "summary": summary,
+            "status": "running",
+        }
+        payload = msg_project_progress(
+            run_id=run_id,
+            index=index,
+            summary=summary,
+            status="running",
+            slug=slug,
+        )
+        if self._chat_order_lock is None:
+            self._chat_order_lock = asyncio.Lock()
+        async with self._chat_order_lock:
+            await self._broadcast_chat(payload)
+
+    async def _on_project_run_finished(self, event: Event) -> None:
+        p = event.payload
+        raw_rid = p.get("run_id")
+        if isinstance(raw_rid, bool) or raw_rid is None:
+            return
+        try:
+            run_id = int(raw_rid)
+        except (TypeError, ValueError):
+            return
+        slug = str(p.get("slug", "") or "")
+        if not slug and self._active_project_run is not None and self._active_project_run.get("run_id") == run_id:
+            slug = str(self._active_project_run.get("slug", "") or "")
+        if self._active_project_run is None or self._active_project_run.get("run_id") == run_id:
+            self._active_project_run = None
+        payload = msg_project_progress(
+            run_id=run_id,
+            index=-1,
+            summary="",
+            status="finished",
+            slug=slug,
+        )
+        if self._chat_order_lock is None:
+            self._chat_order_lock = asyncio.Lock()
+        async with self._chat_order_lock:
+            await self._broadcast_chat(payload)

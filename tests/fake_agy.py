@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import time
 
@@ -36,6 +37,12 @@ def _handle_login_status() -> int:
 def main(argv: list[str]) -> int:
     _log_event({"kind": "argv", "argv": argv, "cwd": os.getcwd()})
 
+    if "--version" in argv:
+        ver = os.environ.get("FAKE_AGY_VERSION", "1.5.30").strip()
+        sys.stdout.write(f"{ver}\n")
+        sys.stdout.flush()
+        return 0
+
     if len(argv) >= 2 and argv[0] == "login" and argv[1] == "--status":
         return _handle_login_status()
 
@@ -56,9 +63,54 @@ def main(argv: list[str]) -> int:
             sys.stderr.write(f"Invalid value for {k}\n")
             return 2
 
-    if "--mode=auto" not in argv or "--disable-slash-commands" not in argv:
-        sys.stderr.write("Missing --mode=auto or --disable-slash-commands\n")
+    mode = next((a.split("=", 1)[1] for a in argv if a.startswith("--mode=")), None)
+    if mode not in {"auto", "accept-edits", "plan"} or "--disable-slash-commands" not in argv:
+        sys.stderr.write("Missing valid --mode=<auto|accept-edits|plan> or --disable-slash-commands\n")
         return 2
+
+    expect_mode = os.environ.get("FAKE_AGY_EXPECT_MODE", "").strip()
+    if expect_mode and mode != expect_mode:
+        sys.stderr.write(f"Expected --mode={expect_mode}, got --mode={mode}\n")
+        return 2
+
+    if "--settings" in argv:
+        sidx = argv.index("--settings")
+        if sidx + 1 >= len(argv):
+            sys.stderr.write("Missing value for --settings\n")
+            return 2
+        settings_path = Path(argv[sidx + 1])
+        try:
+            settings_data = json.loads(settings_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            sys.stderr.write(f"Failed loading --settings file: {exc}\n")
+            return 2
+        _log_event({"kind": "settings", "settings": settings_data})
+        expect_deny_raw = os.environ.get("FAKE_AGY_EXPECT_DENY", "").strip()
+        if expect_deny_raw:
+            deny_entries = set((settings_data.get("permissions") or {}).get("deny") or [])
+            missing = [
+                item.strip()
+                for item in expect_deny_raw.split(",")
+                if item.strip() and item.strip() not in deny_entries
+            ]
+            if missing:
+                sys.stderr.write(f"Missing expected deny entries: {missing}\n")
+                return 2
+
+    cli_log_file: Path | None = None
+    if "--log-file" in argv:
+        lidx = argv.index("--log-file")
+        if lidx + 1 >= len(argv):
+            sys.stderr.write("Missing value for --log-file\n")
+            return 2
+        cli_log_file = Path(argv[lidx + 1])
+
+    def _append_cli_log(line_text: str) -> None:
+        if cli_log_file is None:
+            return
+        cli_log_file.parent.mkdir(parents=True, exist_ok=True)
+        with cli_log_file.open("a", encoding="utf-8") as fh:
+            fh.write(line_text.rstrip("\n") + "\n")
 
     resumed_conv = None
     if "--conversation" in argv:
@@ -69,6 +121,17 @@ def main(argv: list[str]) -> int:
     conv_id = resumed_conv or os.environ.get("FAKE_AGY_CONV_ID", "conv-rsi-test-001")
     scenario = os.environ.get("FAKE_AGY_SCENARIO", "happy_path").strip()
     cwd = Path(os.getcwd())
+
+    spawned_children: list[subprocess.Popen] = []
+    if scenario == "project_slow_cancel":
+        child1 = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        spawned_children.append(child1)
+        _log_event({"kind": "child_pid", "pid": child1.pid, "stage": "startup"})
 
     if scenario == "quota_before_init":
         sys.stderr.write("Quota exhausted before init\n")
@@ -88,7 +151,7 @@ def main(argv: list[str]) -> int:
             }
         )
     else:
-        _emit({"event": "init", "conversation_id": conv_id, "mode": "auto"})
+        _emit({"event": "init", "conversation_id": conv_id, "mode": mode})
 
     turn_num = 0
     for raw_line in sys.stdin:
@@ -233,6 +296,175 @@ def main(argv: list[str]) -> int:
                         "status": "SUCCESS",
                         "response": "",
                         "duration_seconds": 0.05,
+                        "num_turns": turn_num,
+                    },
+                }
+            )
+            continue
+
+        if scenario == "project_happy":
+            for step_i, tool_nm in enumerate(("list_dir", "write_file", "write_file"), start=1):
+                _emit(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "conversation_id": conv_id,
+                            "step_index": step_i,
+                            "state": "DONE",
+                            "step_type": "tool",
+                            "tool_name": tool_nm,
+                        },
+                    }
+                )
+            (cwd / "src").mkdir(parents=True, exist_ok=True)
+            (cwd / "src" / "app.py").write_text("def main() -> str:\n    return 'ok'\n", encoding="utf-8")
+            (cwd / "tests").mkdir(parents=True, exist_ok=True)
+            (cwd / "tests" / "test_app.py").write_text(
+                "from src.app import main\n\ndef test_main():\n    assert main() == 'ok'\n",
+                encoding="utf-8",
+            )
+            _emit(
+                {
+                    "event": "result",
+                    "result": {
+                        "conversation_id": conv_id,
+                        "status": "SUCCESS",
+                        "response": "Implemented src/app.py and tests/test_app.py.",
+                        "duration_seconds": 0.05,
+                        "num_turns": turn_num,
+                    },
+                }
+            )
+            continue
+
+        if scenario == "project_plan_only":
+            if mode != "plan":
+                sys.stderr.write(f"project_plan_only requires --mode=plan, got {mode}\n")
+                return 2
+            _emit(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": conv_id,
+                        "step_index": 1,
+                        "state": "DONE",
+                        "step_type": "tool",
+                        "tool_name": "read_file",
+                    },
+                }
+            )
+            _emit(
+                {
+                    "event": "result",
+                    "result": {
+                        "conversation_id": conv_id,
+                        "status": "SUCCESS",
+                        "response": "Plan: inspect project files and outline changes without writing.",
+                        "duration_seconds": 0.03,
+                        "num_turns": turn_num,
+                    },
+                }
+            )
+            continue
+
+        if scenario == "project_soft_deny":
+            _append_cli_log(
+                'Print mode: soft-denying tool confirmation "command(npm install)" at step 2'
+            )
+            _emit(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": conv_id,
+                        "step_index": 1,
+                        "state": "DONE",
+                        "step_type": "agent_response",
+                        "summary": "Attempted command(npm install)",
+                    },
+                }
+            )
+            _emit(
+                {
+                    "event": "result",
+                    "result": {
+                        "conversation_id": conv_id,
+                        "status": "SUCCESS",
+                        "response": "Finished with soft-denied command.",
+                        "duration_seconds": 0.03,
+                        "num_turns": turn_num,
+                    },
+                }
+            )
+            continue
+
+        if scenario == "project_slow_cancel":
+            child2 = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            spawned_children.append(child2)
+            _log_event({"kind": "child_pid", "pid": child2.pid, "stage": "turn1"})
+            _emit({"event": "step_update", "conversation_id": conv_id, "summary": "Working slowly"})
+            time.sleep(60.0)
+            continue
+
+        if scenario == "project_outside_write_attempt":
+            _append_cli_log(
+                'Print mode: soft-denying tool confirmation "write_file(../escape.txt)" at step 1'
+            )
+            _emit(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": conv_id,
+                        "step_index": 1,
+                        "state": "DONE",
+                        "step_type": "agent_response",
+                        "summary": "Outside workspace write blocked",
+                    },
+                }
+            )
+            _emit(
+                {
+                    "event": "result",
+                    "result": {
+                        "conversation_id": conv_id,
+                        "status": "SUCCESS",
+                        "response": "Outside-workspace write was soft-denied.",
+                        "duration_seconds": 0.02,
+                        "num_turns": turn_num,
+                    },
+                }
+            )
+            continue
+
+        if scenario == "project_resume":
+            prev_mode = os.environ.get("FAKE_AGY_PREV_MODE", "").strip()
+            if prev_mode and mode == prev_mode:
+                sys.stderr.write(f"Expected mode to change from {prev_mode}, still {mode}\n")
+                return 2
+            _emit(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": conv_id,
+                        "step_index": 1,
+                        "state": "DONE",
+                        "step_type": "agent_response",
+                        "summary": f"Resumed {conv_id} in {mode}",
+                    },
+                }
+            )
+            _emit(
+                {
+                    "event": "result",
+                    "result": {
+                        "conversation_id": conv_id,
+                        "status": "SUCCESS",
+                        "response": f"Resumed {conv_id} with mode={mode}: {content}",
+                        "duration_seconds": 0.02,
                         "num_turns": turn_num,
                     },
                 }

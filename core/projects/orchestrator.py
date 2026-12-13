@@ -1,0 +1,1621 @@
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timedelta, timezone
+import logging
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import time
+from typing import Any, Literal
+
+from core.bus import Event, EventBus, Priority
+from core.gate import ReactionIntent
+from core.projects.agy_policy import (
+    AgyPreflight,
+    build_agy_session_policy,
+    probe_agy_version,
+    resolve_project_agy_prefix,
+    scan_soft_denials,
+    write_session_settings,
+)
+from core.projects.config import ProjectsConfig
+from core.projects.jail import ProjectJail, ProjectJailError
+from core.projects.proc_guard import ProcessTreeGuard
+from core.projects.snapshot import capture_project_snapshot, diff_project_snapshots
+from core.rsi.agy_session import (
+    VALID_AGY_MODES,
+    AgyAuthError,
+    AgyError,
+    AgyNotFoundError,
+    AgyQuotaExhaustedError,
+    AgyStepEvent,
+    AgyStreamSession,
+    AgyTimeoutError,
+    check_agy_login_status,
+)
+from core.rsi.config import sanitize_rsi_text
+from core.tools.workspace import (
+    WorkspaceSecurityError,
+    build_sanitized_subprocess_env,
+    is_reparse_or_junction,
+)
+
+logger = logging.getLogger(__name__)
+
+_BINARY_CACHE_TTL_S: float = 600.0
+_AUTH_CACHE_TTL_S: float = 60.0
+_PROGRESS_THROTTLE_S: float = 0.75
+_MAX_EXTRA_DIRS: int = 4
+_MAX_STEPS_MEMORY: int = 200
+_MAX_STEPS_PERSISTED: int = 40
+_STEP_PERSIST_INTERVAL: int = 10
+_TERMINAL_RUN_STATUSES: frozenset[str] = frozenset(
+    {"succeeded", "failed", "cancelled", "timed_out", "quota_exhausted", "interrupted"}
+)
+
+_TASK_PREAMBLE: str = (
+    "Work only inside the current project folder. Do not read or modify files outside it, "
+    "and do not touch .env/secret files. When done, list the files you changed and summarize.\n\n"
+)
+
+_GITIGNORE_DEFAULT: str = (
+    ".env*\n"
+    "*.key\n"
+    "*.pem\n"
+    ".venv/\n"
+    "node_modules/\n"
+    "__pycache__/\n"
+    "dist/\n"
+    "build/\n"
+)
+
+
+def _format_version(ver: tuple[int, int, int] | None) -> str:
+    if ver is None:
+        return ""
+    return f"{ver[0]}.{ver[1]}.{ver[2]}"
+
+
+def _classify_jail_error(exc: Exception) -> str:
+    msg = str(exc).lower()
+    if "no [projects.roots]" in msg or "no project roots" in msg:
+        return "NO_PROJECT_ROOTS"
+    if "was rejected" in msg:
+        return "ROOT_REJECTED"
+    if "unknown project root" in msg:
+        return "UNKNOWN_ROOT"
+    if "does not exist" in msg or "not a directory" in msg:
+        if "project root" in msg:
+            return "ROOT_REJECTED"
+        return "PROJECT_MISSING"
+    if (
+        "must match" in msg
+        or "reserved windows" in msg
+        or "single safe folder" in msg
+        or "must not be empty" in msg
+        or "must not end with" in msg
+        or "must be a string" in msg
+    ):
+        return "INVALID_NAME"
+    return "PATH_BLOCKED"
+
+
+class ProjectOrchestrator:
+    """Async background orchestrator for user-owned project folders and sandboxed `agy` runs."""
+
+    def __init__(
+        self,
+        *,
+        config: ProjectsConfig,
+        jail: ProjectJail,
+        memory: Any,
+        bus: EventBus | None = None,
+        state: Any = None,
+        brain: Any = None,
+        rsi_orchestrator: Any = None,
+        data_dir: Path,
+        session_factory: Callable[..., Any] | None = None,
+        now_utc_provider: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        command_prefix: Sequence[str] | None = None,
+    ) -> None:
+        self.config = config
+        self.jail = jail
+        self.memory = memory
+        self.bus = bus
+        self.state = state
+        self.brain = brain
+        self.rsi_orchestrator = rsi_orchestrator
+        self.data_dir = Path(data_dir).resolve(strict=False)
+        self._custom_session_factory = session_factory
+        self._now_utc_provider = now_utc_provider
+        self._command_prefix = [str(p) for p in command_prefix] if command_prefix is not None else None
+        self._companion_repo = Path(
+            getattr(jail, "_project_root", Path(__file__).resolve().parents[2])
+        ).resolve(strict=False)
+
+        self._tasks: dict[int, asyncio.Task[dict[str, Any]]] = {}
+        self._sessions: dict[int, Any] = {}
+        self._guards: dict[int, ProcessTreeGuard] = {}
+        self._project_locks: dict[int, asyncio.Lock] = {}
+        self._create_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._starting: set[int] = set()
+        self._run_projects: dict[int, int] = {}
+        self._live_steps: dict[int, deque[str]] = {}
+        self._bg_db_tasks: set[asyncio.Task[Any]] = set()
+
+        self._finalized_runs: set[int] = set()
+        self._finalize_lock = asyncio.Lock()
+        self._cancelling_runs: set[int] = set()
+        self._suppress_notify_runs: set[int] = set()
+        self._bus_subscribed = False
+
+        self._preflight_lock = asyncio.Lock()
+        self._cached_bin_prefix: tuple[str, ...] | None = None
+        self._cached_version: tuple[int, int, int] | None = None
+        self._cached_bin_error: tuple[str, str] | None = None
+        self._bin_cache_ts: float | None = None
+        self._cached_auth_ok: bool | None = None
+        self._cached_auth_detail: str = ""
+        self._auth_cache_ts: float | None = None
+
+    def _now_utc(self) -> datetime:
+        now = self._now_utc_provider()
+        if now.tzinfo is None:
+            return now.replace(tzinfo=timezone.utc)
+        return now.astimezone(timezone.utc)
+
+    def _is_privacy_active(self) -> bool:
+        if self.brain is not None and bool(getattr(self.brain, "privacy_mode", False)):
+            return True
+        if self.state is not None and bool(getattr(self.state, "privacy_mode", False)):
+            return True
+        return False
+
+    def _get_project_lock(self, project_id: int) -> asyncio.Lock:
+        pid = int(project_id)
+        lock = self._project_locks.get(pid)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._project_locks[pid] = lock
+        return lock
+
+    def _get_create_lock(self, root_alias: str, slug: str) -> asyncio.Lock:
+        key = (str(root_alias).strip().lower(), str(slug).strip().lower())
+        lock = self._create_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._create_locks[key] = lock
+        return lock
+
+    def _find_existing_project_sync(
+        self,
+        root_alias: str,
+        slug: str,
+        target: Path,
+    ) -> dict[str, Any] | None:
+        if self.memory is None:
+            return None
+        exact = self.memory.get_project_by_slug(root_alias, slug)
+        if exact is not None:
+            return exact
+        if not hasattr(self.memory, "list_projects"):
+            return None
+        alias_low = str(root_alias).strip().lower()
+        slug_low = str(slug).strip().lower()
+        target_norm = os.path.normcase(str(Path(target).resolve(strict=False)))
+        is_nt = os.name == "nt"
+        for row in self.memory.list_projects(status=None, limit=10_000):
+            row_alias = str(row.get("root_alias", "")).strip().lower()
+            row_slug = str(row.get("slug", "")).strip().lower()
+            row_path_norm = os.path.normcase(str(Path(str(row.get("abs_path", ""))).resolve(strict=False)))
+            if is_nt and row_alias == alias_low and row_slug == slug_low:
+                return row
+            if row_path_norm == target_norm:
+                return row
+        return None
+
+    def is_busy(self, project_id: int | None = None) -> bool:
+        if project_id is None:
+            return bool(self._starting or any(not t.done() for t in self._tasks.values()))
+        pid = int(project_id)
+        if pid in self._starting:
+            return True
+        for rid, active_pid in self._run_projects.items():
+            if active_pid == pid:
+                task = self._tasks.get(rid)
+                if task is not None and not task.done():
+                    return True
+        return False
+
+    def active_run_ids(self) -> tuple[int, ...]:
+        return tuple(sorted(rid for rid, task in self._tasks.items() if not task.done()))
+
+    def _emit_event(
+        self,
+        topic: str,
+        payload: dict[str, Any],
+        *,
+        priority: Priority = Priority.NORMAL,
+    ) -> None:
+        if self.bus is None:
+            return
+        self.bus.emit_nowait(
+            Event(
+                topic=topic,
+                payload=payload,
+                source="project_orchestrator",
+                priority=priority,
+            )
+        )
+
+    def _notify_breakpoint_bubble(self, text: str, *, pose: str = "copilot") -> None:
+        if self.bus is None:
+            return
+        snark_locked = bool(getattr(self.state, "snark_locked", False)) if self.state is not None else False
+        frustration = bool(getattr(self.state, "frustration_active", False)) if self.state is not None else False
+        eff_pose = "grounded" if (snark_locked or frustration) else pose
+        intent = ReactionIntent(
+            rule_id="project_orchestrator",
+            category="project_update",
+            pose=eff_pose,
+            mood=eff_pose,
+            text=sanitize_rsi_text(text, max_len=240, single_line=True),
+            priority=Priority.LOW,
+            user_triggered=False,
+            require_breakpoint=True,
+            preserve_text_when_grounded=True,
+        )
+        self._emit_event("reaction.intent", intent.to_payload(), priority=Priority.LOW)
+
+    async def start(self) -> None:
+        if self.memory is not None and hasattr(self.memory, "recover_interrupted_project_runs"):
+            recovered = await asyncio.to_thread(
+                self.memory.recover_interrupted_project_runs,
+                self._now_utc(),
+            )
+            if recovered:
+                logger.info("Recovered %d interrupted project run(s) at startup", recovered)
+
+        if self.bus is not None and not self._bus_subscribed:
+            self.bus.subscribe(
+                "project.cancel.requested",
+                self._on_cancel_requested,
+                priority=Priority.HIGH,
+                name="project_orchestrator.cancel_requested",
+            )
+            self._bus_subscribed = True
+
+    async def _on_cancel_requested(self, ev: Event) -> None:
+        payload = ev.payload if isinstance(ev.payload, Mapping) else {}
+        if str(payload.get("provenance", "")).strip() != "user_explicit":
+            logger.warning("Ignoring project.cancel.requested without user_explicit provenance")
+            return
+        raw_id = payload.get("run_id")
+        if isinstance(raw_id, bool):
+            return
+        try:
+            rid = int(raw_id)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return
+        if rid <= 0:
+            return
+        await self.cancel_run(rid, reason="user_cancel_event")
+
+    async def stop(self, *, timeout_s: float = 5.0) -> None:
+        eff_timeout = max(0.5, float(timeout_s))
+        active_items = list(self._tasks.items())
+        for rid, _task in active_items:
+            self._cancelling_runs.add(rid)
+            self._suppress_notify_runs.add(rid)
+
+        for rid, _task in active_items:
+            guard = self._guards.get(rid)
+            if guard is not None:
+                try:
+                    await guard.kill_tree(timeout_s=eff_timeout)
+                except Exception:
+                    logger.debug("Guard kill_tree failed during stop for run #%d", rid, exc_info=True)
+
+        pending_tasks = [task for _rid, task in active_items if not task.done()]
+        for task in pending_tasks:
+            task.cancel()
+        if pending_tasks:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending_tasks, return_exceptions=True),
+                    timeout=eff_timeout,
+                )
+            except TimeoutError:
+                logger.warning("Timed out waiting for %d cancelled project task(s) to stop", len(pending_tasks))
+
+        # Close any sessions still lingering if tasks timed out
+        for rid, session in list(self._sessions.items()):
+            try:
+                await session.close(force=True)
+            except Exception:
+                logger.debug("Session close failed during stop for run #%d", rid, exc_info=True)
+
+        # Ensure no queued/starting/running rows remain in the ledger
+        for rid, _task in active_items:
+            await self._ensure_cancelled_finalized(rid, reason="Shutdown", notify=False)
+
+        if self.memory is not None and hasattr(self.memory, "list_project_runs"):
+            try:
+                recent = await asyncio.to_thread(self.memory.list_project_runs, limit=50)
+                for row in recent:
+                    if str(row.get("status", "")) in ("queued", "starting", "running"):
+                        await self._ensure_cancelled_finalized(
+                            int(row["id"]),
+                            reason="Shutdown",
+                            notify=False,
+                        )
+            except Exception:
+                logger.debug("Failed sweeping active DB project runs during stop()", exc_info=True)
+
+        if self._bg_db_tasks:
+            for bt in list(self._bg_db_tasks):
+                bt.cancel()
+            await asyncio.gather(*list(self._bg_db_tasks), return_exceptions=True)
+            self._bg_db_tasks.clear()
+
+        self._tasks.clear()
+        self._sessions.clear()
+        self._guards.clear()
+        self._run_projects.clear()
+        self._starting.clear()
+        self._live_steps.clear()
+
+    async def preflight(self, *, force: bool = False) -> AgyPreflight:
+        async with self._preflight_lock:
+            now_mono = time.monotonic()
+
+            bin_fresh = (
+                not force
+                and self._bin_cache_ts is not None
+                and (now_mono - self._bin_cache_ts) < _BINARY_CACHE_TTL_S
+            )
+            if not bin_fresh:
+                self._cached_bin_error = None
+                rsi_cfg = getattr(self.rsi_orchestrator, "config", None)
+                try:
+                    if self._command_prefix is not None:
+                        prefix_list = list(self._command_prefix)
+                    else:
+                        prefix_list = resolve_project_agy_prefix(self.config, rsi_cfg=rsi_cfg)
+                    self._cached_bin_prefix = tuple(prefix_list)
+                except AgyNotFoundError as exc:
+                    self._cached_bin_prefix = ()
+                    self._cached_version = None
+                    self._cached_bin_error = ("AGY_NOT_FOUND", str(exc))
+                    self._bin_cache_ts = now_mono
+                    self._auth_cache_ts = None
+                    return AgyPreflight(
+                        ok=False,
+                        binary_prefix=(),
+                        version=None,
+                        version_str="",
+                        auth_ok=False,
+                        error_code="AGY_NOT_FOUND",
+                        detail=str(exc),
+                    )
+
+                ver = await probe_agy_version(self._cached_bin_prefix, timeout_s=5.0)
+                self._cached_version = ver
+                if ver is None:
+                    detail = (
+                        f"Could not determine agy CLI version (required >= {_format_version(self.config.min_agy_version)})."
+                    )
+                    self._cached_bin_error = ("AGY_VERSION_TOO_OLD", detail)
+                elif ver < self.config.min_agy_version:
+                    detail = (
+                        f"agy CLI version {_format_version(ver)} is below minimum "
+                        f"{_format_version(self.config.min_agy_version)}."
+                    )
+                    self._cached_bin_error = ("AGY_VERSION_TOO_OLD", detail)
+                self._bin_cache_ts = now_mono
+
+            if self._cached_bin_error is not None:
+                err_code, err_detail = self._cached_bin_error
+                return AgyPreflight(
+                    ok=False,
+                    binary_prefix=self._cached_bin_prefix or (),
+                    version=self._cached_version,
+                    version_str=_format_version(self._cached_version),
+                    auth_ok=False,
+                    error_code=err_code,
+                    detail=err_detail,
+                )
+
+            auth_fresh = (
+                not force
+                and self._auth_cache_ts is not None
+                and (now_mono - self._auth_cache_ts) < _AUTH_CACHE_TTL_S
+            )
+            if not auth_fresh:
+                prefix = self._cached_bin_prefix or ()
+                auth_ok, auth_detail = await check_agy_login_status(
+                    agy_binary=self.config.agy_binary,
+                    command_prefix=list(prefix) if prefix else None,
+                    timeout_s=5.0,
+                )
+                self._cached_auth_ok = bool(auth_ok)
+                self._cached_auth_detail = str(auth_detail or "")
+                self._auth_cache_ts = now_mono
+
+            ver_str = _format_version(self._cached_version)
+            if not self._cached_auth_ok:
+                return AgyPreflight(
+                    ok=False,
+                    binary_prefix=self._cached_bin_prefix or (),
+                    version=self._cached_version,
+                    version_str=ver_str,
+                    auth_ok=False,
+                    error_code="AGY_NOT_LOGGED_IN",
+                    detail=self._cached_auth_detail or "agy CLI is not logged in.",
+                )
+
+            return AgyPreflight(
+                ok=True,
+                binary_prefix=self._cached_bin_prefix or (),
+                version=self._cached_version,
+                version_str=ver_str,
+                auth_ok=True,
+                error_code=None,
+                detail=self._cached_auth_detail or "authenticated",
+            )
+
+    async def create_project(
+        self,
+        *,
+        root_alias: str,
+        name: str,
+        description: str | None = None,
+        if_exists: Literal["fail", "adopt"] = "fail",
+    ) -> dict[str, Any]:
+        if not self.config.enabled:
+            return {"ok": False, "error_code": "PROJECTS_DISABLED", "error": "Project execution is disabled."}
+        if self.memory is None:
+            return {"ok": False, "error_code": "PROJECTS_UNAVAILABLE", "error": "Memory ledger unavailable."}
+
+        eff_if_exists = str(if_exists or "fail").strip().lower()
+        if eff_if_exists not in ("fail", "adopt"):
+            return {
+                "ok": False,
+                "error_code": "INVALID_NAME",
+                "error": f"Invalid if_exists policy: {if_exists!r}",
+            }
+
+        try:
+            slug = self.jail.validate_slug(name)
+            alias, root_path, target = self.jail.resolve_new(root_alias, slug)
+        except (ProjectJailError, WorkspaceSecurityError) as exc:
+            return {"ok": False, "error_code": _classify_jail_error(exc), "error": str(exc)}
+
+        clean_desc = (
+            sanitize_rsi_text(description, max_len=2000)
+            if isinstance(description, str) and description.strip()
+            else ""
+        )
+
+        async with self._get_create_lock(alias, slug):
+            # Check DB ledger BEFORE any disk mutation (including NTFS case-collisions)
+            existing_db = await asyncio.to_thread(self._find_existing_project_sync, alias, slug, target)
+            if existing_db is not None:
+                if eff_if_exists == "fail":
+                    return {
+                        "ok": False,
+                        "error_code": "EXISTS_NOT_EMPTY",
+                        "error": f"Project '{alias}/{slug}' already exists in the projects ledger.",
+                    }
+                return await self._adopt_existing_db_row(
+                    existing_db,
+                    fallback_target=target,
+                    alias=alias,
+                    clean_desc=clean_desc,
+                )
+
+            created_on_disk = False
+            origin: Literal["created", "adopted"] = "created"
+
+            if target.exists() or is_reparse_or_junction(target):
+                if is_reparse_or_junction(target) or not target.is_dir():
+                    return {
+                        "ok": False,
+                        "error_code": "PATH_BLOCKED",
+                        "error": f"Target path is not a safe directory: {target}",
+                    }
+                if eff_if_exists == "fail":
+                    try:
+                        has_entries = any(target.iterdir())
+                    except OSError as exc:
+                        return {"ok": False, "error_code": "PATH_BLOCKED", "error": str(exc)}
+                    if has_entries:
+                        return {
+                            "ok": False,
+                            "error_code": "EXISTS_NOT_EMPTY",
+                            "error": f"Directory '{target}' already exists and is not empty.",
+                        }
+                    origin = "created"
+                else:
+                    origin = "adopted"
+            else:
+                if eff_if_exists == "adopt":
+                    return {
+                        "ok": False,
+                        "error_code": "PROJECT_MISSING",
+                        "error": f"Directory does not exist to adopt: {target}",
+                    }
+                try:
+                    os.mkdir(target)
+                    created_on_disk = True
+                except FileExistsError:
+                    if is_reparse_or_junction(target) or not target.is_dir():
+                        return {
+                            "ok": False,
+                            "error_code": "PATH_BLOCKED",
+                            "error": f"Target path is blocked: {target}",
+                        }
+                    try:
+                        if any(target.iterdir()):
+                            return {
+                                "ok": False,
+                                "error_code": "EXISTS_NOT_EMPTY",
+                                "error": f"Directory '{target}' already exists and is not empty.",
+                            }
+                    except OSError as exc:
+                        return {"ok": False, "error_code": "PATH_BLOCKED", "error": str(exc)}
+                except OSError as exc:
+                    return {"ok": False, "error_code": "PATH_BLOCKED", "error": f"Failed creating directory: {exc}"}
+
+            # Post-mkdir TOCTOU verification
+            try:
+                resolved_disk = target.resolve(strict=True)
+                if resolved_disk.parent != root_path.resolve(strict=True):
+                    raise ProjectJailError(f"Project directory escaped root: {resolved_disk}")
+                if is_reparse_or_junction(target) or is_reparse_or_junction(resolved_disk):
+                    raise ProjectJailError(f"Symlink/junction detected at {target}")
+                if not os.path.samefile(target, resolved_disk):
+                    raise ProjectJailError(f"Target identity mismatch: {target}")
+                resolved_target = self.jail.revalidate(target, alias)
+            except (ProjectJailError, WorkspaceSecurityError, OSError) as exc:
+                if created_on_disk:
+                    try:
+                        if target.is_dir() and not any(target.iterdir()):
+                            os.rmdir(target)
+                    except OSError:
+                        pass
+                return {"ok": False, "error_code": "PATH_BLOCKED", "error": str(exc)}
+
+            git_initialized = (resolved_target / ".git").exists()
+            if origin == "created":
+                if self.config.bootstrap_readme:
+                    readme_path = resolved_target / "README.md"
+                    readme_body = f"# {slug}\n"
+                    if clean_desc:
+                        readme_body += f"\n{clean_desc}\n"
+                    try:
+                        with open(readme_path, "x", encoding="utf-8") as fh:
+                            fh.write(readme_body)
+                    except FileExistsError:
+                        pass
+                    except OSError as exc:
+                        logger.warning("Failed writing bootstrap README.md in %s: %s", resolved_target, exc)
+
+                if self.config.bootstrap_gitignore:
+                    gi_path = resolved_target / ".gitignore"
+                    try:
+                        with open(gi_path, "x", encoding="utf-8") as fh:
+                            fh.write(_GITIGNORE_DEFAULT)
+                    except FileExistsError:
+                        pass
+                    except OSError as exc:
+                        logger.warning("Failed writing bootstrap .gitignore in %s: %s", resolved_target, exc)
+
+                if self.config.bootstrap_git_init and not git_initialized:
+                    git_bin = shutil.which("git")
+                    if git_bin:
+                        try:
+                            proc = await asyncio.create_subprocess_exec(
+                                git_bin,
+                                "init",
+                                "-b",
+                                "main",
+                                cwd=str(resolved_target),
+                                env=build_sanitized_subprocess_env(),
+                                stdin=asyncio.subprocess.DEVNULL,
+                                stdout=asyncio.subprocess.PIPE,
+                                stderr=asyncio.subprocess.PIPE,
+                            )
+                            try:
+                                await asyncio.wait_for(proc.communicate(), timeout=15.0)
+                                if proc.returncode == 0 and (resolved_target / ".git").exists():
+                                    git_initialized = True
+                            except TimeoutError:
+                                try:
+                                    proc.kill()
+                                    await proc.wait()
+                                except Exception:
+                                    pass
+                        except OSError:
+                            pass
+
+            try:
+                row = await asyncio.to_thread(
+                    self.memory.create_project,
+                    root_alias=alias,
+                    slug=slug,
+                    abs_path=str(resolved_target),
+                    description=clean_desc,
+                    origin=origin,
+                    git_initialized=git_initialized,
+                    status="active",
+                    now=self._now_utc(),
+                )
+            except sqlite3.IntegrityError:
+                existing_after = await asyncio.to_thread(self._find_existing_project_sync, alias, slug, target)
+                if eff_if_exists == "adopt" and existing_after is not None:
+                    return await self._adopt_existing_db_row(
+                        existing_after,
+                        fallback_target=target,
+                        alias=alias,
+                        clean_desc=clean_desc,
+                    )
+                return {
+                    "ok": False,
+                    "error_code": "EXISTS_NOT_EMPTY",
+                    "error": f"Project '{alias}/{slug}' already exists in the projects ledger.",
+                }
+
+            pid = int(row["id"])
+            return {
+                "ok": True,
+                "project_id": pid,
+                "root": alias,
+                "slug": str(row["slug"]),
+                "path": str(resolved_target),
+                "workspace_alias": f"project_{pid}",
+                "origin": origin,
+                "git_initialized": bool(git_initialized),
+            }
+
+    async def _adopt_existing_db_row(
+        self,
+        existing_db: Mapping[str, Any],
+        *,
+        fallback_target: Path,
+        alias: str,
+        clean_desc: str,
+    ) -> dict[str, Any]:
+        cand_path = Path(str(existing_db.get("abs_path") or fallback_target))
+        if is_reparse_or_junction(cand_path) or not cand_path.exists() or not cand_path.is_dir():
+            return {
+                "ok": False,
+                "error_code": "PATH_BLOCKED" if is_reparse_or_junction(cand_path) else "PROJECT_MISSING",
+                "error": f"Project directory cannot be adopted: {cand_path}",
+            }
+        try:
+            resolved_target = self.jail.revalidate(cand_path, str(existing_db.get("root_alias") or alias))
+        except (ProjectJailError, WorkspaceSecurityError) as exc:
+            return {"ok": False, "error_code": _classify_jail_error(exc), "error": str(exc)}
+
+        git_init = (resolved_target / ".git").exists()
+        upd_kwargs: dict[str, Any] = {
+            "abs_path": str(resolved_target),
+            "git_initialized": git_init,
+            "status": "active",
+            "now": self._now_utc(),
+        }
+        if clean_desc:
+            upd_kwargs["description"] = clean_desc
+        row = await asyncio.to_thread(self.memory.update_project, int(existing_db["id"]), **upd_kwargs)
+        assert row is not None
+        pid = int(row["id"])
+        return {
+            "ok": True,
+            "project_id": pid,
+            "root": str(row["root_alias"]),
+            "slug": str(row["slug"]),
+            "path": str(resolved_target),
+            "workspace_alias": f"project_{pid}",
+            "origin": row["origin"],
+            "git_initialized": bool(row["git_initialized"]),
+        }
+
+    def _validate_task_text(self, task: str) -> tuple[str | None, dict[str, Any] | None]:
+        if isinstance(task, bool) or not isinstance(task, str):
+            return None, {"ok": False, "error_code": "INVALID_TASK", "error": "Task must be a non-empty string."}
+        raw = task.strip()
+        if not raw:
+            return None, {"ok": False, "error_code": "INVALID_TASK", "error": "Task must not be empty."}
+        if len(raw) > 8000:
+            return None, {
+                "ok": False,
+                "error_code": "INVALID_TASK",
+                "error": "Task exceeds maximum length of 8000 characters.",
+            }
+        if raw.startswith("/"):
+            return None, {
+                "ok": False,
+                "error_code": "INVALID_TASK",
+                "error": "Slash commands (starting with '/') are forbidden in agy tasks.",
+            }
+        clean = sanitize_rsi_text(raw, max_len=8000)
+        if not clean or clean.startswith("/"):
+            return None, {"ok": False, "error_code": "INVALID_TASK", "error": "Task is invalid after sanitization."}
+        return clean, None
+
+    async def start_run(
+        self,
+        *,
+        project_id: int,
+        task: str,
+        mode: str | None = None,
+        trigger_source: str = "user_chat",
+        extra_dirs: Sequence[Path | str] = (),
+        parent_run_id: int | None = None,
+        conversation_id: str | None = None,
+    ) -> dict[str, Any]:
+        if not self.config.enabled:
+            return {"ok": False, "error_code": "PROJECTS_DISABLED", "error": "Project execution is disabled."}
+        if self.config.transport != "stream":
+            return {
+                "ok": False,
+                "error_code": "UNSUPPORTED_TRANSPORT",
+                "error": "ACP transport requires Phase B after spike V5 passes.",
+            }
+        if self.memory is None:
+            return {"ok": False, "error_code": "PROJECTS_UNAVAILABLE", "error": "Memory ledger unavailable."}
+        if self._is_privacy_active():
+            return {
+                "ok": False,
+                "error_code": "PRIVACY_MODE",
+                "error": "Privacy mode is active; cloud agy project runs are blocked.",
+            }
+
+        eff_mode = str(mode or self.config.default_mode).strip().lower()
+        if eff_mode not in VALID_AGY_MODES:
+            return {"ok": False, "error_code": "MODE_NOT_ALLOWED", "error": f"Invalid agy mode: {mode!r}"}
+        if eff_mode == "auto" and not self.config.allow_auto_mode:
+            return {
+                "ok": False,
+                "error_code": "MODE_NOT_ALLOWED",
+                "error": "Auto mode is disabled in [projects].allow_auto_mode.",
+            }
+
+        clean_task, task_err = self._validate_task_text(task)
+        if task_err is not None or clean_task is None:
+            return task_err or {"ok": False, "error_code": "INVALID_TASK", "error": "Invalid task."}
+
+        pid = int(project_id)
+        if self.config.exclusive_with_rsi and self.rsi_orchestrator is not None:
+            is_rsi_busy = getattr(self.rsi_orchestrator, "is_busy", None)
+            if callable(is_rsi_busy) and bool(is_rsi_busy()):
+                return {
+                    "ok": False,
+                    "error_code": "RSI_BUSY",
+                    "error": "An RSI upgrade run is currently active and exclusive_with_rsi=true.",
+                }
+
+        proj_lock = self._get_project_lock(pid)
+        if proj_lock.locked() or self.is_busy(pid):
+            return {
+                "ok": False,
+                "error_code": "BUSY",
+                "error": f"Project #{pid} already has an active run.",
+            }
+        active_count = sum(1 for t in self._tasks.values() if not t.done()) + len(self._starting)
+        if active_count >= self.config.max_concurrent_runs:
+            return {
+                "ok": False,
+                "error_code": "BUSY",
+                "error": f"Maximum concurrent project runs reached ({self.config.max_concurrent_runs}).",
+            }
+
+        # Reserve concurrency slot before first await to avoid race conditions
+        self._starting.add(pid)
+        try:
+            async with proj_lock:
+                # Re-check under lock
+                if self.is_busy(project_id=None) and (
+                    any(
+                        active_pid == pid and (t := self._tasks.get(rid)) is not None and not t.done()
+                        for rid, active_pid in self._run_projects.items()
+                    )
+                ):
+                    return {
+                        "ok": False,
+                        "error_code": "BUSY",
+                        "error": f"Project #{pid} already has an active run.",
+                    }
+
+                proj = await asyncio.to_thread(self.memory.get_project, pid)
+                if proj is None:
+                    return {"ok": False, "error_code": "UNKNOWN_PROJECT", "error": f"Unknown project #{pid}."}
+                if str(proj.get("status", "")) != "active":
+                    return {
+                        "ok": False,
+                        "error_code": "PROJECT_MISSING",
+                        "error": f"Project #{pid} is not active (status={proj.get('status')}).",
+                    }
+
+                try:
+                    project_dir = self.jail.revalidate(Path(str(proj["abs_path"])), str(proj["root_alias"]))
+                except (ProjectJailError, WorkspaceSecurityError) as exc:
+                    return {
+                        "ok": False,
+                        "error_code": "PROJECT_MISSING" if "does not exist" in str(exc).lower() else "PATH_BLOCKED",
+                        "error": str(exc),
+                    }
+
+                # Validate & deduplicate extra_dirs (max 4, excluding project_dir)
+                if isinstance(extra_dirs, (str, bytes, os.PathLike)):
+                    return {
+                        "ok": False,
+                        "error_code": "INVALID_EXTRA_DIR",
+                        "error": "extra_dirs must be a sequence of paths.",
+                    }
+                dedup_extra: list[Path] = []
+                seen_extra: set[str] = {os.path.normcase(str(project_dir.resolve(strict=False)))}
+                for raw_dir in extra_dirs:
+                    cand_dir = Path(raw_dir)
+                    if not cand_dir.is_dir() or is_reparse_or_junction(cand_dir):
+                        return {
+                            "ok": False,
+                            "error_code": "INVALID_EXTRA_DIR",
+                            "error": f"Invalid extra directory: {cand_dir}",
+                        }
+                    res_extra = cand_dir.resolve(strict=True)
+                    norm = os.path.normcase(str(res_extra))
+                    if norm in seen_extra:
+                        continue
+                    seen_extra.add(norm)
+                    dedup_extra.append(res_extra)
+                if len(dedup_extra) > _MAX_EXTRA_DIRS:
+                    return {
+                        "ok": False,
+                        "error_code": "INVALID_EXTRA_DIR",
+                        "error": f"At most {_MAX_EXTRA_DIRS} extra directories are allowed.",
+                    }
+
+                # Daily cap check
+                cap = self.config.max_project_runs_per_day
+                if cap == 0:
+                    return {
+                        "ok": False,
+                        "error_code": "DAILY_CAP",
+                        "error": "Daily project run cap is 0.",
+                    }
+                if cap > 0:
+                    now_utc = self._now_utc()
+                    day_start = datetime(now_utc.year, now_utc.month, now_utc.day, tzinfo=timezone.utc)
+                    used_today = await asyncio.to_thread(self.memory.count_project_runs_since, day_start)
+                    if used_today >= cap:
+                        return {
+                            "ok": False,
+                            "error_code": "DAILY_CAP",
+                            "error": f"Daily project run cap reached ({used_today}/{cap}).",
+                        }
+
+                # Preflight check
+                pf = await self.preflight()
+                if not pf.ok:
+                    return {
+                        "ok": False,
+                        "error_code": pf.error_code or "AGY_NOT_FOUND",
+                        "error": pf.detail,
+                    }
+
+                now_utc = self._now_utc()
+                run_row = await asyncio.to_thread(
+                    self.memory.create_project_run,
+                    project_id=pid,
+                    task=clean_task,
+                    mode=eff_mode,
+                    trigger_source=trigger_source,
+                    transport=self.config.transport,
+                    status="queued",
+                    parent_run_id=parent_run_id,
+                    agy_conversation_id=conversation_id,
+                    now=now_utc,
+                )
+                run_id = int(run_row["id"])
+                slug = str(proj["slug"])
+
+                # Register task synchronously before returning (I9)
+                self._run_projects[run_id] = pid
+                self._live_steps[run_id] = deque(maxlen=_MAX_STEPS_MEMORY)
+                task_obj = asyncio.create_task(
+                    self._run_body(
+                        run_id=run_id,
+                        project_id=pid,
+                        root_alias=str(proj["root_alias"]),
+                        slug=slug,
+                        project_dir=project_dir,
+                        task_text=clean_task,
+                        mode=eff_mode,
+                        extra_dirs=tuple(dedup_extra),
+                        conversation_id=conversation_id,
+                        preflight=pf,
+                    ),
+                    name=f"desktop_friend:project_run:{run_id}",
+                )
+                self._tasks[run_id] = task_obj
+        finally:
+            self._starting.discard(pid)
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "queued": True,
+            "run_id": run_id,
+            "project_id": pid,
+            "slug": slug,
+            "mode": eff_mode,
+            "status": "queued",
+        }
+        if parent_run_id is not None:
+            out["parent_run_id"] = int(parent_run_id)
+        return out
+
+    async def continue_run(
+        self,
+        *,
+        run_id: int,
+        task: str,
+        mode: str | None = None,
+    ) -> dict[str, Any]:
+        if not self.config.enabled:
+            return {"ok": False, "error_code": "PROJECTS_DISABLED", "error": "Project execution is disabled."}
+        if self.memory is None:
+            return {"ok": False, "error_code": "PROJECTS_UNAVAILABLE", "error": "Memory ledger unavailable."}
+
+        rid = int(run_id)
+        parent = await asyncio.to_thread(self.memory.get_project_run, rid)
+        if parent is None:
+            return {"ok": False, "error_code": "UNKNOWN_RUN", "error": f"Project run #{rid} not found."}
+        if str(parent.get("status", "")) not in _TERMINAL_RUN_STATUSES:
+            return {
+                "ok": False,
+                "error_code": "RUN_NOT_CONTINUABLE",
+                "error": f"Project run #{rid} is still active (status={parent.get('status')}).",
+            }
+        conv_id = str(parent.get("agy_conversation_id") or "").strip()
+        if not conv_id:
+            return {
+                "ok": False,
+                "error_code": "RUN_NOT_CONTINUABLE",
+                "error": f"Project run #{rid} has no agy_conversation_id to resume.",
+            }
+
+        eff_mode = str(mode).strip().lower() if mode is not None and str(mode).strip() else str(parent["mode"])
+        return await self.start_run(
+            project_id=int(parent["project_id"]),
+            task=task,
+            mode=eff_mode,
+            trigger_source="user_chat",
+            parent_run_id=rid,
+            conversation_id=conv_id,
+        )
+
+    def _create_session(
+        self,
+        *,
+        project_dir: Path,
+        mode: str,
+        conversation_id: str | None,
+        settings_path: Path,
+        add_dirs: Sequence[Path],
+        log_file: Path | None,
+        preflight: AgyPreflight,
+    ) -> Any:
+        eff_agy_binary = self.config.agy_binary
+        if not eff_agy_binary and preflight.binary_prefix:
+            eff_agy_binary = preflight.binary_prefix[-1]
+
+        if self._custom_session_factory is not None:
+            return self._custom_session_factory(
+                cwd=project_dir,
+                agy_binary=eff_agy_binary,
+                model=self.config.agy_model,
+                conversation_id=conversation_id,
+                turn_timeout_s=self.config.turn_timeout_s,
+                mode=mode,
+                settings_path=settings_path,
+                add_dirs=tuple(add_dirs),
+                log_file=log_file,
+            )
+
+        cmd_prefix: Sequence[str] | None = (
+            self._command_prefix
+            if self._command_prefix is not None
+            else (list(preflight.binary_prefix) if preflight.binary_prefix else None)
+        )
+        return AgyStreamSession(
+            cwd=project_dir,
+            repo_root=self._companion_repo,
+            agy_binary=eff_agy_binary,
+            model=self.config.agy_model,
+            conversation_id=conversation_id,
+            turn_timeout_s=self.config.turn_timeout_s,
+            command_prefix=cmd_prefix,
+            skip_auth_preflight=True,
+            mode=mode,
+            settings_path=settings_path,
+            add_dirs=tuple(add_dirs),
+            log_file=log_file,
+        )
+
+    def _make_step_handler(self, run_id: int, *, slug: str) -> Callable[[AgyStepEvent], None]:
+        ring = self._live_steps.setdefault(run_id, deque(maxlen=_MAX_STEPS_MEMORY))
+        last_emit_ts = [0.0]
+
+        def _on_step(step_ev: AgyStepEvent) -> None:
+            summary = sanitize_rsi_text(step_ev.summary, max_len=200, single_line=True)
+            if not summary:
+                return
+            if not (ring and ring[-1] == summary):
+                ring.append(summary)
+
+            now_mono = time.monotonic()
+            if (now_mono - last_emit_ts[0]) >= _PROGRESS_THROTTLE_S:
+                last_emit_ts[0] = now_mono
+                self._emit_event(
+                    "project.run.progress",
+                    {
+                        "run_id": run_id,
+                        "index": int(step_ev.index),
+                        "summary": summary,
+                        "slug": slug,
+                    },
+                )
+
+            if step_ev.index % _STEP_PERSIST_INTERVAL == 0 and self.memory is not None:
+                snapshot_steps = list(ring)[-_MAX_STEPS_PERSISTED:]
+                try:
+                    loop = asyncio.get_running_loop()
+                    t = loop.create_task(
+                        asyncio.to_thread(
+                            self.memory.update_project_run,
+                            run_id,
+                            steps=snapshot_steps,
+                            now=self._now_utc(),
+                        )
+                    )
+                    self._bg_db_tasks.add(t)
+                    t.add_done_callback(self._bg_db_tasks.discard)
+                except RuntimeError:
+                    pass
+
+        return _on_step
+
+    def _build_reply_text(
+        self,
+        *,
+        run_id: int,
+        slug: str,
+        status: str,
+        changed_files: list[str] | None,
+        soft_denials: list[str],
+        error: str | None,
+    ) -> str:
+        if status == "succeeded":
+            n_files = len(changed_files) if changed_files is not None else 0
+            base = f"Project run #{run_id} ({slug}) succeeded ({n_files} file(s) changed)."
+            if soft_denials:
+                first_sd = sanitize_rsi_text(soft_denials[0], max_len=100, single_line=True)
+                base += (
+                    f" agy wanted to run {len(soft_denials)} action(s) that policy denied "
+                    f"(e.g. `{first_sd}`). Re-run with auto mode or allow them in [projects.policy]."
+                )
+            return base
+        if status == "cancelled":
+            return f"Project run #{run_id} ({slug}) was cancelled."
+        if status == "timed_out":
+            return f"Project run #{run_id} ({slug}) timed out."
+        if status == "quota_exhausted":
+            return f"Project run #{run_id} ({slug}) stopped because agy quota is exhausted."
+        err_note = f": {sanitize_rsi_text(error or '', max_len=140, single_line=True)}" if error else "."
+        return f"Project run #{run_id} ({slug}) failed{err_note}"
+
+    async def _finalize_run(
+        self,
+        run_id: int,
+        *,
+        project_id: int,
+        slug: str,
+        status: str,
+        finished_at: datetime | None = None,
+        agy_conversation_id: str | None = None,
+        agy_version: str | None = None,
+        steps: list[str] | None = None,
+        soft_denials: list[str] | None = None,
+        response: str | None = None,
+        error: str | None = None,
+        exit_code: int | None = None,
+        duration_s: float | None = None,
+        num_turns: int | None = None,
+        changed_files: list[str] | None = None,
+        notify: bool = True,
+    ) -> dict[str, Any] | None:
+        async with self._finalize_lock:
+            if run_id in self._finalized_runs:
+                return None
+            existing = await asyncio.to_thread(self.memory.get_project_run, run_id)
+            if existing is not None and str(existing.get("status", "")) in _TERMINAL_RUN_STATUSES:
+                self._finalized_runs.add(run_id)
+                return existing
+            self._finalized_runs.add(run_id)
+
+            eff_finished = finished_at or self._now_utc()
+            ring = self._live_steps.get(run_id)
+            eff_steps = steps if steps is not None else (list(ring)[-_MAX_STEPS_PERSISTED:] if ring is not None else [])
+            eff_denials = soft_denials if soft_denials is not None else []
+
+            update_kwargs: dict[str, Any] = {
+                "status": status,
+                "finished_at": eff_finished,
+                "steps": eff_steps[-_MAX_STEPS_PERSISTED:],
+                "soft_denials": eff_denials,
+                "notified": bool(notify),
+                "now": eff_finished,
+            }
+            if agy_conversation_id is not None:
+                update_kwargs["agy_conversation_id"] = agy_conversation_id
+            if agy_version is not None:
+                update_kwargs["agy_version"] = agy_version
+            if response is not None:
+                update_kwargs["response"] = response
+            if error is not None:
+                update_kwargs["error"] = error
+            if exit_code is not None:
+                update_kwargs["exit_code"] = exit_code
+            if duration_s is not None:
+                update_kwargs["duration_s"] = duration_s
+            if num_turns is not None:
+                update_kwargs["num_turns"] = num_turns
+            if changed_files is not None:
+                update_kwargs["changed_files"] = changed_files
+
+            updated_row = await asyncio.to_thread(
+                self.memory.update_project_run,
+                run_id,
+                **update_kwargs,
+            )
+
+            if self.memory is not None and hasattr(self.memory, "log_activity"):
+                try:
+                    await asyncio.to_thread(
+                        self.memory.log_activity,
+                        "background_job_completed",
+                        sanitize_rsi_text(
+                            f"Project run #{run_id} {status} ({slug})",
+                            max_len=240,
+                            single_line=True,
+                        ),
+                        target_ids=[int(run_id)],
+                        trigger_source="system",
+                        now=eff_finished,
+                    )
+                except Exception:
+                    logger.debug("Failed logging project run completion activity for #%d", run_id, exc_info=True)
+
+            self._emit_event(
+                "project.run.finished",
+                {
+                    "run_id": int(run_id),
+                    "project_id": int(project_id),
+                    "slug": slug,
+                    "status": status,
+                },
+            )
+
+            if notify:
+                reply_text = self._build_reply_text(
+                    run_id=run_id,
+                    slug=slug,
+                    status=status,
+                    changed_files=changed_files,
+                    soft_denials=eff_denials,
+                    error=error,
+                )
+                self._emit_event(
+                    "chat.assistant.reply",
+                    {
+                        "text": reply_text,
+                        "source": "project",
+                        "pose": "copilot",
+                    },
+                )
+                self._notify_breakpoint_bubble(reply_text, pose="copilot")
+
+            return updated_row
+
+    async def _ensure_cancelled_finalized(
+        self,
+        run_id: int,
+        *,
+        reason: str = "user",
+        notify: bool = False,
+    ) -> dict[str, Any] | None:
+        if self.memory is None:
+            return None
+        row = await asyncio.to_thread(self.memory.get_project_run, run_id)
+        if row is None:
+            return None
+        pid = int(row["project_id"])
+        proj = await asyncio.to_thread(self.memory.get_project, pid)
+        slug = str(proj["slug"]) if proj is not None else f"project_{pid}"
+        return await self._finalize_run(
+            run_id,
+            project_id=pid,
+            slug=slug,
+            status="cancelled",
+            error=f"Cancelled ({reason}).",
+            notify=notify,
+        )
+
+    async def _run_body(
+        self,
+        *,
+        run_id: int,
+        project_id: int,
+        root_alias: str,
+        slug: str,
+        project_dir: Path,
+        task_text: str,
+        mode: str,
+        extra_dirs: tuple[Path, ...],
+        conversation_id: str | None,
+        preflight: AgyPreflight,
+    ) -> dict[str, Any]:
+        t0 = time.monotonic()
+        started_at = self._now_utc()
+        session: Any = None
+        guard: ProcessTreeGuard | None = None
+        session_closed_gracefully = False
+        log_file: Path | None = None
+        pre_snap: dict[str, Any] | None = None
+        conv_id: str | None = conversation_id
+        agy_ver_str: str = preflight.version_str
+
+        try:
+            await asyncio.to_thread(
+                self.memory.update_project_run,
+                run_id,
+                status="starting",
+                started_at=started_at,
+                agy_version=agy_ver_str,
+                now=started_at,
+            )
+            self._emit_event(
+                "project.run.started",
+                {
+                    "run_id": int(run_id),
+                    "project_id": int(project_id),
+                    "slug": slug,
+                    "mode": mode,
+                },
+            )
+
+            # Revalidate jail (TOCTOU) and refresh preflight if needed
+            revalidated_dir = self.jail.revalidate(project_dir, root_alias)
+            pf = await self.preflight()
+            if not pf.ok:
+                raise AgyError(f"{pf.error_code}: {pf.detail}")
+            agy_ver_str = pf.version_str or agy_ver_str
+
+            pre_snap = await capture_project_snapshot(revalidated_dir)
+            run_dir = self.data_dir / "project_runs" / str(run_id)
+            settings_dict = build_agy_session_policy(
+                mode=mode,
+                project_dir=revalidated_dir,
+                companion_repo=self._companion_repo,
+                policy=self.config.policy,
+            )
+            settings_path = write_session_settings(run_dir, settings_dict)
+            if self.config.capture_agy_log:
+                log_file = (run_dir / "agy.log").resolve(strict=False)
+
+            await asyncio.to_thread(
+                self.memory.update_project_run,
+                run_id,
+                settings_json=settings_dict,
+                pre_snapshot=pre_snap,
+                agy_version=agy_ver_str,
+                now=self._now_utc(),
+            )
+
+            session = self._create_session(
+                project_dir=revalidated_dir,
+                mode=mode,
+                conversation_id=conversation_id,
+                settings_path=settings_path,
+                add_dirs=extra_dirs,
+                log_file=log_file,
+                preflight=pf,
+            )
+            self._sessions[run_id] = session
+            guard = ProcessTreeGuard()
+            self._guards[run_id] = guard
+
+            await session.start()
+            guard.attach(getattr(session, "pid", None))
+
+            await asyncio.to_thread(
+                self.memory.update_project_run,
+                run_id,
+                status="running",
+                now=self._now_utc(),
+            )
+
+            wrapped_task = _TASK_PREAMBLE + sanitize_rsi_text(task_text, max_len=8000)
+            turn_res = await session.send_turn(
+                wrapped_task,
+                timeout_s=self.config.turn_timeout_s,
+                on_step=self._make_step_handler(run_id, slug=slug),
+            )
+            conv_id = getattr(turn_res, "conversation_id", None) or getattr(session, "conversation_id", None) or conv_id
+
+            await session.close(force=False)
+            session_closed_gracefully = True
+
+            post_snap = await capture_project_snapshot(revalidated_dir)
+            changed_files = diff_project_snapshots(pre_snap, post_snap) if pre_snap is not None else []
+            soft_denials = scan_soft_denials(log_file) if log_file is not None else []
+
+            raw_status = str(getattr(turn_res, "status", "failed") or "failed").strip().lower()
+            if run_id in self._cancelling_runs:
+                final_status = "cancelled"
+            else:
+                final_status = "succeeded" if raw_status == "success" else "failed"
+            raw_resp = str(getattr(turn_res, "response", "") or "")
+            raw_err = getattr(turn_res, "error", None)
+            dur = float(getattr(turn_res, "duration_seconds", 0.0) or (time.monotonic() - t0))
+            num_turns = int(getattr(turn_res, "num_turns", 1) or 1)
+            exit_code = getattr(session, "last_exit_code", None)
+
+            ring = self._live_steps.get(run_id)
+            final_steps = list(ring)[-_MAX_STEPS_PERSISTED:] if ring else list(getattr(turn_res, "step_updates", ()))[-_MAX_STEPS_PERSISTED:]
+
+            await self._finalize_run(
+                run_id,
+                project_id=project_id,
+                slug=slug,
+                status=final_status,
+                agy_conversation_id=conv_id,
+                agy_version=agy_ver_str,
+                steps=final_steps,
+                soft_denials=soft_denials,
+                response=raw_resp,
+                error=str(raw_err) if raw_err else None,
+                exit_code=exit_code,
+                duration_s=dur,
+                num_turns=num_turns,
+                changed_files=changed_files,
+                notify=(run_id not in self._suppress_notify_runs),
+            )
+            return {
+                "ok": final_status == "succeeded",
+                "run_id": run_id,
+                "status": final_status,
+                "changed_files": changed_files,
+                "soft_denials": soft_denials,
+            }
+
+        except asyncio.CancelledError:
+            conv_id = getattr(session, "conversation_id", None) or conv_id
+            exit_code = getattr(session, "last_exit_code", None)
+            soft_denials = scan_soft_denials(log_file) if log_file is not None else []
+            notify = run_id not in self._suppress_notify_runs
+            try:
+                await asyncio.shield(
+                    self._finalize_run(
+                        run_id,
+                        project_id=project_id,
+                        slug=slug,
+                        status="cancelled",
+                        agy_conversation_id=conv_id,
+                        agy_version=agy_ver_str,
+                        soft_denials=soft_denials,
+                        error="Cancelled before completion.",
+                        exit_code=exit_code,
+                        duration_s=time.monotonic() - t0,
+                        notify=notify,
+                    )
+                )
+            except BaseException:
+                logger.debug("Shielded cancel finalize failed for run #%d", run_id, exc_info=True)
+            raise
+
+        except AgyTimeoutError as exc:
+            conv_id = getattr(session, "conversation_id", None) or conv_id
+            exit_code = getattr(session, "last_exit_code", None)
+            soft_denials = scan_soft_denials(log_file) if log_file is not None else []
+            is_cancelled = run_id in self._cancelling_runs
+            eff_status = "cancelled" if is_cancelled else "timed_out"
+            err_msg = "Cancelled before completion." if is_cancelled else sanitize_rsi_text(str(exc), max_len=600)
+            await self._finalize_run(
+                run_id,
+                project_id=project_id,
+                slug=slug,
+                status=eff_status,
+                agy_conversation_id=conv_id,
+                agy_version=agy_ver_str,
+                soft_denials=soft_denials,
+                error=err_msg,
+                exit_code=exit_code,
+                duration_s=time.monotonic() - t0,
+                notify=(run_id not in self._suppress_notify_runs),
+            )
+            return {"ok": False, "run_id": run_id, "status": eff_status, "error": err_msg}
+
+        except AgyQuotaExhaustedError as exc:
+            conv_id = getattr(session, "conversation_id", None) or conv_id
+            exit_code = getattr(session, "last_exit_code", None)
+            soft_denials = scan_soft_denials(log_file) if log_file is not None else []
+            is_cancelled = run_id in self._cancelling_runs
+            eff_status = "cancelled" if is_cancelled else "quota_exhausted"
+            err_msg = "Cancelled before completion." if is_cancelled else sanitize_rsi_text(str(exc), max_len=600)
+            await self._finalize_run(
+                run_id,
+                project_id=project_id,
+                slug=slug,
+                status=eff_status,
+                agy_conversation_id=conv_id,
+                agy_version=agy_ver_str,
+                soft_denials=soft_denials,
+                error=err_msg,
+                exit_code=exit_code,
+                duration_s=time.monotonic() - t0,
+                notify=(run_id not in self._suppress_notify_runs),
+            )
+            return {"ok": False, "run_id": run_id, "status": eff_status, "error": err_msg}
+
+        except (AgyAuthError, AgyNotFoundError, AgyError, Exception) as exc:
+            conv_id = getattr(session, "conversation_id", None) or conv_id
+            exit_code = getattr(session, "last_exit_code", None)
+            soft_denials = scan_soft_denials(log_file) if log_file is not None else []
+            is_cancelled = run_id in self._cancelling_runs
+            eff_status = "cancelled" if is_cancelled else "failed"
+            err_msg = (
+                "Cancelled before completion."
+                if is_cancelled
+                else sanitize_rsi_text(f"{type(exc).__name__}: {exc}", max_len=600)
+            )
+            if not is_cancelled:
+                logger.warning("Project run #%d failed: %s", run_id, err_msg)
+            await self._finalize_run(
+                run_id,
+                project_id=project_id,
+                slug=slug,
+                status=eff_status,
+                agy_conversation_id=conv_id,
+                agy_version=agy_ver_str,
+                soft_denials=soft_denials,
+                error=err_msg,
+                exit_code=exit_code,
+                duration_s=time.monotonic() - t0,
+                notify=(run_id not in self._suppress_notify_runs),
+            )
+            return {"ok": False, "run_id": run_id, "status": eff_status, "error": err_msg}
+
+        finally:
+            if guard is not None:
+                try:
+                    await asyncio.shield(guard.kill_tree())
+                except BaseException:
+                    logger.debug("guard.kill_tree failed in finally for run #%d", run_id, exc_info=True)
+            if session is not None and not session_closed_gracefully:
+                try:
+                    await asyncio.shield(session.close(force=True))
+                except BaseException:
+                    logger.debug("session.close failed in finally for run #%d", run_id, exc_info=True)
+            self._guards.pop(run_id, None)
+            self._sessions.pop(run_id, None)
+            self._tasks.pop(run_id, None)
+            self._run_projects.pop(run_id, None)
+            self._live_steps.pop(run_id, None)
+            self._cancelling_runs.discard(run_id)
+            self._suppress_notify_runs.discard(run_id)
+
+    async def cancel_run(self, run_id: int, *, reason: str = "user", timeout_s: float = 5.0) -> bool:
+        rid = int(run_id)
+        eff_timeout = max(0.5, float(timeout_s))
+        task = self._tasks.get(rid)
+        guard = self._guards.get(rid)
+        session = self._sessions.get(rid)
+
+        if task is None or task.done():
+            # Check if DB row is still stuck in non-terminal state
+            row = await asyncio.to_thread(self.memory.get_project_run, rid) if self.memory is not None else None
+            if row is not None and str(row.get("status", "")) in ("queued", "starting", "running"):
+                if guard is not None:
+                    try:
+                        await guard.kill_tree(timeout_s=eff_timeout)
+                    except Exception:
+                        pass
+                if session is not None:
+                    try:
+                        await session.close(force=True)
+                    except Exception:
+                        pass
+                await self._ensure_cancelled_finalized(rid, reason=reason, notify=True)
+                return True
+            return False
+
+        # Record cancellation synchronously before killing process tree
+        self._cancelling_runs.add(rid)
+        # Kill process tree FIRST while root PID is still alive
+        if guard is not None:
+            try:
+                await guard.kill_tree(timeout_s=eff_timeout)
+            except Exception:
+                logger.debug("guard.kill_tree failed in cancel_run for #%d", rid, exc_info=True)
+
+        task.cancel()
+        try:
+            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=eff_timeout)
+        except TimeoutError:
+            logger.warning("Timed out waiting for cancelled project run #%d task", rid)
+            if session is not None:
+                try:
+                    await session.close(force=True)
+                except Exception:
+                    pass
+
+        await self._ensure_cancelled_finalized(rid, reason=reason, notify=True)
+        return True
+
+    async def inspect_run(self, run_id: int, *, include_steps: bool = True) -> dict[str, Any] | None:
+        if self.memory is None:
+            return None
+        rid = int(run_id)
+        row = await asyncio.to_thread(self.memory.get_project_run, rid)
+        if row is None:
+            return None
+        proj = await asyncio.to_thread(self.memory.get_project, int(row["project_id"]))
+        active_task = self._tasks.get(rid)
+        is_active = bool(active_task is not None and not active_task.done())
+
+        steps: list[str] = []
+        if include_steps:
+            live = self._live_steps.get(rid)
+            if is_active and live is not None:
+                steps = list(live)[-_MAX_STEPS_PERSISTED:]
+            else:
+                steps = [str(s) for s in (row.get("steps") or [])[-_MAX_STEPS_PERSISTED:]]
+
+        raw_resp = str(row.get("response") or "")
+        if len(raw_resp) > 12_000:
+            raw_resp = raw_resp[:12_000] + "\n... [truncated]"
+
+        return {
+            "run_id": rid,
+            "project_id": int(row["project_id"]),
+            "parent_run_id": row.get("parent_run_id"),
+            "root": str(proj["root_alias"]) if proj is not None else None,
+            "slug": str(proj["slug"]) if proj is not None else None,
+            "workspace_alias": f"project_{row['project_id']}",
+            "status": str(row["status"]),
+            "is_active": is_active,
+            "mode": str(row["mode"]),
+            "transport": str(row["transport"]),
+            "trigger_source": str(row["trigger_source"]),
+            "created_at": row.get("created_at"),
+            "updated_at": row.get("updated_at"),
+            "started_at": row.get("started_at"),
+            "finished_at": row.get("finished_at"),
+            "duration_s": row.get("duration_s"),
+            "num_turns": row.get("num_turns"),
+            "exit_code": row.get("exit_code"),
+            "agy_conversation_id": row.get("agy_conversation_id"),
+            "agy_version": row.get("agy_version"),
+            "steps": steps,
+            "response": raw_resp,
+            "error": row.get("error"),
+            "changed_files": row.get("changed_files"),
+            "soft_denials": row.get("soft_denials") or [],
+        }

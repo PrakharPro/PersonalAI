@@ -36,6 +36,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QMainWindow,
@@ -52,11 +53,13 @@ from ui.protocol import (
     decode_message,
     encode_message,
     is_valid_pose,
+    msg_approval_response,
     msg_chat_cancel,
     msg_chat_clear,
     msg_chat_history_request,
     msg_chat_send,
     msg_hello,
+    msg_project_cancel,
     msg_toggle_privacy_mode,
     msg_toggle_snark_lock,
 )
@@ -79,6 +82,7 @@ _VALID_ACTIVITY_KINDS: tuple[str, ...] = (
     "worker_job",
     "rsi",
     "music",
+    "project",
 )
 _DEFAULT_STATE_AXES: dict[str, float] = {
     "energy": 0.72,
@@ -111,6 +115,13 @@ _ACTIVITY_PILL_STYLES: dict[str, tuple[str, str, str, str]] = {
     "worker_job": ("Tinkering", "#DDA95E", "#33281A", "#6A502D"),
     "rsi": ("Self-Upgrade", "#6CAEE0", "#1A2B3A", "#3B6285"),
     "music": ("Music", "#9E8EC9", "#282236", "#564978"),
+    "project": ("Project", "#72C496", "#1A2E24", "#3B7A5A"),
+}
+
+_APPROVAL_RISK_STYLES: dict[str, tuple[str, str, str, str]] = {
+    "low": ("LOW RISK", "#72C496", "#1A2E24", "#3B7A5A"),
+    "medium": ("MEDIUM RISK", "#DDA95E", "#33281A", "#6A502D"),
+    "high": ("HIGH RISK", "#E07A6B", "#3B1E1C", "#8C3F38"),
 }
 
 _INLINE_TOKEN_RE = re.compile(r"(`[^`\n]+`|\*\*[^*\n]+\*\*)")
@@ -157,6 +168,15 @@ QLabel#ActivityStatusPill {
     padding: 1px 7px;
     font-size: 10px;
     font-weight: 600;
+}
+QFrame#ProjectProgressBar {
+    background-color: #1D2521;
+    border-bottom: 1px solid #2F4B3E;
+}
+QLabel#ProjectProgressLabel {
+    color: #BCE6CF;
+    font-size: 11px;
+    font-weight: 500;
 }
 QScrollArea#ChatScroll {
     background-color: #1A1816;
@@ -457,6 +477,9 @@ class ChatWsWorker(QObject):
     chat_history_received = Signal(dict)
     chat_status_received = Signal(dict)
     chat_cleared_received = Signal(dict)
+    approval_request_received = Signal(dict)
+    approval_resolved_received = Signal(dict)
+    project_progress_received = Signal(dict)
     shutdown_received = Signal()
 
     def __init__(self, ws_url: str, initial_pose: str = "chill") -> None:
@@ -547,6 +570,12 @@ class ChatWsWorker(QObject):
                             self.chat_status_received.emit(msg)
                         elif mtype == "chat_cleared":
                             self.chat_cleared_received.emit(msg)
+                        elif mtype == "approval_request":
+                            self.approval_request_received.emit(msg)
+                        elif mtype == "approval_resolved":
+                            self.approval_resolved_received.emit(msg)
+                        elif mtype == "project_progress":
+                            self.project_progress_received.emit(msg)
                         elif mtype == "shutdown":
                             self.shutdown_received.emit()
                             self._stop_event.set()
@@ -984,6 +1013,215 @@ class ChatMessageCard(QFrame):
         _refresh_button_style(self.copy_btn)
 
 
+class ApprovalCard(QFrame):
+    """Interactive human-in-the-loop approval card rendered inside the chat transcript."""
+
+    decision_submitted = Signal(str, str)
+
+    def __init__(
+        self,
+        card_msg: dict[str, Any],
+        *,
+        on_decide: Any | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("ApprovalCard")
+        self.approval_id = str(card_msg.get("approval_id", "") or "").strip()
+        self.tool_name = str(card_msg.get("tool_name", "") or "").strip()
+        raw_risk = str(card_msg.get("risk", "medium") or "medium").strip().lower()
+        self.risk = raw_risk if raw_risk in _APPROVAL_RISK_STYLES else "medium"
+        self._on_decide = on_decide
+        self.resolved = False
+        self.outcome: str | None = None
+        try:
+            raw_exp = float(card_msg.get("expires_in_s", 90.0))
+        except (TypeError, ValueError):
+            raw_exp = 90.0
+        self._remaining_s = max(0, int(round(raw_exp)))
+
+        risk_label, risk_fg, risk_bg, risk_border = _APPROVAL_RISK_STYLES[self.risk]
+        self._active_border = risk_border
+        self.setStyleSheet(
+            f"""
+            ApprovalCard {{
+                background-color: #25221E;
+                border: 1px solid {risk_border};
+                border-radius: 10px;
+            }}
+            """
+        )
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 10, 12, 10)
+        outer.setSpacing(8)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(8)
+
+        title_text = str(card_msg.get("title", "") or f"Approve {self.tool_name}").strip()
+        self.title_label = QLabel(title_text, self)
+        self.title_label.setStyleSheet("color: #F2ECE4; font-size: 13px; font-weight: 600;")
+        self.title_label.setWordWrap(True)
+        header.addWidget(self.title_label, 1)
+
+        self.risk_badge = QLabel(risk_label, self)
+        self.risk_badge.setStyleSheet(
+            f"background-color: {risk_bg}; color: {risk_fg}; border: 1px solid {risk_border}; "
+            "border-radius: 4px; padding: 1px 6px; font-size: 10px; font-weight: 700;"
+        )
+        header.addWidget(self.risk_badge)
+        outer.addLayout(header)
+
+        summary_text = str(card_msg.get("summary", "") or "").strip()
+        self.summary_label = QLabel(summary_text, self)
+        self.summary_label.setWordWrap(True)
+        self.summary_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.summary_label.setStyleSheet("color: #D9CBB9; font-size: 12px;")
+        if not summary_text:
+            self.summary_label.hide()
+        outer.addWidget(self.summary_label)
+
+        details_raw = card_msg.get("details")
+        if isinstance(details_raw, (list, tuple)) and details_raw:
+            grid_frame = QFrame(self)
+            grid_frame.setStyleSheet(
+                "background-color: #1A1816; border: 1px solid #322D28; border-radius: 6px;"
+            )
+            grid = QGridLayout(grid_frame)
+            grid.setContentsMargins(8, 6, 8, 6)
+            grid.setHorizontalSpacing(10)
+            grid.setVerticalSpacing(4)
+            grid.setColumnStretch(1, 1)
+            row_idx = 0
+            for item in details_raw:
+                if not isinstance(item, dict):
+                    continue
+                lbl_txt = str(item.get("label", "") or "").strip()
+                val_txt = str(item.get("value", "") or "").strip()
+                if not lbl_txt or not val_txt:
+                    continue
+                k_lbl = QLabel(f"{lbl_txt}:", grid_frame)
+                k_lbl.setStyleSheet("color: #A89E92; font-size: 11px; font-weight: 600;")
+                k_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+                v_lbl = QLabel(val_txt, grid_frame)
+                v_lbl.setWordWrap(True)
+                v_lbl.setTextFormat(Qt.TextFormat.PlainText)
+                v_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                if any(tok in lbl_txt.lower() for tok in ("path", "dir", "command", "arguments", "root")):
+                    v_lbl.setStyleSheet(
+                        'color: #EAE1D5; font-size: 11px; font-family: "Cascadia Mono", "Consolas", monospace;'
+                    )
+                else:
+                    v_lbl.setStyleSheet("color: #EAE1D5; font-size: 11px;")
+                grid.addWidget(k_lbl, row_idx, 0)
+                grid.addWidget(v_lbl, row_idx, 1)
+                row_idx += 1
+            if row_idx > 0:
+                outer.addWidget(grid_frame)
+
+        footer = QHBoxLayout()
+        footer.setContentsMargins(0, 2, 0, 0)
+        footer.setSpacing(8)
+
+        self.countdown_label = QLabel(
+            f"Expires in {self._remaining_s}s" if self._remaining_s > 0 else "Expired",
+            self,
+        )
+        self.countdown_label.setStyleSheet("color: #A89E92; font-size: 11px;")
+        footer.addWidget(self.countdown_label)
+
+        self.status_label = QLabel("", self)
+        self.status_label.setStyleSheet("color: #C2B7AA; font-size: 11px; font-weight: 600;")
+        footer.addWidget(self.status_label)
+        footer.addStretch(1)
+
+        self.deny_btn = QPushButton("Deny", self)
+        self.deny_btn.setObjectName("DangerButton")
+        self.deny_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.deny_btn.clicked.connect(lambda: self._submit_decision("deny"))
+        footer.addWidget(self.deny_btn)
+
+        self.approve_btn = QPushButton("Approve", self)
+        self.approve_btn.setObjectName("PrimaryButton")
+        self.approve_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.approve_btn.clicked.connect(lambda: self._submit_decision("approve"))
+        footer.addWidget(self.approve_btn)
+        outer.addLayout(footer)
+
+        self._countdown_timer = QTimer(self)
+        self._countdown_timer.setInterval(1000)
+        self._countdown_timer.timeout.connect(self._on_countdown_tick)
+        if self._remaining_s > 0:
+            self._countdown_timer.start()
+
+    def set_remaining_seconds(self, expires_in_s: float) -> None:
+        if self.resolved:
+            return
+        self._remaining_s = max(0, int(round(float(expires_in_s))))
+        if self._remaining_s > 0:
+            self.countdown_label.setText(f"Expires in {self._remaining_s}s")
+            if not self._countdown_timer.isActive():
+                self._countdown_timer.start()
+        else:
+            self._countdown_timer.stop()
+            self.countdown_label.setText("Expired")
+
+    def _on_countdown_tick(self) -> None:
+        if self.resolved:
+            self._countdown_timer.stop()
+            return
+        if self._remaining_s > 1:
+            self._remaining_s -= 1
+            self.countdown_label.setText(f"Expires in {self._remaining_s}s")
+        else:
+            self._remaining_s = 0
+            self._countdown_timer.stop()
+            self.countdown_label.setText("Expired")
+
+    def _submit_decision(self, decision: str) -> None:
+        if self.resolved:
+            return
+        self.approve_btn.setEnabled(False)
+        self.deny_btn.setEnabled(False)
+        self.status_label.setText("Sent...")
+        ok = True
+        if callable(self._on_decide):
+            res = self._on_decide(self.approval_id, decision)
+            if res is False:
+                ok = False
+        if not ok:
+            self.approve_btn.setEnabled(True)
+            self.deny_btn.setEnabled(True)
+            self.status_label.setText("Not connected")
+            return
+        self.decision_submitted.emit(self.approval_id, decision)
+
+    def mark_resolved(self, outcome: str) -> None:
+        clean_outcome = str(outcome or "resolved").strip().lower() or "resolved"
+        self.resolved = True
+        self.outcome = clean_outcome
+        self._countdown_timer.stop()
+        self.approve_btn.setEnabled(False)
+        self.deny_btn.setEnabled(False)
+        self.countdown_label.setText("")
+        self.status_label.setText(f"Resolved: {clean_outcome}")
+        self.setStyleSheet(
+            """
+            ApprovalCard {
+                background-color: #1E1C1A;
+                border: 1px solid #35302B;
+                border-radius: 10px;
+            }
+            """
+        )
+        self.title_label.setStyleSheet("color: #8E8377; font-size: 13px; font-weight: 600;")
+        self.summary_label.setStyleSheet("color: #8E8377; font-size: 12px;")
+        self.status_label.setStyleSheet("color: #8E8377; font-size: 11px; font-weight: 600;")
+
+
 class ChatInputEdit(QPlainTextEdit):
     """Multi-line chat composer: Enter sends, Shift+Enter inserts a newline."""
 
@@ -1066,6 +1304,8 @@ class DedicatedChatWindow(QMainWindow):
         self._message_cards: list[ChatMessageCard] = []
         self._card_rows: list[QWidget] = []
         self._rendered_keys: set[tuple[Any, ...]] = set()
+        self._approval_cards: dict[str, ApprovalCard] = {}
+        self._active_project_run_id: int | None = None
 
         self.setWindowTitle(CHAT_WINDOW_TITLE)
         ico_path = ASSETS_DIR / "desktop_friend.ico"
@@ -1192,6 +1432,23 @@ class DedicatedChatWindow(QMainWindow):
         hlayout.addLayout(btn_col)
         root.addWidget(self._header)
 
+        # Compact project progress bar (shown only while a background project run is active)
+        self._project_bar = QFrame(central)
+        self._project_bar.setObjectName("ProjectProgressBar")
+        pbar_layout = QHBoxLayout(self._project_bar)
+        pbar_layout.setContentsMargins(12, 5, 12, 5)
+        pbar_layout.setSpacing(8)
+        self._project_progress_label = QLabel("", self._project_bar)
+        self._project_progress_label.setObjectName("ProjectProgressLabel")
+        pbar_layout.addWidget(self._project_progress_label, 1)
+        self._project_cancel_btn = QPushButton("Cancel Run", self._project_bar)
+        self._project_cancel_btn.setObjectName("DangerButton")
+        self._project_cancel_btn.setToolTip("Cancel the active background project run (does not cancel chat)")
+        self._project_cancel_btn.clicked.connect(self._on_project_cancel_clicked)
+        pbar_layout.addWidget(self._project_cancel_btn)
+        self._project_bar.hide()
+        root.addWidget(self._project_bar)
+
         # Scrollable transcript
         self._scroll = QScrollArea(central)
         self._scroll.setObjectName("ChatScroll")
@@ -1302,6 +1559,12 @@ class DedicatedChatWindow(QMainWindow):
         worker.chat_history_received.connect(self._on_chat_history_msg)
         worker.chat_status_received.connect(self._on_chat_status_msg)
         worker.chat_cleared_received.connect(self._on_chat_cleared_msg)
+        if hasattr(worker, "approval_request_received"):
+            worker.approval_request_received.connect(self._on_approval_request_msg)
+        if hasattr(worker, "approval_resolved_received"):
+            worker.approval_resolved_received.connect(self._on_approval_resolved_msg)
+        if hasattr(worker, "project_progress_received"):
+            worker.project_progress_received.connect(self._on_project_progress_msg)
         worker.shutdown_received.connect(self._on_shutdown_msg)
 
     def _is_grounded(self) -> bool:
@@ -1444,6 +1707,9 @@ class DedicatedChatWindow(QMainWindow):
             sb.setValue(sb.maximum())
 
     def _clear_cards_only(self) -> None:
+        for card in self._approval_cards.values():
+            card._countdown_timer.stop()
+        self._approval_cards.clear()
         for row_widget in self._card_rows:
             self._transcript_layout.removeWidget(row_widget)
             row_widget.deleteLater()
@@ -1494,6 +1760,61 @@ class DedicatedChatWindow(QMainWindow):
         self._transcript_layout.insertWidget(insert_idx, row_widget)
         self._scroll_to_bottom()
         return card
+
+    def append_approval_card(self, msg: dict[str, Any]) -> ApprovalCard | None:
+        approval_id = str(msg.get("approval_id", "") or "").strip()
+        if not approval_id:
+            return None
+        existing = self._approval_cards.get(approval_id)
+        if existing is not None:
+            if not existing.resolved:
+                try:
+                    existing.set_remaining_seconds(float(msg.get("expires_in_s", 90.0)))
+                except (TypeError, ValueError):
+                    pass
+            return existing
+
+        self._empty_label.setVisible(False)
+        row_widget = QWidget(self._transcript_widget)
+        row_widget.setStyleSheet("background: transparent;")
+        row_layout = QHBoxLayout(row_widget)
+        row_layout.setContentsMargins(0, 0, 24, 0)
+        row_layout.setSpacing(0)
+
+        card = ApprovalCard(
+            msg,
+            on_decide=self._send_approval_decision,
+            parent=row_widget,
+        )
+        row_layout.addWidget(card)
+        self._card_rows.append(row_widget)
+        self._approval_cards[approval_id] = card
+        insert_idx = max(1, self._transcript_layout.count() - 2)
+        self._transcript_layout.insertWidget(insert_idx, row_widget)
+        self._scroll_to_bottom()
+        return card
+
+    def _send_approval_decision(self, approval_id: str, decision: str) -> bool:
+        if self._ws_worker is None:
+            return False
+        return bool(
+            self._ws_worker.send(
+                msg_approval_response(approval_id=approval_id, decision=decision)
+            )
+        )
+
+    def _clear_project_progress(self) -> None:
+        self._active_project_run_id = None
+        self._project_progress_label.setText("")
+        self._project_cancel_btn.setEnabled(True)
+        self._project_bar.hide()
+
+    def _on_project_cancel_clicked(self) -> None:
+        rid = self._active_project_run_id
+        if rid is None or rid <= 0 or self._ws_worker is None:
+            return
+        if self._ws_worker.send(msg_project_cancel(run_id=rid)):
+            self._project_cancel_btn.setEnabled(False)
 
     def set_thinking_status(self, status: str, detail: str = "") -> None:
         norm = str(status or "idle").strip().lower()
@@ -1601,6 +1922,7 @@ class DedicatedChatWindow(QMainWindow):
     def _on_ws_disconnected(self) -> None:
         self._connected = False
         self.set_thinking_status("idle", "")
+        self._clear_project_progress()
         self._update_status_label()
 
     def _apply_inner_state_payload(self, state_payload: dict[str, Any]) -> None:
@@ -1737,11 +2059,44 @@ class DedicatedChatWindow(QMainWindow):
         self._clear_cards_only()
         self.set_thinking_status("idle", "")
 
+    def _on_approval_request_msg(self, msg: dict[str, Any]) -> None:
+        self.append_approval_card(msg)
+
+    def _on_approval_resolved_msg(self, msg: dict[str, Any]) -> None:
+        approval_id = str(msg.get("approval_id", "") or "").strip()
+        outcome = str(msg.get("outcome", "") or "").strip().lower()
+        card = self._approval_cards.get(approval_id)
+        if card is not None:
+            card.mark_resolved(outcome)
+
+    def _on_project_progress_msg(self, msg: dict[str, Any]) -> None:
+        status = str(msg.get("status", "running") or "running").strip().lower()
+        raw_rid = msg.get("run_id")
+        if isinstance(raw_rid, bool) or raw_rid is None:
+            return
+        try:
+            run_id = int(raw_rid)
+        except (TypeError, ValueError):
+            return
+        if status == "finished":
+            if self._active_project_run_id is None or self._active_project_run_id == run_id:
+                self._clear_project_progress()
+            return
+        slug = str(msg.get("slug", "") or "").strip()
+        summary = str(msg.get("summary", "") or "").strip()
+        self._active_project_run_id = run_id
+        prefix = f"Project #{run_id} ({slug})" if slug else f"Project #{run_id}"
+        self._project_progress_label.setText(f"{prefix}: {summary}" if summary else f"{prefix}: Running...")
+        self._project_cancel_btn.setEnabled(True)
+        self._project_bar.show()
+
     def _on_shutdown_msg(self) -> None:
         self.close()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._thinking_timer.stop()
+        for card in self._approval_cards.values():
+            card._countdown_timer.stop()
         if self._ws_worker is not None and hasattr(self._ws_worker, "stop"):
             self._ws_worker.stop(timeout=1.0)
         super().closeEvent(event)

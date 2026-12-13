@@ -55,6 +55,7 @@ class PluginContext:
     worker: Any = None
     rsi_orchestrator: Any = None
     rsi_deployer: Any = None
+    project_orchestrator: Any = None
     loaded_plugins: dict[str, Any] = field(default_factory=dict)
     load_errors: list[str] = field(default_factory=list)
 
@@ -162,6 +163,7 @@ class PluginLoader:
         worker: Any = None,
         rsi_orchestrator: Any = None,
         rsi_deployer: Any = None,
+        project_orchestrator: Any = None,
     ) -> None:
         self.bus = bus
         self.config_path = Path(config_path)
@@ -178,6 +180,7 @@ class PluginLoader:
         self.worker = worker
         self.rsi_orchestrator = rsi_orchestrator
         self.rsi_deployer = rsi_deployer
+        self.project_orchestrator = project_orchestrator
         self.global_config: dict[str, Any] = self._load_config()
         self.loaded_plugins: dict[str, _LoadedPlugin] = {}
         self.start_order: list[str] = []
@@ -269,6 +272,7 @@ class PluginLoader:
             worker=self.worker,
             rsi_orchestrator=self.rsi_orchestrator,
             rsi_deployer=self.rsi_deployer,
+            project_orchestrator=self.project_orchestrator,
             loaded_plugins=self.loaded_plugins,
             load_errors=self.load_errors,
         )

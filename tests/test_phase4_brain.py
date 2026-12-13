@@ -411,7 +411,7 @@ def test_parse_brain_response_formats_and_snark_lock_clamp() -> None:
         '{"mood": "hype", "delay_seconds": 9.9, "bubble": "Shipped.", "follow_up_mode": "checkin", "memory_candidate": {"category": "habits", "content": "Ships late", "importance": 99}}'
     )
     assert d1["mood"] == "hype"
-    assert d1["delay_seconds"] == 2.5
+    assert d1["delay_seconds"] == 3.8
     assert d1["follow_up_mode"] == "checkin"
     assert d1["memory_candidate"] == {"category": "habits", "content": "Ships late", "importance": 10}
 

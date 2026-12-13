@@ -9,10 +9,12 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final
 
-from core.brain import BrainContext
+from core.affect import AppraisalVector, compute_ostracism, normalize_presence
+from core.brain import AffectInferenceModulation, BrainContext
 from core.bus import Event, EventBus, Priority
 from core.dialogue import GROUNDED_SAFE_CATEGORIES, DialogueEngine
 from core.memory import fetch_unprompted_self_log
+from core.somatic import SomaticTransducer
 from core.state import CompanionState
 from plugins.senses._win32 import get_idle_seconds
 from ui.protocol import is_valid_pose
@@ -200,13 +202,16 @@ class InterruptionGate:
         self._glance_baseline_pose: str | None = None
 
         self._last_bubble_ts: float | None = None
+        self._last_proactive_bid_ts: float | None = None
         self._bubble_may_be_active: bool = False
         self._autonomous_tasks: set[asyncio.Task[Any]] = set()
+        self._somatic_transducer: SomaticTransducer = SomaticTransducer()
 
         self.stats: dict[str, int] = {
             "emitted_bubbles": 0,
             "emitted_visual": 0,
             "emitted_silent_glance": 0,
+            "emitted_as_if_withdrawal": 0,
             "emitted_autonomous_llm": 0,
             "autonomous_local_fallbacks": 0,
             "autonomous_budget_exhausted": 0,
@@ -260,6 +265,12 @@ class InterruptionGate:
                 self._on_snark_lock_set,
                 priority=Priority.HIGH,
                 name="gate.snark_lock_set",
+            ),
+            self.bus.subscribe(
+                "user.quick_reply",
+                self._on_user_quick_reply,
+                priority=Priority.NORMAL,
+                name="gate.user_quick_reply",
             ),
         ]
 
@@ -321,6 +332,8 @@ class InterruptionGate:
             if self.state.cooldown_until > 0.0 and now >= self.state.cooldown_until:
                 self.state.cooldown_until = 0.0
                 self.state.reset_strikes()
+                self._last_proactive_bid_ts = None
+                self.state.set_fact("affect.last_proactive_unanswered", False)
             if self.state.is_in_cooldown(now) and not intent.visual_only:
                 self.stats["dropped_cooldown"] += 1
                 remaining_s = max(0.0, self.state.cooldown_until - now)
@@ -399,6 +412,8 @@ class InterruptionGate:
             if self.state.cooldown_until > 0.0 and now >= self.state.cooldown_until:
                 self.state.cooldown_until = 0.0
                 self.state.reset_strikes()
+                self._last_proactive_bid_ts = None
+                self.state.set_fact("affect.last_proactive_unanswered", False)
             if self.state.is_in_cooldown(now) and not intent.visual_only:
                 self.stats["dropped_cooldown"] += 1
                 remaining_s = max(0.0, self.state.cooldown_until - now)
@@ -520,6 +535,111 @@ class InterruptionGate:
             )
         )
 
+    def _on_user_quick_reply(self, event: Event) -> None:
+        prov = str(event.payload.get("provenance", "") or "").strip().lower()
+        src = str(event.source or "").strip().lower()
+        if prov == "external_untrusted" or src in ("browser_bridge", "external_webhook", "external"):
+            return
+        # Clear Gate's own unanswered proactive timer immediately; BrainChatRule consumes and
+        # clears state fact `affect.last_proactive_unanswered` once the user reply turn completes.
+        self._last_proactive_bid_ts = None
+
+    def effective_silence_floor_s(self) -> float:
+        """Affect-modulated proactive silence floor clamped to [110s, 900s] at default 180s (§5.3)."""
+        base = float(self.silence_floor_s)
+        if base <= 0.0:
+            return 0.0
+        eng = getattr(self.state, "affect_engine", None)
+        if eng is None:
+            return base
+        c_val = float(eng.n[3])
+        d_val = float(eng.n[1])
+        l_e = float(eng.tanks[0])
+        gamma = float(eng.policy_gamma)
+        mult = (
+            1.0
+            + 1.4 * c_val
+            + 1.2 * max(0.0, 0.8 - gamma)
+            + 0.9 * (1.0 - l_e)
+            - 0.45 * (d_val - 0.50)
+        )
+        lo = min(110.0, base)
+        hi = max(900.0, base)
+        return max(lo, min(hi, base * mult))
+
+    def _should_withdraw_as_if_body(self, intent: ReactionIntent, now: float) -> bool:
+        """Damasio pre-speech 'As-If Body Loop' withdrawal into silent glance (§5.3)."""
+        if intent.user_triggered or intent.visual_only or intent.is_distraction_nudge:
+            return False
+        if intent.priority <= Priority.HIGH:
+            return False
+        if intent.text and not intent.allow_silent_glance:
+            return False
+        unanswered_s = (
+            max(0.0, float(now) - float(self._last_proactive_bid_ts))
+            if self._last_proactive_bid_ts is not None
+            else 0.0
+        )
+        try:
+            idle_s = float(self._idle_provider())
+        except Exception:
+            idle_s = 0.0
+        z_pres = normalize_presence(idle_s)
+        z_ign = compute_ostracism(
+            unanswered_s=unanswered_s,
+            z_pres=z_pres,
+            ignored_strikes=int(getattr(self.state, "ignored_strikes", 0) or 0),
+        )
+        eng = getattr(self.state, "affect_engine", None)
+        low_gamma = bool(eng is not None and float(eng.policy_gamma) < 0.60)
+        return bool(z_ign > 0.35 or low_gamma)
+
+    def _emit_silent_glance(
+        self,
+        intent: ReactionIntent,
+        *,
+        snark_locked: bool,
+        now: float,
+        reason_prefix: str = "silent_glance",
+        as_if_withdrawal: bool = False,
+    ) -> None:
+        baseline = (
+            self._glance_baseline_pose
+            if self._glance_baseline_pose
+            else (self.state.mood or "chill")
+        )
+        self._cancel_glance_timer()
+        glance_pose = intent.glance_pose or (
+            "side_eye" if intent.pose in (None, "", "chill") else intent.pose
+        )
+        if snark_locked and glance_pose in ("side_eye", "exasperated"):
+            glance_pose = "grounded"
+        if not is_valid_pose(glance_pose):
+            glance_pose = "side_eye"
+        self.state.set_mood(glance_pose)
+        self.dialogue.mark_rule_emitted(intent.rule_id, now=now)
+        self.stats["emitted_visual"] += 1
+        self.stats["emitted_silent_glance"] += 1
+        if as_if_withdrawal:
+            self.stats["emitted_as_if_withdrawal"] += 1
+        self.bus.emit_nowait(
+            Event(
+                topic="avatar.pose.set",
+                payload={"pose": glance_pose, "reason": f"{reason_prefix}:{intent.rule_id}"},
+                source="gate",
+                priority=Priority.LOW,
+            )
+        )
+        hold_s = (
+            self.silent_glance_min_s
+            if self.silent_glance_max_s <= self.silent_glance_min_s
+            else self._rng.uniform(self.silent_glance_min_s, self.silent_glance_max_s)
+        )
+        self._glance_pose_active = glance_pose
+        self._glance_baseline_pose = baseline if is_valid_pose(baseline) else "chill"
+        loop = self._ensure_loop()
+        self._glance_revert_timer = loop.call_later(hold_s, self._on_glance_revert)
+
     def _should_take_silent_glance(self, intent: ReactionIntent) -> bool:
         if self.silent_glance_chance <= 0.0:
             return False
@@ -555,49 +675,17 @@ class InterruptionGate:
             return
 
         if self._should_take_silent_glance(intent):
-            baseline = (
-                self._glance_baseline_pose
-                if self._glance_baseline_pose
-                else (self.state.mood or "chill")
-            )
-            self._cancel_glance_timer()
-            glance_pose = intent.glance_pose or (
-                "side_eye" if intent.pose in (None, "", "chill") else intent.pose
-            )
-            if snark_locked and glance_pose in ("side_eye", "exasperated"):
-                glance_pose = "grounded"
-            if not is_valid_pose(glance_pose):
-                glance_pose = "side_eye"
-            self.state.set_mood(glance_pose)
-            self.dialogue.mark_rule_emitted(intent.rule_id, now=now)
-            self.stats["emitted_visual"] += 1
-            self.stats["emitted_silent_glance"] += 1
-            self.bus.emit_nowait(
-                Event(
-                    topic="avatar.pose.set",
-                    payload={"pose": glance_pose, "reason": f"silent_glance:{intent.rule_id}"},
-                    source="gate",
-                    priority=Priority.LOW,
-                )
-            )
-            hold_s = (
-                self.silent_glance_min_s
-                if self.silent_glance_max_s <= self.silent_glance_min_s
-                else self._rng.uniform(self.silent_glance_min_s, self.silent_glance_max_s)
-            )
-            self._glance_pose_active = glance_pose
-            self._glance_baseline_pose = baseline if is_valid_pose(baseline) else "chill"
-            loop = self._ensure_loop()
-            self._glance_revert_timer = loop.call_later(hold_s, self._on_glance_revert)
+            self._emit_silent_glance(intent, snark_locked=snark_locked, now=now)
             return
 
-        # Enforce global silence floor on routine proactive bubbles.
+        # Enforce dynamic affect-modulated silence floor on routine proactive bubbles (§5.3).
+        eff_silence_floor = self.effective_silence_floor_s()
         if (
             not intent.user_triggered
             and not intent.allow_bypass_silence
             and intent.priority > Priority.HIGH
             and self._last_bubble_ts is not None
-            and (now - self._last_bubble_ts) < self.silence_floor_s
+            and (now - self._last_bubble_ts) < eff_silence_floor
         ):
             self.stats["suppressed_silence"] += 1
             logger.info(
@@ -605,7 +693,18 @@ class InterruptionGate:
                 intent.rule_id,
                 intent.category,
                 now - self._last_bubble_ts,
-                self.silence_floor_s,
+                eff_silence_floor,
+            )
+            return
+
+        # Damasio "As-If Body Loop": withdraw optional proactive speech into silent glance under ostracism/low precision.
+        if self._should_withdraw_as_if_body(intent, now):
+            self._emit_silent_glance(
+                intent,
+                snark_locked=snark_locked,
+                now=now,
+                reason_prefix="as_if_withdrawal",
+                as_if_withdrawal=True,
             )
             return
 
@@ -632,6 +731,19 @@ class InterruptionGate:
                 mood = "exasperated"
             else:
                 self.state.ignored_strikes = next_strike
+            eng_strike = getattr(self.state, "affect_engine", None)
+            if eng_strike is not None:
+                z_ign_strike = compute_ostracism(
+                    unanswered_s=0.0,
+                    z_pres=1.0,
+                    ignored_strikes=self.state.ignored_strikes,
+                )
+                eng_strike.apply_appraisal_impulse(
+                    AppraisalVector(a_ign=z_ign_strike),
+                    ac_m=0.0,
+                    provenance="system_observed",
+                    session_tainted=False,
+                )
 
         if snark_locked and not intent.preserve_text_when_grounded:
             explicit_text = None
@@ -670,6 +782,9 @@ class InterruptionGate:
                 return
 
             prob = float(getattr(self.brain.config, "autonomous_quip_probability", 0.5))
+            eng_quip = getattr(self.state, "affect_engine", None)
+            if prob > 0.0 and eng_quip is not None and eng_quip.affective_deviation_norm() > 0.40:
+                prob = max(prob, 0.85)
             if prob <= 0.0 or (prob < 1.0 and self._rng.random() >= prob):
                 self.stats["autonomous_roll_local"] += 1
                 self._emit_local_bubble(
@@ -791,6 +906,10 @@ class InterruptionGate:
             if not intent.user_triggered:
                 self._last_bubble_ts = now
             self.dialogue.mark_rule_emitted(intent.rule_id, now=now)
+        if not intent.user_triggered:
+            self._last_proactive_bid_ts = now
+            self.state.set_fact("affect.last_proactive_bid_wall", self.state._wall_clock())
+            self.state.set_fact("affect.last_proactive_unanswered", True)
         self._bubble_may_be_active = True
         self.state.set_mood(eff_pose)
         self.stats["emitted_bubbles"] += 1
@@ -941,6 +1060,16 @@ class InterruptionGate:
                 or self.state.mood == "sleepy"
                 or category == "late_night"
             )
+            somatic_state = ""
+            affect_mod: AffectInferenceModulation | None = None
+            aff_eng = getattr(self.state, "affect_engine", None)
+            if aff_eng is not None:
+                try:
+                    snap = aff_eng.snapshot()
+                    somatic_state = self._somatic_transducer.transduce(snap, strict=True)
+                    affect_mod = AffectInferenceModulation.from_snapshot(snap)
+                except Exception:
+                    logger.debug("Failed building autonomous quip somatic context", exc_info=True)
             brain_ctx = BrainContext(
                 active_window_process=cur_win.process if cur_win is not None else "",
                 active_window_title=cur_win.title if cur_win is not None else "",
@@ -959,6 +1088,8 @@ class InterruptionGate:
                 unprompted_self_log=unprompted_self_log,
                 lookup_allowed=False,
                 work_signal=self.state.format_work_signal(now=self._clock()),
+                somatic_state=somatic_state,
+                affect_modulation=affect_mod,
             )
             safe_details = json.dumps(context, ensure_ascii=True, default=str)
             tags_str = ", ".join(sorted(tags)) if tags else "none"
@@ -1013,6 +1144,10 @@ class InterruptionGate:
             self._cancel_glance_timer()
             duration_ms = intent.duration_ms if intent.duration_ms is not None else self.default_bubble_duration_ms
             self._bubble_may_be_active = True
+            if not intent.user_triggered:
+                self._last_proactive_bid_ts = self._clock()
+                self.state.set_fact("affect.last_proactive_bid_wall", self.state._wall_clock())
+                self.state.set_fact("affect.last_proactive_unanswered", True)
             self.state.set_mood(eff_pose)
             self.stats["emitted_autonomous_llm"] += 1
             self.stats["emitted_bubbles"] += 1

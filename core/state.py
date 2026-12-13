@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Final, Literal
 
+from core.affect import KiriAffectEngine
 from core.bus import Event, EventBus, Priority
 from ui.protocol import is_valid_pose, is_valid_prop, normalize_props
 
@@ -615,6 +616,9 @@ class CompanionState:
             clock=sv_eval_clock,
             cooldown_clock=clock,
         )
+        self.affect_engine: KiriAffectEngine = KiriAffectEngine(
+            last_wall_ts=float(sv_eval_clock()),
+        )
         self.active_contract: FocusContract | None = None
         self.contract_started_epoch: float | None = None
         self._runtime_rehydrated: bool = False
@@ -995,6 +999,34 @@ class CompanionState:
             "contract_resumed": contract_resumed,
             "contract_expired": contract_expired,
         }
+
+    def sync_to_state_vector(self) -> dict[str, float]:
+        """Project multi-timescale affect_engine onto legacy 5-axis KiriStateVector."""
+        return self.affect_engine.sync_to_state_vector(
+            self.state_vector,
+            active_contract=(self.active_contract is not None),
+        )
+
+    def rehydrate_affect_state(
+        self,
+        row: Mapping[str, Any] | None,
+        *,
+        now_wall: float | None = None,
+        local_dt: datetime | None = None,
+    ) -> KiriAffectEngine:
+        """Rehydrate affect_engine from SQLite v4 affect_state, advance lazily across gap, and sync."""
+        now_f = float(self._wall_clock() if now_wall is None else now_wall)
+        if isinstance(row, Mapping):
+            self.affect_engine = KiriAffectEngine.from_db_dict(row)
+        dt_gap = max(0.0, now_f - float(self.affect_engine.last_wall_ts))
+        if dt_gap > 0.0:
+            self.affect_engine.advance_to(
+                now_f,
+                local_dt=local_dt if local_dt is not None else datetime.fromtimestamp(now_f),
+                idle_s_at_end=dt_gap,
+            )
+        self.sync_to_state_vector()
+        return self.affect_engine
 
     def active_work_override(self, now: float | None = None) -> str | None:
         """Return active non-expired user work-state override, clearing expired ones."""

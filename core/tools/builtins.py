@@ -12,8 +12,12 @@ import core.vision as _vision_mod
 from core.bus import Event, Priority
 from core.memory import format_activity_micro_entry
 from core.offpeak import is_deepseek_offpeak, next_offpeak_utc
+from core.projects.config import ProjectsConfig
 from core.rsi.config import RSIConfig, _parse_cap_int
+from core.self_model import build_capabilities_catalog
+from core.tools.dev_runner import load_dev_presets
 from core.tools.mcp_client import MCP_AVAILABLE, parse_mcp_servers
+from core.tools.pc_awareness import PCJail
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 from core.tools.workspace import WorkspaceManager
 
@@ -29,9 +33,12 @@ _VALID_MEMORY_CATEGORIES: tuple[str, ...] = (
 _VALID_CLEAR_CATEGORIES: tuple[str, ...] = (*_VALID_MEMORY_CATEGORIES, "all")
 _VALID_SELF_INSPECT_SECTIONS: tuple[str, ...] = (
     "all",
+    "capabilities",
     "state",
     "tools",
     "workspaces",
+    "pc_awareness",
+    "projects",
     "mcp",
     "worker",
     "budgets",
@@ -39,6 +46,7 @@ _VALID_SELF_INSPECT_SECTIONS: tuple[str, ...] = (
     "rsi",
 )
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_DOTENV_RE = re.compile(r"\.env\b", flags=re.IGNORECASE)
 
 
 def _clean_text(value: Any, *, max_len: int = 200) -> str:
@@ -532,19 +540,44 @@ def _resolve_worker_utc_now(ctx: ToolContext) -> datetime:
     return raw.astimezone(timezone.utc)
 
 
-def _inspect_tools_section(registry: ToolRegistry | None) -> dict[str, Any]:
+def _inspect_tools_section(
+    registry: ToolRegistry | None,
+    global_config: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     if registry is None:
         return {
             "total": 0,
             "READ_ONLY": {"count": 0, "names": []},
             "SAFE_WRITE": {"count": 0, "names": []},
             "APPROVAL_REQUIRED": {"count": 0, "names": []},
+            "by_source": {},
+            "dev_check_presets": [],
             "dynamic_tier_notes": {},
         }
     specs = registry.list_specs(include_blocked=False)
     ro_names = sorted(sp.name for sp in specs if sp.tier == ToolTier.READ_ONLY)
     sw_names = sorted(sp.name for sp in specs if sp.tier == ToolTier.SAFE_WRITE)
     app_names = sorted(sp.name for sp in specs if sp.tier == ToolTier.APPROVAL_REQUIRED)
+    by_source_raw: dict[str, list[str]] = {}
+    for sp in specs:
+        src = str(sp.source or "builtin").strip() or "builtin"
+        by_source_raw.setdefault(src, []).append(sp.name)
+    by_source = {src: sorted(names) for src, names in sorted(by_source_raw.items())}
+
+    dev_check_presets: list[dict[str, Any]] = []
+    if registry.get("dev_run_check") is not None:
+        presets = load_dev_presets(global_config)
+        for p_name in sorted(presets.keys()):
+            preset = presets[p_name]
+            dev_check_presets.append(
+                {
+                    "name": preset.name,
+                    "read_only": bool(preset.read_only_check),
+                    "auto_approve": bool(preset.auto_approve),
+                    "supports_target": bool(preset.supports_target),
+                }
+            )
+
     dynamic_notes: dict[str, str] = {}
     for sp in specs:
         if sp.tier_resolver is not None:
@@ -552,6 +585,15 @@ def _inspect_tools_section(registry: ToolRegistry | None) -> dict[str, Any]:
                 dynamic_notes[sp.name] = (
                     "READ_ONLY for auto_approve+read_only_check presets; "
                     "APPROVAL_REQUIRED otherwise."
+                )
+            elif sp.name == "project_run_task":
+                dynamic_notes[sp.name] = (
+                    "READ_ONLY for mode='plan'; APPROVAL_REQUIRED for 'accept-edits', 'auto', or default mode."
+                )
+            elif sp.name == "project_continue_task":
+                dynamic_notes[sp.name] = (
+                    "READ_ONLY when mode='plan' is explicitly requested; "
+                    "APPROVAL_REQUIRED otherwise (including inherited mode)."
                 )
             else:
                 dynamic_notes[sp.name] = f"Dynamic tier resolver (default={sp.tier.value})."
@@ -565,6 +607,8 @@ def _inspect_tools_section(registry: ToolRegistry | None) -> dict[str, Any]:
         "READ_ONLY": {"count": len(ro_names), "names": ro_names},
         "SAFE_WRITE": {"count": len(sw_names), "names": sw_names},
         "APPROVAL_REQUIRED": {"count": len(app_names), "names": app_names},
+        "by_source": by_source,
+        "dev_check_presets": dev_check_presets,
         "dynamic_tier_notes": dynamic_notes,
     }
 
@@ -646,8 +690,16 @@ def _inspect_mcp_section(ctx: ToolContext, registry: ToolRegistry | None) -> dic
 def _inspect_plugins_section(ctx: ToolContext) -> dict[str, Any]:
     raw_plugins = getattr(ctx, "loaded_plugins", None)
     keys: list[str] = []
+    descriptions: dict[str, str] = {}
     if isinstance(raw_plugins, Mapping):
         keys = sorted(str(k).strip() for k in raw_plugins.keys() if str(k).strip())
+        for k in keys:
+            entry = raw_plugins.get(k)
+            spec = getattr(entry, "spec", None)
+            raw_desc = getattr(spec, "description", "") if spec is not None else ""
+            clean_desc = _DOTENV_RE.sub("secret files", _clean_text(raw_desc, max_len=160))
+            if clean_desc:
+                descriptions[k] = clean_desc
     elif raw_plugins is not None:
         try:
             keys = sorted(str(k).strip() for k in raw_plugins if str(k).strip())
@@ -666,8 +718,166 @@ def _inspect_plugins_section(ctx: ToolContext) -> dict[str, Any]:
         "rules": rules,
         "reactions": reactions,
         "other": other,
+        "descriptions": descriptions,
         "load_error_count": len(clean_errors),
         "load_errors": clean_errors,
+    }
+
+
+def _inspect_pc_awareness_section(
+    ctx: ToolContext,
+    registry: ToolRegistry | None,
+) -> dict[str, Any]:
+    jail = PCJail.from_global_config(ctx.global_config)
+    app_usage_reg = True if registry is None else (registry.get("pc_usage_summary") is not None)
+    fs_reg = True if registry is None else (registry.get("pc_list_dir") is not None)
+    installed = bool(app_usage_reg or fs_reg)
+    raw_plugins = getattr(ctx, "loaded_plugins", None)
+    tracker_loaded: bool | None = None
+    if isinstance(raw_plugins, Mapping):
+        tracker_loaded = "rule.app_usage_tracker" in raw_plugins
+    elif raw_plugins is not None:
+        try:
+            tracker_loaded = "rule.app_usage_tracker" in set(str(k) for k in raw_plugins)
+        except TypeError:
+            tracker_loaded = None
+
+    configured_roots = list(jail.configured_aliases)
+    rejected_roots = sorted(jail._rejected.keys())
+    pc_roots_configured = bool(configured_roots)
+    if not installed:
+        status = "disabled"
+        setup_note = "PC awareness tools are not registered."
+    elif pc_roots_configured:
+        status = "ready"
+        setup_note = "pc_usage_summary and read-only pc_* folder browsing are ready."
+    else:
+        status = "usage_only_pc_roots_unconfigured"
+        setup_note = (
+            "pc_usage_summary is ready; pc_* folder browsing is installed but requires "
+            "[agent.pc_roots] aliases in plugins.toml."
+        )
+    return {
+        "installed": installed,
+        "app_usage_tool_registered": app_usage_reg,
+        "app_usage_tracker_loaded": tracker_loaded,
+        "filesystem_tools_registered": fs_reg,
+        "pc_roots_configured": pc_roots_configured,
+        "configured_pc_roots": configured_roots,
+        "rejected_pc_roots": rejected_roots,
+        "status": status,
+        "setup_note": setup_note,
+    }
+
+
+async def _inspect_projects_section(
+    ctx: ToolContext,
+    registry: ToolRegistry | None,
+    now_utc: datetime,
+) -> dict[str, Any]:
+    orch = getattr(ctx, "project_orchestrator", None)
+    orch_cfg = getattr(orch, "config", None) if orch is not None else None
+    proj_cfg = (
+        orch_cfg
+        if isinstance(orch_cfg, ProjectsConfig)
+        else ProjectsConfig.from_global_config(ctx.global_config if isinstance(ctx.global_config, Mapping) else None)
+    )
+    installed = True if registry is None else (registry.get("project_list_roots") is not None)
+    enabled = bool(proj_cfg.enabled)
+    configured_roots = sorted(proj_cfg.roots.keys())
+    rejected_roots = sorted(proj_cfg.rejected_roots.keys())
+    configured = bool(configured_roots)
+
+    if not (installed and enabled):
+        status = "disabled"
+        setup_note = "Projects (agy) is disabled in plugins.toml or project tools are not registered."
+    elif configured:
+        status = "ready"
+        setup_note = (
+            "Projects (agy) is ready; use project_list_roots for live CLI preflight, "
+            "project_create (approval required) to create/adopt folders, and project_run_task for async runs."
+        )
+    else:
+        status = "installed_unconfigured"
+        setup_note = (
+            "project_* tools, Approval Cards, and live progress/Cancel UI are installed, "
+            "but [projects.roots] has no parent folders configured in plugins.toml."
+        )
+
+    is_busy = bool(orch.is_busy()) if orch is not None and callable(getattr(orch, "is_busy", None)) else False
+    active_run_ids = (
+        list(orch.active_run_ids())
+        if orch is not None and callable(getattr(orch, "active_run_ids", None))
+        else []
+    )
+
+    registered_projects: list[dict[str, Any]] = []
+    used_today = 0
+    recent_runs: list[dict[str, Any]] = []
+    if ctx.memory is not None:
+        if hasattr(ctx.memory, "list_projects"):
+            proj_rows = await asyncio.to_thread(ctx.memory.list_projects, limit=25)
+            for p in proj_rows:
+                pid = int(p["id"])
+                registered_projects.append(
+                    {
+                        "id": pid,
+                        "workspace_alias": f"project_{pid}",
+                        "root_alias": str(p.get("root_alias", "")),
+                        "slug": _clean_text(p.get("slug", ""), max_len=64),
+                        "active_run_id": p.get("active_run_id"),
+                    }
+                )
+        if hasattr(ctx.memory, "count_project_runs_since"):
+            day_start_utc = now_utc.astimezone(timezone.utc).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+            used_today = int(
+                await asyncio.to_thread(ctx.memory.count_project_runs_since, day_start_utc)
+            )
+        if hasattr(ctx.memory, "list_project_runs"):
+            run_rows = await asyncio.to_thread(ctx.memory.list_project_runs, limit=5)
+            for r in run_rows:
+                recent_runs.append(
+                    {
+                        "id": int(r["id"]),
+                        "project_id": int(r["project_id"]),
+                        "mode": str(r.get("mode", "")),
+                        "status": str(r.get("status", "")),
+                        "summary": _DOTENV_RE.sub(
+                            "secret files",
+                            _clean_text(r.get("summary") or "", max_len=120),
+                        ),
+                    }
+                )
+
+    max_per_day = int(proj_cfg.max_project_runs_per_day)
+    return {
+        "installed": installed,
+        "enabled": enabled,
+        "configured": configured,
+        "status": status,
+        "transport": str(proj_cfg.transport),
+        "configured_roots": configured_roots,
+        "rejected_roots": rejected_roots,
+        "default_root": str(proj_cfg.default_root or ""),
+        "default_mode": str(proj_cfg.default_mode),
+        "allow_auto_mode": bool(proj_cfg.allow_auto_mode),
+        "exclusive_with_rsi": bool(proj_cfg.exclusive_with_rsi),
+        "max_concurrent_runs": int(proj_cfg.max_concurrent_runs),
+        "max_project_runs_per_day": max_per_day,
+        "unlimited": bool(max_per_day < 0),
+        "policy": {
+            "allow_test_commands": bool(proj_cfg.policy.allow_test_commands),
+            "allow_web_read": bool(proj_cfg.policy.allow_web_read),
+        },
+        "orchestrator_available": orch is not None,
+        "is_busy": is_busy,
+        "active_run_ids": active_run_ids,
+        "registered_projects": registered_projects,
+        "used_today": used_today,
+        "recent_runs": recent_runs,
+        "setup_note": setup_note,
     }
 
 
@@ -855,10 +1065,13 @@ async def _handle_self_inspect(
         }
 
     if want_all or section == "tools":
-        payload["tools"] = _inspect_tools_section(eff_registry)
+        payload["tools"] = _inspect_tools_section(eff_registry, ctx.global_config)
 
     if want_all or section == "workspaces":
         payload["workspaces"] = _inspect_workspaces_section(ctx)
+
+    if want_all or section == "pc_awareness":
+        payload["pc_awareness"] = _inspect_pc_awareness_section(ctx, eff_registry)
 
     if want_all or section == "mcp":
         payload["mcp"] = _inspect_mcp_section(ctx, eff_registry)
@@ -971,6 +1184,47 @@ async def _handle_self_inspect(
 
     if want_all or section == "rsi":
         payload["rsi"] = await _inspect_rsi_section(ctx, now_utc)
+
+    if want_all or section == "projects":
+        payload["projects"] = await _inspect_projects_section(ctx, eff_registry, now_utc)
+
+    if want_all or section == "capabilities":
+        pc_info = (
+            payload["pc_awareness"]
+            if "pc_awareness" in payload
+            else _inspect_pc_awareness_section(ctx, eff_registry)
+        )
+        projects_info = (
+            payload["projects"]
+            if "projects" in payload
+            else await _inspect_projects_section(ctx, eff_registry, now_utc)
+        )
+        workspaces_info = (
+            payload["workspaces"]
+            if "workspaces" in payload
+            else _inspect_workspaces_section(ctx)
+        )
+        mcp_info = (
+            payload["mcp"]
+            if "mcp" in payload
+            else _inspect_mcp_section(ctx, eff_registry)
+        )
+        state_info = payload.get("state") or {
+            "allow_assistant_peek": bool(ctx.allow_screen_peek)
+            and (bool(getattr(ctx.state, "allow_assistant_peek", True)) if ctx.state is not None else True)
+        }
+        payload["capabilities"] = build_capabilities_catalog(
+            eff_registry,
+            ctx.global_config,
+            getattr(ctx, "loaded_plugins", None),
+            projects_info=projects_info,
+            pc_info=pc_info,
+            mcp_info=mcp_info,
+            worker_info=payload.get("worker"),
+            rsi_info=payload.get("rsi"),
+            workspaces_info=workspaces_info,
+            state_info=state_info,
+        )
 
     return ToolResult(
         ok=True,
@@ -1189,8 +1443,9 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         ToolSpec(
             name="self_inspect",
             description=(
-                "Inspect live runtime state, registered tool tiers, configured workspace aliases, "
-                "MCP server connection status, off-peak worker status/queue counts, and remaining daily budgets."
+                "Inspect live runtime capabilities, installed/configured features, registered tool groups & dev check presets, "
+                "state toggles, workspaces, PC awareness roots, agy projects & runs, MCP servers, off-peak worker, "
+                "RSI, plugins, and budgets. Call this whenever asked what features/tools were added or what you can do."
             ),
             parameters={
                 "type": "object",

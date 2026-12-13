@@ -219,6 +219,8 @@ async def run_backend(
         brain = HybridBrain(brain_cfg, agent_config=agent_cfg)
         state.set_privacy_mode(brain.privacy_mode)
 
+    from core.projects import ProjectJail, ProjectsConfig
+    from core.projects.orchestrator import ProjectOrchestrator
     from core.rsi.config import RSIConfig
     from core.rsi.deployer import RSIDeployer
     from core.rsi.orchestrator import RSIOrchestrator
@@ -227,6 +229,7 @@ async def run_backend(
     from core.tools.dev_tools import register_dev_tools
     from core.tools.mcp_client import MCPClientManager, parse_mcp_servers
     from core.tools.pc_awareness import register_pc_awareness_tools
+    from core.tools.project_tools import register_project_tools
     from core.tools.registry import ToolRegistry
     from core.tools.rsi_tools import register_rsi_tools
     from core.tools.workspace import WorkspaceManager
@@ -271,6 +274,42 @@ async def run_backend(
         )
         rsi_orchestrator.set_deployer(rsi_deployer)
 
+    data_dir = (
+        Path(memory_store.db_path).resolve().parent
+        if memory_store is not None
+        and getattr(memory_store, "db_path", None) is not None
+        and str(memory_store.db_path) != ":memory:"
+        else (PROJECT_ROOT / "data")
+    )
+    projects_config = ProjectsConfig.from_global_config(
+        cfg,
+        rsi_cfg=rsi_config,
+        project_root=PROJECT_ROOT,
+        rsi_worktrees_root=rsi_orchestrator._worktrees_root() if rsi_orchestrator is not None else None,
+    )
+    project_jail = ProjectJail(
+        projects_config,
+        project_root=PROJECT_ROOT,
+        rsi_worktrees_root=rsi_orchestrator._worktrees_root() if rsi_orchestrator is not None else None,
+    )
+    project_orchestrator: ProjectOrchestrator | None = None
+    if memory_store is not None:
+        project_orchestrator = ProjectOrchestrator(
+            config=projects_config,
+            jail=project_jail,
+            memory=memory_store,
+            bus=bus,
+            state=state,
+            brain=brain,
+            rsi_orchestrator=rsi_orchestrator,
+            data_dir=data_dir,
+        )
+    register_project_tools(
+        tool_registry,
+        orchestrator=project_orchestrator,
+        config=projects_config,
+    )
+
     worker: BackgroundWorker | None = None
     if memory_store is not None:
         worker = BackgroundWorker(
@@ -285,6 +324,7 @@ async def run_backend(
             mcp_manager=mcp_manager,
             rsi_orchestrator=rsi_orchestrator,
             rsi_deployer=rsi_deployer,
+            project_orchestrator=project_orchestrator,
         )
 
     gate.attach_intelligence(brain=brain, memory=memory_store)
@@ -305,6 +345,7 @@ async def run_backend(
         worker=worker,
         rsi_orchestrator=rsi_orchestrator,
         rsi_deployer=rsi_deployer,
+        project_orchestrator=project_orchestrator,
     )
 
     overlay_proc: subprocess.Popen[bytes] | None = None
@@ -329,6 +370,12 @@ async def run_backend(
                     memory_store.save_runtime_state,
                     state.to_runtime_snapshot(),
                 )
+            if hasattr(memory_store, "load_affect_state"):
+                affect_row = await asyncio.to_thread(memory_store.load_affect_state)
+                if affect_row is not None:
+                    state.rehydrate_affect_state(affect_row)
+        if project_orchestrator is not None:
+            await project_orchestrator.start()
         await gate.start()
         started = await loader.start_all()
         logger.info("Loaded plugins: %s", ", ".join(started) if started else "(none)")
@@ -396,6 +443,8 @@ async def run_backend(
         await bus.publish(Event(topic="system.stopping", source="main", priority=Priority.HIGH))
         if worker is not None:
             await worker.stop()
+        if project_orchestrator is not None:
+            await project_orchestrator.stop()
         if rsi_orchestrator is not None:
             await rsi_orchestrator.stop()
         await loader.stop_all()
@@ -406,6 +455,11 @@ async def run_backend(
         if brain is not None:
             await brain.close()
         if memory_store is not None:
+            if hasattr(memory_store, "save_affect_state"):
+                try:
+                    await asyncio.to_thread(memory_store.save_affect_state, state.affect_engine)
+                except Exception:
+                    logger.warning("Failed persisting affect_state on shutdown", exc_info=True)
             await asyncio.to_thread(memory_store.close)
 
         if overlay_proc is not None and overlay_proc.poll() is None:

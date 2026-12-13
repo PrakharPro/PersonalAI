@@ -647,10 +647,11 @@ async def test_distress_auto_grounded_and_context_injection(
         assert state.is_grounded_locked(mono_now[0]) is True
         assert shown[-1].payload["pose"] == "grounded"
 
-        # Dynamic context injected auto_grounded, inner_life, open_loops, recent_diary, and v2 familiarity
+        # Dynamic context injected auto_grounded, somatic state (superseding legacy inner_life), open_loops, recent_diary, and v2 familiarity
         dyn = seen_contexts[-1]
         assert "auto_grounded=true" in dyn
-        assert "inner_life:" in dyn
+        assert "[SOMATIC & COGNITIVE STATE]" in dyn
+        assert "inner_life:" not in dyn
         assert "open_loops:" in dyn
         assert "Verify shader warm-up" in dyn
         assert "recent_diary:" in dyn

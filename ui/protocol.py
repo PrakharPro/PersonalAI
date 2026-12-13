@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
@@ -38,7 +39,19 @@ VALID_ACTIVITY_KINDS: tuple[str, ...] = (
     "worker_job",
     "rsi",
     "music",
+    "project",
 )
+
+VALID_APPROVAL_RISKS: tuple[str, ...] = ("low", "medium", "high")
+VALID_APPROVAL_DECISIONS: tuple[str, ...] = ("approve", "deny")
+VALID_APPROVAL_OUTCOMES: tuple[str, ...] = (
+    "approved",
+    "denied",
+    "expired",
+    "superseded",
+    "stale",
+)
+VALID_PROJECT_PROGRESS_STATUSES: tuple[str, ...] = ("running", "finished")
 
 OVERLAY_WINDOW_TITLE = "DesktopFriendOverlay"
 QUICK_REPLY_WINDOW_TITLE = "DesktopFriendQuickReply"
@@ -621,6 +634,145 @@ def msg_get_perf_stats(
     if request_id is not None:
         payload["request_id"] = str(request_id)
     return payload
+
+
+def msg_approval_request(
+    *,
+    approval_id: str,
+    tool_name: str,
+    title: str,
+    summary: str,
+    details: Sequence[Mapping[str, Any]],
+    risk: str,
+    expires_in_s: float,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    clean_id = str(approval_id or "").strip()
+    if not clean_id:
+        raise ValueError("approval_id must not be empty")
+    clean_tool = str(tool_name or "").strip()
+    if not clean_tool:
+        raise ValueError("tool_name must not be empty")
+    risk_norm = str(risk or "").strip().lower()
+    if risk_norm not in VALID_APPROVAL_RISKS:
+        raise ValueError(f"Invalid approval risk: {risk!r}. Expected one of {VALID_APPROVAL_RISKS}")
+    if isinstance(details, (str, bytes, Mapping)) or not isinstance(details, Iterable):
+        raise ValueError("details must be a sequence of {'label', 'value'} mappings")
+    norm_details: list[dict[str, str]] = []
+    for idx, item in enumerate(details):
+        if not isinstance(item, Mapping):
+            raise ValueError(f"details[{idx}] must be a mapping")
+        if "label" not in item or "value" not in item:
+            raise ValueError(f"details[{idx}] must contain 'label' and 'value'")
+        raw_lbl = item["label"]
+        raw_val = item["value"]
+        if raw_lbl is None or raw_val is None:
+            raise ValueError(f"details[{idx}] label and value must not be None")
+        lbl = str(raw_lbl).strip()
+        val = str(raw_val).strip()
+        if not lbl or not val:
+            raise ValueError(f"details[{idx}] label and value must be non-empty strings")
+        norm_details.append({"label": lbl, "value": val})
+    if isinstance(expires_in_s, bool):
+        raise ValueError("expires_in_s must be numeric")
+    raw_expires = float(expires_in_s)
+    if not math.isfinite(raw_expires):
+        raise ValueError("expires_in_s must be finite")
+    eff_expires = max(0.0, raw_expires)
+    return {
+        "type": "approval_request",
+        "approval_id": clean_id,
+        "tool_name": clean_tool,
+        "title": str(title),
+        "summary": str(summary),
+        "details": norm_details,
+        "risk": risk_norm,
+        "expires_in_s": eff_expires,
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_approval_response(
+    *,
+    approval_id: str,
+    decision: str,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    clean_id = str(approval_id or "").strip()
+    if not clean_id:
+        raise ValueError("approval_id must not be empty")
+    decision_norm = str(decision or "").strip().lower()
+    if decision_norm not in VALID_APPROVAL_DECISIONS:
+        raise ValueError(f"Invalid approval decision: {decision!r}. Expected one of {VALID_APPROVAL_DECISIONS}")
+    return {
+        "type": "approval_response",
+        "approval_id": clean_id,
+        "decision": decision_norm,
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_approval_resolved(
+    *,
+    approval_id: str,
+    outcome: str,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    clean_id = str(approval_id or "").strip()
+    if not clean_id:
+        raise ValueError("approval_id must not be empty")
+    outcome_norm = str(outcome or "").strip().lower()
+    if outcome_norm not in VALID_APPROVAL_OUTCOMES:
+        raise ValueError(f"Invalid approval outcome: {outcome!r}. Expected one of {VALID_APPROVAL_OUTCOMES}")
+    return {
+        "type": "approval_resolved",
+        "approval_id": clean_id,
+        "outcome": outcome_norm,
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_project_progress(
+    *,
+    run_id: int,
+    index: int,
+    summary: str,
+    status: str = "running",
+    slug: str = "",
+    ts: float | None = None,
+) -> dict[str, Any]:
+    if isinstance(run_id, bool):
+        raise ValueError("run_id must be an integer")
+    if isinstance(index, bool):
+        raise ValueError("index must be an integer")
+    status_norm = str(status or "").strip().lower()
+    if status_norm not in VALID_PROJECT_PROGRESS_STATUSES:
+        raise ValueError(
+            f"Invalid project progress status: {status!r}. Expected one of {VALID_PROJECT_PROGRESS_STATUSES}"
+        )
+    return {
+        "type": "project_progress",
+        "run_id": int(run_id),
+        "index": int(index),
+        "summary": str(summary),
+        "status": status_norm,
+        "slug": str(slug),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_project_cancel(
+    *,
+    run_id: int,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    if isinstance(run_id, bool) or int(run_id) <= 0:
+        raise ValueError(f"run_id must be a positive integer, got {run_id!r}")
+    return {
+        "type": "project_cancel",
+        "run_id": int(run_id),
+        "ts": time.time() if ts is None else ts,
+    }
 
 
 def msg_perf_stats(

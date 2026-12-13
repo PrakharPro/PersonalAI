@@ -123,11 +123,12 @@ def test_protocol_v2_constants_and_builders() -> None:
     assert PROTOCOL_VERSION == 2
     assert VALID_PROPS == ("headphones", "coffee", "notebook", "rsi_wrench", "zzz")
     assert VALID_SPATIAL_MODES == ("perched_window", "edge_peek", "taskbar_dock", "free_pinned")
-    assert VALID_ACTIVITY_KINDS == ("idle", "focus", "worker_job", "rsi", "music")
+    assert VALID_ACTIVITY_KINDS == ("idle", "focus", "worker_job", "rsi", "music", "project")
     assert is_valid_prop("rsi_wrench") is True
     assert is_valid_spatial_mode("perched_window") is True
     assert is_valid_spatial_mode("floating_orbit") is False
     assert is_valid_activity_kind("rsi") is True
+    assert is_valid_activity_kind("project") is True
     assert is_valid_activity_kind("gaming") is False
 
     assert normalize_props(["zzz", "rsi_wrench", "headphones", "RSI_WRENCH"]) == [

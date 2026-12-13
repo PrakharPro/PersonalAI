@@ -245,6 +245,34 @@ allow_untracked_files = true
 land_user_requests_on_target_branch = true
 require_offpeak_for_self_diagnosis = false
 
+[projects]
+enabled = true
+transport = "stream"
+default_root = ""
+default_mode = "accept-edits"
+allow_auto_mode = false
+max_concurrent_runs = 1
+max_project_runs_per_day = -1
+exclusive_with_rsi = true
+turn_timeout_s = 1800
+agy_binary = ""
+agy_model = ""
+min_agy_version = "1.5.30"
+bootstrap_readme = true
+bootstrap_gitignore = true
+bootstrap_git_init = true
+capture_agy_log = true
+
+[projects.roots]
+# Writable PARENT folders for new/adopted projects (empty by default = feature inert).
+# dev = "~/Projects"
+
+[projects.policy]
+allow_test_commands = false
+allow_web_read = false
+extra_allow = []
+extra_deny = []
+
 [mcp]
 servers = []
 # Example [[mcp.servers]] entry:

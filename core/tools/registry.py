@@ -154,6 +154,7 @@ class ToolContext:
     registry: Any = None
     rsi_orchestrator: Any = None
     rsi_deployer: Any = None
+    project_orchestrator: Any = None
     trigger_source: str = "user_chat"
     allow_screen_peek: bool = True
     peek_denylist: tuple[str, ...] = ()

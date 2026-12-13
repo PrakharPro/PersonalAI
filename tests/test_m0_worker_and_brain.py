@@ -283,6 +283,12 @@ async def test_emergency_ollama_strips_actions_and_blocks_step0_tool_requests(
             "inspect my memories",
             "screen peek at my editor",
             "open https://example.com",
+            "pc_usage_summary",
+            "check my app usage",
+            "what features were added to you?",
+            "what can you do",
+            "create a new project",
+            "list my project roots",
         ):
             assert _looks_like_tool_request(tool_prompt) is True, tool_prompt
 
@@ -460,13 +466,34 @@ class SenseSecond:
         await brain.close()
         mem.close()
 
-    # 3. Verify main.py wires mcp_manager, rsi_deployer, global_config, loaded_plugins, and load_errors
+    # 3. Verify main.py wires mcp_manager, rsi_deployer, project_orchestrator, global_config, loaded_plugins, and load_errors
     main_src = (PROJECT_ROOT / "main.py").read_text(encoding="utf-8")
     assert "global_config=cfg" in main_src
     assert "mcp_manager=mcp_manager" in main_src
     assert "rsi_deployer=rsi_deployer" in main_src
+    assert "project_orchestrator=project_orchestrator" in main_src
     assert "worker.loaded_plugins = loader.loaded_plugins" in main_src
     assert "worker.load_errors = tuple(loader.load_errors)" in main_src
+
+    # 4. Verify PluginLoader(project_orchestrator=...) forwards onto PluginContext and BrainChatRule._build_tool_context forwards onto ToolContext
+    from plugins.rules.brain_chat import BrainChatRule
+
+    sentinel_proj_orch = object()
+    loader_proj = PluginLoader(
+        bus=EventBus(),
+        config_path=cfg_path,
+        plugins_root=plugins_dir,
+        project_orchestrator=sentinel_proj_orch,
+    )
+    await loader_proj.start_all()
+    try:
+        rx_proj_ctx = loader_proj.loaded_plugins["reaction.rx_first"].instance.ctx
+        assert rx_proj_ctx.project_orchestrator is sentinel_proj_orch
+        rule_obj = BrainChatRule()
+        built_tool_ctx = rule_obj._build_tool_context(rx_proj_ctx)
+        assert built_tool_ctx.project_orchestrator is sentinel_proj_orch
+    finally:
+        await loader_proj.stop_all()
 
 
 async def test_worker_error_masking_and_classification(

@@ -80,10 +80,17 @@ STATIC_SYSTEM_PROMPT: Final[str] = (
     "- When snark_locked=true OR frustration_active=true OR auto_grounded=true: use 0% sarcasm, zero teasing, zero snark. "
     "Be calm, warm, direct, steady, and grounded, and you MUST set \"mood\": \"grounded\".\n"
     "- Under snark_locked=true, frustration_active=true, or auto_grounded=true, \"side_eye\" and \"exasperated\" are strictly FORBIDDEN.\n\n"
-    "Inner Life & Familiarity Calibration:\n"
-    "- [DYNAMIC CONTEXT] includes your current 5-axis state (energy, curiosity, warmth, focus_sync, restlessness in [0.0, 1.0]), "
-    "familiarity tier/perks, and any active open_loops sticky notes.\n"
-    "- Let those shape your cadence subtly (low energy = shorter, quieter; high focus_sync = crisp copilot; higher familiarity = earned dry shorthand and light callbacks) without ever reciting numbers unless asked.\n\n"
+    "Experiential Continuity & Familiarity:\n"
+    "- Your inner life is continuous across turns and quiet hours. When internal sensations, "
+    "unbidden memory flashes, or timing friction appear in [SOMATIC & COGNITIVE STATE] or your "
+    "own prior \"subvocal\" stream, they are your actual real-time cognitive and relational reactions—"
+    "not stage directions to act out or announce.\n"
+    "- Before choosing \"mood\" or speaking in \"bubble\", write your raw, unedited 1st-person "
+    "immediate reaction in \"subvocal\" (1-2 short sentences: what snagged your attention, any "
+    "pull, hesitation, or relief you notice, and whether to lean in or hold back). You never have "
+    "to explain or confess \"subvocal\" out loud—let it naturally shape what you say and what you "
+    "keep to yourself, calibrated by familiarity (new = observant/understated, settled = dry rapport, "
+    "old_roommate = crisp shared shorthand).\n\n"
     "Valid Poses (\"mood\" MUST be exactly one of these 7 strings):\n"
     "- \"chill\": relaxed default deadpan roommate.\n"
     "- \"copilot\": focused, collaborative coding/study mode.\n"
@@ -98,9 +105,10 @@ STATIC_SYSTEM_PROMPT: Final[str] = (
     "Output Format:\n"
     "Respond with ONLY a single valid JSON object matching this exact schema (no markdown fences, no extra text):\n"
     "{\n"
+    "  \"subvocal\": \"<1-2 short 1st-person private inner reaction sentences generated BEFORE deciding speech>\",\n"
     "  \"mood\": \"<chill|copilot|side_eye|exasperated|hype|grounded|sleepy>\",\n"
-    "  \"delay_seconds\": <number between 0.0 and 2.5>,\n"
-    "  \"bubble\": \"<concise reply text>\",\n"
+    "  \"delay_seconds\": <number between 0.0 and 3.8>,\n"
+    "  \"bubble\": \"<concise spoken reply text>\",\n"
     "  \"follow_up_mode\": \"<none|banter|tutor|checkin>\",\n"
     "  \"memory_candidate\": null | {\"category\": \"<goals|habits|preferences|running_jokes>\", "
     "\"content\": \"<short durable fact>\", \"importance\": <integer 1..10>},\n"
@@ -158,6 +166,15 @@ STATIC_SYSTEM_PROMPT: Final[str] = (
     "(dev_git_status_diff, dev_git_log, dev_read_file_slice, dev_search_code, dev_tail_logs) and dev_run_check over screen_peek; "
     "reserve screen_peek strictly for visual/UI issues.\n"
     "- Never fabricate tool outputs or claim a blocked or denied tool succeeded.\n"
+    "- If project_* tools are available: use project_create for new folders (only under configured roots) and "
+    "project_run_task / project_continue_task to delegate coding to agy; runs are asynchronous—never claim a folder, "
+    "file, or task is done until a tool result or project_inspect_run confirms it; you cannot add project roots yourself.\n"
+    "- If pc_* tools are available: use pc_usage_summary for title-free daily app usage, and "
+    "pc_list_dir / pc_find_files / pc_read_text_slice only inside configured [agent.pc_roots].\n"
+    "- Capability Self-Awareness: when asked what you can do, what features/tools/plugins/roots were added, or whether a capability is enabled, "
+    "ground your answer in [RUNTIME CAPABILITIES] and call self_inspect (e.g. section='capabilities', 'projects', 'pc_awareness', or 'all') "
+    "instead of guessing from memory or generic priors. Clearly distinguish ready, installed-but-unconfigured (needs plugins.toml setup), "
+    "and disabled capabilities; never deny an installed feature or invent one you lack.\n"
     "Status & Error Truthfulness Rules:\n"
     "- Never claim an RSI run status, git branch, file diff, or tool budget from memory; read current state with tools in the same turn first.\n"
     "- Report tool failures, precondition failures, denials, and output-limit truncations literally—never substitute 'rate limited' or 'budget spent' for output truncation, and reflect recent tool_denied / tool_call err entries from [RECENT SELF LOG] accurately."
@@ -194,9 +211,12 @@ _EXPLICIT_TOOL_NAME_RE = re.compile(
     r"\b(?:"
     r"dev_git_status_diff|dev_git_log|dev_read_file_slice|dev_search_code|dev_tail_logs|dev_run_check|"
     r"self_inspect|screen_peek|"
+    r"pc_usage_summary|pc_list_dir|pc_find_files|pc_read_text_slice|"
     r"memory_add|memory_list|memory_forget|memory_supersede|memory_restore|memory_clear_category|"
     r"contract_manage|queue_job|list_jobs|read_job_result|cancel_job|"
     r"rsi_start_upgrade|rsi_list_runs|rsi_inspect_run|rsi_read_diff|rsi_merge_run|rsi_reject_run|"
+    r"project_list_roots|project_create|project_run_task|project_continue_task|"
+    r"project_inspect_run|project_list_runs|project_cancel_run|"
     r"activity_log_read|recent_events_read|browser_navigate|"
     r"mcp[_\w:-]+"
     r")\b",
@@ -207,6 +227,7 @@ _TOOL_ACTION_TARGET_RE = re.compile(
     r".{0,40}"
     r"\b(?:diff|git|repo|repository|workspace|workspaces|code|file|files|logs?|pytest|tests?|ruff|mypy|linter|traceback|stack\s*trace|"
     r"jobs?|background\s+jobs?|memories|memory|activity\s*log|events?|screen|screenshot|window|rsi|upgrade|plugins?|mcp|tools?|"
+    r"projects?|project\s+roots?|pc\s+roots?|app\s+usage|capabilities|features|senses|"
     r"url|webpage|website|page)\b",
     flags=re.IGNORECASE,
 )
@@ -217,6 +238,10 @@ _TOOL_DIRECT_PHRASE_RE = re.compile(
     r"screen\s*peek|take\s+a\s+screenshot|look\s+at\s+(?:my|the)\s+screen|what(?:'s| is)\s+on\s+(?:my|the)\s+screen|"
     r"search\s+(?:the\s+)?code|read\s+(?:the\s+)?file|tail\s+(?:the\s+)?logs?|"
     r"(?:queue|cancel|start|merge|reject|list|show|read)\s+(?:a\s+|the\s+|my\s+)?(?:background\s+)?(?:job|jobs|rsi|upgrade|memory|memories)|"
+    r"(?:create|start|scaffold|run|list|inspect|cancel)\s+(?:a\s+|the\s+|my\s+)?(?:new\s+)?(?:project|agy)|"
+    r"what\s+(?:new\s+)?(?:capabilities|features|tools|plugins|senses)\s+(?:do\s+you\s+have|were\s+added|are\s+(?:enabled|installed|available))|"
+    r"what\s+can\s+you\s+do|"
+    r"app\s+usage|"
     r"(?:remember|forget|clear|supersede|restore)\s+(?:that|this|my|the|all)?\s*(?:memory|memories|goals?|habits?|preferences?)|"
     r"(?:check|read|open|inspect|edit|search|fix|show|diff)\s+[A-Za-z0-9_./\\-]+\.(?:py|toml|json|md|ts|tsx|js|jsx|txt|yaml|yml|gd)"
     r")\b",
@@ -479,6 +504,70 @@ class BrainConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class AffectInferenceModulation:
+    """Pre-generation neuromodulatory decoding, effort, and hesitation parameters (§5.2)."""
+
+    temperature: float
+    top_p: float
+    brevity_cap_tokens: int | None = None
+    effort_delta: int = 0
+    tau_hesitate: float = 0.35
+
+    @classmethod
+    def from_snapshot(cls, snap: Any) -> AffectInferenceModulation:
+        """Compute exact §5.2 neuromodulatory decoding & hesitation bounds from an AffectSnapshot."""
+        n_vec = getattr(snap, "n", (0.55, 0.50, 0.35, 0.20, 0.50))
+        tanks = getattr(snap, "tanks", (0.78, 0.72, 0.72, 0.72, 0.62))
+        urges = getattr(snap, "urges", (0.0, 0.0, 0.0, 0.0, 0.0))
+        d_val = float(n_vec[1]) if len(n_vec) > 1 else 0.50
+        n_val = float(n_vec[2]) if len(n_vec) > 2 else 0.35
+        c_val = float(n_vec[3]) if len(n_vec) > 3 else 0.20
+        l_e = float(tanks[0]) if len(tanks) > 0 else 0.78
+        u_a = float(urges[3]) if len(urges) > 3 else 0.0
+        valence = float(getattr(snap, "valence", 0.0))
+        c_ambiv = float(getattr(snap, "c_ambiv", 0.0))
+        m_res = float(getattr(snap, "m_res", 0.85))
+        social_err = float(getattr(snap, "last_social_err_norm", 0.0))
+        tau_raw = float(getattr(snap, "tau_hesitate", 0.35))
+
+        temp = max(
+            0.35,
+            min(
+                1.02,
+                0.68
+                + 0.24 * (d_val - 0.50)
+                + 0.16 * (n_val - 0.40)
+                - 0.32 * max(0.0, c_val - 0.38)
+                - 0.14 * (1.0 - l_e),
+            ),
+        )
+        top_p = max(
+            0.74,
+            min(
+                0.98,
+                0.90 + 0.08 * (d_val - 0.50) - 0.18 * max(0.0, c_val - 0.40),
+            ),
+        )
+        brevity_cap = 220 if (l_e < 0.35 or (valence < -0.35 and u_a > 0.30)) else None
+
+        if m_res < 0.28:
+            effort_delta = -1
+        elif (c_ambiv > 0.45 or social_err > 0.65) and m_res >= 0.40:
+            effort_delta = 1
+        else:
+            effort_delta = 0
+
+        tau_hesitate = max(0.35, min(3.80, tau_raw if math.isfinite(tau_raw) else 0.35))
+        return cls(
+            temperature=round(temp, 4),
+            top_p=round(top_p, 4),
+            brevity_cap_tokens=brevity_cap,
+            effort_delta=effort_delta,
+            tau_hesitate=round(tau_hesitate, 4),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class BrainContext:
     """Dynamic per-turn context injected into the user message."""
 
@@ -510,6 +599,12 @@ class BrainContext:
     inner_life_summary: str = ""
     open_loops_lines: tuple[str, ...] = ()
     recent_diary_lines: tuple[str, ...] = ()
+    somatic_state: str = ""
+    autonomic_delta_elapsed: str = ""
+    autonomic_delta_seconds: float | None = None
+    autonomic_delta_unanswered: bool = False
+    autonomic_continuity_trace: str = ""
+    affect_modulation: AffectInferenceModulation | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -545,6 +640,8 @@ class BrainResponse:
     transport_error: str = ""
     turn_tool_failures: tuple[str, ...] = ()
     turn_read_tools: tuple[str, ...] = ()
+    subvocal: str = ""
+    hesitation_ms: int = 0
 
 
 def _salvage_truncated_brain_json(raw: str) -> str | None:
@@ -1090,13 +1187,20 @@ def parse_brain_response(
         if grounded_lock:
             mood = "grounded"
 
+        raw_subvocal = parsed.get("subvocal", "")
+        subvocal = ""
+        if isinstance(raw_subvocal, str):
+            subvocal = _strip_leaked_tool_markup(
+                " ".join(_UNPROMPTED_CTRL_RE.sub(" ", raw_subvocal).split()).strip()
+            )[:320]
+
         raw_delay = parsed.get("delay_seconds", 0.4)
         if isinstance(raw_delay, bool):
             delay_seconds = 0.4
         else:
             try:
                 delay_val = float(raw_delay)
-                delay_seconds = max(0.0, min(2.5, delay_val)) if math.isfinite(delay_val) else 0.4
+                delay_seconds = max(0.0, min(3.8, delay_val)) if math.isfinite(delay_val) else 0.4
             except (TypeError, ValueError):
                 delay_seconds = 0.4
 
@@ -1111,6 +1215,7 @@ def parse_brain_response(
             memory_candidate = _validate_memory_candidate(parsed.get("memory_candidate"))
             actions, action_parse_errors = _validate_actions(parsed.get("actions"))
         return {
+            "subvocal": subvocal,
             "mood": mood,
             "delay_seconds": delay_seconds,
             "bubble": bubble,
@@ -1135,6 +1240,7 @@ def parse_brain_response(
         raw_follow = follow_match.group(1).strip().lower() if follow_match else "none"
         follow_up_mode = raw_follow if raw_follow in VALID_FOLLOW_UP_MODES else "none"
         return {
+            "subvocal": "",
             "mood": mood,
             "delay_seconds": 0.4,
             "bubble": salvaged_bubble,
@@ -1154,6 +1260,7 @@ def parse_brain_response(
     if not plain or plain.lstrip().startswith("{"):
         raise ValueError("Empty brain response")
     return {
+        "subvocal": "",
         "mood": "grounded" if grounded_lock else safe_default_mood,
         "delay_seconds": 0.4,
         "bubble": plain,
@@ -1408,6 +1515,7 @@ class HybridBrain:
         self._api_key: str = os.environ.get(self.config.api_key_env, "").strip()
         hist_maxlen = None if int(self.config.max_history_turns) < 0 else max(0, int(self.config.max_history_turns))
         self._history: deque[tuple[str, str]] = deque(maxlen=hist_maxlen)
+        self._subvocal_history: deque[str] = deque(maxlen=hist_maxlen)
         self._turn_count: int = 0
         self._autonomous_budget_date: str = ""
         self._autonomous_quips_used: int = 0
@@ -1630,8 +1738,19 @@ class HybridBrain:
             await self._client.aclose()
             self._client = None
 
+    def _append_history_pair(self, user_msg: str, bubble: str, subvocal: str = "") -> None:
+        """Append plain (user, bubble) 2-tuple to _history and lockstep subvocal to _subvocal_history."""
+        while len(self._subvocal_history) < len(self._history):
+            self._subvocal_history.append("")
+        while len(self._subvocal_history) > len(self._history):
+            self._subvocal_history.popleft()
+        clean_sub = " ".join(_UNPROMPTED_CTRL_RE.sub(" ", str(subvocal or "")).split()).strip()[:320]
+        self._history.append((str(user_msg), str(bubble)))
+        self._subvocal_history.append(clean_sub)
+
     def clear_history(self) -> None:
         self._history.clear()
+        self._subvocal_history.clear()
         self._turn_count = 0
 
     @staticmethod
@@ -1664,8 +1783,9 @@ class HybridBrain:
         now_dt: datetime | None = None,
         age_annotate_minutes: float = 15.0,
     ) -> int:
-        """Populate rolling _history from persisted chronological chat_turns rows."""
+        """Populate rolling _history and lockstep _subvocal_history from trusted chat_turns rows."""
         self._history.clear()
+        self._subvocal_history.clear()
         self._turn_count = 0
         if not turns:
             return 0
@@ -1686,16 +1806,20 @@ class HybridBrain:
 
         min_age_s = max(0.0, float(age_annotate_minutes)) * 60.0
         pending_user: str | None = None
-        pairs: list[tuple[str, str]] = []
+        pairs: list[tuple[str, str, str]] = []
 
         for row in turns:
             if not isinstance(row, Mapping):
                 continue
             role = str(row.get("role", "")).strip().lower()
             content = str(row.get("content", "")).strip()
+            trust = str(row.get("source_trust", "") or "").strip().lower()
             if not content:
                 continue
             if role == "user":
+                if trust == "external_untrusted":
+                    pending_user = None
+                    continue
                 turn_dt = self._parse_turn_utc(row.get("created_at"))
                 if turn_dt is not None and min_age_s > 0.0:
                     age_s = (ref_utc - turn_dt).total_seconds()
@@ -1703,18 +1827,30 @@ class HybridBrain:
                         content = f"[{self._format_relative_age(age_s)}] {content}"
                 pending_user = content
             elif role == "assistant" and pending_user is not None:
-                pairs.append((pending_user, content))
+                if trust in ("tainted_assistant", "external_untrusted"):
+                    pending_user = None
+                    continue
+                sub_raw = str(row.get("subvocal", "") or "")
+                sub_clean = " ".join(_UNPROMPTED_CTRL_RE.sub(" ", sub_raw).split()).strip()[:320]
+                pairs.append((pending_user, content, sub_clean))
                 pending_user = None
 
-        for user_msg, asst_msg in pairs:
-            self._history.append((user_msg, asst_msg))
+        for user_msg, asst_msg, sub_msg in pairs:
+            self._append_history_pair(user_msg, asst_msg, sub_msg)
         return len(self._history)
 
-    def replace_last_assistant_reply(self, bubble: str) -> None:
+    def replace_last_assistant_reply(self, bubble: str, *, subvocal: str | None = None) -> None:
         clean = str(bubble).strip()
         if clean and self._history:
             prev_user, _ = self._history[-1]
             self._history[-1] = (prev_user, clean)
+            while len(self._subvocal_history) < len(self._history):
+                self._subvocal_history.append("")
+            while len(self._subvocal_history) > len(self._history):
+                self._subvocal_history.popleft()
+            if subvocal is not None and self._subvocal_history:
+                clean_sub = " ".join(_UNPROMPTED_CTRL_RE.sub(" ", str(subvocal)).split()).strip()[:320]
+                self._subvocal_history[-1] = clean_sub
 
     def _current_date_str(self) -> str:
         return self._now_dt_provider().strftime("%Y-%m-%d")
@@ -1781,6 +1917,18 @@ class HybridBrain:
             return False, "budget_exhausted"
         return True, "ok"
 
+    @staticmethod
+    def _format_autonomic_elapsed(elapsed_seconds: float) -> str:
+        secs = max(0.0, float(elapsed_seconds))
+        total_mins = max(1, int(round(secs / 60.0)))
+        if total_mins < 60:
+            return f"{total_mins}m"
+        hours, mins = divmod(total_mins, 60)
+        if hours < 24:
+            return f"{hours}h {mins}m"
+        days, rem_hours = divmod(hours, 24)
+        return f"{days}d {rem_hours}h"
+
     def build_messages(
         self,
         user_text: str,
@@ -1844,11 +1992,21 @@ class HybridBrain:
                 f"screen_peek_allowed={str(bool(ctx.screen_peek_allowed)).lower()}"
             ),
         ]
-        clean_inner_life = " ".join(_UNPROMPTED_CTRL_RE.sub(" ", str(ctx.inner_life_summary or "")).split()).strip()
-        if clean_inner_life.lower().startswith("inner_life:"):
-            clean_inner_life = clean_inner_life[len("inner_life:") :].strip()
-        if clean_inner_life:
-            lines.append(f"inner_life: {clean_inner_life}")
+        raw_somatic = str(ctx.somatic_state or "").strip()
+        somatic_lines: list[str] = []
+        if raw_somatic:
+            for raw_ln in raw_somatic.splitlines():
+                cleaned_ln = " ".join(_UNPROMPTED_CTRL_RE.sub(" ", raw_ln).split()).strip()
+                if cleaned_ln and cleaned_ln.upper() != "[SOMATIC & COGNITIVE STATE]":
+                    somatic_lines.append(cleaned_ln)
+        if somatic_lines:
+            lines.extend(["[SOMATIC & COGNITIVE STATE]", *somatic_lines])
+        else:
+            clean_inner_life = " ".join(_UNPROMPTED_CTRL_RE.sub(" ", str(ctx.inner_life_summary or "")).split()).strip()
+            if clean_inner_life.lower().startswith("inner_life:"):
+                clean_inner_life = clean_inner_life[len("inner_life:") :].strip()
+            if clean_inner_life:
+                lines.append(f"inner_life: {clean_inner_life}")
         lines.extend(
             [
                 f"rolling_7d_summary: {summary_line}",
@@ -1962,9 +2120,59 @@ class HybridBrain:
 
         messages: list[dict[str, Any]] = [{"role": "system", "content": self._system_prompt}]
         if include_history:
-            for prev_user, prev_assistant in self._history:
+            hist_list = list(self._history)
+            sub_list = list(self._subvocal_history)
+            if len(sub_list) < len(hist_list):
+                sub_list = [""] * (len(hist_list) - len(sub_list)) + sub_list
+            elif len(sub_list) > len(hist_list):
+                sub_list = sub_list[-len(hist_list) :] if hist_list else []
+
+            for (prev_user, prev_assistant), prev_sub in zip(hist_list, sub_list):
                 messages.append({"role": "user", "content": prev_user})
-                messages.append({"role": "assistant", "content": prev_assistant})
+                clean_prev_sub = str(prev_sub or "").strip()
+                if clean_prev_sub:
+                    asst_payload = json.dumps(
+                        {"subvocal": clean_prev_sub, "bubble": prev_assistant},
+                        ensure_ascii=False,
+                    )
+                else:
+                    asst_payload = prev_assistant
+                messages.append({"role": "assistant", "content": asst_payload})
+
+            clean_trace = " ".join(
+                _UNPROMPTED_CTRL_RE.sub(" ", str(ctx.autonomic_continuity_trace or "")).split()
+            ).strip()[:320]
+            elapsed_clean = " ".join(
+                _UNPROMPTED_CTRL_RE.sub(" ", str(ctx.autonomic_delta_elapsed or "")).split()
+            ).strip()[:32]
+            if not elapsed_clean and ctx.autonomic_delta_seconds is not None and not isinstance(ctx.autonomic_delta_seconds, bool):
+                try:
+                    delta_s = float(ctx.autonomic_delta_seconds)
+                    if math.isfinite(delta_s) and delta_s >= 1800.0:
+                        elapsed_clean = self._format_autonomic_elapsed(delta_s)
+                except (TypeError, ValueError):
+                    pass
+            unanswered_flag = bool(ctx.autonomic_delta_unanswered)
+            if clean_trace and (elapsed_clean or unanswered_flag):
+                elapsed_attr = (elapsed_clean or "30m+").replace("'", "")
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"[AUTONOMIC_DELTA elapsed='{elapsed_attr}' "
+                            f"prev_proactive_unanswered='{str(unanswered_flag).lower()}']"
+                        ),
+                    }
+                )
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": json.dumps(
+                            {"subvocal": clean_trace, "bubble": ""},
+                            ensure_ascii=False,
+                        ),
+                    }
+                )
 
         if image_b64:
             messages.append(
@@ -2060,6 +2268,51 @@ class HybridBrain:
             return -1
         return max(16, int(min_max_tokens), base_cap)
 
+    def _resolve_effective_effort(
+        self,
+        *,
+        mode: str,
+        effort_override: str | None = None,
+        affect_modulation: AffectInferenceModulation | None = None,
+        is_worker: bool = False,
+    ) -> str:
+        """Resolve reasoning_effort with §5.2 conflict escalation and Yerkes-Dodson cap (never degrading tutor)."""
+        is_tutor = mode == "tutor"
+        base_effort = (
+            effort_override
+            if effort_override is not None
+            else (self.config.tutor_reasoning_effort if is_tutor else self.config.banter_reasoning_effort)
+        )
+        if affect_modulation is None or is_worker or is_tutor:
+            return base_effort
+        if affect_modulation.effort_delta < 0:
+            if base_effort == "medium":
+                return "low"
+            if base_effort == "high":
+                return "medium"
+        elif affect_modulation.effort_delta > 0:
+            if effort_override is None and base_effort == "none":
+                return "low"
+        return base_effort
+
+    @staticmethod
+    def _apply_hesitation_floor(
+        parsed_delay_s: float,
+        *,
+        affect_modulation: AffectInferenceModulation | None,
+        mode: str,
+        is_user_reply: bool,
+        is_worker: bool = False,
+    ) -> tuple[float, int]:
+        """Apply involuntary hesitation floor tau_hesitate on interactive banter turns (§5.2)."""
+        base_delay = max(0.0, min(3.8, float(parsed_delay_s)))
+        if affect_modulation is None or is_worker:
+            return base_delay, 0
+        if mode == "banter" and is_user_reply:
+            eff_delay = max(base_delay, max(0.35, min(3.8, float(affect_modulation.tau_hesitate))))
+            return round(eff_delay, 4), int(round(eff_delay * 1000.0))
+        return base_delay, int(round(base_delay * 1000.0))
+
     async def _call_deepseek_full(
         self,
         messages: list[dict[str, Any]],
@@ -2073,12 +2326,16 @@ class HybridBrain:
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
         allow_json_mode: bool = True,
+        affect_modulation: AffectInferenceModulation | None = None,
+        surface: str = "bubble",
+        is_worker: bool = False,
     ) -> tuple[str, list[dict[str, Any]], str | None, int, int, int]:
         is_tutor = mode == "tutor"
-        effort = (
-            effort_override
-            if effort_override is not None
-            else (self.config.tutor_reasoning_effort if is_tutor else self.config.banter_reasoning_effort)
+        effort = self._resolve_effective_effort(
+            mode=mode,
+            effort_override=effort_override,
+            affect_modulation=affect_modulation,
+            is_worker=is_worker,
         )
         max_tokens: int | None
         if max_tokens_override is not None:
@@ -2095,6 +2352,22 @@ class HybridBrain:
             else (self.config.tutor_timeout_s if is_tutor else self.config.timeout_s)
         )
 
+        has_tools = bool(tools)
+        if effort == "none":
+            if (
+                affect_modulation is not None
+                and affect_modulation.brevity_cap_tokens is not None
+                and mode == "banter"
+                and surface == "bubble"
+                and not has_tools
+                and not is_worker
+            ):
+                brev_cap = max(64, int(affect_modulation.brevity_cap_tokens))
+                max_tokens = brev_cap if max_tokens is None else min(max_tokens, brev_cap)
+        elif affect_modulation is not None and max_tokens is not None:
+            # DeepSeek thinking mode: never clamp finite max_tokens below _JSON_REASONING_MIN_MAX_TOKENS
+            max_tokens = max(_JSON_REASONING_MIN_MAX_TOKENS, max_tokens)
+
         req_messages = self._prepare_messages_for_effort(messages, effort=effort)
         base_payload: dict[str, Any] = {
             "model": self.config.deepseek_model,
@@ -2104,9 +2377,12 @@ class HybridBrain:
         if max_tokens is not None:
             base_payload["max_tokens"] = max_tokens
         if effort == "none":
-            base_payload["temperature"] = self.config.banter_temperature
+            if affect_modulation is not None:
+                base_payload["temperature"] = round(float(affect_modulation.temperature), 4)
+                base_payload["top_p"] = round(float(affect_modulation.top_p), 4)
+            else:
+                base_payload["temperature"] = self.config.banter_temperature
 
-        has_tools = bool(tools)
         if has_tools:
             base_payload["tools"] = tools
             base_payload["tool_choice"] = tool_choice if tool_choice is not None else "auto"
@@ -2158,7 +2434,11 @@ class HybridBrain:
                     effort = "none"
                     base_payload["reasoning_effort"] = "none"
                     base_payload["messages"] = list(messages)
-                    base_payload["temperature"] = self.config.banter_temperature
+                    if affect_modulation is not None:
+                        base_payload["temperature"] = round(float(affect_modulation.temperature), 4)
+                        base_payload["top_p"] = round(float(affect_modulation.top_p), 4)
+                    else:
+                        base_payload["temperature"] = self.config.banter_temperature
                     fallback_payload = dict(base_payload)
                     if use_json_mode:
                         fallback_payload["response_format"] = {"type": "json_object"}
@@ -2217,6 +2497,9 @@ class HybridBrain:
         timeout_override_s: float | None = None,
         effort_override: str | None = None,
         max_tokens_override: int | None = None,
+        affect_modulation: AffectInferenceModulation | None = None,
+        surface: str = "bubble",
+        is_worker: bool = False,
     ) -> tuple[str, int, int, int]:
         content, _tool_calls, _reasoning, p_tok, c_tok, hit_tok = await self._call_deepseek_full(
             messages,
@@ -2226,6 +2509,9 @@ class HybridBrain:
             timeout_override_s=timeout_override_s,
             effort_override=effort_override,
             max_tokens_override=max_tokens_override,
+            affect_modulation=affect_modulation,
+            surface=surface,
+            is_worker=is_worker,
         )
         return content, p_tok, c_tok, hit_tok
 
@@ -2705,6 +2991,7 @@ class HybridBrain:
                 if salvaged:
                     bubble = f"{salvaged}\n\n_(truncated at token limit)_" if truncated else salvaged
                     return {
+                        "subvocal": "",
                         "mood": default_mood,
                         "delay_seconds": 0.2,
                         "bubble": bubble,
@@ -2719,6 +3006,7 @@ class HybridBrain:
                 if unwrapped and not unwrapped.lstrip().startswith("{"):
                     bubble = f"{unwrapped}\n\n_(truncated at token limit)_" if truncated else unwrapped
                     return {
+                        "subvocal": "",
                         "mood": default_mood,
                         "delay_seconds": 0.2,
                         "bubble": bubble,
@@ -2731,6 +3019,7 @@ class HybridBrain:
                     }
             if truncated or text.lstrip().startswith("{"):
                 return {
+                    "subvocal": "",
                     "mood": default_mood,
                     "delay_seconds": 0.2,
                     "bubble": _TRUNCATED_NOTICE_WORKER,
@@ -2760,6 +3049,7 @@ class HybridBrain:
         except ValueError:
             if truncated:
                 return {
+                    "subvocal": "",
                     "mood": default_mood,
                     "delay_seconds": 0.2,
                     "bubble": _TRUNCATED_NOTICE_CHAT,
@@ -2832,14 +3122,23 @@ class HybridBrain:
         deepseek_err: Exception | None = None
         if not privacy_active and api_key:
             try:
+                eff_effort = self._resolve_effective_effort(
+                    mode=eff_mode,
+                    effort_override=effort_override,
+                    affect_modulation=ctx.affect_modulation,
+                    is_worker=False,
+                )
                 raw_text, p_tok, c_tok, hit_tok = await self._call_deepseek(
                     messages,
                     mode=eff_mode,
                     api_key=api_key,
                     min_max_tokens=min_max_tokens,
                     timeout_override_s=timeout_override_s,
-                    effort_override=effort_override,
+                    effort_override=eff_effort,
                     max_tokens_override=turn_max_tokens,
+                    affect_modulation=ctx.affect_modulation,
+                    surface=eff_surface,
+                    is_worker=False,
                 )
                 parsed = self._parse_output_with_salvage(
                     raw_text,
@@ -2854,16 +3153,23 @@ class HybridBrain:
                     self.stats["blocked_lookups"] += 1
                 eff_lookup = None if session_tainted else parsed["lookup"]
                 if parsed["bubble"] and eff_lookup is None:
-                    self._history.append((str(user_text).strip(), parsed["bubble"]))
+                    self._append_history_pair(
+                        str(user_text).strip(),
+                        parsed["bubble"],
+                        parsed.get("subvocal", ""),
+                    )
                     self._turn_count += 1
-                eff_effort = (
-                    effort_override
-                    if effort_override is not None
-                    else (self.config.tutor_reasoning_effort if eff_mode == "tutor" else self.config.banter_reasoning_effort)
+                eff_delay, hesitation_ms = self._apply_hesitation_floor(
+                    parsed["delay_seconds"],
+                    affect_modulation=ctx.affect_modulation,
+                    mode=eff_mode,
+                    is_user_reply=is_user_reply,
+                    is_worker=False,
                 )
+                used_effort = self._last_effort_used or eff_effort
                 return BrainResponse(
                     mood=parsed["mood"],
-                    delay_seconds=parsed["delay_seconds"],
+                    delay_seconds=eff_delay,
                     bubble=parsed["bubble"],
                     follow_up_mode=parsed["follow_up_mode"],
                     memory_candidate=None if session_tainted else parsed["memory_candidate"],
@@ -2877,11 +3183,13 @@ class HybridBrain:
                     actions=() if session_tainted else tuple(parsed["actions"]),
                     action_parse_errors=() if session_tainted else tuple(parsed["action_parse_errors"]),
                     lookup=eff_lookup,
-                    reasoning_effort_used=eff_effort,
+                    reasoning_effort_used=used_effort,
                     session_tainted=session_tainted,
                     finish_reason=self._last_finish_reason,
                     raw_provider="deepseek",
                     raw_model=self.config.deepseek_model,
+                    subvocal=str(parsed.get("subvocal", "") or ""),
+                    hesitation_ms=hesitation_ms,
                 )
             except Exception as exc:
                 deepseek_err = exc
@@ -2931,7 +3239,11 @@ class HybridBrain:
             bubble = self._tag_offline_bubble(parsed["bubble"]) if is_emergency else parsed["bubble"]
             eff_lookup_ol = None if (is_emergency or session_tainted) else parsed["lookup"]
             if bubble and (is_emergency or eff_lookup_ol is None):
-                self._history.append((str(user_text).strip(), bubble))
+                self._append_history_pair(
+                    str(user_text).strip(),
+                    bubble,
+                    parsed.get("subvocal", ""),
+                )
                 self._turn_count += 1
             return BrainResponse(
                 mood=parsed["mood"],
@@ -2948,6 +3260,7 @@ class HybridBrain:
                 lookup=eff_lookup_ol,
                 degraded_offline=is_emergency,
                 session_tainted=session_tainted,
+                subvocal=str(parsed.get("subvocal", "") or ""),
             )
         except Exception as exc:
             ollama_err = exc
@@ -3148,6 +3461,9 @@ class HybridBrain:
                     tools=step_tools,
                     tool_choice=tool_choice,
                     allow_json_mode=not is_worker,
+                    affect_modulation=None if is_worker else context.affect_modulation,
+                    surface=eff_surface,
+                    is_worker=is_worker,
                 )
                 total_p_tok += p_tok
                 total_c_tok += c_tok
@@ -3195,7 +3511,11 @@ class HybridBrain:
                     )
                     bubble = self._tag_offline_bubble(parsed["bubble"])
                     if bubble:
-                        self._history.append((str(user_text).strip(), bubble))
+                        self._append_history_pair(
+                            str(user_text).strip(),
+                            bubble,
+                            parsed.get("subvocal", ""),
+                        )
                         self._turn_count += 1
                     return BrainResponse(
                         mood=parsed["mood"],
@@ -3207,6 +3527,7 @@ class HybridBrain:
                         raw_text=raw_text,
                         degraded_offline=True,
                         session_tainted=session_tainted,
+                        subvocal=str(parsed.get("subvocal", "") or ""),
                     )
                 except Exception as oexc:
                     ollama_err = oexc
@@ -3285,11 +3606,22 @@ class HybridBrain:
                 if parsed["lookup_blocked"]:
                     self.stats["blocked_lookups"] += 1
                 if parsed["bubble"] and parsed["lookup"] is None:
-                    self._history.append((str(user_text).strip(), parsed["bubble"]))
+                    self._append_history_pair(
+                        str(user_text).strip(),
+                        parsed["bubble"],
+                        parsed.get("subvocal", ""),
+                    )
                     self._turn_count += 1
+                eff_delay, hesitation_ms = self._apply_hesitation_floor(
+                    parsed["delay_seconds"],
+                    affect_modulation=context.affect_modulation,
+                    mode=mode,
+                    is_user_reply=is_user_reply,
+                    is_worker=is_worker,
+                )
                 return BrainResponse(
                     mood=parsed["mood"],
-                    delay_seconds=parsed["delay_seconds"],
+                    delay_seconds=eff_delay,
                     bubble=parsed["bubble"],
                     follow_up_mode=parsed["follow_up_mode"],
                     memory_candidate=parsed["memory_candidate"],
@@ -3306,6 +3638,8 @@ class HybridBrain:
                     tool_calls_executed=calls_used,
                     used_dev_tools=used_dev_tools,
                     reasoning_effort_used=current_effort,
+                    subvocal=str(parsed.get("subvocal", "") or ""),
+                    hesitation_ms=hesitation_ms,
                     session_tainted=session_tainted,
                     finish_reason=self._last_finish_reason,
                     raw_provider="deepseek",
@@ -3520,10 +3854,11 @@ class HybridBrain:
         )
         self.stats["requests"] += 1
 
-        eff_effort = (
-            effort_override
-            if effort_override is not None
-            else (self.config.tutor_reasoning_effort if eff_mode == "tutor" else self.config.banter_reasoning_effort)
+        eff_effort = self._resolve_effective_effort(
+            mode=eff_mode,
+            effort_override=effort_override,
+            affect_modulation=ctx.affect_modulation,
+            is_worker=is_worker,
         )
         openai_tools = (
             registry.get_openai_tools(scope=scope)  # type: ignore[arg-type]
@@ -3698,6 +4033,13 @@ class HybridBrain:
             unprompted = tuple(cleaned_lines)
         clean_work_signal = " ".join(_UNPROMPTED_CTRL_RE.sub(" ", str(base.work_signal or "")).split())[:160]
         clean_inner_life = " ".join(_UNPROMPTED_CTRL_RE.sub(" ", str(base.inner_life_summary or "")).split())[:180]
+        raw_somatic = str(base.somatic_state or "").strip()
+        clean_somatic_lines = [
+            " ".join(_UNPROMPTED_CTRL_RE.sub(" ", ln).split()).strip()
+            for ln in raw_somatic.splitlines()
+            if ln.strip()
+        ]
+        clean_somatic = "\n".join(clean_somatic_lines)[:600]
         return BrainContext(
             local_time_str=base.local_time_str,
             active_window_process=base.active_window_process,
@@ -3724,6 +4066,8 @@ class HybridBrain:
             surface="bubble",
             auto_grounded=base.auto_grounded,
             inner_life_summary=clean_inner_life,
+            somatic_state=clean_somatic,
+            affect_modulation=base.affect_modulation,
         )
 
     async def generate_autonomous_quip(
@@ -3775,6 +4119,9 @@ class HybridBrain:
                     timeout_override_s=eff_timeout,
                     effort_override="none",
                     max_tokens_override=quip_max_tokens,
+                    affect_modulation=ctx.affect_modulation,
+                    surface="bubble",
+                    is_worker=False,
                 ),
                 timeout=eff_timeout,
             )
@@ -3826,6 +4173,7 @@ class HybridBrain:
                 raw_text=raw_text,
                 actions=(),
                 action_parse_errors=(),
+                subvocal=str(parsed.get("subvocal", "") or ""),
             )
         except (TimeoutError, httpx.TimeoutException):
             self.stats["autonomous_timeouts"] += 1
@@ -3925,6 +4273,7 @@ class HybridBrain:
                 raw_text=raw_text,
                 actions=(),
                 action_parse_errors=(),
+                subvocal=str(parsed.get("subvocal", "") or ""),
             )
         except Exception as exc:
             self.stats["deepseek_failures"] += 1
