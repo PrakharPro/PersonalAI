@@ -95,7 +95,11 @@ export function StudioView() {
             >
               <div>
                 <div className="font-semibold">{m.label}</div>
-                <div className="text-[10px] text-[var(--text-muted)]">{m.models.join(", ") || "Custom"}</div>
+                <div className="text-[10px] text-[var(--text-muted)]">
+                  {m.model_options && m.model_options.length > 0
+                    ? m.model_options.map((o) => o.label).join(", ")
+                    : m.models.join(", ") || "Custom"}
+                </div>
               </div>
               <span
                 className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${

@@ -329,10 +329,20 @@ class SettingsStudioWindow(QMainWindow):
         m_form = QFormLayout(m_box)
         self._fast_model = QComboBox()
         self._fast_model.setEditable(True)
-        self._fast_model.addItems(["", "gemini-flash-lite-latest", "gemini-2.5-flash", "deepseek-flash"])
+        self._fast_model.addItems(["", "gemini-flash-lite-latest", "gemini-4-helium", "deepseek-chat"])
         self._agent_model = QComboBox()
         self._agent_model.setEditable(True)
-        self._agent_model.addItems(["", "gemini-2.5-flash", "gemini-2.5-pro", "gemini-flash-lite-latest", "deepseek-chat"])
+        self._agent_model.addItems(
+            [
+                "",
+                "gemini-4-helium",
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-flash-lite-latest",
+                "deepseek-chat",
+                "deepseek-reasoner",
+            ]
+        )
         m_form.addRow("Fast Model (ambient quips):", self._fast_model)
         m_form.addRow("Agent Model (chat/tools/GUI):", self._agent_model)
         layout.addWidget(m_box)

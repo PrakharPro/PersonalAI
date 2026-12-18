@@ -254,13 +254,17 @@ export function Composer() {
                 title="Model Override"
               >
                 <option value="">Auto Router</option>
-                {configuredProviders.map((p) =>
-                  p.models.map((m) => (
-                    <option key={`${p.id}::${m}`} value={`${p.id}::${m}`}>
-                      {p.label}: {m}
+                {configuredProviders.map((p) => {
+                  const opts =
+                    p.model_options && p.model_options.length > 0
+                      ? p.model_options
+                      : p.models.map((m) => ({ id: m, label: m }));
+                  return opts.map((m) => (
+                    <option key={`${p.id}::${m.id}`} value={`${p.id}::${m.id}`}>
+                      {m.label}
                     </option>
-                  ))
-                )}
+                  ));
+                })}
               </select>
 
               <select

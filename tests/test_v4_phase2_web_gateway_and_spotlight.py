@@ -126,3 +126,17 @@ def test_spotlight_quick_reply_streaming_preview() -> None:
     assert x >= 6 and y >= 6
     bar.close()
     del app
+
+
+def test_workbench_host_cli_boots_as_direct_script() -> None:
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve().parent.parent / "ui" / "workbench_host.py"), "--help"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "Kiri Workbench" in proc.stdout

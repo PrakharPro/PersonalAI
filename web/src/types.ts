@@ -61,6 +61,7 @@ export interface ProviderCatalogEntry {
   base_url: string;
   configured: boolean;
   models: string[];
+  model_options?: Array<{ id: string; label: string; tier?: string }>;
 }
 
 export interface ApprovalCard {

@@ -421,8 +421,8 @@ class BrainConfig:
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
     gemini_model: str = "gemini-flash-lite-latest"
     gemini_fast_model: str = "gemini-flash-lite-latest"
-    gemini_agent_model: str = "gemini-2.5-flash"
-    gemini_deep_model: str = "gemini-2.5-pro"
+    gemini_agent_model: str = "gemini-4-helium"
+    gemini_deep_model: str = "gemini-4-neon"
     gemini_api_key_env: str = "GEMINI_API_KEY"
     gemini_banter_reasoning_effort: str = "minimal"
     gemini_tutor_reasoning_effort: str = "high"
@@ -527,8 +527,8 @@ class BrainConfig:
             gemini_model=str(raw.get("gemini_model", "gemini-flash-lite-latest")).strip() or "gemini-flash-lite-latest",
             gemini_fast_model=str(raw.get("gemini_fast_model", raw.get("gemini_model", "gemini-flash-lite-latest"))).strip()
             or "gemini-flash-lite-latest",
-            gemini_agent_model=str(raw.get("gemini_agent_model", "gemini-2.5-flash")).strip() or "gemini-2.5-flash",
-            gemini_deep_model=str(raw.get("gemini_deep_model", "gemini-2.5-pro")).strip() or "gemini-2.5-pro",
+            gemini_agent_model=str(raw.get("gemini_agent_model", "gemini-4-helium")).strip() or "gemini-4-helium",
+            gemini_deep_model=str(raw.get("gemini_deep_model", "gemini-4-neon")).strip() or "gemini-4-neon",
             gemini_api_key_env=str(raw.get("gemini_api_key_env", "GEMINI_API_KEY")).strip() or "GEMINI_API_KEY",
             gemini_banter_reasoning_effort=_norm_gemini_effort(
                 raw.get("gemini_banter_reasoning_effort"), "minimal"
@@ -3033,6 +3033,8 @@ class HybridBrain:
             surface=surface,
         )
         effort = self._map_effort_for_provider(logical_effort, provider=provider, mode=mode)
+        if is_gemini and model_name.startswith("gemini-4-") and effort == "minimal":
+            effort = "low"
         max_tokens: int | None
         if max_tokens_override is not None:
             max_tokens = None if int(max_tokens_override) <= 0 else max(16, int(max_tokens_override))

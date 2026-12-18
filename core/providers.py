@@ -32,13 +32,22 @@ class ProviderSpec:
     protocol: str = "openai_compat"  # "openai_compat" | "anthropic" | "ollama"
 
 
+MODEL_LABELS: Final[dict[str, str]] = {
+    "gemini-flash-lite-latest": "Gemini Flash-Lite (Quick)",
+    "gemini-4-helium": "Gemini 4 Helium",
+    "gemini-4-neon": "Gemini 4 Neon",
+    "gemini-4-carbon": "Gemini 4 Carbon",
+    "deepseek-chat": "DeepSeek Chat",
+    "deepseek-reasoner": "DeepSeek Reasoner",
+}
+
 PROVIDER_SPECS: Final[dict[str, ProviderSpec]] = {
     "gemini": ProviderSpec(
         id="gemini",
         label="Google Gemini",
         default_base_url="https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
         default_api_key_env="GEMINI_API_KEY",
-        models=("gemini-flash-lite-latest", "gemini-2.5-flash", "gemini-2.5-pro"),
+        models=("gemini-flash-lite-latest", "gemini-4-helium", "gemini-4-neon", "gemini-4-carbon"),
     ),
     "deepseek": ProviderSpec(
         id="deepseek",
@@ -55,7 +64,6 @@ PROVIDER_SPECS: Final[dict[str, ProviderSpec]] = {
         models=(
             "anthropic/claude-sonnet-4",
             "openai/gpt-4.1",
-            "google/gemini-2.5-pro",
             "deepseek/deepseek-chat-v3-0324",
         ),
     ),
@@ -164,6 +172,8 @@ def list_provider_catalog(brain_config: Any, persona_settings: Any = None) -> li
         if pid == "gemini":
             for attr in ("gemini_fast_model", "gemini_agent_model", "gemini_deep_model"):
                 val = str(getattr(brain_config, attr, "") or "").strip()
+                if val in ("gemini-2.5-flash", "gemini-2.5-pro", "gemini-4-hydrogen"):
+                    continue
                 if val and val not in models:
                     models.append(val)
         elif pid == "deepseek":
@@ -177,6 +187,14 @@ def list_provider_catalog(brain_config: Any, persona_settings: Any = None) -> li
                 models.insert(0, cfg_m)
 
         base_url = str(getattr(brain_config, f"{pid}_base_url", spec.default_base_url) or spec.default_base_url)
+        model_options = [
+            {
+                "id": m,
+                "label": MODEL_LABELS.get(m, m),
+                "tier": "quick" if "flash-lite" in m else "latest",
+            }
+            for m in models
+        ]
         out.append(
             {
                 "id": pid,
@@ -185,6 +203,7 @@ def list_provider_catalog(brain_config: Any, persona_settings: Any = None) -> li
                 "base_url": base_url,
                 "configured": bool(key),
                 "models": models,
+                "model_options": model_options,
             }
         )
     return out
