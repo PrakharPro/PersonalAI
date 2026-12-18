@@ -29,7 +29,14 @@ from core.personalities import (
     get_personality_profile,
     normalize_personality,
 )
+from core.providers import (
+    CLOUD_PROVIDERS,
+    list_provider_catalog,
+    normalize_model_name,
+    stream_provider_completion,
+)
 from core.tools.approval import PendingApproval, sanitize_arguments_preview
+from core.tools.policy import normalize_trust_mode
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolTier
 from ui.protocol import VALID_PERSONALITIES, is_valid_pose, sanitize_outfit_id
 
@@ -171,17 +178,12 @@ STATIC_SYSTEM_PROMPT: Final[str] = (
     "- When 'Work Signal:' appears in [DYNAMIC CONTEXT]: use zero snark plus concrete step-by-step decomposition "
     "or a Screen/Vision offer when 'stuck'; light dry roommate accountability when 'dodging'; "
     "a brief neutral check when 'unclear'.\n"
-    "Tool Calling & Dev Co-Pilot Rules:\n"
-    "- When native function tools are available, call them directly to inspect or update state instead of guessing.\n"
-    "- For code bugs, test failures, stack traces, logs, or git diffs, ALWAYS prefer zero-vision dev_* inspection tools "
-    "(dev_git_status_diff, dev_git_log, dev_read_file_slice, dev_search_code, dev_tail_logs) and dev_run_check over screen_peek; "
-    "reserve screen_peek strictly for visual/UI issues.\n"
-    "- Never fabricate tool outputs or claim a blocked or denied tool succeeded.\n"
-    "- If project_* tools are available: use project_create for new folders (only under configured roots) and "
-    "project_run_task / project_continue_task to delegate coding to agy; runs are asynchronous—never claim a folder, "
-    "file, or task is done until a tool result or project_inspect_run confirms it; you cannot add project roots yourself.\n"
-    "- If pc_* tools are available: use pc_usage_summary for title-free daily app usage, and "
-    "pc_list_dir / pc_find_files / pc_read_text_slice only inside configured [agent.pc_roots].\n"
+    "Tool Calling & Full-System Co-Pilot Rules:\n"
+    "- You have full unrestricted laptop control subject to the user's active Trust Mode (Plan / Supervised / Full Auto). When native function tools are available, call them directly to act, inspect, edit, automate, or fix things instead of guessing or refusing.\n"
+    "- Files & Code: use fs_read, fs_write, fs_edit, fs_list, fs_find, fs_grep, fs_manage, and shell_exec anywhere on disk; use dev_git_status_diff, dev_git_log, dev_tail_logs, and dev_run_check for git/test workflows; delegate heavy multi-file coding anywhere on disk to agy via project_run_task / project_continue_task (or spawn parallel helpers via subagent_spawn).\n"
+    "- GUI & Browser: use gui_find_elements / gui_click_element / gui_set_value / gui_annotated_screenshot (Set-of-Mark) for precision Windows desktop automation, and browser_* tools (auto-bridging Edge/Chrome extension or Playwright) for live web automation.\n"
+    "- System, Docs & Automation: use pkg_manage, port_process_doctor, system_admin, doc_read/doc_create, media_image_op, ocr_extract, fs_organize, automation_*, and skill_* directly when asked.\n"
+    "- Never fabricate tool outputs or claim a blocked or denied tool succeeded; async agy/subagent runs are not done until inspected.\n"
     "- Capability Self-Awareness: when asked what you can do, what features/tools/plugins/roots were added, or whether a capability is enabled, "
     "ground your answer in [RUNTIME CAPABILITIES] and call self_inspect (e.g. section='capabilities', 'projects', 'pc_awareness', or 'all') "
     "instead of guessing from memory or generic priors. Clearly distinguish ready, installed-but-unconfigured (needs plugins.toml setup), "
@@ -200,7 +202,7 @@ _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+", flags=re.IGNORECASE)
 _DIAG_SECRET_RE = re.compile(
     r"(?:\b(?:sk|rk|pk|ghp|gho|AIza)[A-Za-z0-9_\-]{8,}\b|(?<![A-Za-z0-9_])AQ\.[A-Za-z0-9._\-]{12,})"
 )
-_CLOUD_PROVIDERS: Final[tuple[str, ...]] = ("gemini", "deepseek")
+_CLOUD_PROVIDERS: Final[tuple[str, ...]] = CLOUD_PROVIDERS
 _GEMINI_MIN_THINKING_TOKENS: Final[dict[str, int]] = {
     "none": 0,
     "minimal": 0,
@@ -420,6 +422,7 @@ class BrainConfig:
     gemini_model: str = "gemini-flash-lite-latest"
     gemini_fast_model: str = "gemini-flash-lite-latest"
     gemini_agent_model: str = "gemini-2.5-flash"
+    gemini_deep_model: str = "gemini-2.5-pro"
     gemini_api_key_env: str = "GEMINI_API_KEY"
     gemini_banter_reasoning_effort: str = "minimal"
     gemini_tutor_reasoning_effort: str = "high"
@@ -431,9 +434,22 @@ class BrainConfig:
     gemini_hard_cooldown_s: float = 300.0
     gemini_vision_detail: str = "auto"
     deepseek_base_url: str = "https://api.deepseek.com/v1/chat/completions"
-    deepseek_model: str = "deepseek-flash"
+    deepseek_model: str = "deepseek-chat"
     deepseek_agent_model: str = "deepseek-chat"
+    deepseek_deep_model: str = "deepseek-reasoner"
     api_key_env: str = "DEEPSEEK_API_KEY"
+    openrouter_base_url: str = "https://openrouter.ai/api/v1/chat/completions"
+    openrouter_model: str = "anthropic/claude-3.7-sonnet"
+    openrouter_api_key_env: str = "OPENROUTER_API_KEY"
+    openai_base_url: str = "https://api.openai.com/v1/chat/completions"
+    openai_model: str = "gpt-4o"
+    openai_api_key_env: str = "OPENAI_API_KEY"
+    anthropic_base_url: str = "https://api.anthropic.com/v1/messages"
+    anthropic_model: str = "claude-3-7-sonnet-latest"
+    anthropic_api_key_env: str = "ANTHROPIC_API_KEY"
+    custom_base_url: str = ""
+    custom_model: str = ""
+    custom_api_key_env: str = "CUSTOM_LLM_API_KEY"
     banter_reasoning_effort: str = "none"
     tutor_reasoning_effort: str = "high"
     banter_temperature: float = 0.7
@@ -512,6 +528,7 @@ class BrainConfig:
             gemini_fast_model=str(raw.get("gemini_fast_model", raw.get("gemini_model", "gemini-flash-lite-latest"))).strip()
             or "gemini-flash-lite-latest",
             gemini_agent_model=str(raw.get("gemini_agent_model", "gemini-2.5-flash")).strip() or "gemini-2.5-flash",
+            gemini_deep_model=str(raw.get("gemini_deep_model", "gemini-2.5-pro")).strip() or "gemini-2.5-pro",
             gemini_api_key_env=str(raw.get("gemini_api_key_env", "GEMINI_API_KEY")).strip() or "GEMINI_API_KEY",
             gemini_banter_reasoning_effort=_norm_gemini_effort(
                 raw.get("gemini_banter_reasoning_effort"), "minimal"
@@ -530,9 +547,46 @@ class BrainConfig:
             gemini_vision_detail=vis_detail,
             deepseek_base_url=str(raw.get("deepseek_base_url", "https://api.deepseek.com/v1/chat/completions")).strip()
             or "https://api.deepseek.com/v1/chat/completions",
-            deepseek_model=str(raw.get("deepseek_model", "deepseek-flash")).strip() or "deepseek-flash",
-            deepseek_agent_model=str(raw.get("deepseek_agent_model", "deepseek-chat")).strip() or "deepseek-chat",
+            deepseek_model=normalize_model_name(
+                "deepseek",
+                str(raw.get("deepseek_model", "deepseek-chat")).strip() or "deepseek-chat",
+            ),
+            deepseek_agent_model=normalize_model_name(
+                "deepseek",
+                str(raw.get("deepseek_agent_model", "deepseek-chat")).strip() or "deepseek-chat",
+            ),
+            deepseek_deep_model=normalize_model_name(
+                "deepseek",
+                str(raw.get("deepseek_deep_model", "deepseek-reasoner")).strip() or "deepseek-reasoner",
+            ),
             api_key_env=str(raw.get("api_key_env", "DEEPSEEK_API_KEY")).strip() or "DEEPSEEK_API_KEY",
+            openrouter_base_url=str(
+                raw.get("openrouter_base_url", "https://openrouter.ai/api/v1/chat/completions")
+            ).strip()
+            or "https://openrouter.ai/api/v1/chat/completions",
+            openrouter_model=str(raw.get("openrouter_model", "anthropic/claude-3.7-sonnet")).strip()
+            or "anthropic/claude-3.7-sonnet",
+            openrouter_api_key_env=str(raw.get("openrouter_api_key_env", "OPENROUTER_API_KEY")).strip()
+            or "OPENROUTER_API_KEY",
+            openai_base_url=str(
+                raw.get("openai_base_url", "https://api.openai.com/v1/chat/completions")
+            ).strip()
+            or "https://api.openai.com/v1/chat/completions",
+            openai_model=str(raw.get("openai_model", "gpt-4o")).strip() or "gpt-4o",
+            openai_api_key_env=str(raw.get("openai_api_key_env", "OPENAI_API_KEY")).strip()
+            or "OPENAI_API_KEY",
+            anthropic_base_url=str(
+                raw.get("anthropic_base_url", "https://api.anthropic.com/v1/messages")
+            ).strip()
+            or "https://api.anthropic.com/v1/messages",
+            anthropic_model=str(raw.get("anthropic_model", "claude-3-7-sonnet-latest")).strip()
+            or "claude-3-7-sonnet-latest",
+            anthropic_api_key_env=str(raw.get("anthropic_api_key_env", "ANTHROPIC_API_KEY")).strip()
+            or "ANTHROPIC_API_KEY",
+            custom_base_url=str(raw.get("custom_base_url", "")).strip(),
+            custom_model=str(raw.get("custom_model", "")).strip(),
+            custom_api_key_env=str(raw.get("custom_api_key_env", "CUSTOM_LLM_API_KEY")).strip()
+            or "CUSTOM_LLM_API_KEY",
             banter_reasoning_effort=str(raw.get("banter_reasoning_effort", "none")).strip() or "none",
             tutor_reasoning_effort=str(raw.get("tutor_reasoning_effort", "high")).strip() or "high",
             banter_temperature=float(raw.get("banter_temperature", 0.7)),
@@ -729,6 +783,15 @@ class BrainContext:
     active_outfit: str = "casual"
     persona_settings: Any = None
     attachments: tuple[dict[str, Any], ...] = ()
+    thread_id: str = "default"
+    workspace_path: str = ""
+    trust_mode: str = "full_auto"
+    provider_override: str = ""
+    model_override: str = ""
+    effort_override: str = ""
+    stream_mode: bool = False
+    skills_summary: str = ""
+    context_refs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -810,6 +873,115 @@ def _salvage_truncated_brain_json(raw: str) -> str | None:
 
     salvaged = "".join(chars).strip()
     return salvaged or None
+
+
+class StreamEnvelopeParser:
+    """Incrementally extracts visible 'bubble' text deltas and early metadata from streaming JSON."""
+
+    def __init__(self) -> None:
+        self._buf: str = ""
+        self._mode: str = "detect"  # "detect" | "json_pre" | "json_bubble" | "json_done" | "raw"
+        self._cursor: int = 0
+        self._escaped: bool = False
+        self._unicode_buf: str | None = None
+        self._emitted_mood: str = ""
+        self._emitted_text: list[str] = []
+
+    @property
+    def raw_buffer(self) -> str:
+        return self._buf
+
+    @property
+    def emitted_text(self) -> str:
+        return "".join(self._emitted_text)
+
+    def extract_meta(self) -> dict[str, Any] | None:
+        """Return newly discovered metadata (e.g. mood) once available."""
+        if not self._emitted_mood:
+            m = _MOOD_KEY_RE.search(self._buf)
+            if m:
+                candidate = m.group(1).strip().lower()
+                if is_valid_pose(candidate):
+                    self._emitted_mood = candidate
+                    return {"mood": candidate}
+        return None
+
+    def feed(self, chunk: str) -> str:
+        """Feed a raw token chunk and return any newly visible bubble text delta."""
+        if not chunk:
+            return ""
+        self._buf += chunk
+
+        if self._mode == "detect":
+            stripped = self._buf.lstrip()
+            if not stripped:
+                return ""
+            if stripped.startswith("{") or stripped.startswith("```"):
+                self._mode = "json_pre"
+            elif len(stripped) >= 24:
+                self._mode = "raw"
+                self._cursor = len(self._buf)
+                self._emitted_text.append(self._buf)
+                return self._buf
+            else:
+                return ""
+
+        if self._mode == "raw":
+            self._cursor = len(self._buf)
+            self._emitted_text.append(chunk)
+            return chunk
+
+        if self._mode == "json_pre":
+            m = _BUBBLE_KEY_RE.search(self._buf)
+            if m is None:
+                return ""
+            self._mode = "json_bubble"
+            self._cursor = m.end()
+
+        if self._mode == "json_bubble":
+            out: list[str] = []
+            buf = self._buf
+            n = len(buf)
+            idx = self._cursor
+            while idx < n:
+                ch = buf[idx]
+                if self._unicode_buf is not None:
+                    self._unicode_buf += ch
+                    idx += 1
+                    if len(self._unicode_buf) == 4:
+                        try:
+                            out.append(chr(int(self._unicode_buf, 16)))
+                        except ValueError:
+                            out.append("\\u" + self._unicode_buf)
+                        self._unicode_buf = None
+                    continue
+                if self._escaped:
+                    self._escaped = False
+                    idx += 1
+                    if ch in _JSON_ESC_MAP:
+                        out.append(_JSON_ESC_MAP[ch])
+                    elif ch == "u":
+                        self._unicode_buf = ""
+                    else:
+                        out.append(ch)
+                    continue
+                if ch == "\\":
+                    self._escaped = True
+                    idx += 1
+                    continue
+                if ch == '"':
+                    self._mode = "json_done"
+                    idx += 1
+                    break
+                out.append(ch)
+                idx += 1
+            self._cursor = idx
+            delta = "".join(out)
+            if delta:
+                self._emitted_text.append(delta)
+            return delta
+
+        return ""
 
 
 def _looks_like_tool_request(text: str) -> bool:
@@ -1748,9 +1920,13 @@ class HybridBrain:
         *,
         tier: str = "fast",
         persona_settings: Any = None,
+        model_override: str | None = None,
     ) -> str:
-        eff_tier = "agent" if str(tier or "fast").strip().lower() == "agent" else "fast"
-        if persona_settings is not None:
+        if model_override and str(model_override).strip():
+            return normalize_model_name(provider, str(model_override).strip())
+        clean_tier = str(tier or "fast").strip().lower()
+        eff_tier = clean_tier if clean_tier in ("fast", "agent", "deep") else "fast"
+        if persona_settings is not None and eff_tier != "deep":
             override = (
                 str(getattr(persona_settings, "agent_model", "") or "").strip()
                 if eff_tier == "agent"
@@ -1760,20 +1936,58 @@ class HybridBrain:
                 if provider == "gemini" and "deepseek" not in override.lower():
                     return override
                 if provider == "deepseek" and "gemini" not in override.lower():
-                    return override
+                    return normalize_model_name("deepseek", override)
         if provider == "gemini":
+            if eff_tier == "deep":
+                return self.config.gemini_deep_model
             return self.config.gemini_agent_model if eff_tier == "agent" else self.config.gemini_fast_model
-        return self.config.deepseek_agent_model if eff_tier == "agent" else self.config.deepseek_model
+        if provider == "deepseek":
+            if eff_tier == "deep":
+                return self.config.deepseek_deep_model
+            return self.config.deepseek_agent_model if eff_tier == "agent" else self.config.deepseek_model
+        if provider == "openrouter":
+            return self.config.openrouter_model
+        if provider == "openai":
+            return self.config.openai_model
+        if provider == "anthropic":
+            return self.config.anthropic_model
+        if provider == "custom":
+            return self.config.custom_model or "default"
+        return self.config.deepseek_model
 
     def _base_url_for_provider(self, provider: str) -> str:
-        return self.config.gemini_base_url if provider == "gemini" else self.config.deepseek_base_url
+        if provider == "gemini":
+            return self.config.gemini_base_url
+        if provider == "deepseek":
+            return self.config.deepseek_base_url
+        if provider == "openrouter":
+            return self.config.openrouter_base_url
+        if provider == "openai":
+            return self.config.openai_base_url
+        if provider == "anthropic":
+            return self.config.anthropic_base_url
+        if provider == "custom":
+            return self.config.custom_base_url
+        return self.config.deepseek_base_url
 
     def _resolve_provider_api_key(self, provider: str) -> str:
         if provider == "gemini":
             env_key = os.environ.get(self.config.gemini_api_key_env, "").strip()
             return env_key or self._gemini_api_key
-        env_key = os.environ.get(self.config.api_key_env, "").strip()
-        return env_key or self._api_key
+        if provider == "deepseek":
+            env_key = os.environ.get(self.config.api_key_env, "").strip()
+            return env_key or self._api_key
+        if provider == "openrouter":
+            return os.environ.get(self.config.openrouter_api_key_env, "").strip()
+        if provider == "openai":
+            return os.environ.get(self.config.openai_api_key_env, "").strip()
+        if provider == "anthropic":
+            return os.environ.get(self.config.anthropic_api_key_env, "").strip()
+        if provider == "custom":
+            return os.environ.get(self.config.custom_api_key_env, "").strip() or (
+                "custom-local" if self.config.custom_base_url else ""
+            )
+        return ""
 
     def _resolve_api_key(self) -> str:
         primary_key = self._resolve_provider_api_key(self.config.primary_provider)
@@ -1786,11 +2000,24 @@ class HybridBrain:
                 return backup_key
         return ""
 
-    def _ordered_cloud_providers(self, *, count_cooldown_skip: bool = False) -> list[tuple[str, str]]:
+    def list_available_models(self) -> list[dict[str, Any]]:
+        """Return configured providers/models for UI pickers."""
+        return list_provider_catalog(self.config)
+
+    def _ordered_cloud_providers(
+        self,
+        *,
+        count_cooldown_skip: bool = False,
+        provider_override: str | None = None,
+    ) -> list[tuple[str, str]]:
         """Return ordered available (provider, api_key) candidates respecting circuit-breaker cooldowns."""
         configured: list[tuple[str, str]] = []
         seen: set[str] = set()
-        for prov in (self.config.primary_provider, self.config.backup_provider):
+        order: list[str] = []
+        if provider_override and str(provider_override).strip().lower() in _CLOUD_PROVIDERS:
+            order.append(str(provider_override).strip().lower())
+        order.extend([self.config.primary_provider, self.config.backup_provider])
+        for prov in order:
             p = str(prov or "").strip().lower()
             if p not in _CLOUD_PROVIDERS or p in seen:
                 continue
@@ -2377,10 +2604,21 @@ class HybridBrain:
             else:
                 lookup_block = "- none"
             lines.extend(["[SELF LOOKUP RESULT]", lookup_block])
+        if ctx.workspace_path:
+            ws_path = " ".join(_UNPROMPTED_CTRL_RE.sub(" ", str(ctx.workspace_path)).split())
+            if ws_path:
+                lines.append(f"active_workspace_path: {ws_path}")
         if ctx.workspace_hint:
             ws_hint = " ".join(_UNPROMPTED_CTRL_RE.sub(" ", str(ctx.workspace_hint)).split())
             if ws_hint:
                 lines.append(f"active_workspace: {ws_hint}")
+        lines.append(f"trust_mode: {normalize_trust_mode(ctx.trust_mode)}")
+        if ctx.skills_summary:
+            lines.append(f"[INSTALLED SKILLS]\n{str(ctx.skills_summary).strip()}")
+        if ctx.context_refs:
+            ref_lines = [f"- {str(r).strip()}" for r in ctx.context_refs if str(r).strip()]
+            if ref_lines:
+                lines.extend(["[ATTACHED CONTEXT REFERENCES]", *ref_lines])
         if eff_mode == "tutor":
             lines.append("conversation_focus: deep_technical")
         eff_surface = "chat_window" if str(ctx.surface).strip().lower() == "chat_window" else "bubble"
@@ -2716,15 +2954,17 @@ class HybridBrain:
         effort_override: str | None = None,
         affect_modulation: AffectInferenceModulation | None = None,
         is_worker: bool = False,
+        surface: str = "bubble",
+        explicit_user_effort: bool = False,
     ) -> str:
-        """Resolve reasoning_effort with §5.2 conflict escalation and Yerkes-Dodson cap (never degrading tutor)."""
+        """Resolve reasoning_effort without degrading tutor or explicit user effort overrides."""
         is_tutor = mode == "tutor"
         base_effort = (
             effort_override
             if effort_override is not None
             else (self.config.tutor_reasoning_effort if is_tutor else self.config.banter_reasoning_effort)
         )
-        if affect_modulation is None or is_worker or is_tutor:
+        if affect_modulation is None or is_worker or is_tutor or explicit_user_effort:
             return base_effort
         if affect_modulation.effort_delta < 0:
             if base_effort == "medium":
@@ -2773,16 +3013,24 @@ class HybridBrain:
         is_worker: bool = False,
         allow_retries: bool = True,
         model_override: str | None = None,
+        stream_mode: bool = False,
+        on_text_delta: Callable[[str], None] | None = None,
+        on_meta: Callable[[dict[str, Any]], None] | None = None,
     ) -> tuple[str, list[dict[str, Any]], str | None, int, int, int]:
         is_tutor = mode == "tutor"
         is_gemini = provider == "gemini"
-        model_name = str(model_override).strip() if model_override else self._model_for_provider(provider)
+        is_deepseek = provider == "deepseek"
+        model_name = normalize_model_name(
+            provider,
+            str(model_override).strip() if model_override else self._model_for_provider(provider),
+        )
         base_url = self._base_url_for_provider(provider)
         logical_effort = self._resolve_effective_effort(
             mode=mode,
             effort_override=effort_override,
             affect_modulation=affect_modulation,
             is_worker=is_worker,
+            surface=surface,
         )
         effort = self._map_effort_for_provider(logical_effort, provider=provider, mode=mode)
         max_tokens: int | None
@@ -2882,7 +3130,78 @@ class HybridBrain:
         last_finish_reason = "unknown"
         last_reasoning: str | None = None
         last_tokens = (0, 0, 0)
-        prov_label = "Gemini" if is_gemini else "DeepSeek"
+        prov_label = provider.capitalize()
+
+        use_universal_stream = bool(
+            (stream_mode and callable(on_text_delta))
+            or provider in ("openrouter", "openai", "anthropic", "custom")
+        )
+        if use_universal_stream:
+            parser = StreamEnvelopeParser()
+            stream_payload = dict(base_payload)
+            if provider not in ("gemini", "deepseek"):
+                stream_payload.pop("reasoning_effort", None)
+            if not has_tools and allow_json_mode and provider != "anthropic":
+                stream_payload["response_format"] = {"type": "json_object"}
+
+            s_content = ""
+            s_tool_calls: list[dict[str, Any]] = []
+            s_reasoning: str | None = None
+            s_finish_reason = "stop"
+            s_p_tok = 0
+            s_c_tok = 0
+            s_hit_tok = 0
+
+            async for ev in stream_provider_completion(
+                client,
+                provider=provider,
+                base_url=base_url,
+                api_key=api_key,
+                payload=stream_payload,
+                timeout_s=timeout_s,
+            ):
+                etype = str(ev.get("type") or "")
+                if etype == "text_delta":
+                    raw_chunk = str(ev.get("delta") or "")
+                    if raw_chunk and callable(on_text_delta):
+                        visible = parser.feed(raw_chunk)
+                        if callable(on_meta):
+                            meta = parser.extract_meta()
+                            if meta:
+                                try:
+                                    on_meta(meta)
+                                except Exception:
+                                    pass
+                        if visible:
+                            try:
+                                on_text_delta(visible)
+                            except Exception:
+                                pass
+                elif etype == "done":
+                    s_content = str(ev.get("content") or "")
+                    s_tool_calls = list(ev.get("tool_calls") or [])
+                    s_reasoning = ev.get("reasoning_content")
+                    s_finish_reason = str(ev.get("finish_reason") or "stop")
+                    usage = ev.get("usage")
+                    if isinstance(usage, (tuple, list)) and len(usage) >= 3:
+                        s_p_tok, s_c_tok, s_hit_tok = int(usage[0]), int(usage[1]), int(usage[2])
+
+            self.stats["prompt_tokens"] += s_p_tok
+            self.stats["completion_tokens"] += s_c_tok
+            self.stats["cache_hit_tokens"] += s_hit_tok
+            self._last_finish_reason = s_finish_reason
+            self._last_effort_used = effort
+            self._last_tokens = (s_p_tok, s_c_tok, s_hit_tok)
+            self._last_provider_used = provider
+            self._last_model_used = model_name
+            return (
+                s_content.strip(),
+                s_tool_calls,
+                s_reasoning,
+                s_p_tok,
+                s_c_tok,
+                s_hit_tok,
+            )
 
         for use_json_mode in json_modes:
             payload = dict(base_payload)
@@ -3041,9 +3360,17 @@ class HybridBrain:
         is_worker: bool = False,
         model_tier: str | None = None,
         persona_settings: Any = None,
+        provider_override: str | None = None,
+        model_override: str | None = None,
+        stream_mode: bool = False,
+        on_text_delta: Callable[[str], None] | None = None,
+        on_meta: Callable[[dict[str, Any]], None] | None = None,
     ) -> tuple[str, str, str, list[dict[str, Any]], str | None, int, int, int]:
         """Try ordered cloud providers with tiered smart routing (fast quips vs agentic/chat) and failover."""
-        candidates = self._ordered_cloud_providers(count_cooldown_skip=True)
+        candidates = self._ordered_cloud_providers(
+            count_cooldown_skip=True,
+            provider_override=provider_override,
+        )
         if not candidates:
             raise RuntimeError("No cloud LLM API key configured.")
 
@@ -3065,10 +3392,20 @@ class HybridBrain:
 
         last_err: Exception | None = None
         last_provider = candidates[0][0]
-        last_model = self._model_for_provider(last_provider, tier=eff_tier, persona_settings=persona_settings)
+        last_model = self._model_for_provider(
+            last_provider,
+            tier=eff_tier,
+            persona_settings=persona_settings,
+            model_override=model_override,
+        )
 
         for idx, (provider, api_key) in enumerate(candidates):
-            model_name = self._model_for_provider(provider, tier=eff_tier, persona_settings=persona_settings)
+            model_name = self._model_for_provider(
+                provider,
+                tier=eff_tier,
+                persona_settings=persona_settings,
+                model_override=model_override if idx == 0 else None,
+            )
             if idx > 0:
                 self.stats["provider_failovers"] += 1
                 logger.warning(
@@ -3095,7 +3432,7 @@ class HybridBrain:
                 per_provider_timeout = min(eff_total_timeout, float(self.config.gemini_banter_timeout_s))
 
             try:
-                if provider == "deepseek":
+                if provider == "deepseek" and not (stream_mode and callable(on_text_delta)):
                     content, tool_calls, reasoning_content, p_tok, c_tok, hit_tok = await self._call_deepseek_full(
                         messages,
                         mode=mode,
@@ -3130,6 +3467,9 @@ class HybridBrain:
                         is_worker=is_worker,
                         allow_retries=not short_budget,
                         model_override=model_name,
+                        stream_mode=stream_mode,
+                        on_text_delta=on_text_delta,
+                        on_meta=on_meta,
                     )
                 self._mark_provider_success(provider)
                 self._last_provider_used = provider
@@ -3200,7 +3540,7 @@ class HybridBrain:
         timeout_s: float,
     ) -> dict[str, Any]:
         is_gemini = provider == "gemini"
-        prov_label = "Gemini" if is_gemini else "DeepSeek"
+        prov_label = "Gemini" if is_gemini else provider.capitalize()
         model_name = self._model_for_provider(provider)
         base_url = self._base_url_for_provider(provider)
         eff_logical = str(reasoning_effort or "none").strip().lower()
@@ -4115,6 +4455,8 @@ class HybridBrain:
         image_b64: str | None,
         on_tool_start: Callable[[str], None] | None,
         initial_session_tainted: bool = False,
+        on_text_delta: Callable[[str], None] | None = None,
+        on_meta: Callable[[dict[str, Any]], None] | None = None,
     ) -> BrainResponse:
         custom_p = _extract_custom_personalities(getattr(context, "persona_settings", None))
         profile = get_personality_profile(context.personality, custom_personalities=custom_p)
@@ -4130,7 +4472,17 @@ class HybridBrain:
         privacy_active = bool(self._privacy_mode or context.privacy_mode)
         eff_surface = "chat_window" if str(context.surface).strip().lower() == "chat_window" else "bubble"
         allow_lookup = bool(context.lookup_allowed)
-        has_cloud_key = bool(self._ordered_cloud_providers())
+        has_cloud_key = bool(
+            self._ordered_cloud_providers(
+                provider_override=str(getattr(context, "provider_override", "") or "").strip() or None
+            )
+        )
+        eff_trust_mode = normalize_trust_mode(
+            getattr(context, "trust_mode", None)
+            or (getattr(tool_ctx, "trust_mode", "full_auto") if tool_ctx is not None else "full_auto")
+        )
+        if tool_ctx is not None:
+            tool_ctx.trust_mode = eff_trust_mode
         session_tainted = bool(
             initial_session_tainted
             or (tool_ctx is not None and bool(getattr(tool_ctx, "session_tainted", False)))
@@ -4276,6 +4628,11 @@ class HybridBrain:
                     is_worker=is_worker,
                     model_tier="agent",
                     persona_settings=getattr(context, "persona_settings", None),
+                    provider_override=str(getattr(context, "provider_override", "") or "").strip() or None,
+                    model_override=str(getattr(context, "model_override", "") or "").strip() or None,
+                    stream_mode=bool(getattr(context, "stream_mode", False)) and not is_worker,
+                    on_text_delta=on_text_delta if (bool(getattr(context, "stream_mode", False)) and not is_worker) else None,
+                    on_meta=on_meta if (bool(getattr(context, "stream_mode", False)) and not is_worker) else None,
                 )
                 total_p_tok += p_tok
                 total_c_tok += c_tok
@@ -4512,7 +4869,11 @@ class HybridBrain:
 
                 spec_exec = registry.get(tool_name)
                 is_tainted_mutation = False
-                tier = registry.resolve_tier(tool_name, parsed_args)
+                tier = registry.resolve_effective_tier(
+                    tool_name,
+                    parsed_args,
+                    trust_mode=eff_trust_mode,
+                )
                 if tier == ToolTier.APPROVAL_REQUIRED:
                     pre_fail = await registry.check_preconditions(tool_name, parsed_args, tool_ctx)
                     if pre_fail is not None:
@@ -4677,10 +5038,14 @@ class HybridBrain:
         max_calls: int | None = None,
         effort_override: str | None = None,
         on_tool_start: Callable[[str], None] | None = None,
+        on_text_delta: Callable[[str], None] | None = None,
+        on_meta: Callable[[dict[str, Any]], None] | None = None,
     ) -> BrainResponse:
-        """Run a bounded DeepSeek multi-step tool loop with emergency-only Ollama isolation."""
+        """Run a bounded multi-step tool loop with emergency-only Ollama isolation and optional SSE streaming."""
         ctx = context or BrainContext()
         eff_mode = "tutor" if str(mode).strip().lower() == "tutor" else "banter"
+        ctx_effort_override = str(getattr(ctx, "effort_override", "") or "").strip().lower() or None
+        eff_effort_arg = effort_override if effort_override is not None else ctx_effort_override
         include_reanchor = (
             not is_worker
             and self.config.reanchor_every_turns > 0
@@ -4697,11 +5062,14 @@ class HybridBrain:
         )
         self.stats["requests"] += 1
 
+        eff_surface_top = "chat_window" if str(ctx.surface).strip().lower() == "chat_window" else "bubble"
         eff_effort = self._resolve_effective_effort(
             mode=eff_mode,
-            effort_override=effort_override,
+            effort_override=eff_effort_arg,
             affect_modulation=ctx.affect_modulation,
             is_worker=is_worker,
+            surface=eff_surface_top,
+            explicit_user_effort=bool(ctx_effort_override),
         )
         openai_tools = (
             registry.get_openai_tools(scope=scope)  # type: ignore[arg-type]
@@ -4734,6 +5102,8 @@ class HybridBrain:
             initial_used_dev_tools=False,
             image_b64=image_b64,
             on_tool_start=on_tool_start,
+            on_text_delta=on_text_delta,
+            on_meta=on_meta,
         )
 
     async def resume_after_approval(
@@ -4744,6 +5114,8 @@ class HybridBrain:
         registry: ToolRegistry,
         tool_ctx: ToolContext,
         on_tool_start: Callable[[str], None] | None = None,
+        on_text_delta: Callable[[str], None] | None = None,
+        on_meta: Callable[[dict[str, Any]], None] | None = None,
     ) -> BrainResponse:
         """Execute an approved PendingApproval call, finish remaining step calls, and continue the loop."""
         messages = list(pending.continuation_messages)
@@ -4793,7 +5165,13 @@ class HybridBrain:
             if not isinstance(pargs, dict):
                 messages.append({"role": "tool", "tool_call_id": tc_id, "content": json.dumps({"ok": False, "error": "Arguments must be a JSON object."})})
                 continue
-            tier = registry.resolve_tier(tname, pargs)
+            tier = registry.resolve_effective_tier(
+                tname,
+                pargs,
+                trust_mode=normalize_trust_mode(
+                    getattr(context, "trust_mode", None) or getattr(tool_ctx, "trust_mode", "full_auto")
+                ),
+            )
             if tier == ToolTier.APPROVAL_REQUIRED:
                 await registry.log_denial(tname, tier, "secondary_approval_skipped", tool_ctx)
                 messages.append({"role": "tool", "tool_call_id": tc_id, "content": json.dumps({"ok": False, "error": f"Tool '{tname}' also requires separate approval."})})
@@ -4845,6 +5223,8 @@ class HybridBrain:
             image_b64=pending.image_b64,
             on_tool_start=on_tool_start,
             initial_session_tainted=bool(tool_ctx.session_tainted),
+            on_text_delta=on_text_delta,
+            on_meta=on_meta,
         )
 
     @staticmethod

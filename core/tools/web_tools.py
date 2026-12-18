@@ -194,31 +194,62 @@ async def _handle_web_download(args: dict[str, Any], _ctx: ToolContext) -> ToolR
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Download failed: {exc}"}), summary="download failed")
 
 
+async def _call_playwright_fallback(action: str, params: dict[str, Any]) -> ToolResult:
+    from core.tools.browser_playwright import get_playwright_controller
+
+    pw = get_playwright_controller()
+    try:
+        if action == "list_tabs":
+            res = await pw.list_tabs()
+        elif action in ("open_tab", "navigate"):
+            res = await pw.navigate(str(params.get("url") or "about:blank"))
+        elif action == "read_page":
+            res = await pw.get_page_text(max_chars=int(params.get("max_chars") or 12_000))
+        elif action == "click":
+            sel = str(params.get("selector") or "").strip()
+            if not sel and params.get("text"):
+                sel = f"text={params['text']}"
+            res = await pw.click(sel or "body")
+        elif action == "type":
+            sel = str(params.get("selector") or "input,textarea")
+            res = await pw.type_text(sel, str(params.get("text") or ""), submit=bool(params.get("submit", False)))
+        elif action == "eval":
+            res = await pw.eval_js(str(params.get("code") or ""))
+        elif action == "scroll":
+            res = await pw.scroll(dy=int(params.get("dy") or 600), dx=int(params.get("dx") or 0))
+        elif action == "screenshot":
+            res = await pw.screenshot(full_page=bool(params.get("full_page", False)))
+            img_b64 = res.pop("image_b64", None)
+            return ToolResult(ok=True, output=json.dumps(res, ensure_ascii=False), summary="browser.screenshot (playwright)", image_b64=img_b64)
+        elif action == "wait":
+            res = await pw.wait_for(selector=params.get("selector"), timeout_ms=int(params.get("timeout_ms") or 10_000))
+        else:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Unsupported Playwright fallback action: {action}"}), summary=f"unsupported {action}")
+        return ToolResult(ok=bool(res.get("ok", True)), output=json.dumps(res, ensure_ascii=False), summary=f"browser.{action} (playwright)")
+    except Exception as exc:
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc), "backend": "playwright"}), summary=f"playwright {action} failed")
+
+
 async def _call_browser_rpc(ctx: ToolContext, action: str, params: dict[str, Any] | None = None, *, timeout_s: float = 15.0) -> ToolResult:
+    p = params or {}
     bridge = getattr(ctx, "browser_bridge", None)
     if bridge is None and isinstance(ctx.loaded_plugins, dict):
         entry = ctx.loaded_plugins.get("sense.browser_bridge")
         bridge = getattr(entry, "instance", entry) if entry is not None else None
-    if bridge is None or not hasattr(bridge, "send_rpc"):
-        return ToolResult(
-            ok=False,
-            output=json.dumps({"ok": False, "error": "Browser bridge plugin is not running."}),
-            summary="browser bridge unavailable",
-        )
-    try:
-        res = await bridge.send_rpc(action, params or {}, timeout_s=timeout_s)
-        ok = bool(res.get("ok", True))
-        return ToolResult(
-            ok=ok,
-            output=json.dumps(res, ensure_ascii=False),
-            summary=f"browser.{action} {'ok' if ok else 'err'}",
-        )
-    except Exception as exc:
-        return ToolResult(
-            ok=False,
-            output=json.dumps({"ok": False, "error": str(exc)}),
-            summary=f"browser.{action} failed",
-        )
+    bridge_ready = bridge is not None and hasattr(bridge, "send_rpc") and bool(getattr(bridge, "is_connected", True))
+    if bridge_ready and action not in ("scroll", "screenshot", "wait"):
+        try:
+            res = await bridge.send_rpc(action, p, timeout_s=timeout_s)
+            ok = bool(res.get("ok", True))
+            if ok or "not connected" not in str(res.get("error", "")).lower():
+                return ToolResult(
+                    ok=ok,
+                    output=json.dumps(res, ensure_ascii=False),
+                    summary=f"browser.{action} {'ok' if ok else 'err'}",
+                )
+        except Exception:
+            pass
+    return await _call_playwright_fallback(action, p)
 
 
 def register_web_and_browser_tools(registry: ToolRegistry) -> None:
@@ -342,4 +373,16 @@ def register_web_and_browser_tools(registry: ToolRegistry) -> None:
     registry.register(ToolSpec(name="browser_read_page", description="Extract clean visible text and numbered interactive elements ([kiri_id]) from a live signed-in browser tab.", parameters={"type": "object", "properties": {"tab_id": {"type": ["integer", "null"]}, "max_chars": {"type": ["integer", "null"]}}}, tier=ToolTier.READ_ONLY, handler=_read_page, mutating=False, worker_allowed=False, source="browser"))
     registry.register(ToolSpec(name="browser_click", description="Click an element inside a live browser tab by kiri_id (from browser_read_page), CSS selector, or visible text.", parameters={"type": "object", "properties": {"tab_id": {"type": ["integer", "null"]}, "kiri_id": {"type": ["integer", "null"]}, "selector": {"type": ["string", "null"]}, "text": {"type": ["string", "null"]}}}, tier=ToolTier.SAFE_WRITE, handler=_click, mutating=True, worker_allowed=False, source="browser"))
     registry.register(ToolSpec(name="browser_type", description="Type/fill text into an input inside a live browser tab by kiri_id or CSS selector, with optional Enter submit.", parameters={"type": "object", "properties": {"tab_id": {"type": ["integer", "null"]}, "kiri_id": {"type": ["integer", "null"]}, "selector": {"type": ["string", "null"]}, "text": {"type": "string"}, "submit": {"type": ["boolean", "null"]}}}, tier=ToolTier.SAFE_WRITE, handler=_type, mutating=True, worker_allowed=False, source="browser"))
+    async def _scroll(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        return await _call_browser_rpc(ctx, "scroll", {"dx": int(args.get("dx") or 0), "dy": int(args.get("dy") or 600)})
+
+    async def _screenshot(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        return await _call_browser_rpc(ctx, "screenshot", {"full_page": bool(args.get("full_page", False))})
+
+    async def _wait(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        return await _call_browser_rpc(ctx, "wait", {"selector": args.get("selector"), "timeout_ms": int(args.get("timeout_ms") or 10_000)})
+
     registry.register(ToolSpec(name="browser_eval", description="Evaluate a JavaScript expression inside a live browser tab and return its JSON-serializable result.", parameters={"type": "object", "properties": {"tab_id": {"type": ["integer", "null"]}, "code": {"type": "string"}}}, tier=ToolTier.SAFE_WRITE, handler=_eval, mutating=True, worker_allowed=False, source="browser"))
+    registry.register(ToolSpec(name="browser_scroll", description="Scroll the active Playwright/CDP browser viewport vertically or horizontally.", parameters={"type": "object", "properties": {"dy": {"type": ["integer", "null"]}, "dx": {"type": ["integer", "null"]}}}, tier=ToolTier.SAFE_WRITE, handler=_scroll, mutating=True, worker_allowed=False, source="browser"))
+    registry.register(ToolSpec(name="browser_screenshot", description="Capture a visual screenshot of the active Playwright/CDP browser page.", parameters={"type": "object", "properties": {"full_page": {"type": ["boolean", "null"]}}}, tier=ToolTier.READ_ONLY, handler=_screenshot, mutating=False, worker_allowed=False, source="browser"))
+    registry.register(ToolSpec(name="browser_wait", description="Wait for a CSS selector or network idle state in the active browser page.", parameters={"type": "object", "properties": {"selector": {"type": ["string", "null"]}, "timeout_ms": {"type": ["integer", "null"]}}}, tier=ToolTier.READ_ONLY, handler=_wait, mutating=False, worker_allowed=False, source="browser"))

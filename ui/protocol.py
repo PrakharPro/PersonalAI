@@ -87,6 +87,7 @@ VALID_TOUCH_GESTURES: tuple[str, ...] = ("pat", "tap", "tickle", "poke", "bonk")
 OVERLAY_WINDOW_TITLE = "DesktopFriendOverlay"
 QUICK_REPLY_WINDOW_TITLE = "DesktopFriendQuickReply"
 CHAT_WINDOW_TITLE = "Desktop Friend — Chat"
+WORKBENCH_WINDOW_TITLE = "Kiri Workbench"
 MEMORY_VIEWER_WINDOW_TITLE = "Desktop Friend — Memory Viewer"
 SETTINGS_STUDIO_WINDOW_TITLE = "Desktop Friend — Settings Studio"
 COMPANION_WINDOW_TITLES: frozenset[str] = frozenset(
@@ -94,6 +95,7 @@ COMPANION_WINDOW_TITLES: frozenset[str] = frozenset(
         OVERLAY_WINDOW_TITLE,
         QUICK_REPLY_WINDOW_TITLE,
         CHAT_WINDOW_TITLE,
+        WORKBENCH_WINDOW_TITLE,
         MEMORY_VIEWER_WINDOW_TITLE,
         SETTINGS_STUDIO_WINDOW_TITLE,
     }
@@ -327,9 +329,10 @@ def msg_show_bubble(
     delay_seconds: float = 0.0,
     duration_ms: int = 5500,
     mood: str | None = None,
+    actions: Sequence[Mapping[str, Any]] | None = None,
     ts: float | None = None,
 ) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "type": "show_bubble",
         "text": str(text),
         "pose": pose,
@@ -338,6 +341,9 @@ def msg_show_bubble(
         "mood": mood,
         "ts": time.time() if ts is None else ts,
     }
+    if actions:
+        out["actions"] = [dict(a) for a in actions if isinstance(a, Mapping)]
+    return out
 
 
 def msg_clear_bubble(*, reason: str = "", ts: float | None = None) -> dict[str, Any]:
@@ -1027,5 +1033,157 @@ def msg_set_gui_ghost(
     return {
         "type": "set_gui_ghost",
         "ghosted": bool(ghosted),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_chat_stream_start(
+    *,
+    stream_id: str,
+    thread_id: str = "default",
+    surface: str = "chat_window",
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "chat_stream_start",
+        "stream_id": str(stream_id),
+        "thread_id": str(thread_id or "default"),
+        "surface": str(surface or "chat_window"),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_chat_stream_delta(
+    *,
+    stream_id: str,
+    delta: str,
+    thread_id: str = "default",
+    surface: str = "chat_window",
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "chat_stream_delta",
+        "stream_id": str(stream_id),
+        "thread_id": str(thread_id or "default"),
+        "delta": str(delta),
+        "surface": str(surface or "chat_window"),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_chat_stream_end(
+    *,
+    stream_id: str,
+    text: str = "",
+    thread_id: str = "default",
+    surface: str = "chat_window",
+    mood: str = "chill",
+    provider: str = "",
+    model: str = "",
+    subvocal: str = "",
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "chat_stream_end",
+        "stream_id": str(stream_id),
+        "thread_id": str(thread_id or "default"),
+        "surface": str(surface or "chat_window"),
+        "text": str(text),
+        "mood": str(mood or "chill"),
+        "provider": str(provider or ""),
+        "model": str(model or ""),
+        "subvocal": str(subvocal or ""),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_chat_artifact(
+    artifact: Mapping[str, Any],
+    *,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "chat_artifact",
+        "artifact": dict(artifact),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_set_trust_mode(
+    trust_mode: str,
+    *,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "set_trust_mode",
+        "trust_mode": str(trust_mode or "full_auto"),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_set_dnd_mode(
+    enabled: bool,
+    *,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "set_dnd_mode",
+        "enabled": bool(enabled),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_set_overlay_compact(
+    compact: bool,
+    *,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "set_overlay_compact",
+        "compact": bool(compact),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_voice_state(
+    *,
+    state: str,
+    level: float = 0.0,
+    live_mode: bool = False,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "voice_state",
+        "state": str(state or "idle"),
+        "level": max(0.0, min(1.0, float(level))),
+        "live_mode": bool(live_mode),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_subagent_update(
+    subagent: Mapping[str, Any],
+    *,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "subagent_update",
+        "subagent": dict(subagent),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_bubble_action_click(
+    *,
+    action_id: str,
+    label: str = "",
+    prompt: str = "",
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "bubble_action_click",
+        "action_id": str(action_id),
+        "label": str(label),
+        "prompt": str(prompt),
         "ts": time.time() if ts is None else ts,
     }

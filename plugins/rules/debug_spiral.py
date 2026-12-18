@@ -162,6 +162,10 @@ class DebugSpiralRule:
             context={"alternations": alternations},
             require_breakpoint=True,
             allow_silent_glance=False,
+            actions=(
+                {"id": "inspect_diff", "label": "Inspect Diff", "prompt": "Check my git status and diff and help diagnose what's stuck."},
+                {"id": "run_tests", "label": "Run Tests", "prompt": "Run the project test suite and summarize any failures."},
+            ),
         )
         self._ctx.bus.emit_nowait(
             Event(

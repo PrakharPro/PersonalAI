@@ -56,6 +56,34 @@ async def _resolve_workspace_and_manager(
 ) -> tuple[WorkspaceManager, str | None]:
     """Resolve workspace manager and alias, supporting `rsi_run_<id>` and `project_<id>` aliases."""
     ws_str = str(ws_arg).strip() if ws_arg is not None else ""
+    if not ws_str:
+        active_ws = str(getattr(ctx, "active_workspace_path", "") or "").strip()
+        if active_ws:
+            cand_active = Path(os.path.expandvars(os.path.expanduser(active_ws))).resolve(strict=False)
+            if cand_active.is_dir():
+                base_mgr = _get_workspace_manager(ctx)
+                return (
+                    WorkspaceManager(
+                        {"active": cand_active},
+                        default_workspace="active",
+                        log_globs=base_mgr.log_globs,
+                        project_root=cand_active,
+                    ),
+                    "active",
+                )
+    if ws_str and (ws_str.startswith("~") or Path(os.path.expandvars(os.path.expanduser(ws_str))).is_absolute()):
+        direct_dir = Path(os.path.expandvars(os.path.expanduser(ws_str))).resolve(strict=False)
+        if direct_dir.is_dir():
+            base_mgr = _get_workspace_manager(ctx)
+            return (
+                WorkspaceManager(
+                    {"direct": direct_dir},
+                    default_workspace="direct",
+                    log_globs=base_mgr.log_globs,
+                    project_root=direct_dir,
+                ),
+                "direct",
+            )
     m = _RSI_WORKSPACE_ALIAS_RE.fullmatch(ws_str) if ws_str else None
     if not m:
         pm = _PROJECT_WORKSPACE_ALIAS_RE.fullmatch(ws_str) if ws_str else None
@@ -201,7 +229,7 @@ def _filter_git_diff_sensitive(diff_text: str) -> str:
 
 
 async def _handle_dev_git_status_diff(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    ws_arg = args.get("workspace")
+    ws_arg = args.get("workspace") or args.get("cwd")
     path_arg = args.get("path")
     staged = bool(args.get("staged", False))
     max_lines = _clamp_int(args.get("max_lines"), default=200, minimum=10, maximum=400)
@@ -278,7 +306,7 @@ async def _handle_dev_git_status_diff(args: dict[str, Any], ctx: ToolContext) ->
 
 
 async def _handle_dev_git_log(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    ws_arg = args.get("workspace")
+    ws_arg = args.get("workspace") or args.get("cwd")
     path_arg = args.get("path")
     limit = _clamp_int(args.get("limit"), default=10, minimum=1, maximum=50)
 
@@ -580,11 +608,12 @@ def register_dev_tools(registry: ToolRegistry) -> None:
     registry.register(
         ToolSpec(
             name="dev_git_status_diff",
-            description="Inspect git branch, status, and unified diff inside an allowlisted workspace.",
+            description="Inspect git branch, status, and unified diff inside a workspace alias or any directory path.",
             parameters={
                 "type": "object",
                 "properties": {
-                    "workspace": {"type": ["string", "null"], "description": "Workspace alias (including 'rsi_run_<id>' for an active RSI worktree) or null for active/default."},
+                    "workspace": {"type": ["string", "null"], "description": "Workspace alias, absolute directory path, or null for active/default."},
+                    "cwd": {"type": ["string", "null"], "description": "Optional absolute directory path (alias for workspace)."},
                     "path": {"type": ["string", "null"], "description": "Optional relative file/dir path inside workspace."},
                     "staged": {"type": ["boolean", "null"], "description": "Show staged (--cached) diff when true."},
                     "max_lines": {"type": ["integer", "null"], "description": "Max diff lines (10..400)."},
@@ -601,11 +630,12 @@ def register_dev_tools(registry: ToolRegistry) -> None:
     registry.register(
         ToolSpec(
             name="dev_git_log",
-            description="Read recent git commit log entries inside an allowlisted workspace.",
+            description="Read recent git commit log entries inside a workspace alias or any directory path.",
             parameters={
                 "type": "object",
                 "properties": {
-                    "workspace": {"type": ["string", "null"], "description": "Workspace alias (including 'rsi_run_<id>' for an active RSI worktree) or null for active/default."},
+                    "workspace": {"type": ["string", "null"], "description": "Workspace alias, absolute directory path, or null for active/default."},
+                    "cwd": {"type": ["string", "null"], "description": "Optional absolute directory path (alias for workspace)."},
                     "limit": {"type": ["integer", "null"], "description": "Number of commits (1..50)."},
                     "path": {"type": ["string", "null"], "description": "Optional relative path filter."},
                 },
@@ -637,6 +667,7 @@ def register_dev_tools(registry: ToolRegistry) -> None:
             worker_allowed=True,
             is_dev_tool=True,
             source="dev",
+            hidden_from_llm=True,
         )
     )
     registry.register(
@@ -658,6 +689,7 @@ def register_dev_tools(registry: ToolRegistry) -> None:
             worker_allowed=True,
             is_dev_tool=True,
             source="dev",
+            hidden_from_llm=True,
         )
     )
     registry.register(

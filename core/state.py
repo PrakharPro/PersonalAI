@@ -653,6 +653,11 @@ class CompanionState:
         self._local_system_events: deque[dict[str, str]] = deque(maxlen=20)
         self.pending_approval: Any = None
         self.active_workspace_override: str | None = None
+        self.trust_mode: str = "full_auto"
+        self.dnd_mode: bool = False
+        self.active_thread_id: str = "default"
+        self.active_workspace_path: str = ""
+        self.compact_overlay_mode: bool = False
         self.personality: str = DEFAULT_PERSONALITY
         self.outfit: str = DEFAULT_OUTFIT
         self._personality_switched_pending: bool = False

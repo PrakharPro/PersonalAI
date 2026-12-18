@@ -1,0 +1,149 @@
+@import "katex/dist/katex.min.css";
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root,
+html[data-theme="obsidian"] {
+  --bg-base: #0b0d13;
+  --bg-elevated: rgba(18, 22, 32, 0.88);
+  --bg-panel: rgba(24, 29, 42, 0.72);
+  --bg-hover: rgba(148, 163, 184, 0.1);
+  --border-subtle: rgba(148, 163, 184, 0.14);
+  --border-strong: rgba(148, 163, 184, 0.26);
+  --text-primary: #eef2ff;
+  --text-secondary: #94a3b8;
+  --text-muted: #64748b;
+  --accent: #7c6cff;
+  --accent-soft: rgba(124, 108, 255, 0.18);
+  --accent-2: #38bdf8;
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --danger: #f87171;
+}
+
+html[data-theme="midnight"] {
+  --bg-base: #070b14;
+  --bg-elevated: rgba(11, 18, 32, 0.9);
+  --bg-panel: rgba(17, 27, 46, 0.76);
+  --bg-hover: rgba(56, 189, 248, 0.1);
+  --border-subtle: rgba(56, 189, 248, 0.14);
+  --border-strong: rgba(56, 189, 248, 0.28);
+  --text-primary: #e0f2fe;
+  --text-secondary: #93c5fd;
+  --text-muted: #60a5fa;
+  --accent: #38bdf8;
+  --accent-soft: rgba(56, 189, 248, 0.16);
+  --accent-2: #818cf8;
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --danger: #f87171;
+}
+
+html[data-theme="paper"] {
+  --bg-base: #f6f7fb;
+  --bg-elevated: rgba(255, 255, 255, 0.94);
+  --bg-panel: rgba(241, 245, 249, 0.9);
+  --bg-hover: rgba(15, 23, 42, 0.06);
+  --border-subtle: rgba(15, 23, 42, 0.1);
+  --border-strong: rgba(15, 23, 42, 0.2);
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --accent: #4f46e5;
+  --accent-soft: rgba(79, 70, 229, 0.12);
+  --accent-2: #0284c7;
+  --ok: #059669;
+  --warn: #d97706;
+  --danger: #dc2626;
+}
+
+html[data-theme="sakura"] {
+  --bg-base: #140d14;
+  --bg-elevated: rgba(28, 18, 28, 0.9);
+  --bg-panel: rgba(40, 24, 38, 0.74);
+  --bg-hover: rgba(244, 114, 182, 0.12);
+  --border-subtle: rgba(244, 114, 182, 0.16);
+  --border-strong: rgba(244, 114, 182, 0.3);
+  --text-primary: #fdf2f8;
+  --text-secondary: #f9a8d4;
+  --text-muted: #c084fc;
+  --accent: #f472b6;
+  --accent-soft: rgba(244, 114, 182, 0.18);
+  --accent-2: #c084fc;
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --danger: #fb7185;
+}
+
+body {
+  background: var(--bg-base);
+  color: var(--text-primary);
+  font-family: Inter, "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+}
+
+.glass-panel {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  backdrop-filter: blur(16px);
+}
+
+.glass-card {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+
+.kiri-markdown {
+  user-select: text;
+  line-height: 1.6;
+}
+.kiri-markdown p {
+  margin: 0.45rem 0;
+}
+.kiri-markdown ul,
+.kiri-markdown ol {
+  margin: 0.45rem 0;
+  padding-left: 1.35rem;
+}
+.kiri-markdown ul {
+  list-style: disc;
+}
+.kiri-markdown ol {
+  list-style: decimal;
+}
+.kiri-markdown h1,
+.kiri-markdown h2,
+.kiri-markdown h3 {
+  font-weight: 600;
+  margin: 0.75rem 0 0.35rem;
+}
+.kiri-markdown table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 0.6rem 0;
+  font-size: 0.85rem;
+}
+.kiri-markdown th,
+.kiri-markdown td {
+  border: 1px solid var(--border-subtle);
+  padding: 0.35rem 0.6rem;
+}
+.kiri-markdown code:not(pre code) {
+  background: var(--accent-soft);
+  padding: 0.1rem 0.35rem;
+  border-radius: 0.3rem;
+  font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+  font-size: 0.85em;
+}

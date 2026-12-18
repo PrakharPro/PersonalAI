@@ -327,12 +327,36 @@ async def _handle_clipboard_read(_args: dict[str, Any], _ctx: ToolContext) -> To
             if win32clipboard.IsClipboardFormatAvailable(win32con.CF_HDROP):
                 files = list(win32clipboard.GetClipboardData(win32con.CF_HDROP) or ())
                 return {"ok": True, "kind": "files", "files": files}
+            if win32clipboard.IsClipboardFormatAvailable(win32con.CF_DIB):
+                return {"ok": True, "kind": "image_dib"}
             return {"ok": True, "kind": "empty", "text": ""}
         finally:
             win32clipboard.CloseClipboard()
 
     payload = await asyncio.to_thread(_read)
-    return ToolResult(ok=bool(payload.get("ok")), output=json.dumps(payload, ensure_ascii=False), summary=f"read clipboard ({payload.get('kind', 'err')})")
+    img_b64: str | None = None
+    if payload.get("kind") == "image_dib":
+        def _grab_img() -> tuple[str | None, int, int]:
+            import base64 as _b64
+            import io as _io
+            from PIL import Image, ImageGrab
+
+            grabbed = ImageGrab.grabclipboard()
+            if isinstance(grabbed, Image.Image):
+                buf = _io.BytesIO()
+                grabbed.convert("RGB").save(buf, format="JPEG", quality=82)
+                return _b64.b64encode(buf.getvalue()).decode("ascii"), grabbed.width, grabbed.height
+            return None, 0, 0
+
+        img_b64, iw, ih = await asyncio.to_thread(_grab_img)
+        if img_b64:
+            payload = {"ok": True, "kind": "image", "width": iw, "height": ih}
+    return ToolResult(
+        ok=bool(payload.get("ok")),
+        output=json.dumps(payload, ensure_ascii=False),
+        summary=f"read clipboard ({payload.get('kind', 'err')})",
+        image_b64=img_b64,
+    )
 
 
 async def _handle_clipboard_write(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:

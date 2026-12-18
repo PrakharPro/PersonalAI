@@ -42,6 +42,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
 import ui.protocol as _proto
 from ui.protocol import (
     CHAT_WINDOW_TITLE,
+    WORKBENCH_WINDOW_TITLE,
     DEFAULT_OUTFIT,
     DEFAULT_PERSONALITY,
     OVERLAY_WINDOW_TITLE,
@@ -56,6 +57,7 @@ from ui.protocol import (
     msg_avatar_moved,
     msg_avatar_poked,
     msg_avatar_touched,
+    msg_bubble_action_click,
     msg_hello,
     msg_quick_reply,
     msg_quit_app,
@@ -550,7 +552,21 @@ class WsClientWorker(QObject):
                         sig_map = {"sync": self.sync_received, "set_pose": self.pose_received, "set_props": self.props_received, "set_visibility": self.visibility_received, "show_bubble": self.bubble_show_received, "clear_bubble": self.bubble_clear_received, "set_outfit": self.outfit_received, "set_personality": self.personality_received}
                         if mtype in sig_map:
                             sig_map[mtype].emit(msg)
-                        elif mtype in ("set_inner_state", "set_ambient_env", "window_geometry", "set_spatial_mode", "get_perf_stats", "set_gui_ghost"):
+                        elif mtype in (
+                            "set_inner_state",
+                            "set_ambient_env",
+                            "window_geometry",
+                            "set_spatial_mode",
+                            "get_perf_stats",
+                            "set_gui_ghost",
+                            "chat_stream_start",
+                            "chat_stream_delta",
+                            "chat_stream_end",
+                            "voice_state",
+                            "set_overlay_compact",
+                            "set_trust_mode",
+                            "subagent_update",
+                        ):
                             self.v2_msg_received.emit(msg)
                         elif mtype == "shutdown":
                             self.shutdown_received.emit()
@@ -705,8 +721,10 @@ class SpeechBubbleWindow(QWidget):
 
     copied = Signal(str)
     open_chat_requested = Signal()
+    action_clicked = Signal(dict)
 
     _TAIL_HEIGHT, _PAD_X, _PAD_Y, _RADIUS, _COPY_BTN_SIZE, _COPY_BTN_GAP = 7, 12, 9, 10, 20, 6
+    _ACTION_ROW_H = 26
 
     def __init__(self, *, max_width: int = 240, fade_in_ms: int = 160, fade_out_ms: int = 240, gap_px: int = 8, fps: int = 30, click_through_full: bool = False) -> None:
         super().__init__(None)
@@ -719,6 +737,8 @@ class SpeechBubbleWindow(QWidget):
         self.setMouseTracking(True)
         self._text_pixmap = None
         self._text, self._mood, self._opacity, self._tail_x = "", "chill", 0.0, 120
+        self._actions: list[dict[str, str]] = []
+        self._action_rects: list[tuple[QRect, dict[str, str]]] = []
         self._hold_ms = self._rem_ms = 0
         self._hold_ms = 5500
         self._hold_ts = self._phase_ts = 0.0
@@ -769,7 +789,7 @@ class SpeechBubbleWindow(QWidget):
             x, y, self._tail_x = clamp_bubble_position(avatar_rect, avail_rect, (self.width(), self.height()), gap_px=self._gap_px)
             self.move(x, y)
 
-    def show_message(self, *, text: str, mood: str, duration_ms: int, avatar_rect: tuple[int, int, int, int], avail_rect: tuple[int, int, int, int]) -> None:
+    def show_message(self, *, text: str, mood: str, duration_ms: int, avatar_rect: tuple[int, int, int, int], avail_rect: tuple[int, int, int, int], actions: list[dict[str, str]] | None = None) -> None:
         clean = text.strip()
         if not clean:
             return
@@ -777,9 +797,16 @@ class SpeechBubbleWindow(QWidget):
             t.stop()
         self._copied_feedback = self._hover_copy = False
         self._rem_ms = 0
+        self._actions = [dict(a) for a in (actions or []) if isinstance(a, dict) and str(a.get("label") or "").strip()][:3]
+        self._action_rects = []
         self._text_pixmap, tw, th = _render_bubble_text_win32(clean, max(80, self._max_width - self._PAD_X * 2 - self._COPY_BTN_SIZE - self._COPY_BTN_GAP))
         self._text, self._mood, self._hold_ms = clean, mood if is_valid_pose(mood) else "chill", max(500, int(duration_ms))
-        self.resize(max(96, min(self._max_width, tw + self._PAD_X * 2 + self._COPY_BTN_SIZE + self._COPY_BTN_GAP + 2)), max(34, max(th, self._COPY_BTN_SIZE) + self._PAD_Y * 2 + self._TAIL_HEIGHT))
+        extra_h = (self._ACTION_ROW_H + 4) if self._actions else 0
+        box_w = max(96, min(self._max_width, tw + self._PAD_X * 2 + self._COPY_BTN_SIZE + self._COPY_BTN_GAP + 2))
+        if self._actions:
+            box_w = max(box_w, min(self._max_width, 196))
+        box_h = max(34, max(th, self._COPY_BTN_SIZE) + self._PAD_Y * 2 + self._TAIL_HEIGHT + extra_h)
+        self.resize(box_w, box_h)
         self.reposition(avatar_rect, avail_rect)
         if self._fade_in_ms <= 0:
             self._opacity, self._phase = 1.0, "hold"
@@ -875,11 +902,19 @@ class SpeechBubbleWindow(QWidget):
         if self._click_through_full:
             event.ignore()
             return
-        if event.button() == Qt.MouseButton.LeftButton and self._copy_btn_rect().contains(event.position().toPoint() if hasattr(event, "position") else QPoint(-1, -1)):
-            self.copy_text()
-            self.setToolTip("Copied!")
-            event.accept()
-            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            pt = event.position().toPoint() if hasattr(event, "position") else QPoint(-1, -1)
+            for arc, act in self._action_rects:
+                if arc.contains(pt):
+                    self.action_clicked.emit(act)
+                    self.clear_immediately()
+                    event.accept()
+                    return
+            if self._copy_btn_rect().contains(pt):
+                self.copy_text()
+                self.setToolTip("Copied!")
+                event.accept()
+                return
         if event.button() == Qt.MouseButton.RightButton and self._text:
             self._menu_open = True
             self._hold_timer.stop()
@@ -929,6 +964,23 @@ class SpeechBubbleWindow(QWidget):
         p.setPen(QPen(QColor(mr, mg, mb, 170), 1.0))
         p.drawPath(path)
         p.drawPixmap(self._PAD_X, self._PAD_Y, self._text_pixmap)
+        if self._actions and not self._click_through_full:
+            self._action_rects = []
+            py = int(bh) - self._ACTION_ROW_H - 4
+            px = self._PAD_X
+            for act in self._actions:
+                lbl = str(act.get("label") or "")[:18]
+                pw = max(54, min(110, len(lbl) * 6 + 16))
+                if px + pw > self.width() - self._PAD_X:
+                    break
+                rc_a = QRect(px, py, pw, 20)
+                self._action_rects.append((rc_a, act))
+                p.setBrush(QColor(124, 108, 255, 52))
+                p.setPen(QPen(QColor(124, 108, 255, 190), 1.0))
+                p.drawRoundedRect(QRectF(rc_a), 9.0, 9.0)
+                p.setPen(QColor(238, 242, 255, 245))
+                p.drawText(rc_a, Qt.AlignmentFlag.AlignCenter, lbl)
+                px += pw + 6
         if not self._click_through_full:
             rc = self._copy_btn_rect()
             bg, bd, fg = ((27, 51, 38, 225), (105, 195, 145, 220), (105, 195, 145, 255)) if self._copied_feedback else (
@@ -986,6 +1038,13 @@ class AvatarOverlay(QWidget):
         self._bubble_fade_in_ms, self._bubble_fade_out_ms, self._bubble_gap_px = max(0, int(bubble_fade_in_ms)), max(0, int(bubble_fade_out_ms)), max(2, int(bubble_gap_px))
         self._pose = default_pose if is_valid_pose(default_pose) else "chill"
         self._manual_hidden = self._fullscreen_hidden = self._quitting = self._snark_locked = self._auto_grounded = self._privacy_mode = False
+        self._voice_state: str = "idle"
+        self._voice_level: float = 0.0
+        self._active_subagents: int = 0
+        self._compact_mode: bool = False
+        self._trust_mode: str = "full_auto"
+        self._workbench_url: str = os.environ.get("DESKTOP_FRIEND_WORKBENCH_URL", "http://127.0.0.1:8768")
+        self.setAcceptDrops(True)
         self._allow_assistant_peek = bool(allow_assistant_peek)
         self._active_contract_goal = None
         self._quick_reply_hotkey, self._quick_reply_width, self._chat_window_hotkey = str(quick_reply_hotkey), max(240, int(quick_reply_width)), str(chat_window_hotkey)
@@ -1858,7 +1917,42 @@ class AvatarOverlay(QWidget):
         self._paint_count += 1
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         w, h = float(self.width()), float(self.height())
+        if self._compact_mode:
+            orb_d = min(w, h, 58.0)
+            ox = (w - orb_d) * 0.5
+            oy = h - orb_d - 4.0
+            mr, mg, mb = _MOOD_BORDER_COLORS.get(self._pose, (124, 108, 255))
+            if self._voice_state in ("speaking", "listening"):
+                painter.setPen(QPen(QColor(124, 108, 255, 200), 3.0))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(QRectF(ox - 4.0, oy - 4.0, orb_d + 8.0, orb_d + 8.0))
+            painter.setBrush(QColor(14, 18, 28, 238))
+            painter.setPen(QPen(QColor(mr, mg, mb, 220), 2.0))
+            painter.drawEllipse(QRectF(ox, oy, orb_d, orb_d))
+            painter.setBrush(QColor(mr, mg, mb, 255))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(QRectF(ox + orb_d * 0.34, oy + orb_d * 0.34, orb_d * 0.32, orb_d * 0.32))
+            if self._active_subagents > 0:
+                painter.setBrush(QColor(124, 108, 255, 240))
+                brc = QRect(int(ox + orb_d - 16), int(oy - 2), 18, 18)
+                painter.drawEllipse(brc)
+                painter.setPen(QColor(255, 255, 255))
+                painter.drawText(brc, Qt.AlignmentFlag.AlignCenter, str(min(9, self._active_subagents)))
+            return
+        if self._voice_state in ("speaking", "listening"):
+            ring_col = QColor(124, 108, 255, 165) if self._voice_state == "speaking" else QColor(52, 211, 153, 165)
+            painter.setPen(QPen(ring_col, 2.5))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(QRectF(6.0, 6.0, w - 12.0, h - 12.0))
+        if self._active_subagents > 0:
+            painter.setBrush(QColor(124, 108, 255, 230))
+            painter.setPen(Qt.PenStyle.NoPen)
+            brc = QRect(max(0, int(w) - 24), 4, 20, 20)
+            painter.drawEllipse(brc)
+            painter.setPen(QColor(255, 255, 255))
+            painter.drawText(brc, Qt.AlignmentFlag.AlignCenter, str(min(9, self._active_subagents)))
         target = QRect(0, 0, self.width(), self.height())
         def _props(rc: QRect) -> None:
             for prop in self._active_props:
@@ -2595,6 +2689,70 @@ class AvatarOverlay(QWidget):
             else:
                 self.setWindowOpacity(1.0)
                 _apply_overlay_ex_styles(hwnd, click_through_full=(self._click_through_mode == "full"))
+        elif mtype == "voice_state":
+            self._voice_state = str(msg.get("state") or "idle")
+            self._voice_level = float(msg.get("level") or 0.0)
+            self.update()
+        elif mtype == "set_overlay_compact":
+            self.set_compact_mode(bool(msg.get("compact", False)))
+        elif mtype == "set_trust_mode":
+            self._trust_mode = str(msg.get("trust_mode") or "full_auto")
+            if self._quick_reply is not None and hasattr(self._quick_reply, "set_trust_mode"):
+                self._quick_reply.set_trust_mode(self._trust_mode)
+        elif mtype == "chat_stream_start":
+            if self._quick_reply is not None and self._quick_reply.isVisible() and hasattr(self._quick_reply, "clear_stream"):
+                self._quick_reply.clear_stream()
+        elif mtype == "chat_stream_delta":
+            if self._quick_reply is not None and self._quick_reply.isVisible() and hasattr(self._quick_reply, "append_stream_delta"):
+                self._quick_reply.append_stream_delta(str(msg.get("delta") or ""))
+        elif mtype == "chat_stream_end":
+            if self._quick_reply is not None and self._quick_reply.isVisible() and hasattr(self._quick_reply, "finish_stream"):
+                self._quick_reply.finish_stream(str(msg.get("text") or ""))
+        elif mtype == "subagent_update":
+            sub = msg.get("subagent")
+            if isinstance(sub, dict):
+                st_val = str(sub.get("status") or "")
+                if st_val == "running":
+                    self._active_subagents += 1
+                elif self._active_subagents > 0:
+                    self._active_subagents = max(0, self._active_subagents - 1)
+                self.update()
+
+    def set_compact_mode(self, compact: bool) -> None:
+        self._compact_mode = bool(compact)
+        self.update()
+
+    def toggle_compact_mode(self) -> None:
+        self.set_compact_mode(not self._compact_mode)
+
+    def dragEnterEvent(self, event: Any) -> None:
+        md = event.mimeData() if hasattr(event, "mimeData") else None
+        if md is not None and md.hasUrls():
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dropEvent(self, event: Any) -> None:
+        md = event.mimeData() if hasattr(event, "mimeData") else None
+        if md is None or not md.hasUrls():
+            return
+        attachments: list[dict[str, str]] = []
+        for url in md.urls():
+            lp = url.toLocalFile()
+            if lp:
+                p = Path(lp)
+                kind = "image" if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".gif") else "file"
+                attachments.append({"kind": kind, "path": str(p), "name": p.name})
+        if attachments:
+            self._ws_worker.send(
+                {
+                    "type": "chat_send",
+                    "text": f"Inspect these dropped file(s): {', '.join(a['name'] for a in attachments)}",
+                    "attachments": attachments,
+                    "stream_mode": True,
+                }
+            )
+            event.acceptProposedAction()
 
     def _on_open_settings_studio(self) -> None:
         proc = getattr(self, "_settings_proc", None)
@@ -2695,7 +2853,17 @@ class AvatarOverlay(QWidget):
         if self._bubble is None:
             self._bubble = SpeechBubbleWindow(max_width=self._bubble_max_width, fade_in_ms=self._bubble_fade_in_ms, fade_out_ms=self._bubble_fade_out_ms, gap_px=self._bubble_gap_px, fps=self._transition_fps, click_through_full=(self._click_through_mode == "full"))
             self._bubble.open_chat_requested.connect(self.open_chat_window)
+            self._bubble.action_clicked.connect(self._on_bubble_action_clicked)
         return self._bubble
+
+    def _on_bubble_action_clicked(self, act: dict[str, Any]) -> None:
+        self._ws_worker.send(
+            msg_bubble_action_click(
+                action_id=str(act.get("id") or ""),
+                label=str(act.get("label") or ""),
+                prompt=str(act.get("prompt") or ""),
+            )
+        )
 
     def _clear_bubble(self) -> None:
         self._bubble_delay_timer.stop()
@@ -2716,8 +2884,10 @@ class AvatarOverlay(QWidget):
         mood = str(msg.get("mood") or (pose if isinstance(pose, str) else self._pose))
         if not is_valid_pose(mood):
             mood = self._pose
+        raw_actions = msg.get("actions")
+        actions_list = list(raw_actions) if isinstance(raw_actions, list) else None
         self._bubble_delay_timer.stop()
-        self._pending_bubble = (text, mood, int(msg.get("duration_ms", self._default_bubble_duration_ms)))
+        self._pending_bubble = (text, mood, int(msg.get("duration_ms", self._default_bubble_duration_ms)), actions_list)
         delay_s = max(0.0, float(msg.get("delay_seconds", 0.0)))
         if delay_s > 0.0:
             self._bubble_delay_timer.start(int(round(delay_s * 1000.0)))
@@ -2728,7 +2898,7 @@ class AvatarOverlay(QWidget):
         pending, self._pending_bubble = self._pending_bubble, None
         if pending is None or self._manual_hidden or self._fullscreen_hidden:
             return
-        text, mood, duration_ms = pending
+        text, mood, duration_ms, actions_list = pending
         self._last_bubble_text = text
         if hasattr(self, "_copy_last_action"):
             self._copy_last_action.setEnabled(bool(text))
@@ -2736,14 +2906,22 @@ class AvatarOverlay(QWidget):
         bubble = self._ensure_bubble()
         play_micro_sfx("pop", enabled=self._sfx_enabled, assets_dir=ASSETS_DIR)
         g = self.geometry()
-        bubble.show_message(text=text, mood=mood, duration_ms=duration_ms, avatar_rect=(g.x(), g.y(), g.width(), g.height()), avail_rect=self._screen_available_rect())
+        bubble.show_message(text=text, mood=mood, duration_ms=duration_ms, avatar_rect=(g.x(), g.y(), g.width(), g.height()), avail_rect=self._screen_available_rect(), actions=actions_list)
 
     def copy_last_bubble_text(self) -> bool:
         return _copy_to_clipboard(self._last_bubble_text) if self._last_bubble_text else False
 
     def open_chat_window(self) -> None:
         if self._chat_proc is not None and self._chat_proc.poll() is None:
+            _focus_window_by_title(WORKBENCH_WINDOW_TITLE)
             _focus_window_by_title(CHAT_WINDOW_TITLE)
+            return
+        wb_host = PROJECT_ROOT / "ui" / "workbench_host.py"
+        if wb_host.is_file():
+            self._chat_proc = subprocess.Popen(
+                [sys.executable, str(wb_host), "--url", self._workbench_url],
+                cwd=str(PROJECT_ROOT),
+            )
             return
         self._chat_proc = subprocess.Popen([sys.executable, str(PROJECT_ROOT / "ui" / "chat_window.py"), "--ws-url", self._ws_worker.ws_url, "--config", str(self._config_path)], cwd=str(PROJECT_ROOT))
 

@@ -1927,8 +1927,126 @@ class MemoryStore:
                             "CREATE INDEX IF NOT EXISTS idx_background_jobs_status_run_after ON background_jobs(status, run_after ASC, id ASC)"
                         )
 
+                    # v6 schema: multi-thread Workbench conversations, artifacts, and event automations
+                    for ddl in (
+                        """
+                        CREATE TABLE IF NOT EXISTS chat_threads (
+                            id              TEXT PRIMARY KEY,
+                            title           TEXT NOT NULL DEFAULT 'New Chat',
+                            workspace_path  TEXT NOT NULL DEFAULT '',
+                            trust_mode      TEXT NOT NULL DEFAULT 'full_auto',
+                            pinned          INTEGER NOT NULL DEFAULT 0,
+                            created_at      TEXT NOT NULL,
+                            updated_at      TEXT NOT NULL
+                        )
+                        """,
+                        """
+                        CREATE INDEX IF NOT EXISTS idx_chat_threads_updated
+                            ON chat_threads(pinned DESC, updated_at DESC)
+                        """,
+                        """
+                        CREATE TABLE IF NOT EXISTS thread_messages (
+                            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                            thread_id       TEXT NOT NULL REFERENCES chat_threads(id) ON DELETE CASCADE,
+                            role            TEXT NOT NULL,
+                            content         TEXT NOT NULL,
+                            pose            TEXT NOT NULL DEFAULT '',
+                            mood            TEXT NOT NULL DEFAULT '',
+                            subvocal        TEXT NOT NULL DEFAULT '',
+                            source          TEXT NOT NULL DEFAULT 'chat',
+                            provider        TEXT NOT NULL DEFAULT '',
+                            model           TEXT NOT NULL DEFAULT '',
+                            used_vision     INTEGER NOT NULL DEFAULT 0,
+                            tool_traces_json TEXT NOT NULL DEFAULT '[]',
+                            attachments_json TEXT NOT NULL DEFAULT '[]',
+                            created_at      TEXT NOT NULL
+                        )
+                        """,
+                        """
+                        CREATE INDEX IF NOT EXISTS idx_thread_messages_thread
+                            ON thread_messages(thread_id, created_at ASC, id ASC)
+                        """,
+                        """
+                        CREATE TABLE IF NOT EXISTS thread_artifacts (
+                            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                            thread_id       TEXT NOT NULL REFERENCES chat_threads(id) ON DELETE CASCADE,
+                            message_id      INTEGER,
+                            kind            TEXT NOT NULL DEFAULT 'code',
+                            title           TEXT NOT NULL DEFAULT '',
+                            language        TEXT NOT NULL DEFAULT '',
+                            file_path       TEXT NOT NULL DEFAULT '',
+                            content         TEXT NOT NULL DEFAULT '',
+                            metadata_json   TEXT NOT NULL DEFAULT '{}',
+                            created_at      TEXT NOT NULL
+                        )
+                        """,
+                        """
+                        CREATE INDEX IF NOT EXISTS idx_thread_artifacts_thread
+                            ON thread_artifacts(thread_id, created_at DESC, id DESC)
+                        """,
+                        """
+                        CREATE TABLE IF NOT EXISTS automations (
+                            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                            name            TEXT NOT NULL,
+                            trigger_type    TEXT NOT NULL,
+                            trigger_config  TEXT NOT NULL DEFAULT '{}',
+                            action_prompt   TEXT NOT NULL,
+                            enabled         INTEGER NOT NULL DEFAULT 1,
+                            last_run_at     TEXT NOT NULL DEFAULT '',
+                            last_status     TEXT NOT NULL DEFAULT '',
+                            last_output     TEXT NOT NULL DEFAULT '',
+                            run_count       INTEGER NOT NULL DEFAULT 0,
+                            created_at      TEXT NOT NULL,
+                            updated_at      TEXT NOT NULL
+                        )
+                        """,
+                        """
+                        CREATE INDEX IF NOT EXISTS idx_automations_enabled
+                            ON automations(enabled, id ASC)
+                        """,
+                    ):
+                        conn.execute(ddl)
+                    now_v6 = _format_utc_iso(_to_utc_datetime(None, self._clock))
                     conn.execute(
-                        "INSERT OR REPLACE INTO memory_meta(key, value) VALUES ('schema_version', '5')"
+                        """
+                        INSERT OR IGNORE INTO chat_threads (
+                            id, title, workspace_path, trust_mode, pinned, created_at, updated_at
+                        ) VALUES ('default', 'Main Chat', '', 'full_auto', 1, ?, ?)
+                        """,
+                        (now_v6, now_v6),
+                    )
+                    # Non-destructive one-time migration of legacy chat_messages into default thread
+                    tm_count = int(conn.execute("SELECT COUNT(*) FROM thread_messages").fetchone()[0])
+                    if tm_count == 0:
+                        legacy_rows = conn.execute(
+                            """
+                            SELECT role, content, pose, mood, source, provider, model, used_vision, created_at
+                            FROM chat_messages
+                            ORDER BY created_at ASC, id ASC
+                            """
+                        ).fetchall()
+                        for lr in legacy_rows:
+                            conn.execute(
+                                """
+                                INSERT INTO thread_messages (
+                                    thread_id, role, content, pose, mood, subvocal, source,
+                                    provider, model, used_vision, tool_traces_json, attachments_json, created_at
+                                ) VALUES ('default', ?, ?, ?, ?, '', ?, ?, ?, ?, '[]', '[]', ?)
+                                """,
+                                (
+                                    str(lr["role"]),
+                                    str(lr["content"]),
+                                    str(lr["pose"] or ""),
+                                    str(lr["mood"] or ""),
+                                    str(lr["source"] or "chat"),
+                                    str(lr["provider"] or ""),
+                                    str(lr["model"] or ""),
+                                    int(lr["used_vision"] or 0),
+                                    str(lr["created_at"] or now_v6),
+                                ),
+                            )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO memory_meta(key, value) VALUES ('schema_version', '6')"
                     )
             except BaseException:
                 if opened_here:
@@ -3044,6 +3162,37 @@ class MemoryStore:
                 )
                 """,
                 (self._chat_history_max_rows,),
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO chat_threads (
+                    id, title, workspace_path, trust_mode, pinned, created_at, updated_at
+                ) VALUES ('default', 'Main Chat', '', 'full_auto', 1, ?, ?)
+                """,
+                (ts_val, ts_val),
+            )
+            conn.execute(
+                """
+                INSERT INTO thread_messages (
+                    thread_id, role, content, pose, mood, subvocal, source,
+                    provider, model, used_vision, tool_traces_json, attachments_json, created_at
+                ) VALUES ('default', ?, ?, ?, ?, '', ?, ?, ?, ?, '[]', '[]', ?)
+                """,
+                (
+                    clean_role,
+                    clean_content,
+                    pose_val,
+                    mood_val,
+                    source_val,
+                    provider_val,
+                    model_val,
+                    vision_int,
+                    ts_val,
+                ),
+            )
+            conn.execute(
+                "UPDATE chat_threads SET updated_at = ? WHERE id = 'default'",
+                (ts_val,),
             )
 
         return {
@@ -5492,3 +5641,458 @@ class MemoryStore:
                 (now_iso,),
             ).fetchall()
         return [self._row_to_scheduled_task(r) for r in rows]
+
+    # ── v6 Multi-Thread Chat, Artifacts & Automations CRUD ──────────────
+
+    @staticmethod
+    def _row_to_thread(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": str(row["id"]),
+            "title": str(row["title"]),
+            "workspace_path": str(row["workspace_path"] or ""),
+            "trust_mode": str(row["trust_mode"] or "full_auto"),
+            "pinned": bool(row["pinned"]),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def create_thread(
+        self,
+        *,
+        thread_id: str | None = None,
+        title: str = "New Chat",
+        workspace_path: str = "",
+        trust_mode: str = "full_auto",
+        pinned: bool = False,
+    ) -> dict[str, Any]:
+        import uuid as _uuid
+
+        tid = str(thread_id or f"thr_{_uuid.uuid4().hex[:10]}").strip()
+        clean_title = str(title or "New Chat").strip()[:120] or "New Chat"
+        now_iso = _format_utc_iso(_to_utc_datetime(None, self._clock))
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO chat_threads (
+                    id, title, workspace_path, trust_mode, pinned, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    tid,
+                    clean_title,
+                    str(workspace_path or "").strip(),
+                    str(trust_mode or "full_auto").strip(),
+                    1 if pinned else 0,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            row = conn.execute("SELECT * FROM chat_threads WHERE id = ?", (tid,)).fetchone()
+        return self._row_to_thread(row)
+
+    def get_thread(self, thread_id: str) -> dict[str, Any] | None:
+        tid = str(thread_id or "").strip()
+        if not tid:
+            return None
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute("SELECT * FROM chat_threads WHERE id = ?", (tid,)).fetchone()
+        return self._row_to_thread(row) if row is not None else None
+
+    def list_threads(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        eff_limit = max(1, min(500, int(limit)))
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(
+                """
+                SELECT t.*,
+                       (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id) AS message_count
+                FROM chat_threads t
+                ORDER BY t.pinned DESC, t.updated_at DESC
+                LIMIT ?
+                """,
+                (eff_limit,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = self._row_to_thread(r)
+            item["message_count"] = int(r["message_count"] or 0)
+            out.append(item)
+        return out
+
+    def update_thread(
+        self,
+        thread_id: str,
+        *,
+        title: str | None = None,
+        workspace_path: str | None = None,
+        trust_mode: str | None = None,
+        pinned: bool | None = None,
+    ) -> dict[str, Any] | None:
+        tid = str(thread_id or "").strip()
+        if not tid:
+            return None
+        sets: list[str] = ["updated_at = ?"]
+        params: list[Any] = [_format_utc_iso(_to_utc_datetime(None, self._clock))]
+        if title is not None:
+            sets.append("title = ?")
+            params.append(str(title).strip()[:120] or "New Chat")
+        if workspace_path is not None:
+            sets.append("workspace_path = ?")
+            params.append(str(workspace_path).strip())
+        if trust_mode is not None:
+            sets.append("trust_mode = ?")
+            params.append(str(trust_mode).strip() or "full_auto")
+        if pinned is not None:
+            sets.append("pinned = ?")
+            params.append(1 if pinned else 0)
+        params.append(tid)
+        with self._write_tx() as conn:
+            conn.execute(f"UPDATE chat_threads SET {', '.join(sets)} WHERE id = ?", params)
+            row = conn.execute("SELECT * FROM chat_threads WHERE id = ?", (tid,)).fetchone()
+        return self._row_to_thread(row) if row is not None else None
+
+    def delete_thread(self, thread_id: str) -> bool:
+        tid = str(thread_id or "").strip()
+        if not tid or tid == "default":
+            return False
+        with self._write_tx() as conn:
+            cur = conn.execute("DELETE FROM chat_threads WHERE id = ?", (tid,))
+            return int(cur.rowcount) > 0
+
+    def append_thread_message(
+        self,
+        thread_id: str,
+        *,
+        role: str,
+        content: str,
+        pose: str = "",
+        mood: str = "",
+        subvocal: str = "",
+        source: str = "chat",
+        provider: str = "",
+        model: str = "",
+        used_vision: bool = False,
+        tool_traces: Sequence[Mapping[str, Any]] | None = None,
+        attachments: Sequence[Mapping[str, Any]] | None = None,
+        created_at: str | None = None,
+    ) -> dict[str, Any]:
+        tid = str(thread_id or "default").strip() or "default"
+        clean_role = str(role or "user").strip().lower()
+        clean_content = str(content or "")
+        now_iso = str(created_at or "").strip() or _format_utc_iso(_to_utc_datetime(None, self._clock))
+        traces_json = json.dumps(list(tool_traces or ()), ensure_ascii=False)
+        att_json = json.dumps(list(attachments or ()), ensure_ascii=False)
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO chat_threads (
+                    id, title, workspace_path, trust_mode, pinned, created_at, updated_at
+                ) VALUES (?, ?, '', 'full_auto', ?, ?, ?)
+                """,
+                (tid, "Main Chat" if tid == "default" else "New Chat", 1 if tid == "default" else 0, now_iso, now_iso),
+            )
+            cur = conn.execute(
+                """
+                INSERT INTO thread_messages (
+                    thread_id, role, content, pose, mood, subvocal, source,
+                    provider, model, used_vision, tool_traces_json, attachments_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    tid,
+                    clean_role,
+                    clean_content,
+                    str(pose or ""),
+                    str(mood or ""),
+                    str(subvocal or ""),
+                    str(source or "chat"),
+                    str(provider or ""),
+                    str(model or ""),
+                    1 if used_vision else 0,
+                    traces_json,
+                    att_json,
+                    now_iso,
+                ),
+            )
+            row_id = int(cur.lastrowid)
+            conn.execute("UPDATE chat_threads SET updated_at = ? WHERE id = ?", (now_iso, tid))
+        return {
+            "id": row_id,
+            "thread_id": tid,
+            "role": clean_role,
+            "content": clean_content,
+            "text": clean_content,
+            "pose": str(pose or "") or None,
+            "mood": str(mood or "") or None,
+            "subvocal": str(subvocal or ""),
+            "source": str(source or "chat"),
+            "provider": str(provider or ""),
+            "model": str(model or ""),
+            "used_vision": bool(used_vision),
+            "tool_traces": list(tool_traces or ()),
+            "attachments": list(attachments or ()),
+            "created_at": now_iso,
+            "ts": now_iso,
+        }
+
+    def list_thread_messages(self, thread_id: str, *, limit: int = 200) -> list[dict[str, Any]]:
+        tid = str(thread_id or "default").strip() or "default"
+        eff_limit = max(1, min(1000, int(limit)))
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(
+                """
+                SELECT * FROM (
+                    SELECT * FROM thread_messages
+                    WHERE thread_id = ?
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?
+                ) ORDER BY created_at ASC, id ASC
+                """,
+                (tid, eff_limit),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                traces = json.loads(str(r["tool_traces_json"] or "[]"))
+            except json.JSONDecodeError:
+                traces = []
+            try:
+                atts = json.loads(str(r["attachments_json"] or "[]"))
+            except json.JSONDecodeError:
+                atts = []
+            out.append(
+                {
+                    "id": int(r["id"]),
+                    "thread_id": str(r["thread_id"]),
+                    "role": str(r["role"]),
+                    "content": str(r["content"]),
+                    "text": str(r["content"]),
+                    "pose": str(r["pose"] or "") or None,
+                    "mood": str(r["mood"] or "") or None,
+                    "subvocal": str(r["subvocal"] or ""),
+                    "source": str(r["source"] or "chat"),
+                    "provider": str(r["provider"] or ""),
+                    "model": str(r["model"] or ""),
+                    "used_vision": bool(r["used_vision"]),
+                    "tool_traces": traces if isinstance(traces, list) else [],
+                    "attachments": atts if isinstance(atts, list) else [],
+                    "created_at": str(r["created_at"]),
+                    "ts": str(r["created_at"]),
+                }
+            )
+        return out
+
+    def add_thread_artifact(
+        self,
+        thread_id: str,
+        *,
+        kind: str = "code",
+        title: str = "",
+        content: str = "",
+        language: str = "",
+        file_path: str = "",
+        message_id: int | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        tid = str(thread_id or "default").strip() or "default"
+        now_iso = _format_utc_iso(_to_utc_datetime(None, self._clock))
+        meta_json = json.dumps(dict(metadata or {}), ensure_ascii=False)
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO chat_threads (
+                    id, title, workspace_path, trust_mode, pinned, created_at, updated_at
+                ) VALUES (?, ?, '', 'full_auto', ?, ?, ?)
+                """,
+                (tid, "Main Chat" if tid == "default" else "New Chat", 1 if tid == "default" else 0, now_iso, now_iso),
+            )
+            cur = conn.execute(
+                """
+                INSERT INTO thread_artifacts (
+                    thread_id, message_id, kind, title, language, file_path, content, metadata_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    tid,
+                    int(message_id) if message_id is not None else None,
+                    str(kind or "code").strip(),
+                    str(title or "").strip()[:160],
+                    str(language or "").strip()[:40],
+                    str(file_path or "").strip(),
+                    str(content or ""),
+                    meta_json,
+                    now_iso,
+                ),
+            )
+            aid = int(cur.lastrowid)
+        return {
+            "id": aid,
+            "thread_id": tid,
+            "message_id": int(message_id) if message_id is not None else None,
+            "kind": str(kind or "code").strip(),
+            "title": str(title or "").strip()[:160],
+            "language": str(language or "").strip()[:40],
+            "file_path": str(file_path or "").strip(),
+            "content": str(content or ""),
+            "metadata": dict(metadata or {}),
+            "created_at": now_iso,
+        }
+
+    def list_thread_artifacts(self, thread_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
+        tid = str(thread_id or "default").strip() or "default"
+        eff_limit = max(1, min(200, int(limit)))
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(
+                "SELECT * FROM thread_artifacts WHERE thread_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+                (tid, eff_limit),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                meta = json.loads(str(r["metadata_json"] or "{}"))
+            except json.JSONDecodeError:
+                meta = {}
+            out.append(
+                {
+                    "id": int(r["id"]),
+                    "thread_id": str(r["thread_id"]),
+                    "message_id": int(r["message_id"]) if r["message_id"] is not None else None,
+                    "kind": str(r["kind"]),
+                    "title": str(r["title"]),
+                    "language": str(r["language"]),
+                    "file_path": str(r["file_path"]),
+                    "content": str(r["content"]),
+                    "metadata": meta if isinstance(meta, dict) else {},
+                    "created_at": str(r["created_at"]),
+                }
+            )
+        return out
+
+    @staticmethod
+    def _row_to_automation(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            cfg = json.loads(str(row["trigger_config"] or "{}"))
+        except json.JSONDecodeError:
+            cfg = {}
+        return {
+            "id": int(row["id"]),
+            "name": str(row["name"]),
+            "trigger_type": str(row["trigger_type"]),
+            "trigger_config": cfg if isinstance(cfg, dict) else {},
+            "action_prompt": str(row["action_prompt"]),
+            "enabled": bool(row["enabled"]),
+            "last_run_at": str(row["last_run_at"] or ""),
+            "last_status": str(row["last_status"] or ""),
+            "last_output": str(row["last_output"] or ""),
+            "run_count": int(row["run_count"] or 0),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def create_automation(
+        self,
+        *,
+        name: str,
+        trigger_type: str,
+        trigger_config: Mapping[str, Any] | None,
+        action_prompt: str,
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        now_iso = _format_utc_iso(_to_utc_datetime(None, self._clock))
+        cfg_json = json.dumps(dict(trigger_config or {}), ensure_ascii=False)
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO automations (
+                    name, trigger_type, trigger_config, action_prompt, enabled, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(name).strip()[:120] or "Automation",
+                    str(trigger_type).strip().lower(),
+                    cfg_json,
+                    str(action_prompt).strip(),
+                    1 if enabled else 0,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            aid = int(cur.lastrowid)
+            row = conn.execute("SELECT * FROM automations WHERE id = ?", (aid,)).fetchone()
+        return self._row_to_automation(row)
+
+    def list_automations(self, *, enabled_only: bool = False) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._require_conn()
+            if enabled_only:
+                rows = conn.execute("SELECT * FROM automations WHERE enabled = 1 ORDER BY id ASC").fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM automations ORDER BY id ASC").fetchall()
+        return [self._row_to_automation(r) for r in rows]
+
+    def get_automation(self, automation_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute("SELECT * FROM automations WHERE id = ?", (int(automation_id),)).fetchone()
+        return self._row_to_automation(row) if row is not None else None
+
+    def update_automation(
+        self,
+        automation_id: int,
+        *,
+        name: str | None = None,
+        trigger_type: str | None = None,
+        trigger_config: Mapping[str, Any] | None = None,
+        action_prompt: str | None = None,
+        enabled: bool | None = None,
+    ) -> dict[str, Any] | None:
+        sets: list[str] = ["updated_at = ?"]
+        params: list[Any] = [_format_utc_iso(_to_utc_datetime(None, self._clock))]
+        if name is not None:
+            sets.append("name = ?")
+            params.append(str(name).strip()[:120])
+        if trigger_type is not None:
+            sets.append("trigger_type = ?")
+            params.append(str(trigger_type).strip().lower())
+        if trigger_config is not None:
+            sets.append("trigger_config = ?")
+            params.append(json.dumps(dict(trigger_config), ensure_ascii=False))
+        if action_prompt is not None:
+            sets.append("action_prompt = ?")
+            params.append(str(action_prompt).strip())
+        if enabled is not None:
+            sets.append("enabled = ?")
+            params.append(1 if enabled else 0)
+        params.append(int(automation_id))
+        with self._write_tx() as conn:
+            conn.execute(f"UPDATE automations SET {', '.join(sets)} WHERE id = ?", params)
+            row = conn.execute("SELECT * FROM automations WHERE id = ?", (int(automation_id),)).fetchone()
+        return self._row_to_automation(row) if row is not None else None
+
+    def record_automation_run(
+        self,
+        automation_id: int,
+        *,
+        status: str,
+        output: str = "",
+    ) -> dict[str, Any] | None:
+        now_iso = _format_utc_iso(_to_utc_datetime(None, self._clock))
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE automations
+                SET last_run_at = ?, last_status = ?, last_output = ?, run_count = run_count + 1, updated_at = ?
+                WHERE id = ?
+                """,
+                (now_iso, str(status)[:40], str(output)[:2000], now_iso, int(automation_id)),
+            )
+            row = conn.execute("SELECT * FROM automations WHERE id = ?", (int(automation_id),)).fetchone()
+        return self._row_to_automation(row) if row is not None else None
+
+    def delete_automation(self, automation_id: int) -> bool:
+        with self._write_tx() as conn:
+            cur = conn.execute("DELETE FROM automations WHERE id = ?", (int(automation_id),))
+            return int(cur.rowcount) > 0

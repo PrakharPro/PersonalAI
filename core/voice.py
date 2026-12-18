@@ -7,6 +7,7 @@ import ctypes.wintypes as wt
 import html
 import logging
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -14,6 +15,86 @@ from pathlib import Path
 from typing import Any, Callable, Final
 
 logger = logging.getLogger(__name__)
+
+_FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_URL_RE = re.compile(r"https?://\S+", flags=re.IGNORECASE)
+_MD_SYNTAX_RE = re.compile(r"(?:^|\n)\s{0,3}(?:#{1,6}\s+|[-*+]\s+|\d+\.\s+)|[*_~]+")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n{2,}")
+
+
+def sanitize_for_speech(text: str) -> str:
+    """Strip code blocks, URLs, and markdown noise so TTS speaks natural prose only."""
+    cleaned = str(text or "")
+    if not cleaned:
+        return ""
+    cleaned = _FENCED_CODE_RE.sub(" ", cleaned)
+    cleaned = _INLINE_CODE_RE.sub(" ", cleaned)
+    cleaned = _URL_RE.sub(" ", cleaned)
+    cleaned = _MD_SYNTAX_RE.sub(" ", cleaned)
+    return " ".join(cleaned.split()).strip()
+
+
+class SpeechStreamBuffer:
+    """Accumulates streaming text deltas and emits complete prose sentences while skipping code fences."""
+
+    def __init__(self, on_sentence: Callable[[str], None] | None = None) -> None:
+        self._on_sentence = on_sentence
+        self._buf: str = ""
+        self._in_code_fence: bool = False
+        self._emitted: list[str] = []
+
+    def feed(self, delta: str) -> list[str]:
+        if not delta:
+            return []
+        self._buf += str(delta)
+        out: list[str] = []
+
+        # Strip/skip complete or open fenced code blocks
+        while "```" in self._buf:
+            before, after = self._buf.split("```", 1)
+            if not self._in_code_fence:
+                # Emit prose before opening fence
+                self._in_code_fence = True
+                if before.strip():
+                    out.extend(self._emit_prose(before, flush_all=True))
+                self._buf = after
+            else:
+                # Closing fence found; discard code interior
+                self._in_code_fence = False
+                self._buf = after
+
+        if self._in_code_fence:
+            return out
+
+        parts = _SENTENCE_SPLIT_RE.split(self._buf)
+        if len(parts) > 1:
+            for sent in parts[:-1]:
+                out.extend(self._emit_prose(sent, flush_all=True))
+            self._buf = parts[-1]
+        return out
+
+    def flush(self) -> list[str]:
+        if self._in_code_fence:
+            self._buf = ""
+            self._in_code_fence = False
+            return []
+        rem = self._buf
+        self._buf = ""
+        return self._emit_prose(rem, flush_all=True)
+
+    def _emit_prose(self, text: str, *, flush_all: bool = False) -> list[str]:
+        del flush_all
+        clean = sanitize_for_speech(text)
+        if not clean:
+            return []
+        self._emitted.append(clean)
+        if callable(self._on_sentence):
+            try:
+                self._on_sentence(clean)
+            except Exception:
+                pass
+        return [clean]
 
 # Per-personality voice style profiles (Edge-TTS neural voice + SAPI XML rate/pitch offsets)
 PERSONALITY_VOICE_STYLES: Final[dict[str, dict[str, Any]]] = {
@@ -57,10 +138,36 @@ class VoiceEngine:
         self._ptt_stop = threading.Event()
         self._ptt_tid: int = 0
         self._active_hotkey: str = ""
+        self._live_mode: bool = False
+        self._on_state_change: Callable[[str, float, bool], None] | None = None
 
     @property
     def enabled(self) -> bool:
         return self._enabled
+
+    @property
+    def live_mode(self) -> bool:
+        return self._live_mode
+
+    def set_state_callback(self, cb: Callable[[str, float, bool], None] | None) -> None:
+        self._on_state_change = cb
+
+    def _notify_state(self, state: str, level: float = 0.0) -> None:
+        if callable(self._on_state_change):
+            try:
+                self._on_state_change(state, level, self._live_mode)
+            except Exception:
+                pass
+
+    def set_live_mode(self, enabled: bool) -> bool:
+        self._live_mode = bool(enabled)
+        self._notify_state("listening" if self._live_mode else "idle", 0.35 if self._live_mode else 0.0)
+        return self._live_mode
+
+    def barge_in(self) -> None:
+        """Immediately stop any active speech playback so the user can interrupt Kiri."""
+        self.stop_speaking()
+        self._notify_state("listening" if self._live_mode else "idle", 0.0)
 
     def set_enabled(
         self,
@@ -103,7 +210,7 @@ class VoiceEngine:
         """Speak text non-blockingly in a daemon thread when enabled; no-op when disabled."""
         if not self._enabled:
             return
-        clean = " ".join(str(text or "").split()).strip()
+        clean = sanitize_for_speech(text)
         if not clean:
             return
         style = get_voice_style(personality, rate_delta=rate_delta, pitch_delta=pitch_delta)
@@ -119,9 +226,13 @@ class VoiceEngine:
         with self._speak_lock:
             if not self._enabled:
                 return
-            if self._try_edge_tts(text, style):
-                return
-            self._try_sapi_tts(text, style)
+            self._notify_state("speaking", 0.75)
+            try:
+                if self._try_edge_tts(text, style):
+                    return
+                self._try_sapi_tts(text, style)
+            finally:
+                self._notify_state("listening" if self._live_mode else "idle", 0.0)
 
     def _try_edge_tts(self, text: str, style: dict[str, Any]) -> bool:
         try:

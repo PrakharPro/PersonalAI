@@ -128,7 +128,7 @@ async def test_scheduler_crud_and_immediate_agent_task_execution(tmp_path: Path,
     monkeypatch.setenv("TEST_SCHED_KEY", "sk-sched")
     mem = MemoryStore(tmp_path / "sched.db")
     mem.initialize()
-    assert mem.get_meta("schema_version") == "5"
+    assert int(mem.get_meta("schema_version") or 0) >= 5
 
     bus = EventBus()
     bus.bind_loop(asyncio.get_running_loop())

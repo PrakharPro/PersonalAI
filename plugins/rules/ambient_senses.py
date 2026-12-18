@@ -134,6 +134,9 @@ class AmbientSensesRule:
                     priority=Priority.LOW,
                     context={"tab_count": count},
                     require_breakpoint=True,
+                    actions=(
+                        {"id": "review_tabs", "label": "Review Tabs", "prompt": "List my open browser tabs and help me clean up clutter."},
+                    ),
                 )
             )
             return
@@ -160,6 +163,9 @@ class AmbientSensesRule:
                         "ram_percent": int(round(float(ram_val))),
                     },
                     require_breakpoint=True,
+                    actions=(
+                        {"id": "check_load", "label": "Check Load", "prompt": "Check top CPU/RAM processes and listening ports right now."},
+                    ),
                 )
             )
             return

@@ -203,7 +203,9 @@ def inspect_worktree_safety_diff(
 
     # Also check ALL non-.git/.venv/__pycache__ files on disk (including gitignored *.key, *.pem, .env*, etc.).
     for root_dir, dirnames, filenames in os.walk(wt):
-        dirnames[:] = [d for d in dirnames if d not in (".git", ".venv", "__pycache__")]
+        dirnames[:] = [
+            d for d in dirnames if d not in (".git", ".venv", "__pycache__", "node_modules", "dist")
+        ]
         for fname in filenames:
             fpath = Path(root_dir, fname)
             if fpath == wt / ".git":
@@ -416,6 +418,17 @@ class RSIVerifier:
             )
             if not pytest_ok:
                 failures.append(f"pytest -v FAILED:\n{pytest_tail}")
+
+        touches_web = any(f.lower().startswith("web/") for f in changed_files)
+        if touches_web and (wt / "web" / "package.json").is_file():
+            npm_cmd = ["cmd.exe", "/c", "npm", "run", "build"] if sys.platform == "win32" else ["npm", "run", "build"]
+            web_ok, web_tail = await self._run_check_subprocess(
+                npm_cmd,
+                cwd=wt / "web",
+            )
+            if not web_ok:
+                pytest_ok = False
+                failures.append(f"web npm run build FAILED:\n{web_tail}")
 
         evals_ok = True
         if self.run_evals:

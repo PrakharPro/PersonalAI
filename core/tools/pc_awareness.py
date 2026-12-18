@@ -739,6 +739,7 @@ def register_pc_awareness_tools(registry: ToolRegistry) -> None:
             mutating=False,
             worker_allowed=True,
             source="pc_awareness",
+            hidden_from_llm=True,
         )
     )
     registry.register(
@@ -761,6 +762,7 @@ def register_pc_awareness_tools(registry: ToolRegistry) -> None:
             mutating=False,
             worker_allowed=True,
             source="pc_awareness",
+            hidden_from_llm=True,
         )
     )
     registry.register(
@@ -783,5 +785,6 @@ def register_pc_awareness_tools(registry: ToolRegistry) -> None:
             mutating=False,
             worker_allowed=True,
             source="pc_awareness",
+            hidden_from_llm=True,
         )
     )

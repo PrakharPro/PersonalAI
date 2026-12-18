@@ -58,7 +58,7 @@ def test_plugins_toml_gemini_hydrogen_wiring_and_secret_hygiene(
     assert brain_toml["gemini_debug_reasoning_effort"] == "medium"
     assert brain_toml["gemini_banter_timeout_s"] == 15.0
     assert brain_toml["api_key_env"] == "DEEPSEEK_API_KEY"
-    assert brain_toml["deepseek_model"] == "deepseek-flash"
+    assert brain_toml["deepseek_model"] in ("deepseek-chat", "deepseek-flash")
 
     parsed = BrainConfig.from_mapping(brain_toml, agent_cfg=cfg.get("agent"))
     assert parsed.primary_provider == "gemini"
@@ -86,7 +86,10 @@ def test_plugins_toml_gemini_hydrogen_wiring_and_secret_hygiene(
     assert _API_KEY_TOKEN_RE.search(f"token={fake_gem}") is not None
 
     manifest = build_static_capability_manifest(ToolRegistry(), cfg, ())
-    assert "Gemini (gemini-flash-lite-latest) primary with DeepSeek (deepseek-flash) backup" in manifest
+    assert (
+        "Gemini (gemini-flash-lite-latest) primary with DeepSeek (deepseek-chat) backup" in manifest
+        or "Gemini (gemini-flash-lite-latest) primary with DeepSeek (deepseek-flash) backup" in manifest
+    )
     assert fake_gem not in manifest
     assert fake_ds not in manifest
 

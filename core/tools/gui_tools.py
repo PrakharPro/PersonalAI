@@ -257,6 +257,18 @@ async def _handle_gui_mouse(args: dict[str, Any], ctx: ToolContext) -> ToolResul
 
     x = args.get("x")
     y = args.get("y")
+    som_id = args.get("som_id")
+    if som_id is not None and (x is None or y is None):
+        from core.vision_som import get_last_som_element
+
+        el = get_last_som_element(int(som_id))
+        if el is None:
+            return ToolResult(
+                ok=False,
+                output=json.dumps({"ok": False, "error": f"Unknown som_id={som_id}. Call gui_annotated_screenshot or gui_find_elements first."}),
+                summary=f"unknown som_id {som_id}",
+            )
+        x, y = el.center_x, el.center_y
     to_x = args.get("to_x")
     to_y = args.get("to_y")
     scroll_delta = int(args.get("scroll_delta") or 0)
@@ -478,6 +490,76 @@ async def _handle_gui_screenshot(args: dict[str, Any], _ctx: ToolContext) -> Too
     )
 
 
+async def _handle_gui_find_elements(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
+    from core.vision_som import enumerate_uia_elements
+
+    query = str(args.get("query") or "").strip()
+    max_el = int(args.get("max_elements") or 40)
+    elements = await enumerate_uia_elements(query=query, max_elements=max_el)
+    return ToolResult(
+        ok=True,
+        output=json.dumps({"ok": True, "count": len(elements), "elements": [e.to_dict() for e in elements]}, ensure_ascii=False),
+        summary=f"found {len(elements)} UI element(s)",
+    )
+
+
+async def _handle_gui_click_element(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    from core.vision_som import enumerate_uia_elements, get_last_som_element
+
+    som_id = args.get("som_id")
+    name = str(args.get("name") or "").strip()
+    target = get_last_som_element(int(som_id)) if som_id is not None else None
+    if target is None and name:
+        found = await enumerate_uia_elements(query=name, max_elements=15)
+        target = found[0] if found else None
+    if target is None:
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": "Element not found. Pass som_id or matching name."}),
+            summary="element not found",
+        )
+    click_type = str(args.get("click_type") or "click").strip().lower()
+    if click_type not in ("click", "double_click", "right_click"):
+        click_type = "click"
+    return await _handle_gui_mouse({"action": click_type, "x": target.center_x, "y": target.center_y}, ctx)
+
+
+async def _handle_gui_set_value(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    text = str(args.get("text") or "")
+    click_res = await _handle_gui_click_element(
+        {"som_id": args.get("som_id"), "name": args.get("name"), "click_type": "click"},
+        ctx,
+    )
+    if not click_res.ok:
+        return click_res
+    if bool(args.get("clear", True)):
+        await _handle_gui_keyboard({"action": "hotkey", "keys": ["ctrl", "a"]}, ctx)
+        await _handle_gui_keyboard({"action": "press", "keys": ["backspace"]}, ctx)
+    return await _handle_gui_keyboard({"action": "type", "text": text}, ctx)
+
+
+async def _handle_gui_annotated_screenshot(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
+    import base64
+    from core.vision import capture_active_screen_jpeg
+    from core.vision_som import enumerate_uia_elements, render_som_overlay
+
+    elements = await enumerate_uia_elements(
+        query=str(args.get("query") or "").strip(),
+        max_elements=int(args.get("max_elements") or 40),
+    )
+    raw_b64 = await asyncio.to_thread(capture_active_screen_jpeg)
+    if not raw_b64:
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Screenshot capture failed."}), summary="screenshot failed")
+    raw_bytes = base64.b64decode(raw_b64)
+    annotated_b64 = await asyncio.to_thread(render_som_overlay, raw_bytes, elements)
+    return ToolResult(
+        ok=True,
+        output=json.dumps({"ok": True, "count": len(elements), "elements": [e.to_dict() for e in elements]}, ensure_ascii=False),
+        summary=f"annotated screenshot ({len(elements)} marks)",
+        image_b64=annotated_b64,
+    )
+
+
 def register_gui_tools(registry: ToolRegistry) -> None:
     """Register live Windows GUI / Computer-Use automation tools."""
     registry.register(
@@ -509,6 +591,7 @@ def register_gui_tools(registry: ToolRegistry) -> None:
                     "action": {"type": "string", "enum": ["move", "click", "double_click", "right_click", "drag", "scroll"]},
                     "x": {"type": ["integer", "null"]},
                     "y": {"type": ["integer", "null"]},
+                    "som_id": {"type": ["integer", "null"], "description": "Optional Set-of-Mark ID from gui_annotated_screenshot or gui_find_elements."},
                     "to_x": {"type": ["integer", "null"]},
                     "to_y": {"type": ["integer", "null"]},
                     "scroll_delta": {"type": ["integer", "null"]},
@@ -554,6 +637,81 @@ def register_gui_tools(registry: ToolRegistry) -> None:
             },
             tier=ToolTier.READ_ONLY,
             handler=_handle_gui_screenshot,
+            mutating=False,
+            worker_allowed=False,
+            source="gui",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="gui_find_elements",
+            description="Find interactive Windows UI Automation elements in the foreground window with numbered som_id tags and coordinates.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {"type": ["string", "null"], "description": "Optional substring filter by name, automation_id, or control_type."},
+                    "max_elements": {"type": ["integer", "null"]},
+                },
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_gui_find_elements,
+            mutating=False,
+            worker_allowed=False,
+            source="gui",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="gui_click_element",
+            description="Precision-click a Windows UI element by som_id (from gui_find_elements / gui_annotated_screenshot) or accessible name.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "som_id": {"type": ["integer", "null"]},
+                    "name": {"type": ["string", "null"]},
+                    "click_type": {"type": ["string", "null"], "enum": ["click", "double_click", "right_click", None]},
+                },
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_gui_click_element,
+            mutating=True,
+            worker_allowed=False,
+            source="gui",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="gui_set_value",
+            description="Focus a Windows UI input element by som_id or name, optionally clear it, and type text.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "som_id": {"type": ["integer", "null"]},
+                    "name": {"type": ["string", "null"]},
+                    "text": {"type": "string"},
+                    "clear": {"type": ["boolean", "null"]},
+                },
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_gui_set_value,
+            mutating=True,
+            worker_allowed=False,
+            source="gui",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="gui_annotated_screenshot",
+            description="Capture a Set-of-Mark screenshot annotated with numbered bounding boxes on interactive Windows UI elements.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {"type": ["string", "null"]},
+                    "max_elements": {"type": ["integer", "null"]},
+                },
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_gui_annotated_screenshot,
             mutating=False,
             worker_allowed=False,
             source="gui",

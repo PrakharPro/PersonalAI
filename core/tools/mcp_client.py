@@ -1094,3 +1094,116 @@ class MCPClientManager:
         self._closing = True
         for name in list(self._sessions.keys()):
             await self.close_server(name)
+
+    def list_servers(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for name, cfg in sorted(self._servers.items()):
+            out.append(
+                {
+                    "name": name,
+                    "command": cfg.command,
+                    "args": list(cfg.args),
+                    "enabled": True,
+                    "connected": name in self._sessions,
+                }
+            )
+        return out
+
+    def _servers_json_path(self) -> Path:
+        return Path(__file__).resolve().parent.parent.parent / "data" / "mcp_servers.json"
+
+    def _persist_servers_json(self) -> None:
+        p = self._servers_json_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        payload = [
+            {
+                "name": cfg.name,
+                "command": cfg.command,
+                "args": list(cfg.args),
+                "env": dict(cfg.env),
+                "default_tier": cfg.default_tier.value,
+            }
+            for cfg in self._servers.values()
+        ]
+        p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    def install_preset(
+        self,
+        preset_id: str,
+        *,
+        extra_args: list[str] | None = None,
+        env_overrides: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        pid = str(preset_id or "").strip().lower()
+        preset = next((p for p in MCP_PRESET_CATALOG if p["id"] == pid), None)
+        if preset is None:
+            raise ValueError(f"Unknown MCP preset: {preset_id!r}")
+        args_list = list(preset["args"]) + [str(a) for a in (extra_args or [])]
+        env_map = {str(k): str(v) for k, v in (env_overrides or {}).items()}
+        cfg = MCPServerConfig(
+            name=pid,
+            command=str(preset["command"]),
+            args=tuple(args_list),
+            env=env_map,
+            default_tier=ToolTier.SAFE_WRITE,
+        )
+        self._servers[pid] = cfg
+        self._persist_servers_json()
+        return {"name": pid, "command": cfg.command, "args": list(cfg.args), "enabled": True}
+
+    def remove_server(self, name: str, *, registry: ToolRegistry | None = None) -> bool:
+        clean = str(name or "").strip()
+        removed = self._servers.pop(clean, None) is not None
+        if removed:
+            if registry is not None:
+                registry.unregister_by_prefix(f"mcp_{clean}_")
+            self._persist_servers_json()
+        return removed
+
+
+MCP_PRESET_CATALOG: Final[list[dict[str, Any]]] = [
+    {
+        "id": "filesystem",
+        "name": "Filesystem MCP",
+        "description": "Structured directory & file operations via @modelcontextprotocol/server-filesystem.",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+    },
+    {
+        "id": "github",
+        "name": "GitHub MCP",
+        "description": "Issues, PRs, code search, and repo management (requires GITHUB_PERSONAL_ACCESS_TOKEN).",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-github"],
+        "env_keys": ["GITHUB_PERSONAL_ACCESS_TOKEN"],
+    },
+    {
+        "id": "fetch",
+        "name": "Fetch MCP",
+        "description": "Markdown web content fetcher via uvx mcp-server-fetch.",
+        "command": "uvx",
+        "args": ["mcp-server-fetch"],
+    },
+    {
+        "id": "sqlite",
+        "name": "SQLite MCP",
+        "description": "Inspect and query local SQLite databases.",
+        "command": "uvx",
+        "args": ["mcp-server-sqlite", "--db-path", "data/memory.db"],
+    },
+    {
+        "id": "memory",
+        "name": "Knowledge Graph Memory",
+        "description": "Persistent entity-relation knowledge graph server.",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-memory"],
+    },
+    {
+        "id": "brave-search",
+        "name": "Brave Search MCP",
+        "description": "Web & local search via Brave Search API (requires BRAVE_API_KEY).",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-brave-search"],
+        "env_keys": ["BRAVE_API_KEY"],
+    },
+]

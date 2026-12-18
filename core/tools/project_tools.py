@@ -132,7 +132,7 @@ async def _resolve_project_ref(
             return None, "UNKNOWN_PROJECT", f"Unknown project 'project_{pid}'."
         return proj, None, None
 
-    if "/" in raw:
+    if "/" in raw and not (raw.startswith("~") or Path(os.path.expandvars(os.path.expanduser(raw))).is_absolute()):
         parts = raw.split("/", 1)
         alias = parts[0].strip().lower()
         slug = parts[1].strip()
@@ -141,7 +141,39 @@ async def _resolve_project_ref(
             if proj is not None:
                 return proj, None, None
 
-    return None, "UNKNOWN_PROJECT", f"Unknown project reference {raw!r}. Use 'project_<id>' or '<root>/<slug>'."
+    # Allow direct absolute or '~'-prefixed directory paths anywhere on disk (auto-adopted under root_alias='direct')
+    expanded_cand = Path(os.path.expandvars(os.path.expanduser(raw)))
+    if raw.startswith("~") or expanded_cand.is_absolute():
+        try:
+            alias, _parent, resolved, slug = orchestrator.jail.resolve_direct_path(raw)
+        except Exception as exc:
+            return None, "PATH_BLOCKED", f"Invalid direct project path {raw!r}: {exc}"
+        if not resolved.exists() or not resolved.is_dir():
+            return None, "PROJECT_MISSING", f"Directory does not exist: {resolved}"
+        existing_list = await asyncio.to_thread(memory.list_projects, 200)
+        norm_target = os.path.normcase(str(resolved))
+        for item in existing_list:
+            if os.path.normcase(str(Path(str(item.get("abs_path") or "")).resolve(strict=False))) == norm_target:
+                return item, None, None
+        # Auto-adopt into projects ledger with unique slug
+        unique_slug = slug
+        suffix = 1
+        while await asyncio.to_thread(memory.get_project_by_slug, alias, unique_slug) is not None:
+            suffix += 1
+            unique_slug = f"{slug}_{suffix}"
+        pid = await asyncio.to_thread(
+            memory.create_project,
+            alias,
+            unique_slug,
+            str(resolved),
+            name=slug,
+            description="Auto-adopted direct workspace",
+        )
+        proj = await asyncio.to_thread(memory.get_project, pid)
+        if proj is not None:
+            return proj, None, None
+
+    return None, "UNKNOWN_PROJECT", f"Unknown project reference {raw!r}. Use 'project_<id>', '<root>/<slug>', or an absolute directory path."
 
 
 def _classify_jail_exc(exc: Exception) -> str:
@@ -1058,7 +1090,8 @@ def register_project_tools(
         ToolSpec(
             name="project_run_task",
             description=(
-                "Queue an asynchronous background agy CLI task inside an existing registered project folder. "
+                "Queue an asynchronous background agy CLI task inside an existing registered project folder "
+                "OR any absolute directory path on disk (auto-adopted). "
                 "Returns run_id immediately; inspect progress/results via project_inspect_run."
             ),
             parameters={
@@ -1066,7 +1099,7 @@ def register_project_tools(
                 "properties": {
                     "project": {
                         "type": "string",
-                        "description": "Registered project reference ('project_<id>' or '<root_alias>/<slug>').",
+                        "description": "Project reference ('project_<id>', '<root_alias>/<slug>', OR any absolute directory path on disk).",
                     },
                     "task": {
                         "type": "string",

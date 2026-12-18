@@ -32,28 +32,37 @@ from ui.protocol import (
     msg_activity_status,
     msg_approval_request,
     msg_approval_resolved,
+    msg_chat_artifact,
     msg_chat_cleared,
     msg_chat_history,
     msg_chat_message,
     msg_chat_status,
+    msg_chat_stream_delta,
+    msg_chat_stream_end,
+    msg_chat_stream_start,
     msg_clear_bubble,
     msg_get_perf_stats,
     msg_perf_stats,
     msg_project_progress,
     msg_set_ambient_env,
+    msg_set_dnd_mode,
     msg_set_gui_ghost,
     msg_set_inner_state,
     msg_set_outfit,
+    msg_set_overlay_compact,
     msg_set_persona_settings,
     msg_set_personality,
     msg_set_pose,
     msg_set_props,
     msg_set_spatial_mode,
+    msg_set_trust_mode,
     msg_set_visibility,
     msg_show_bubble,
     msg_shutdown,
+    msg_subagent_update,
     msg_sync,
     msg_tool_trace,
+    msg_voice_state,
     msg_window_geometry,
     normalize_props,
     sanitize_outfit_id,
@@ -421,6 +430,66 @@ class AvatarWsReaction:
                 priority=Priority.HIGH,
                 name="avatar_ws.gui_ghost_set",
             ),
+            ctx.bus.subscribe(
+                "chat.stream.start",
+                self._on_chat_stream_start,
+                priority=Priority.HIGH,
+                name="avatar_ws.chat_stream_start",
+            ),
+            ctx.bus.subscribe(
+                "chat.stream.delta",
+                self._on_chat_stream_delta,
+                priority=Priority.HIGH,
+                name="avatar_ws.chat_stream_delta",
+            ),
+            ctx.bus.subscribe(
+                "chat.stream.end",
+                self._on_chat_stream_end,
+                priority=Priority.HIGH,
+                name="avatar_ws.chat_stream_end",
+            ),
+            ctx.bus.subscribe(
+                "chat.artifact",
+                self._on_chat_artifact,
+                priority=Priority.HIGH,
+                name="avatar_ws.chat_artifact",
+            ),
+            ctx.bus.subscribe(
+                "subagent.started",
+                self._on_subagent_update,
+                priority=Priority.HIGH,
+                name="avatar_ws.subagent_started",
+            ),
+            ctx.bus.subscribe(
+                "subagent.finished",
+                self._on_subagent_update,
+                priority=Priority.HIGH,
+                name="avatar_ws.subagent_finished",
+            ),
+            ctx.bus.subscribe(
+                "voice.state",
+                self._on_voice_state,
+                priority=Priority.HIGH,
+                name="avatar_ws.voice_state",
+            ),
+            ctx.bus.subscribe(
+                "state.trust_mode.set",
+                self._on_trust_mode_set,
+                priority=Priority.HIGH,
+                name="avatar_ws.trust_mode_set",
+            ),
+            ctx.bus.subscribe(
+                "state.dnd_mode.set",
+                self._on_dnd_mode_set,
+                priority=Priority.HIGH,
+                name="avatar_ws.dnd_mode_set",
+            ),
+            ctx.bus.subscribe(
+                "overlay.compact.set",
+                self._on_overlay_compact_set,
+                priority=Priority.HIGH,
+                name="avatar_ws.overlay_compact_set",
+            ),
         ]
         logger.info("Avatar WebSocket server listening on ws://%s:%d", host, self.bound_port)
 
@@ -781,6 +850,17 @@ class AvatarWsReaction:
                 }
                 if attachments:
                     payload_qr["attachments"] = attachments
+                for opt_key in (
+                    "thread_id",
+                    "workspace_path",
+                    "provider_override",
+                    "model_override",
+                    "effort_override",
+                    "context_refs",
+                    "stream_mode",
+                ):
+                    if opt_key in msg and msg[opt_key] is not None:
+                        payload_qr[opt_key] = msg[opt_key]
                 await self._ctx.bus.publish(
                     Event(
                         topic="user.quick_reply",
@@ -789,6 +869,46 @@ class AvatarWsReaction:
                         priority=Priority.HIGH,
                     )
                 )
+        elif msg_type == "set_trust_mode":
+            from core.tools.policy import normalize_trust_mode
+
+            tm = normalize_trust_mode(msg.get("trust_mode", "full_auto"))
+            if self._ctx.state is not None:
+                self._ctx.state.trust_mode = tm
+            await self._ctx.bus.publish(
+                Event(topic="state.trust_mode.set", payload={"trust_mode": tm}, source="avatar_ws", priority=Priority.HIGH)
+            )
+        elif msg_type == "set_dnd_mode":
+            dnd = bool(msg.get("enabled", False))
+            if self._ctx.state is not None:
+                self._ctx.state.dnd_mode = dnd
+            await self._ctx.bus.publish(
+                Event(topic="state.dnd_mode.set", payload={"enabled": dnd}, source="avatar_ws", priority=Priority.HIGH)
+            )
+        elif msg_type == "set_overlay_compact":
+            compact = bool(msg.get("compact", False))
+            if self._ctx.state is not None:
+                self._ctx.state.compact_overlay_mode = compact
+            await self._ctx.bus.publish(
+                Event(topic="overlay.compact.set", payload={"compact": compact}, source="avatar_ws", priority=Priority.HIGH)
+            )
+        elif msg_type == "bubble_action_click":
+            await self._ctx.bus.publish(
+                Event(
+                    topic="bubble.action.clicked",
+                    payload={
+                        "action_id": str(msg.get("action_id") or ""),
+                        "label": str(msg.get("label") or ""),
+                        "prompt": str(msg.get("prompt") or ""),
+                    },
+                    source="avatar_ws",
+                    priority=Priority.HIGH,
+                )
+            )
+        elif msg_type in ("voice_ptt", "voice_live_set", "voice_barge_in"):
+            await self._ctx.bus.publish(
+                Event(topic=f"voice.cmd.{msg_type}", payload=dict(msg), source="avatar_ws", priority=Priority.HIGH)
+            )
         elif msg_type == "chat_clear":
             if ws is not None:
                 self._chat_clients.add(ws)
@@ -1501,6 +1621,8 @@ class AvatarWsReaction:
         text = str(p.get("text", ""))
         mood = str(p["mood"]) if p.get("mood") else None
         self._bubble_active = True
+        raw_actions = p.get("actions")
+        actions_list = list(raw_actions) if isinstance(raw_actions, (list, tuple)) else None
         await self._broadcast(
             msg_show_bubble(
                 text=text,
@@ -1508,6 +1630,7 @@ class AvatarWsReaction:
                 delay_seconds=float(p.get("delay_seconds", 0.0)),
                 duration_ms=int(p.get("duration_ms", self._default_bubble_duration_ms)),
                 mood=mood,
+                actions=actions_list,
             )
         )
         if text.strip():
@@ -1622,6 +1745,72 @@ class AvatarWsReaction:
     async def _on_gui_ghost_set(self, event: Event) -> None:
         ghosted = bool((event.payload or {}).get("ghosted", False))
         await self._broadcast(msg_set_gui_ghost(ghosted))
+
+    async def _on_chat_stream_start(self, event: Event) -> None:
+        p = event.payload or {}
+        await self._broadcast(
+            msg_chat_stream_start(
+                stream_id=str(p.get("stream_id") or ""),
+                thread_id=str(p.get("thread_id") or "default"),
+                surface=str(p.get("surface") or "chat_window"),
+            )
+        )
+
+    async def _on_chat_stream_delta(self, event: Event) -> None:
+        p = event.payload or {}
+        await self._broadcast(
+            msg_chat_stream_delta(
+                stream_id=str(p.get("stream_id") or ""),
+                delta=str(p.get("delta") or ""),
+                thread_id=str(p.get("thread_id") or "default"),
+                surface=str(p.get("surface") or "chat_window"),
+            )
+        )
+
+    async def _on_chat_stream_end(self, event: Event) -> None:
+        p = event.payload or {}
+        await self._broadcast(
+            msg_chat_stream_end(
+                stream_id=str(p.get("stream_id") or ""),
+                text=str(p.get("text") or ""),
+                thread_id=str(p.get("thread_id") or "default"),
+                surface=str(p.get("surface") or "chat_window"),
+                mood=str(p.get("mood") or "chill"),
+                provider=str(p.get("provider") or ""),
+                model=str(p.get("model") or ""),
+                subvocal=str(p.get("subvocal") or ""),
+            )
+        )
+
+    async def _on_chat_artifact(self, event: Event) -> None:
+        p = event.payload or {}
+        await self._broadcast(msg_chat_artifact(p))
+
+    async def _on_subagent_update(self, event: Event) -> None:
+        p = event.payload or {}
+        await self._broadcast(msg_subagent_update(p))
+
+    async def _on_voice_state(self, event: Event) -> None:
+        p = event.payload or {}
+        await self._broadcast(
+            msg_voice_state(
+                state=str(p.get("state") or "idle"),
+                level=float(p.get("level") or 0.0),
+                live_mode=bool(p.get("live_mode", False)),
+            )
+        )
+
+    async def _on_trust_mode_set(self, event: Event) -> None:
+        p = event.payload or {}
+        await self._broadcast(msg_set_trust_mode(str(p.get("trust_mode") or "full_auto")))
+
+    async def _on_dnd_mode_set(self, event: Event) -> None:
+        p = event.payload or {}
+        await self._broadcast(msg_set_dnd_mode(bool(p.get("enabled", False))))
+
+    async def _on_overlay_compact_set(self, event: Event) -> None:
+        p = event.payload or {}
+        await self._broadcast(msg_set_overlay_compact(bool(p.get("compact", False))))
 
     async def _on_ambient_set(self, event: Event) -> None:
         p = event.payload

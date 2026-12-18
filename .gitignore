@@ -28,4 +28,10 @@ data/outfits_qc_*.png
 data/project_runs/
 data/self_backups/
 data/persona_settings.json
+node_modules/
+web/dist/
+data/organize_manifests/
+data/skills/
+data/mcp_servers.json
+
 

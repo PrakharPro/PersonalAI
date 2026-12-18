@@ -232,7 +232,12 @@ async def run_backend(
     from core.tools.pc_awareness import register_pc_awareness_tools
     from core.tools.project_tools import register_project_tools
     from core.tools.registry import ToolRegistry
+    from core.automations import AutomationEngine, register_automation_tools
     from core.scheduler import TaskScheduler, register_scheduler_tools
+    from core.skills import SkillManager, register_skill_tools
+    from core.subagents import SubagentManager, register_subagent_tools
+    from core.tools.admin_tools import register_admin_tools
+    from core.tools.doc_media_tools import register_doc_media_tools
     from core.tools.fs_tools import register_fs_tools
     from core.tools.gui_tools import register_gui_tools, start_gui_kill_hotkey, stop_gui_kill_hotkey
     from core.tools.os_tools import register_os_tools
@@ -257,7 +262,16 @@ async def run_backend(
     register_gui_tools(tool_registry)
     register_web_and_browser_tools(tool_registry)
     register_scheduler_tools(tool_registry)
+    register_subagent_tools(tool_registry)
+    register_admin_tools(tool_registry)
+    register_doc_media_tools(tool_registry)
+    register_automation_tools(tool_registry)
+    register_skill_tools(tool_registry)
     register_self_guard_tools(tool_registry)
+    subagent_manager = SubagentManager()
+    setattr(state, "subagent_manager", subagent_manager)
+    skill_manager = SkillManager()
+    setattr(state, "skill_manager", skill_manager)
     mcp_manager = MCPClientManager(
         parse_mcp_servers(cfg),
         cache_path=PROJECT_ROOT / "data" / "mcp_tool_cache.json",
@@ -349,9 +363,12 @@ async def run_backend(
     setattr(state, "voice_engine", voice_engine)
 
     scheduler: TaskScheduler | None = None
+    automation_engine: AutomationEngine | None = None
     if memory_store is not None:
         scheduler = TaskScheduler(memory=memory_store, worker=worker, bus=bus)
         setattr(state, "scheduler", scheduler)
+        automation_engine = AutomationEngine(memory=memory_store, bus=bus)
+        setattr(state, "automation_engine", automation_engine)
 
     gate.attach_intelligence(brain=brain, memory=memory_store)
 
@@ -418,6 +435,8 @@ async def run_backend(
             await worker.start()
         if scheduler is not None:
             await scheduler.start()
+        if automation_engine is not None:
+            await automation_engine.start()
         start_gui_kill_hotkey(bus=bus)
         if worker is not None:
             bus.subscribe(
@@ -439,6 +458,40 @@ async def run_backend(
             bp = getattr(avatar_reaction.instance, "bound_port", 0)
             if bp:
                 bound_ws_port = int(bp)
+
+        wb_cfg = cfg.get("workbench", {}) if isinstance(cfg.get("workbench"), dict) else {}
+        workbench_server: Any = None
+        if bool(wb_cfg.get("enabled", True)):
+            try:
+                from core.web_server import WorkbenchContext, WorkbenchServer
+
+                bb_entry = loader.loaded_plugins.get("sense.browser_bridge")
+                bb_inst = getattr(bb_entry, "instance", bb_entry) if bb_entry is not None else None
+                ws_host_eff = str(ws_cfg.get("host", "127.0.0.1"))
+                wctx = WorkbenchContext(
+                    bus=bus,
+                    state=state,
+                    memory=memory_store,
+                    brain=brain,
+                    config=loader.global_config or cfg,
+                    tools=tool_registry,
+                    mcp_manager=mcp_manager,
+                    project_orchestrator=project_orchestrator,
+                    subagent_manager=subagent_manager,
+                    automation_engine=getattr(state, "automation_engine", None),
+                    skill_manager=getattr(state, "skill_manager", None),
+                    browser_bridge=bb_inst,
+                    ws_url=f"ws://{ws_host_eff}:{bound_ws_port}",
+                )
+                workbench_server = WorkbenchServer(
+                    wctx,
+                    host=str(wb_cfg.get("host", "127.0.0.1")),
+                    port=int(wb_cfg.get("port", 8768)),
+                )
+                await workbench_server.start()
+            except Exception:
+                logger.warning("Failed starting Kiri Workbench HTTP gateway", exc_info=True)
+                workbench_server = None
 
         await asyncio.to_thread(
             _mark_upgrade_state_verified,
@@ -480,8 +533,19 @@ async def run_backend(
         voice_engine.set_enabled(False)
         stop_gui_kill_hotkey()
         await get_background_process_manager().shutdown_all()
+        await subagent_manager.shutdown()
+        if workbench_server is not None:
+            await workbench_server.stop()
+        if automation_engine is not None:
+            await automation_engine.stop()
         if scheduler is not None:
             await scheduler.stop()
+        try:
+            from core.tools.browser_playwright import get_playwright_controller
+
+            await get_playwright_controller().close()
+        except Exception:
+            pass
         if worker is not None:
             await worker.stop()
         if project_orchestrator is not None:

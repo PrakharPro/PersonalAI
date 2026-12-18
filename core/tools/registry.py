@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Final, Literal
 
+from core.tools.policy import normalize_trust_mode, resolve_policy_tier
+
 logger = logging.getLogger(__name__)
 
 MAX_TOOL_OUTPUT_CHARS: Final[int] = 32_000
@@ -166,6 +168,12 @@ class ToolContext:
     browser_bridge: Any = None
     scheduler: Any = None
     voice_engine: Any = None
+    trust_mode: str = "full_auto"
+    subagent_manager: Any = None
+    automation_engine: Any = None
+    skill_manager: Any = None
+    active_workspace_path: str = ""
+    on_artifact: Callable[[dict[str, Any]], None] | None = None
 
 
 ToolHandler = Callable[[dict[str, Any], ToolContext], Awaitable[ToolResult] | ToolResult]
@@ -192,6 +200,7 @@ class ToolSpec:
     untrusted_output: bool = False
     precondition_checker: PreconditionChecker | None = None
     max_output_chars: int | None = None
+    hidden_from_llm: bool = False
 
     def to_openai_tool(self) -> dict[str, Any]:
         return {
@@ -268,10 +277,30 @@ class ToolRegistry:
             and spec.tier_resolver is None
         )
 
+    def resolve_effective_tier(
+        self,
+        name: str,
+        args: Mapping[str, Any] | None = None,
+        *,
+        trust_mode: str = "full_auto",
+    ) -> ToolTier:
+        spec = self.get(name)
+        if spec is None or spec.tier == ToolTier.BLOCKED:
+            return ToolTier.BLOCKED
+        arg_dict = dict(args or {})
+        base_tier = self.resolve_tier(name, arg_dict)
+        eff_tier, _reason = resolve_policy_tier(
+            spec,
+            arg_dict,
+            base_tier=base_tier,
+            trust_mode=normalize_trust_mode(trust_mode),
+        )
+        return eff_tier
+
     def get_openai_tools(self, *, scope: Literal["chat", "worker", "agent"] = "chat") -> list[dict[str, Any]]:
         selected: list[ToolSpec] = []
         for spec in self._tools.values():
-            if spec.tier == ToolTier.BLOCKED:
+            if spec.tier == ToolTier.BLOCKED or spec.hidden_from_llm:
                 continue
             if scope == "worker" and not self.is_worker_eligible(spec):
                 continue
@@ -313,7 +342,11 @@ class ToolRegistry:
         if spec is None or spec.precondition_checker is None:
             return None
         arg_dict = dict(args or {})
-        eff_tier = self.resolve_tier(name, arg_dict)
+        eff_tier = self.resolve_effective_tier(
+            name,
+            arg_dict,
+            trust_mode=getattr(ctx, "trust_mode", "full_auto"),
+        )
         out_limit = (
             spec.max_output_chars
             if (spec.max_output_chars is not None and spec.max_output_chars > 0)
@@ -374,7 +407,11 @@ class ToolRegistry:
             )
 
         arg_dict = dict(args or {})
-        eff_tier = self.resolve_tier(name, arg_dict)
+        eff_tier = self.resolve_effective_tier(
+            name,
+            arg_dict,
+            trust_mode=getattr(ctx, "trust_mode", "full_auto"),
+        )
 
         if eff_tier == ToolTier.BLOCKED:
             await self.log_denial(name, eff_tier, "blocked_tier", ctx)

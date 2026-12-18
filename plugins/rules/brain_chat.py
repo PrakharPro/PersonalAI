@@ -896,6 +896,9 @@ def _extract_hypervigilant_cues(
         "chat.clear",
         "chat.cancel",
         "chat.approval_response",
+        "bubble.action.clicked",
+        "voice.cmd.voice_barge_in",
+        "voice.cmd.voice_live_set",
     ),
     priority=Priority.HIGH,
     description="Routes quick replies and brain queries through HybridBrain with shortcuts, vision, and memory",
@@ -1749,6 +1752,47 @@ class BrainChatRule:
                 surface=surface,
                 snark_locked_now=snark_locked_now,
             )
+            return
+
+        if event.topic == "bubble.action.clicked":
+            prompt = str((event.payload or {}).get("prompt") or "").strip()
+            if prompt and self._ctx is not None:
+                await self._ctx.bus.publish(
+                    Event(
+                        topic="user.quick_reply",
+                        payload={
+                            "text": prompt,
+                            "provenance": "user_explicit",
+                            "surface": "chat_window",
+                            "stream_mode": True,
+                        },
+                        source="bubble_action",
+                        priority=Priority.HIGH,
+                    )
+                )
+            return
+
+        if event.topic == "voice.cmd.voice_barge_in":
+            state = self._state()
+            ve = getattr(state, "voice_engine", None) if state is not None else None
+            if ve is not None and hasattr(ve, "barge_in"):
+                ve.barge_in()
+            return
+
+        if event.topic == "voice.cmd.voice_live_set":
+            state = self._state()
+            ve = getattr(state, "voice_engine", None) if state is not None else None
+            enabled = bool((event.payload or {}).get("enabled", False))
+            if ve is not None and hasattr(ve, "set_live_mode"):
+                ve.set_live_mode(enabled)
+            if self._ctx is not None:
+                self._ctx.bus.emit_nowait(
+                    Event(
+                        topic="voice.state",
+                        payload={"state": "listening" if enabled else "idle", "level": 0.3 if enabled else 0.0, "live_mode": enabled},
+                        source="brain_chat",
+                    )
+                )
             return
 
         if event.topic not in ("user.quick_reply", "brain.query"):
@@ -2698,6 +2742,27 @@ class BrainChatRule:
 
         raw_attachments = event.payload.get("attachments")
         attachments = list(raw_attachments) if isinstance(raw_attachments, list) else []
+        raw_thread_id = str(
+            event.payload.get("thread_id")
+            or (getattr(state, "active_thread_id", "default") if state is not None else "default")
+            or "default"
+        ).strip() or "default"
+        raw_workspace_path = str(
+            event.payload.get("workspace_path")
+            or (getattr(state, "active_workspace_path", "") if state is not None else "")
+            or ""
+        ).strip()
+        raw_provider_override = str(event.payload.get("provider_override") or "").strip()
+        raw_model_override = str(event.payload.get("model_override") or "").strip()
+        raw_effort_override = str(event.payload.get("effort_override") or "").strip()
+        raw_context_refs = event.payload.get("context_refs")
+        context_refs = (
+            tuple(str(r).strip() for r in raw_context_refs if str(r).strip())
+            if isinstance(raw_context_refs, (list, tuple))
+            else ()
+        )
+        raw_stream_mode = event.payload.get("stream_mode")
+        stream_mode = bool(raw_stream_mode) if raw_stream_mode is not None else False
 
         task = asyncio.create_task(
             self._run_brain_turn(
@@ -2712,6 +2777,13 @@ class BrainChatRule:
                 unanswered_bid_override=unanswered_bid_snap,
                 unanswered_wall_override=unanswered_wall_snap,
                 attachments=attachments,
+                thread_id=raw_thread_id,
+                workspace_path=raw_workspace_path,
+                provider_override=raw_provider_override,
+                model_override=raw_model_override,
+                effort_override=raw_effort_override,
+                context_refs=context_refs,
+                stream_mode=stream_mode,
             ),
             name=f"brain_chat:turn:{gen}",
         )
@@ -3116,6 +3188,21 @@ class BrainChatRule:
             lp = getattr(ctx, "loaded_plugins", None)
             bb_entry = lp.get("sense.browser_bridge") if isinstance(lp, dict) else None
             kwargs["browser_bridge"] = getattr(bb_entry, "instance", bb_entry) if bb_entry is not None else None
+        st = self._state()
+        if accepts_var_kw or "trust_mode" in tool_fields or "trust_mode" in sig_params:
+            kwargs["trust_mode"] = str(getattr(st, "trust_mode", "full_auto") or "full_auto") if st is not None else "full_auto"
+        if accepts_var_kw or "subagent_manager" in tool_fields or "subagent_manager" in sig_params:
+            kwargs["subagent_manager"] = getattr(st, "subagent_manager", None) if st is not None else None
+        if accepts_var_kw or "automation_engine" in tool_fields or "automation_engine" in sig_params:
+            kwargs["automation_engine"] = getattr(st, "automation_engine", None) if st is not None else None
+        if accepts_var_kw or "skill_manager" in tool_fields or "skill_manager" in sig_params:
+            kwargs["skill_manager"] = getattr(st, "skill_manager", None) if st is not None else None
+        if accepts_var_kw or "active_workspace_path" in tool_fields or "active_workspace_path" in sig_params:
+            kwargs["active_workspace_path"] = str(getattr(st, "active_workspace_path", "") or "") if st is not None else ""
+        if accepts_var_kw or "on_artifact" in tool_fields or "on_artifact" in sig_params:
+            kwargs["on_artifact"] = lambda art: ctx.bus.emit_nowait(
+                Event(topic="chat.artifact", payload=dict(art), source="brain_chat", priority=Priority.HIGH)
+            )
         return ToolContext(**kwargs)
 
     def _build_brain_context_snapshot(
@@ -3525,9 +3612,10 @@ class BrainChatRule:
                     self._schedule_inner_life_flush()
             post_snap = aff_eng.snapshot(last_hesitation_ms=self._last_turn_hesitation_ms)
 
-        # Human start-pause-send hesitation rhythm on chat_window when tau_hesitate >= 1.60s (§5.2)
+        # Skip artificial hesitation sleep on streaming Workbench turns; preserve legacy non-stream rhythm
         if (
             eff_surface == "chat_window"
+            and not getattr(self, "_last_turn_streamed", False)
             and not turn_tainted
             and resp.provider != "local_fallback"
             and float(resp.delay_seconds) >= 1.60
@@ -3692,6 +3780,13 @@ class BrainChatRule:
         unanswered_bid_override: bool | None = None,
         unanswered_wall_override: Any = None,
         attachments: Sequence[Mapping[str, Any]] = (),
+        thread_id: str = "default",
+        workspace_path: str = "",
+        provider_override: str = "",
+        model_override: str = "",
+        effort_override: str = "",
+        context_refs: Sequence[str] = (),
+        stream_mode: bool = False,
     ) -> None:
         eff_surface = "chat_window" if str(surface).strip().lower() == "chat_window" else "bubble"
         try:
@@ -4205,10 +4300,23 @@ class BrainChatRule:
                 active_outfit=str(getattr(state, "outfit", "casual") or "casual") if state is not None else "casual",
                 persona_settings=getattr(state, "persona_settings", None) if state is not None else None,
                 attachments=tuple(dict(a) for a in attachments if isinstance(a, Mapping)),
+                thread_id=thread_id,
+                workspace_path=workspace_path or (str(getattr(state, "active_workspace_path", "") or "") if state is not None else ""),
+                trust_mode=str(getattr(state, "trust_mode", "full_auto") or "full_auto") if state is not None else "full_auto",
+                provider_override=provider_override,
+                model_override=model_override,
+                effort_override=effort_override,
+                stream_mode=bool(stream_mode),
+                skills_summary=(
+                    getattr(getattr(state, "skill_manager", None), "build_prompt_summary", lambda: "")()
+                    if state is not None
+                    else ""
+                ),
+                context_refs=tuple(str(r) for r in context_refs if str(r).strip()),
             )
 
-            effort_override: str | None = None
-            if state is not None and getattr(state.work_assessment, "label", "") == "stuck":
+            eff_effort_override: str | None = effort_override or None
+            if eff_effort_override is None and state is not None and getattr(state.work_assessment, "label", "") == "stuck":
                 win_proc_low = (cur_win.process if cur_win is not None else "").strip().lower()
                 text_low = clean_text.lower()
                 is_coding_context = (
@@ -4217,25 +4325,69 @@ class BrainChatRule:
                     or any(tok in text_low for tok in _CODING_TEXT_KEYWORDS)
                 )
                 if is_coding_context:
-                    effort_override = getattr(brain.config, "debug_reasoning_effort", "medium")
+                    eff_effort_override = getattr(brain.config, "debug_reasoning_effort", "medium")
+
+            stream_id = f"turn_{gen}"
+            stream_started = [False]
+            self._last_turn_streamed = bool(stream_mode)
+
+            def _on_stream_delta(delta: str) -> None:
+                if not delta or self._ctx is None or gen != self._generation:
+                    return
+                if not stream_started[0]:
+                    stream_started[0] = True
+                    self._ctx.bus.emit_nowait(
+                        Event(
+                            topic="chat.stream.start",
+                            payload={"stream_id": stream_id, "thread_id": thread_id, "surface": eff_surface},
+                            source="brain_chat",
+                            priority=Priority.HIGH,
+                        )
+                    )
+                self._ctx.bus.emit_nowait(
+                    Event(
+                        topic="chat.stream.delta",
+                        payload={"stream_id": stream_id, "thread_id": thread_id, "delta": delta, "surface": eff_surface},
+                        source="brain_chat",
+                        priority=Priority.HIGH,
+                    )
+                )
+
+            def _on_stream_meta(meta: dict[str, Any]) -> None:
+                if not meta or self._ctx is None or gen != self._generation:
+                    return
+                mood_val = str(meta.get("mood") or "").strip()
+                if mood_val:
+                    self._ctx.bus.emit_nowait(
+                        Event(
+                            topic="avatar.pose.set",
+                            payload={"pose": mood_val, "reason": "stream_mood"},
+                            source="brain_chat",
+                        )
+                    )
 
             tools_registry = getattr(ctx, "tools", None)
             if tools_registry is not None and hasattr(brain, "respond_with_tools"):
+                tctx = self._build_tool_context(ctx)
+                if workspace_path:
+                    tctx.active_workspace_path = workspace_path
                 resp = await brain.respond_with_tools(
                     clean_text,
                     context=brain_ctx,
                     registry=tools_registry,
-                    tool_ctx=self._build_tool_context(ctx),
+                    tool_ctx=tctx,
                     mode=mode,
                     image_b64=image_b64,
                     allow_tools=trusted_user_turn,
                     is_user_reply=is_user_reply,
-                    effort_override=effort_override,
+                    effort_override=eff_effort_override,
                     on_tool_start=(
                         (lambda tname: self._emit_chat_status("thinking", f"Running {tname}..."))
                         if (eff_surface == "chat_window" or is_user_reply)
                         else None
                     ),
+                    on_text_delta=_on_stream_delta if stream_mode else None,
+                    on_meta=_on_stream_meta if stream_mode else None,
                 )
             else:
                 resp = await brain.respond(
@@ -4244,8 +4396,58 @@ class BrainChatRule:
                     mode=mode,
                     image_b64=image_b64,
                     is_user_reply=is_user_reply,
-                    effort_override=effort_override,
+                    effort_override=eff_effort_override,
                 )
+
+            if stream_started[0] and self._ctx is not None:
+                self._ctx.bus.emit_nowait(
+                    Event(
+                        topic="chat.stream.end",
+                        payload={
+                            "stream_id": stream_id,
+                            "thread_id": thread_id,
+                            "surface": eff_surface,
+                            "text": str(resp.bubble or ""),
+                            "mood": str(resp.mood or "chill"),
+                            "provider": str(resp.provider or ""),
+                            "model": str(resp.model or ""),
+                            "subvocal": str(resp.subvocal or ""),
+                        },
+                        source="brain_chat",
+                        priority=Priority.HIGH,
+                    )
+                )
+
+            if (
+                thread_id != "default"
+                and trusted_user_turn
+                and ctx.memory is not None
+                and hasattr(ctx.memory, "append_thread_message")
+                and str(resp.bubble or "").strip()
+            ):
+                try:
+                    await asyncio.to_thread(
+                        ctx.memory.append_thread_message,
+                        thread_id,
+                        role="user",
+                        content=clean_text,
+                        source=eff_surface,
+                    )
+                    await asyncio.to_thread(
+                        ctx.memory.append_thread_message,
+                        thread_id,
+                        role="assistant",
+                        content=str(resp.bubble or ""),
+                        pose=str(resp.mood or "chill"),
+                        mood=str(resp.mood or "chill"),
+                        subvocal=str(resp.subvocal or ""),
+                        source=eff_surface,
+                        provider=str(resp.provider or ""),
+                        model=str(resp.model or ""),
+                        used_vision=bool(resp.used_vision),
+                    )
+                except Exception:
+                    logger.debug("Failed persisting thread message for %s", thread_id, exc_info=True)
 
             if gen != self._generation or self._ctx is None:
                 return

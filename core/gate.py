@@ -86,6 +86,7 @@ class ReactionIntent:
     allow_silent_glance: bool = False
     glance_pose: str | None = None
     created_ts: float = 0.0
+    actions: tuple[dict[str, str], ...] = ()
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -110,6 +111,7 @@ class ReactionIntent:
             "allow_silent_glance": bool(self.allow_silent_glance),
             "glance_pose": self.glance_pose,
             "created_ts": float(self.created_ts),
+            "actions": [dict(a) for a in self.actions],
         }
 
     @classmethod
@@ -126,6 +128,12 @@ class ReactionIntent:
         dur_raw = payload.get("duration_ms")
         created_raw = payload.get("created_ts")
         created_ts = float(created_raw) if created_raw is not None and float(created_raw) > 0 else (time.monotonic() if now is None else float(now))
+        raw_actions = payload.get("actions", ())
+        actions = (
+            tuple(dict(a) for a in raw_actions if isinstance(a, Mapping))
+            if isinstance(raw_actions, Iterable) and not isinstance(raw_actions, (str, bytes))
+            else ()
+        )
         return cls(
             rule_id=str(payload.get("rule_id", "unknown")),
             category=str(payload.get("category", "")),
@@ -148,6 +156,7 @@ class ReactionIntent:
             allow_silent_glance=bool(payload.get("allow_silent_glance", False)),
             glance_pose=str(payload["glance_pose"]) if payload.get("glance_pose") else None,
             created_ts=created_ts,
+            actions=actions,
         )
 
 
@@ -338,6 +347,10 @@ class InterruptionGate:
             )
             return
 
+        if not intent.user_triggered and bool(getattr(self.state, "dnd_mode", False)):
+            self.stats["dropped_dnd"] = self.stats.get("dropped_dnd", 0) + 1
+            return
+
         if not intent.user_triggered:
             if self.state.cooldown_until > 0.0 and now >= self.state.cooldown_until:
                 self.state.cooldown_until = 0.0
@@ -416,6 +429,10 @@ class InterruptionGate:
                 intent.rule_id,
                 intent.category,
             )
+            return
+
+        if not intent.user_triggered and bool(getattr(self.state, "dnd_mode", False)):
+            self.stats["dropped_dnd"] = self.stats.get("dropped_dnd", 0) + 1
             return
 
         if not intent.user_triggered:
@@ -939,18 +956,21 @@ class InterruptionGate:
         self.state.set_mood(eff_pose)
         self.stats["emitted_bubbles"] += 1
 
+        bubble_payload: dict[str, Any] = {
+            "text": text,
+            "pose": eff_pose,
+            "delay_seconds": delay_seconds,
+            "duration_ms": duration_ms,
+            "mood": eff_mood,
+            "rule_id": intent.rule_id,
+            "line_id": line_id,
+        }
+        if intent.actions:
+            bubble_payload["actions"] = [dict(a) for a in intent.actions]
         self.bus.emit_nowait(
             Event(
                 topic="avatar.bubble.show",
-                payload={
-                    "text": text,
-                    "pose": eff_pose,
-                    "delay_seconds": delay_seconds,
-                    "duration_ms": duration_ms,
-                    "mood": eff_mood,
-                    "rule_id": intent.rule_id,
-                    "line_id": line_id,
-                },
+                payload=bubble_payload,
                 source="gate",
                 priority=Priority.NORMAL,
             )
@@ -1181,18 +1201,21 @@ class InterruptionGate:
             self.stats["emitted_autonomous_llm"] += 1
             self.stats["emitted_bubbles"] += 1
 
+            llm_bubble_payload: dict[str, Any] = {
+                "text": str(resp.bubble).strip(),
+                "pose": eff_pose,
+                "delay_seconds": delay_seconds,
+                "duration_ms": duration_ms,
+                "mood": eff_mood,
+                "rule_id": intent.rule_id,
+                "line_id": f"llm:{category}",
+            }
+            if intent.actions:
+                llm_bubble_payload["actions"] = [dict(a) for a in intent.actions]
             self.bus.emit_nowait(
                 Event(
                     topic="avatar.bubble.show",
-                    payload={
-                        "text": str(resp.bubble).strip(),
-                        "pose": eff_pose,
-                        "delay_seconds": delay_seconds,
-                        "duration_ms": duration_ms,
-                        "mood": eff_mood,
-                        "rule_id": intent.rule_id,
-                        "line_id": f"llm:{category}",
-                    },
+                    payload=llm_bubble_payload,
                     source="gate",
                     priority=Priority.NORMAL,
                 )

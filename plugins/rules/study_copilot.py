@@ -301,6 +301,9 @@ class StudyCopilotRule:
             priority=Priority.NORMAL,
             context={"goal": goal, "topic": short_title},
             require_breakpoint=True,
+            actions=(
+                {"id": "quiz_me", "label": "Quick Quiz", "prompt": f"Give me a quick 3-question check on {short_title or goal}."},
+            ),
         )
         self._ctx.bus.emit_nowait(
             Event(
