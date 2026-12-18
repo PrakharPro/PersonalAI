@@ -232,7 +232,14 @@ async def run_backend(
     from core.tools.pc_awareness import register_pc_awareness_tools
     from core.tools.project_tools import register_project_tools
     from core.tools.registry import ToolRegistry
+    from core.scheduler import TaskScheduler, register_scheduler_tools
+    from core.tools.fs_tools import register_fs_tools
+    from core.tools.gui_tools import register_gui_tools, start_gui_kill_hotkey, stop_gui_kill_hotkey
+    from core.tools.os_tools import register_os_tools
     from core.tools.rsi_tools import register_rsi_tools
+    from core.tools.self_guard import register_self_guard_tools
+    from core.tools.shell_tools import get_background_process_manager, register_shell_tools
+    from core.tools.web_tools import register_web_and_browser_tools
     from core.tools.workspace import WorkspaceManager
     from core.worker import BackgroundWorker, register_worker_tools
 
@@ -244,6 +251,13 @@ async def run_backend(
     register_worker_tools(tool_registry)
     register_rsi_tools(tool_registry)
     register_pc_awareness_tools(tool_registry)
+    register_shell_tools(tool_registry)
+    register_fs_tools(tool_registry)
+    register_os_tools(tool_registry)
+    register_gui_tools(tool_registry)
+    register_web_and_browser_tools(tool_registry)
+    register_scheduler_tools(tool_registry)
+    register_self_guard_tools(tool_registry)
     mcp_manager = MCPClientManager(
         parse_mcp_servers(cfg),
         cache_path=PROJECT_ROOT / "data" / "mcp_tool_cache.json",
@@ -329,6 +343,16 @@ async def run_backend(
             idle_provider=get_idle_seconds,
         )
 
+    from core.voice import VoiceEngine
+
+    voice_engine = VoiceEngine()
+    setattr(state, "voice_engine", voice_engine)
+
+    scheduler: TaskScheduler | None = None
+    if memory_store is not None:
+        scheduler = TaskScheduler(memory=memory_store, worker=worker, bus=bus)
+        setattr(state, "scheduler", scheduler)
+
     gate.attach_intelligence(brain=brain, memory=memory_store)
 
     loader = PluginLoader(
@@ -392,6 +416,10 @@ async def run_backend(
             worker.loaded_plugins = loader.loaded_plugins
             worker.load_errors = tuple(loader.load_errors)
             await worker.start()
+        if scheduler is not None:
+            await scheduler.start()
+        start_gui_kill_hotkey(bus=bus)
+        if worker is not None:
             bus.subscribe(
                 "state.privacy_mode.set",
                 lambda ev: worker.wake() if not bool(ev.payload.get("enabled", False)) else None,
@@ -449,6 +477,11 @@ async def run_backend(
                     suppress_fn(True)
 
         await bus.publish(Event(topic="system.stopping", source="main", priority=Priority.HIGH))
+        voice_engine.set_enabled(False)
+        stop_gui_kill_hotkey()
+        await get_background_process_manager().shutdown_all()
+        if scheduler is not None:
+            await scheduler.stop()
         if worker is not None:
             await worker.stop()
         if project_orchestrator is not None:

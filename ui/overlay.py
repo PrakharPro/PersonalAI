@@ -42,17 +42,25 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
 import ui.protocol as _proto
 from ui.protocol import (
     CHAT_WINDOW_TITLE,
+    DEFAULT_OUTFIT,
+    DEFAULT_PERSONALITY,
     OVERLAY_WINDOW_TITLE,
+    PERSONALITY_LABELS,
+    VALID_PERSONALITIES,
     VALID_POSES,
     decode_message,
     encode_message,
+    is_valid_personality,
     is_valid_pose,
     msg_avatar_clicked,
     msg_avatar_moved,
     msg_avatar_poked,
+    msg_avatar_touched,
     msg_hello,
     msg_quick_reply,
     msg_quit_app,
+    msg_request_outfit,
+    msg_request_personality,
     msg_request_pose,
     msg_set_contract,
     msg_toggle_privacy_mode,
@@ -60,6 +68,7 @@ from ui.protocol import (
     msg_toggle_snark_lock,
     msg_trigger_test_bubble,
     normalize_props,
+    sanitize_outfit_id,
 )
 from ui.ws_lite import LiteWebSocketClient, WsClosed
 
@@ -91,6 +100,77 @@ _CURSOR_PROXIMITY_DIP = 260.0
 _CURSOR_STATIONARY_IDLE_S = 4.0
 _DESKTOP_IDLE_STOP_S = 20.0
 _PAT_COOLDOWN_S = 6.0
+_TICKLE_COOLDOWN_S = 4.0
+_DEFAULT_FULL_BODY_SIZE = (140, 260)
+_OUTFIT_CANONICAL_ORDER: tuple[str, ...] = (
+    "casual",
+    "office",
+    "maid",
+    "school",
+    "home",
+    "furry",
+)
+_DEFAULT_FULL_BODY_ZONES: dict[str, tuple[float, float, float, float]] = {
+    "head": (0.20, 0.03, 0.80, 0.24),
+    "shoulder": (0.14, 0.24, 0.86, 0.37),
+    "sides": (0.14, 0.37, 0.86, 0.62),
+    "body": (0.14, 0.24, 0.86, 0.96),
+}
+_DEFAULT_BUST_ZONES: dict[str, tuple[float, float, float, float]] = {
+    "head": (0.21, 0.07, 0.79, 0.36),
+    "shoulder": (0.10, 0.52, 0.90, 0.78),
+    "sides": (0.10, 0.78, 0.90, 0.98),
+    "body": (0.10, 0.36, 0.90, 0.98),
+}
+
+
+def discover_outfit_packs(assets_dir: Path | None = None) -> list[dict[str, Any]]:
+    """Discover installed outfit packs under assets_dir/outfits/*/outfit.json plus casual_bust."""
+    base = assets_dir or ASSETS_DIR
+    outfits_root = base / "outfits"
+    found: dict[str, dict[str, Any]] = {}
+    if outfits_root.is_dir():
+        for entry in outfits_root.iterdir():
+            if not entry.is_dir():
+                continue
+            manifest_path = entry / "outfit.json"
+            if not manifest_path.is_file():
+                continue
+            oid = sanitize_outfit_id(entry.name)
+            label = oid.replace("_", " ").replace("-", " ").title()
+            framing = "full_body"
+            try:
+                raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    label = str(raw.get("label", label) or label).strip()
+                    framing = str(raw.get("framing", framing) or framing).strip()
+            except Exception:
+                pass
+            found[oid] = {"id": oid, "label": label, "framing": framing}
+
+    ordered: list[dict[str, Any]] = []
+    for key in _OUTFIT_CANONICAL_ORDER:
+        if key in found:
+            ordered.append(found.pop(key))
+    for key in sorted(found):
+        ordered.append(found[key])
+    if (base / "chill.png").is_file() or not ordered:
+        ordered.append({"id": "casual_bust", "label": "Casual (Bust)", "framing": "bust"})
+    return ordered
+
+
+def _load_outfit_manifest(outfit_id: str, assets_dir: Path | None = None) -> dict[str, Any] | None:
+    oid = sanitize_outfit_id(outfit_id)
+    if oid == "casual_bust":
+        return None
+    manifest_path = (assets_dir or ASSETS_DIR) / "outfits" / oid / "outfit.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else None
+    except Exception:
+        return None
 
 
 def play_micro_sfx(name: str, *, enabled: bool = True, assets_dir: Path | None = None) -> bool:
@@ -127,7 +207,11 @@ def _load_overlay_prefs(path: Path) -> dict[str, Any]:
 def _save_overlay_prefs(path: Path, data: dict[str, Any]) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        existing = _load_overlay_prefs(path)
+        merged = {**existing, **data}
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(merged, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
     except Exception:
         pass
 
@@ -393,6 +477,8 @@ class WsClientWorker(QObject):
     visibility_received = Signal(dict)
     bubble_show_received = Signal(dict)
     bubble_clear_received = Signal(dict)
+    outfit_received = Signal(dict)
+    personality_received = Signal(dict)
     v2_msg_received = Signal(dict)
     shutdown_received = Signal()
 
@@ -461,10 +547,10 @@ class WsClientWorker(QObject):
                         if msg is None:
                             continue
                         mtype = msg.get("type")
-                        sig_map = {"sync": self.sync_received, "set_pose": self.pose_received, "set_props": self.props_received, "set_visibility": self.visibility_received, "show_bubble": self.bubble_show_received, "clear_bubble": self.bubble_clear_received}
+                        sig_map = {"sync": self.sync_received, "set_pose": self.pose_received, "set_props": self.props_received, "set_visibility": self.visibility_received, "show_bubble": self.bubble_show_received, "clear_bubble": self.bubble_clear_received, "set_outfit": self.outfit_received, "set_personality": self.personality_received}
                         if mtype in sig_map:
                             sig_map[mtype].emit(msg)
-                        elif mtype in ("set_inner_state", "set_ambient_env", "window_geometry", "set_spatial_mode", "get_perf_stats"):
+                        elif mtype in ("set_inner_state", "set_ambient_env", "window_geometry", "set_spatial_mode", "get_perf_stats", "set_gui_ghost"):
                             self.v2_msg_received.emit(msg)
                         elif mtype == "shutdown":
                             self.shutdown_received.emit()
@@ -934,6 +1020,29 @@ class AvatarOverlay(QWidget):
         self._recoil_sx = self._recoil_scale_y = self._rp_sx = self._rp_sy = 1.0
         self._last_recoil_seq = 0
         self._last_pat_ts, self._pat_active, self._pat_until, self._pat_lean = -100.0, False, 0.0, 0.0
+        self._tickle_samples, self._last_tickle_ts, self._tickle_active, self._tickle_ts, self._tickle_until, self._tickle_tilt = deque(maxlen=24), -100.0, False, 0.0, 0.0, 0.0
+        self._last_head_tap_ts = -100.0
+        self._personality: str = DEFAULT_PERSONALITY
+        self._avatar_scale: float = max(0.6, min(1.5, float(prefs.get("avatar_scale", 1.0) or 1.0)))
+        self._walk_enabled: bool = bool(prefs.get("walk_enabled", True))
+        self._interact_mode: bool = bool(prefs.get("interact_mode", False))
+        raw_pref_outfit = str(prefs.get("outfit", "") or "").strip()
+        self._available_outfits: list[dict[str, Any]] = discover_outfit_packs(ASSETS_DIR)
+        avail_ids = {str(item.get("id", "")) for item in self._available_outfits}
+        if raw_pref_outfit and sanitize_outfit_id(raw_pref_outfit) in avail_ids:
+            self._outfit = sanitize_outfit_id(raw_pref_outfit)
+        elif DEFAULT_OUTFIT in avail_ids and (ASSETS_DIR / "outfits" / DEFAULT_OUTFIT / "outfit.json").is_file():
+            self._outfit = DEFAULT_OUTFIT
+        else:
+            self._outfit = "casual_bust"
+        self._outfit_meta: dict[str, Any] | None = _load_outfit_manifest(self._outfit, ASSETS_DIR)
+        self._logical_w, self._logical_h = self._compute_outfit_dimensions()
+        self._walk_state, self._walk_dir, self._facing_left = "idle", 1, False
+        self._walk_speed_dip_s, self._walk_target_x, self._walk_end_ts = 58.0, 0.0, 0.0
+        self._walked_x: int | None = None
+        self._next_walk_ts = now0 + random.uniform(14.0, 28.0)
+        self._walk_frame_idx, self._walk_frame_accum = 0, 0.0
+        self._walk_pixmaps: list[QPixmap] = []
         self._bubble_delay_timer = QTimer(self)
         self._bubble_delay_timer.setSingleShot(True)
         self._bubble_delay_timer.timeout.connect(self._on_bubble_delay_ready)
@@ -942,9 +1051,9 @@ class AvatarOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setMouseTracking(True)
-        self.setFixedSize(self._logical_size, self._logical_size)
+        self.setFixedSize(self._logical_w, self._logical_h)
         self._current_pixmap = self._load_pose_pixmap(self._pose)
-        self._blink_path = ASSETS_DIR / f"{self._pose}_blink.png"
+        self._blink_path = self._resolve_blink_path(self._pose)
         self._has_blink_asset = self._blink_path.is_file()
         self._blink_pixmap = None
         self._prev_pixmap = self._next_pixmap = None
@@ -973,25 +1082,67 @@ class AvatarOverlay(QWidget):
             (self._ws_worker.visibility_received, self._on_visibility_msg),
             (self._ws_worker.bubble_show_received, self._on_bubble_show_msg),
             (self._ws_worker.bubble_clear_received, lambda _m: self._clear_bubble()),
+            (self._ws_worker.outfit_received, self._on_outfit_msg),
+            (self._ws_worker.personality_received, self._on_personality_msg),
             (self._ws_worker.v2_msg_received, self._on_v2_msg),
             (self._ws_worker.shutdown_received, self._shutdown_local),
         ):
             sig.connect(slot)
 
+    def _compute_outfit_dimensions(self) -> tuple[int, int]:
+        if isinstance(self._outfit_meta, dict):
+            raw_sz = self._outfit_meta.get("logical_size")
+            if isinstance(raw_sz, (list, tuple)) and len(raw_sz) == 2:
+                bw = max(48, int(round(float(raw_sz[0]) * self._avatar_scale)))
+                bh = max(48, int(round(float(raw_sz[1]) * self._avatar_scale)))
+                return bw, bh
+            if str(self._outfit_meta.get("framing", "")).strip().lower() == "full_body":
+                bw = max(48, int(round(_DEFAULT_FULL_BODY_SIZE[0] * self._avatar_scale)))
+                bh = max(48, int(round(_DEFAULT_FULL_BODY_SIZE[1] * self._avatar_scale)))
+                return bw, bh
+        sz = max(48, int(round(self._logical_size * self._avatar_scale)))
+        return sz, sz
+
+    def _apply_outfit_geometry(self) -> None:
+        nw, nh = self._compute_outfit_dimensions()
+        if (nw, nh) != (self._logical_w, self._logical_h):
+            self._logical_w, self._logical_h = nw, nh
+            self.setFixedSize(self._logical_w, self._logical_h)
+            self.reanchor()
+
+    def _outfit_dir(self, outfit_id: str | None = None) -> Path | None:
+        oid = sanitize_outfit_id(self._outfit if outfit_id is None else outfit_id)
+        if oid == "casual_bust":
+            return None
+        cand = ASSETS_DIR / "outfits" / oid
+        return cand if (cand / "outfit.json").is_file() else None
+
+    def _resolve_blink_path(self, pose: str) -> Path:
+        odir = self._outfit_dir()
+        if odir is not None:
+            op = odir / f"{pose}_blink.png"
+            if op.is_file():
+                return op
+        return ASSETS_DIR / f"{pose}_blink.png"
+
     def _scale_pixmap_if_needed(self, pm: QPixmap) -> QPixmap:
-        max_px = self._logical_size * 2
-        if pm.width() > max_px or pm.height() > max_px:
-            pm = pm.scaled(max_px, max_px, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        max_w, max_h = self._logical_w * 2, self._logical_h * 2
+        if pm.width() > max_w or pm.height() > max_h:
+            pm = pm.scaled(max_w, max_h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
         pm.setDevicePixelRatio(2.0)
         return pm
 
     def _load_pose_pixmap(self, pose: str) -> QPixmap:
-        for p in (ASSETS_DIR / f"{pose}.png", ASSETS_DIR / "chill.png"):
+        cands: list[Path] = []
+        if (odir := self._outfit_dir()) is not None:
+            cands.extend((odir / f"{pose}.png", odir / "chill.png"))
+        cands.extend((ASSETS_DIR / f"{pose}.png", ASSETS_DIR / "chill.png"))
+        for p in cands:
             if p.is_file():
                 pm = QPixmap(str(p))
                 if not pm.isNull():
                     return self._scale_pixmap_if_needed(pm)
-        pm = QPixmap(self._logical_size * 2, self._logical_size * 2)
+        pm = QPixmap(self._logical_w * 2, self._logical_h * 2)
         pm.fill(Qt.GlobalColor.transparent)
         pm.setDevicePixelRatio(2.0)
         return pm
@@ -1005,7 +1156,18 @@ class AvatarOverlay(QWidget):
         return self._scale_pixmap_if_needed(pm)
 
     def _save_prefs(self) -> None:
-        _save_overlay_prefs(self._prefs_path, {"custom_offset": list(self._custom_offset) if self._custom_offset is not None else None, "sfx_enabled": bool(self._sfx_enabled), "auto_perch": bool(self._auto_perch)})
+        _save_overlay_prefs(
+            self._prefs_path,
+            {
+                "custom_offset": list(self._custom_offset) if self._custom_offset is not None else None,
+                "sfx_enabled": bool(self._sfx_enabled),
+                "auto_perch": bool(self._auto_perch),
+                "outfit": self._outfit,
+                "avatar_scale": round(self._avatar_scale, 3),
+                "walk_enabled": bool(self._walk_enabled),
+                "interact_mode": bool(self._interact_mode),
+            },
+        )
 
     def _hook_primary_screen(self, screen: Any) -> None:
         if self._screen_connected is not None:
@@ -1018,6 +1180,7 @@ class AvatarOverlay(QWidget):
             screen.availableGeometryChanged.connect(self.reanchor)
 
     def _on_primary_screen_changed(self, screen: Any) -> None:
+        self._walked_x = None
         self._hook_primary_screen(screen)
         self.reanchor()
 
@@ -1059,8 +1222,20 @@ class AvatarOverlay(QWidget):
         if eff == "perched_window" and self._dodge_offset_x:
             tx = max(avail[0], min(tx + self._dodge_offset_x, avail[0] + avail[2] - self.width()))
         self._spatial_mode, self._spatial_tilt_deg = eff, tilt
-        if eff != prev_mode and self.isVisible() and eff in ("perched_window", "edge_peek", "taskbar_dock"):
-            self._emit_spatial_event({"perched_window": "perched", "edge_peek": "peeking", "taskbar_dock": "docked"}[eff], x=tx, y=ty)
+        if eff != "taskbar_dock" or self._custom_offset is not None:
+            self._walked_x = None
+        if eff != prev_mode:
+            self._stop_walking(schedule_next=True, now=float(self._clock()))
+            if self.isVisible() and eff in ("perched_window", "edge_peek", "taskbar_dock"):
+                self._emit_spatial_event({"perched_window": "perched", "edge_peek": "peeking", "taskbar_dock": "docked"}[eff], x=tx, y=ty)
+        elif self._walk_state == "walking" and eff == "taskbar_dock":
+            return
+        elif self._walk_state == "walking" and eff == "perched_window":
+            if (bounds := self._walkable_x_bounds()) is not None and bounds[0] <= self.x() <= bounds[1] and abs(self.y() - ty) <= 6:
+                if self.y() != ty:
+                    self.move(self.x(), ty)
+                    self._reposition_attachments()
+                return
         cx, cy = self.x(), self.y()
         if cx == tx and cy == ty:
             self._reposition_attachments()
@@ -1095,6 +1270,9 @@ class AvatarOverlay(QWidget):
         if self._custom_offset is not None:
             x = max(a.left(), min(a.x() + self._custom_offset[0], max(a.left(), a.right() - self.width() + 1)))
             y = max(a.top(), min(a.y() + self._custom_offset[1], max(a.top(), a.bottom() - self.height() + 1)))
+        elif self._walked_x is not None and self._spatial_mode == "taskbar_dock":
+            x = max(a.left(), min(self._walked_x, max(a.left(), a.right() - self.width() + 1)))
+            y = a.bottom() - self.height() + 1 - self._margin_bottom
         else:
             x, y = a.right() - self.width() + 1 - self._margin_right, a.bottom() - self.height() + 1 - self._margin_bottom
         self.move(x, y)
@@ -1102,6 +1280,7 @@ class AvatarOverlay(QWidget):
 
     def reset_position(self) -> None:
         self._custom_offset, self._requested_spatial_mode, self._spatial_mode = None, "auto", "taskbar_dock"
+        self._walked_x = None
         self._dodge_offset_x, self._physics_active, self._se_on = 0, False, False
         self._save_prefs()
         self.reanchor()
@@ -1253,7 +1432,7 @@ class AvatarOverlay(QWidget):
 
         self._pause_blinking()
         target_pm = self._load_pose_pixmap(pose)
-        self._blink_path = ASSETS_DIR / f"{pose}_blink.png"
+        self._blink_path = self._resolve_blink_path(pose)
         self._blink_pixmap = self._load_opt_pixmap(self._blink_path)
         self._has_blink_asset = self._blink_pixmap is not None
         self._ml_cache = _load_manifest_pose_layers(self._manifest_path, pose)
@@ -1271,6 +1450,40 @@ class AvatarOverlay(QWidget):
         self._anim_start_ts, self._anim_duration_s = float(self._clock()), dur_ms / 1000.0
         self._schedule_next_blink()
         self._update_scheduler(now=self._anim_start_ts)
+
+    def set_outfit(self, outfit_id: str) -> None:
+        clean = sanitize_outfit_id(outfit_id)
+        avail_ids = {str(item.get("id", "")) for item in discover_outfit_packs(ASSETS_DIR)}
+        if clean not in avail_ids and clean != "casual_bust":
+            return
+        if clean == self._outfit and self._outfit_meta == _load_outfit_manifest(clean, ASSETS_DIR):
+            return
+        self._stop_walking(schedule_next=True, now=float(self._clock()))
+        self._outfit = clean
+        self._outfit_meta = _load_outfit_manifest(clean, ASSETS_DIR)
+        self._apply_outfit_geometry()
+        self._save_prefs()
+        self._sync_outfit_menu_checks()
+        self.reload_sprites()
+
+    def set_personality(self, personality_id: str) -> None:
+        clean = str(personality_id or "").strip().lower()
+        if not is_valid_personality(clean):
+            return
+        self._personality = clean
+        if clean in getattr(self, "_personality_actions", {}):
+            self._personality_actions[clean].setChecked(True)
+
+    def set_avatar_scale(self, scale: float) -> None:
+        clamped = max(0.6, min(1.5, float(scale)))
+        if abs(clamped - self._avatar_scale) < 0.01:
+            return
+        self._avatar_scale = clamped
+        for sc, act in getattr(self, "_scale_actions", {}).items():
+            act.setChecked(abs(self._avatar_scale - sc) < 0.05)
+        self._apply_outfit_geometry()
+        self._save_prefs()
+        self.reload_sprites()
 
     def set_props(self, props: Iterable[str]) -> None:
         norm = normalize_props(props)
@@ -1290,10 +1503,14 @@ class AvatarOverlay(QWidget):
         self._anim_timer.stop()
         self._anim_fps = 0
         self._pause_blinking()
+        self._walk_pixmaps.clear()
+        self._available_outfits = discover_outfit_packs(ASSETS_DIR)
+        self._outfit_meta = _load_outfit_manifest(self._outfit, ASSETS_DIR)
+        self._apply_outfit_geometry()
         self._prev_pixmap = self._next_pixmap = self._tp_pm = self._tp_key = None
         self._anim_progress = 1.0
         self._current_pixmap = self._load_pose_pixmap(self._pose)
-        self._blink_path = ASSETS_DIR / f"{self._pose}_blink.png"
+        self._blink_path = self._resolve_blink_path(self._pose)
         self._blink_pixmap = self._load_opt_pixmap(self._blink_path)
         self._has_blink_asset = self._blink_pixmap is not None
         self._ml_cache = _load_manifest_pose_layers(self._manifest_path, self._pose)
@@ -1301,6 +1518,8 @@ class AvatarOverlay(QWidget):
         for p in self._active_props:
             if (pm := self._load_opt_pixmap(ASSETS_DIR / "props" / f"{p}.png")) is not None:
                 self._prop_pixmaps[p] = pm
+        if hasattr(self, "_outfit_menu"):
+            self._rebuild_outfit_menu()
         self._tray.setIcon(self._build_tray_icon())
         if self.isVisible():
             self.update()
@@ -1316,6 +1535,100 @@ class AvatarOverlay(QWidget):
         self._rp_tilt = self._recoil_tilt = float(tilt_deg)
         self._update_scheduler(now=now)
 
+    def _load_walk_pixmaps(self) -> bool:
+        if self._walk_pixmaps:
+            return True
+        odir = self._outfit_dir()
+        if odir is None:
+            return False
+        names = ("walk_0.png", "walk_1.png", "walk_2.png", "walk_3.png")
+        if isinstance(self._outfit_meta, dict) and isinstance(self._outfit_meta.get("walk_frames"), list):
+            names = tuple(str(x) for x in self._outfit_meta["walk_frames"] if str(x).strip()) or names
+        frames: list[QPixmap] = []
+        for fname in names:
+            pm = self._load_opt_pixmap(odir / fname)
+            if pm is not None:
+                frames.append(pm)
+        if len(frames) >= 2:
+            self._walk_pixmaps = frames
+            return True
+        self._walk_pixmaps.clear()
+        return False
+
+    def _walkable_x_bounds(self) -> tuple[int, int] | None:
+        avail = self._screen_available_rect()
+        vx, _vy, vw, _vh = avail
+        aw = self.width()
+        if self._spatial_mode == "perched_window" and self._win_rect_dip is not None and not self._win_is_maximized and not self._win_is_shell:
+            wx, _wy, ww, _wh = self._win_rect_dip
+            min_x = int(round(max(float(vx), wx + 8.0)))
+            max_x = int(round(min(float(vx + vw - aw), wx + ww - _CAPTION_EXCLUSION_DIP - aw)))
+            if max_x - min_x >= 48:
+                return min_x, max_x
+            return None
+        if self._spatial_mode == "taskbar_dock":
+            min_x = vx + 8
+            max_x = max(min_x, vx + vw - aw - self._margin_right)
+            if max_x - min_x >= 48:
+                return min_x, max_x
+        return None
+
+    def _can_walk(self, *, now: float, idle_s: float, stat_s: float) -> bool:
+        if not self._walk_enabled or self._dragging or self._physics_active or self._hovered or self._se_on:
+            return False
+        if self._fullscreen_hidden or self._manual_hidden or not self.isVisible():
+            return False
+        if self._pat_active or self._tickle_active or self._recoil_active:
+            return False
+        if self._bubble is not None and self._bubble.isVisible():
+            return False
+        if self._quick_reply is not None and self._quick_reply.isVisible():
+            return False
+        if idle_s >= _DESKTOP_IDLE_STOP_S or stat_s > _CURSOR_STATIONARY_IDLE_S:
+            return False
+        return self._walkable_x_bounds() is not None
+
+    def _start_walk_burst(self, *, now: float | None = None) -> bool:
+        cur = float(self._clock()) if now is None else float(now)
+        bounds = self._walkable_x_bounds()
+        if bounds is None or not self._load_walk_pixmaps():
+            self._next_walk_ts = cur + random.uniform(12.0, 24.0)
+            return False
+        min_x, max_x = bounds
+        cur_x = self.x()
+        span_left = cur_x - min_x
+        span_right = max_x - cur_x
+        if max(span_left, span_right) < 32:
+            self._next_walk_ts = cur + random.uniform(12.0, 24.0)
+            return False
+        if span_left >= 60 and span_right >= 60:
+            self._walk_dir = random.choice((-1, 1))
+        else:
+            self._walk_dir = 1 if span_right >= span_left else -1
+        dist = random.uniform(60.0, min(260.0, float(span_right if self._walk_dir > 0 else span_left)))
+        self._walk_target_x = float(max(min_x, min(max_x, int(round(cur_x + self._walk_dir * dist)))))
+        self._facing_left = self._walk_dir < 0
+        self._walk_frame_idx = 0
+        self._walk_frame_accum = 0.0
+        self._walk_end_ts = cur + random.uniform(2.2, 5.2)
+        self._walk_state = "walking"
+        self._pause_blinking()
+        self._update_scheduler(now=cur)
+        return True
+
+    def _stop_walking(self, *, schedule_next: bool = True, now: float | None = None) -> None:
+        was_walking = self._walk_state == "walking"
+        self._walk_state = "idle"
+        self._walk_frame_idx = 0
+        self._walk_frame_accum = 0.0
+        self._walk_pixmaps.clear()
+        cur = float(self._clock()) if now is None else float(now)
+        if schedule_next:
+            self._next_walk_ts = cur + random.uniform(12.0, 26.0)
+        if was_walking and self.isVisible():
+            self._schedule_next_blink()
+            self.update()
+
     def evaluate_scheduler_tier(self, *, now: float | None = None) -> int:
         cur = float(self._clock()) if now is None else float(now)
         if self._fullscreen_hidden or self._manual_hidden or not self.isVisible():
@@ -1330,12 +1643,12 @@ class AvatarOverlay(QWidget):
         except Exception:
             idle_s = 0.0
         stat_s = max(0.0, cur - self._last_cursor_move_ts)
-        if self._dragging or self._physics_active or self._recoil_active or cross or self._se_on or self._pat_active or (self._prox and stat_s <= 1.2 and idle_s < _DESKTOP_IDLE_STOP_S):
-            self._effective_cadence_bpm = self._cadence_bpm
-            return 30
         if idle_s >= _DESKTOP_IDLE_STOP_S or stat_s > _CURSOR_STATIONARY_IDLE_S:
             self._effective_cadence_bpm = 0
             return 0
+        if self._dragging or self._physics_active or self._recoil_active or cross or self._se_on or self._pat_active or self._tickle_active or self._walk_state == "walking" or (self._prox and stat_s <= 1.2):
+            self._effective_cadence_bpm = self._cadence_bpm
+            return 30
         self._effective_cadence_bpm = self._cadence_bpm
         return 10
 
@@ -1346,7 +1659,9 @@ class AvatarOverlay(QWidget):
         if fps == 0:
             if self._anim_timer.isActive():
                 self._anim_timer.stop()
-            self._breath_phase = self._cadence_phase = self._c_lean = 0.0
+            self._stop_walking(schedule_next=False, now=cur)
+            self._breath_phase = self._cadence_phase = self._c_lean = self._tickle_tilt = 0.0
+            self._tickle_active = False
             self._c_iris = (0.0, 0.0)
             self._pause_blinking()
             self._blink_pixmap = self._shadow_pixmap = self._tp_pm = self._tp_key = None
@@ -1362,7 +1677,7 @@ class AvatarOverlay(QWidget):
         if not self._anim_timer.isActive():
             self._last_tick_ts = cur
             self._anim_timer.start()
-        if not self._blink_wait_timer.isActive() and not self._is_blinking:
+        if not self._blink_wait_timer.isActive() and not self._is_blinking and self._walk_state != "walking":
             self._schedule_next_blink()
         return fps
 
@@ -1457,18 +1772,63 @@ class AvatarOverlay(QWidget):
                 self._recoil_dx, self._recoil_sx, self._recoil_scale_y, self._recoil_tilt = self._rp_dx * d, 1.0 + (self._rp_sx - 1.0) * d, 1.0 + (self._rp_sy - 1.0) * d, self._rp_tilt * d
         if self._pat_active and now >= self._pat_until:
             self._pat_active, self._pat_lean = False, 0.0
+        if self._tickle_active:
+            if now >= self._tickle_until:
+                self._tickle_active, self._tickle_tilt = False, 0.0
+            else:
+                self._tickle_tilt = 5.5 * math.sin((now - self._tickle_ts) * 32.0)
+        if self._walk_state == "walking":
+            bounds = self._walkable_x_bounds()
+            if bounds is None or self._dragging or self._physics_active or self._hovered or self._fullscreen_hidden or self._manual_hidden:
+                prev_perch = self._spatial_mode == "perched_window"
+                self._stop_walking(schedule_next=True, now=now)
+                if prev_perch and self._win_is_maximized is False and self._win_is_shell is False and self._win_rect_dip is None:
+                    self.drop_with_gravity()
+            else:
+                min_x, max_x = bounds
+                nx = float(self.x()) + float(self._walk_dir) * self._walk_speed_dip_s * dt
+                hit_end = False
+                if self._walk_dir > 0 and nx >= min(float(max_x), self._walk_target_x):
+                    nx = min(float(max_x), self._walk_target_x)
+                    hit_end = True
+                elif self._walk_dir < 0 and nx <= max(float(min_x), self._walk_target_x):
+                    nx = max(float(min_x), self._walk_target_x)
+                    hit_end = True
+                ix_walk = int(round(nx))
+                self.move(ix_walk, self.y())
+                if self._spatial_mode == "taskbar_dock" and self._custom_offset is None:
+                    self._walked_x = ix_walk
+                self._walk_frame_accum += dt
+                if self._walk_frame_accum >= 0.125 and self._walk_pixmaps:
+                    steps = int(self._walk_frame_accum / 0.125)
+                    self._walk_frame_accum -= steps * 0.125
+                    self._walk_frame_idx = (self._walk_frame_idx + steps) % len(self._walk_pixmaps)
+                self._reposition_attachments()
+                if hit_end or now >= self._walk_end_ts:
+                    self._stop_walking(schedule_next=True, now=now)
+        elif self._walk_enabled and now >= self._next_walk_ts:
+            try:
+                raw_idle = max(0.0, float(self._idle_seconds_provider()))
+                if raw_idle < self._show_idle_base:
+                    self._show_idle_base = 0.0
+                idle_s = raw_idle - self._show_idle_base
+            except Exception:
+                idle_s = 0.0
+            stat_s = max(0.0, now - self._last_cursor_move_ts)
+            if self._can_walk(now=now, idle_s=idle_s, stat_s=stat_s):
+                self._start_walk_burst(now=now)
         self._breath_phase = (self._breath_phase + 2.0 * math.pi * dt / max(2.0, float(self._breath_period_ms) / 1000.0)) % (2.0 * math.pi)
         self._cadence_phase = (self._cadence_phase + 2.0 * math.pi * (self._effective_cadence_bpm / 60.0) * dt) % (2.0 * math.pi) if self._effective_cadence_bpm > 0 else 0.0
         if self._update_scheduler(now=now) > 0 and self.isVisible():
             self.update()
 
-    def _get_tinted_pixmap(self, base_pm: QPixmap, *, is_blink: bool) -> QPixmap:
+    def _get_tinted_pixmap(self, base_pm: QPixmap, *, is_blink: bool, walk_idx: int = -1) -> QPixmap:
         alpha = max(0.0, min(0.45, float(self._tint_alpha)))
         if alpha <= 0.005 or not self._tint_hex:
             self._tp_pm = self._tp_key = None
             self._tp_alpha = 0.0
             return base_pm
-        key = (self._pose, bool(is_blink), self._tint_hex, self._lamp_mode)
+        key = (self._pose, self._outfit, bool(is_blink), int(walk_idx), self._tint_hex, self._lamp_mode)
         if self._tp_pm is not None and self._tp_key == key and abs(alpha - self._tp_alpha) <= 0.02:
             return self._tp_pm
         tc = QColor(self._tint_hex)
@@ -1548,7 +1908,7 @@ class AvatarOverlay(QWidget):
                 painter.drawEllipse(QRectF(-40.0, -40.0, 80.0, 80.0))
                 painter.restore()
         tsx, tsy = self._recoil_sx * (1.0 - 0.004 * bs), self._recoil_scale_y * (1.0 + 0.008 * bs)
-        ttilt = self._spatial_tilt_deg + self._recoil_tilt + self._pat_lean + self._c_lean + ctilt
+        ttilt = self._spatial_tilt_deg + self._recoil_tilt + self._pat_lean + self._tickle_tilt + self._c_lean + ctilt
         painter.save()
         painter.translate(w * 0.5 + self._recoil_dx, h + 1.4 * bs + cdy)
         if abs(ttilt) > 0.01:
@@ -1556,7 +1916,20 @@ class AvatarOverlay(QWidget):
         if abs(tsx - 1.0) > 0.0005 or abs(tsy - 1.0) > 0.0005:
             painter.scale(tsx, tsy)
         painter.translate(-w * 0.5, -h)
-        if self._prev_pixmap is not None and self._next_pixmap is not None and self._anim_progress < 1.0:
+        if self._walk_state == "walking" and self._walk_pixmaps:
+            idx = self._walk_frame_idx % len(self._walk_pixmaps)
+            wpm = self._get_tinted_pixmap(self._walk_pixmaps[idx], is_blink=False, walk_idx=idx)
+            if self._facing_left:
+                painter.save()
+                painter.translate(w * 0.5, 0.0)
+                painter.scale(-1.0, 1.0)
+                painter.translate(-w * 0.5, 0.0)
+                painter.drawPixmap(target, wpm)
+                painter.restore()
+            else:
+                painter.drawPixmap(target, wpm)
+            _props(target)
+        elif self._prev_pixmap is not None and self._next_pixmap is not None and self._anim_progress < 1.0:
             p = self._anim_progress
             shifted = target.translated(0, int(round((1.0 - p) * 3.0)))
             painter.setOpacity(1.0 - p)
@@ -1662,10 +2035,78 @@ class AvatarOverlay(QWidget):
         self._update_scheduler(now=cur)
         return {"in_proximity": in_prox, "dist_box": dist_box, "speed": speed, "dodged": dodged, "dodge_offset_x": self._dodge_offset_x}
 
+    def _resolved_zones(self) -> dict[str, tuple[float, float, float, float]]:
+        is_full = isinstance(self._outfit_meta, dict) and str(self._outfit_meta.get("framing", "")).strip().lower() == "full_body"
+        base = dict(_DEFAULT_FULL_BODY_ZONES if is_full else _DEFAULT_BUST_ZONES)
+        if isinstance(self._outfit_meta, dict) and isinstance(self._outfit_meta.get("zones"), dict):
+            for k, raw_rect in self._outfit_meta["zones"].items():
+                if isinstance(raw_rect, (list, tuple)) and len(raw_rect) == 4:
+                    try:
+                        base[str(k).strip().lower()] = (
+                            float(raw_rect[0]),
+                            float(raw_rect[1]),
+                            float(raw_rect[2]),
+                            float(raw_rect[3]),
+                        )
+                    except (TypeError, ValueError):
+                        pass
+        return base
+
+    def classify_touch_zone(self, local_x: float, local_y: float) -> str:
+        w, h = max(1.0, float(self.width())), max(1.0, float(self.height()))
+        nx = max(0.0, min(1.0, float(local_x) / w))
+        ny = max(0.0, min(1.0, float(local_y) / h))
+        if self._facing_left:
+            nx = 1.0 - nx
+        zones = self._resolved_zones()
+        for zone_name in ("head", "shoulder", "sides", "body"):
+            rect = zones.get(zone_name)
+            if rect is not None and rect[0] <= nx <= rect[2] and rect[1] <= ny <= rect[3]:
+                return zone_name
+        return "body"
+
+    def _trigger_tickle_reaction(self, *, now: float | None = None, intensity: int = 1) -> None:
+        cur = float(self._clock()) if now is None else float(now)
+        self._last_tickle_ts, self._tickle_active, self._tickle_ts, self._tickle_until = cur, True, cur, cur + 0.75
+        self._tickle_tilt = 5.5
+        self._trigger_recoil(scale_x=1.04, scale_y=0.95, tilt_deg=4.5, duration_s=0.18)
+        play_micro_sfx("pop", enabled=self._sfx_enabled, assets_dir=ASSETS_DIR)
+        self._ws_worker.send(msg_avatar_touched(zone="sides", gesture="tickle", intensity=intensity))
+        self._update_scheduler(now=cur)
+
+    def _process_side_tickle(self, local_x: float, local_y: float, *, now: float | None = None) -> bool:
+        cur = float(self._clock()) if now is None else float(now)
+        if self.classify_touch_zone(local_x, local_y) != "sides":
+            return False
+        self._tickle_samples.append((local_x, cur))
+        while self._tickle_samples and (cur - self._tickle_samples[0][1]) > 1.5:
+            self._tickle_samples.popleft()
+        if len(self._tickle_samples) < 2:
+            return False
+        tot = rev = ldir = 0
+        px = self._tickle_samples[0][0]
+        for sx, _ in list(self._tickle_samples)[1:]:
+            dx, px = sx - px, sx
+            tot += abs(dx)
+            if abs(dx) >= 4.0:
+                cd = 1 if dx > 0 else -1
+                if ldir and cd != ldir:
+                    rev += 1
+                ldir = cd
+        if tot >= 75.0 and rev >= 3 and (cur - self._last_tickle_ts) >= _TICKLE_COOLDOWN_S:
+            self._tickle_samples.clear()
+            self._trigger_tickle_reaction(now=cur, intensity=1)
+            return True
+        return False
+
     def _process_crown_pat(self, local_x: float, local_y: float, *, now: float | None = None) -> bool:
         cur = float(self._clock()) if now is None else float(now)
         w, h = max(1.0, float(self.width())), max(1.0, float(self.height()))
-        if not (0.21 * w <= local_x <= 0.79 * w and 0.07 * h <= local_y <= 0.36 * h):
+        hx0, hy0, hx1, hy1 = self._resolved_zones().get("head", (0.21, 0.07, 0.79, 0.36))
+        nx, ny = float(local_x) / w, float(local_y) / h
+        if self._facing_left:
+            nx = 1.0 - nx
+        if not (hx0 <= nx <= hx1 and hy0 <= ny <= hy1):
             return False
         self._pat_samples.append((local_x, cur))
         while self._pat_samples and (cur - self._pat_samples[0][1]) > 2.0:
@@ -1703,6 +2144,7 @@ class AvatarOverlay(QWidget):
         if event.button() == Qt.MouseButton.LeftButton:
             gp = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else self.pos()
             now = float(self._clock())
+            self._stop_walking(schedule_next=True, now=now)
             self._press_gpos, self._press_wpos, self._last_drag_x, self._last_cursor_move_ts = gp, self.pos(), gp.x(), now
             self._dragging = self._physics_active = False
             self._drag_samples.clear()
@@ -1724,7 +2166,8 @@ class AvatarOverlay(QWidget):
         if self._press_gpos is None or self._press_wpos is None or not (event.buttons() & Qt.MouseButton.LeftButton):
             gp = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else QPoint(self.x(), self.y())
             lx, ly = (float(event.position().x()), float(event.position().y())) if hasattr(event, "position") else (float(gp.x() - self.x()), float(gp.y() - self.y()))
-            self._process_crown_pat(lx, ly, now=now)
+            if not self._process_crown_pat(lx, ly, now=now):
+                self._process_side_tickle(lx, ly, now=now)
             self.evaluate_cursor_proximity(float(gp.x()), float(gp.y()), now=now)
             super().mouseMoveEvent(event)
             return
@@ -1736,8 +2179,11 @@ class AvatarOverlay(QWidget):
                 event.accept()
                 return
             self._dragging, self._se_on, self._dodge_offset_x = True, False, 0
+            self._walked_x = None
             self._pause_blinking()
-            self._drag_visual_pixmap = self._load_opt_pixmap(ASSETS_DIR / "surprised.png") or self._load_pose_pixmap("exasperated")
+            odir = self._outfit_dir()
+            drag_path = (odir / "surprised.png") if odir is not None else (ASSETS_DIR / "surprised.png")
+            self._drag_visual_pixmap = self._load_opt_pixmap(drag_path) or self._load_pose_pixmap("exasperated")
             self._drag_tilt_deg = -6.0
             if self._quick_reply is not None and self._quick_reply.isVisible():
                 self._quick_reply.dismiss()
@@ -1800,11 +2246,39 @@ class AvatarOverlay(QWidget):
             self._schedule_next_blink()
             event.accept()
             return
+        lx = float(event.position().x()) if hasattr(event, "position") else (self.width() * 0.5)
+        ly = float(event.position().y()) if hasattr(event, "position") else (self.height() * 0.5)
+        away = 1.0 if lx < (self.width() * 0.5) else -1.0
+        if self._interact_mode:
+            zone = self.classify_touch_zone(lx, ly)
+            if zone == "head":
+                is_bonk = (now - self._last_head_tap_ts) <= 0.8
+                self._last_head_tap_ts = now
+                if is_bonk:
+                    self._trigger_recoil(dx=4.0 * away, scale_x=1.10, scale_y=0.88, tilt_deg=8.0 * away, duration_s=0.16)
+                    play_micro_sfx("poke", enabled=self._sfx_enabled, assets_dir=ASSETS_DIR)
+                    self._ws_worker.send(msg_avatar_touched(zone="head", gesture="bonk", intensity=2))
+                else:
+                    self._pat_active, self._pat_until = True, now + 0.7
+                    self._pat_lean = 3.0 * away
+                    self._trigger_recoil(scale_x=1.03, scale_y=0.96, tilt_deg=self._pat_lean, duration_s=0.20)
+                    play_micro_sfx("pop", enabled=self._sfx_enabled, assets_dir=ASSETS_DIR)
+                    self._ws_worker.send(msg_avatar_touched(zone="head", gesture="pat", intensity=1))
+            elif zone == "shoulder":
+                self._trigger_recoil(dx=3.0 * away, scale_x=0.98, scale_y=1.02, tilt_deg=4.0 * away, duration_s=0.16)
+                play_micro_sfx("pop", enabled=self._sfx_enabled, assets_dir=ASSETS_DIR)
+                self._ws_worker.send(msg_avatar_touched(zone="shoulder", gesture="tap", intensity=1))
+            elif zone == "sides":
+                self._trigger_tickle_reaction(now=now, intensity=1)
+            else:
+                self._trigger_recoil(dx=5.0 * away, scale_x=1.06, scale_y=0.92, tilt_deg=6.0 * away, duration_s=0.14)
+                play_micro_sfx("poke", enabled=self._sfx_enabled, assets_dir=ASSETS_DIR)
+                self._ws_worker.send(msg_avatar_touched(zone="body", gesture="poke", intensity=1))
+            event.accept()
+            return
         while self._poke_timestamps and (now - self._poke_timestamps[0]) > _POKE_WINDOW_S:
             self._poke_timestamps.popleft()
         self._poke_timestamps.append(now)
-        lx = float(event.position().x()) if hasattr(event, "position") else (self.width() * 0.5)
-        away = 1.0 if lx < (self.width() * 0.5) else -1.0
         self._trigger_recoil(dx=5.0 * away, scale_x=1.06, scale_y=0.92, tilt_deg=6.0 * away, duration_s=0.14)
         if len(self._poke_timestamps) >= _POKE_THRESHOLD:
             if self._quick_reply is not None and self._quick_reply.isVisible():
@@ -1818,7 +2292,42 @@ class AvatarOverlay(QWidget):
 
     def _build_tray_icon(self) -> QIcon:
         base = self._current_pixmap if self._pose == "chill" else self._load_pose_pixmap("chill")
+        if isinstance(self._outfit_meta, dict) and base.height() > base.width() * 1.2:
+            raw_crop = self._outfit_meta.get("head_crop_rect")
+            crop_rc = None
+            if isinstance(raw_crop, (list, tuple)) and len(raw_crop) == 4:
+                cx0, cy0, cw, ch = (float(raw_crop[0]), float(raw_crop[1]), float(raw_crop[2]), float(raw_crop[3]))
+                if 0.0 <= cx0 <= 1.0 and 0.0 <= cy0 <= 1.0 and 0.0 < cw <= 1.0 and 0.0 < ch <= 1.0:
+                    crop_rc = QRect(int(round(cx0 * base.width())), int(round(cy0 * base.height())), max(1, int(round(cw * base.width()))), max(1, int(round(ch * base.height()))))
+                elif cw > 1.0 and ch > 1.0:
+                    crop_rc = QRect(int(round(cx0)), int(round(cy0)), int(round(cw)), int(round(ch)))
+            if crop_rc is None:
+                side = min(base.width(), int(round(base.height() * 0.34)))
+                crop_rc = QRect(max(0, (base.width() - side) // 2), max(0, int(round(base.height() * 0.02))), side, side)
+            base = base.copy(crop_rc.intersected(base.rect()))
         return QIcon(base.scaled(32, 32, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+    def _sync_outfit_menu_checks(self) -> None:
+        for oid, act in getattr(self, "_outfit_actions", {}).items():
+            act.setChecked(oid == self._outfit)
+
+    def _rebuild_outfit_menu(self) -> None:
+        if not hasattr(self, "_outfit_menu"):
+            return
+        self._outfit_menu.clear()
+        self._outfit_group = QActionGroup(self._outfit_menu)
+        self._outfit_group.setExclusive(True)
+        self._outfit_actions: dict[str, QAction] = {}
+        outfits = self._available_outfits or discover_outfit_packs(ASSETS_DIR)
+        for item in outfits:
+            oid = sanitize_outfit_id(str(item.get("id", "")))
+            label = str(item.get("label", oid.replace("_", " ").title())).strip()
+            act = QAction(label, self._outfit_menu, checkable=True)
+            act.setChecked(oid == self._outfit)
+            act.triggered.connect(lambda checked=False, o=oid: self._on_tray_outfit(o))
+            self._outfit_group.addAction(act)
+            self._outfit_menu.addAction(act)
+            self._outfit_actions[oid] = act
 
     def _create_tray_icon(self) -> QSystemTrayIcon:
         tray = QSystemTrayIcon(self._build_tray_icon(), self)
@@ -1843,6 +2352,33 @@ class AvatarOverlay(QWidget):
             pose_group.addAction(act)
             pose_menu.addAction(act)
             self._pose_actions[pose] = act
+
+        self._outfit_menu = menu.addMenu("Outfit")
+        self._rebuild_outfit_menu()
+
+        pers_menu = menu.addMenu("Personality")
+        pers_group = QActionGroup(pers_menu)
+        pers_group.setExclusive(True)
+        self._personality_actions: dict[str, QAction] = {}
+        for pid in VALID_PERSONALITIES:
+            act = QAction(PERSONALITY_LABELS.get(pid, pid.title()), pers_menu, checkable=True)
+            act.setChecked(pid == self._personality)
+            act.triggered.connect(lambda checked=False, p=pid: self._on_tray_personality(p))
+            pers_group.addAction(act)
+            pers_menu.addAction(act)
+            self._personality_actions[pid] = act
+
+        scale_menu = menu.addMenu("Avatar Scale")
+        scale_group = QActionGroup(scale_menu)
+        scale_group.setExclusive(True)
+        self._scale_actions: dict[float, QAction] = {}
+        for label, sc in (("Compact (85%)", 0.85), ("Standard (100%)", 1.0), ("Large (125%)", 1.25)):
+            act = QAction(label, scale_menu, checkable=True)
+            act.setChecked(abs(self._avatar_scale - sc) < 0.05)
+            act.triggered.connect(lambda checked=False, s=sc: self.set_avatar_scale(s))
+            scale_group.addAction(act)
+            scale_menu.addAction(act)
+            self._scale_actions[sc] = act
 
         ct_menu = menu.addMenu("Click-Through Mode")
         ct_group = QActionGroup(ct_menu)
@@ -1883,9 +2419,12 @@ class AvatarOverlay(QWidget):
         self._screen_peek_action = _chk("Allow Screen Peek", self._allow_assistant_peek, lambda c: (setattr(self, "_allow_assistant_peek", bool(c)), self._ws_worker.send(msg_toggle_screen_peek(enabled=self._allow_assistant_peek, reason="tray_toggle"))))
         self._mute_sfx_action = _chk("Mute Micro-SFX", not self._sfx_enabled, lambda c: (setattr(self, "_sfx_enabled", not bool(c)), self._save_prefs()))
         self._auto_perch_action = _chk("Auto-Perch on Windows", self._auto_perch, self._on_toggle_auto_perch)
+        self._walk_action = _chk("Autonomous Walking", self._walk_enabled, self._on_toggle_walk)
+        self._interact_action = _chk("Interact Mode (Click to Touch)", self._interact_mode, self._on_toggle_interact_mode)
         self._reset_pos_action = menu.addAction("Reset Avatar Position", self.reset_position)
         self._test_bubble_action = menu.addAction("Trigger Test Bubble", self._on_trigger_test_bubble)
         self._memory_viewer_action = menu.addAction("View / Edit Memories...", self._on_open_memory_viewer)
+        self._settings_studio_action = menu.addAction("Persona & Agent Settings Studio...", self._on_open_settings_studio)
         self._reload_sprites_action = menu.addAction("Reload Sprites", self.reload_sprites)
         menu.addSeparator()
         menu.addAction("Quit", self._on_quit_requested)
@@ -1933,6 +2472,36 @@ class AvatarOverlay(QWidget):
         if not self._ws_worker.send(msg_request_pose(pose)):
             self.set_pose(pose)
 
+    def _on_tray_outfit(self, outfit: str) -> None:
+        self.set_outfit(outfit)
+        self._ws_worker.send(msg_request_outfit(outfit, reason="tray"))
+
+    def _on_tray_personality(self, personality: str) -> None:
+        self.set_personality(personality)
+        self._ws_worker.send(msg_request_personality(personality, reason="tray"))
+
+    def _on_toggle_walk(self, checked: bool) -> None:
+        self._walk_enabled = bool(checked)
+        if not self._walk_enabled:
+            self._stop_walking(schedule_next=False, now=float(self._clock()))
+        self._save_prefs()
+
+    def _on_toggle_interact_mode(self, checked: bool) -> None:
+        self._interact_mode = bool(checked)
+        self._save_prefs()
+
+    def _on_outfit_msg(self, msg: dict[str, Any]) -> None:
+        if isinstance(msg.get("available_outfits"), list) and msg["available_outfits"]:
+            self._available_outfits = [dict(x) for x in msg["available_outfits"] if isinstance(x, dict)]
+            self._rebuild_outfit_menu()
+        if "outfit" in msg:
+            self.set_outfit(str(msg.get("outfit", DEFAULT_OUTFIT)))
+
+    def _on_personality_msg(self, msg: dict[str, Any]) -> None:
+        raw_p = str(msg.get("personality", DEFAULT_PERSONALITY) or DEFAULT_PERSONALITY).strip().lower()
+        if is_valid_personality(raw_p):
+            self.set_personality(raw_p)
+
     def _on_toggle_manual_hide(self) -> None:
         self._manual_hidden = not self._manual_hidden
         self._toggle_hide_action.setText("Show Avatar" if self._manual_hidden else "Hide Avatar")
@@ -1962,6 +2531,13 @@ class AvatarOverlay(QWidget):
             self._on_ambient_env_msg(msg["ambient_env"])
         if isinstance(msg.get("spatial_mode"), str) and msg["spatial_mode"] in VALID_SPATIAL_MODES and (self._custom_offset is None or msg["spatial_mode"] == "free_pinned"):
             self._requested_spatial_mode = msg["spatial_mode"]
+        if isinstance(msg.get("available_outfits"), list) and msg["available_outfits"]:
+            self._available_outfits = [dict(x) for x in msg["available_outfits"] if isinstance(x, dict)]
+            self._rebuild_outfit_menu()
+        if "outfit" in msg:
+            self.set_outfit(str(msg.get("outfit", DEFAULT_OUTFIT)))
+        if "personality" in msg:
+            self.set_personality(str(msg.get("personality", DEFAULT_PERSONALITY)))
         visible = bool(msg.get("visible", True))
         self._fullscreen_hidden = not visible
         self.apply_visibility(visible=visible and not self._manual_hidden, suspend_render=bool(msg.get("suspend_render", not visible)) or self._manual_hidden)
@@ -2010,6 +2586,30 @@ class AvatarOverlay(QWidget):
             self.set_spatial_mode(str(msg.get("mode", "")).strip().lower(), reason=str(msg.get("reason", "server")))
         elif mtype == "get_perf_stats":
             self._on_perf_stats_requested(msg)
+        elif mtype == "set_gui_ghost":
+            ghosted = bool(msg.get("ghosted", False))
+            hwnd = int(self.winId())
+            if ghosted:
+                self.setWindowOpacity(0.30)
+                _apply_overlay_ex_styles(hwnd, click_through_full=True)
+            else:
+                self.setWindowOpacity(1.0)
+                _apply_overlay_ex_styles(hwnd, click_through_full=(self._click_through_mode == "full"))
+
+    def _on_open_settings_studio(self) -> None:
+        proc = getattr(self, "_settings_proc", None)
+        if proc is not None and proc.poll() is None:
+            return
+        cmd = [
+            sys.executable,
+            str(PROJECT_ROOT / "ui" / "settings_studio.py"),
+            "--ws-url",
+            self._ws_worker.ws_url,
+        ]
+        try:
+            self._settings_proc = subprocess.Popen(cmd, cwd=str(PROJECT_ROOT))
+        except OSError:
+            self._settings_proc = None
 
     def _on_ambient_env_msg(self, msg: dict[str, Any]) -> None:
         if "tint_name" in msg:
@@ -2106,6 +2706,7 @@ class AvatarOverlay(QWidget):
     def _on_bubble_show_msg(self, msg: dict[str, Any]) -> None:
         if self._manual_hidden or self._fullscreen_hidden:
             return
+        self._stop_walking(schedule_next=True, now=float(self._clock()))
         text = str(msg.get("text", "")).strip()
         if not text:
             return
@@ -2195,6 +2796,13 @@ class AvatarOverlay(QWidget):
             self._quick_reply.hide()
         self._terminate_chat_window()
         self._terminate_viewer()
+        sproc = getattr(self, "_settings_proc", None)
+        if sproc is not None and sproc.poll() is None:
+            try:
+                sproc.terminate()
+            except Exception:
+                pass
+        self._settings_proc = None
         self._ws_worker.stop(timeout=1.0)
         self._tray.hide()
         self.hide()

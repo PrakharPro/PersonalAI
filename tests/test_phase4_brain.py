@@ -449,7 +449,8 @@ def test_parse_brain_response_formats_and_snark_lock_clamp() -> None:
         json.dumps({"mood": "exasperated", "delay_seconds": 0.3, "bubble": "Take a breath."}),
         frustration_active=True,
     )
-    assert frustrated["mood"] == "grounded"
+    # v3 Decision #9: frustration_active does NOT clamp mood; only manual snark_locked clamps to grounded
+    assert frustrated["mood"] == "exasperated"
 
     plain_locked = parse_brain_response("Take one step.", snark_locked=True)
     assert plain_locked["mood"] == "grounded"

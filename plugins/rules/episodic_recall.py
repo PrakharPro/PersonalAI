@@ -490,11 +490,15 @@ class EpisodicRecallRule:
                 familiarity_summary=fam_line,
                 unprompted_self_log=log_lines,
                 lookup_allowed=False,
+                personality=str(getattr(state, "personality", "normal") or "normal") if state is not None else "normal",
+                active_outfit=str(getattr(state, "outfit", "casual") or "casual") if state is not None else "casual",
+                persona_settings=getattr(state, "persona_settings", None) if state is not None else None,
             )
             prompt = (
                 "Unprompted self-check after boot or return. "
-                "Using ONLY the verified entries in [UNPROMPTED SELF LOG], offer 1 brief, casual roommate follow-up "
-                "(<= 140 chars) on a recent unfinished/cancelled focus session, debugging help, or memory update. "
+                "Using ONLY the verified entries in [UNPROMPTED SELF LOG], offer 1 brief in-character follow-up "
+                "matching your active Persona & Outfit (<= 140 chars) on a recent unfinished/cancelled focus session, "
+                "debugging help, or memory update. "
                 "NEVER invent events not listed in [UNPROMPTED SELF LOG]. "
                 "Set \"memory_candidate\": null, \"actions\": [], and \"lookup\": null."
             )

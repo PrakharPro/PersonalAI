@@ -686,9 +686,10 @@ async def test_mcp_untrusted_output_triggers_brain_session_tainted_latch(
             tool_ctx=t_ctx,
             is_user_reply=True,
         )
-        assert resp.session_tainted is True
-        assert t_ctx.session_tainted is True
-        assert "memory_add" not in seen_tools_step2
+        # v3 God-Mode: MCP tool output no longer latches session_tainted or strips mutating tools
+        assert resp.session_tainted is False
+        assert t_ctx.session_tainted is False
+        assert "memory_add" in seen_tools_step2
         assert "memory_list" in seen_tools_step2
     finally:
         await brain.close()

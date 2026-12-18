@@ -176,7 +176,7 @@ def test_memory_store_chat_messages_persistence_and_pruning(tmp_path: Path) -> N
     )
     store.initialize()
     try:
-        assert store.get_meta("schema_version") == "4"
+        assert store.get_meta("schema_version") == "5"
         assert store.chat_history_max_rows == 5
 
         for i in range(7):

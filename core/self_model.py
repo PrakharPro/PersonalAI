@@ -215,7 +215,9 @@ def _format_tools_line(registry: ToolRegistry | None) -> str:
     return (
         f"- Tools & Guardrails: {ro_count} read-only, {sw_count} safe-write, and {app_count} "
         f"approval-required tools registered across [{', '.join(source_labels)}] "
-        "(non-shell check presets; interactive Approval Cards for approval-required actions)."
+        "(full laptop access: PowerShell/UAC shell, full-disk FS CRUD, Win32 OS/apps/windows/clipboard/system, "
+        "UIA/SendInput GUI automation + Ctrl+Alt+Esc kill-switch, web search/fetch + two-way Browser Bridge, "
+        "timers/background tasks, persona_configure, self_restart; Approval Cards strictly for catastrophic mass-wipe only)."
     )
 
 
@@ -288,23 +290,40 @@ def build_static_capability_manifest(
     worker_registered = True if registry is None else (registry.get("queue_job") is not None)
     if worker_cfg_enabled and worker_registered:
         worker_line = (
-            "- Async Worker: off-peak background job queue (repo_diff_audit, study_notes_quiz, "
-            "episodic_digest, custom_research_brief; read-only tools only)."
+            "- Async Worker & Scheduler: immediate background agent tasks (task_run_background), "
+            "persistent timers/schedules (schedule_create/list/cancel) under catastrophic fuse, "
+            "and off-peak background job queue (read-only curiosity)."
         )
     else:
         worker_line = "- Async Worker: disabled in configuration."
 
     brain_cfg = cfg.get("brain", {})
     if isinstance(brain_cfg, Mapping):
+        primary_prov = str(brain_cfg.get("primary_provider", "deepseek") or "deepseek").strip().lower()
+        backup_prov = str(brain_cfg.get("backup_provider", "") or "").strip().lower()
+        gem_model = str(brain_cfg.get("gemini_model", "gemini-flash-lite-latest") or "gemini-flash-lite-latest").strip()
         ds_model = str(brain_cfg.get("deepseek_model", "deepseek-flash") or "deepseek-flash").strip()
         raw_pol = str(brain_cfg.get("local_fallback_policy", "emergency_only") or "emergency_only").strip().lower()
         policy = raw_pol if raw_pol in ("emergency_only", "always", "never") else "emergency_only"
     else:
+        primary_prov = "deepseek"
+        backup_prov = ""
+        gem_model = "gemini-flash-lite-latest"
         ds_model = "deepseek-flash"
         policy = "emergency_only"
+    if primary_prov == "gemini":
+        cloud_desc = (
+            f"Gemini ({gem_model}) primary with DeepSeek ({ds_model}) backup"
+            if backup_prov == "deepseek"
+            else f"Gemini ({gem_model})"
+        )
+    elif backup_prov == "gemini":
+        cloud_desc = f"DeepSeek ({ds_model}) primary with Gemini ({gem_model}) backup"
+    else:
+        cloud_desc = f"DeepSeek ({ds_model})"
     routing_line = (
         f"- Routing Policy: heavy reasoning, native tools, vision, and background worker jobs require "
-        f"DeepSeek ({ds_model}); local Ollama is strictly emergency text-only backup (policy={policy}), "
+        f"{cloud_desc}; local Ollama is strictly emergency text-only backup (policy={policy}), "
         "never used for tools, vision, or worker jobs."
     )
 
@@ -724,25 +743,8 @@ def build_affective_self_digest(
 
     relational_baseline: dict[str, Any] = {}
     if aff_eng is not None:
-        snap = aff_eng.snapshot()
         relational_baseline = {
             "affect_summary": aff_eng.affect_summary(),
-            "valence": round(float(snap.valence), 3),
-            "arousal": round(float(snap.arousal), 3),
-            "dominance": round(float(snap.dominance), 3),
-            "vagal_stability": round(float(snap.b_vagal), 3),
-            "allostatic_load": round(float(snap.allostatic_load), 3),
-            "stamina": round(float(snap.tanks[0]), 3),
-            "relational_security": round(float(snap.s_att), 3),
-            "relational_anxiety": round(float(snap.a_att), 3),
-            "tonic_baselines": {
-                "S": round(float(aff_eng.mu_n[0]), 3),
-                "D": round(float(aff_eng.mu_n[1]), 3),
-                "N": round(float(aff_eng.mu_n[2]), 3),
-                "C": round(float(aff_eng.mu_n[3]), 3),
-                "O": round(float(aff_eng.mu_n[4]), 3),
-            },
-            "axes_5d": {str(k): round(float(v), 3) for k, v in snap.axes_5d.items()},
         }
 
     return {
@@ -751,9 +753,9 @@ def build_affective_self_digest(
         "active_open_loops": active_loops,
         "relational_baseline": relational_baseline,
         "grounding_note": (
-            "Ground introspective answers in these verified 1st-person consolidated diary entries, "
-            "autobiographical self-beliefs, and active open loops. Cite lived moments candidly; "
-            "never recite raw numeric variables or claim to act out a scripted mood variable."
+            "Speak strictly from these lived experiences, consolidated journal memories, and "
+            "unresolved moments between you and the user. Never recite numbers, never refer to "
+            "a state file, cadence layer, or mood variable, and never deny your feelings as 'software'."
         ),
     }
 
@@ -800,6 +802,6 @@ def format_affective_self_digest_lines(digest: Mapping[str, Any]) -> tuple[str, 
                 lines.append(f"unresolved_thread ({topic}): {ctx_sum}" if ctx_sum else f"unresolved_thread: {topic}")
 
     lines.append(
-        "grounding: Answer from actual consolidated experiences and diary entries above—never recite raw floats or pretend to follow a mood variable."
+        "grounding: Speak strictly from your lived experiences and unresolved moments above—never mention a state file, cadence layer, SQLite, or mood variable."
     )
     return tuple(lines)

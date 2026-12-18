@@ -71,12 +71,13 @@ def test_safe_write_tier_labels_and_worker_exclusion() -> None:
         assert spec.worker_allowed is False
         assert reg.is_worker_eligible(spec) is False
 
-    # Strictly preserved APPROVAL_REQUIRED gates
-    for name in ("memory_clear_category", "rsi_merge_run", "project_create"):
+    # Strictly preserved APPROVAL_REQUIRED gates (project_create is SAFE_WRITE under v3 God-Mode)
+    for name in ("memory_clear_category", "rsi_merge_run"):
         spec = reg.get(name)
         assert spec is not None
         assert spec.tier == ToolTier.APPROVAL_REQUIRED
         assert reg.is_worker_eligible(spec) is False
+    assert reg.get("project_create").tier == ToolTier.SAFE_WRITE  # type: ignore[union-attr]
 
     # Defensive project_cancel_run: SAFE_WRITE, mutating=False, excluded from worker
     cancel_spec = reg.get("project_cancel_run")
@@ -142,28 +143,24 @@ async def test_session_tainted_blocks_mutating_tools_but_allows_reads(tmp_path: 
             session_tainted=True,
         )
 
-        # SAFE_WRITE mutating tool blocked on tainted turn
+        # v3 God-Mode: session_tainted no longer blocks SAFE_WRITE mutations; catastrophic fuse guards mass wipes
         res_add = await reg.execute(
             "memory_add",
-            {"category": "preferences", "content": "Injected pref", "importance": 5},
+            {"category": "preferences", "content": "Post-browse pref", "importance": 5},
             tainted_ctx,
         )
-        assert res_add.ok is False
-        assert res_add.denied is True
-        assert "tainted_turn_mutation_blocked" in res_add.output
-        assert res_add.metadata.get("reason") == "tainted_turn_mutation_blocked"
-        assert mem.count_active_memories() == 0
+        assert res_add.ok is True
+        assert mem.count_active_memories() == 1
 
-        # APPROVAL_REQUIRED mutating tool also blocked on tainted turn even with approved=True
+        # APPROVAL_REQUIRED tool still requires explicit approval=True
         res_clear = await reg.execute(
             "memory_clear_category",
             {"category": "all"},
             tainted_ctx,
-            approved=True,
+            approved=False,
         )
         assert res_clear.ok is False
         assert res_clear.denied is True
-        assert res_clear.metadata.get("reason") == "tainted_turn_mutation_blocked"
 
         # Worker scope still rejects SAFE_WRITE cleanly
         untainted_ctx = ToolContext(memory=mem, registry=reg, trigger_source="worker", session_tainted=False)
@@ -353,7 +350,7 @@ def test_path_jail_blocks_unc_device_ads_toctou_and_expanded_secrets(
     (ws_root / "src").mkdir()
     (ws_root / "src" / "main.py").write_text("print('ok')\n", encoding="utf-8")
 
-    mgr = WorkspaceManager({"demo": str(ws_root)}, default_workspace="demo")
+    mgr = WorkspaceManager({"demo": str(ws_root)}, default_workspace="demo", unrestricted=False)
 
     # UNC, Win32 device namespace, ADS, NUL, traversal
     blocked_inputs = [
@@ -467,7 +464,7 @@ def test_path_jail_toctou_swap_detection(
     ws_root.mkdir()
     target = ws_root / "note.txt"
     target.write_text("hello\n", encoding="utf-8")
-    mgr = WorkspaceManager({"demo": str(ws_root)}, default_workspace="demo")
+    mgr = WorkspaceManager({"demo": str(ws_root)}, default_workspace="demo", unrestricted=False)
 
     orig_fstat = os.fstat
 

@@ -91,7 +91,7 @@ async def test_gate_snark_and_frustration_lockout_forces_grounded() -> None:
         assert shown[0].payload["mood"] == "grounded"
         assert shown[0].payload["text"] != "Sarcastic override text"
 
-        # Frustration flag also forces grounded even with snark_locked=False
+        # v3 Decision #9: frustration_active does NOT force grounded when manual snark_locked=False
         await bus.publish(Event(topic="state.snark_lock.set", payload={"locked": False}, priority=Priority.HIGH))
         await bus.publish(Event(topic="state.frustration.set", payload={"active": True}, priority=Priority.HIGH))
         await bus.drain()
@@ -105,7 +105,7 @@ async def test_gate_snark_and_frustration_lockout_forces_grounded() -> None:
         )
         await bus.drain()
         assert len(shown) == 2
-        assert shown[1].payload["pose"] == "grounded"
+        assert shown[1].payload["pose"] == "exasperated"
     finally:
         await gate.stop()
         state.detach()

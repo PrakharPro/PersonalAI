@@ -1,0 +1,51 @@
+{
+  "id": "furry",
+  "label": "Furry",
+  "framing": "full_body",
+  "canvas_size": [
+    280,
+    520
+  ],
+  "logical_size": [
+    140,
+    260
+  ],
+  "head_crop_rect": [
+    76,
+    32,
+    129,
+    129
+  ],
+  "zones": {
+    "head": [
+      0.2,
+      0.03,
+      0.8,
+      0.24
+    ],
+    "shoulder": [
+      0.14,
+      0.24,
+      0.86,
+      0.37
+    ],
+    "sides": [
+      0.14,
+      0.37,
+      0.86,
+      0.62
+    ],
+    "body": [
+      0.14,
+      0.24,
+      0.86,
+      0.96
+    ]
+  },
+  "walk_frames": [
+    "walk_0.png",
+    "walk_1.png",
+    "walk_2.png",
+    "walk_3.png"
+  ]
+}

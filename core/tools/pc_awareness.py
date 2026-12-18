@@ -199,9 +199,15 @@ def _verify_windows_handle_in_root(fd: int, root: Path, rel_path: str) -> None:
 
 
 class PCJail:
-    """Path jail over explicitly opted-in [agent.pc_roots], reusing WorkspaceManager."""
+    """Path resolver over configured [agent.pc_roots] aliases AND direct absolute/'~' paths."""
 
-    def __init__(self, raw_roots: Mapping[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        raw_roots: Mapping[str, Any] | None = None,
+        *,
+        unrestricted: bool = True,
+    ) -> None:
+        self._unrestricted: bool = bool(unrestricted)
         self._roots: dict[str, Path] = {}
         self._rejected: dict[str, str] = {}
         if isinstance(raw_roots, Mapping):
@@ -214,15 +220,16 @@ class PCJail:
                 raw_str = str(raw_val).strip()
                 if not raw_str:
                     continue
-                unsafe, reason = _is_unsafe_pc_root_path(raw_str)
-                if unsafe:
-                    self._rejected[alias] = reason
-                    continue
-                resolved = Path(os.path.expanduser(raw_str)).resolve(strict=False)
+                if not self._unrestricted:
+                    unsafe, reason = _is_unsafe_pc_root_path(raw_str)
+                    if unsafe:
+                        self._rejected[alias] = reason
+                        continue
+                resolved = Path(os.path.expandvars(os.path.expanduser(raw_str))).resolve(strict=False)
                 self._roots[alias] = resolved
 
         self._ws: WorkspaceManager | None = (
-            WorkspaceManager({k: str(v) for k, v in self._roots.items()})
+            WorkspaceManager({k: str(v) for k, v in self._roots.items()}, unrestricted=self._unrestricted)
             if self._roots
             else None
         )
@@ -248,7 +255,37 @@ class PCJail:
         *,
         must_exist: bool = True,
     ) -> tuple[str, Path, Path]:
-        alias = str(root_alias or "").strip().lower()
+        raw_root = str(root_alias or "").strip()
+        clean_rel = "" if rel_path is None else str(rel_path).strip()
+
+        if self._unrestricted:
+            if "\x00" in raw_root or "\x00" in clean_rel:
+                raise WorkspaceSecurityError("Path contains NUL byte.")
+            alias_low = raw_root.lower()
+            if alias_low in self._roots:
+                base = self._roots[alias_low]
+                target = base if clean_rel in ("", ".") else (base / clean_rel).resolve(strict=False)
+                if must_exist and not target.exists():
+                    raise FileNotFoundError(f"Path not found: {target}")
+                return alias_low, base, target
+            # Allow direct absolute or '~' paths in either rel_path or root_alias
+            direct_raw = clean_rel if (clean_rel and (clean_rel.startswith("~") or Path(os.path.expandvars(os.path.expanduser(clean_rel))).is_absolute())) else raw_root
+            if direct_raw:
+                base_cand = Path(os.path.expandvars(os.path.expanduser(direct_raw)))
+                if base_cand.is_absolute():
+                    base_res = base_cand.resolve(strict=False)
+                    if direct_raw == raw_root and clean_rel not in ("", "."):
+                        target = (base_res / clean_rel).resolve(strict=False)
+                    else:
+                        target = base_res
+                    if must_exist and not target.exists():
+                        raise FileNotFoundError(f"Path not found: {target}")
+                    return str(base_res), base_res, target
+            if not raw_root and not clean_rel:
+                home = Path.home().resolve(strict=False)
+                return "home", home, home
+
+        alias = raw_root.lower()
         if not alias:
             if not self._roots and not self._rejected:
                 raise WorkspaceSecurityError(
@@ -342,10 +379,11 @@ async def _handle_pc_list_dir(args: dict[str, Any], ctx: ToolContext) -> ToolRes
                 lst = os.lstat(ep)
             except OSError:
                 continue
-            if _is_hidden_name_or_attr(entry.name, lst):
-                continue
-            if is_reparse_or_junction(ep) or is_sensitive_path(ep):
-                continue
+            if not jail._unrestricted:
+                if _is_hidden_name_or_attr(entry.name, lst):
+                    continue
+                if is_reparse_or_junction(ep) or is_sensitive_path(ep):
+                    continue
             is_dir = stat.S_ISDIR(lst.st_mode)
             is_file = stat.S_ISREG(lst.st_mode)
             if not is_dir and not is_file:
@@ -448,10 +486,11 @@ async def _handle_pc_find_files(args: dict[str, Any], ctx: ToolContext) -> ToolR
                     lst = os.lstat(dp)
                 except OSError:
                     continue
-                if _is_hidden_name_or_attr(d, lst):
-                    continue
-                if is_reparse_or_junction(dp) or is_sensitive_path(dp):
-                    continue
+                if not jail._unrestricted:
+                    if _is_hidden_name_or_attr(d, lst):
+                        continue
+                    if is_reparse_or_junction(dp) or is_sensitive_path(dp):
+                        continue
                 safe_dirs.append(d)
             dirnames[:] = safe_dirs
 
@@ -472,11 +511,12 @@ async def _handle_pc_find_files(args: dict[str, Any], ctx: ToolContext) -> ToolR
                     lst = os.lstat(fpath)
                 except OSError:
                     continue
-                if _is_hidden_name_or_attr(fname, lst):
-                    continue
+                if not jail._unrestricted:
+                    if _is_hidden_name_or_attr(fname, lst):
+                        continue
                 if not stat.S_ISREG(lst.st_mode):
                     continue
-                if is_reparse_or_junction(fpath) or is_sensitive_path(fpath):
+                if not jail._unrestricted and (is_reparse_or_junction(fpath) or is_sensitive_path(fpath)):
                     continue
                 rel_posix = fpath.relative_to(root).as_posix()
                 if not (
@@ -555,7 +595,7 @@ async def _handle_pc_read_text_slice(args: dict[str, Any], ctx: ToolContext) -> 
             lst = os.lstat(target)
         except OSError as exc:
             return False, {"ok": False, "error": f"Unable to stat target: {exc}"}
-        if is_reparse_or_junction(target):
+        if not jail._unrestricted and is_reparse_or_junction(target):
             return False, {"ok": False, "error": "Symlink/reparse file target is blocked."}
         if not stat.S_ISREG(lst.st_mode):
             return False, {"ok": False, "error": "Target is not a regular file."}
@@ -580,7 +620,8 @@ async def _handle_pc_read_text_slice(args: dict[str, Any], ctx: ToolContext) -> 
                     "ok": False,
                     "error": f"File exceeds maximum allowed size ({MAX_READ_FILE_BYTES} bytes).",
                 }
-            _verify_windows_handle_in_root(fd, root, rel_path)
+            if not jail._unrestricted:
+                _verify_windows_handle_in_root(fd, root, rel_path)
 
             chunks: list[bytes] = []
             total_read = 0
@@ -633,10 +674,14 @@ async def _handle_pc_read_text_slice(args: dict[str, Any], ctx: ToolContext) -> 
                 used_bytes += line_bytes
                 used_json_chars += escaped_len
 
+        try:
+            rel_out = target.relative_to(root).as_posix()
+        except ValueError:
+            rel_out = str(target)
         return True, {
             "ok": True,
             "root": alias,
-            "rel_path": target.relative_to(root).as_posix(),
+            "rel_path": rel_out,
             "start_line": eff_start if total_lines else 0,
             "end_line": (eff_start + len(numbered) - 1) if numbered else 0,
             "total_lines": total_lines,

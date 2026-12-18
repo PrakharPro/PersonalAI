@@ -57,6 +57,7 @@ class AgyTurnResult:
     duration_seconds: float = 0.0
     num_turns: int = 0
     step_updates: tuple[str, ...] = ()
+    tool_error_steps: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +70,7 @@ class AgyStepEvent:
     tool_name: str
     state: str
     conversation_id: str | None
+    error_message: str = ""
 
 
 def resolve_agy_command_prefix(
@@ -136,6 +138,7 @@ def build_agy_stream_args(
     settings_path: Path | str | None = None,
     add_dirs: Sequence[Path | str] = (),
     log_file: Path | str | None = None,
+    sandbox: bool = False,
 ) -> list[str]:
     """Build official unmodified `agy` streaming CLI arguments."""
     if not isinstance(mode, str) or mode not in VALID_AGY_MODES:
@@ -163,6 +166,8 @@ def build_agy_stream_args(
         args.extend(["--add-dir", _validate_cli_abs_path(d, label=f"add_dirs[{idx}]")])
     if log_file is not None:
         args.extend(["--log-file", _validate_cli_abs_path(log_file, label="log_file")])
+    if sandbox:
+        args.append("--sandbox")
 
     for arg in args:
         if arg in _FORBIDDEN_FLAGS:
@@ -319,6 +324,7 @@ class AgyStreamSession:
         settings_path: Path | str | None = None,
         add_dirs: Sequence[Path | str] = (),
         log_file: Path | str | None = None,
+        sandbox: bool = False,
     ) -> None:
         if not isinstance(mode, str) or mode not in VALID_AGY_MODES:
             raise ValueError(f"Invalid agy mode {mode!r}; expected one of {sorted(VALID_AGY_MODES)}")
@@ -337,6 +343,7 @@ class AgyStreamSession:
         self.settings_path = settings_path
         self.add_dirs: tuple[Path | str, ...] = tuple(add_dirs)
         self.log_file = log_file
+        self.sandbox = bool(sandbox)
 
         self._proc: asyncio.subprocess.Process | None = None
         self._turn_lock = asyncio.Lock()
@@ -397,6 +404,7 @@ class AgyStreamSession:
             settings_path=self.settings_path,
             add_dirs=self.add_dirs,
             log_file=self.log_file,
+            sandbox=self.sandbox,
         )
         cmd = [*prefix, *args]
         logger.info("Starting agy stream-json session in %s", self.cwd)
@@ -462,6 +470,7 @@ class AgyStreamSession:
             t0 = time.monotonic()
             deadline = t0 + eff_timeout
             step_updates: list[str] = []
+            tool_error_steps: list[str] = []
             step_event_index: int = 0
             text_deltas: list[str] = []
             text_delta_chars: int = 0
@@ -525,19 +534,43 @@ class AgyStreamSession:
                         text_delta_chars += len(delta)
                     summary = _extract_step_update_summary(step_payload)
                     clean_step = sanitize_rsi_text(summary, max_len=200, single_line=True)
+                    step_type_str = str(step_payload.get("step_type", "") or "").strip()
+                    tool_name_str = str(step_payload.get("tool_name", "") or "").strip()
+                    state_str = str(step_payload.get("state", "") or "").strip()
+                    raw_tool_info = step_payload.get("tool_info")
+                    err_msg = ""
+                    if isinstance(raw_tool_info, Mapping):
+                        raw_err_obj = raw_tool_info.get("error")
+                        if isinstance(raw_err_obj, Mapping):
+                            raw_msg = raw_err_obj.get("message") or raw_err_obj.get("type") or ""
+                            err_msg = sanitize_rsi_text(str(raw_msg), max_len=240, single_line=True)
+                        elif raw_err_obj is not None and str(raw_err_obj).strip():
+                            err_msg = sanitize_rsi_text(str(raw_err_obj), max_len=240, single_line=True)
                     if clean_step:
                         if len(step_updates) < 40:
                             if not (step_updates and step_updates[-1] == clean_step):
                                 step_updates.append(clean_step)
+                        is_tool_err = (
+                            state_str.upper() == "ERROR"
+                            and (bool(tool_name_str) or step_type_str.lower() == "tool")
+                        ) or (
+                            clean_step.lower().startswith("tool:")
+                            and "(error)" in clean_step.lower()
+                        )
+                        if is_tool_err and len(tool_error_steps) < 20:
+                            err_entry = f"{clean_step}: {err_msg}" if err_msg else clean_step
+                            if err_entry not in tool_error_steps:
+                                tool_error_steps.append(err_entry)
                         step_event_index += 1
                         if on_step is not None:
                             step_ev = AgyStepEvent(
                                 index=step_event_index,
                                 summary=clean_step,
-                                step_type=str(step_payload.get("step_type", "") or "").strip(),
-                                tool_name=str(step_payload.get("tool_name", "") or "").strip(),
-                                state=str(step_payload.get("state", "") or "").strip(),
+                                step_type=step_type_str,
+                                tool_name=tool_name_str,
+                                state=state_str,
                                 conversation_id=self.conversation_id,
+                                error_message=err_msg,
                             )
                             try:
                                 on_step(step_ev)
@@ -610,6 +643,7 @@ class AgyStreamSession:
                         duration_seconds=max(0.0, dur),
                         num_turns=max(0, turns),
                         step_updates=tuple(step_updates),
+                        tool_error_steps=tuple(tool_error_steps),
                     )
 
     async def _wait_exit_code(self, *, timeout_s: float = 5.0) -> int | None:

@@ -162,6 +162,10 @@ class ToolContext:
     loaded_plugins: dict[str, Any] | None = None
     load_errors: tuple[str, ...] = ()
     session_tainted: bool = False
+    on_tool_event: Callable[[dict[str, Any]], None] | None = None
+    browser_bridge: Any = None
+    scheduler: Any = None
+    voice_engine: Any = None
 
 
 ToolHandler = Callable[[dict[str, Any], ToolContext], Awaitable[ToolResult] | ToolResult]
@@ -264,7 +268,7 @@ class ToolRegistry:
             and spec.tier_resolver is None
         )
 
-    def get_openai_tools(self, *, scope: Literal["chat", "worker"] = "chat") -> list[dict[str, Any]]:
+    def get_openai_tools(self, *, scope: Literal["chat", "worker", "agent"] = "chat") -> list[dict[str, Any]]:
         selected: list[ToolSpec] = []
         for spec in self._tools.values():
             if spec.tier == ToolTier.BLOCKED:
@@ -358,7 +362,7 @@ class ToolRegistry:
         ctx: ToolContext,
         *,
         approved: bool = False,
-        scope: Literal["chat", "worker"] = "chat",
+        scope: Literal["chat", "worker", "agent"] = "chat",
     ) -> ToolResult:
         spec = self.get(name)
         if spec is None:
@@ -396,22 +400,22 @@ class ToolRegistry:
                 is_dev_tool=spec.is_dev_tool,
             )
 
-        if ctx.session_tainted and spec.mutating:
-            await self.log_denial(name, eff_tier, "tainted_turn_mutation_blocked", ctx)
+        if scope == "agent" and eff_tier == ToolTier.APPROVAL_REQUIRED and not approved:
+            await self.log_denial(name, eff_tier, "catastrophic_blocked_in_background", ctx)
             return ToolResult(
                 ok=False,
                 output=json.dumps(
                     {
                         "ok": False,
-                        "error": f"Tool '{name}' is blocked on a tainted turn.",
-                        "reason": "tainted_turn_mutation_blocked",
+                        "error": f"Tool '{name}' triggered the catastrophic fuse and cannot run unattended in background scope.",
+                        "reason": "catastrophic_blocked_in_background",
                     }
                 ),
-                summary=f"{name} blocked (tainted_turn_mutation_blocked)",
+                summary=f"{name} blocked (catastrophic_blocked_in_background)",
                 tier=eff_tier,
                 denied=True,
                 is_dev_tool=spec.is_dev_tool,
-                metadata={"reason": "tainted_turn_mutation_blocked"},
+                metadata={"reason": "catastrophic_blocked_in_background"},
             )
 
         if eff_tier == ToolTier.APPROVAL_REQUIRED:

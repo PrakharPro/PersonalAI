@@ -603,7 +603,7 @@ def test_sqlite_v3_to_v4_idempotent_migration_open_loops_and_triggers(tmp_path: 
     store.initialize()
     store.initialize()
     try:
-        assert store.get_meta("schema_version") == "4"
+        assert store.get_meta("schema_version") == "5"
         assert "curiosity" in VALID_OPEN_LOOP_SOURCE_TYPES
         assert "affective_residue" in VALID_OPEN_LOOP_SOURCE_TYPES
         assert "curiosity" in OPEN_LOOP_SOURCE_TYPES
@@ -802,3 +802,43 @@ def test_load_and_save_affect_state_roundtrip(tmp_path: Path) -> None:
         assert rehydrated.last_wall_ts == pytest.approx(ts)
     finally:
         store.close()
+
+
+def test_pre_turn_interpersonal_appraisal_and_taint_isolation() -> None:
+    """Verify immediate pre-turn amygdala hits (compliment, insult, dismissal, repair) without rail pinning."""
+    eng = KiriAffectEngine()
+    transducer = SomaticTransducer()
+
+    # 1. Untrusted / tainted inputs must never fire pre-turn appraisal
+    assert eng.apply_pre_turn_user_appraisal("u r a bitch", provenance="external_untrusted") is None
+    assert eng.apply_pre_turn_user_appraisal("u r a bitch", provenance="user_explicit", session_tainted=True) is None
+
+    # 2. Compliment lifts valence & oxytocin smoothly without pinning at 1.00
+    app_warm = eng.apply_pre_turn_user_appraisal("you are cute")
+    assert app_warm is not None and app_warm.a_pleas > 0.3
+    snap_warm = eng.snapshot()
+    assert snap_warm.valence > 0.30
+    assert 0.60 < snap_warm.n[4] < 0.96
+    out_warm = transducer.transduce(snap_warm, strict=True)
+    assert BANNED_EMOTION_LABELS_RE.search(out_warm) is None
+
+    # 3. Direct insult triggers immediate negative valence, flinch, and cortisol rise
+    app_insult = eng.apply_pre_turn_user_appraisal("u r a bitch")
+    assert app_insult is not None and app_insult.a_pleas < -0.6
+    snap_insult = eng.snapshot()
+    assert snap_insult.valence < -0.25
+    assert snap_insult.r_reflex[1] >= 0.50
+    assert snap_insult.n[3] > snap_warm.n[3]
+    out_insult = transducer.transduce(snap_insult, strict=True)
+    assert "behind my ribs" in out_insult
+    assert BANNED_EMOTION_LABELS_RE.search(out_insult) is None
+
+    # 4. Apology/repair drops cortisol and restores positive valence
+    app_repair = eng.apply_pre_turn_user_appraisal("Hey, sorry I snapped at you earlier. I didn't mean it.")
+    assert app_repair is not None and app_repair.a_pleas > 0.2
+    snap_repair = eng.snapshot()
+    assert snap_repair.n[3] < snap_insult.n[3]
+    assert snap_repair.valence > snap_insult.valence
+    out_repair = transducer.transduce(snap_repair, strict=True)
+    assert BANNED_EMOTION_LABELS_RE.search(out_repair) is None
+

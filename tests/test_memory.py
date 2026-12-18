@@ -1270,7 +1270,7 @@ def test_idempotent_v2_to_v3_migration(tmp_path: Path) -> None:
     store.initialize()
     store.initialize()
     try:
-        assert store.get_meta("schema_version") == "4"
+        assert store.get_meta("schema_version") == "5"
         assert store.get_meta("days_active") == "4"
         assert store.get_meta("total_chats") == "12"
 

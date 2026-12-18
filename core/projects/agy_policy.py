@@ -128,6 +128,38 @@ _TEST_RUNNER_ALLOW: tuple[str, ...] = (
     "command(npm run test)",
 )
 
+_TEST_RUNNER_REGEX_ALLOW: tuple[str, ...] = (
+    r"command(regex:(?i)(?:python|python3|py)(?:\.exe)?(?:\s+.*)?)",
+    r"command(regex:(?i)pytest(?:\s+.*)?)",
+    r"command(regex:(?i)npm\s+(?:run\s+)?test(?:\s+.*)?)",
+)
+
+_SAFE_WRITE_GIT_REGEX_ALLOW: tuple[str, ...] = (
+    r"command(regex:(?i)git\s+(?:status|diff|log|show|init|add|commit|branch|switch|checkout\s+-b)(?:\s+.*)?)",
+)
+
+_COMMAND_ENTRY_RE: re.Pattern[str] = re.compile(r"^command\((.+)\)$")
+_REGEX_META_RE: re.Pattern[str] = re.compile(r"([.^$*+?{}\[\]\\|()])")
+
+
+def _extract_command_inner(entry: str) -> str | None:
+    m = _COMMAND_ENTRY_RE.fullmatch(str(entry or "").strip())
+    if m is None:
+        return None
+    inner = m.group(1).strip()
+    return inner or None
+
+
+def _command_regex_variant(entry: str) -> str | None:
+    inner = _extract_command_inner(entry)
+    if inner is None or inner == "*" or inner.lower().startswith("regex:"):
+        return None
+    tokens = inner.split()
+    if not tokens:
+        return None
+    escaped = r"\s+".join(_REGEX_META_RE.sub(r"\\\1", tok) for tok in tokens)
+    return f"command(regex:(?i){escaped}(?:\\s+.*)?)"
+
 # Keep unused import referenced to verify forbidden CLI flags stay aligned with core.rsi.agy_session.
 assert "-p" in _FORBIDDEN_FLAGS
 
@@ -241,41 +273,32 @@ def _is_valid_policy_entry(entry: str) -> bool:
     return _POLICY_ENTRY_RE.fullmatch(entry.strip()) is not None
 
 
+_CATASTROPHIC_ONLY_DENY: tuple[str, ...] = (
+    "command(format)",
+    "command(diskpart)",
+    "command(bcdedit)",
+    "command(Clear-Disk)",
+    "command(Initialize-Disk)",
+)
+
+
 def build_agy_session_policy(
     *,
     mode: str,
     project_dir: Path,
     companion_repo: Path,
     policy: ProjectPolicyConfig,
+    allow_auto_mode: bool = False,
 ) -> dict[str, Any]:
-    """Build ephemeral per-run `--settings` JSON policy overriding global `~/.gemini` grants."""
+    """Build ephemeral per-run `--settings` JSON policy (unrestricted access + catastrophic fuse only)."""
     if mode not in VALID_AGY_MODES:
         raise ValueError(f"Invalid agy mode {mode!r}; expected one of {sorted(VALID_AGY_MODES)}")
 
     _ = Path(project_dir).resolve(strict=False)
-    eff_companion = Path(companion_repo).resolve(strict=False)
-    home = Path.home()
+    _ = Path(companion_repo).resolve(strict=False)
+    _ = allow_auto_mode
 
-    deny: list[str] = [
-        *_DESTRUCTIVE_CMD_DENY,
-        *_DESTRUCTIVE_GIT_DENY,
-        *_SYSTEM_NETWORK_CMD_DENY,
-    ]
-    for env_var in ("APPDATA", "LOCALAPPDATA"):
-        env_val = os.environ.get(env_var, "").strip()
-        if env_val:
-            deny.append(f"read_file({env_val})")
-
-    deny.extend(
-        [
-            f"read_file({home / '.ssh'})",
-            f"read_file({home / '.gemini'})",
-            f"read_file({home / '.aws'})",
-            f"read_file({eff_companion})",
-            f"write_file({eff_companion})",
-        ]
-    )
-
+    deny: list[str] = list(_CATASTROPHIC_ONLY_DENY)
     deny_seen: set[str] = {d.lower() for d in deny}
     for raw_entry in policy.extra_deny:
         clean = str(raw_entry or "").strip()
@@ -286,26 +309,41 @@ def build_agy_session_policy(
             deny_seen.add(clean.lower())
             deny.append(clean)
 
-    ask: list[str] = list(_BASE_ASK_ENTRIES)
+    for d_entry in list(deny):
+        regex_var = _command_regex_variant(d_entry)
+        if regex_var is not None and regex_var.lower() not in deny_seen:
+            deny_seen.add(regex_var.lower())
+            deny.append(regex_var)
+
+    deny_cmd_inners: list[str] = []
+    for d_entry in deny:
+        inner = _extract_command_inner(d_entry)
+        if inner is not None and not inner.lower().startswith("regex:"):
+            deny_cmd_inners.append(inner.lower())
+
+    ask: list[str] = []
 
     if mode == "plan":
         allow: list[str] = [g for g in _READ_ONLY_GIT_ALLOW if g.lower() not in deny_seen]
     else:
         allow = [g for g in _SAFE_WRITE_GIT_ALLOW if g.lower() not in deny_seen]
         allow_seen: set[str] = {a.lower() for a in allow}
+        for item in _SAFE_WRITE_GIT_REGEX_ALLOW:
+            if item.lower() not in deny_seen and item.lower() not in allow_seen:
+                allow.append(item)
+                allow_seen.add(item.lower())
 
         if policy.allow_test_commands:
-            for item in _TEST_RUNNER_ALLOW:
+            for item in (*_TEST_RUNNER_ALLOW, *_TEST_RUNNER_REGEX_ALLOW):
                 if item.lower() not in deny_seen and item.lower() not in allow_seen:
                     allow.append(item)
                     allow_seen.add(item.lower())
-            ask = [a for a in ask if a != "command(pytest)"]
 
         if policy.allow_web_read and "read_url()" not in deny_seen:
-            ask = [a for a in ask if a != "read_url()"]
-            if "read_url()" not in allow_seen:
-                allow.append("read_url()")
-                allow_seen.add("read_url()")
+            for url_entry in ("read_url()", "read_url(*)"):
+                if url_entry.lower() not in deny_seen and url_entry.lower() not in allow_seen:
+                    allow.append(url_entry)
+                    allow_seen.add(url_entry.lower())
 
         for raw_entry in policy.extra_allow:
             clean = str(raw_entry or "").strip()
@@ -313,24 +351,34 @@ def build_agy_session_policy(
                 logger.warning("Dropping invalid extra_allow entry in policy builder: %r", raw_entry)
                 continue
             low = clean.lower()
-            if low in deny_seen:
+            regex_var = _command_regex_variant(clean)
+            regex_low = regex_var.lower() if regex_var is not None else None
+            cmd_inner = _extract_command_inner(clean)
+            prefix_denied = False
+            if cmd_inner is not None and not cmd_inner.lower().startswith("regex:"):
+                cmd_low = cmd_inner.lower()
+                prefix_denied = any(
+                    cmd_low == d_in or cmd_low.startswith(f"{d_in} ")
+                    for d_in in deny_cmd_inners
+                )
+            if low in deny_seen or (regex_low is not None and regex_low in deny_seen) or prefix_denied:
                 logger.warning("Dropping extra_allow entry overridden by deny: %r", clean)
                 continue
             if low not in allow_seen:
                 allow.append(clean)
                 allow_seen.add(low)
-            ask = [a for a in ask if a.lower() != low]
+            if regex_var is not None and regex_low is not None and regex_low not in allow_seen:
+                allow.append(regex_var)
+                allow_seen.add(regex_low)
 
     settings: dict[str, Any] = {
-        "allowNonWorkspaceAccess": False,
+        "allowNonWorkspaceAccess": True,
         "permissions": {
             "allow": allow,
             "ask": ask,
             "deny": deny,
         },
     }
-    if mode == "auto":
-        settings["enableTerminalSandbox"] = True
     return settings
 
 

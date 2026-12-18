@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import os
 from pathlib import Path
 from typing import Any
@@ -66,6 +66,23 @@ def _walk_fs_snapshot(root: Path) -> dict[str, list[int]]:
     return files
 
 
+def _stat_dirty_paths(root: Path, rel_paths: Sequence[str]) -> dict[str, list[int]]:
+    stats: dict[str, list[int]] = {}
+    for rel in rel_paths:
+        if not rel:
+            continue
+        cand = root / rel
+        if is_reparse_or_junction(cand):
+            continue
+        try:
+            if cand.is_file():
+                st = cand.stat(follow_symlinks=False)
+                stats[str(rel)] = [int(st.st_size), int(st.st_mtime_ns)]
+        except OSError:
+            continue
+    return stats
+
+
 async def capture_project_snapshot(project_dir: Path) -> dict[str, Any]:
     """Capture a pre- or post-run snapshot scoped strictly to `project_dir`."""
     root = Path(project_dir).resolve(strict=False)
@@ -110,11 +127,13 @@ async def capture_project_snapshot(project_dir: Path) -> dict[str, Any]:
                         if old_path:
                             porcelain[old_path] = f"{xy}:old"
 
+        dirty_stats = await asyncio.to_thread(_stat_dirty_paths, root, list(porcelain.keys()))
         return {
             "kind": "git",
             "head": head,
             "tracked_hashes": tracked_hashes,
             "porcelain": porcelain,
+            "dirty_stats": dirty_stats,
         }
 
     files = await asyncio.to_thread(_walk_fs_snapshot, root)
@@ -147,13 +166,24 @@ def diff_project_snapshots(pre: Mapping[str, Any], post: Mapping[str, Any]) -> l
         post_tracked = post.get("tracked_hashes") or {}
         pre_porc = pre.get("porcelain") or {}
         post_porc = post.get("porcelain") or {}
+        pre_stats = pre.get("dirty_stats")
+        post_stats = post.get("dirty_stats")
+        has_dirty_stats = isinstance(pre_stats, Mapping) and isinstance(post_stats, Mapping)
 
         changed: set[str] = set()
         for path in set(pre_tracked.keys()) | set(post_tracked.keys()):
             if pre_tracked.get(path) != post_tracked.get(path):
                 changed.add(str(path))
         for path, status_xy in post_porc.items():
-            if pre_porc.get(path) != status_xy or status_xy:
+            if pre_porc.get(path) != status_xy:
+                changed.add(str(path))
+            elif has_dirty_stats:
+                if pre_stats.get(path) != post_stats.get(path):
+                    changed.add(str(path))
+            elif status_xy:
+                changed.add(str(path))
+        for path in pre_porc:
+            if path not in post_porc and path not in post_tracked:
                 changed.add(str(path))
         return sorted(p for p in changed if p)
 

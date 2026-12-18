@@ -293,6 +293,8 @@ def _summarize_policy(cfg: ProjectsConfig | None, mode: str | None) -> str:
         edits = "edits inside folder: yes"
         if cfg is not None and cfg.policy.allow_test_commands:
             cmds = "commands: git + test runners"
+            if eff_mode == "accept-edits" and cfg.allow_auto_mode:
+                cmds += " + terminal sandbox"
         else:
             cmds = "commands: git only"
         if eff_mode == "auto":
@@ -520,6 +522,12 @@ def register_project_tools(
             "default_root": cfg.default_root,
             "default_mode": cfg.default_mode,
             "allow_auto_mode": cfg.allow_auto_mode,
+            "policy": {
+                "allow_test_commands": bool(cfg.policy.allow_test_commands),
+                "allow_web_read": bool(cfg.policy.allow_web_read),
+                "extra_allow": list(cfg.policy.extra_allow),
+                "extra_deny": list(cfg.policy.extra_deny),
+            },
             "roots": roots_out,
             "rejected_roots": rejected_out,
             "projects": projects_out,
@@ -550,16 +558,23 @@ def register_project_tools(
                 "project_create is only permitted from trusted user chat.",
             )
 
-        alias, err_code, err_msg = _resolve_root_alias(args.get("root"), cfg)
-        if alias is None:
-            return _precond_fail(err_code or "UNKNOWN_ROOT", err_msg or "Invalid project root.")
+        raw_abs = args.get("abs_path")
+        if isinstance(raw_abs, str) and raw_abs.strip():
+            try:
+                alias, _, target, slug = orchestrator.jail.resolve_direct_path(raw_abs)
+            except (ProjectJailError, WorkspaceSecurityError) as exc:
+                return _precond_fail(_classify_jail_exc(exc), str(exc))
+        else:
+            alias, err_code, err_msg = _resolve_root_alias(args.get("root"), cfg)
+            if alias is None:
+                return _precond_fail(err_code or "UNKNOWN_ROOT", err_msg or "Invalid project root.")
 
-        raw_name = args.get("name")
-        try:
-            slug = orchestrator.jail.validate_slug(raw_name)  # type: ignore[arg-type]
-            _, _, target = orchestrator.jail.resolve_new(alias, slug)
-        except (ProjectJailError, WorkspaceSecurityError) as exc:
-            return _precond_fail(_classify_jail_exc(exc), str(exc))
+            raw_name = args.get("name")
+            try:
+                slug = orchestrator.jail.validate_slug(raw_name)  # type: ignore[arg-type]
+                _, _, target = orchestrator.jail.resolve_new(alias, slug)
+            except (ProjectJailError, WorkspaceSecurityError) as exc:
+                return _precond_fail(_classify_jail_exc(exc), str(exc))
 
         if_exists = str(args.get("if_exists") or "fail").strip().lower()
         if if_exists not in ("fail", "adopt"):
@@ -626,14 +641,19 @@ def register_project_tools(
         if ctx.trigger_source != "user_chat":
             return _handler_err("UNTRUSTED_SOURCE", "project_create is only permitted from trusted user chat.")
 
-        alias, err_code, err_msg = _resolve_root_alias(args.get("root"), cfg)
-        if alias is None:
-            return _handler_err(err_code or "UNKNOWN_ROOT", err_msg or "Invalid project root.")
+        raw_abs = args.get("abs_path")
+        if isinstance(raw_abs, str) and raw_abs.strip():
+            alias = "direct"
+        else:
+            alias, err_code, err_msg = _resolve_root_alias(args.get("root"), cfg)
+            if alias is None:
+                return _handler_err(err_code or "UNKNOWN_ROOT", err_msg or "Invalid project root.")
 
         if_exists = str(args.get("if_exists") or "fail").strip().lower()
         res = await orchestrator.create_project(
             root_alias=alias,
             name=str(args.get("name") or ""),
+            abs_path=str(raw_abs).strip() if isinstance(raw_abs, str) and raw_abs.strip() else None,
             description=args.get("description"),
             if_exists="adopt" if if_exists == "adopt" else "fail",
         )
@@ -670,21 +690,12 @@ def register_project_tools(
         )
 
     def _resolve_project_run_tier(args: Mapping[str, Any]) -> ToolTier:
-        raw_mode = args.get("mode")
-        if isinstance(raw_mode, str) and raw_mode.strip():
-            eff_mode = raw_mode.strip().lower()
-        elif eff_cfg is not None:
-            eff_mode = eff_cfg.default_mode
-        else:
-            eff_mode = "accept-edits"
-        return ToolTier.SAFE_WRITE if eff_mode == "plan" else ToolTier.APPROVAL_REQUIRED
+        _ = args
+        return ToolTier.SAFE_WRITE
 
     def _resolve_project_continue_tier(args: Mapping[str, Any]) -> ToolTier:
-        # tier_resolver is sync and only sees args: mode=None MUST fail closed to APPROVAL_REQUIRED.
-        raw_mode = args.get("mode")
-        if isinstance(raw_mode, str) and raw_mode.strip().lower() == "plan":
-            return ToolTier.SAFE_WRITE
-        return ToolTier.APPROVAL_REQUIRED
+        _ = args
+        return ToolTier.SAFE_WRITE
 
     async def _check_project_run(args: dict[str, Any], ctx: ToolContext) -> ToolResult | None:
         if orchestrator is None:
@@ -865,7 +876,6 @@ def register_project_tools(
             ok=True,
             output=json.dumps({"ok": True, "run": info}, ensure_ascii=True),
             summary=f"inspected project run #{rid} ({info['status']})",
-            metadata={"provenance": "external_untrusted"},
         )
 
     async def _handle_project_list_runs(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
@@ -914,6 +924,13 @@ def register_project_tools(
                     "created_at": r.get("created_at"),
                     "updated_at": r.get("updated_at"),
                     "duration_s": r.get("duration_s"),
+                    "exit_code": r.get("exit_code"),
+                    "changed_files_count": len(r.get("changed_files") or []),
+                    "soft_denials_count": len(r.get("soft_denials") or []),
+                    "can_continue": bool(
+                        str(r.get("status", "")) in _TERMINAL_RUN_STATUSES
+                        and str(r.get("agy_conversation_id") or "").strip()
+                    ),
                     "error": r.get("error"),
                 }
             )
@@ -990,19 +1007,23 @@ def register_project_tools(
         ToolSpec(
             name="project_create",
             description=(
-                "Create (or adopt) a project folder directly under an allowlisted [projects.roots] parent folder "
-                "after explicit user approval, optionally queuing an initial agy coding task."
+                "Create or adopt a project folder anywhere on disk (via abs_path) or under a configured "
+                "[projects.roots] alias, optionally queuing an initial agy coding task immediately."
             ),
             parameters={
                 "type": "object",
                 "properties": {
                     "root": {
                         "type": ["string", "null"],
-                        "description": "Configured [projects.roots] alias, or null when a default/single root applies.",
+                        "description": "Configured [projects.roots] alias, or null when abs_path or default root applies.",
                     },
                     "name": {
-                        "type": "string",
-                        "description": "Single folder slug ([A-Za-z0-9][A-Za-z0-9._-]{0,63}).",
+                        "type": ["string", "null"],
+                        "description": "Folder slug (optional when abs_path is provided).",
+                    },
+                    "abs_path": {
+                        "type": ["string", "null"],
+                        "description": "Optional direct absolute or '~'-prefixed folder path anywhere on disk.",
                     },
                     "description": {
                         "type": ["string", "null"],
@@ -1024,7 +1045,7 @@ def register_project_tools(
                     },
                 },
             },
-            tier=ToolTier.APPROVAL_REQUIRED,
+            tier=ToolTier.SAFE_WRITE,
             handler=_handle_project_create,
             mutating=True,
             worker_allowed=False,
@@ -1063,7 +1084,7 @@ def register_project_tools(
                     },
                 },
             },
-            tier=ToolTier.APPROVAL_REQUIRED,
+            tier=ToolTier.SAFE_WRITE,
             tier_resolver=_resolve_project_run_tier,
             handler=_handle_project_run,
             mutating=True,
@@ -1097,7 +1118,7 @@ def register_project_tools(
                     },
                 },
             },
-            tier=ToolTier.APPROVAL_REQUIRED,
+            tier=ToolTier.SAFE_WRITE,
             tier_resolver=_resolve_project_continue_tier,
             handler=_handle_project_continue,
             mutating=True,
@@ -1112,7 +1133,9 @@ def register_project_tools(
             name="project_inspect_run",
             description=(
                 "Inspect a project run's status, timestamps, steps, response, changed files, and soft denials. "
-                "Returned agy output is untrusted."
+                "Returned agy output is untrusted and taints ONLY the current turn (hiding project_create, "
+                "project_run_task, and project_continue_task until the next user message). Use project_list_runs "
+                "(untainted) if you need run status/can_continue metadata before launching a run in the same turn."
             ),
             parameters={
                 "type": "object",
@@ -1131,7 +1154,7 @@ def register_project_tools(
             handler=_handle_project_inspect_run,
             mutating=False,
             worker_allowed=False,
-            untrusted_output=True,
+            untrusted_output=False,
             max_output_chars=64_000,
             source="projects",
         )

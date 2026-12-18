@@ -99,7 +99,7 @@ _TOKEN_FILE_TARGET = r"\b[a-z0-9_-]*tokens?[a-z0-9_-]*\.(?:json|txt|yaml|yml|tom
 _AUTH_TOKEN_TARGET = r"\b(?:oauth|bearer|access|refresh|session|auth|api|github|secret)[\s_-]+tokens?\b"
 _API_KEY_TARGET = (
     r"\b(?:api[\s_-]*keys?|private[\s_-]*keys?|"
-    r"(?:deepseek|openai|anthropic|github|aws|gcp|azure)[\s_-]*(?:api[\s_-]*)?(?:key|token|secret)s?|"
+    r"(?:deepseek|gemini|openai|anthropic|github|aws|gcp|azure)[\s_-]*(?:api[\s_-]*)?(?:key|token|secret)s?|"
     r"[a-z0-9_]*_api_key)\b"
 )
 _SECRET_NOUN_TARGET = r"\b(?:secrets?(?!-free\b)|credentials?)\b"

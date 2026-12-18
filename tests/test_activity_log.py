@@ -127,7 +127,7 @@ def test_plugins_toml_and_schema_migration_preserves_version_2(tmp_path: Path) -
     store.initialize()
     try:
         assert store.activity_log_max_rows == 500
-        assert store.get_meta("schema_version") == "4"
+        assert store.get_meta("schema_version") == "5"
         store.initialize()  # idempotent
         conn = store._require_conn()
         tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
@@ -188,7 +188,7 @@ def test_plugins_toml_and_schema_migration_preserves_version_2(tmp_path: Path) -
     migrated = MemoryStore(db_path=legacy_db, embedder=embedder)
     migrated.initialize()
     try:
-        assert migrated.get_meta("schema_version") == "4"
+        assert migrated.get_meta("schema_version") == "5"
         row_id = migrated.log_activity("memory_add", "Added first memory", target_ids=[1], trigger_source="user_chat")
         assert row_id > 0
         rows = migrated.get_activity_log(limit=10)

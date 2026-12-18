@@ -1,13 +1,18 @@
 {
   "manifest_version": 3,
   "name": "Desktop Friend Browser Bridge",
-  "version": "0.1.0",
-  "description": "Privacy-respecting local study & tab bridge for Desktop Friend.",
+  "version": "0.2.0",
+  "description": "Two-way local browser control & study bridge for Desktop Friend.",
   "permissions": [
     "nativeMessaging",
     "tabs",
+    "activeTab",
+    "scripting",
     "storage",
     "alarms"
+  ],
+  "host_permissions": [
+    "<all_urls>"
   ],
   "background": {
     "service_worker": "background.js"

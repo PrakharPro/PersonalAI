@@ -586,8 +586,9 @@ async def test_choreographer_9_tier_priority_matrix_and_locks() -> None:
         await bus.drain()
         assert state.mood == "sleepy"
 
-        # P1: Safety lock (auto_grounded) overrides P2-P8 -> grounded + tone_mode="grounded"
-        state.set_auto_grounded(True, reason="distress", ttl_s=1800.0)
+        # P1: Manual Chill Mode (snark_lock) overrides P2-P8 -> grounded + tone_mode="grounded" (v3 Decision #9)
+        state.set_snark_lock(True, reason="distress")
+        await bus.publish(Event(topic="state.snark_lock.set", payload={"locked": True, "reason": "distress"}, priority=Priority.HIGH))
         await bus.drain()
         assert state.mood == "grounded"
         assert ambients[-1].payload["tone_mode"] == "grounded"

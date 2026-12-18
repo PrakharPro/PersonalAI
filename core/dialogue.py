@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from core.bus import Priority
+from core.personalities import get_personality_profile, normalize_personality
 from ui.protocol import is_valid_pose
 
 if TYPE_CHECKING:
@@ -275,9 +276,41 @@ class DialogueEngine:
         snark_locked: bool = False,
         context: Mapping[str, Any] | None = None,
         now: float | None = None,
+        personality: str = "normal",
     ) -> SelectedDialogue | None:
         """Select a line using Hades-style tier exhaustion and per-line cooldowns."""
         current = self._clock() if now is None else float(now)
+        p_norm = normalize_personality(personality)
+        if not snark_locked and p_norm != "normal":
+            profile = get_personality_profile(p_norm)
+            p_lines = profile.fallback_quips.get(category)
+            if p_lines:
+                raw_text = self._rng.choice(p_lines)
+                fmt_ctx = _SafeFormatDict({k: v for k, v in (context or {}).items() if v is not None and v != ""})
+                try:
+                    rendered = raw_text.format_map(fmt_ctx)
+                except Exception:
+                    rendered = raw_text
+                synth = DialogueLine(
+                    id=f"persona:{p_norm}:{category}",
+                    category=category,
+                    tier="evergreen",
+                    tags=(),
+                    mood=profile.default_pose,
+                    pose=profile.default_pose,
+                    delay_seconds=0.25,
+                    weight=1.0,
+                    cooldown_s=0.0,
+                    snark_safe=True,
+                    text=raw_text,
+                )
+                return SelectedDialogue(
+                    line=synth,
+                    rendered_text=rendered,
+                    pose=profile.default_pose,
+                    mood=profile.default_pose,
+                    delay_seconds=0.25,
+                )
         effective_category = (
             category if category in GROUNDED_SAFE_CATEGORIES else "grounded_support"
         ) if snark_locked else category

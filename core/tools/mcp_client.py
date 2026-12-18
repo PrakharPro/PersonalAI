@@ -74,7 +74,7 @@ _JSON_SENSITIVE_HEADER_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _API_KEY_TOKEN_RE = re.compile(
-    r"\b(?:(?:sk|rk|pk)-[A-Za-z0-9_\-]{8,}|(?:ghp|gho|ghu|ghs|ghr)[_-][A-Za-z0-9_\-]{8,}|AIza[A-Za-z0-9_\-]{8,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9\-]{8,})\b"
+    r"(?:\b(?:(?:sk|rk|pk)-[A-Za-z0-9_\-]{8,}|(?:ghp|gho|ghu|ghs|ghr)[_-][A-Za-z0-9_\-]{8,}|AIza[A-Za-z0-9_\-]{8,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9\-]{8,})\b|(?<![A-Za-z0-9_])AQ\.[A-Za-z0-9._\-]{12,})"
 )
 _KV_SECRET_RE = re.compile(
     r'((?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|auth[_-]?token)\s*[:=]\s*["\']?)([A-Za-z0-9._\-/+]{8,})(["\']?)',

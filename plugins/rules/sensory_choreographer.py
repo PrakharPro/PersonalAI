@@ -11,6 +11,7 @@ from core.affect import compute_struggle, normalize_presence
 from core.bus import Event, Priority
 from core.gate import apply_jitter
 from core.loader import PluginContext, rule
+from core.personalities import get_personality_default_pose, get_personality_profile
 from core.state import CompanionState
 from plugins.rules.late_night import is_late_night_time
 from ui.protocol import is_valid_pose
@@ -112,6 +113,7 @@ def _is_grounded_locked(state: CompanionState | None) -> bool:
         "sense.idle.resumed",
         "sense.avatar.poked",
         "sense.avatar.patted",
+        "sense.avatar.touched",
         "sense.avatar.moved",
         "avatar.patted",
         "avatar.bubble.show",
@@ -121,6 +123,8 @@ def _is_grounded_locked(state: CompanionState | None) -> bool:
         "state.snark_lock.set",
         "state.frustration.set",
         "state.auto_grounded.set",
+        "state.personality.set",
+        "state.outfit.set",
         "state.contract.*",
         "state.work_assessment.changed",
         "sense.work.debug_spiral",
@@ -1010,7 +1014,7 @@ class SensoryChoreographerRule:
 
         eff_idle = self._effective_idle_seconds()
 
-        # Ambient tint & lamp mode: P4 > P5 > P6 > grounded nuance > daylight_neutral
+        # Ambient tint & lamp mode: P4 > P5 > P6 > grounded nuance > persona > daylight_neutral
         if self._high_load_effective:
             amb_base = _WARM_LOAD_AMBIENT
         elif self._low_battery_effective:
@@ -1022,6 +1026,8 @@ class SensoryChoreographerRule:
 
         # Posture hint: grounded nuance (under safety locks) or P3 > P4 > P5 > contract > normal
         grounded_hint = self._resolve_grounded_posture_hint(state, eff_idle) if grounded_locked else None
+        active_personality = str(getattr(state, "personality", "normal") or "normal") if state is not None else "normal"
+        persona_profile = get_personality_profile(active_personality)
         if grounded_hint is not None:
             posture_hint = grounded_hint
             if amb_base is _DAYLIGHT_AMBIENT:
@@ -1039,6 +1045,13 @@ class SensoryChoreographerRule:
             posture_hint = "focused"
         else:
             posture_hint = "normal"
+
+        if (
+            not grounded_locked
+            and amb_base is _DAYLIGHT_AMBIENT
+            and persona_profile.ambient_tint is not None
+        ):
+            amb_base = persona_profile.ambient_tint
 
         # Cadence & tinkering: P0 hard hide forces 0/False; P7 clamps on idle >= 20s or stationary cursor
         tinkering_active = bool(self._tinkering_effective and not fullscreen)
@@ -1108,7 +1121,7 @@ class SensoryChoreographerRule:
         elif state is not None and state.active_contract is not None:
             desired_pose = "copilot"
         else:
-            desired_pose = "chill"
+            desired_pose = get_personality_default_pose(active_personality)
 
         if desired_pose is not None:
             current_mood = state.mood if state is not None else self._last_pose
@@ -1242,7 +1255,7 @@ class SensoryChoreographerRule:
             was_idle = float(p.get("was_idle_seconds", p.get("was_idle", 0.0)) or 0.0)
             sv_topic = "sense.idle.resumed"
             sv_payload = {"was_idle_seconds": was_idle, "was_idle": was_idle}
-        elif topic in ("sense.avatar.poked", "sense.avatar.patted", "avatar.patted", "sense.avatar.moved"):
+        elif topic in ("sense.avatar.poked", "sense.avatar.patted", "sense.avatar.touched", "avatar.patted", "sense.avatar.moved"):
             self._idle_s = 0.0
             self._cursor_stationary = False
             self._touch_active = True
@@ -1255,6 +1268,9 @@ class SensoryChoreographerRule:
                 sv_payload = p
             elif topic == "sense.avatar.poked":
                 sv_topic = "sense.avatar.poked"
+                sv_payload = p
+            elif topic == "sense.avatar.touched":
+                sv_topic = "sense.avatar.touched"
                 sv_payload = p
         elif topic == "avatar.bubble.show":
             self._bubble_active = True
@@ -1322,6 +1338,10 @@ class SensoryChoreographerRule:
         elif topic in ("state.snark_lock.set", "state.frustration.set", "state.auto_grounded.set"):
             if _is_grounded_locked(state):
                 self._clear_affect_inertia(clear_pending=True)
+        elif topic == "state.personality.set":
+            self._clear_affect_inertia(clear_pending=True)
+        elif topic == "state.outfit.set":
+            pass
         elif topic == "state.contract.cleared":
             self._debug_spiral_active = False
         elif topic == "worker.job.started":

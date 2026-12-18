@@ -231,15 +231,14 @@ def test_parse_brain_response_subvocal_optional_delay_clamp_and_grounded_suppres
     assert p_full["delay_seconds"] == pytest.approx(3.4)
     assert p_full["bubble"] == "Line 42 is missing await."
 
-    # 2. Gross expressive suppression under safety lock: mood clamps to "grounded", subvocal preserved
-    for lock_kw in (
-        {"snark_locked": True},
-        {"frustration_active": True},
-        {"auto_grounded": True},
-    ):
-        p_locked = parse_brain_response(raw_full, **lock_kw)
-        assert p_locked["mood"] == "grounded"
-        assert p_locked["subvocal"] == "They went quiet since last night; keep this tight and helpful."
+    # 2. v3 Decision #9: ONLY manual snark_locked clamps mood to "grounded"; auto_grounded/frustration preserve persona
+    p_locked = parse_brain_response(raw_full, snark_locked=True)
+    assert p_locked["mood"] == "grounded"
+    assert p_locked["subvocal"] == "They went quiet since last night; keep this tight and helpful."
+    for non_lock_kw in ({"frustration_active": True}, {"auto_grounded": True}):
+        p_free = parse_brain_response(raw_full, **non_lock_kw)
+        assert p_free["mood"] == "side_eye"
+        assert p_free["subvocal"] == "They went quiet since last night; keep this tight and helpful."
 
     # 3. Delay upper clamp widened to 3.8
     p_high_delay = parse_brain_response(

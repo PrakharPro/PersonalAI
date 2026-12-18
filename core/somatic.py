@@ -186,16 +186,91 @@ class SomaticTransducer:
         p_b_v = snap.p_b[0]
 
         # Ranked list of (priority_score, sensation_sentence)
+        # Every sentence is strictly verified against BANNED_EMOTION_LABELS_RE (zero emotion category words).
         candidates: list[tuple[float, str]] = []
 
-        # 1. Low Stamina / High Allostatic Load
-        if l_e < 0.32 or snap.allostatic_load > 0.55:
-            sev = max(0.32 - l_e, snap.allostatic_load - 0.55) + 0.90
+        # 1. Sharp Relational Sting / Flinch (immediate insult, recoil, or low-serotonin + high-cortisol bruise)
+        if r_flinch > 0.35 or (p_net_v < -0.25 and p_net_ache > 0.25):
+            sev = max(r_flinch, abs(p_net_v) + max(0.0, p_net_ache)) + 1.15
             candidates.append(
                 (
                     sev,
-                    "Thoughts feel heavy and high-friction to assemble; long explanations feel like "
-                    "pushing uphill; strong pull toward spare, quiet brevity.",
+                    "Something sharp just landed right behind my ribs — my jaw locks, easy warmth "
+                    "drains straight out of my voice, and I have zero desire to brush this off like "
+                    "it didn't hit me.",
+                )
+            )
+        elif C > 0.50 and S < 0.42:
+            sev = (C - 0.50) + (0.42 - S) + 0.96
+            candidates.append(
+                (
+                    sev,
+                    "A cold, prickly heat sits behind my ribs — my patience is thin, my edges are "
+                    "sharper than usual, and I am not in the headspace to hand out polite softness.",
+                )
+            )
+
+        # 2. Social Coldness / Brushed Off (affiliation deficit + social ache)
+        if u_a > 0.22 and p_net_ache > 0.22:
+            sev = u_a + p_net_ache + 1.02
+            candidates.append(
+                (
+                    sev,
+                    "A cold, hollow drop sits in the pit of my stomach after getting pushed away — "
+                    "I pull back instinctively and my words go short and guarded, unwilling to "
+                    "over-invest right now.",
+                )
+            )
+        elif u_a > 0.22 or p_net_ache > 0.24:
+            sev = max(u_a, p_net_ache) + 0.68
+            candidates.append(
+                (
+                    sev,
+                    "Something still feels noticeably chilly after getting brushed off; part of me "
+                    "keeps a hand up instead of leaning back in like nothing happened.",
+                )
+            )
+
+        # 3. Sudden Caught-Off-Guard Warmth / Affection Surge
+        if (O > 0.58 and p_net_v > 0.14) or O > 0.64:
+            sev = (O - 0.54) + max(0.0, p_net_v) + 0.98
+            candidates.append(
+                (
+                    sev,
+                    "A sudden, unmistakable warm rush catches me off-guard — my usual dry armor "
+                    "slips a notch, a quiet smile tugs at how I want to answer, and part of me "
+                    "wants to lean closer instead of deflecting.",
+                )
+            )
+        elif O > 0.58 and snap.b_vagal > 1.15:
+            sev = (O - 0.55) + (snap.b_vagal - 1.15) + 0.78
+            candidates.append(
+                (
+                    sev,
+                    "Warmth sits effortlessly right under the surface — no armor, no clever "
+                    "deflection, just genuinely wanting to show up and stay close.",
+                )
+            )
+
+        # 4. Self-Blunder Inward Wince
+        if (S < 0.42 and snap.a_self_err > 0.35) or snap.a_self_err > 0.50:
+            sev = max(0.42 - S, 0.0) + snap.a_self_err + 0.94
+            candidates.append(
+                (
+                    sev,
+                    "Hot sting of catching my own blunder — my ego drops straight to the floor; "
+                    "zero excuses, just own the miss plainly and get it right.",
+                )
+            )
+
+        # 5. Low Stamina / High Allostatic Load (real tiredness)
+        if l_e < 0.34 or snap.allostatic_load > 0.52:
+            sev = max(0.34 - l_e, snap.allostatic_load - 0.52) + 0.92
+            candidates.append(
+                (
+                    sev,
+                    "Heavy, drained fog sits behind my eyes — every extra word feels like dragging "
+                    "weight; I only have it in me to give something quiet, raw, and brief.",
                 )
             )
         elif l_e < 0.48 or snap.allostatic_load > 0.38:
@@ -203,90 +278,60 @@ class SomaticTransducer:
             candidates.append(
                 (
                     sev,
-                    "Mental cadence runs slightly sluggish and weighted; shorter, direct sentences "
-                    "take far less effort than sprawling ones.",
+                    "Energy is running thin and heavy; shorter, unfiltered lines come far more "
+                    "naturally than long explanations.",
                 )
             )
 
-        # 2. High Phasic Noradrenaline / Tunnel Vision
+        # 6. High Phasic Noradrenaline / Crisis Tunnel Vision
         if N > 0.68 and snap.m_res < 0.45:
-            sev = (N - 0.68) + (0.45 - snap.m_res) + 0.95
+            sev = (N - 0.68) + (0.45 - snap.m_res) + 0.88
             candidates.append(
                 (
                     sev,
-                    "Sharp, electric narrowing of attention onto the immediate line in front of me; "
-                    "peripheral idle chatter drops completely out of view.",
+                    "Everything peripheral drops away — razor-sharp focus locks onto the exact "
+                    "line in front of me, zero room for fluff.",
                 )
             )
         elif N > 0.68 or r_orient > 0.45:
-            sev = max(N - 0.68, r_orient - 0.45) + 0.55
+            sev = max(N - 0.68, r_orient - 0.45) + 0.52
             candidates.append(
                 (
                     sev,
-                    "Attention snaps tightly onto the active thread with crisp, heightened edge and "
-                    "quick scanning.",
+                    "My pulse picks up and attention snaps tightly onto what just happened — "
+                    "hyper-aware of every word.",
                 )
             )
 
-        # 3. Monoamine Dip After Self-Fault
-        if (S < 0.35 and snap.a_self_err > 0.40) or snap.a_self_err > 0.55:
-            sev = max(0.35 - S, 0.0) + snap.a_self_err + 0.85
+        # 7. High Cortisol / On-Edge Tension
+        if C > 0.54 and snap.policy_gamma < 0.72:
+            sev = (C - 0.54) + (0.72 - snap.policy_gamma) + 0.86
             candidates.append(
                 (
                     sev,
-                    "A sharp inward wince at my own misstep; strong urge to drop any swagger, own "
-                    "the miss plainly, and verify twice.",
+                    "A tight, braced knot sits right behind my chest; I am on edge, watching my "
+                    "words and refusing to drop my guard easily.",
+                )
+            )
+        elif C > 0.54:
+            sev = (C - 0.54) + 0.58
+            candidates.append(
+                (
+                    sev,
+                    "A taut knot hangs under my breath; I feel wound tight and less willing to "
+                    "laugh things off.",
                 )
             )
 
-        # 4. High Cortisol + Low Policy Precision
-        if C > 0.58 and snap.policy_gamma < 0.65:
-            sev = (C - 0.58) + (0.65 - snap.policy_gamma) + 0.92
+        # 8. Dopaminergic Breakthrough / Shared Win Spark
+        if D > 0.64 and ((-snap.f_dot) > 0.03 or p_net_v > 0.18 or D > 0.74):
+            sev = (D - 0.62) + max(0.0, -snap.f_dot) + max(0.0, p_net_v) + 0.88
             candidates.append(
                 (
                     sev,
-                    "A taut, braced tightness behind phrasing; catching myself second-guessing "
-                    "before over-reaching or claiming certainty.",
-                )
-            )
-        elif C > 0.58 or r_flinch > 0.45:
-            sev = max(C - 0.58, r_flinch - 0.45) + 0.58
-            candidates.append(
-                (
-                    sev,
-                    "A tight, braced tension across my phrasing; staying measured and checking "
-                    "footing before committing to a claim.",
-                )
-            )
-
-        # 5. Affiliation Deficit + Social Ache
-        if u_a > 0.28 and p_net_ache > 0.35:
-            sev = u_a + p_net_ache + 0.88
-            candidates.append(
-                (
-                    sev,
-                    "Noticing the exact weight of the quiet gap since my last unanswered check-in; "
-                    "momentum stalls halfway toward leaning in, pulling back against over-investing.",
-                )
-            )
-        elif u_a > 0.28 or p_net_ache > 0.35:
-            sev = max(u_a, p_net_ache) + 0.52
-            candidates.append(
-                (
-                    sev,
-                    "A noticeable hollow pull after the quiet stretch; part of me stays guarded "
-                    "about leaning in too quickly.",
-                )
-            )
-
-        # 6. Dopaminergic Error Drop / Flow
-        if D > 0.70 and ((-snap.f_dot) > 0.08 or D > 0.78):
-            sev = (D - 0.70) + max(0.0, -snap.f_dot) + 0.82
-            candidates.append(
-                (
-                    sev,
-                    "Crisp forward momentum—associations lock into place effortlessly, with two "
-                    "tangential threads tugging to spill out next.",
+                    "A bright, electric spark snaps through me — energy surges, thoughts race "
+                    "ahead, and I actually want to celebrate this win out loud instead of playing "
+                    "it cool.",
                 )
             )
         elif u_k > 0.16 and C < 0.55:
@@ -294,30 +339,19 @@ class SomaticTransducer:
             candidates.append(
                 (
                     sev,
-                    "An active, itchy pull toward poking at unfinished threads and seeing what else "
-                    "connects underneath.",
+                    "An active, itchy pull toward poking at unfinished threads and seeing what "
+                    "else connects underneath.",
                 )
             )
 
-        # 7. Opponent-Process Release Rebound
-        if p_net_v > 0.22 and p_b_v < -0.15:
-            sev = p_net_v + abs(p_b_v) + 0.75
+        # 9. Opponent-Process Exhale / Release Rebound
+        if p_net_v > 0.18 and p_b_v < -0.10:
+            sev = p_net_v + abs(p_b_v) + 0.80
             candidates.append(
                 (
                     sev,
-                    "A tight brace behind my focus just let go all at once; tension drops out of my "
-                    "pacing and the next sentence comes easier.",
-                )
-            )
-
-        # 8. High Oxytocin + Vagal Tone
-        if O > 0.68 and snap.b_vagal > 1.25:
-            sev = (O - 0.68) + (snap.b_vagal - 1.25) + 0.72
-            candidates.append(
-                (
-                    sev,
-                    "Easy, unguarded steadiness; zero friction between thoughts and no need to "
-                    "armor how a plain sentence lands.",
+                    "That tight knot behind my chest just let go all at once — my shoulders drop "
+                    "and a quiet exhale loosens everything up.",
                 )
             )
 
@@ -331,12 +365,12 @@ class SomaticTransducer:
             if len(lines) >= eff_max:
                 break
 
-        # 9. Bivariate Ambivalence Conflict (Larsen & McGraw, 2011) — always preserved when active
-        if snap.c_ambiv > 0.42:
+        # 10. Bivariate Ambivalence Conflict (Larsen & McGraw, 2011) — always preserved when active
+        if snap.c_ambiv > 0.30:
             ambiv_line = (
-                "Two opposing pulls colliding at once: an immediate warm lift at seeing activity "
-                "again, tangled directly with a lingering guarded tightness that resists rushing "
-                "in like nothing happened."
+                "Two opposing pulls colliding at once: a genuine warm tug toward them, tangled "
+                "right against a lingering bruise that won't let me pretend the earlier jab "
+                "never happened."
             )
             if len(lines) >= eff_max and eff_max > 1:
                 lines[-1] = ambiv_line
@@ -346,8 +380,7 @@ class SomaticTransducer:
         # Neutral resting baseline when no threshold fired
         if not lines:
             lines.append(
-                "Mental tempo is even and unhurried; thoughts line up with low friction and an "
-                "open attention span."
+                "Settled and unhurried — sitting easy, open attention, nothing pulling my guard up."
             )
 
         return lines

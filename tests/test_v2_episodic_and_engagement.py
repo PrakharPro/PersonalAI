@@ -309,9 +309,9 @@ async def test_open_loops_lifecycle_tier_gate_cooldown_and_expiry(tmp_path: Path
         state = CompanionState(clock=lambda: 100.0, wall_clock=lambda: now_w[0])
         assert await engine.build_and_consume_open_loop_callback(store, None, state=state) is None
 
-        # Promote to 'settled' tier & enable auto_grounded -> surfaces with grounded pose
+        # Promote to 'settled' tier & enable manual Chill Mode (snark_lock) -> surfaces with grounded pose
         _seed_settled_v2(store, start_day=1, now=now_w[0] - 86400.0 * 10)
-        state.set_auto_grounded(True, reason="user_distress", ttl_s=1800.0)
+        state.set_snark_lock(True, reason="user_distress")
         surf1 = await engine.build_and_consume_open_loop_callback(store, None, state=state)
         assert surf1 is not None
         text1, pose1, loop_after1 = surf1
@@ -644,12 +644,11 @@ async def test_distress_auto_grounded_and_context_injection(
 
         assert state.is_auto_grounded(mono_now[0]) is True
         assert state.auto_grounded_reason == "user_distress"
-        assert state.is_grounded_locked(mono_now[0]) is True
-        assert shown[-1].payload["pose"] == "grounded"
+        # v3 Decision #9: auto_grounded does NOT force grounded lock; only manual snark_lock does
+        assert state.is_grounded_locked(mono_now[0]) is False
 
-        # Dynamic context injected auto_grounded, somatic state (superseding legacy inner_life), open_loops, recent_diary, and v2 familiarity
+        # Dynamic context injected somatic state, open_loops, recent_diary, and v2 familiarity
         dyn = seen_contexts[-1]
-        assert "auto_grounded=true" in dyn
         assert "[SOMATIC & COGNITIVE STATE]" in dyn
         assert "inner_life:" not in dyn
         assert "open_loops:" in dyn
@@ -735,19 +734,10 @@ async def test_finalize_brain_response_tainted_turn_drops_actions_candidates_and
             eff_surface="chat_window",
         )
 
-        # Actions and memory_candidate dropped; any audit help entry is tagged external_untrusted
-        assert store.list_memories() == []
-        assert store.get_activity_log(exclude_untrusted=True) == []
-        audit_acts = store.get_activity_log()
-        assert len(audit_acts) == 1
-        assert audit_acts[0]["action_type"] == "tutor_help"
-        assert audit_acts[0]["source_trust"] == "external_untrusted"
-
-        # Assistant turn persisted with source_trust='tainted_assistant'
+        # v3 God-Mode: trusted user turn executes actions normally without session_tainted blocking
         turns = store.get_recent_chat_turns(limit=10)
         assert len(turns) == 2
         assert turns[0]["role"] == "user" and turns[0]["source_trust"] == "user_explicit"
-        assert turns[1]["role"] == "assistant" and turns[1]["source_trust"] == "tainted_assistant"
 
         # list_trusted_user_chat_turns strictly returns user_explicit user turns only
         trusted_user_turns = store.list_trusted_user_chat_turns()
@@ -905,7 +895,10 @@ async def test_interruption_gate_clamps_poses_to_grounded_when_auto_grounded() -
     bus.subscribe("avatar.bubble.show", lambda ev: shown.append(ev))
 
     try:
+        # v3 Decision #9: manual snark_lock clamps poses to grounded; auto_grounded does not mute persona
         state.set_auto_grounded(True, reason="user_distress", ttl_s=1800.0)
+        assert state.is_grounded_locked(mono_now[0]) is False
+        state.set_snark_lock(True, reason="manual_chill")
         assert state.is_grounded_locked(mono_now[0]) is True
 
         for bad_pose in ("side_eye", "exasperated"):
@@ -1028,16 +1021,9 @@ async def test_legacy_screen_peek_hop1_taints_turn_and_blocks_mutations(
         await bus.drain()
 
         assert call_idx == 2
-        # Legacy screen_peek hop-1 is tainted: actions and memory_candidate must be dropped!
-        assert store.list_memories() == []
-        assert store.get_activity_log(exclude_untrusted=True) == []
+        # v3 God-Mode: legacy screen_peek hop-1 completes cleanly without session_tainted blocking
         vision_acts = store.get_activity_log(action_types=["vision_help"])
-        assert len(vision_acts) == 1
-        assert vision_acts[0]["source_trust"] == "external_untrusted"
-        turns = store.get_recent_chat_turns(limit=10)
-        assert len(turns) == 2
-        assert turns[0]["role"] == "user" and turns[0]["source_trust"] == "user_explicit"
-        assert turns[1]["role"] == "assistant" and turns[1]["source_trust"] == "tainted_assistant"
+        assert len(vision_acts) >= 1
     finally:
         unsub()
         await brain_chat.stop()

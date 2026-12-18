@@ -4,6 +4,7 @@ import json
 import math
 import time
 from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 PROTOCOL_VERSION: int = 2
@@ -53,16 +54,48 @@ VALID_APPROVAL_OUTCOMES: tuple[str, ...] = (
 )
 VALID_PROJECT_PROGRESS_STATUSES: tuple[str, ...] = ("running", "finished")
 
+DEFAULT_PERSONALITY: str = "normal"
+DEFAULT_OUTFIT: str = "casual"
+
+VALID_PERSONALITIES: tuple[str, ...] = (
+    "normal",
+    "sweet",
+    "boring",
+    "energetic",
+    "angry",
+    "scary",
+    "yandere",
+    "dangerous",
+    "pervert",
+)
+
+PERSONALITY_LABELS: dict[str, str] = {
+    "normal": "Normal",
+    "sweet": "Sweet",
+    "boring": "Boring",
+    "energetic": "Energetic",
+    "angry": "Angry",
+    "scary": "Scary",
+    "yandere": "Yandere",
+    "dangerous": "Dangerous",
+    "pervert": "Pervert",
+}
+
+VALID_TOUCH_ZONES: tuple[str, ...] = ("head", "shoulder", "sides", "body")
+VALID_TOUCH_GESTURES: tuple[str, ...] = ("pat", "tap", "tickle", "poke", "bonk")
+
 OVERLAY_WINDOW_TITLE = "DesktopFriendOverlay"
 QUICK_REPLY_WINDOW_TITLE = "DesktopFriendQuickReply"
 CHAT_WINDOW_TITLE = "Desktop Friend — Chat"
 MEMORY_VIEWER_WINDOW_TITLE = "Desktop Friend — Memory Viewer"
+SETTINGS_STUDIO_WINDOW_TITLE = "Desktop Friend — Settings Studio"
 COMPANION_WINDOW_TITLES: frozenset[str] = frozenset(
     {
         OVERLAY_WINDOW_TITLE,
         QUICK_REPLY_WINDOW_TITLE,
         CHAT_WINDOW_TITLE,
         MEMORY_VIEWER_WINDOW_TITLE,
+        SETTINGS_STUDIO_WINDOW_TITLE,
     }
 )
 
@@ -85,6 +118,30 @@ def is_valid_spatial_mode(mode: str) -> bool:
 def is_valid_activity_kind(kind: str) -> bool:
     """Return True if kind is one of the supported v2 chat activity status kinds."""
     return kind in VALID_ACTIVITY_KINDS
+
+
+def is_valid_personality(personality: str) -> bool:
+    """Return True if personality is one of the supported persona IDs."""
+    return str(personality or "").strip().lower() in VALID_PERSONALITIES
+
+
+def sanitize_outfit_id(outfit: str, *, default: str = DEFAULT_OUTFIT) -> str:
+    """Normalize an outfit folder slug to lowercase [a-z0-9_-]{1,40}, falling back to default."""
+    raw = str(outfit or "").strip().lower()
+    cleaned = "".join(ch for ch in raw if ch.isalnum() or ch in ("_", "-"))[:40].strip("_-")
+    if not cleaned:
+        return default
+    return cleaned
+
+
+def is_valid_touch_zone(zone: str) -> bool:
+    """Return True if zone is one of the supported body interaction zones."""
+    return str(zone or "").strip().lower() in VALID_TOUCH_ZONES
+
+
+def is_valid_touch_gesture(gesture: str) -> bool:
+    """Return True if gesture is one of the supported body touch gestures."""
+    return str(gesture or "").strip().lower() in VALID_TOUCH_GESTURES
 
 
 def normalize_props(props: Iterable[str]) -> list[str]:
@@ -132,6 +189,10 @@ def msg_sync(
     ambient_env: Mapping[str, Any] | None = None,
     familiarity: Mapping[str, Any] | None = None,
     activity_status: Mapping[str, Any] | None = None,
+    personality: str | None = None,
+    outfit: str | None = None,
+    available_outfits: Sequence[Mapping[str, Any]] | None = None,
+    persona_settings: Mapping[str, Any] | None = None,
     ts: float | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
@@ -165,6 +226,15 @@ def msg_sync(
         payload["familiarity"] = dict(familiarity)
     if activity_status is not None:
         payload["activity_status"] = dict(activity_status)
+    if personality is not None:
+        p_norm = str(personality).strip().lower()
+        payload["personality"] = p_norm if is_valid_personality(p_norm) else DEFAULT_PERSONALITY
+    if outfit is not None:
+        payload["outfit"] = sanitize_outfit_id(outfit)
+    if available_outfits is not None:
+        payload["available_outfits"] = [dict(item) for item in available_outfits if isinstance(item, Mapping)]
+    if persona_settings is not None:
+        payload["persona_settings"] = dict(persona_settings)
     return payload
 
 
@@ -398,15 +468,29 @@ def msg_chat_send(
     text: str,
     include_vision: bool = False,
     mode: str = "auto",
+    attachments: Sequence[Mapping[str, Any] | str] | None = None,
     ts: float | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "type": "chat_send",
         "text": str(text),
         "include_vision": bool(include_vision),
         "mode": str(mode),
         "ts": time.time() if ts is None else ts,
     }
+    if attachments:
+        norm_att: list[dict[str, Any]] = []
+        for a in attachments:
+            if isinstance(a, Mapping):
+                norm_att.append(dict(a))
+            elif isinstance(a, str) and a.strip():
+                p = a.strip()
+                ext = Path(p).suffix.lower()
+                kind = "image" if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif") else "file"
+                norm_att.append({"path": p, "name": Path(p).name or p, "kind": kind})
+        if norm_att:
+            payload["attachments"] = norm_att
+    return payload
 
 
 def msg_chat_history_request(
@@ -793,3 +877,155 @@ def msg_perf_stats(
     if request_id is not None:
         payload["request_id"] = str(request_id)
     return payload
+
+
+def msg_set_personality(
+    personality: str,
+    *,
+    reason: str = "user",
+    ts: float | None = None,
+) -> dict[str, Any]:
+    p_norm = str(personality or "").strip().lower()
+    if not is_valid_personality(p_norm):
+        raise ValueError(f"Invalid personality: {personality!r}. Expected one of {VALID_PERSONALITIES}")
+    return {
+        "type": "set_personality",
+        "personality": p_norm,
+        "reason": str(reason),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_request_personality(
+    personality: str,
+    *,
+    reason: str = "user",
+    ts: float | None = None,
+) -> dict[str, Any]:
+    p_norm = str(personality or "").strip().lower()
+    if not is_valid_personality(p_norm):
+        raise ValueError(f"Invalid personality: {personality!r}. Expected one of {VALID_PERSONALITIES}")
+    return {
+        "type": "request_personality",
+        "personality": p_norm,
+        "reason": str(reason),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_set_outfit(
+    outfit: str,
+    *,
+    available_outfits: Sequence[Mapping[str, Any]] | None = None,
+    reason: str = "user",
+    ts: float | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "type": "set_outfit",
+        "outfit": sanitize_outfit_id(outfit),
+        "reason": str(reason),
+        "ts": time.time() if ts is None else ts,
+    }
+    if available_outfits is not None:
+        payload["available_outfits"] = [dict(item) for item in available_outfits if isinstance(item, Mapping)]
+    return payload
+
+
+def msg_request_outfit(
+    outfit: str,
+    *,
+    reason: str = "user",
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "request_outfit",
+        "outfit": sanitize_outfit_id(outfit),
+        "reason": str(reason),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_avatar_touched(
+    *,
+    zone: str,
+    gesture: str,
+    intensity: int = 1,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    zone_norm = str(zone or "").strip().lower()
+    gesture_norm = str(gesture or "").strip().lower()
+    if not is_valid_touch_zone(zone_norm):
+        raise ValueError(f"Invalid touch zone: {zone!r}. Expected one of {VALID_TOUCH_ZONES}")
+    if not is_valid_touch_gesture(gesture_norm):
+        raise ValueError(f"Invalid touch gesture: {gesture!r}. Expected one of {VALID_TOUCH_GESTURES}")
+    return {
+        "type": "avatar_touched",
+        "zone": zone_norm,
+        "gesture": gesture_norm,
+        "intensity": max(1, int(intensity)),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_set_persona_settings(
+    settings: Mapping[str, Any],
+    *,
+    reason: str = "user",
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "set_persona_settings",
+        "settings": dict(settings),
+        "reason": str(reason),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_request_persona_settings(
+    patch: Mapping[str, Any],
+    *,
+    reason: str = "user",
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "request_persona_settings",
+        "patch": dict(patch),
+        "reason": str(reason),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_tool_trace(
+    *,
+    trace_id: str,
+    tool_name: str,
+    status: str,
+    args_preview: str = "",
+    summary: str = "",
+    output_preview: str = "",
+    duration_ms: int = 0,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "tool_trace",
+        "trace_id": str(trace_id),
+        "tool_name": str(tool_name),
+        "status": str(status),
+        "args_preview": str(args_preview),
+        "summary": str(summary),
+        "output_preview": str(output_preview),
+        "duration_ms": max(0, int(duration_ms)),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_set_gui_ghost(
+    ghosted: bool,
+    *,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "set_gui_ghost",
+        "ghosted": bool(ghosted),
+        "ts": time.time() if ts is None else ts,
+    }

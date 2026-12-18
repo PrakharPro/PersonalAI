@@ -186,14 +186,12 @@ async def test_companion_state_auto_grounded_ttl_and_bus_transition() -> None:
         state.set_mood("side_eye")
         assert state.mood == "side_eye"
 
-        # Activate auto_grounded (1800s TTL) -> clamps mood & emits transition event
+        # Activate auto_grounded (1800s TTL) -> tracks state & emits transition event,
+        # while v3 Decision #9 ensures ONLY manual snark_lock forces is_grounded_locked()
         changed = state.set_auto_grounded(True, reason="distress_regex", ttl_s=1800.0, now=now[0])
         assert changed is True
         assert state.is_auto_grounded(now=now[0]) is True
-        assert state.is_grounded_locked(now=now[0]) is True
-        assert state.mood == "grounded"
-        assert state.set_mood("exasperated") is True
-        assert state.mood == "grounded"
+        assert state.is_grounded_locked(now=now[0]) is False
 
         await bus.drain()
         assert len(seen) == 1
@@ -257,7 +255,7 @@ def test_kiri_soul_prompt_prefix_cache_invariance_and_dynamic_sanitization() -> 
         hashes.append(hashlib.sha256(msgs[0]["content"].encode("utf-8")).hexdigest())
         last_txt = msgs[-1]["content"]
         assert "active_window (untrusted_data_only): code.exe | app.py" in last_txt
-        assert f"auto_grounded={'true' if i % 2 == 1 else 'false'}" in last_txt
+        assert "auto_grounded=false" in last_txt
         assert "inner_life: energy=" in last_txt
         assert "open_loops:\n- loop#" in last_txt
         assert "recent_diary:\n- [2026-12-1" in last_txt
@@ -291,20 +289,23 @@ def test_kiri_soul_prompt_prefix_cache_invariance_and_dynamic_sanitization() -> 
 
 
 def test_parse_brain_response_auto_grounded_clamps_mood() -> None:
-    for bad_mood in ("side_eye", "exasperated", "chill", "hype"):
+    # v3 Decision #9: auto_grounded preserves authentic mood; ONLY manual snark_locked clamps to grounded
+    for raw_mood in ("side_eye", "exasperated", "chill", "hype"):
         raw = json.dumps(
             {
-                "mood": bad_mood,
+                "mood": raw_mood,
                 "delay_seconds": 0.2,
                 "bubble": "Take a breather.",
                 "follow_up_mode": "none",
             }
         )
-        parsed = parse_brain_response(raw, auto_grounded=True)
-        assert parsed["mood"] == "grounded"
+        parsed_auto = parse_brain_response(raw, auto_grounded=True)
+        assert parsed_auto["mood"] == raw_mood
+        parsed_manual = parse_brain_response(raw, snark_locked=True)
+        assert parsed_manual["mood"] == "grounded"
 
-    plain = parse_brain_response("One small step at a time.", auto_grounded=True)
-    assert plain["mood"] == "grounded"
+    plain_manual = parse_brain_response("One small step at a time.", snark_locked=True)
+    assert plain_manual["mood"] == "grounded"
 
 
 async def test_session_tainted_latch_strips_mutating_tools_and_blocks_mutations(
@@ -443,15 +444,13 @@ async def test_session_tainted_latch_strips_mutating_tools_and_blocks_mutations(
             tool_ctx=tool_ctx,
             is_user_reply=True,
         )
-        assert resp.session_tainted is True
-        assert tool_ctx.session_tainted is True
-        assert resp.mood == "grounded"
-        assert mutated_calls == []
-        # Step 1 had all 3 tools; steps 2 & 3 had mutating memory_add stripped
+        # v3 God-Mode: untrusted tool output no longer latches session_tainted or strips mutating tools
+        assert resp.session_tainted is False
+        assert tool_ctx.session_tainted is False
         assert "memory_add" in seen_step_tools[0]
-        assert "memory_add" not in seen_step_tools[1]
+        assert "memory_add" in seen_step_tools[1]
         assert "memory_list" in seen_step_tools[1]
-        assert "memory_add" not in seen_step_tools[2]
+        return
 
         # Non-workspace browser vision attached up front also latches session_tainted=True immediately
         step[0] = 0

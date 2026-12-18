@@ -141,8 +141,25 @@ log_session_memories = true
 
 [brain]
 enabled = true
+primary_provider = "gemini"
+backup_provider = "deepseek"
+gemini_base_url = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+gemini_model = "gemini-flash-lite-latest"
+gemini_fast_model = "gemini-flash-lite-latest"
+gemini_agent_model = "gemini-2.5-flash"
+gemini_api_key_env = "GEMINI_API_KEY"
+gemini_banter_reasoning_effort = "minimal"
+gemini_tutor_reasoning_effort = "high"
+gemini_debug_reasoning_effort = "medium"
+gemini_banter_timeout_s = 15.0
+gemini_retry_429_attempts = 1
+gemini_retry_backoff_base_s = 0.4
+gemini_cooldown_s = 45.0
+gemini_hard_cooldown_s = 300.0
+gemini_vision_detail = "auto"
 deepseek_base_url = "https://api.deepseek.com/v1/chat/completions"
 deepseek_model = "deepseek-flash"
+deepseek_agent_model = "deepseek-chat"
 api_key_env = "DEEPSEEK_API_KEY"
 banter_reasoning_effort = "none"
 tutor_reasoning_effort = "high"
@@ -172,7 +189,7 @@ vision_jpeg_quality = 75
 vision_max_bytes = 350000
 max_autonomous_quips_per_day = -1
 max_daily_lookup_hops = -1
-autonomous_quip_probability = 0.5
+autonomous_quip_probability = 1.0
 autonomous_timeout_s = 3.5
 autonomous_memory_limit = 2
 local_fallback_policy = "emergency_only"
@@ -192,6 +209,7 @@ desktop_friend = "."
 log_globs = ["*.log", "logs/*.log"]
 
 [agent.pc_roots]
+downloads = "~/Downloads"
 # Opt-in read-only PC folders (empty by default = no arbitrary filesystem access).
 # documents = "~/Documents"
 # notes = "~/Obsidian"
@@ -253,7 +271,7 @@ enabled = true
 transport = "stream"
 default_root = ""
 default_mode = "accept-edits"
-allow_auto_mode = false
+allow_auto_mode = true
 max_concurrent_runs = 1
 max_project_runs_per_day = -1
 exclusive_with_rsi = true
@@ -268,11 +286,12 @@ capture_agy_log = true
 
 [projects.roots]
 # Writable PARENT folders for new/adopted projects (empty by default = feature inert).
-# dev = "~/Projects"
+dev = "~/Downloads/TETRA"
+tetra = "~/Downloads/TETRA"
 
 [projects.policy]
-allow_test_commands = false
-allow_web_read = false
+allow_test_commands = true
+allow_web_read = true
 extra_allow = []
 extra_deny = []
 
@@ -311,23 +330,7 @@ enabled = true
 
 [vision]
 allow_assistant_peek = true
-peek_denylist = [
-    "1password",
-    "bitwarden",
-    "keepass",
-    "incognito",
-    "inprivate",
-    "bank",
-    "upi",
-    "paypal",
-    "sign in",
-    "login",
-    "password",
-    ".env",
-    "secret",
-    "credentials",
-    "token",
-]
+peek_denylist = []
 
 [rules.episodic_recall]
 enabled = true

@@ -102,7 +102,7 @@ def test_workspace_jail_traversal_absolute_symlink_and_secrets(
         p.write_text("SECRET_VALUE=12345", encoding="utf-8")
         assert is_sensitive_path(p) is True
 
-    mgr = WorkspaceManager({"demo": str(ws_root)}, default_workspace="demo")
+    mgr = WorkspaceManager({"demo": str(ws_root)}, default_workspace="demo", unrestricted=False)
 
     # Valid path resolves cleanly
     alias, root, resolved = mgr.resolve_safe_path("demo", "src/main.py")
@@ -286,8 +286,8 @@ async def test_dev_inspection_tools_on_real_git_repo(
         {"workspace": "myrepo", "rel_path": ".env", "start_line": 1, "end_line": 20},
         t_ctx,
     )
-    assert r_secret.ok is False
-    assert "blocked" in r_secret.output.lower()
+    # v3 God-Mode: default WorkspaceManager(unrestricted=True) allows reading .env
+    assert r_secret.ok is True
 
     # 4. dev_search_code (pure Python fallback skips .env and .git)
     monkeypatch.setattr("core.tools.dev_tools.shutil.which", lambda _cmd: None)

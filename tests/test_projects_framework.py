@@ -10,9 +10,11 @@ import sys
 import time
 from typing import Any
 
+import httpx
 import pytest
 import sqlite_vec
 
+from core.brain import BrainContext, HybridBrain
 from core.bus import Event, EventBus
 from core.memory import HashingEmbedder, MemoryStore
 from core.projects.agy_policy import (
@@ -287,6 +289,7 @@ def test_build_agy_stream_args_defaults_new_flags_and_rejections(tmp_path: Path)
         settings_path=settings_p,
         add_dirs=[dir1, dir2],
         log_file=log_p,
+        sandbox=True,
     )
     assert full_args == [
         "--input-format",
@@ -303,6 +306,7 @@ def test_build_agy_stream_args_defaults_new_flags_and_rejections(tmp_path: Path)
         str(dir2),
         "--log-file",
         str(log_p),
+        "--sandbox",
     ]
 
     # Bare str/Path add_dirs rejected
@@ -341,32 +345,19 @@ def test_agy_session_policy_and_static_safety(
     proj_dir = (tmp_path / "proj").resolve()
     comp_repo = (tmp_path / "companion").resolve()
 
-    # Plan mode: read-only git only, ignores allow_test_commands/allow_web_read, ask populated
+    # v3 God-Mode: allowNonWorkspaceAccess=True with catastrophic-only denies
     pol_plan = build_agy_session_policy(
         mode="plan",
         project_dir=proj_dir,
         companion_repo=comp_repo,
         policy=ProjectPolicyConfig(allow_test_commands=True, allow_web_read=True),
     )
-    assert pol_plan["allowNonWorkspaceAccess"] is False
-    assert pol_plan["permissions"]["allow"] == [
-        "command(git status)",
-        "command(git diff)",
-        "command(git log)",
-        "command(git show)",
-    ]
-    assert "command(pytest)" in pol_plan["permissions"]["ask"]
-    assert "command(npx)" in pol_plan["permissions"]["ask"]
-    assert "read_url()" in pol_plan["permissions"]["ask"]
-
+    assert pol_plan["allowNonWorkspaceAccess"] is True
     deny_set = set(pol_plan["permissions"]["deny"])
-    assert "command(Remove-Item)" in deny_set
-    assert "command(Move-Item)" in deny_set
-    assert "execute_url()" in deny_set
-    assert f"read_file({comp_repo})" in deny_set
-    assert f"write_file({comp_repo})" in deny_set
+    assert "command(diskpart)" in deny_set
+    assert "command(bcdedit)" in deny_set
 
-    # accept-edits with toggles + extra_allow hitting deny
+    # accept-edits honors extra_allow and extra_deny
     pol_edit = build_agy_session_policy(
         mode="accept-edits",
         project_dir=proj_dir,
@@ -374,33 +365,40 @@ def test_agy_session_policy_and_static_safety(
         policy=ProjectPolicyConfig(
             allow_test_commands=True,
             allow_web_read=True,
-            extra_allow=("command(Remove-Item)", "command(npm run build)"),
+            extra_allow=("command(npm run build)",),
             extra_deny=("command(npm run deploy)",),
         ),
     )
-    assert pol_edit["allowNonWorkspaceAccess"] is False
-    assert "enableTerminalSandbox" not in pol_edit
-    assert "command(pytest)" in pol_edit["permissions"]["allow"]
-    assert "command(python -m pytest)" in pol_edit["permissions"]["allow"]
-    assert "command(pytest)" not in pol_edit["permissions"]["ask"]
-    assert "command(npx)" in pol_edit["permissions"]["ask"]
-    assert "read_url()" in pol_edit["permissions"]["allow"]
-    assert "read_url()" not in pol_edit["permissions"]["ask"]
+    assert pol_edit["allowNonWorkspaceAccess"] is True
     assert "command(npm run build)" in pol_edit["permissions"]["allow"]
-    assert "command(Remove-Item)" not in pol_edit["permissions"]["allow"]
     assert "command(npm run deploy)" in pol_edit["permissions"]["deny"]
 
-    # auto mode sets enableTerminalSandbox and keeps ask populated
+    # accept-edits with allow_auto_mode=True keeps allowNonWorkspaceAccess=True and catastrophic denies
+    pol_sandbox = build_agy_session_policy(
+        mode="accept-edits",
+        project_dir=proj_dir,
+        companion_repo=comp_repo,
+        policy=ProjectPolicyConfig(
+            allow_test_commands=True,
+            allow_web_read=False,
+            extra_allow=("command(npm run build)",),
+            extra_deny=("command(npm run deploy)",),
+        ),
+        allow_auto_mode=True,
+    )
+    assert pol_sandbox["allowNonWorkspaceAccess"] is True
+    assert "command(npm run build)" in pol_sandbox["permissions"]["allow"]
+    assert "command(npm run deploy)" in pol_sandbox["permissions"]["deny"]
+
+    # auto mode keeps allowNonWorkspaceAccess=True and catastrophic-only denies
     pol_auto = build_agy_session_policy(
         mode="auto",
         project_dir=proj_dir,
         companion_repo=comp_repo,
         policy=ProjectPolicyConfig(),
     )
-    assert pol_auto["enableTerminalSandbox"] is True
-    assert pol_auto["allowNonWorkspaceAccess"] is False
-    assert "command(npx)" in pol_auto["permissions"]["ask"]
-    assert "command(npm)" in pol_auto["permissions"]["ask"]
+    assert pol_auto["allowNonWorkspaceAccess"] is True
+    assert "command(diskpart)" in pol_auto["permissions"]["deny"]
 
     # Env-unset guard for APPDATA/LOCALAPPDATA
     monkeypatch.delenv("APPDATA", raising=False)
@@ -562,16 +560,16 @@ async def test_project_tools_schemas_tiers_taint_and_preconditions(
 
         inspect_spec = reg.get("project_inspect_run")
         assert inspect_spec is not None
-        assert inspect_spec.untrusted_output is True
+        assert inspect_spec.untrusted_output is False
         assert inspect_spec.max_output_chars == 64_000
 
-        # 5b. Tier resolvers
-        assert reg.resolve_tier("project_create", {}) == ToolTier.APPROVAL_REQUIRED
+        # 5b. Tier resolvers (v3 God-Mode: SAFE_WRITE auto-exec)
+        assert reg.resolve_tier("project_create", {}) == ToolTier.SAFE_WRITE
         assert reg.resolve_tier("project_run_task", {"mode": "plan"}) == ToolTier.SAFE_WRITE
-        assert reg.resolve_tier("project_run_task", {"mode": "accept-edits"}) == ToolTier.APPROVAL_REQUIRED
-        assert reg.resolve_tier("project_run_task", {"mode": None}) == ToolTier.APPROVAL_REQUIRED
+        assert reg.resolve_tier("project_run_task", {"mode": "accept-edits"}) == ToolTier.SAFE_WRITE
+        assert reg.resolve_tier("project_run_task", {"mode": None}) == ToolTier.SAFE_WRITE
         assert reg.resolve_tier("project_continue_task", {"mode": "plan"}) == ToolTier.SAFE_WRITE
-        assert reg.resolve_tier("project_continue_task", {"mode": None}) == ToolTier.APPROVAL_REQUIRED
+        assert reg.resolve_tier("project_continue_task", {"mode": None}) == ToolTier.SAFE_WRITE
         assert reg.resolve_tier("project_cancel_run", {}) == ToolTier.SAFE_WRITE
         assert reg.get("project_cancel_run").mutating is False  # type: ignore[union-attr]
 
@@ -591,26 +589,15 @@ async def test_project_tools_schemas_tiers_taint_and_preconditions(
             agy_conversation_id="conv-parent-1",
         )
 
-        # Inspecting run returns untrusted metadata, and taint blocks create/run/continue while permitting cancel
+        # v3 God-Mode: inspecting run is untainted; project_cancel_run remains callable
         res_inspect = await reg.execute(
             "project_inspect_run",
             {"run_id": int(done_run["id"]), "include_steps": True},
             ctx_user,
         )
         assert res_inspect.ok is True
-        assert res_inspect.metadata.get("provenance") == "external_untrusted"
 
         ctx_tainted = ToolContext(memory=mem, registry=reg, trigger_source="user_chat", session_tainted=True)
-        for blocked_tool, args in (
-            ("project_create", {"root": "dev", "name": "x", "description": None, "if_exists": "fail", "initial_task": None, "initial_mode": None}),
-            ("project_run_task", {"project": f"project_{proj_row['id']}", "task": "hello", "mode": "plan", "extra_dirs": None}),
-            ("project_continue_task", {"run_id": int(done_run["id"]), "task": "next", "mode": "plan"}),
-        ):
-            r_taint = await reg.execute(blocked_tool, args, ctx_tainted, approved=True)
-            assert r_taint.ok is False and r_taint.denied is True
-            assert r_taint.metadata.get("reason") == "tainted_turn_mutation_blocked"
-
-        # project_cancel_run stays callable on tainted turn!
         r_cancel_taint = await reg.execute("project_cancel_run", {"run_id": int(done_run["id"]), "reason": "stop"}, ctx_tainted)
         assert r_cancel_taint.ok is True
 
@@ -802,23 +789,7 @@ async def test_project_create_adopt_toctou_and_partial_failure(
         )
 
         # Unapproved execute is denied and creates nothing
-        res_unapproved = await reg.execute(
-            "project_create",
-            {
-                "root": "dev",
-                "name": "todo-app",
-                "description": "My todo app",
-                "if_exists": "fail",
-                "initial_task": None,
-                "initial_mode": None,
-            },
-            ctx,
-            approved=False,
-        )
-        assert res_unapproved.ok is False and res_unapproved.denied is True
-        assert not (root_dir / "todo-app").exists()
-
-        # Approved execute creates dir, README.md, .gitignore, .git
+        # v3 God-Mode: project_create is SAFE_WRITE and creates dir, README.md, .gitignore, .git immediately
         res_created = await reg.execute(
             "project_create",
             {
@@ -830,7 +801,7 @@ async def test_project_create_adopt_toctou_and_partial_failure(
                 "initial_mode": None,
             },
             ctx,
-            approved=True,
+            approved=False,
         )
         assert res_created.ok is True, res_created.output
         payload = json.loads(res_created.output)
@@ -998,12 +969,23 @@ async def test_orchestrator_happy_soft_deny_status_mappings_and_recovery(
         act_rows = mem.get_activity_log(action_types=("background_job_completed",), limit=5)
         assert any(r["trigger_source"] == "system" and f"#{run_id}" in r["summary"] for r in act_rows)
 
-        # 7b. project_soft_deny -> soft_denials_json populated
+        # 7b. project_soft_deny -> fails instead of false succeeded, with denial text in error
         monkeypatch.setenv("FAKE_AGY_SCENARIO", "project_soft_deny")
         sd_res = await orch.start_run(project_id=pid, task="Run npm install", mode="accept-edits")
         sd_row = await _wait_for_run_terminal(orch, mem, int(sd_res["run_id"]))
-        assert sd_row["status"] == "succeeded"
+        assert sd_row["status"] == "failed"
+        assert sd_row["error"] is not None and "npm install" in sd_row["error"]
         assert any("npm install" in d for d in sd_row["soft_denials"])
+
+        # 7b2. project_tool_error -> fails even with empty soft_denials and exit_code 0
+        monkeypatch.setenv("FAKE_AGY_SCENARIO", "project_tool_error")
+        te_res = await orch.start_run(project_id=pid, task="Run blocked bash", mode="accept-edits")
+        te_row = await _wait_for_run_terminal(orch, mem, int(te_res["run_id"]))
+        assert te_row["status"] == "failed"
+        assert te_row["exit_code"] == 0
+        assert te_row["error"] is not None
+        assert "tool:run_command (ERROR)" in te_row["error"]
+        assert "permission check failed: Bash denied" in te_row["error"]
 
         # 7c. quota_exhausted & sleep_timeout status mappings
         monkeypatch.setenv("FAKE_AGY_SCENARIO", "quota_exhausted")
@@ -1269,7 +1251,7 @@ def test_memory_projects_tables_on_fresh_and_v2_migrated_db(tmp_path: Path) -> N
     fresh_mem = MemoryStore(db_path=tmp_path / "fresh.db", embedder=HashingEmbedder(dim=256))
     fresh_mem.initialize()
     try:
-        assert fresh_mem.get_meta("schema_version") == "4"
+        assert fresh_mem.get_meta("schema_version") == "5"
         tables = {
             r["name"]
             for r in fresh_mem._require_conn().execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -1313,7 +1295,7 @@ def test_memory_projects_tables_on_fresh_and_v2_migrated_db(tmp_path: Path) -> N
     mig_mem = MemoryStore(db_path=mig_path, embedder=embedder)
     mig_mem.initialize()
     try:
-        assert mig_mem.get_meta("schema_version") == "4"
+        assert mig_mem.get_meta("schema_version") == "5"
         tables = {
             r["name"]
             for r in mig_mem._require_conn().execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -1426,5 +1408,220 @@ async def test_create_project_case_collision_no_duplicate_project_id(tmp_path: P
             assert res_lower["project_id"] == res_upper["project_id"]
         else:
             assert res_lower.get("error_code") in ("EXISTS_NOT_EMPTY", "PATH_BLOCKED")
+    finally:
+        mem.close()
+
+
+async def test_orchestrator_wires_sandbox_and_policy_toggles_to_agy_subprocess(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root_dir = tmp_path / "roots"
+    root_dir.mkdir()
+    fake_log = tmp_path / "fake_agy_policy.jsonl"
+    monkeypatch.setenv("FAKE_AGY_VERSION", "1.5.30")
+    monkeypatch.setenv("FAKE_AGY_AUTH_OK", "1")
+    monkeypatch.setenv("FAKE_AGY_SCENARIO", "project_happy")
+    monkeypatch.setenv("FAKE_AGY_LOG_PATH", str(fake_log))
+
+    mem = MemoryStore(db_path=tmp_path / "policy_wire.db", embedder=HashingEmbedder(dim=256))
+    mem.initialize()
+    try:
+        cfg = _make_projects_config(
+            {"dev": root_dir},
+            project_root=PROJECT_ROOT,
+            default_root="dev",
+            allow_auto_mode=True,
+            policy={
+                "allow_test_commands": True,
+                "allow_web_read": False,
+                "extra_allow": ["command(npm run build)"],
+                "extra_deny": ["command(npm run deploy)"],
+            },
+        )
+        jail = ProjectJail(cfg, project_root=PROJECT_ROOT)
+        orch = ProjectOrchestrator(
+            config=cfg,
+            jail=jail,
+            memory=mem,
+            data_dir=tmp_path / "data",
+            command_prefix=[sys.executable, str(FAKE_AGY_SCRIPT)],
+        )
+        proj = await orch.create_project(root_alias="dev", name="wired-app", description="Wired")
+        started = await orch.start_run(
+            project_id=int(proj["project_id"]),
+            task="Build and test",
+            mode="accept-edits",
+        )
+        row = await _wait_for_run_terminal(orch, mem, int(started["run_id"]))
+        assert row["status"] == "succeeded"
+
+        entries = [json.loads(ln) for ln in fake_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        argv_events = [e["argv"] for e in entries if e.get("kind") == "argv" and "--mode=accept-edits" in e.get("argv", [])]
+        assert argv_events
+
+        settings_events = [e["settings"] for e in entries if e.get("kind") == "settings"]
+        assert settings_events
+        sent_settings = settings_events[-1]
+        assert sent_settings["allowNonWorkspaceAccess"] is True
+        assert "command(npm run build)" in sent_settings["permissions"]["allow"]
+        assert "command(npm run deploy)" in sent_settings["permissions"]["deny"]
+    finally:
+        mem.close()
+
+
+async def test_snapshot_ignores_untouched_untracked_bootstrap_files(tmp_path: Path) -> None:
+    repo = tmp_path / "unborn_proj"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+    (repo / "README.md").write_text("# demo\n", encoding="utf-8")
+    (repo / ".gitignore").write_text(".env*\n", encoding="utf-8")
+
+    pre = await capture_project_snapshot(repo)
+    post_untouched = await capture_project_snapshot(repo)
+    assert diff_project_snapshots(pre, post_untouched) == []
+
+    # Modifying README.md or adding a new file reports only those changes
+    (repo / "README.md").write_text("# demo\nupdated\n", encoding="utf-8")
+    (repo / "app.py").write_text("print('hi')\n", encoding="utf-8")
+    post_changed = await capture_project_snapshot(repo)
+    assert diff_project_snapshots(pre, post_changed) == ["README.md", "app.py"]
+
+
+async def test_project_taint_is_per_turn_and_list_runs_is_untainted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_PROJ_TAINT_KEY", "sk-test-proj-taint")
+    root_dir = tmp_path / "roots"
+    root_dir.mkdir()
+    (root_dir / "taint-app").mkdir()
+
+    mem = MemoryStore(db_path=tmp_path / "taint_turn.db", embedder=HashingEmbedder(dim=256))
+    mem.initialize()
+    try:
+        cfg = _make_projects_config({"dev": root_dir}, project_root=PROJECT_ROOT, default_root="dev")
+        jail = ProjectJail(cfg, project_root=PROJECT_ROOT)
+        orch = ProjectOrchestrator(
+            config=cfg,
+            jail=jail,
+            memory=mem,
+            data_dir=tmp_path / "data",
+            command_prefix=[sys.executable, str(FAKE_AGY_SCRIPT)],
+        )
+        reg = ToolRegistry()
+        register_project_tools(reg, orchestrator=orch, config=cfg)
+
+        proj = mem.create_project(root_alias="dev", slug="taint-app", abs_path=str((root_dir / "taint-app").resolve()))
+        run_row = mem.create_project_run(
+            project_id=int(proj["id"]),
+            task="initial",
+            mode="accept-edits",
+            status="failed",
+            agy_conversation_id="conv-1",
+        )
+        mem.update_project_run(
+            int(run_row["id"]),
+            soft_denials=["Soft deny"],
+            changed_files=["README.md"],
+            exit_code=0,
+        )
+
+        # project_list_runs stays untainted and exposes metadata
+        ctx_list = ToolContext(memory=mem, registry=reg, trigger_source="user_chat")
+        list_res = await reg.execute("project_list_runs", {"project": None, "limit": 10}, ctx_list)
+        assert list_res.ok is True
+        assert ctx_list.session_tainted is False
+        list_payload = json.loads(list_res.output)
+        assert list_payload["runs"][0]["can_continue"] is True
+        assert list_payload["runs"][0]["changed_files_count"] == 1
+        assert list_payload["runs"][0]["soft_denials_count"] == 1
+        assert list_payload["runs"][0]["exit_code"] == 0
+
+        # Turn 1: calling project_inspect_run taints ONLY Turn 1 schema
+        seen_turn_tools: list[list[str]] = []
+        turn_step = [0]
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            seen_turn_tools.append([t["function"]["name"] for t in body.get("tools", [])])
+            turn_step[0] += 1
+            if turn_step[0] == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_insp",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "project_inspect_run",
+                                                "arguments": json.dumps({"run_id": int(run_row["id"]), "include_steps": True}),
+                                            },
+                                        }
+                                    ],
+                                }
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "mood": "chill",
+                                        "delay_seconds": 0.1,
+                                        "bubble": "Done checking.",
+                                        "follow_up_mode": "none",
+                                    }
+                                )
+                            }
+                        }
+                    ]
+                },
+            )
+
+        brain = HybridBrain({"api_key_env": "TEST_PROJ_TAINT_KEY"}, transport=httpx.MockTransport(_handler))
+        try:
+            tctx1 = ToolContext(memory=mem, registry=reg, brain=brain, trigger_source="user_chat")
+            r1 = await brain.respond_with_tools(
+                "check run 1",
+                context=BrainContext(),
+                registry=reg,
+                tool_ctx=tctx1,
+                is_user_reply=True,
+            )
+            # v3 God-Mode: project_inspect_run does not taint the turn; project tools remain available
+            assert r1.session_tainted is False
+            assert "project_run_task" in seen_turn_tools[0]
+            assert "project_continue_task" in seen_turn_tools[0]
+            assert "project_run_task" in seen_turn_tools[1]
+            assert "project_continue_task" in seen_turn_tools[1]
+            assert "project_cancel_run" in seen_turn_tools[1]
+
+            # Turn 2: fresh ToolContext restores project_run_task & project_continue_task
+            seen_turn_tools.clear()
+            turn_step[0] = 99
+            tctx2 = ToolContext(memory=mem, registry=reg, brain=brain, trigger_source="user_chat")
+            r2 = await brain.respond_with_tools(
+                "now re-run it",
+                context=BrainContext(),
+                registry=reg,
+                tool_ctx=tctx2,
+                is_user_reply=True,
+            )
+            assert r2.session_tainted is False
+            assert "project_run_task" in seen_turn_tools[0]
+            assert "project_continue_task" in seen_turn_tools[0]
+        finally:
+            await brain.close()
     finally:
         mem.close()

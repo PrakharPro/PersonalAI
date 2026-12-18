@@ -36,6 +36,7 @@ _CONFIG_AUTH_ERROR_KINDS: frozenset[str] = frozenset(
     {"missing_api_key", "auth_error", "billing_error"}
 )
 _NON_RETRYABLE_ERROR_KINDS: frozenset[str] = frozenset({"bad_request"})
+_ALLOWED_CLOUD_PROVIDERS: frozenset[str] = frozenset({"gemini", "deepseek"})
 
 
 def _clean_text(text: Any, *, max_len: int = 200) -> str:
@@ -281,6 +282,16 @@ def _build_job_prompt(job: Mapping[str, Any]) -> str:
             "user interest or open thread and formulate one thoughtful, concise observation or morning question "
             "in plain Markdown. End with a line `Interest Score: X/10` (1..10) rating how genuinely worthwhile "
             "this discovery is to bring up later. Do NOT wrap your response in JSON."
+        )
+    if jtype == "agent_task":
+        task_prompt = str(payload.get("prompt") or payload.get("task") or "").strip()
+        title = str(payload.get("title") or payload.get("name") or f"Background Task #{job.get('id')}").strip()
+        return (
+            f"Background agent task #{job.get('id')} ({title}).\n"
+            f"Instructions: {task_prompt}\n"
+            "You have full laptop tools available (shell, filesystem, OS, browser, web, GUI; catastrophic mass-wipe actions are blocked unattended). "
+            "Execute the user's request thoroughly and report the concrete result concisely in Markdown (staying in your active persona voice). "
+            "Do NOT wrap your response in JSON."
         )
     return (
         f"Background job #{job.get('id')} (custom_research_brief).\n"
@@ -903,13 +914,13 @@ class BackgroundWorker:
                 "ollama_calls": 0,
             }
 
-        if resp_provider != "deepseek" or resp_error:
-            reason = resp_error_kind or "non_deepseek_provider"
+        if resp_provider not in _ALLOWED_CLOUD_PROVIDERS or resp_error:
+            reason = resp_error_kind or "non_cloud_provider"
             return {
                 "ok": False,
                 "deferred": False,
                 "reason": reason,
-                "error": resp_error or f"Non-DeepSeek provider ({resp_provider or 'unknown'})",
+                "error": resp_error or f"Non-cloud provider ({resp_provider or 'unknown'})",
                 "actions_allowed": False,
                 "memory_candidate": None,
                 "ollama_calls": 0,
@@ -1066,6 +1077,11 @@ class BackgroundWorker:
                 if self.state is not None
                 else False
             )
+            is_agent_task = jtype == "agent_task"
+            eff_scope = "agent" if is_agent_task else "worker"
+            personality = str(getattr(self.state, "personality", "normal") or "normal") if self.state is not None else "normal"
+            active_outfit = str(getattr(self.state, "outfit", "casual") or "casual") if self.state is not None else "casual"
+            persona_settings = getattr(self.state, "persona_settings", None) if self.state is not None else None
             ctx = BrainContext(
                 local_time_str=now_utc.strftime("%Y-%m-%d %H:%M UTC"),
                 snark_locked=snark_locked,
@@ -1074,9 +1090,13 @@ class BackgroundWorker:
                 privacy_mode=False,
                 actions_allowed=False,
                 lookup_allowed=False,
-                screen_peek_allowed=False,
+                screen_peek_allowed=is_agent_task,
                 surface="chat_window",
+                personality=personality,
+                active_outfit=active_outfit,
             )
+            if hasattr(ctx, "persona_settings"):
+                object.__setattr__(ctx, "persona_settings", persona_settings)
             tool_ctx_kwargs: dict[str, Any] = {
                 "bus": self.bus,
                 "state": self.state,
@@ -1090,7 +1110,7 @@ class BackgroundWorker:
                 "rsi_orchestrator": self.rsi_orchestrator,
                 "rsi_deployer": self.rsi_deployer,
                 "trigger_source": "worker",
-                "allow_screen_peek": False,
+                "allow_screen_peek": is_agent_task,
             }
             valid_ctx_fields = {f.name for f in fields(ToolContext)}
             if "project_orchestrator" in valid_ctx_fields:
@@ -1110,8 +1130,8 @@ class BackgroundWorker:
                     mode="tutor",
                     allow_tools=True,
                     is_user_reply=False,
-                    is_worker=True,
-                    scope="worker",
+                    is_worker=not is_agent_task,
+                    scope=eff_scope,
                     max_steps=self.config.max_tool_steps,
                     max_calls=self.config.max_tool_calls_per_job,
                 )
@@ -1250,7 +1270,7 @@ class BackgroundWorker:
                 finish_status = "failed"
                 return
 
-            if resp_provider != "deepseek":
+            if resp_provider not in _ALLOWED_CLOUD_PROVIDERS:
                 if resp_error_kind in _NON_RETRYABLE_ERROR_KINDS:
                     finish_status = await self._requeue_or_fail_non_outage(
                         jid,
@@ -1336,8 +1356,23 @@ class BackgroundWorker:
 
             if self.bus is not None:
                 eff_pose = "grounded" if grounded_locked else "chill"
-                if grounded_locked or eff_pose in ("side_eye", "exasperated"):
-                    eff_pose = "grounded" if grounded_locked else "chill"
+                if jtype == "agent_task":
+                    self.bus.emit_nowait(
+                        Event(
+                            topic="chat.assistant.reply",
+                            payload={
+                                "text": result_md or summary,
+                                "pose": eff_pose,
+                                "mood": eff_pose,
+                                "source": "background_agent_task",
+                                "provider": resp_provider,
+                                "model": str(getattr(resp, "model", "") or ""),
+                                "used_vision": False,
+                            },
+                            source="background_worker",
+                            priority=Priority.HIGH,
+                        )
+                    )
                 intent = ReactionIntent(
                     rule_id="background_worker",
                     category="background_job_completed",

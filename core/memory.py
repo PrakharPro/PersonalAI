@@ -140,6 +140,7 @@ VALID_JOB_TYPES: tuple[str, ...] = (
     "study_notes_quiz",
     "episodic_digest",
     "custom_research_brief",
+    "agent_task",
 )
 VALID_JOB_PRIORITIES: tuple[str, ...] = ("now", "offpeak")
 VALID_JOB_STATUSES: tuple[str, ...] = ("queued", "running", "completed", "failed", "cancelled")
@@ -445,7 +446,11 @@ def fetch_unprompted_self_log(
     if memory is None:
         return ()
     eff_hours = max(1.0, float(hours))
-    eff_now = float(time.time() if now is None else now)
+    if now is None:
+        mem_clock = getattr(memory, "_clock", None)
+        eff_now = float(mem_clock()) if callable(mem_clock) else float(time.time())
+    else:
+        eff_now = float(now)
     cutoff = eff_now - eff_hours * 3600.0
     lines: list[str] = []
 
@@ -1248,7 +1253,7 @@ class MemoryStore:
                     updated_at       TEXT NOT NULL,
                     run_after        TEXT NOT NULL,
                     job_type         TEXT NOT NULL CHECK (job_type IN (
-                        'repo_diff_audit', 'study_notes_quiz', 'episodic_digest', 'custom_research_brief'
+                        'repo_diff_audit', 'study_notes_quiz', 'episodic_digest', 'custom_research_brief', 'agent_task'
                     )),
                     priority         TEXT NOT NULL DEFAULT 'offpeak' CHECK (priority IN ('now', 'offpeak')),
                     status           TEXT NOT NULL DEFAULT 'queued' CHECK (status IN (
@@ -1864,7 +1869,66 @@ class MemoryStore:
                         )
 
                     conn.execute(
-                        "INSERT OR REPLACE INTO memory_meta(key, value) VALUES ('schema_version', '4')"
+                        """
+                        CREATE TABLE IF NOT EXISTS scheduled_tasks (
+                            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                            created_at       TEXT NOT NULL,
+                            updated_at       TEXT NOT NULL,
+                            name             TEXT NOT NULL,
+                            prompt           TEXT NOT NULL,
+                            schedule_kind    TEXT NOT NULL CHECK (schedule_kind IN ('once', 'interval', 'daily')),
+                            interval_seconds INTEGER NULL,
+                            daily_time_local TEXT NULL,
+                            next_run_at      TEXT NOT NULL,
+                            last_run_at      TEXT NULL,
+                            last_result      TEXT NOT NULL DEFAULT '',
+                            enabled          INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+                            run_count        INTEGER NOT NULL DEFAULT 0
+                        )
+                        """
+                    )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_enabled_next ON scheduled_tasks(enabled, next_run_at ASC)"
+                    )
+
+                    # Idempotent migration: widen background_jobs.job_type CHECK to include 'agent_task'
+                    bg_sql_row = conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type='table' AND name='background_jobs'"
+                    ).fetchone()
+                    if bg_sql_row and "'agent_task'" not in str(bg_sql_row[0] or ""):
+                        conn.execute(
+                            """
+                            CREATE TABLE background_jobs_new (
+                                id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                                created_at       TEXT NOT NULL,
+                                updated_at       TEXT NOT NULL,
+                                run_after        TEXT NOT NULL,
+                                job_type         TEXT NOT NULL CHECK (job_type IN (
+                                    'repo_diff_audit', 'study_notes_quiz', 'episodic_digest', 'custom_research_brief', 'agent_task'
+                                )),
+                                priority         TEXT NOT NULL DEFAULT 'offpeak' CHECK (priority IN ('now', 'offpeak')),
+                                status           TEXT NOT NULL DEFAULT 'queued' CHECK (status IN (
+                                    'queued', 'running', 'completed', 'failed', 'cancelled'
+                                )),
+                                payload_json     TEXT NOT NULL DEFAULT '{}',
+                                result_summary   TEXT NOT NULL DEFAULT '',
+                                result_markdown  TEXT NOT NULL DEFAULT '',
+                                error            TEXT NOT NULL DEFAULT '',
+                                token_usage_json TEXT NOT NULL DEFAULT '{}',
+                                notified         INTEGER NOT NULL DEFAULT 0 CHECK (notified IN (0, 1)),
+                                retry_count      INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0)
+                            )
+                            """
+                        )
+                        conn.execute("INSERT INTO background_jobs_new SELECT * FROM background_jobs")
+                        conn.execute("DROP TABLE background_jobs")
+                        conn.execute("ALTER TABLE background_jobs_new RENAME TO background_jobs")
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS idx_background_jobs_status_run_after ON background_jobs(status, run_after ASC, id ASC)"
+                        )
+
+                    conn.execute(
+                        "INSERT OR REPLACE INTO memory_meta(key, value) VALUES ('schema_version', '5')"
                     )
             except BaseException:
                 if opened_here:
@@ -5290,3 +5354,141 @@ class MemoryStore:
                 (now_iso, now_iso),
             )
             return int(cur.rowcount)
+
+    # ── Scheduled Tasks CRUD (v5) ────────────────────────────────────────────────
+
+    def _row_to_scheduled_task(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+            "name": str(row["name"]),
+            "prompt": str(row["prompt"]),
+            "schedule_kind": str(row["schedule_kind"]),
+            "interval_seconds": int(row["interval_seconds"]) if row["interval_seconds"] is not None else None,
+            "daily_time_local": str(row["daily_time_local"]) if row["daily_time_local"] is not None else None,
+            "next_run_at": str(row["next_run_at"]),
+            "last_run_at": str(row["last_run_at"]) if row["last_run_at"] is not None else None,
+            "last_result": str(row["last_result"] or ""),
+            "enabled": bool(row["enabled"]),
+            "run_count": int(row["run_count"] or 0),
+        }
+
+    def create_scheduled_task(
+        self,
+        *,
+        name: str,
+        prompt: str,
+        schedule_kind: str,
+        next_run_at: datetime | str,
+        interval_seconds: int | None = None,
+        daily_time_local: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        kind = str(schedule_kind).strip().lower()
+        if kind not in ("once", "interval", "daily"):
+            raise ValueError(f"Invalid schedule_kind: {schedule_kind!r}")
+        now_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        next_iso = (
+            next_run_at
+            if isinstance(next_run_at, str)
+            else _format_utc_iso(_to_utc_datetime(next_run_at, self._clock))
+        )
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO scheduled_tasks(
+                    created_at, updated_at, name, prompt, schedule_kind,
+                    interval_seconds, daily_time_local, next_run_at, enabled, run_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0)
+                """,
+                (
+                    now_iso,
+                    now_iso,
+                    str(name).strip()[:160] or "Scheduled Task",
+                    str(prompt).strip()[:4000],
+                    kind,
+                    int(interval_seconds) if interval_seconds is not None else None,
+                    str(daily_time_local).strip() if daily_time_local else None,
+                    next_iso,
+                ),
+            )
+            tid = int(cur.lastrowid or 0)
+            row = conn.execute("SELECT * FROM scheduled_tasks WHERE id = ?", (tid,)).fetchone()
+            assert row is not None
+            return self._row_to_scheduled_task(row)
+
+    def list_scheduled_tasks(self, *, include_disabled: bool = True) -> list[dict[str, Any]]:
+        sql = (
+            "SELECT * FROM scheduled_tasks ORDER BY enabled DESC, next_run_at ASC, id ASC"
+            if include_disabled
+            else "SELECT * FROM scheduled_tasks WHERE enabled = 1 ORDER BY next_run_at ASC, id ASC"
+        )
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(sql).fetchall()
+        return [self._row_to_scheduled_task(r) for r in rows]
+
+    def get_scheduled_task(self, task_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute("SELECT * FROM scheduled_tasks WHERE id = ?", (int(task_id),)).fetchone()
+        return self._row_to_scheduled_task(row) if row is not None else None
+
+    def update_scheduled_task(
+        self,
+        task_id: int,
+        *,
+        next_run_at: datetime | str | None = None,
+        last_run_at: datetime | str | None = None,
+        last_result: str | None = None,
+        enabled: bool | None = None,
+        increment_run_count: bool = False,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        now_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        sets: list[str] = ["updated_at = ?"]
+        params: list[Any] = [now_iso]
+        if next_run_at is not None:
+            sets.append("next_run_at = ?")
+            params.append(
+                next_run_at
+                if isinstance(next_run_at, str)
+                else _format_utc_iso(_to_utc_datetime(next_run_at, self._clock))
+            )
+        if last_run_at is not None:
+            sets.append("last_run_at = ?")
+            params.append(
+                last_run_at
+                if isinstance(last_run_at, str)
+                else _format_utc_iso(_to_utc_datetime(last_run_at, self._clock))
+            )
+        if last_result is not None:
+            sets.append("last_result = ?")
+            params.append(str(last_result)[:2000])
+        if enabled is not None:
+            sets.append("enabled = ?")
+            params.append(1 if enabled else 0)
+        if increment_run_count:
+            sets.append("run_count = run_count + 1")
+        params.append(int(task_id))
+        with self._write_tx() as conn:
+            conn.execute(f"UPDATE scheduled_tasks SET {', '.join(sets)} WHERE id = ?", params)
+            row = conn.execute("SELECT * FROM scheduled_tasks WHERE id = ?", (int(task_id),)).fetchone()
+        return self._row_to_scheduled_task(row) if row is not None else None
+
+    def delete_scheduled_task(self, task_id: int) -> bool:
+        with self._write_tx() as conn:
+            cur = conn.execute("DELETE FROM scheduled_tasks WHERE id = ?", (int(task_id),))
+            return int(cur.rowcount) > 0
+
+    def claim_due_scheduled_tasks(self, now_utc: datetime | None = None) -> list[dict[str, Any]]:
+        now_dt = _to_utc_datetime(now_utc, self._clock)
+        now_iso = _format_utc_iso(now_dt)
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(
+                "SELECT * FROM scheduled_tasks WHERE enabled = 1 AND next_run_at <= ? ORDER BY next_run_at ASC, id ASC",
+                (now_iso,),
+            ).fetchall()
+        return [self._row_to_scheduled_task(r) for r in rows]

@@ -23,6 +23,8 @@ from PySide6.QtGui import (
     QBrush,
     QCloseEvent,
     QColor,
+    QDragEnterEvent,
+    QDropEvent,
     QGuiApplication,
     QIcon,
     QKeyEvent,
@@ -35,6 +37,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -50,8 +54,14 @@ from PySide6.QtWidgets import (
 
 from ui.protocol import (
     CHAT_WINDOW_TITLE,
+    DEFAULT_OUTFIT,
+    DEFAULT_PERSONALITY,
+    PERSONALITY_LABELS,
+    SETTINGS_STUDIO_WINDOW_TITLE,
+    VALID_PERSONALITIES,
     decode_message,
     encode_message,
+    is_valid_personality,
     is_valid_pose,
     msg_approval_response,
     msg_chat_cancel,
@@ -60,8 +70,11 @@ from ui.protocol import (
     msg_chat_send,
     msg_hello,
     msg_project_cancel,
+    msg_request_outfit,
+    msg_request_personality,
     msg_toggle_privacy_mode,
     msg_toggle_snark_lock,
+    sanitize_outfit_id,
 )
 from ui.ws_lite import LiteWebSocketClient, WsClosed
 
@@ -293,6 +306,33 @@ QPushButton#CopyBtn[copied="true"] {
     border-color: #72C496;
     color: #72C496;
 }
+QComboBox#HeaderCombo {
+    background-color: #2B2723;
+    color: #DFD5C8;
+    border: 1px solid #3B352F;
+    border-radius: 6px;
+    padding: 3px 8px;
+    font-family: "Segoe UI", sans-serif;
+    font-size: 11px;
+    font-weight: 500;
+    min-width: 82px;
+}
+QComboBox#HeaderCombo:hover {
+    background-color: #35302B;
+    border-color: #DDA95E;
+    color: #F2ECE4;
+}
+QComboBox#HeaderCombo::drop-down {
+    border: none;
+    width: 16px;
+}
+QComboBox#HeaderCombo QAbstractItemView {
+    background-color: #23201D;
+    color: #F2ECE4;
+    border: 1px solid #4A433C;
+    selection-background-color: #3A322B;
+    selection-color: #FFE4BE;
+}
 QFrame#CodeBlockFrame {
     background-color: #151412;
     border: 1px solid #2E2A26;
@@ -512,6 +552,8 @@ class ChatWsWorker(QObject):
     ambient_env_received = Signal(dict)
     activity_status_received = Signal(dict)
     auto_grounded_received = Signal(dict)
+    outfit_received = Signal(dict)
+    personality_received = Signal(dict)
     chat_message_received = Signal(dict)
     chat_history_received = Signal(dict)
     chat_status_received = Signal(dict)
@@ -519,6 +561,8 @@ class ChatWsWorker(QObject):
     approval_request_received = Signal(dict)
     approval_resolved_received = Signal(dict)
     project_progress_received = Signal(dict)
+    tool_trace_received = Signal(dict)
+    persona_settings_received = Signal(dict)
     shutdown_received = Signal()
 
     def __init__(self, ws_url: str, initial_pose: str = "chill") -> None:
@@ -601,6 +645,10 @@ class ChatWsWorker(QObject):
                             self.activity_status_received.emit(msg)
                         elif mtype == "set_auto_grounded":
                             self.auto_grounded_received.emit(msg)
+                        elif mtype == "set_outfit":
+                            self.outfit_received.emit(msg)
+                        elif mtype == "set_personality":
+                            self.personality_received.emit(msg)
                         elif mtype == "chat_message":
                             self.chat_message_received.emit(msg)
                         elif mtype == "chat_history":
@@ -615,6 +663,10 @@ class ChatWsWorker(QObject):
                             self.approval_resolved_received.emit(msg)
                         elif mtype == "project_progress":
                             self.project_progress_received.emit(msg)
+                        elif mtype == "tool_trace":
+                            self.tool_trace_received.emit(msg)
+                        elif mtype == "set_persona_settings":
+                            self.persona_settings_received.emit(msg)
                         elif mtype == "shutdown":
                             self.shutdown_received.emit()
                             self._stop_event.set()
@@ -657,13 +709,16 @@ def _refresh_button_style(btn: QPushButton) -> None:
 
 
 class MiniRigPortrait(QWidget):
-    """44x44 0-FPS live mini-rig portrait compositing pose, props, and ambient tint."""
+    """44x44 0-FPS live mini-rig portrait compositing pose, outfit head crop, props, and ambient tint."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("MiniRigPortrait")
         self.setFixedSize(44, 44)
         self._pose: str = "chill"
+        self._outfit: str = DEFAULT_OUTFIT
+        self._outfit_meta: dict[str, Any] | None = None
+        self._outfit_meta_loaded_for: str | None = None
         self._props: list[str] = []
         self._tint_hex: str = "#000000"
         self._tint_alpha: float = 0.0
@@ -675,6 +730,24 @@ class MiniRigPortrait(QWidget):
         self._manifest_cache: dict[str, Any] | None = None
         self._manifest_loaded: bool = False
         self._rebuild_cache()
+
+    def _load_outfit_meta(self, outfit: str) -> dict[str, Any] | None:
+        oid = sanitize_outfit_id(outfit)
+        if self._outfit_meta_loaded_for == oid:
+            return self._outfit_meta
+        self._outfit_meta_loaded_for = oid
+        self._outfit_meta = None
+        if oid == "casual_bust":
+            return None
+        meta_path = ASSETS_DIR / "outfits" / oid / "outfit.json"
+        if meta_path.is_file():
+            try:
+                raw = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    self._outfit_meta = raw
+            except Exception:
+                self._outfit_meta = None
+        return self._outfit_meta
 
     def _load_manifest(self) -> dict[str, Any] | None:
         if self._manifest_loaded:
@@ -689,7 +762,14 @@ class MiniRigPortrait(QWidget):
                 self._manifest_cache = None
         return self._manifest_cache
 
-    def _load_pose_pixmap(self, pose: str) -> QPixmap | None:
+    def _load_pose_pixmap(self, pose: str) -> tuple[QPixmap | None, bool]:
+        oid = sanitize_outfit_id(self._outfit)
+        if oid != "casual_bust":
+            outfit_pose = ASSETS_DIR / "outfits" / oid / f"{pose}.png"
+            if outfit_pose.is_file():
+                pm = QPixmap(str(outfit_pose))
+                if not pm.isNull():
+                    return pm, True
         manifest = self._load_manifest()
         if isinstance(manifest, dict):
             poses = manifest.get("poses")
@@ -717,13 +797,13 @@ class MiniRigPortrait(QWidget):
                                     loaded_any = True
                         p.end()
                         if loaded_any:
-                            return canvas
+                            return canvas, False
         path = ASSETS_DIR / f"{pose}.png"
         if path.is_file():
             pm = QPixmap(str(path))
             if not pm.isNull():
-                return pm
-        return None
+                return pm, False
+        return None, False
 
     def _load_prop_pixmap(self, prop: str) -> QPixmap | None:
         path = PROPS_DIR / f"{prop}.png"
@@ -737,6 +817,7 @@ class MiniRigPortrait(QWidget):
         self,
         *,
         pose: str | None = None,
+        outfit: str | None = None,
         props: list[str] | tuple[str, ...] | None = None,
         tint_hex: str | None = None,
         tint_alpha: float | None = None,
@@ -746,6 +827,8 @@ class MiniRigPortrait(QWidget):
     ) -> bool:
         if pose is not None and is_valid_pose(pose):
             self._pose = pose
+        if outfit is not None:
+            self._outfit = sanitize_outfit_id(outfit)
         if props is not None:
             self._props = _normalize_chat_props(props)
         if tint_hex is not None:
@@ -761,6 +844,7 @@ class MiniRigPortrait(QWidget):
 
         new_key = (
             self._pose,
+            self._outfit,
             tuple(self._props),
             self._tint_hex,
             round(self._tint_alpha, 3),
@@ -777,6 +861,7 @@ class MiniRigPortrait(QWidget):
     def _rebuild_cache(self) -> None:
         self._render_key = (
             self._pose,
+            self._outfit,
             tuple(self._props),
             self._tint_hex,
             round(self._tint_alpha, 3),
@@ -812,8 +897,29 @@ class MiniRigPortrait(QWidget):
         sprite_layer.fill(Qt.GlobalColor.transparent)
         sp = QPainter(sprite_layer)
         sp.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        pose_pm = self._load_pose_pixmap(self._pose)
+        pose_pm, is_outfit_sprite = self._load_pose_pixmap(self._pose)
         if pose_pm is not None:
+            if is_outfit_sprite:
+                meta = self._load_outfit_meta(self._outfit)
+                crop_rc = None
+                if isinstance(meta, dict):
+                    raw_crop = meta.get("head_crop_rect")
+                    if isinstance(raw_crop, (list, tuple)) and len(raw_crop) == 4:
+                        cx0, cy0, cw, ch = (float(raw_crop[0]), float(raw_crop[1]), float(raw_crop[2]), float(raw_crop[3]))
+                        if 0.0 <= cx0 <= 1.0 and 0.0 <= cy0 <= 1.0 and 0.0 < cw <= 1.0 and 0.0 < ch <= 1.0:
+                            crop_rc = QRect(
+                                int(round(cx0 * pose_pm.width())),
+                                int(round(cy0 * pose_pm.height())),
+                                max(1, int(round(cw * pose_pm.width()))),
+                                max(1, int(round(ch * pose_pm.height()))),
+                            )
+                        elif cw > 1.0 and ch > 1.0:
+                            crop_rc = QRect(int(round(cx0)), int(round(cy0)), int(round(cw)), int(round(ch)))
+                if crop_rc is None and pose_pm.height() > pose_pm.width() * 1.2:
+                    side = min(pose_pm.width(), int(round(pose_pm.height() * 0.34)))
+                    crop_rc = QRect(max(0, (pose_pm.width() - side) // 2), max(0, int(round(pose_pm.height() * 0.02))), side, side)
+                if crop_rc is not None:
+                    pose_pm = pose_pm.copy(crop_rc.intersected(pose_pm.rect()))
             sp.drawPixmap(QRect(4, 4, 80, 84), pose_pm)
         for prop in self._props:
             prop_pm = self._load_prop_pixmap(prop)
@@ -1261,16 +1367,154 @@ class ApprovalCard(QFrame):
         self.status_label.setStyleSheet("color: #8E8377; font-size: 11px; font-weight: 600;")
 
 
+class ToolTraceCard(QFrame):
+    """Collapsible inline live action trace card for tool executions."""
+
+    def __init__(self, msg: dict[str, Any], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("ToolTraceCard")
+        self.trace_id = str(msg.get("trace_id", "") or "")
+        self._expanded = False
+
+        self.setStyleSheet(
+            """
+            QFrame#ToolTraceCard {
+                background-color: #201E1B;
+                border: 1px solid #3C352E;
+                border-radius: 9px;
+            }
+            """
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 7, 10, 7)
+        root.setSpacing(5)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(6)
+
+        self._toggle_btn = QPushButton("▸", self)
+        self._toggle_btn.setFixedWidth(22)
+        self._toggle_btn.setStyleSheet(
+            "QPushButton { background: transparent; border: none; color: #C2B6A8; font-size: 12px; padding: 0; }"
+        )
+        self._toggle_btn.clicked.connect(self.toggle_expanded)
+        header.addWidget(self._toggle_btn)
+
+        self.status_label = QLabel("⏳", self)
+        self.status_label.setStyleSheet("color: #E2B86B; font-size: 12px; font-weight: 600;")
+        header.addWidget(self.status_label)
+
+        self.title_label = QLabel("", self)
+        self.title_label.setStyleSheet("color: #E6DDD3; font-size: 12px; font-weight: 600;")
+        header.addWidget(self.title_label)
+
+        self.summary_label = QLabel("", self)
+        self.summary_label.setStyleSheet("color: #A89E92; font-size: 11px;")
+        self.summary_label.setWordWrap(True)
+        header.addWidget(self.summary_label, 1)
+
+        self.duration_label = QLabel("", self)
+        self.duration_label.setStyleSheet("color: #8E8377; font-size: 10px;")
+        header.addWidget(self.duration_label)
+
+        root.addLayout(header)
+
+        self._details_frame = QFrame(self)
+        self._details_frame.setStyleSheet(
+            "QFrame { background-color: #171513; border: 1px solid #2F2A25; border-radius: 6px; }"
+        )
+        dlayout = QVBoxLayout(self._details_frame)
+        dlayout.setContentsMargins(8, 6, 8, 6)
+        dlayout.setSpacing(4)
+
+        self.args_label = QLabel("", self._details_frame)
+        self.args_label.setWordWrap(True)
+        self.args_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.args_label.setStyleSheet(
+            "color: #C9BFA9; font-family: Consolas, 'Cascadia Mono', monospace; font-size: 11px;"
+        )
+        dlayout.addWidget(self.args_label)
+
+        self.output_label = QLabel("", self._details_frame)
+        self.output_label.setWordWrap(True)
+        self.output_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.output_label.setStyleSheet(
+            "color: #9EC59E; font-family: Consolas, 'Cascadia Mono', monospace; font-size: 11px;"
+        )
+        dlayout.addWidget(self.output_label)
+
+        self._details_frame.hide()
+        root.addWidget(self._details_frame)
+
+        self.update_trace(msg)
+
+    @property
+    def expanded(self) -> bool:
+        return self._expanded
+
+    def toggle_expanded(self) -> None:
+        self._expanded = not self._expanded
+        self._details_frame.setVisible(self._expanded)
+        self._toggle_btn.setText("▾" if self._expanded else "▸")
+
+    def update_trace(self, msg: dict[str, Any]) -> None:
+        tool_name = str(msg.get("tool_name", "") or "tool").strip()
+        status = str(msg.get("status", "running") or "running").strip().lower()
+        summary = str(msg.get("summary", "") or "").strip()
+        args_preview = str(msg.get("args_preview", "") or "").strip()
+        output_preview = str(msg.get("output_preview", "") or "").strip()
+        duration_ms = msg.get("duration_ms")
+
+        icon_map = {
+            "running": ("⏳", "#E2B86B"),
+            "done": ("✓", "#7FD88A"),
+            "error": ("✕", "#E57373"),
+            "blocked": ("⛔", "#E59866"),
+        }
+        icon, color = icon_map.get(status, ("•", "#A89E92"))
+        self.status_label.setText(icon)
+        self.status_label.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: 700;")
+        self.title_label.setText(tool_name)
+        self.summary_label.setText(summary or status)
+        if duration_ms is not None:
+            try:
+                self.duration_label.setText(f"{int(duration_ms)} ms")
+            except (TypeError, ValueError):
+                self.duration_label.setText("")
+        else:
+            self.duration_label.setText("")
+
+        if args_preview:
+            self.args_label.setText(f"args: {args_preview}")
+            self.args_label.show()
+        else:
+            self.args_label.hide()
+
+        if output_preview:
+            self.output_label.setText(f"out: {output_preview}")
+            out_color = "#E58A8A" if status in ("error", "blocked") else "#9EC59E"
+            self.output_label.setStyleSheet(
+                f"color: {out_color}; font-family: Consolas, 'Cascadia Mono', monospace; font-size: 11px;"
+            )
+            self.output_label.show()
+        else:
+            self.output_label.hide()
+
+
 class ChatInputEdit(QPlainTextEdit):
-    """Multi-line chat composer: Enter sends, Shift+Enter inserts a newline."""
+    """Multi-line chat composer: Enter sends, Shift+Enter inserts a newline, supports file drop."""
 
     send_requested = Signal()
+    files_dropped = Signal(list)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("ChatInput")
         self.setPlaceholderText("Message Kiri... (Enter to send, Shift+Enter for newline)")
         self.setTabChangesFocus(True)
+        self.setAcceptDrops(True)
         self.setFixedHeight(44)
         self.textChanged.connect(self._adjust_height)
 
@@ -1280,6 +1524,27 @@ class ChatInputEdit(QPlainTextEdit):
         target = max(44, min(130, 18 + lines * 20))
         if self.height() != target:
             self.setFixedHeight(target)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event: Any) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        if event.mimeData().hasUrls():
+            paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile() and u.toLocalFile()]
+            if paths:
+                self.files_dropped.emit(paths)
+                event.acceptProposedAction()
+                return
+        super().dropEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
@@ -1305,6 +1570,10 @@ class DedicatedChatWindow(QMainWindow):
         self._ws_worker = ws_worker
         self._config_path = Path(config_path).resolve() if config_path is not None else None
         self._pose = initial_pose if is_valid_pose(initial_pose) else "chill"
+        self._outfit: str = DEFAULT_OUTFIT
+        self._personality: str = DEFAULT_PERSONALITY
+        self._available_outfits: list[dict[str, Any]] = []
+        self._syncing_combos: bool = False
         self._props: list[str] = []
         self._connected = False
         self._snark_locked = False
@@ -1316,6 +1585,10 @@ class DedicatedChatWindow(QMainWindow):
         self._thinking_base_text = "Thinking"
         self._thinking_dots = 0
         self._journal_proc: subprocess.Popen[Any] | None = None
+        self._studio_proc: subprocess.Popen[Any] | None = None
+        self._assistant_name: str = "Kiri"
+        self._persona_settings: dict[str, Any] = {}
+        self._pending_attachments: list[str] = []
 
         self._state_axes: dict[str, float] = dict(_DEFAULT_STATE_AXES)
         self._state_derived: dict[str, Any] = {
@@ -1344,8 +1617,10 @@ class DedicatedChatWindow(QMainWindow):
         self._card_rows: list[QWidget] = []
         self._rendered_keys: set[tuple[Any, ...]] = set()
         self._approval_cards: dict[str, ApprovalCard] = {}
+        self._trace_cards: dict[str, ToolTraceCard] = {}
         self._active_project_run_id: int | None = None
 
+        self.setAcceptDrops(True)
         self.setWindowTitle(CHAT_WINDOW_TITLE)
         ico_path = ASSETS_DIR / "desktop_friend.ico"
         fallback_icon = ASSETS_DIR / "chill.png"
@@ -1437,6 +1712,26 @@ class DedicatedChatWindow(QMainWindow):
         btn_col.setContentsMargins(0, 0, 0, 0)
         btn_col.setSpacing(5)
 
+        self._outfit_combo = QComboBox(self._header)
+        self._outfit_combo.setObjectName("HeaderCombo")
+        self._outfit_combo.setToolTip("Switch Kiri's outfit")
+        self._populate_outfit_combo(
+            [
+                {"id": oid, "label": oid.replace("_", " ").title()}
+                for oid in ("casual", "office", "maid", "school", "home", "furry", "casual_bust")
+            ]
+        )
+        self._outfit_combo.currentIndexChanged.connect(self._on_outfit_combo_changed)
+        btn_col.addWidget(self._outfit_combo)
+
+        self._personality_combo = QComboBox(self._header)
+        self._personality_combo.setObjectName("HeaderCombo")
+        self._personality_combo.setToolTip("Switch Kiri's personality")
+        for pid in VALID_PERSONALITIES:
+            self._personality_combo.addItem(PERSONALITY_LABELS.get(pid, pid.title()), pid)
+        self._personality_combo.currentIndexChanged.connect(self._on_personality_combo_changed)
+        btn_col.addWidget(self._personality_combo)
+
         self._snark_btn = QPushButton("Chill", self._header)
         self._snark_btn.setObjectName("ChillToggleBtn")
         self._snark_btn.setCheckable(True)
@@ -1456,6 +1751,12 @@ class DedicatedChatWindow(QMainWindow):
         self._journal_btn.setToolTip("Open Kiri's Journal & Memory Viewer")
         self._journal_btn.clicked.connect(self.open_journal)
         btn_col.addWidget(self._journal_btn)
+
+        self._studio_btn = QPushButton("Studio", self._header)
+        self._studio_btn.setObjectName("StudioButton")
+        self._studio_btn.setToolTip("Open Persona & Agent Settings Studio")
+        self._studio_btn.clicked.connect(self.open_studio)
+        btn_col.addWidget(self._studio_btn)
 
         self._pin_btn = QPushButton("Pin", self._header)
         self._pin_btn.setCheckable(True)
@@ -1537,13 +1838,28 @@ class DedicatedChatWindow(QMainWindow):
         clayout.setContentsMargins(12, 10, 12, 12)
         clayout.setSpacing(8)
 
+        self._attach_strip = QFrame(self._composer)
+        self._attach_strip.setObjectName("AttachmentStrip")
+        self._attach_layout = QHBoxLayout(self._attach_strip)
+        self._attach_layout.setContentsMargins(0, 0, 0, 0)
+        self._attach_layout.setSpacing(6)
+        self._attach_strip.hide()
+        clayout.addWidget(self._attach_strip)
+
         self._input = ChatInputEdit(self._composer)
         self._input.send_requested.connect(self.send_current_input)
+        self._input.files_dropped.connect(self.add_attachments)
         clayout.addWidget(self._input)
 
         btn_row = QHBoxLayout()
         btn_row.setContentsMargins(0, 0, 0, 0)
         btn_row.setSpacing(8)
+
+        self._attach_btn = QPushButton("+", self._composer)
+        self._attach_btn.setFixedWidth(30)
+        self._attach_btn.setToolTip("Attach files or images (or drag & drop into chat)")
+        self._attach_btn.clicked.connect(self._on_attach_clicked)
+        btn_row.addWidget(self._attach_btn)
 
         self._vision_btn = QPushButton("Screen", self._composer)
         self._vision_btn.setCheckable(True)
@@ -1556,6 +1872,13 @@ class DedicatedChatWindow(QMainWindow):
         btn_row.addWidget(self._tutor_btn)
 
         btn_row.addStretch(1)
+
+        self._composer_stop_btn = QPushButton("Stop", self._composer)
+        self._composer_stop_btn.setObjectName("DangerButton")
+        self._composer_stop_btn.setToolTip("Cancel active reply & abort GUI actions")
+        self._composer_stop_btn.clicked.connect(self._on_stop_clicked)
+        self._composer_stop_btn.hide()
+        btn_row.addWidget(self._composer_stop_btn)
 
         self._send_btn = QPushButton("Send", self._composer)
         self._send_btn.setObjectName("PrimaryButton")
@@ -1594,6 +1917,10 @@ class DedicatedChatWindow(QMainWindow):
             worker.activity_status_received.connect(self._on_activity_status_msg)
         if hasattr(worker, "auto_grounded_received"):
             worker.auto_grounded_received.connect(self._on_auto_grounded_msg)
+        if hasattr(worker, "outfit_received"):
+            worker.outfit_received.connect(self._on_outfit_msg)
+        if hasattr(worker, "personality_received"):
+            worker.personality_received.connect(self._on_personality_msg)
         worker.chat_message_received.connect(self._on_chat_message_msg)
         worker.chat_history_received.connect(self._on_chat_history_msg)
         worker.chat_status_received.connect(self._on_chat_status_msg)
@@ -1604,6 +1931,10 @@ class DedicatedChatWindow(QMainWindow):
             worker.approval_resolved_received.connect(self._on_approval_resolved_msg)
         if hasattr(worker, "project_progress_received"):
             worker.project_progress_received.connect(self._on_project_progress_msg)
+        if hasattr(worker, "tool_trace_received"):
+            worker.tool_trace_received.connect(self._on_tool_trace_msg)
+        if hasattr(worker, "persona_settings_received"):
+            worker.persona_settings_received.connect(self._on_persona_settings_msg)
         worker.shutdown_received.connect(self._on_shutdown_msg)
 
     def _is_grounded(self) -> bool:
@@ -1651,6 +1982,7 @@ class DedicatedChatWindow(QMainWindow):
     def _update_avatar_pixmap(self) -> None:
         self._mini_rig.update_state(
             pose=self._pose,
+            outfit=self._outfit,
             props=self._props,
             tint_hex=str(self._ambient_env.get("tint_hex", "#000000")),
             tint_alpha=float(self._ambient_env.get("tint_alpha", 0.0) or 0.0),
@@ -1715,6 +2047,10 @@ class DedicatedChatWindow(QMainWindow):
 
     def _update_status_label(self) -> None:
         parts = ["Connected" if self._connected else "Connecting...", self._pose]
+        if self._personality != DEFAULT_PERSONALITY:
+            parts.append(PERSONALITY_LABELS.get(self._personality, self._personality))
+        if self._outfit != DEFAULT_OUTFIT:
+            parts.append(f"outfit: {self._outfit}")
         if self._snark_locked:
             parts.append("0% snark")
         elif self._auto_grounded:
@@ -1733,13 +2069,14 @@ class DedicatedChatWindow(QMainWindow):
         self._status_label.setText("  ·  ".join(parts))
 
     def _update_input_placeholder(self) -> None:
+        name = self._assistant_name or "Kiri"
         if self._privacy_mode:
             self._input.setPlaceholderText(
-                "Message Kiri (Local Ollama only)... (Enter to send, Shift+Enter for newline)"
+                f"Message {name} (Local Ollama only)... (Enter to send, Shift+Enter for newline)"
             )
         else:
             self._input.setPlaceholderText(
-                "Message Kiri... (Enter to send, Shift+Enter for newline)"
+                f"Message {name}... (Enter to send, Shift+Enter for newline)"
             )
 
     def _scroll_to_bottom(self) -> None:
@@ -1754,6 +2091,7 @@ class DedicatedChatWindow(QMainWindow):
         for card in self._approval_cards.values():
             card._countdown_timer.stop()
         self._approval_cards.clear()
+        self._trace_cards.clear()
         for row_widget in self._card_rows:
             self._transcript_layout.removeWidget(row_widget)
             row_widget.deleteLater()
@@ -1838,6 +2176,32 @@ class DedicatedChatWindow(QMainWindow):
         self._scroll_to_bottom()
         return card
 
+    def append_or_update_tool_trace(self, msg: dict[str, Any]) -> ToolTraceCard | None:
+        trace_id = str(msg.get("trace_id", "") or "").strip()
+        if not trace_id:
+            return None
+        existing = self._trace_cards.get(trace_id)
+        if existing is not None:
+            existing.update_trace(msg)
+            self._scroll_to_bottom()
+            return existing
+
+        self._empty_label.setVisible(False)
+        row_widget = QWidget(self._transcript_widget)
+        row_widget.setStyleSheet("background: transparent;")
+        row_layout = QHBoxLayout(row_widget)
+        row_layout.setContentsMargins(0, 0, 24, 0)
+        row_layout.setSpacing(0)
+
+        card = ToolTraceCard(msg, parent=row_widget)
+        row_layout.addWidget(card)
+        self._card_rows.append(row_widget)
+        self._trace_cards[trace_id] = card
+        insert_idx = max(1, self._transcript_layout.count() - 2)
+        self._transcript_layout.insertWidget(insert_idx, row_widget)
+        self._scroll_to_bottom()
+        return card
+
     def _send_approval_decision(self, approval_id: str, decision: str) -> bool:
         if self._ws_worker is None:
             return False
@@ -1869,6 +2233,7 @@ class DedicatedChatWindow(QMainWindow):
             self._thinking_dots = 0
             self._thinking_label.setText(f"{self._thinking_base_text}...")
             self._thinking_frame.show()
+            self._composer_stop_btn.show()
             if not self._thinking_timer.isActive():
                 self._thinking_timer.start()
             self._scroll_to_bottom()
@@ -1876,6 +2241,7 @@ class DedicatedChatWindow(QMainWindow):
             self._thinking = False
             self._thinking_timer.stop()
             self._thinking_frame.hide()
+            self._composer_stop_btn.hide()
 
     def _on_thinking_tick(self) -> None:
         if not self._thinking:
@@ -1903,9 +2269,101 @@ class DedicatedChatWindow(QMainWindow):
             self._journal_proc = None
             return False
 
+    def open_studio(self) -> bool:
+        """Launch Persona & Agent Settings Studio (single-instance guard)."""
+        if self._studio_proc is not None and self._studio_proc.poll() is None:
+            return False
+        cmd = [
+            sys.executable,
+            str(PROJECT_ROOT / "ui" / "settings_studio.py"),
+        ]
+        if self._config_path is not None:
+            cmd.extend(["--config", str(self._config_path)])
+        try:
+            self._studio_proc = subprocess.Popen(cmd, cwd=str(PROJECT_ROOT))
+            return True
+        except OSError:
+            self._studio_proc = None
+            return False
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event: Any) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        if event.mimeData().hasUrls():
+            paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile() and u.toLocalFile()]
+            if paths:
+                self.add_attachments(paths)
+                event.acceptProposedAction()
+                return
+        super().dropEvent(event)
+
+    def add_attachments(self, paths: list[str]) -> None:
+        changed = False
+        for raw in paths:
+            p = str(raw or "").strip()
+            if p and p not in self._pending_attachments:
+                self._pending_attachments.append(p)
+                changed = True
+        if changed:
+            self._refresh_attachment_strip()
+
+    def _remove_attachment(self, path: str) -> None:
+        if path in self._pending_attachments:
+            self._pending_attachments.remove(path)
+            self._refresh_attachment_strip()
+
+    def _refresh_attachment_strip(self) -> None:
+        while self._attach_layout.count():
+            item = self._attach_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        if not self._pending_attachments:
+            self._attach_strip.hide()
+            return
+        for p in self._pending_attachments:
+            name = Path(p).name or p
+            chip = QFrame(self._attach_strip)
+            chip.setStyleSheet(
+                "QFrame { background-color: #2E2924; border: 1px solid #4A423A; border-radius: 6px; }"
+            )
+            cl = QHBoxLayout(chip)
+            cl.setContentsMargins(6, 2, 4, 2)
+            cl.setSpacing(4)
+            lbl = QLabel(name, chip)
+            lbl.setToolTip(p)
+            lbl.setStyleSheet("color: #E6DDD3; font-size: 11px;")
+            cl.addWidget(lbl)
+            rm = QPushButton("×", chip)
+            rm.setFixedSize(16, 16)
+            rm.setStyleSheet(
+                "QPushButton { background: transparent; border: none; color: #C2B6A8; font-weight: 700; padding: 0; }"
+            )
+            rm.clicked.connect(lambda _checked=False, target=p: self._remove_attachment(target))
+            cl.addWidget(rm)
+            self._attach_layout.addWidget(chip)
+        self._attach_layout.addStretch(1)
+        self._attach_strip.show()
+
+    def _on_attach_clicked(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(self, "Attach files or images")
+        if files:
+            self.add_attachments(files)
+
     def send_current_input(self) -> bool:
         text = self._input.toPlainText().strip()
-        if not text:
+        attachments = list(self._pending_attachments)
+        if not text and not attachments:
             return False
         include_vision = self._vision_btn.isChecked()
         mode = "tutor" if self._tutor_btn.isChecked() else "auto"
@@ -1915,14 +2373,66 @@ class DedicatedChatWindow(QMainWindow):
                     text=text,
                     include_vision=include_vision,
                     mode=mode,
+                    attachments=attachments if attachments else None,
                 )
             )
             if not sent:
                 self._status_label.setText("Not connected yet — message not sent")
                 return False
         self._input.clear()
+        self._pending_attachments.clear()
+        self._refresh_attachment_strip()
         self._vision_btn.setChecked(False)
         return True
+
+    def _populate_outfit_combo(self, outfits: list[dict[str, Any]]) -> None:
+        self._syncing_combos = True
+        try:
+            self._outfit_combo.clear()
+            for item in outfits:
+                oid = sanitize_outfit_id(str(item.get("id", "")))
+                label = str(item.get("label", oid.replace("_", " ").title())).strip()
+                self._outfit_combo.addItem(label, oid)
+            idx = self._outfit_combo.findData(self._outfit)
+            if idx < 0 and self._outfit:
+                self._outfit_combo.addItem(self._outfit.replace("_", " ").title(), self._outfit)
+                idx = self._outfit_combo.findData(self._outfit)
+            if idx >= 0:
+                self._outfit_combo.setCurrentIndex(idx)
+        finally:
+            self._syncing_combos = False
+
+    def _sync_combo_selection(self, combo: QComboBox, value: str) -> None:
+        self._syncing_combos = True
+        try:
+            idx = combo.findData(value)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+        finally:
+            self._syncing_combos = False
+
+    def _on_outfit_combo_changed(self, idx: int) -> None:
+        if self._syncing_combos or idx < 0:
+            return
+        oid = sanitize_outfit_id(str(self._outfit_combo.itemData(idx) or ""))
+        if oid == self._outfit:
+            return
+        self._outfit = oid
+        self._update_avatar_pixmap()
+        self._update_status_label()
+        if self._ws_worker is not None:
+            self._ws_worker.send(msg_request_outfit(oid, reason="chat_window"))
+
+    def _on_personality_combo_changed(self, idx: int) -> None:
+        if self._syncing_combos or idx < 0:
+            return
+        pid = str(self._personality_combo.itemData(idx) or DEFAULT_PERSONALITY).strip().lower()
+        if not is_valid_personality(pid) or pid == self._personality:
+            return
+        self._personality = pid
+        self._update_status_label()
+        if self._ws_worker is not None:
+            self._ws_worker.send(msg_request_personality(pid, reason="chat_window"))
 
     def _on_snark_toggled(self, checked: bool) -> None:
         self._snark_locked = bool(checked)
@@ -2023,6 +2533,22 @@ class DedicatedChatWindow(QMainWindow):
             self._focus_goal = str(contract.get("goal", "")).strip() if isinstance(contract, dict) else None
             if not self._focus_goal:
                 self._focus_goal = None
+        if isinstance(msg.get("available_outfits"), list) and msg["available_outfits"]:
+            self._available_outfits = [dict(x) for x in msg["available_outfits"] if isinstance(x, dict)]
+            self._populate_outfit_combo(self._available_outfits)
+        if "outfit" in msg:
+            self._outfit = sanitize_outfit_id(str(msg.get("outfit", DEFAULT_OUTFIT)))
+            self._sync_combo_selection(self._outfit_combo, self._outfit)
+        if "personality" in msg:
+            p_val = str(msg.get("personality", DEFAULT_PERSONALITY) or DEFAULT_PERSONALITY).strip().lower()
+            if p_val:
+                self._personality = p_val
+                if self._personality_combo.findData(p_val) < 0:
+                    self._personality_combo.addItem(PERSONALITY_LABELS.get(p_val, p_val.replace("_", " ").title()), p_val)
+                self._sync_combo_selection(self._personality_combo, p_val)
+        ps = msg.get("persona_settings")
+        if isinstance(ps, dict):
+            self._apply_persona_settings_payload(ps)
         sv = msg.get("state_vector")
         if isinstance(sv, dict):
             self._apply_inner_state_payload(sv)
@@ -2076,6 +2602,53 @@ class DedicatedChatWindow(QMainWindow):
         self._apply_mood_theme()
         self._update_avatar_pixmap()
         self._update_status_label()
+
+    def _on_outfit_msg(self, msg: dict[str, Any]) -> None:
+        if isinstance(msg.get("available_outfits"), list) and msg["available_outfits"]:
+            self._available_outfits = [dict(x) for x in msg["available_outfits"] if isinstance(x, dict)]
+            self._populate_outfit_combo(self._available_outfits)
+        if "outfit" in msg:
+            self._outfit = sanitize_outfit_id(str(msg.get("outfit", DEFAULT_OUTFIT)))
+            self._sync_combo_selection(self._outfit_combo, self._outfit)
+            self._update_avatar_pixmap()
+            self._update_status_label()
+
+    def _apply_persona_settings_payload(self, ps: dict[str, Any]) -> None:
+        self._persona_settings = dict(ps)
+        name = str(ps.get("assistant_name", "") or "").strip()
+        if name:
+            self._assistant_name = name
+            self._title_label.setText(name)
+            self._update_input_placeholder()
+        custom = ps.get("custom_personalities")
+        if isinstance(custom, dict):
+            self._syncing_combos = True
+            try:
+                for pid, prof in custom.items():
+                    if isinstance(prof, dict) and self._personality_combo.findData(pid) < 0:
+                        lbl = str(prof.get("label", pid.replace("_", " ").title())).strip() or pid
+                        self._personality_combo.addItem(lbl, pid)
+                self._sync_combo_selection(self._personality_combo, self._personality)
+            finally:
+                self._syncing_combos = False
+
+    def _on_persona_settings_msg(self, msg: dict[str, Any]) -> None:
+        ps = msg.get("settings") if isinstance(msg.get("settings"), dict) else msg
+        if isinstance(ps, dict):
+            self._apply_persona_settings_payload(ps)
+            self._update_status_label()
+
+    def _on_tool_trace_msg(self, msg: dict[str, Any]) -> None:
+        self.append_or_update_tool_trace(msg)
+
+    def _on_personality_msg(self, msg: dict[str, Any]) -> None:
+        p_val = str(msg.get("personality", DEFAULT_PERSONALITY) or DEFAULT_PERSONALITY).strip().lower()
+        if p_val:
+            self._personality = p_val
+            if self._personality_combo.findData(p_val) < 0:
+                self._personality_combo.addItem(PERSONALITY_LABELS.get(p_val, p_val.replace("_", " ").title()), p_val)
+            self._sync_combo_selection(self._personality_combo, p_val)
+            self._update_status_label()
 
     def _on_chat_history_msg(self, msg: dict[str, Any]) -> None:
         raw_msgs = msg.get("messages", [])

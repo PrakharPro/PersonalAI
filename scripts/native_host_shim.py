@@ -6,6 +6,7 @@ import os
 import socket
 import struct
 import sys
+import threading
 from collections.abc import Mapping
 from typing import Any, BinaryIO
 
@@ -80,58 +81,119 @@ class LoopbackBridgeForwarder:
         self.port = int(port)
         self.connect_timeout = max(0.2, float(connect_timeout))
         self._sock: socket.socket | None = None
+        self._lock = threading.Lock()
 
     def _connect(self) -> socket.socket:
         if self._sock is not None:
             return self._sock
         sock = socket.create_connection((self.host, self.port), timeout=self.connect_timeout)
-        sock.settimeout(self.connect_timeout)
+        sock.settimeout(None)
         self._sock = sock
         return sock
 
     def close(self) -> None:
-        if self._sock is not None:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
-            self._sock = None
+        with self._lock:
+            if self._sock is not None:
+                try:
+                    self._sock.close()
+                except OSError:
+                    pass
+                self._sock = None
 
     def send_event(self, payload: Mapping[str, Any]) -> bool:
         """Forward payload as a single compact NDJSON line; reconnects once on broken pipe."""
         line = (json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
         for _attempt in range(2):
             try:
-                sock = self._connect()
-                sock.sendall(line)
+                with self._lock:
+                    sock = self._connect()
+                    sock.sendall(line)
                 return True
             except OSError:
                 self.close()
         return False
+
+    def read_line(self, *, timeout_s: float = 0.5) -> dict[str, Any] | None:
+        """Read one NDJSON command line pushed from Desktop Friend's browser_bridge, or None on timeout/EOF."""
+        sock = self._sock
+        if sock is None:
+            try:
+                with self._lock:
+                    sock = self._connect()
+            except OSError:
+                return None
+        try:
+            sock.settimeout(timeout_s)
+            buf = bytearray()
+            while True:
+                ch = sock.recv(1)
+                if not ch:
+                    self.close()
+                    return None
+                if ch == b"\n":
+                    break
+                buf.extend(ch)
+                if len(buf) > MAX_NATIVE_MSG_BYTES:
+                    return None
+            decoded = json.loads(buf.decode("utf-8"))
+            return decoded if isinstance(decoded, dict) else None
+        except TimeoutError:
+            return None
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return None
 
 
 def run_shim(
     in_stream: BinaryIO,
     out_stream: BinaryIO,
     forwarder: LoopbackBridgeForwarder,
+    *,
+    enable_downstream_rpc: bool = True,
 ) -> int:
-    """Pump framed stdin messages to loopback bridge until Chrome closes stdin."""
+    """Full-duplex bridge between Chrome native messaging stdio and Desktop Friend's loopback TCP bridge."""
+    out_lock = threading.Lock()
+    stop_ev = threading.Event()
+
+    def _safe_write(payload: Mapping[str, Any]) -> None:
+        with out_lock:
+            write_native_message(out_stream, payload)
+
+    def _downstream_pump() -> None:
+        while not stop_ev.is_set():
+            cmd = forwarder.read_line(timeout_s=0.25)
+            if cmd is None:
+                continue
+            try:
+                _safe_write(cmd)
+            except Exception:
+                break
+
+    pump_thread: threading.Thread | None = None
+    if enable_downstream_rpc and hasattr(forwarder, "read_line"):
+        pump_thread = threading.Thread(target=_downstream_pump, name="df-native-rpc-pump", daemon=True)
+        pump_thread.start()
+
     try:
         while True:
             try:
                 msg = read_native_message(in_stream)
             except ValueError:
-                write_native_message(out_stream, {"ok": False, "reason": "invalid_message"})
+                _safe_write({"ok": False, "reason": "invalid_message"})
                 continue
             if msg is None:
                 return 0
             ok = forwarder.send_event(msg)
+            if str(msg.get("type", "")) == "rpc_response":
+                continue
             if ok:
-                write_native_message(out_stream, {"ok": True})
+                _safe_write({"ok": True})
             else:
-                write_native_message(out_stream, {"ok": False, "reason": "bridge_offline"})
+                _safe_write({"ok": False, "reason": "bridge_offline"})
     finally:
+        stop_ev.set()
         forwarder.close()
+        if pump_thread is not None:
+            pump_thread.join(timeout=0.6)
 
 
 def _configure_windows_binary_stdio() -> None:

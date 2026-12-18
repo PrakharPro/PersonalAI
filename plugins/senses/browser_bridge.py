@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import uuid
 from collections.abc import Mapping
 from typing import Any
 
@@ -117,6 +118,7 @@ class BrowserBridgeSense:
         self._server: asyncio.AbstractServer | None = None
         self._clients: set[asyncio.StreamWriter] = set()
         self._max_line_bytes: int = _DEFAULT_MAX_LINE_BYTES
+        self._pending_rpcs: dict[str, asyncio.Future[dict[str, Any]]] = {}
 
     @property
     def bound_port(self) -> int:
@@ -149,6 +151,11 @@ class BrowserBridgeSense:
         logger.info("Browser bridge listening on tcp://%s:%d", host, self.bound_port)
 
     async def stop(self) -> None:
+        for rpc_id, fut in list(self._pending_rpcs.items()):
+            if not fut.done():
+                fut.set_exception(ConnectionError("Browser bridge stopped."))
+        self._pending_rpcs.clear()
+
         for writer in list(self._clients):
             try:
                 writer.close()
@@ -199,14 +206,54 @@ class BrowserBridgeSense:
             except Exception:
                 pass
 
+    async def send_rpc(
+        self,
+        action: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        timeout_s: float = 15.0,
+    ) -> dict[str, Any]:
+        """Send a two-way JSON-RPC command to the connected Chrome/Edge MV3 extension and await its reply."""
+        live_writers = [w for w in self._clients if not w.is_closing()]
+        if not live_writers:
+            raise ConnectionError(
+                "Browser extension is not connected. Reload the unpacked extension in chrome://extensions or edge://extensions."
+            )
+        writer = live_writers[-1]
+        rpc_id = uuid.uuid4().hex[:12]
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._pending_rpcs[rpc_id] = fut
+        req = {
+            "type": "rpc_request",
+            "rpc_id": rpc_id,
+            "action": str(action),
+            "params": dict(params or {}),
+        }
+        line = (json.dumps(req, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+        try:
+            writer.write(line)
+            await writer.drain()
+            return await asyncio.wait_for(fut, timeout=max(1.0, float(timeout_s)))
+        finally:
+            self._pending_rpcs.pop(rpc_id, None)
+
     def _process_line(self, raw_line: bytes) -> bool:
-        if self._ctx is None:
-            return False
         try:
             decoded = json.loads(raw_line.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             return False
         if not isinstance(decoded, Mapping):
+            return False
+
+        if str(decoded.get("type", "")).strip() == "rpc_response":
+            rpc_id = str(decoded.get("rpc_id", "")).strip()
+            fut = self._pending_rpcs.get(rpc_id)
+            if fut is not None and not fut.done():
+                fut.set_result(dict(decoded))
+            return True
+
+        if self._ctx is None:
             return False
 
         normalized = normalize_browser_message(decoded)

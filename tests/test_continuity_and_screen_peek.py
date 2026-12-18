@@ -106,7 +106,7 @@ def test_chat_turns_table_pruning_and_chronological_query(tmp_path: Path) -> Non
     )
     store.initialize()
     try:
-        assert store.get_meta("schema_version") == "4"
+        assert store.get_meta("schema_version") == "5"
 
         # Add 6 turns with max_rows=4 -> keeps newest 4 in chronological order
         for idx in range(6):
@@ -911,7 +911,7 @@ def test_overlay_zero_new_imports_and_prompt_prefix_invariance() -> None:
     # Verify plugins.toml [vision] section & STATIC_SYSTEM_PROMPT self-model + prefix invariance
     cfg = tomllib.loads((PROJECT_ROOT / "plugins.toml").read_text(encoding="utf-8"))
     assert cfg["vision"]["allow_assistant_peek"] is True
-    assert ".env" in cfg["vision"]["peek_denylist"]
+    assert isinstance(cfg["vision"]["peek_denylist"], list)
     assert cfg["memory"]["contract_resume_max_hours"] == 6
 
     assert STATIC_SYSTEM_PROMPT.startswith("You are Kiri, ")

@@ -30,6 +30,7 @@ def _clean_short(text: Any, *, max_len: int = 120) -> str:
         "sense.external.event",
         "sense.media.track_repeated",
         "sense.avatar.poked",
+        "sense.avatar.touched",
         "sense.avatar.moved",
     ),
     priority=Priority.LOW,
@@ -47,6 +48,7 @@ class AmbientSensesRule:
         self._external_cooldown_s: float = 30.0
         self._media_repeat_cooldown_s: float = 1800.0
         self._poke_cooldown_s: float = 2.5
+        self._touch_cooldown_s: float = 2.0
         self._move_cooldown_s: float = 8.0
         self._allow_external_bubbles: bool = True
 
@@ -60,6 +62,7 @@ class AmbientSensesRule:
         self._external_cooldown_s = max(0.0, float(cfg.get("external_cooldown_s", 30.0)))
         self._media_repeat_cooldown_s = max(0.0, float(cfg.get("media_repeat_cooldown_s", 1800.0)))
         self._poke_cooldown_s = max(0.0, float(cfg.get("poke_cooldown_s", 2.5)))
+        self._touch_cooldown_s = max(0.0, float(cfg.get("touch_cooldown_s", 2.0)))
         self._move_cooldown_s = max(0.0, float(cfg.get("move_cooldown_s", 8.0)))
         self._allow_external_bubbles = bool(cfg.get("allow_external_bubbles", True))
 
@@ -239,6 +242,39 @@ class AmbientSensesRule:
                     priority=Priority.HIGH,
                     tags=(tier_tag,),
                     context={"poke_count": poke_count},
+                    user_triggered=True,
+                    require_breakpoint=False,
+                )
+            )
+            return
+
+        if topic == "sense.avatar.touched":
+            if state.has_fact("ambient.touch.cooldown"):
+                return
+            if self._touch_cooldown_s > 0.0:
+                state.set_fact("ambient.touch.cooldown", True, ttl_s=self._touch_cooldown_s)
+            zone = str(p.get("zone", "head") or "head").strip().lower()
+            gesture = str(p.get("gesture", "pat") or "pat").strip().lower()
+            intensity = max(1, int(p.get("intensity", 1) or 1))
+            if gesture == "tickle":
+                cat, pose = "touch_tickle", "hype"
+            elif gesture == "tap" or zone == "shoulder":
+                cat, pose = "touch_shoulder", "chill"
+            elif gesture == "bonk":
+                cat, pose = "touch_bonk", "exasperated"
+            elif gesture == "poke":
+                cat, pose = "poke_escalate", "side_eye"
+            else:
+                cat, pose = "touch_pat", "grounded"
+            self._emit_intent(
+                ReactionIntent(
+                    rule_id="ambient_senses",
+                    category=cat,
+                    pose=pose,
+                    mood=pose,
+                    priority=Priority.HIGH,
+                    tags=(zone, gesture),
+                    context={"zone": zone, "gesture": gesture, "intensity": intensity},
                     user_triggered=True,
                     require_breakpoint=False,
                 )

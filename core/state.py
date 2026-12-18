@@ -10,7 +10,15 @@ from typing import Any, Final, Literal
 
 from core.affect import KiriAffectEngine
 from core.bus import Event, EventBus, Priority
-from ui.protocol import is_valid_pose, is_valid_prop, normalize_props
+from ui.protocol import (
+    DEFAULT_OUTFIT,
+    DEFAULT_PERSONALITY,
+    is_valid_personality,
+    is_valid_pose,
+    is_valid_prop,
+    normalize_props,
+    sanitize_outfit_id,
+)
 
 WorkLabel = Literal["flowing", "stuck", "dodging", "unclear"]
 VALID_WORK_LABELS: tuple[str, ...] = ("flowing", "stuck", "dodging", "unclear")
@@ -294,6 +302,16 @@ class KiriStateVector:
                 return ("sense.avatar.poked:annoyed", 60.0, (-0.02, -0.02, -0.04, -0.03, 0.12))
             if poke_count >= 1:
                 return ("sense.avatar.poked:gentle", 30.0, (0.01, 0.04, 0.05, 0.00, -0.06))
+            return None
+
+        if t in ("sense.avatar.touched", "avatar.touched"):
+            gesture = str(payload.get("gesture", "pat") or "pat").strip().lower()
+            if gesture == "tickle":
+                return ("avatar.touched:tickle", 4.0, (0.04, 0.06, 0.05, 0.00, 0.04))
+            if gesture in ("pat", "tap"):
+                return (f"avatar.touched:{gesture}", 4.0, (0.01, 0.03, 0.05, 0.00, -0.05))
+            if gesture in ("bonk", "poke"):
+                return (f"avatar.touched:{gesture}", 10.0, (-0.02, -0.01, -0.03, -0.02, 0.08))
             return None
 
         if t in ("worker.job.finished", "background_job.completed"):
@@ -635,6 +653,12 @@ class CompanionState:
         self._local_system_events: deque[dict[str, str]] = deque(maxlen=20)
         self.pending_approval: Any = None
         self.active_workspace_override: str | None = None
+        self.personality: str = DEFAULT_PERSONALITY
+        self.outfit: str = DEFAULT_OUTFIT
+        self._personality_switched_pending: bool = False
+        from core.personalities import PersonaSettings, load_persona_settings_file
+
+        self.persona_settings: PersonaSettings = load_persona_settings_file()
 
     def attach(self, bus: EventBus) -> None:
         """Subscribe synchronous CRITICAL handlers so state updates before rules read it."""
@@ -724,6 +748,24 @@ class CompanionState:
                 self._on_props_set,
                 priority=Priority.CRITICAL,
                 name="state.props_set",
+            ),
+            bus.subscribe(
+                "state.personality.set",
+                self._on_personality_set,
+                priority=Priority.CRITICAL,
+                name="state.personality_set",
+            ),
+            bus.subscribe(
+                "state.outfit.set",
+                self._on_outfit_set,
+                priority=Priority.CRITICAL,
+                name="state.outfit_set",
+            ),
+            bus.subscribe(
+                "state.persona_settings.set",
+                self._on_persona_settings_set,
+                priority=Priority.CRITICAL,
+                name="state.persona_settings_set",
             ),
         ]
 
@@ -816,8 +858,6 @@ class CompanionState:
 
     def set_frustration(self, active: bool) -> None:
         self.frustration_active = bool(active)
-        if self.frustration_active and self.mood in ("side_eye", "exasperated"):
-            self.mood = "grounded"
 
     def _emit_auto_grounded_event(self) -> None:
         if self._bus is None:
@@ -858,8 +898,6 @@ class CompanionState:
             self.auto_grounded = True
             self.auto_grounded_reason = str(reason or "").strip()
             self.auto_grounded_expires_at = current + eff_ttl
-            if self.mood in ("side_eye", "exasperated"):
-                self.mood = "grounded"
         else:
             self.auto_grounded = False
             self.auto_grounded_reason = ""
@@ -883,8 +921,72 @@ class CompanionState:
         return True
 
     def is_grounded_locked(self, now: float | None = None) -> bool:
-        """Return True if snark_locked, frustration_active, or unexpired auto_grounded is active."""
-        return bool(self.snark_locked or self.frustration_active or self.is_auto_grounded(now))
+        """Return True ONLY when manual Chill Mode (snark_locked) is enabled; never auto-mute user persona."""
+        _ = now
+        return bool(self.snark_locked)
+
+    def set_personality(self, personality: str, *, reason: str = "user") -> bool:
+        """Update active personality profile (built-in or custom); returns True when valid and changed."""
+        del reason
+        from core.personalities import is_valid_personality_with_custom
+
+        p_norm = str(personality or "").strip().lower()
+        custom_map = getattr(self.persona_settings, "custom_personalities", None)
+        if not is_valid_personality_with_custom(p_norm, custom_map):
+            return False
+        changed = p_norm != self.personality
+        self.personality = p_norm
+        if changed:
+            self._personality_switched_pending = True
+        return changed
+
+    def set_persona_settings(
+        self,
+        settings_or_patch: Any,
+        *,
+        persist_file: bool = True,
+    ) -> bool:
+        """Update PersonaSettings (accepts PersonaSettings or partial dict patch) and flag tone pivot on change."""
+        from core.personalities import (
+            PersonaSettings,
+            compute_persona_signature,
+            save_persona_settings_file,
+        )
+
+        old_sig = compute_persona_signature(self.personality, self.outfit, self.persona_settings)
+        if isinstance(settings_or_patch, PersonaSettings):
+            new_settings = settings_or_patch
+        elif isinstance(settings_or_patch, Mapping):
+            new_settings = self.persona_settings.merged_with_patch(settings_or_patch)
+        else:
+            return False
+        self.persona_settings = new_settings
+        new_sig = compute_persona_signature(self.personality, self.outfit, self.persona_settings)
+        changed = new_sig != old_sig
+        if changed:
+            self._personality_switched_pending = True
+        if persist_file:
+            try:
+                save_persona_settings_file(self.persona_settings)
+            except Exception:
+                pass
+        return changed
+
+    def consume_personality_switched(self) -> bool:
+        """Return True once after a personality transition to emit a prompt boundary cue."""
+        val = bool(self._personality_switched_pending)
+        self._personality_switched_pending = False
+        return val
+
+    def set_outfit(self, outfit: str, *, reason: str = "user") -> bool:
+        """Update active outfit pack ID; returns True when changed and flags persona switch for tone fencing."""
+        del reason
+        clean = sanitize_outfit_id(outfit)
+        changed = clean != self.outfit
+        self.outfit = clean
+        if changed:
+            self._personality_switched_pending = True
+        return changed
 
     def set_privacy_mode(self, enabled: bool) -> None:
         self.privacy_mode = bool(enabled)
@@ -933,6 +1035,9 @@ class CompanionState:
             "snark_locked": bool(self.snark_locked),
             "snark_lock_reason": str(self.snark_lock_reason or ""),
             "privacy_mode": bool(self.privacy_mode),
+            "personality": str(self.personality or DEFAULT_PERSONALITY),
+            "outfit": str(self.outfit or DEFAULT_OUTFIT),
+            "persona_settings": self.persona_settings.to_dict(),
             "active_contract": contract_payload,
         }
 
@@ -943,7 +1048,7 @@ class CompanionState:
         contract_resume_max_hours: float = 6.0,
         now_epoch: float | None = None,
     ) -> dict[str, bool]:
-        """Rehydrate persisted snark_locked, privacy_mode, and fresh active_contract."""
+        """Rehydrate persisted snark_locked, privacy_mode, personality, outfit, and fresh active_contract."""
         self._runtime_rehydrated = True
         if not isinstance(snapshot, Mapping):
             return {
@@ -959,6 +1064,15 @@ class CompanionState:
             self.set_snark_lock(locked, reason=reason)
         if "privacy_mode" in snapshot:
             self.set_privacy_mode(bool(snapshot.get("privacy_mode", False)))
+        if "persona_settings" in snapshot and isinstance(snapshot.get("persona_settings"), Mapping):
+            self.set_persona_settings(snapshot["persona_settings"], persist_file=False)
+            self._personality_switched_pending = False
+        if "personality" in snapshot:
+            self.set_personality(str(snapshot.get("personality", DEFAULT_PERSONALITY)), reason="rehydrate")
+            self._personality_switched_pending = False
+        if "outfit" in snapshot:
+            self.set_outfit(str(snapshot.get("outfit", DEFAULT_OUTFIT)), reason="rehydrate")
+            self._personality_switched_pending = False
 
         contract_resumed = False
         contract_expired = False
@@ -1310,3 +1424,16 @@ class CompanionState:
         raw = event.payload.get("props", ())
         if isinstance(raw, Iterable) and not isinstance(raw, (str, bytes)):
             self.set_props(raw)
+
+    def _on_personality_set(self, event: Event) -> None:
+        raw_p = str(event.payload.get("personality", DEFAULT_PERSONALITY) or DEFAULT_PERSONALITY)
+        self.set_personality(raw_p, reason=str(event.payload.get("reason", "bus") or "bus"))
+
+    def _on_outfit_set(self, event: Event) -> None:
+        raw_o = str(event.payload.get("outfit", DEFAULT_OUTFIT) or DEFAULT_OUTFIT)
+        self.set_outfit(raw_o, reason=str(event.payload.get("reason", "bus") or "bus"))
+
+    def _on_persona_settings_set(self, event: Event) -> None:
+        raw = event.payload.get("settings") or event.payload.get("patch")
+        if isinstance(raw, Mapping):
+            self.set_persona_settings(raw, persist_file=True)

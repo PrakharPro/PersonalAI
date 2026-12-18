@@ -24,6 +24,7 @@ from core.bus import Event, Priority
 from core.gate import ReactionIntent
 from core.loader import PluginContext, rule
 from core.memory import DEFAULT_CHAT_TURNS_MAX_ROWS, format_activity_micro_entry, format_familiarity_context
+from core.personalities import get_personality_default_pose, get_personality_profile
 from core.self_model import build_affective_self_digest, format_affective_self_digest_lines
 from core.somatic import SomaticTransducer
 from core.state import CompanionState
@@ -32,6 +33,7 @@ from core.tools.approval_cards import build_approval_card
 from core.tools.registry import ToolContext
 from core.vision import DEFAULT_PEEK_DENYLIST, capture_screen_on_demand, check_sensitive_window
 from plugins.rules.late_night import is_late_night_time
+from ui.protocol import VALID_PERSONALITIES, is_valid_personality, sanitize_outfit_id
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +144,8 @@ _RSI_MERGE_RE = re.compile(r"^(?:/?merge\s+rsi)\s+#?(\d+)$", flags=re.IGNORECASE
 _RSI_REJECT_RE = re.compile(r"^(?:/?reject\s+rsi)\s+#?(\d+)$", flags=re.IGNORECASE)
 _PROJECTS_LIST_EXACT = frozenset({"projects", "/projects"})
 _PROJECT_CANCEL_RE = re.compile(r"^(?:/?project\s+cancel)\s+#?(\d+)$", flags=re.IGNORECASE)
+_PERSONALITY_CMD_RE = re.compile(r"^/personality(?:\s+([a-z0-9_-]+))?$", flags=re.IGNORECASE)
+_OUTFIT_CMD_RE = re.compile(r"^/outfit(?:\s+([a-z0-9_-]+))?$", flags=re.IGNORECASE)
 _CODING_PROCESS_HINTS: tuple[str, ...] = (
     "code.exe",
     "cursor.exe",
@@ -689,6 +693,26 @@ def classify_quick_reply(
             argument=proj_cancel_m.group(1),
         )
 
+    pers_m = _PERSONALITY_CMD_RE.fullmatch(low_norm)
+    if pers_m:
+        return QuickReplyClassification(
+            kind="personality_cmd",
+            mode="banter",
+            needs_vision=False,
+            clean_text=raw,
+            argument=(pers_m.group(1) or "").strip().lower(),
+        )
+
+    outfit_m = _OUTFIT_CMD_RE.fullmatch(low_norm)
+    if outfit_m:
+        return QuickReplyClassification(
+            kind="outfit_cmd",
+            mode="banter",
+            needs_vision=False,
+            clean_text=raw,
+            argument=(outfit_m.group(1) or "").strip().lower(),
+        )
+
     matched_ws, ws_alias = _strip_ci_prefix(raw, _WORKSPACE_SET_PREFIXES)
     if matched_ws:
         return QuickReplyClassification(
@@ -859,6 +883,9 @@ def _extract_hypervigilant_cues(
         "brain.query",
         "state.privacy_mode.set",
         "state.snark_lock.set",
+        "state.personality.set",
+        "state.outfit.set",
+        "state.persona_settings.set",
         "state.contract.set",
         "state.contract.cleared",
         "state.screen_peek.set",
@@ -1629,7 +1656,14 @@ class BrainChatRule:
             self._schedule_runtime_state_persist()
             return
 
-        if event.topic in ("state.snark_lock.set", "state.contract.set", "state.contract.cleared"):
+        if event.topic in (
+            "state.snark_lock.set",
+            "state.personality.set",
+            "state.outfit.set",
+            "state.persona_settings.set",
+            "state.contract.set",
+            "state.contract.cleared",
+        ):
             self._schedule_runtime_state_persist()
             if event.topic in ("state.contract.set", "state.contract.cleared"):
                 self._apply_state_vector_event(self._state(), event.topic, event.payload)
@@ -1673,6 +1707,12 @@ class BrainChatRule:
             self._active_task = None
             if prev_task is not None and not prev_task.done():
                 prev_task.cancel()
+            try:
+                from core.tools.gui_tools import abort_active_gui
+
+                abort_active_gui()
+            except Exception:
+                pass
             self._emit_chat_status("cancelled", "Cancelled")
             return
 
@@ -2398,6 +2438,72 @@ class BrainChatRule:
                     )
                 return
 
+            if classified.kind == "personality_cmd":
+                arg = classified.argument.strip().lower()
+                cur_p = str(getattr(state, "personality", "normal") or "normal") if state is not None else "normal"
+                if not arg:
+                    opts = ", ".join(VALID_PERSONALITIES)
+                    self._emit_reply_intent(
+                        text=f"Active personality: {cur_p}. Available: {opts}. Use /personality <name>.",
+                        pose="grounded" if snark_locked_now else get_personality_default_pose(cur_p),
+                        surface=surface,
+                    )
+                    return
+                if not is_valid_personality(arg):
+                    self._emit_reply_intent(
+                        text=f"Unknown personality '{arg}'. Choose one of: {', '.join(VALID_PERSONALITIES)}.",
+                        pose="grounded" if snark_locked_now else "side_eye",
+                        surface=surface,
+                    )
+                    return
+                if state is not None and hasattr(state, "set_personality"):
+                    state.set_personality(arg, reason="user_chat")
+                self._ctx.bus.emit_nowait(
+                    Event(
+                        topic="state.personality.set",
+                        payload={"personality": arg, "reason": "user_chat"},
+                        source="brain_chat",
+                        priority=Priority.HIGH,
+                    )
+                )
+                self._schedule_runtime_state_persist()
+                prof = get_personality_profile(arg)
+                self._emit_reply_intent(
+                    text=f"Personality set to {prof.label} ({prof.id}).",
+                    pose="grounded" if snark_locked_now else prof.default_pose,
+                    surface=surface,
+                )
+                return
+
+            if classified.kind == "outfit_cmd":
+                arg = classified.argument.strip().lower()
+                cur_o = str(getattr(state, "outfit", "casual") or "casual") if state is not None else "casual"
+                if not arg:
+                    self._emit_reply_intent(
+                        text=f"Active outfit: {cur_o}. Use /outfit <name> (e.g. casual, office, maid, school, home, furry).",
+                        pose="grounded" if snark_locked_now else "chill",
+                        surface=surface,
+                    )
+                    return
+                clean_o = sanitize_outfit_id(arg)
+                if state is not None and hasattr(state, "set_outfit"):
+                    state.set_outfit(clean_o, reason="user_chat")
+                self._ctx.bus.emit_nowait(
+                    Event(
+                        topic="state.outfit.set",
+                        payload={"outfit": clean_o, "reason": "user_chat"},
+                        source="brain_chat",
+                        priority=Priority.HIGH,
+                    )
+                )
+                self._schedule_runtime_state_persist()
+                self._emit_reply_intent(
+                    text=f"Switched outfit to {clean_o}.",
+                    pose="grounded" if snark_locked_now else "chill",
+                    surface=surface,
+                )
+                return
+
             if classified.kind == "privacy_on":
                 if self._ctx.brain is not None:
                     self._ctx.brain.set_privacy_mode(True)
@@ -2590,6 +2696,9 @@ class BrainChatRule:
             else None
         )
 
+        raw_attachments = event.payload.get("attachments")
+        attachments = list(raw_attachments) if isinstance(raw_attachments, list) else []
+
         task = asyncio.create_task(
             self._run_brain_turn(
                 gen=gen,
@@ -2602,6 +2711,7 @@ class BrainChatRule:
                 surface=surface,
                 unanswered_bid_override=unanswered_bid_snap,
                 unanswered_wall_override=unanswered_wall_snap,
+                attachments=attachments,
             ),
             name=f"brain_chat:turn:{gen}",
         )
@@ -2864,6 +2974,34 @@ class BrainChatRule:
                     "Enabled privacy mode (local Ollama only)" if enabled else "Disabled privacy mode (cloud enabled)",
                     trigger_source="user_chat",
                 )
+            elif action_type == "personality_set":
+                p_val = str(action["personality"]).strip().lower()
+                if state is not None and hasattr(state, "set_personality"):
+                    state.set_personality(p_val, reason="brain_action")
+                ctx.bus.emit_nowait(
+                    Event(
+                        topic="state.personality.set",
+                        payload={"personality": p_val, "reason": "brain_action"},
+                        source="brain_chat",
+                        priority=Priority.HIGH,
+                    )
+                )
+                self._schedule_runtime_state_persist()
+                report.state_changes += 1
+            elif action_type == "outfit_set":
+                o_val = sanitize_outfit_id(str(action["outfit"]))
+                if state is not None and hasattr(state, "set_outfit"):
+                    state.set_outfit(o_val, reason="brain_action")
+                ctx.bus.emit_nowait(
+                    Event(
+                        topic="state.outfit.set",
+                        payload={"outfit": o_val, "reason": "brain_action"},
+                        source="brain_chat",
+                        priority=Priority.HIGH,
+                    )
+                )
+                self._schedule_runtime_state_persist()
+                report.state_changes += 1
         if (report.added_count + report.deleted_count + report.updated_count + report.restored_count) > 0:
             self.invalidate_core_memories_cache()
         return report
@@ -2966,6 +3104,18 @@ class BrainChatRule:
             kwargs["loaded_plugins"] = getattr(ctx, "loaded_plugins", None)
         if accepts_var_kw or "load_errors" in tool_fields or "load_errors" in sig_params:
             kwargs["load_errors"] = tuple(getattr(ctx, "load_errors", ()) or ())
+        if accepts_var_kw or "on_tool_event" in tool_fields or "on_tool_event" in sig_params:
+            kwargs["on_tool_event"] = lambda ev: ctx.bus.emit_nowait(
+                Event(topic="chat.tool_trace", payload=dict(ev), source="brain_chat", priority=Priority.HIGH)
+            )
+        if accepts_var_kw or "scheduler" in tool_fields or "scheduler" in sig_params:
+            kwargs["scheduler"] = getattr(self._state(), "scheduler", None)
+        if accepts_var_kw or "voice_engine" in tool_fields or "voice_engine" in sig_params:
+            kwargs["voice_engine"] = getattr(self._state(), "voice_engine", None)
+        if accepts_var_kw or "browser_bridge" in tool_fields or "browser_bridge" in sig_params:
+            lp = getattr(ctx, "loaded_plugins", None)
+            bb_entry = lp.get("sense.browser_bridge") if isinstance(lp, dict) else None
+            kwargs["browser_bridge"] = getattr(bb_entry, "instance", bb_entry) if bb_entry is not None else None
         return ToolContext(**kwargs)
 
     def _build_brain_context_snapshot(
@@ -3017,6 +3167,14 @@ class BrainChatRule:
             inner_life_summary=inner_life_summary,
             somatic_state=somatic_state,
             affect_modulation=affect_modulation,
+            personality=str(getattr(state, "personality", "normal") or "normal") if state is not None else "normal",
+            personality_switched=(
+                bool(state.consume_personality_switched())
+                if (state is not None and hasattr(state, "consume_personality_switched"))
+                else False
+            ),
+            active_outfit=str(getattr(state, "outfit", "casual") or "casual") if state is not None else "casual",
+            persona_settings=getattr(state, "persona_settings", None) if state is not None else None,
         )
 
     async def _finalize_brain_response(
@@ -3078,7 +3236,7 @@ class BrainChatRule:
         final_bubble = resp.bubble
         added_keys: set[tuple[str, str]] = set()
 
-        if not allow_actions or provenance != "user_explicit" or turn_tainted:
+        if not allow_actions or provenance != "user_explicit":
             if resp.actions or resp.action_parse_errors:
                 logger.warning(
                     "Blocked %d action(s) from non-user/untrusted/tainted origin (provenance=%s, session_tainted=%s)",
@@ -3220,6 +3378,21 @@ class BrainChatRule:
                 )
                 realized_f = aff_eng.current_free_energy()
                 ac_m = KiriAffectEngine.compute_affective_charge(expected_f, realized_f)
+                if turn_tainted:
+                    # Invariant 3: if an untrusted tool latched session_tainted mid-turn,
+                    # roll back pre-turn appraisal spikes to strictly cap total T1/T2 drift <= 0.08.
+                    pre_n_cap = meta.get("pre_n")
+                    pre_pa_cap = meta.get("pre_pa")
+                    if pre_n_cap is not None and len(pre_n_cap) == 5:
+                        for j in range(5):
+                            aff_eng.n[j] = float(pre_n_cap[j])
+                    if pre_pa_cap is not None and len(pre_pa_cap) == 3:
+                        for i in range(3):
+                            aff_eng.p_a[i] = float(pre_pa_cap[i])
+                    if pre_tanks is not None and len(pre_tanks) == 5:
+                        for k in range(5):
+                            aff_eng.tanks[k] = float(pre_tanks[k])
+                pre_user_appraisal = meta.get("pre_user_appraisal")
                 appraisal = AppraisalClassifier.classify_turn_outcome(
                     err_norm=err_norm,
                     delta_tanks=delta_tanks,
@@ -3234,34 +3407,60 @@ class BrainChatRule:
                     z_night=z_night,
                     provenance=prov_norm,
                     session_tainted=turn_tainted,
-                    user_text=clean_text,
+                    user_text="" if (pre_user_appraisal is not None and not turn_tainted) else clean_text,
                     turn_tool_failures=tool_fail_count,
                     truncated=truncated,
                     idle_resumed_over_1800s=bool(prev_gap_s is not None and float(prev_gap_s) >= 1800.0),
                 )
-                aff_eng.apply_appraisal_impulse(
-                    appraisal,
-                    ac_m=ac_m,
-                    z_err=min(1.0, 0.40 * tool_fail_count),
-                    provenance=prov_norm,
-                    session_tainted=turn_tainted,
+                pre_handled_cleanly = (
+                    pre_user_appraisal is not None
+                    and not turn_tainted
+                    and tool_fail_count == 0
+                    and not truncated
                 )
-                aff_eng.replenish_affiliation(
-                    z_rec=z_rec,
-                    z_struggle=z_struggle,
-                    z_night=z_night,
-                    provenance=prov_norm,
-                    session_tainted=turn_tainted,
+                pre_was_negative = (
+                    pre_user_appraisal is not None
+                    and (
+                        float(getattr(pre_user_appraisal, "a_pleas", 0.0)) < 0.0
+                        or float(getattr(pre_user_appraisal, "a_ign", 0.0)) >= 0.35
+                    )
                 )
+                if not pre_handled_cleanly:
+                    aff_eng.apply_appraisal_impulse(
+                        appraisal,
+                        ac_m=ac_m,
+                        z_err=min(1.0, 0.40 * tool_fail_count),
+                        provenance=prov_norm,
+                        session_tainted=turn_tainted,
+                    )
+                if not pre_was_negative:
+                    aff_eng.replenish_affiliation(
+                        z_rec=z_rec,
+                        z_struggle=z_struggle,
+                        z_night=z_night,
+                        provenance=prov_norm,
+                        session_tainted=turn_tainted,
+                    )
                 # Strict T3 taint firewall (Invariant 3): only non-tainted user_explicit turns may touch T3 attachment
                 if prov_norm == "user_explicit" and not turn_tainted:
+                    eff_bond = (
+                        float(getattr(pre_user_appraisal, "a_bond", 0.0))
+                        if pre_user_appraisal is not None
+                        else appraisal.a_bond
+                    )
+                    eff_ign = max(
+                        appraisal.a_ign,
+                        float(getattr(pre_user_appraisal, "a_ign", 0.0))
+                        if pre_user_appraisal is not None
+                        else 0.0,
+                    )
                     aff_eng.replenish_curiosity(appraisal.a_nov)
                     aff_eng.update_attachment(
                         provenance=prov_norm,
                         session_tainted=False,
                         c_pre=pre_c,
-                        a_bond=appraisal.a_bond,
-                        a_ign=appraisal.a_ign,
+                        a_bond=eff_bond,
+                        a_ign=eff_ign,
                         z_rec=z_rec,
                     )
                     aff_eng.last_hesitation_ms = turn_hesitation_ms
@@ -3276,15 +3475,32 @@ class BrainChatRule:
                             self._user_msg_len_ewma = 0.80 * self._user_msg_len_ewma + 0.20 * float(len(clean_text))
                     if state_final is not None:
                         state_final.set_fact("affect.last_proactive_unanswered", False)
-                    # Record Zeigarnik affective_residue open loop on high prediction error or self-fault
+                    # Record Zeigarnik affective_residue open loop on high prediction error, relational sting, or self-fault
+                    pre_sting = (
+                        pre_user_appraisal is not None
+                        and (
+                            float(getattr(pre_user_appraisal, "a_pleas", 0.0)) <= -0.45
+                            or float(getattr(pre_user_appraisal, "a_ign", 0.0)) >= 0.45
+                            or float(getattr(pre_user_appraisal, "a_self_err", 0.0)) >= 0.45
+                        )
+                    )
                     if (
                         trusted_user_turn
                         and ctx.memory is not None
                         and hasattr(ctx.memory, "create_open_loop")
                         and resp.provider != "local_fallback"
-                        and (err_norm > 0.70 or appraisal.a_self_err > 0.45)
+                        and (err_norm > 0.70 or appraisal.a_self_err > 0.45 or pre_sting)
                     ):
-                        tension_val = max(0.50, min(0.95, max(err_norm * 0.85, appraisal.a_self_err)))
+                        pre_mag = (
+                            max(
+                                abs(float(getattr(pre_user_appraisal, "a_pleas", 0.0))),
+                                float(getattr(pre_user_appraisal, "a_ign", 0.0)),
+                                float(getattr(pre_user_appraisal, "a_self_err", 0.0)),
+                            )
+                            if pre_sting
+                            else 0.0
+                        )
+                        tension_val = max(0.50, min(0.95, max(err_norm * 0.85, appraisal.a_self_err, pre_mag)))
                         seed_txt = str(getattr(resp, "subvocal", "") or "")[:240]
                         topic_snip = _sanitize_activity_text(clean_text, max_len=90) or "Unsettled turn"
                         try:
@@ -3320,6 +3536,25 @@ class BrainChatRule:
             self._emit_chat_status("thinking", "...")
             await self._sleep_fn(pause_s)
             self._emit_chat_status("idle", "")
+
+        voice_eng = getattr(state_after, "voice_engine", None) if state_after is not None else None
+        p_set = getattr(state_after, "persona_settings", None) if state_after is not None else None
+        if (
+            voice_eng is not None
+            and p_set is not None
+            and bool(getattr(p_set, "voice_enabled", False))
+            and str(final_bubble).strip()
+            and resp.provider != "local_fallback"
+        ):
+            try:
+                voice_eng.speak_async(
+                    str(final_bubble),
+                    personality=str(getattr(state_after, "personality", "normal") or "normal"),
+                    rate_delta=int(getattr(p_set, "voice_rate", 0) or 0),
+                    pitch_delta=int(getattr(p_set, "voice_pitch", 0) or 0),
+                )
+            except Exception:
+                logger.debug("Optional voice speak failed", exc_info=True)
 
         if (
             trusted_user_turn
@@ -3456,8 +3691,15 @@ class BrainChatRule:
         surface: str = "bubble",
         unanswered_bid_override: bool | None = None,
         unanswered_wall_override: Any = None,
+        attachments: Sequence[Mapping[str, Any]] = (),
     ) -> None:
         eff_surface = "chat_window" if str(surface).strip().lower() == "chat_window" else "bubble"
+        try:
+            from core.tools.gui_tools import reset_gui_abort
+
+            reset_gui_abort()
+        except Exception:
+            pass
         try:
             ctx = self._ctx
             if ctx is None or ctx.brain is None or gen != self._generation:
@@ -3491,8 +3733,26 @@ class BrainChatRule:
             )
 
             image_b64: str | None = None
+            if attachments and not privacy_active:
+                for att in attachments:
+                    if isinstance(att, Mapping) and str(att.get("kind", "")).lower() == "image":
+                        ap = Path(str(att.get("path") or ""))
+                        if ap.is_file():
+                            try:
+                                from PIL import Image
+                                from core.vision import encode_pil_image_to_jpeg_b64
+
+                                def _enc_att(p: Path) -> str:
+                                    with Image.open(p) as im:
+                                        return encode_pil_image_to_jpeg_b64(im)[0]
+
+                                image_b64 = await asyncio.to_thread(_enc_att, ap)
+                                break
+                            except Exception:
+                                pass
             if (
-                needs_vision
+                image_b64 is None
+                and needs_vision
                 and provenance != "external_untrusted"
                 and not (state is not None and state.fullscreen_active)
             ):
@@ -3585,6 +3845,8 @@ class BrainChatRule:
                         z_ign=z_ign,
                     )
                 pre_tanks = tuple(aff_eng.tanks)
+                pre_n_before_turn = tuple(aff_eng.n)
+                pre_pa_before_turn = tuple(aff_eng.p_a)
                 pre_c = float(aff_eng.n[3])
                 expected_f = aff_eng.current_free_energy()
                 err_norm = float(aff_eng.last_err_norm)
@@ -3605,6 +3867,13 @@ class BrainChatRule:
                     err_norm = aff_eng.update_interoceptive_errors(z_obs_10d, dt_obs, local_dt=local_dt)
                     if trusted_user_turn:
                         aff_eng.update_circadian_prior(local_dt, True, provenance=prov_norm, session_tainted=False)
+                pre_user_appraisal = None
+                if trusted_user_turn and clean_text and hasattr(aff_eng, "apply_pre_turn_user_appraisal"):
+                    pre_user_appraisal = aff_eng.apply_pre_turn_user_appraisal(
+                        clean_text,
+                        provenance=prov_norm,
+                        session_tainted=False,
+                    )
                 val_now, _ar_now, _dom_now = aff_eng.core_affect()
                 if val_now < -0.25:
                     if self._neg_valence_since_wall is None:
@@ -3626,6 +3895,8 @@ class BrainChatRule:
                     affect_query_vec = aff_eng.affect_query_vector()
                 affect_turn_meta = {
                     "pre_tanks": pre_tanks,
+                    "pre_n": pre_n_before_turn,
+                    "pre_pa": pre_pa_before_turn,
                     "pre_c": pre_c,
                     "expected_f": expected_f,
                     "err_norm": err_norm,
@@ -3634,6 +3905,7 @@ class BrainChatRule:
                     "z_struggle": z_struggle,
                     "z_night": z_night,
                     "prev_gap_s": prev_gap_s,
+                    "pre_user_appraisal": pre_user_appraisal,
                 }
 
             rolling_summary = ""
@@ -3924,6 +4196,15 @@ class BrainChatRule:
                 autonomic_continuity_trace=autonomic_continuity_trace,
                 affect_modulation=affect_modulation,
                 affective_self_digest=affective_self_digest,
+                personality=str(getattr(state, "personality", "normal") or "normal") if state is not None else "normal",
+                personality_switched=(
+                    bool(state.consume_personality_switched())
+                    if (state is not None and hasattr(state, "consume_personality_switched"))
+                    else False
+                ),
+                active_outfit=str(getattr(state, "outfit", "casual") or "casual") if state is not None else "casual",
+                persona_settings=getattr(state, "persona_settings", None) if state is not None else None,
+                attachments=tuple(dict(a) for a in attachments if isinstance(a, Mapping)),
             )
 
             effort_override: str | None = None
@@ -4091,6 +4372,11 @@ class BrainChatRule:
                             recent_diary_lines=getattr(brain_ctx, "recent_diary_lines", ()),
                             somatic_state=getattr(brain_ctx, "somatic_state", ""),
                             affect_modulation=getattr(brain_ctx, "affect_modulation", None),
+                            personality=getattr(brain_ctx, "personality", "normal"),
+                            personality_switched=False,
+                            active_outfit=getattr(brain_ctx, "active_outfit", "casual"),
+                            persona_settings=getattr(brain_ctx, "persona_settings", None),
+                            attachments=getattr(brain_ctx, "attachments", ()),
                         )
                         try:
                             respond_kw: dict[str, Any] = {

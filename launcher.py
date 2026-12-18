@@ -281,6 +281,41 @@ class UpgradeSupervisor:
         reason: str,
         stderr_tail: str,
     ) -> bool:
+        raw_backup_dir = str(upgrade_state.get("backup_dir", "") or "").strip()
+        if raw_backup_dir:
+            backup_path = Path(raw_backup_dir)
+            if backup_path.is_dir():
+                try:
+                    from core.tools.self_guard import restore_backup_dir
+
+                    restored_files = restore_backup_dir(backup_path, repo_root=self.repo_root)
+                except Exception as exc:
+                    logger.error("Rollback from backup_dir %s failed: %s", backup_path, exc)
+                    return False
+
+                self._clear_upgrade_state()
+                record = {
+                    "event": "rsi_rollback",
+                    "run_id": upgrade_state.get("run_id"),
+                    "rollback_sha": str(upgrade_state.get("rollback_sha", "") or ""),
+                    "backup_dir": raw_backup_dir,
+                    "restored_files": restored_files,
+                    "target_branch": str(upgrade_state.get("target_branch", "") or ""),
+                    "started_at": str(upgrade_state.get("started_at", "") or ""),
+                    "rolled_back_at": _utc_now_iso(),
+                    "reason": str(reason),
+                    "stderr_tail": str(stderr_tail or "")[-2000:],
+                }
+                write_json_atomic(self.rollback_log_path, record)
+                self.rollback_count += 1
+                logger.warning(
+                    "Restored %d file(s) from self-edit backup %s after failed boot (%s)",
+                    len(restored_files),
+                    backup_path.name,
+                    reason,
+                )
+                return True
+
         rollback_sha = str(upgrade_state.get("rollback_sha", "") or "").strip()
         if not _GIT_SHA_RE.fullmatch(rollback_sha):
             logger.error("Invalid rollback_sha %r in %s; cannot run git reset", rollback_sha, self.upgrade_state_path)

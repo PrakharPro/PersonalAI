@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+import json
 import logging
 import os
+from pathlib import Path
 import time
 from collections.abc import Iterable, Mapping
 from datetime import datetime
@@ -15,13 +17,18 @@ from websockets.exceptions import ConnectionClosed
 from core.bus import Event, Priority
 from core.loader import PluginContext, reaction
 from ui.protocol import (
+    DEFAULT_OUTFIT,
+    DEFAULT_PERSONALITY,
     VALID_SPATIAL_MODES,
     decode_message,
     encode_message,
     is_valid_activity_kind,
+    is_valid_personality,
     is_valid_pose,
     is_valid_prop,
     is_valid_spatial_mode,
+    is_valid_touch_gesture,
+    is_valid_touch_zone,
     msg_activity_status,
     msg_approval_request,
     msg_approval_resolved,
@@ -34,7 +41,11 @@ from ui.protocol import (
     msg_perf_stats,
     msg_project_progress,
     msg_set_ambient_env,
+    msg_set_gui_ghost,
     msg_set_inner_state,
+    msg_set_outfit,
+    msg_set_persona_settings,
+    msg_set_personality,
     msg_set_pose,
     msg_set_props,
     msg_set_spatial_mode,
@@ -42,11 +53,58 @@ from ui.protocol import (
     msg_show_bubble,
     msg_shutdown,
     msg_sync,
+    msg_tool_trace,
     msg_window_geometry,
     normalize_props,
+    sanitize_outfit_id,
 )
 
 logger = logging.getLogger(__name__)
+
+_OUTFIT_CANONICAL_ORDER: tuple[str, ...] = (
+    "casual",
+    "office",
+    "maid",
+    "school",
+    "home",
+    "furry",
+)
+_DEFAULT_ASSETS_DIR = Path(__file__).resolve().parent.parent.parent / "ui" / "assets"
+
+
+def _discover_outfits(assets_dir: Path | None = None) -> list[dict[str, Any]]:
+    """Discover installed outfit packs under ui/assets/outfits/*/outfit.json plus legacy bust."""
+    base = assets_dir or _DEFAULT_ASSETS_DIR
+    outfits_root = base / "outfits"
+    found: dict[str, dict[str, Any]] = {}
+    if outfits_root.is_dir():
+        for entry in outfits_root.iterdir():
+            if not entry.is_dir():
+                continue
+            manifest_path = entry / "outfit.json"
+            if not manifest_path.is_file():
+                continue
+            oid = sanitize_outfit_id(entry.name)
+            label = oid.replace("_", " ").replace("-", " ").title()
+            framing = "full_body"
+            try:
+                raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    label = str(raw.get("label", label) or label).strip()
+                    framing = str(raw.get("framing", framing) or framing).strip()
+            except Exception:
+                pass
+            found[oid] = {"id": oid, "label": label, "framing": framing}
+
+    ordered: list[dict[str, Any]] = []
+    for key in _OUTFIT_CANONICAL_ORDER:
+        if key in found:
+            ordered.append(found.pop(key))
+    for key in sorted(found):
+        ordered.append(found[key])
+    if (base / "chill.png").is_file():
+        ordered.append({"id": "casual_bust", "label": "Casual (Bust)", "framing": "bust"})
+    return ordered
 
 
 @reaction("avatar_ws", description="Loopback WebSocket bridge for the detached PySide6 overlay")
@@ -250,6 +308,18 @@ class AvatarWsReaction:
                 name="avatar_ws.screen_peek_sync",
             ),
             ctx.bus.subscribe(
+                "state.personality.set",
+                self._on_personality_event,
+                priority=Priority.NORMAL,
+                name="avatar_ws.personality_sync",
+            ),
+            ctx.bus.subscribe(
+                "state.outfit.set",
+                self._on_outfit_event,
+                priority=Priority.NORMAL,
+                name="avatar_ws.outfit_sync",
+            ),
+            ctx.bus.subscribe(
                 "chat.assistant.reply",
                 self._on_chat_assistant_reply,
                 priority=Priority.HIGH,
@@ -332,6 +402,24 @@ class AvatarWsReaction:
                 self._on_project_run_finished,
                 priority=Priority.NORMAL,
                 name="avatar_ws.project_run_finished",
+            ),
+            ctx.bus.subscribe(
+                "state.persona_settings.set",
+                self._on_persona_settings_event,
+                priority=Priority.HIGH,
+                name="avatar_ws.persona_settings_set",
+            ),
+            ctx.bus.subscribe(
+                "chat.tool_trace",
+                self._on_chat_tool_trace,
+                priority=Priority.HIGH,
+                name="avatar_ws.chat_tool_trace",
+            ),
+            ctx.bus.subscribe(
+                "overlay.gui_ghost.set",
+                self._on_gui_ghost_set,
+                priority=Priority.HIGH,
+                name="avatar_ws.gui_ghost_set",
             ),
         ]
         logger.info("Avatar WebSocket server listening on ws://%s:%d", host, self.bound_port)
@@ -561,6 +649,7 @@ class AvatarWsReaction:
             "ambient_env": dict(self._ambient_env),
             "familiarity": self._build_familiarity_payload(state),
             "activity_status": dict(self._activity_status),
+            "available_outfits": _discover_outfits(),
         }
         if state is None:
             return base
@@ -577,8 +666,13 @@ class AvatarWsReaction:
                 "privacy_mode": bool(getattr(state, "privacy_mode", False)),
                 "allow_assistant_peek": bool(getattr(state, "allow_assistant_peek", True)),
                 "auto_grounded": auto_grounded,
+                "personality": str(getattr(state, "personality", DEFAULT_PERSONALITY) or DEFAULT_PERSONALITY),
+                "outfit": str(getattr(state, "outfit", DEFAULT_OUTFIT) or DEFAULT_OUTFIT),
             }
         )
+        p_set = getattr(state, "persona_settings", None)
+        if p_set is not None and hasattr(p_set, "to_dict"):
+            base["persona_settings"] = p_set.to_dict()
         sv_payload = self._build_state_vector_payload(state)
         if sv_payload is not None:
             base["state_vector"] = sv_payload
@@ -668,23 +762,29 @@ class AvatarWsReaction:
             req_mode = str(msg.get("mode", "auto")).strip().lower()
             if req_mode not in ("auto", "banter", "tutor"):
                 req_mode = "auto"
-            if text:
+            raw_attachments = msg.get("attachments")
+            attachments = [dict(a) for a in raw_attachments if isinstance(a, Mapping)] if isinstance(raw_attachments, list) else []
+            if text or attachments:
+                display_text = text or f"[Attached {len(attachments)} item(s)]"
                 await self._record_and_broadcast_chat_message(
                     role="user",
-                    text=text,
+                    text=display_text,
                     source="chat_window",
                     used_vision=include_vision,
                 )
+                payload_qr: dict[str, Any] = {
+                    "text": text or "Please inspect the attached file(s).",
+                    "include_vision": include_vision,
+                    "provenance": "user_explicit",
+                    "surface": "chat_window",
+                    "requested_mode": req_mode,
+                }
+                if attachments:
+                    payload_qr["attachments"] = attachments
                 await self._ctx.bus.publish(
                     Event(
                         topic="user.quick_reply",
-                        payload={
-                            "text": text,
-                            "include_vision": include_vision,
-                            "provenance": "user_explicit",
-                            "surface": "chat_window",
-                            "requested_mode": req_mode,
-                        },
+                        payload=payload_qr,
                         source="avatar_ws",
                         priority=Priority.HIGH,
                     )
@@ -812,6 +912,94 @@ class AvatarWsReaction:
                 )
             )
             await self._maybe_broadcast_inner_state()
+        elif msg_type == "avatar_touched":
+            zone = str(msg.get("zone", "head") or "head").strip().lower()
+            gesture = str(msg.get("gesture", "pat") or "pat").strip().lower()
+            intensity = max(1, int(msg.get("intensity", 1) or 1))
+            if is_valid_touch_zone(zone) and is_valid_touch_gesture(gesture):
+                state = self._ctx.state
+                if state is not None and getattr(state, "state_vector", None) is not None:
+                    sv = state.state_vector
+                    if hasattr(sv, "apply_event"):
+                        sv.apply_event(
+                            "sense.avatar.touched",
+                            {"zone": zone, "gesture": gesture, "intensity": intensity},
+                        )
+                if state is not None and getattr(state, "affect_engine", None) is not None:
+                    try:
+                        from core.affect import AppraisalClassifier
+
+                        av = AppraisalClassifier.classify_bus_event(
+                            "sense.avatar.touched",
+                            {"zone": zone, "gesture": gesture, "intensity": intensity},
+                        )
+                        state.affect_engine.apply_appraisal_impulse(av, provenance="user_explicit")
+                    except Exception:
+                        pass
+                await self._ctx.bus.publish(
+                    Event(
+                        topic="sense.avatar.touched",
+                        payload={"zone": zone, "gesture": gesture, "intensity": intensity},
+                        source="avatar_ws",
+                        priority=Priority.NORMAL,
+                    )
+                )
+                await self._maybe_broadcast_inner_state()
+        elif msg_type == "request_personality":
+            from core.personalities import is_valid_personality_with_custom
+
+            raw_p = str(msg.get("personality", "") or "").strip().lower()
+            state = self._ctx.state
+            custom_map = getattr(getattr(state, "persona_settings", None), "custom_personalities", None)
+            if is_valid_personality(raw_p) or is_valid_personality_with_custom(raw_p, custom_map):
+                reason = str(msg.get("reason", "user") or "user")
+                if state is not None and hasattr(state, "set_personality"):
+                    state.set_personality(raw_p, reason=reason)
+                await self._ctx.bus.publish(
+                    Event(
+                        topic="state.personality.set",
+                        payload={"personality": raw_p, "reason": reason},
+                        source="avatar_ws",
+                        priority=Priority.HIGH,
+                    )
+                )
+        elif msg_type == "request_persona_settings":
+            patch = msg.get("patch")
+            if isinstance(patch, Mapping):
+                reason = str(msg.get("reason", "user") or "user")
+                state = self._ctx.state
+                if state is not None and hasattr(state, "set_persona_settings"):
+                    state.set_persona_settings(patch, persist_file=True)
+                    voice_eng = getattr(state, "voice_engine", None)
+                    if voice_eng is not None and hasattr(voice_eng, "set_enabled"):
+                        voice_eng.set_enabled(
+                            bool(state.persona_settings.voice_enabled),
+                            hotkey=str(state.persona_settings.voice_hotkey or "ctrl+alt+v"),
+                        )
+                    await self._ctx.bus.publish(
+                        Event(
+                            topic="state.persona_settings.set",
+                            payload={"settings": state.persona_settings.to_dict(), "reason": reason},
+                            source="avatar_ws",
+                            priority=Priority.HIGH,
+                        )
+                    )
+        elif msg_type == "request_outfit":
+            raw_o = str(msg.get("outfit", "") or "").strip()
+            if raw_o:
+                clean_o = sanitize_outfit_id(raw_o)
+                reason = str(msg.get("reason", "user") or "user")
+                state = self._ctx.state
+                if state is not None and hasattr(state, "set_outfit"):
+                    state.set_outfit(clean_o, reason=reason)
+                await self._ctx.bus.publish(
+                    Event(
+                        topic="state.outfit.set",
+                        payload={"outfit": clean_o, "reason": reason},
+                        source="avatar_ws",
+                        priority=Priority.HIGH,
+                    )
+                )
         elif msg_type == "avatar_spatial_event":
             ev_name = str(msg.get("event", "") or "").strip()
             x = int(msg.get("x", 0) or 0)
@@ -1378,6 +1566,62 @@ class AvatarWsReaction:
                 **self._state_sync_kwargs(),
             )
         )
+
+    async def _on_personality_event(self, event: Event) -> None:
+        state = self._ctx.state if self._ctx is not None else None
+        raw_p = str(
+            event.payload.get(
+                "personality",
+                getattr(state, "personality", DEFAULT_PERSONALITY) if state is not None else DEFAULT_PERSONALITY,
+            )
+        ).strip().lower()
+        p_norm = raw_p if is_valid_personality(raw_p) else DEFAULT_PERSONALITY
+        reason = str(event.payload.get("reason", "state") or "state")
+        await self._broadcast(msg_set_personality(p_norm, reason=reason))
+        await self._on_state_sync(event)
+
+    async def _on_outfit_event(self, event: Event) -> None:
+        state = self._ctx.state if self._ctx is not None else None
+        raw_o = str(
+            event.payload.get(
+                "outfit",
+                getattr(state, "outfit", DEFAULT_OUTFIT) if state is not None else DEFAULT_OUTFIT,
+            )
+        )
+        o_norm = sanitize_outfit_id(raw_o)
+        reason = str(event.payload.get("reason", "state") or "state")
+        await self._broadcast(
+            msg_set_outfit(o_norm, available_outfits=_discover_outfits(), reason=reason)
+        )
+        await self._on_state_sync(event)
+
+    async def _on_persona_settings_event(self, event: Event) -> None:
+        state = self._ctx.state if self._ctx is not None else None
+        raw_settings = event.payload.get("settings")
+        if not isinstance(raw_settings, Mapping) and state is not None and hasattr(state, "persona_settings"):
+            raw_settings = state.persona_settings.to_dict()
+        if isinstance(raw_settings, Mapping):
+            reason = str(event.payload.get("reason", "state") or "state")
+            await self._broadcast(msg_set_persona_settings(raw_settings, reason=reason))
+        await self._on_state_sync(event)
+
+    async def _on_chat_tool_trace(self, event: Event) -> None:
+        p = event.payload or {}
+        payload = msg_tool_trace(
+            trace_id=str(p.get("trace_id") or ""),
+            tool_name=str(p.get("tool_name") or ""),
+            status=str(p.get("status") or "running"),
+            args_preview=str(p.get("args_preview") or ""),
+            summary=str(p.get("summary") or ""),
+            output_preview=str(p.get("output_preview") or ""),
+            duration_ms=int(p.get("duration_ms") or 0),
+        )
+        async with self._chat_order_lock:
+            await self._broadcast_chat(payload)
+
+    async def _on_gui_ghost_set(self, event: Event) -> None:
+        ghosted = bool((event.payload or {}).get("ghosted", False))
+        await self._broadcast(msg_set_gui_ghost(ghosted))
 
     async def _on_ambient_set(self, event: Event) -> None:
         p = event.payload

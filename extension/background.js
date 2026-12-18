@@ -121,8 +121,15 @@ function connectNativeBridge() {
     }
 
     nextPort.onMessage.addListener((msg) => {
-      if (msg && typeof msg === "object" && msg.ok === true) {
+      if (!msg || typeof msg !== "object") {
+        return;
+      }
+      if (msg.ok === true) {
         void saveSessionState({ reconnectAttempt: 0 });
+        return;
+      }
+      if (msg.type === "rpc_request" && msg.rpc_id) {
+        void handleRpcRequest(msg);
       }
     });
 
@@ -130,13 +137,174 @@ function connectNativeBridge() {
       if (port === nextPort) {
         port = null;
       }
-      // Read lastError to avoid unchecked runtime.lastError warnings.
       void chrome.runtime.lastError;
       void scheduleReconnect();
     });
   } catch (_err) {
     port = null;
     void scheduleReconnect();
+  }
+}
+
+async function resolveTargetTabId(rawTabId) {
+  if (typeof rawTabId === "number" && Number.isFinite(rawTabId) && rawTabId > 0) {
+    return rawTabId;
+  }
+  const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (Array.isArray(active) && active.length > 0 && active[0].id) {
+    return active[0].id;
+  }
+  const anyTabs = await chrome.tabs.query({});
+  if (Array.isArray(anyTabs) && anyTabs.length > 0 && anyTabs[0].id) {
+    return anyTabs[0].id;
+  }
+  throw new Error("No open browser tabs found.");
+}
+
+async function handleRpcRequest(msg) {
+  const rpcId = String(msg.rpc_id || "");
+  const action = String(msg.action || "");
+  const params = msg.params && typeof msg.params === "object" ? msg.params : {};
+  try {
+    let result = null;
+    if (action === "list_tabs") {
+      const tabs = await chrome.tabs.query({});
+      result = (tabs || []).map((t) => ({
+        id: t.id,
+        window_id: t.windowId,
+        active: Boolean(t.active),
+        pinned: Boolean(t.pinned),
+        title: String(t.title || "").slice(0, 200),
+        url: String(t.url || "").slice(0, 500),
+      }));
+    } else if (action === "open_tab") {
+      const created = await chrome.tabs.create({
+        url: String(params.url || "about:blank"),
+        active: params.active !== false,
+      });
+      result = { id: created.id, url: created.url || params.url, active: Boolean(created.active) };
+    } else if (action === "close_tab") {
+      const tid = await resolveTargetTabId(params.tab_id);
+      await chrome.tabs.remove(tid);
+      result = { closed_tab_id: tid };
+    } else if (action === "focus_tab") {
+      const tid = await resolveTargetTabId(params.tab_id);
+      const tab = await chrome.tabs.update(tid, { active: true });
+      if (tab && tab.windowId) {
+        await chrome.windows.update(tab.windowId, { focused: true });
+      }
+      result = { focused_tab_id: tid };
+    } else if (action === "navigate") {
+      const tid = await resolveTargetTabId(params.tab_id);
+      const updated = await chrome.tabs.update(tid, { url: String(params.url || "") });
+      result = { id: updated.id, url: updated.url || params.url };
+    } else if (action === "read_page") {
+      const tid = await resolveTargetTabId(params.tab_id);
+      const maxChars = Math.max(500, Math.min(30000, Number(params.max_chars || 16000)));
+      const injected = await chrome.scripting.executeScript({
+        target: { tabId: tid },
+        args: [maxChars],
+        func: (limit) => {
+          const text = String(document.body ? document.body.innerText : "").replace(/\s+\n/g, "\n").trim().slice(0, limit);
+          const selectors = "a,button,input,textarea,select,[role='button'],[role='link'],[contenteditable='true']";
+          const els = Array.from(document.querySelectorAll(selectors)).slice(0, 120);
+          const interactive = [];
+          els.forEach((el, idx) => {
+            const rect = el.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) return;
+            const kid = idx + 1;
+            el.setAttribute("data-kiri-id", String(kid));
+            interactive.push({
+              kiri_id: kid,
+              tag: el.tagName.toLowerCase(),
+              type: el.getAttribute("type") || "",
+              text: String(el.innerText || el.value || el.getAttribute("aria-label") || el.getAttribute("placeholder") || "").trim().slice(0, 100),
+              href: el.getAttribute("href") || "",
+            });
+          });
+          return { title: document.title, url: location.href, text, interactive };
+        },
+      });
+      result = injected && injected[0] ? injected[0].result : null;
+    } else if (action === "click") {
+      const tid = await resolveTargetTabId(params.tab_id);
+      const injected = await chrome.scripting.executeScript({
+        target: { tabId: tid },
+        args: [params.kiri_id || null, params.selector || null, params.text || null],
+        func: (kiriId, selector, textQuery) => {
+          let el = null;
+          if (kiriId) el = document.querySelector(`[data-kiri-id="${kiriId}"]`);
+          if (!el && selector) el = document.querySelector(selector);
+          if (!el && textQuery) {
+            const q = String(textQuery).toLowerCase();
+            el = Array.from(document.querySelectorAll("a,button,[role='button'],input[type='submit']")).find((n) =>
+              String(n.innerText || n.value || n.getAttribute("aria-label") || "").toLowerCase().includes(q)
+            );
+          }
+          if (!el) return { clicked: false, error: "Element not found" };
+          el.scrollIntoView({ block: "center", behavior: "instant" });
+          el.click();
+          return { clicked: true, tag: el.tagName.toLowerCase() };
+        },
+      });
+      result = injected && injected[0] ? injected[0].result : null;
+    } else if (action === "type") {
+      const tid = await resolveTargetTabId(params.tab_id);
+      const injected = await chrome.scripting.executeScript({
+        target: { tabId: tid },
+        args: [params.kiri_id || null, params.selector || null, String(params.text || ""), Boolean(params.submit)],
+        func: (kiriId, selector, val, submit) => {
+          let el = null;
+          if (kiriId) el = document.querySelector(`[data-kiri-id="${kiriId}"]`);
+          if (!el && selector) el = document.querySelector(selector);
+          if (!el) el = document.activeElement;
+          if (!el) return { typed: false, error: "Input element not found" };
+          el.focus();
+          if ("value" in el) {
+            el.value = val;
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+            el.dispatchEvent(new Event("change", { bubbles: true }));
+          } else if (el.isContentEditable) {
+            el.textContent = val;
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+          }
+          if (submit) {
+            el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true }));
+            if (el.form && typeof el.form.requestSubmit === "function") {
+              el.form.requestSubmit();
+            }
+          }
+          return { typed: true, chars: val.length };
+        },
+      });
+      result = injected && injected[0] ? injected[0].result : null;
+    } else if (action === "eval") {
+      const tid = await resolveTargetTabId(params.tab_id);
+      const injected = await chrome.scripting.executeScript({
+        target: { tabId: tid },
+        world: "MAIN",
+        args: [String(params.code || "")],
+        func: (code) => {
+          const val = (0, eval)(code);
+          try {
+            return JSON.parse(JSON.stringify(val));
+          } catch (_e) {
+            return String(val);
+          }
+        },
+      });
+      result = injected && injected[0] ? injected[0].result : null;
+    } else {
+      throw new Error(`Unknown browser RPC action: ${action}`);
+    }
+    sendToNative({ type: "rpc_response", rpc_id: rpcId, ok: true, result });
+  } catch (err) {
+    sendToNative({
+      type: "rpc_response",
+      rpc_id: rpcId,
+      ok: false,
+      error: err && err.message ? String(err.message) : String(err),
+    });
   }
 }
 
@@ -186,11 +354,7 @@ function scheduleTabCountEvaluation() {
   tabDebounceTimerId = setTimeout(() => {
     tabDebounceTimerId = null;
     void evaluateTabCount();
-  }, RECONNECT_TAB_DELAY());
-}
-
-function RECONNECT_TAB_DELAY() {
-  return TAB_DEBOUNCE_MS;
+  }, TAB_DEBOUNCE_MS);
 }
 
 if (chrome.tabs) {

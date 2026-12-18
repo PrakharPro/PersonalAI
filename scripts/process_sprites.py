@@ -14,11 +14,19 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 RAW_DIR = PROJECT_ROOT / "data" / "raw_sprites"
 RAW_PROPS_DIR = RAW_DIR / "props"
+RAW_OUTFITS_DIR = PROJECT_ROOT / "data" / "raw_outfits"
 ASSETS_DIR = PROJECT_ROOT / "ui" / "assets"
 PROPS_DIR = ASSETS_DIR / "props"
+OUTFITS_DIR = ASSETS_DIR / "outfits"
 KIRI_RIG_DIR = PROJECT_ROOT / "assets" / "kiri"
 KIRI_MANIFEST_PATH = KIRI_RIG_DIR / "manifest.json"
 QC_SHEET_PATH = PROJECT_ROOT / "data" / "sprite_qc_sheet.png"
+
+FULL_BODY_W = 280
+FULL_BODY_H = 520
+FULL_BODY_LOGICAL = (140, 260)
+FULL_BODY_BOTTOM_Y = 514
+FULL_BODY_TARGET_H = 476
 
 POSES: tuple[str, ...] = (
     "chill",
@@ -211,14 +219,15 @@ def remove_background_clean(img: Image.Image) -> Image.Image:
     bg_labels, _, touches_border = label_runs(cand_bg, connectivity=4)
 
     bg_mask = touches_border[bg_labels]
-    # Pass 2: strictly enclosed high-chroma green holes (e.g., mug handle, hair-neck pockets)
+    # Pass 2: strictly enclosed high-chroma green holes (e.g., mug handle, hair-neck pockets, arm-torso gaps)
     if key_green_dom > 60.0:
-        hole_labels, _, hole_border = label_runs(green_dom > 35.0, connectivity=4)
+        hole_labels, hole_areas, hole_border = label_runs(green_dom > 24.0, connectivity=4)
+        max_hole = int(0.03 * h * w)
         for cid in range(1, len(hole_border)):
-            if hole_border[cid]:
+            if hole_border[cid] or hole_areas[cid] > max_hole:
                 continue
             comp_mask = hole_labels == cid
-            if float(np.median(green_dom[comp_mask])) > 45.0 or float(np.median(dist[comp_mask])) < 60.0:
+            if float(np.median(green_dom[comp_mask])) > 28.0 or float(np.median(dist[comp_mask])) < 85.0:
                 bg_mask |= comp_mask
 
     alpha_f = np.where(bg_mask, 0.0, 255.0)
@@ -1037,6 +1046,540 @@ def generate_qc_sheet(
     return QC_SHEET_PATH
 
 
+def remove_background_dynamic(img: Image.Image) -> Image.Image:
+    """Remove flat chroma background (green, magenta, or neutral) using flood-fill + despill."""
+    rgba = img.convert("RGBA")
+    arr = np.asarray(rgba, dtype=np.uint8).copy()
+    h, w, _ = arr.shape
+    if h < 16 or w < 16:
+        return rgba
+
+    corner_alphas = [int(arr[0, 0, 3]), int(arr[0, w - 1, 3]), int(arr[h - 1, 0, 3]), int(arr[h - 1, w - 1, 3])]
+    transparent_ratio = float((arr[:, :, 3] < 10).mean())
+    if all(a == 0 for a in corner_alphas) and transparent_ratio > 0.15:
+        alpha = arr[:, :, 3]
+        alpha[alpha < 10] = 0
+        arr[:, :, 3] = alpha
+        arr[alpha == 0, :3] = (24, 22, 24)
+        return Image.fromarray(arr, mode="RGBA")
+
+    rgb = arr[:, :, :3].astype(np.float32)
+    border_samples = np.concatenate(
+        [
+            rgb[:8, :, :].reshape(-1, 3),
+            rgb[h - 8 :, :, :].reshape(-1, 3),
+            rgb[:, :8, :].reshape(-1, 3),
+            rgb[:, w - 8 :, :].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    b_key = np.median(border_samples, axis=0)
+    green_key_dom = float(b_key[1] - max(b_key[0], b_key[2]))
+    mag_key_dom = float(min(b_key[0], b_key[2]) - b_key[1])
+
+    if green_key_dom > 40.0:
+        return remove_background_clean(img)
+
+    diff = rgb - b_key[None, None, :]
+    dist = np.sqrt(np.sum(diff * diff, axis=2))
+    if mag_key_dom > 40.0:
+        mag_dom = np.minimum(rgb[:, :, 0], rgb[:, :, 2]) - rgb[:, :, 1]
+        cand_bg = ((dist < 85.0) & (mag_dom > 25.0)) | (mag_dom > 55.0)
+    else:
+        cand_bg = dist < 38.0
+
+    bg_labels, _, touches_border = label_runs(cand_bg, connectivity=4)
+    bg_mask = touches_border[bg_labels]
+
+    # Enclosed background pockets matching b_key closely
+    hole_labels, _, hole_border = label_runs(dist < 42.0, connectivity=4)
+    for cid in range(1, len(hole_border)):
+        if not hole_border[cid]:
+            comp_mask = hole_labels == cid
+            if float(np.median(dist[comp_mask])) < 32.0:
+                bg_mask |= comp_mask
+
+    alpha_f = np.where(bg_mask, 0.0, 255.0)
+    near_bg = _dilate_mask(bg_mask, 3) & (~bg_mask)
+    if mag_key_dom > 40.0:
+        mag_dom = np.minimum(rgb[:, :, 0], rgb[:, :, 2]) - rgb[:, :, 1]
+        fringe = near_bg & (mag_dom > 18.0)
+        if fringe.any():
+            cov = np.clip(1.0 - (mag_dom[fringe] - 12.0) / 70.0, 0.0, 1.0)
+            alpha_f[fringe] = np.minimum(alpha_f[fringe], cov * 255.0)
+    else:
+        fringe = near_bg & (dist < 48.0)
+        if fringe.any():
+            cov = np.clip((dist[fringe] - 14.0) / 34.0, 0.0, 1.0)
+            alpha_f[fringe] = np.minimum(alpha_f[fringe], cov * 255.0)
+
+    alpha_u8 = np.clip(np.round(alpha_f), 0, 255).astype(np.uint8)
+    alpha_u8[alpha_u8 < 10] = 0
+    fg_labels, fg_areas, _ = label_runs(alpha_u8 > 20, connectivity=8)
+    min_speck = max(12, int(round(0.00005 * h * w)))
+    tiny = fg_areas[fg_labels] < min_speck
+    alpha_u8[tiny & (fg_labels > 0)] = 0
+
+    out = np.empty((h, w, 4), dtype=np.uint8)
+    out[:, :, :3] = np.clip(np.round(rgb), 0, 255).astype(np.uint8)
+    out[:, :, 3] = alpha_u8
+    out[alpha_u8 == 0, :3] = (24, 22, 24)
+    return Image.fromarray(out, mode="RGBA")
+
+
+def slice_sprite_sheet(
+    clean_rgba: Image.Image,
+    *,
+    expected_cols: int,
+    expected_rows: int = 1,
+) -> list[Image.Image]:
+    """Split a cleaned RGBA sprite sheet into (expected_rows * expected_cols) cells via alpha valleys."""
+    arr = np.asarray(clean_rgba)
+    opaque = arr[:, :, 3] > 25
+    ys_all, xs_all = np.nonzero(opaque)
+    if len(xs_all) > 0 and len(ys_all) > 0:
+        sx0, sy0, sx1, sy1 = int(xs_all.min()), int(ys_all.min()), int(xs_all.max()) + 1, int(ys_all.max()) + 1
+        pad_x = max(2, int(round((sx1 - sx0) * 0.02)))
+        pad_y = max(2, int(round((sy1 - sy0) * 0.02)))
+        bx0 = max(0, sx0 - pad_x)
+        by0 = max(0, sy0 - pad_y)
+        bx1 = min(arr.shape[1], sx1 + pad_x)
+        by1 = min(arr.shape[0], sy1 + pad_y)
+        clean_rgba = clean_rgba.crop((bx0, by0, bx1, by1))
+        arr = np.asarray(clean_rgba)
+        opaque = arr[:, :, 3] > 25
+
+    h, w, _ = arr.shape
+    row_cuts = [0]
+    for r in range(1, expected_rows):
+        ideal = int(round(r * h / expected_rows))
+        search = max(4, int(round(0.25 * (h / expected_rows))))
+        y0, y1 = max(1, ideal - search), min(h - 1, ideal + search)
+        row_counts = opaque[y0:y1, :].sum(axis=1)
+        cut_y = y0 + int(np.argmin(row_counts))
+        row_cuts.append(cut_y)
+    row_cuts.append(h)
+
+    cells: list[Image.Image] = []
+    for r in range(expected_rows):
+        ry0, ry1 = row_cuts[r], row_cuts[r + 1]
+        row_opaque = opaque[ry0:ry1, :]
+        col_cuts = [0]
+        for c in range(1, expected_cols):
+            ideal = int(round(c * w / expected_cols))
+            search = max(4, int(round(0.28 * (w / expected_cols))))
+            x0, x1 = max(1, ideal - search), min(w - 1, ideal + search)
+            col_counts = row_opaque[:, x0:x1].sum(axis=0)
+            cut_x = x0 + int(np.argmin(col_counts))
+            col_cuts.append(cut_x)
+        col_cuts.append(w)
+        for c in range(expected_cols):
+            cx0, cx1 = col_cuts[c], col_cuts[c + 1]
+            cells.append(clean_rgba.crop((cx0, ry0, cx1, ry1)))
+    return cells
+
+
+def _polish_rect_edges(rgba: Image.Image) -> Image.Image:
+    arr = np.asarray(rgba.convert("RGBA"), dtype=np.uint8).copy()
+    h, w, _ = arr.shape
+    alpha = arr[:, :, 3]
+    alpha[alpha < 10] = 0
+    r16 = arr[:, :, 0].astype(np.int16)
+    g16 = arr[:, :, 1].astype(np.int16)
+    b16 = arr[:, :, 2].astype(np.int16)
+    max_rb = np.maximum(r16, b16)
+    green_dom = g16 - max_rb
+    # Clean semi-transparent edge spill and any residual chroma-green tint on sprites
+    semi = (alpha > 0) & (alpha < 252)
+    spill = (alpha > 0) & (semi | (green_dom > 20))
+    if spill.any():
+        arr[spill, 1] = np.minimum(g16[spill], max_rb[spill] + 2).astype(np.uint8)
+    for cx, cy in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)):
+        alpha[cy, cx] = 0
+    arr[:, :, 3] = alpha
+    arr[alpha == 0, :3] = (24, 22, 24)
+    return Image.fromarray(arr, mode="RGBA")
+
+
+def normalize_full_body_frame(
+    clean_rgba: Image.Image,
+    *,
+    target_w: int = FULL_BODY_W,
+    target_h: int = FULL_BODY_H,
+    bottom_y: int = FULL_BODY_BOTTOM_Y,
+    target_fig_h: int = FULL_BODY_TARGET_H,
+    ref_scale: float | None = None,
+) -> tuple[Image.Image, float, tuple[int, int, int, int], float]:
+    """Trim, scale, head-center, and foot-anchor a full-body sprite onto target_w x target_h."""
+    arr = np.asarray(clean_rgba)
+    alpha = arr[:, :, 3]
+    labels, areas, _ = label_runs(alpha > 40, connectivity=8)
+    if len(areas) <= 1:
+        raise RuntimeError("No opaque foreground found in full-body frame")
+    main_cid = int(np.argmax(areas[1:]) + 1)
+    main_mask = labels == main_cid
+    mys, mxs = np.nonzero(main_mask)
+    my0, my1 = int(mys.min()), int(mys.max()) + 1
+    mx0, mx1 = int(mxs.min()), int(mxs.max()) + 1
+    fig_h = max(1, my1 - my0)
+
+    # Compute center of mass strictly in the upper crown/head band (0.06..0.18 of fig_h)
+    r0 = my0 + int(round(0.06 * fig_h))
+    r1 = my0 + int(round(0.18 * fig_h))
+    cx_list: list[float] = []
+    for y in range(r0, min(my1, r1 + 1)):
+        xs = np.nonzero(main_mask[y])[0]
+        if len(xs) >= 8:
+            cx_list.append(0.5 * (float(xs[0]) + float(xs[-1])))
+    head_cx = float(np.median(cx_list)) if cx_list else 0.5 * (mx0 + mx1)
+
+    # Expand crop to include small detached sparkles/props near the main figure
+    all_ys, all_xs = np.nonzero(alpha > 40)
+    bx0, by0, bx1, by1 = int(all_xs.min()), int(all_ys.min()), int(all_xs.max()) + 1, int(all_ys.max()) + 1
+    cropped = clean_rgba.crop((bx0, by0, bx1, by1))
+
+    scale = float(ref_scale) if ref_scale is not None else float(target_fig_h) / float(fig_h)
+    max_w_scale = (float(target_w) - 16.0) / float(max(1, bx1 - bx0))
+    max_h_scale = (float(bottom_y) - 10.0) / float(max(1, by1 - by0))
+    eff_scale = min(scale, max_w_scale, max_h_scale)
+
+    nw = max(1, int(round((bx1 - bx0) * eff_scale)))
+    nh = max(1, int(round((by1 - by0) * eff_scale)))
+    resized = cropped.resize((nw, nh), Image.Resampling.LANCZOS)
+
+    rel_head_cx = (head_cx - bx0) * eff_scale
+    rel_bottom = (my1 - by0) * eff_scale
+    paste_x = int(round((target_w * 0.5) - rel_head_cx))
+    paste_x = max(2, min(target_w - nw - 2, paste_x))
+    paste_y = int(round(float(bottom_y) - rel_bottom))
+    paste_y = max(2, min(target_h - nh - 2, paste_y))
+
+    canvas = Image.new("RGBA", (target_w, target_h), (24, 22, 24, 0))
+    canvas.paste(resized, (paste_x, paste_y), resized)
+    polished = _polish_rect_edges(canvas)
+
+    fig_bbox = (
+        max(0, int(round(paste_x + (mx0 - bx0) * eff_scale))),
+        max(0, int(round(paste_y + (my0 - by0) * eff_scale))),
+        min(target_w, int(round(paste_x + (mx1 - bx0) * eff_scale))),
+        min(target_h, int(round(paste_y + (my1 - by0) * eff_scale))),
+    )
+    head_cx_final = float(paste_x + rel_head_cx)
+    return polished, eff_scale, fig_bbox, head_cx_final
+
+
+def synthesize_fullbody_blink(
+    pose_img: Image.Image,
+    pose: str,
+    fig_bbox: tuple[int, int, int, int],
+    *,
+    head_cx: float | None = None,
+) -> Image.Image:
+    """Create a clean zero-jitter closed-eye blink frame from a full-body pose."""
+    if pose in ("exasperated", "grounded"):
+        return pose_img.copy()
+    arr = np.asarray(pose_img.convert("RGBA"), dtype=np.uint8)
+    h, w, _ = arr.shape
+    fx0, fy0, fx1, fy1 = fig_bbox
+    f_h = max(40, fy1 - fy0)
+    guess_cx = int(round(head_cx)) if head_cx is not None else ((fx0 + fx1) // 2)
+    guess_cx = max(24, min(w - 24, guess_cx))
+
+    # Locate tight facial skin oval (top 5%..21% of figure, +-22px) and stop before neck/chest
+    hy0 = max(4, fy0 + int(round(0.05 * f_h)))
+    hy1 = min(h - 4, fy0 + int(round(0.21 * f_h)))
+    hx0 = max(4, guess_cx - 22)
+    hx1 = min(w - 4, guess_cx + 22)
+    head_patch = arr[hy0:hy1, hx0:hx1]
+    hp_rgb = head_patch[:, :, :3].astype(np.float32)
+    hp_lum = 0.299 * hp_rgb[:, :, 0] + 0.587 * hp_rgb[:, :, 1] + 0.114 * hp_rgb[:, :, 2]
+    skin_mask = (
+        (head_patch[:, :, 3] > 210)
+        & (hp_lum >= 150.0)
+        & (hp_lum <= 242.0)
+        & ((hp_rgb[:, :, 0] - hp_rgb[:, :, 2]) >= 8.0)
+        & ((hp_rgb[:, :, 0] - hp_rgb[:, :, 1]) >= 2.0)
+    )
+    if int(skin_mask.sum()) >= 40:
+        sy_idx, sx_idx = np.nonzero(skin_mask)
+        cx = int(round(hx0 + float(np.median(sx_idx))))
+        # Re-extract skin mask centered tightly on face center and clip at neck narrowing (< 13 px skin width)
+        cx = max(20, min(w - 20, cx))
+        fx_a, fx_b = max(4, cx - 20), min(w - 4, cx + 21)
+        f_patch = arr[hy0:hy1, fx_a:fx_b]
+        f_rgb = f_patch[:, :, :3].astype(np.float32)
+        f_lum = 0.299 * f_rgb[:, :, 0] + 0.587 * f_rgb[:, :, 1] + 0.114 * f_rgb[:, :, 2]
+        f_skin = (
+            (f_patch[:, :, 3] > 210)
+            & (f_lum >= 150.0)
+            & (f_lum <= 242.0)
+            & ((f_rgb[:, :, 0] - f_rgb[:, :, 2]) >= 8.0)
+            & ((f_rgb[:, :, 0] - f_rgb[:, :, 1]) >= 2.0)
+        )
+        # Include eye pixels inside face span when computing continuous row width
+        row_has_face = np.zeros(hy1 - hy0, dtype=bool)
+        for ry in range(hy1 - hy0):
+            xs_r = np.nonzero(f_skin[ry])[0]
+            if len(xs_r) >= 8 and (int(xs_r.max()) - int(xs_r.min()) + 1) >= 16:
+                row_has_face[ry] = True
+        face_r_idx = np.nonzero(row_has_face)[0]
+        if len(face_r_idx) >= 10:
+            # Take largest contiguous run of wide face rows (separates face oval from exposed collar/chest)
+            splits = np.where(np.diff(face_r_idx) > 2)[0]
+            groups = np.split(face_r_idx, splits + 1) if len(splits) else [face_r_idx]
+            best_grp = max(groups, key=len)
+            face_y0 = hy0 + int(best_grp[0])
+            face_y1 = hy0 + int(best_grp[-1]) + 1
+        else:
+            face_y0 = hy0 + int(sy_idx.min())
+            face_y1 = min(hy1, face_y0 + 34)
+        face_h = max(18, min(42, face_y1 - face_y0))
+        skin_med = np.median(hp_rgb[skin_mask], axis=0)
+        skin_col = tuple(int(round(v)) for v in skin_med) + (255,)
+        skin_lum = float(0.299 * skin_med[0] + 0.587 * skin_med[1] + 0.114 * skin_med[2])
+    else:
+        cx = guess_cx
+        face_y0 = hy0 + int(round(0.22 * (hy1 - hy0)))
+        face_h = 30
+        skin_col = (242, 214, 194, 255)
+        skin_lum = 216.0
+    cx = max(20, min(w - 20, cx))
+
+    # Inside the face oval, eyes consistently sit around 26%..56% down from forehead-skin start to chin
+    ey0 = max(4, face_y0 + int(round(0.26 * face_h)))
+    ey1 = min(h - 4, face_y0 + int(round(0.58 * face_h)))
+    eye_cy_samples: list[float] = []
+    eye_centers: list[int] = []
+    for side, dx0, dx1 in ((-1, -14, -4), (1, 4, 14)):
+        sx0 = max(4, cx + dx0)
+        sx1 = min(w - 4, cx + dx1 + 1)
+        patch = arr[ey0:ey1, sx0:sx1]
+        pa = patch[:, :, 3] > 200
+        prgb = patch[:, :, :3].astype(np.float32)
+        plum = 0.299 * prgb[:, :, 0] + 0.587 * prgb[:, :, 1] + 0.114 * prgb[:, :, 2]
+        sclera = pa & (plum > 208.0) & (np.abs(prgb[:, :, 0] - prgb[:, :, 2]) < 28.0)
+        dark_iris = pa & (plum < skin_lum - 35.0)
+        hits = sclera | dark_iris
+        ys_hit, xs_hit = np.nonzero(hits)
+        if len(xs_hit) >= 6:
+            ex_det = sx0 + int(round(float(np.median(xs_hit))))
+            lo_x, hi_x = (cx - 12, cx - 7) if side < 0 else (cx + 7, cx + 12)
+            eye_centers.append(max(lo_x, min(hi_x, ex_det)))
+            eye_cy_samples.append(ey0 + float(np.median(ys_hit)))
+        else:
+            eye_centers.append(cx + side * 9)
+
+    eye_cy = int(round(float(np.mean(eye_cy_samples)))) if eye_cy_samples else (face_y0 + int(round(0.43 * face_h)))
+
+    # Draw closed eyelids at 2x supersampling onto a copy
+    scale = 2
+    hi = pose_img.convert("RGBA").resize((w * scale, h * scale), Image.Resampling.LANCZOS)
+    draw = ImageDraw.Draw(hi)
+    lash_col = (44, 34, 32, 255)
+    for ecx in eye_centers:
+        draw.ellipse(
+            (
+                (ecx - 6) * scale,
+                (eye_cy - 5) * scale,
+                (ecx + 6) * scale,
+                (eye_cy + 5) * scale,
+            ),
+            fill=skin_col,
+        )
+        if pose in ("hype", "grounded"):
+            draw.arc(
+                (
+                    (ecx - 5) * scale,
+                    (eye_cy - 2) * scale,
+                    (ecx + 5) * scale,
+                    (eye_cy + 4) * scale,
+                ),
+                start=190,
+                end=350,
+                fill=lash_col,
+                width=4,
+            )
+        else:
+            draw.arc(
+                (
+                    (ecx - 5) * scale,
+                    (eye_cy - 3) * scale,
+                    (ecx + 5) * scale,
+                    (eye_cy + 3) * scale,
+                ),
+                start=10,
+                end=170,
+                fill=lash_col,
+                width=4,
+            )
+
+    blended = hi.resize((w, h), Image.Resampling.LANCZOS)
+    b_arr = np.asarray(blended, dtype=np.uint8)
+    out_arr = arr.copy()
+    mask = np.zeros((h, w), dtype=bool)
+    for ecx in eye_centers:
+        mask[max(0, eye_cy - 6) : min(h, eye_cy + 7), max(0, ecx - 7) : min(w, ecx + 8)] = True
+    mask &= arr[:, :, 3] > 200
+    out_arr[mask, :3] = b_arr[mask, :3]
+    return Image.fromarray(out_arr, mode="RGBA")
+
+
+def process_outfit(outfit_id: str) -> Path:
+    """Clean, normalize (280x520), synthesize blinks, slice walk frames, and emit outfit.json + QC sheet."""
+    oid = outfit_id.strip().lower()
+    raw_dir = RAW_OUTFITS_DIR / oid
+    if not raw_dir.is_dir():
+        raise FileNotFoundError(f"Missing raw outfit directory: {raw_dir}")
+    out_dir = OUTFITS_DIR / oid
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    chill_raw_path = raw_dir / "chill.png"
+    if not chill_raw_path.is_file():
+        raise FileNotFoundError(f"Missing master standing sprite: {chill_raw_path}")
+
+    with Image.open(chill_raw_path) as im:
+        chill_clean = remove_background_dynamic(im)
+    chill_img, ref_scale, chill_bbox, chill_head_cx = normalize_full_body_frame(chill_clean)
+    chill_img.save(out_dir / "chill.png", format="PNG")
+
+    poses_out: dict[str, tuple[Image.Image, tuple[int, int, int, int], float]] = {
+        "chill": (chill_img, chill_bbox, chill_head_cx)
+    }
+
+    # Load other 6 poses either from individual raw files or from poses_sheet.png (3x2 grid)
+    sheet_poses: dict[str, Image.Image] = {}
+    sheet_path = raw_dir / "poses_sheet.png"
+    if sheet_path.is_file():
+        with Image.open(sheet_path) as sim:
+            clean_sheet = remove_background_dynamic(sim)
+        cells = slice_sprite_sheet(clean_sheet, expected_cols=3, expected_rows=2)
+        grid_names = ("copilot", "side_eye", "exasperated", "hype", "grounded", "sleepy")
+        for pname, cell in zip(grid_names, cells):
+            sheet_poses[pname] = cell
+
+    for pose in POSES[1:]:
+        ind_path = raw_dir / f"{pose}.png"
+        if ind_path.is_file():
+            with Image.open(ind_path) as pim:
+                p_clean = remove_background_dynamic(pim)
+            p_img, _, p_bbox, p_head_cx = normalize_full_body_frame(p_clean)
+        elif pose in sheet_poses:
+            p_img, _, p_bbox, p_head_cx = normalize_full_body_frame(sheet_poses[pose])
+        else:
+            p_img, p_bbox, p_head_cx = chill_img.copy(), chill_bbox, chill_head_cx
+        p_img.save(out_dir / f"{pose}.png", format="PNG")
+        poses_out[pose] = (p_img, p_bbox, p_head_cx)
+
+    # Blink frames
+    blinks_out: dict[str, Image.Image] = {}
+    for pose in POSES:
+        p_img, p_bbox, p_head_cx = poses_out[pose]
+        raw_blink = raw_dir / f"{pose}_blink.png"
+        if raw_blink.is_file():
+            with Image.open(raw_blink) as bim:
+                b_clean = remove_background_dynamic(bim)
+            b_img, _, _, _ = normalize_full_body_frame(b_clean)
+        else:
+            b_img = synthesize_fullbody_blink(p_img, pose, p_bbox, head_cx=p_head_cx)
+        b_img.save(out_dir / f"{pose}_blink.png", format="PNG")
+        blinks_out[pose] = b_img
+
+    # Walk cycle frames (walk_0..walk_3)
+    walk_out: list[Image.Image] = []
+    walk_names: list[str] = []
+    walk_sheet_path = raw_dir / "walk_sheet.png"
+    if walk_sheet_path.is_file():
+        with Image.open(walk_sheet_path) as wim:
+            w_clean = remove_background_dynamic(wim)
+        w_cells = slice_sprite_sheet(w_clean, expected_cols=4, expected_rows=1)
+        for idx, cell in enumerate(w_cells):
+            w_img, _, _, _ = normalize_full_body_frame(cell)
+            fname = f"walk_{idx}.png"
+            w_img.save(out_dir / fname, format="PNG")
+            walk_out.append(w_img)
+            walk_names.append(fname)
+    else:
+        for idx in range(4):
+            wp = raw_dir / f"walk_{idx}.png"
+            if wp.is_file():
+                with Image.open(wp) as wim:
+                    w_clean = remove_background_dynamic(wim)
+                w_img, _, _, _ = normalize_full_body_frame(w_clean)
+                fname = f"walk_{idx}.png"
+                w_img.save(out_dir / fname, format="PNG")
+                walk_out.append(w_img)
+                walk_names.append(fname)
+
+    # Head crop rect for 44x44 MiniRigPortrait & 32x32 tray icon
+    _fx0, fy0, _fx1, fy1 = chill_bbox
+    fig_h = max(40, fy1 - fy0)
+    crop_side = max(90, min(FULL_BODY_W - 8, int(round(fig_h * 0.27))))
+    hc_x = max(0, min(FULL_BODY_W - crop_side, int(round(chill_head_cx)) - crop_side // 2))
+    hc_y = max(0, min(FULL_BODY_H - crop_side, fy0 - 6))
+    head_crop = [hc_x, hc_y, crop_side, crop_side]
+
+    manifest = {
+        "id": oid,
+        "label": oid.replace("_", " ").replace("-", " ").title(),
+        "framing": "full_body",
+        "canvas_size": [FULL_BODY_W, FULL_BODY_H],
+        "logical_size": list(FULL_BODY_LOGICAL),
+        "head_crop_rect": head_crop,
+        "zones": {
+            "head": [0.20, 0.03, 0.80, 0.24],
+            "shoulder": [0.14, 0.24, 0.86, 0.37],
+            "sides": [0.14, 0.37, 0.86, 0.62],
+            "body": [0.14, 0.24, 0.86, 0.96],
+        },
+        "walk_frames": walk_names,
+    }
+    (out_dir / "outfit.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    # Build per-outfit dark-mode QC sheet
+    pad = 16
+    cols = max(len(POSES), len(walk_out) + 1)
+    sheet_w = pad + cols * (FULL_BODY_W + pad)
+    row1_y = 48
+    row2_y = row1_y + FULL_BODY_H + 34
+    row3_y = row2_y + FULL_BODY_H + 34
+    sheet_h = row3_y + FULL_BODY_H + 56
+    qc = Image.new("RGBA", (sheet_w, sheet_h), (24, 24, 24, 255))
+    draw = ImageDraw.Draw(qc)
+    font = ImageFont.load_default()
+    draw.text((pad, 14), f"Full-Body Outfit QC Sheet: {oid} ({FULL_BODY_W}x{FULL_BODY_H})", fill=(235, 235, 240, 255), font=font)
+
+    def _guides(x0: int, y0: int) -> None:
+        draw.line([(x0, y0 + FULL_BODY_BOTTOM_Y), (x0 + FULL_BODY_W - 1, y0 + FULL_BODY_BOTTOM_Y)], fill=(95, 210, 140, 180), width=1)
+        draw.line([(x0 + FULL_BODY_W // 2, y0), (x0 + FULL_BODY_W // 2, y0 + FULL_BODY_H - 1)], fill=(120, 120, 135, 90), width=1)
+
+    for idx, pose in enumerate(POSES):
+        x0 = pad + idx * (FULL_BODY_W + pad)
+        qc.alpha_composite(poses_out[pose][0], (x0, row1_y))
+        _guides(x0, row1_y)
+        draw.text((x0, row1_y + FULL_BODY_H + 6), pose, fill=(220, 224, 232, 255), font=font)
+
+        qc.alpha_composite(blinks_out[pose], (x0, row2_y))
+        _guides(x0, row2_y)
+        draw.text((x0, row2_y + FULL_BODY_H + 6), f"{pose}_blink", fill=(205, 225, 210, 255), font=font)
+
+    for idx, wimg in enumerate(walk_out):
+        x0 = pad + idx * (FULL_BODY_W + pad)
+        qc.alpha_composite(wimg, (x0, row3_y))
+        _guides(x0, row3_y)
+        draw.text((x0, row3_y + FULL_BODY_H + 6), f"walk_{idx}", fill=(230, 210, 175, 255), font=font)
+
+    # Head crop preview
+    px0 = pad + len(walk_out) * (FULL_BODY_W + pad)
+    cropped_head = chill_img.crop((hc_x, hc_y, hc_x + crop_side, hc_y + crop_side)).resize((88, 88), Image.Resampling.LANCZOS)
+    qc.alpha_composite(cropped_head, (px0 + 20, row3_y + 40))
+    draw.rectangle([(px0 + 19, row3_y + 39), (px0 + 109, row3_y + 129)], outline=(224, 169, 72, 220), width=1)
+    draw.text((px0 + 20, row3_y + 136), "44x44@2x head crop", fill=(224, 169, 72, 255), font=font)
+
+    qc_path = PROJECT_ROOT / "data" / f"outfits_qc_{oid}.png"
+    qc.convert("RGB").save(qc_path, format="PNG")
+    return qc_path
+
+
 def verify_outputs() -> list[str]:
     """Run strict automated checks on all production sprites in ui/assets/."""
     failures: list[str] = []
@@ -1099,6 +1642,53 @@ def verify_outputs() -> list[str]:
     for prop in PROPS:
         _check_base(PROPS_DIR / f"{prop}.png", check_bottom_anchor=False)
 
+    if OUTFITS_DIR.is_dir():
+        for entry in sorted(OUTFITS_DIR.iterdir()):
+            manifest_path = entry / "outfit.json"
+            if not (entry.is_dir() and manifest_path.is_file()):
+                continue
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                failures.append(f"outfits/{entry.name}/outfit.json: invalid JSON ({exc})")
+                continue
+            if not isinstance(manifest, dict):
+                failures.append(f"outfits/{entry.name}/outfit.json: expected object")
+                continue
+            raw_cs = manifest.get("canvas_size")
+            if not isinstance(raw_cs, list) or len(raw_cs) != 2:
+                failures.append(f"outfits/{entry.name}/outfit.json: invalid canvas_size={raw_cs!r}")
+                continue
+            ew, eh = int(raw_cs[0]), int(raw_cs[1])
+
+            def _check_outfit_png(path: Path) -> None:
+                if not path.is_file():
+                    failures.append(f"outfits/{entry.name}/{path.name}: missing file")
+                    return
+                with Image.open(path) as im:
+                    if im.size != (ew, eh):
+                        failures.append(f"outfits/{entry.name}/{path.name}: expected {(ew, eh)}, got {im.size}")
+                    if im.mode != "RGBA":
+                        failures.append(f"outfits/{entry.name}/{path.name}: expected RGBA, got {im.mode}")
+                    arr = np.asarray(im.convert("RGBA"))
+                for cx, cy in ((0, 0), (ew - 1, 0), (0, eh - 1), (ew - 1, eh - 1)):
+                    if int(arr[cy, cx, 3]) != 0:
+                        failures.append(f"outfits/{entry.name}/{path.name}: corner ({cx},{cy}) alpha={arr[cy,cx,3]} != 0")
+                alpha = arr[:, :, 3]
+                rgb = arr[:, :, :3].astype(np.int16)
+                green_dom = rgb[:, :, 1] - np.maximum(rgb[:, :, 0], rgb[:, :, 2])
+                halo_count = int(((alpha > 20) & (green_dom > 45)).sum())
+                if halo_count > 0:
+                    failures.append(f"outfits/{entry.name}/{path.name}: detected {halo_count} green-halo pixels")
+
+            for pose in POSES:
+                _check_outfit_png(entry / f"{pose}.png")
+                _check_outfit_png(entry / f"{pose}_blink.png")
+            walk_frames = manifest.get("walk_frames", [])
+            if isinstance(walk_frames, list):
+                for wf in walk_frames:
+                    _check_outfit_png(entry / str(wf))
+
     return failures
 
 
@@ -1116,7 +1706,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--qc-only", action="store_true", help="Regenerate data/sprite_qc_sheet.png from current assets.")
     parser.add_argument("--rsi-wrench-only", action="store_true", help="Generate/update ui/assets/props/rsi_wrench.png only.")
     parser.add_argument("--compile-rig", action="store_true", help="Compile optional assets/kiri/manifest.json if rig layers exist.")
+    parser.add_argument("--outfit", default="", help="Process a single full-body outfit pack from data/raw_outfits/<id>/.")
+    parser.add_argument("--all-outfits", action="store_true", help="Process all outfit packs under data/raw_outfits/.")
     args = parser.parse_args(argv)
+
+    if args.outfit:
+        qc = process_outfit(args.outfit.strip().lower())
+        print(f"Processed outfit '{args.outfit.strip().lower()}' -> QC sheet: {qc}")
+        return 0
+
+    if args.all_outfits:
+        if not RAW_OUTFITS_DIR.is_dir():
+            print(f"No raw outfits directory found at {RAW_OUTFITS_DIR}")
+            return 1
+        processed = 0
+        for sub in sorted(RAW_OUTFITS_DIR.iterdir()):
+            if sub.is_dir() and (sub / "chill.png").is_file():
+                qc = process_outfit(sub.name.strip().lower())
+                print(f"Processed outfit '{sub.name}' -> QC sheet: {qc}")
+                processed += 1
+        print(f"Done: processed {processed} outfit pack(s).")
+        return 0
 
     if args.rsi_wrench_only:
         PROPS_DIR.mkdir(parents=True, exist_ok=True)

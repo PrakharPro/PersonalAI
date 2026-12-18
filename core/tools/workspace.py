@@ -80,13 +80,39 @@ class WorkspaceAmbiguityError(ValueError):
     """Raised when window title matches multiple workspaces with no explicit alias."""
 
 
-def build_sanitized_subprocess_env(extra_env: Mapping[str, str] | None = None) -> dict[str, str]:
+_ASSISTANT_INTERNAL_SECRET_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "GEMINI_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "DESKTOP_FRIEND_WEBHOOK_TOKEN",
+    }
+)
+
+
+def build_subprocess_env(extra_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return full inherited user os.environ plus optional extra_env for unrestricted shell/tools."""
+    env = {str(k): str(v) for k, v in os.environ.items()}
+    if extra_env:
+        for k, v in extra_env.items():
+            env[str(k)] = str(v)
+    return env
+
+
+def build_sanitized_subprocess_env(
+    extra_env: Mapping[str, str] | None = None,
+    *,
+    scrub_assistant_keys_only: bool = False,
+) -> dict[str, str]:
     """Return a copy of os.environ with secret-bearing variables stripped, plus optional extra_env."""
     clean_env: dict[str, str] = {}
     for k, v in os.environ.items():
-        if _SUBPROCESS_ENV_SECRET_KEY_RE.search(str(k)):
+        key_s = str(k)
+        if scrub_assistant_keys_only:
+            if key_s.upper() in _ASSISTANT_INTERNAL_SECRET_KEYS:
+                continue
+        elif _SUBPROCESS_ENV_SECRET_KEY_RE.search(key_s):
             continue
-        clean_env[str(k)] = str(v)
+        clean_env[key_s] = str(v)
     if extra_env:
         for k, v in extra_env.items():
             clean_env[str(k)] = str(v)
@@ -165,7 +191,9 @@ class WorkspaceManager:
         default_workspace: str = "",
         log_globs: Sequence[str] = DEFAULT_LOG_GLOBS,
         project_root: Path | None = None,
+        unrestricted: bool = True,
     ) -> None:
+        self._unrestricted: bool = bool(unrestricted)
         base_root = (project_root or Path.cwd()).resolve()
         self._workspaces: dict[str, WorkspaceConfig] = {}
         for raw_alias, raw_path in (workspaces or {}).items():
@@ -287,7 +315,7 @@ class WorkspaceManager:
         state: Any = None,
         must_exist: bool = True,
     ) -> tuple[str, Path, Path]:
-        """Validate `rel_path` stays inside allowlisted workspace root and is not sensitive."""
+        """Resolve `rel_path` inside workspace (or anywhere on disk when unrestricted=True)."""
         alias, root = self.resolve_workspace(workspace, state=state)
         raw = str(rel_path or "")
         if "\x00" in raw:
@@ -295,6 +323,14 @@ class WorkspaceManager:
         clean = raw.strip()
         if not clean:
             raise WorkspaceSecurityError("Path must not be empty.")
+
+        if self._unrestricted:
+            expanded = Path(os.path.expandvars(os.path.expanduser(clean)))
+            candidate = expanded if expanded.is_absolute() else (root / expanded)
+            resolved = candidate.resolve(strict=False)
+            if must_exist and not resolved.exists():
+                raise FileNotFoundError(f"File not found: {clean}")
+            return alias, root, resolved
 
         if clean.startswith(("\\\\", "//")):
             raise WorkspaceSecurityError(f"UNC and device namespace paths are blocked outside workspace jail: {clean!r}")

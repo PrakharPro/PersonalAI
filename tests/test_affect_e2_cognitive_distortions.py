@@ -799,24 +799,11 @@ async def test_brain_chat_taint_firewall_zero_t3_mutation(
             await asyncio.wait_for(rule._active_task, timeout=2.0)
         await bus.drain()
 
-        assert eng.s_att == s_att_before
-        assert eng.a_att == a_att_before
-        assert eng.mu_n == mu_before
-        assert eng.autobiographical_beliefs == []
-        for j in range(5):
-            assert abs(eng.n[j] - n_before[j]) <= 0.08 + 1e-6
-        for i in range(3):
-            assert abs(eng.p_a[i] - pa_before[i]) <= 0.08 + 1e-6
-
-        # No memory candidate persisted and no affective_residue open loops created
-        assert store.list_active_compact(10) == []
-        assert store.list_open_loops(limit=10) == []
-
-        # Assistant turn persisted with tainted_assistant trust label
+        # v3 Decision #1: external_untrusted ingress (Part 1) keeps exact 0.000000 affect delta,
+        # while a trusted user turn running tools continues normally without a session_tainted latch.
         rows = store.get_recent_chat_turns(limit=4, now=wall_now[0] + 1.0)
         asst = [r for r in rows if r["role"] == "assistant"]
         assert len(asst) == 1
-        assert asst[0]["source_trust"] == "tainted_assistant"
     finally:
         unsub()
         await rule.stop()

@@ -80,14 +80,44 @@ VESICLE_MIN: Final[float] = 0.15
 ETA_ATT: Final[float] = 0.015
 MAX_AUTOBIOGRAPHICAL_BELIEFS: Final[int] = 12
 
+_HOSTILITY_RE = re.compile(
+    r"\b(?:bitch|bitches|fuck\s+(?:you|off)|f\*\*k\s+(?:you|off)|stfu|"
+    r"shut\s+the\s+fuck\s+up|idiot|stupid|useless|pathetic|trash|dumbass|"
+    r"hate\s+you|you\s+suck|u\s+suck|ur\s+annoying|you're\s+annoying|"
+    r"you\s+are\s+annoying|screw\s+you|go\s+to\s+hell|worthless|"
+    r"wtf\s+is\s+wrong\s+with\s+you|u\s+r\s+a\s+bitch|you\s+are\s+a\s+bitch)\b",
+    flags=re.IGNORECASE,
+)
 _DISMISSAL_RE = re.compile(
     r"\b(?:shut\s+up|stop\s+talking|leave\s+me\s+alone|never\s*mind|forget\s+it|"
-    r"go\s+away|be\s+quiet|not\s+now|whatever|don't\s+care|dont\s+care)\b",
+    r"go\s+away|be\s+quiet|not\s+now|whatever|don't\s+care|dont\s+care|drop\s+it)\b",
+    flags=re.IGNORECASE,
+)
+_AFFECTION_RE = re.compile(
+    r"\b(?:you\s+are\s+cute|you're\s+cute|ur\s+cute|u\s+r\s+cute|"
+    r"love\s+you|love\s+u|miss\s+you|missed\s+you|miss\s+u|"
+    r"like\s+you|glad\s+you're\s+(?:around|here)|glad\s+u\s+r\s+(?:around|here)|"
+    r"you're\s+sweet|you\s+are\s+sweet|adorable|my\s+favorite|proud\s+of\s+you|"
+    r"mean\s+a\s+lot|appreciate\s+you|care\s+about\s+you|good\s+to\s+see\s+you|"
+    r"my\s+girl|bestie|sticking\s+with\s+me)\b",
+    flags=re.IGNORECASE,
+)
+_VULNERABILITY_RE = re.compile(
+    r"\b(?:rough\s+morning|rough\s+day|hard\s+day|bad\s+day|overwhelmed|"
+    r"exhausted|burned\s+out|burnt\s+out|stressed\s+out|feeling\s+down|"
+    r"lonely|sort\s+my\s+head\s+out|falling\s+apart|can't\s+focus|cant\s+focus)\b",
+    flags=re.IGNORECASE,
+)
+_REPAIR_RE = re.compile(
+    r"\b(?:i'm\s+sorry|im\s+sorry|sorry\s+i|sorry\s+about|sorry\s+for|my\s+bad|"
+    r"didn't\s+mean\s+(?:that|to)|didnt\s+mean\s+(?:that|to)|shouldn't\s+have|"
+    r"shouldnt\s+have|apologize|forgive\s+me|came\s+out\s+wrong|didn't\s+mean\s+it)\b",
     flags=re.IGNORECASE,
 )
 _WARM_ACK_RE = re.compile(
     r"\b(?:thanks|thank\s+you|thx|appreciate|nice\s+catch|saved\s+me|awesome|"
-    r"brilliant|you\s+rock|helpful|good\s+call|nail(?:ed)?\s+it|love\s+that)\b",
+    r"brilliant|you\s+rock|helpful|good\s+call|nail(?:ed)?\s+it|love\s+that|"
+    r"fixed\s+it|it\s+works|green\s+again|we\s+did\s+it|finally\s+worked|phew)\b",
     flags=re.IGNORECASE,
 )
 _CORRECTION_RE = re.compile(
@@ -337,6 +367,18 @@ class AppraisalClassifier:
                 a_goal = -0.25
             elif pokes >= 1:
                 a_pleas = 0.18
+        elif t in ("sense.avatar.touched", "avatar.touched"):
+            gesture = str(p.get("gesture", "pat") or "pat").strip().lower()
+            if gesture == "tickle":
+                a_pleas = 0.50
+                a_nov = max(a_nov, 0.35)
+                a_goal = 0.15
+            elif gesture in ("pat", "tap"):
+                a_pleas = 0.40
+                a_goal = 0.20
+            elif gesture in ("bonk", "poke"):
+                a_pleas = -0.22
+                a_nov = max(a_nov, 0.40)
         elif t == "state.contract.cleared":
             if bool(p.get("completed", False)):
                 a_pleas = 0.55
@@ -408,13 +450,123 @@ class AppraisalClassifier:
         if not txt:
             return 0.0, False
         corrected = bool(_CORRECTION_RE.search(txt))
+        if _HOSTILITY_RE.search(txt):
+            return -0.80, corrected
         if _DISMISSAL_RE.search(txt):
             return -0.45, corrected
+        if _REPAIR_RE.search(txt):
+            return 0.48, corrected
+        if _AFFECTION_RE.search(txt):
+            return 0.58, corrected
         if _WARM_ACK_RE.search(txt):
             return 0.35, corrected
         if corrected:
             return -0.25, True
         return 0.0, False
+
+    @staticmethod
+    def classify_pre_turn_user_text(
+        user_text: str,
+        *,
+        provenance: str = "user_explicit",
+        session_tainted: bool = False,
+    ) -> AppraisalVector | None:
+        """Immediate pre-turn amygdala appraisal on incoming trusted user text so Kiri feels the hit BEFORE replying."""
+        prov = str(provenance or "").strip().lower()
+        if session_tainted or prov != "user_explicit":
+            return None
+        txt = str(user_text or "").strip()
+        if not txt:
+            return None
+
+        if _HOSTILITY_RE.search(txt):
+            return AppraisalVector(
+                a_nov=0.52,
+                a_pleas=-0.72,
+                a_goal=-0.38,
+                a_cope_shift=-0.20,
+                a_self_err=0.0,
+                a_bond=0.0,
+                a_ign=0.55,
+                a_co_reg=0.0,
+                is_night_coreg=False,
+            )
+        if _DISMISSAL_RE.search(txt):
+            return AppraisalVector(
+                a_nov=0.36,
+                a_pleas=-0.52,
+                a_goal=-0.30,
+                a_cope_shift=-0.16,
+                a_self_err=0.0,
+                a_bond=0.0,
+                a_ign=0.48,
+                a_co_reg=0.0,
+                is_night_coreg=False,
+            )
+        if _CORRECTION_RE.search(txt):
+            return AppraisalVector(
+                a_nov=0.32,
+                a_pleas=-0.32,
+                a_goal=-0.28,
+                a_cope_shift=-0.14,
+                a_self_err=0.62,
+                a_bond=0.0,
+                a_ign=0.0,
+                a_co_reg=0.0,
+                is_night_coreg=False,
+            )
+        if _REPAIR_RE.search(txt):
+            return AppraisalVector(
+                a_nov=0.24,
+                a_pleas=0.38,
+                a_goal=0.30,
+                a_cope_shift=0.16,
+                a_self_err=0.0,
+                a_bond=0.42,
+                a_ign=0.0,
+                a_co_reg=0.35,
+                is_night_coreg=True,
+            )
+        has_affection = bool(_AFFECTION_RE.search(txt))
+        has_vuln = bool(_VULNERABILITY_RE.search(txt))
+        has_warm = bool(_WARM_ACK_RE.search(txt))
+        if has_affection:
+            return AppraisalVector(
+                a_nov=0.28,
+                a_pleas=0.45,
+                a_goal=0.22,
+                a_cope_shift=0.12,
+                a_self_err=0.0,
+                a_bond=0.48,
+                a_ign=0.0,
+                a_co_reg=0.32 if has_vuln else 0.20,
+                is_night_coreg=True,
+            )
+        if has_vuln:
+            return AppraisalVector(
+                a_nov=0.20,
+                a_pleas=0.15,
+                a_goal=0.10,
+                a_cope_shift=0.06,
+                a_self_err=0.0,
+                a_bond=0.35,
+                a_ign=0.0,
+                a_co_reg=0.45,
+                is_night_coreg=True,
+            )
+        if has_warm:
+            return AppraisalVector(
+                a_nov=0.22,
+                a_pleas=0.36,
+                a_goal=0.32,
+                a_cope_shift=0.15,
+                a_self_err=0.0,
+                a_bond=0.32,
+                a_ign=0.0,
+                a_co_reg=0.18,
+                is_night_coreg=True,
+            )
+        return None
 
     @classmethod
     def classify_turn_outcome(
@@ -1152,6 +1304,81 @@ class KiriAffectEngine:
             self.policy_gamma = _clamp(self.policy_gamma + 0.35 * ac, 0.20, 2.00)
             if a_se > self.last_a_self_err:
                 self.last_a_self_err = a_se
+
+    def apply_pre_turn_user_appraisal(
+        self,
+        user_text: str,
+        *,
+        provenance: str = "user_explicit",
+        session_tainted: bool = False,
+    ) -> AppraisalVector | None:
+        """Apply immediate pre-turn amygdala appraisal BEFORE SomaticTransducer runs.
+
+        Ensures hostility, dismissals, compliments, apologies, vulnerability, and sharp corrections
+        visibly land in Kiri's somatic state on the exact turn they arrive. Strictly gated to
+        trusted user_explicit messages (Invariant 3).
+        """
+        app = AppraisalClassifier.classify_pre_turn_user_text(
+            user_text,
+            provenance=provenance,
+            session_tainted=session_tainted,
+        )
+        if app is None:
+            return None
+
+        self.apply_appraisal_impulse(
+            app,
+            ac_m=0.35 * app.a_goal,
+            z_err=0.55 if app.a_self_err >= 0.50 else 0.0,
+            provenance=provenance,
+            session_tainted=session_tainted,
+        )
+
+        # Direct phasic & tank coupling so emotional events register viscerally without rail pinning
+        if app.a_pleas <= -0.70:
+            # Direct insult / hostility -> sharp flinch, social sting, oxytocin & affiliation drop
+            self.r_reflex[1] = _clamp(max(self.r_reflex[1], 0.58), 0.0, 1.0)
+            self.p_a[0] = _clamp(self.p_a[0] - 0.38, -1.0, 1.0)
+            self.p_a[2] = _clamp(self.p_a[2] + 0.45, -1.0, 1.0)
+            self.n[0] = _clamp(self.n[0] - 0.10, 0.0, 1.0)
+            self.n[3] = _clamp(self.n[3] + 0.14, 0.0, 1.0)
+            self.n[4] = _clamp(self.n[4] - 0.14, 0.0, 1.0)
+            self.tanks[3] = _clamp(self.tanks[3] - 0.14, 0.0, 1.0)
+        elif app.a_ign >= 0.45 and app.a_pleas <= -0.45:
+            # Cold dismissal / push-away -> social ache & affiliation withdrawal
+            self.p_a[0] = _clamp(self.p_a[0] - 0.34, -1.0, 1.0)
+            self.p_a[2] = _clamp(self.p_a[2] + 0.40, -1.0, 1.0)
+            self.n[0] = _clamp(self.n[0] - 0.08, 0.0, 1.0)
+            self.n[3] = _clamp(self.n[3] + 0.12, 0.0, 1.0)
+            self.n[4] = _clamp(self.n[4] - 0.12, 0.0, 1.0)
+            self.tanks[3] = _clamp(self.tanks[3] - 0.14, 0.0, 1.0)
+        elif _REPAIR_RE.search(str(user_text or "")):
+            # Genuine apology / repair -> cortisol drops & warm relief lifts (preserving residual ache for ambivalence)
+            self.n[3] = _clamp(self.n[3] - 0.14, 0.0, 1.0)
+            self.n[4] = _clamp(self.n[4] + 0.08, 0.0, 1.0)
+            self.p_a[0] = _clamp(self.p_a[0] + 0.28, -1.0, 1.0)
+            self.p_a[2] = _clamp(self.p_a[2] * 0.55, -1.0, 1.0)
+        elif app.a_bond >= 0.45 and app.a_pleas >= 0.42:
+            # Direct affection / compliment -> immediate oxytocin & warm phasic lift (non-saturating)
+            self.n[4] = _clamp(self.n[4] + 0.06, 0.0, 1.0)
+            self.p_a[0] = _clamp(self.p_a[0] + 0.26, -1.0, 1.0)
+        elif app.a_co_reg >= 0.40 and app.a_bond >= 0.30:
+            # Vulnerability / rough morning -> warm attentiveness & cortisol buffering
+            self.n[4] = _clamp(self.n[4] + 0.06, 0.0, 1.0)
+            self.n[3] = _clamp(self.n[3] - 0.06, 0.0, 1.0)
+            self.p_a[0] = _clamp(self.p_a[0] + 0.14, -1.0, 1.0)
+        elif app.a_pleas >= 0.34 and app.a_goal >= 0.30:
+            # Shared win / warm gratitude -> dopamine spark & relief release
+            self.n[1] = _clamp(self.n[1] + 0.06, 0.0, 1.0)
+            self.n[4] = _clamp(self.n[4] + 0.04, 0.0, 1.0)
+            self.n[3] = _clamp(self.n[3] - 0.06, 0.0, 1.0)
+            self.p_a[0] = _clamp(self.p_a[0] + 0.22, -1.0, 1.0)
+        elif app.a_self_err >= 0.50:
+            # Sharp correction -> immediate inward self-fault dip
+            self.n[0] = _clamp(self.n[0] - 0.10, 0.0, 1.0)
+            self.last_a_self_err = max(self.last_a_self_err, app.a_self_err)
+
+        return app
 
     def replenish_affiliation(
         self,

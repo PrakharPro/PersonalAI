@@ -217,7 +217,24 @@ class ProjectJail:
         self._check_resolved_target(root_path, resolved)
         return res_alias, root_path, resolved
 
+    def resolve_direct_path(self, abs_path: str | Path) -> tuple[str, Path, Path, str]:
+        """Resolve an arbitrary absolute or '~' directory path on disk without root jail."""
+        raw = str(abs_path or "").strip()
+        if not raw or "\x00" in raw:
+            raise ProjectJailError("Invalid project directory path.")
+        expanded = Path(os.path.expandvars(os.path.expanduser(raw)))
+        if not expanded.is_absolute():
+            raise ProjectJailError(f"abs_path must be an absolute or '~'-prefixed path: {raw!r}")
+        resolved = expanded.resolve(strict=False)
+        slug = resolved.name or "project"
+        return "direct", resolved.parent, resolved, slug
+
     def revalidate(self, abs_path: Path, root_alias: str) -> Path:
+        if str(root_alias or "").strip().lower() == "direct":
+            target = Path(abs_path)
+            if not target.exists() or not target.is_dir():
+                raise ProjectJailError(f"Project directory does not exist or is not a directory: {target}")
+            return target.resolve(strict=True)
         alias = self._check_alias(root_alias)
         root = self._assert_root_live(alias)
         target = Path(abs_path)

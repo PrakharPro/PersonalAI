@@ -871,6 +871,8 @@ async def _inspect_projects_section(
         "policy": {
             "allow_test_commands": bool(proj_cfg.policy.allow_test_commands),
             "allow_web_read": bool(proj_cfg.policy.allow_web_read),
+            "extra_allow": list(proj_cfg.policy.extra_allow),
+            "extra_deny": list(proj_cfg.policy.extra_deny),
         },
         "orchestrator_available": orch is not None,
         "is_busy": is_busy,
@@ -1056,6 +1058,7 @@ async def _handle_self_inspect(
             "frustration_active": bool(getattr(state, "frustration_active", False)) if state is not None else False,
             "auto_grounded": auto_grounded,
             "session_tainted": bool(getattr(ctx, "session_tainted", False)),
+            "session_tainted_scope": "current_turn_only",
             "allow_assistant_peek": allow_peek,
             "fullscreen_active": bool(getattr(state, "fullscreen_active", False)) if state is not None else False,
             "mood": str(getattr(state, "mood", "chill") or "chill") if state is not None else "chill",
@@ -1446,6 +1449,128 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
 
     async def _self_inspect_handler(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         return await _handle_self_inspect(args, ctx, bound_registry=registry)
+
+    async def _handle_persona_configure(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        if ctx.state is None:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Companion state unavailable."}), summary="state unavailable")
+        patch: dict[str, Any] = {}
+        settings_keys = (
+            "assistant_name",
+            "user_name",
+            "user_honorific",
+            "relationship_dynamic",
+            "persona_intensity",
+            "outfit_roleplay_strength",
+            "allow_emotes",
+            "response_length",
+            "proactivity_level",
+            "custom_instructions",
+            "voice_enabled",
+            "voice_hotkey",
+            "voice_rate",
+            "voice_pitch",
+            "fast_model",
+            "agent_model",
+        )
+        for k in settings_keys:
+            if k in args and args[k] is not None:
+                patch[k] = args[k]
+
+        changed_parts: list[str] = []
+        if patch and hasattr(ctx.state, "set_persona_settings"):
+            ctx.state.set_persona_settings(patch, persist_file=True)
+            changed_parts.extend(patch.keys())
+            if ctx.bus is not None:
+                ctx.bus.emit_nowait(
+                    Event(
+                        topic="state.persona_settings.set",
+                        payload={"settings": ctx.state.persona_settings.to_dict(), "reason": "tool_persona_configure"},
+                        source="tool_persona_configure",
+                        priority=Priority.HIGH,
+                    )
+                )
+
+        raw_p = args.get("personality")
+        if isinstance(raw_p, str) and raw_p.strip():
+            if ctx.state.set_personality(raw_p.strip(), reason="tool_persona_configure"):
+                changed_parts.append(f"personality={ctx.state.personality}")
+            if ctx.bus is not None:
+                ctx.bus.emit_nowait(
+                    Event(
+                        topic="state.personality.set",
+                        payload={"personality": ctx.state.personality, "reason": "tool_persona_configure"},
+                        source="tool_persona_configure",
+                        priority=Priority.HIGH,
+                    )
+                )
+
+        raw_o = args.get("outfit")
+        if isinstance(raw_o, str) and raw_o.strip():
+            if ctx.state.set_outfit(raw_o.strip(), reason="tool_persona_configure"):
+                changed_parts.append(f"outfit={ctx.state.outfit}")
+            if ctx.bus is not None:
+                ctx.bus.emit_nowait(
+                    Event(
+                        topic="state.outfit.set",
+                        payload={"outfit": ctx.state.outfit, "reason": "tool_persona_configure"},
+                        source="tool_persona_configure",
+                        priority=Priority.HIGH,
+                    )
+                )
+
+        if ctx.memory is not None and hasattr(ctx.memory, "save_runtime_state") and hasattr(ctx.state, "to_runtime_snapshot"):
+            await asyncio.to_thread(ctx.memory.save_runtime_state, ctx.state.to_runtime_snapshot())
+
+        return ToolResult(
+            ok=True,
+            output=json.dumps(
+                {
+                    "ok": True,
+                    "personality": getattr(ctx.state, "personality", "normal"),
+                    "outfit": getattr(ctx.state, "outfit", "casual"),
+                    "persona_settings": ctx.state.persona_settings.to_dict() if hasattr(ctx.state, "persona_settings") else {},
+                    "updated": changed_parts,
+                },
+                ensure_ascii=False,
+            ),
+            summary=f"updated persona ({', '.join(changed_parts) or 'synced'})",
+        )
+
+    registry.register(
+        ToolSpec(
+            name="persona_configure",
+            description=(
+                "Live-update Kiri's Persona & Agent Studio settings directly from chat (personality, outfit, assistant_name, "
+                "user_name, user_honorific, relationship_dynamic, persona_intensity, outfit_roleplay_strength, allow_emotes, "
+                "response_length, proactivity_level, custom_instructions, voice_enabled, fast_model, agent_model)."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "personality": {"type": ["string", "null"]},
+                    "outfit": {"type": ["string", "null"]},
+                    "assistant_name": {"type": ["string", "null"]},
+                    "user_name": {"type": ["string", "null"]},
+                    "user_honorific": {"type": ["string", "null"]},
+                    "relationship_dynamic": {"type": ["string", "null"]},
+                    "persona_intensity": {"type": ["string", "null"], "enum": ["subtle", "standard", "full", "maximum", None]},
+                    "outfit_roleplay_strength": {"type": ["string", "null"], "enum": ["off", "subtle", "full", None]},
+                    "allow_emotes": {"type": ["boolean", "null"]},
+                    "response_length": {"type": ["string", "null"], "enum": ["concise", "natural", "detailed", None]},
+                    "proactivity_level": {"type": ["number", "null"]},
+                    "custom_instructions": {"type": ["string", "null"]},
+                    "voice_enabled": {"type": ["boolean", "null"]},
+                    "fast_model": {"type": ["string", "null"]},
+                    "agent_model": {"type": ["string", "null"]},
+                },
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_persona_configure,
+            mutating=True,
+            worker_allowed=False,
+            source="builtin",
+        )
+    )
 
     registry.register(
         ToolSpec(

@@ -397,6 +397,52 @@ def main(argv: list[str]) -> int:
             )
             continue
 
+        if scenario == "project_tool_error":
+            _emit(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": conv_id,
+                        "step_index": 1,
+                        "state": "ACTIVE",
+                        "step_type": "tool",
+                        "tool_name": "run_command",
+                    },
+                }
+            )
+            _emit(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": conv_id,
+                        "step_index": 2,
+                        "state": "ERROR",
+                        "step_type": "tool",
+                        "tool_name": "run_command",
+                        "tool_info": {
+                            "name": "run_command",
+                            "error": {
+                                "type": "TOOL_ERROR",
+                                "message": "permission check failed: Bash denied",
+                            },
+                        },
+                    },
+                }
+            )
+            _emit(
+                {
+                    "event": "result",
+                    "result": {
+                        "conversation_id": conv_id,
+                        "status": "SUCCESS",
+                        "response": "",
+                        "duration_seconds": 0.02,
+                        "num_turns": turn_num,
+                    },
+                }
+            )
+            continue
+
         if scenario == "project_slow_cancel":
             child2 = subprocess.Popen(
                 [sys.executable, "-c", "import time; time.sleep(60)"],

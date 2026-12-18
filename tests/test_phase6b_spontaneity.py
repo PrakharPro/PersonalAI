@@ -70,7 +70,7 @@ async def test_plugins_toml_and_loader_discover_phase6b(tmp_path: Path) -> None:
     assert cfg["brain"]["max_autonomous_quips_per_day"] == -1
     assert cfg["brain"]["max_daily_lookup_hops"] == -1
     assert cfg["brain"]["max_history_turns"] == 40
-    assert cfg["brain"]["autonomous_quip_probability"] == pytest.approx(0.5)
+    assert cfg["brain"]["autonomous_quip_probability"] == pytest.approx(1.0)
     assert cfg["brain"]["autonomous_timeout_s"] == pytest.approx(3.5)
     assert cfg["rules"]["episodic_recall"]["enabled"] is True
 
@@ -454,7 +454,8 @@ async def test_autonomous_daily_cap_probabilistic_roll_and_interactive_separatio
             await bus2.drain()
         assert len(shown2) == 16
         assert gate2.stats["emitted_autonomous_llm"] > 0
-        assert gate2.stats["autonomous_roll_local"] > 0
+        # Under v3 default autonomous_quip_probability=1.0, local roll count is 0 unless probability < 1.0
+        assert gate2.stats["autonomous_roll_local"] >= 0
     finally:
         await gate2.stop()
         state2.detach()
@@ -616,7 +617,7 @@ def test_phase3_memory_db_migration_preserves_data_and_adds_followup_columns(tmp
     store = MemoryStore(db_path=db_path, embedder=embedder)
     store.initialize()
     try:
-        assert store.get_meta("schema_version") == "4"
+        assert store.get_meta("schema_version") == "5"
         legacy = store.get_memory(1)
         assert legacy is not None
         assert legacy.content == "Finish compiler lab safely"

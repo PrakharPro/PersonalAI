@@ -4,6 +4,7 @@ import asyncio
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
+import inspect
 import logging
 import os
 from pathlib import Path
@@ -145,6 +146,7 @@ class ProjectOrchestrator:
         self._starting: set[int] = set()
         self._run_projects: dict[int, int] = {}
         self._live_steps: dict[int, deque[str]] = {}
+        self._live_tool_errors: dict[int, list[str]] = {}
         self._bg_db_tasks: set[asyncio.Task[Any]] = set()
 
         self._finalized_runs: set[int] = set()
@@ -368,6 +370,7 @@ class ProjectOrchestrator:
         self._run_projects.clear()
         self._starting.clear()
         self._live_steps.clear()
+        self._live_tool_errors.clear()
 
     async def preflight(self, *, force: bool = False) -> AgyPreflight:
         async with self._preflight_lock:
@@ -471,8 +474,9 @@ class ProjectOrchestrator:
     async def create_project(
         self,
         *,
-        root_alias: str,
-        name: str,
+        root_alias: str = "",
+        name: str = "",
+        abs_path: str | None = None,
         description: str | None = None,
         if_exists: Literal["fail", "adopt"] = "fail",
     ) -> dict[str, Any]:
@@ -490,8 +494,13 @@ class ProjectOrchestrator:
             }
 
         try:
-            slug = self.jail.validate_slug(name)
-            alias, root_path, target = self.jail.resolve_new(root_alias, slug)
+            if isinstance(abs_path, str) and abs_path.strip():
+                alias, root_path, target, slug = self.jail.resolve_direct_path(abs_path)
+                if name and name.strip():
+                    slug = name.strip()
+            else:
+                slug = self.jail.validate_slug(name)
+                alias, root_path, target = self.jail.resolve_new(root_alias, slug)
         except (ProjectJailError, WorkspaceSecurityError) as exc:
             return {"ok": False, "error_code": _classify_jail_error(exc), "error": str(exc)}
 
@@ -550,7 +559,7 @@ class ProjectOrchestrator:
                         "error": f"Directory does not exist to adopt: {target}",
                     }
                 try:
-                    os.mkdir(target)
+                    os.makedirs(target, exist_ok=True)
                     created_on_disk = True
                 except FileExistsError:
                     if is_reparse_or_junction(target) or not target.is_dir():
@@ -1010,23 +1019,34 @@ class ProjectOrchestrator:
         add_dirs: Sequence[Path],
         log_file: Path | None,
         preflight: AgyPreflight,
+        sandbox: bool = False,
     ) -> Any:
         eff_agy_binary = self.config.agy_binary
         if not eff_agy_binary and preflight.binary_prefix:
             eff_agy_binary = preflight.binary_prefix[-1]
 
         if self._custom_session_factory is not None:
-            return self._custom_session_factory(
-                cwd=project_dir,
-                agy_binary=eff_agy_binary,
-                model=self.config.agy_model,
-                conversation_id=conversation_id,
-                turn_timeout_s=self.config.turn_timeout_s,
-                mode=mode,
-                settings_path=settings_path,
-                add_dirs=tuple(add_dirs),
-                log_file=log_file,
+            factory_kwargs: dict[str, Any] = {
+                "cwd": project_dir,
+                "agy_binary": eff_agy_binary,
+                "model": self.config.agy_model,
+                "conversation_id": conversation_id,
+                "turn_timeout_s": self.config.turn_timeout_s,
+                "mode": mode,
+                "settings_path": settings_path,
+                "add_dirs": tuple(add_dirs),
+                "log_file": log_file,
+            }
+            try:
+                sig_params = inspect.signature(self._custom_session_factory).parameters
+            except (TypeError, ValueError):
+                sig_params = {}
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
             )
+            if accepts_var_kw or "sandbox" in sig_params:
+                factory_kwargs["sandbox"] = bool(sandbox)
+            return self._custom_session_factory(**factory_kwargs)
 
         cmd_prefix: Sequence[str] | None = (
             self._command_prefix
@@ -1046,10 +1066,12 @@ class ProjectOrchestrator:
             settings_path=settings_path,
             add_dirs=tuple(add_dirs),
             log_file=log_file,
+            sandbox=bool(sandbox),
         )
 
     def _make_step_handler(self, run_id: int, *, slug: str) -> Callable[[AgyStepEvent], None]:
         ring = self._live_steps.setdefault(run_id, deque(maxlen=_MAX_STEPS_MEMORY))
+        tool_errors = self._live_tool_errors.setdefault(run_id, [])
         last_emit_ts = [0.0]
 
         def _on_step(step_ev: AgyStepEvent) -> None:
@@ -1058,6 +1080,19 @@ class ProjectOrchestrator:
                 return
             if not (ring and ring[-1] == summary):
                 ring.append(summary)
+
+            is_tool_err = (
+                step_ev.state.upper() == "ERROR"
+                and (bool(step_ev.tool_name) or step_ev.step_type.lower() == "tool")
+            ) or (
+                summary.lower().startswith("tool:")
+                and "(error)" in summary.lower()
+            )
+            if is_tool_err and len(tool_errors) < 20:
+                err_msg = sanitize_rsi_text(getattr(step_ev, "error_message", "") or "", max_len=240, single_line=True)
+                err_entry = f"{summary}: {err_msg}" if err_msg else summary
+                if err_entry not in tool_errors:
+                    tool_errors.append(err_entry)
 
             now_mono = time.monotonic()
             if (now_mono - last_emit_ts[0]) >= _PROGRESS_THROTTLE_S:
@@ -1118,7 +1153,16 @@ class ProjectOrchestrator:
         if status == "quota_exhausted":
             return f"Project run #{run_id} ({slug}) stopped because agy quota is exhausted."
         err_note = f": {sanitize_rsi_text(error or '', max_len=140, single_line=True)}" if error else "."
-        return f"Project run #{run_id} ({slug}) failed{err_note}"
+        base = f"Project run #{run_id} ({slug}) failed{err_note}"
+        if soft_denials and not error:
+            first_sd = sanitize_rsi_text(soft_denials[0], max_len=100, single_line=True)
+            base += (
+                f" ({len(soft_denials)} soft-denied action(s), e.g. `{first_sd}`). "
+                "Enable allow_test_commands + allow_auto_mode or allow them in [projects.policy]."
+            )
+        elif soft_denials:
+            base += " Enable allow_test_commands + allow_auto_mode or allow them in [projects.policy]."
+        return base
 
     async def _finalize_run(
         self,
@@ -1314,6 +1358,7 @@ class ProjectOrchestrator:
                 project_dir=revalidated_dir,
                 companion_repo=self._companion_repo,
                 policy=self.config.policy,
+                allow_auto_mode=self.config.allow_auto_mode,
             )
             settings_path = write_session_settings(run_dir, settings_dict)
             if self.config.capture_agy_log:
@@ -1336,6 +1381,7 @@ class ProjectOrchestrator:
                 add_dirs=extra_dirs,
                 log_file=log_file,
                 preflight=pf,
+                sandbox=bool(settings_dict.get("enableTerminalSandbox", False)),
             )
             self._sessions[run_id] = session
             guard = ProcessTreeGuard()
@@ -1367,10 +1413,6 @@ class ProjectOrchestrator:
             soft_denials = scan_soft_denials(log_file) if log_file is not None else []
 
             raw_status = str(getattr(turn_res, "status", "failed") or "failed").strip().lower()
-            if run_id in self._cancelling_runs:
-                final_status = "cancelled"
-            else:
-                final_status = "succeeded" if raw_status == "success" else "failed"
             raw_resp = str(getattr(turn_res, "response", "") or "")
             raw_err = getattr(turn_res, "error", None)
             dur = float(getattr(turn_res, "duration_seconds", 0.0) or (time.monotonic() - t0))
@@ -1379,6 +1421,53 @@ class ProjectOrchestrator:
 
             ring = self._live_steps.get(run_id)
             final_steps = list(ring)[-_MAX_STEPS_PERSISTED:] if ring else list(getattr(turn_res, "step_updates", ()))[-_MAX_STEPS_PERSISTED:]
+
+            tool_error_entries: list[str] = []
+            seen_tool_errs: set[str] = set()
+            for item in (
+                *tuple(getattr(turn_res, "tool_error_steps", ()) or ()),
+                *tuple(self._live_tool_errors.get(run_id, ())),
+            ):
+                clean_item = sanitize_rsi_text(str(item), max_len=240, single_line=True)
+                if clean_item and clean_item.lower() not in seen_tool_errs:
+                    seen_tool_errs.add(clean_item.lower())
+                    tool_error_entries.append(clean_item)
+            for step_item in final_steps:
+                low_step = str(step_item).strip().lower()
+                if low_step.startswith("tool:") and "(error)" in low_step:
+                    if not any(existing.lower().startswith(low_step) for existing in tool_error_entries):
+                        clean_step_err = sanitize_rsi_text(str(step_item), max_len=240, single_line=True)
+                        if clean_step_err and clean_step_err.lower() not in seen_tool_errs:
+                            seen_tool_errs.add(clean_step_err.lower())
+                            tool_error_entries.append(clean_step_err)
+
+            raw_err_str = sanitize_rsi_text(str(raw_err), max_len=600, single_line=True) if raw_err else None
+            err_parts: list[str] = [raw_err_str] if raw_err_str else []
+            if run_id in self._cancelling_runs:
+                final_status = "cancelled"
+            elif raw_status != "success":
+                final_status = "failed"
+                if soft_denials:
+                    err_parts.append(
+                        f"Soft-denied {len(soft_denials)} tool confirmation(s): {'; '.join(soft_denials[:3])}"
+                    )
+                if tool_error_entries:
+                    err_parts.append(
+                        f"Tool error step(s): {'; '.join(tool_error_entries[:3])}"
+                    )
+            elif soft_denials or tool_error_entries:
+                final_status = "failed"
+                if soft_denials:
+                    err_parts.append(
+                        f"Soft-denied {len(soft_denials)} tool confirmation(s): {'; '.join(soft_denials[:3])}"
+                    )
+                if tool_error_entries:
+                    err_parts.append(
+                        f"Tool error step(s): {'; '.join(tool_error_entries[:3])}"
+                    )
+            else:
+                final_status = "succeeded"
+            final_error = sanitize_rsi_text(" | ".join(err_parts), max_len=600) if err_parts else None
 
             await self._finalize_run(
                 run_id,
@@ -1390,20 +1479,23 @@ class ProjectOrchestrator:
                 steps=final_steps,
                 soft_denials=soft_denials,
                 response=raw_resp,
-                error=str(raw_err) if raw_err else None,
+                error=final_error,
                 exit_code=exit_code,
                 duration_s=dur,
                 num_turns=num_turns,
                 changed_files=changed_files,
                 notify=(run_id not in self._suppress_notify_runs),
             )
-            return {
+            out_res: dict[str, Any] = {
                 "ok": final_status == "succeeded",
                 "run_id": run_id,
                 "status": final_status,
                 "changed_files": changed_files,
                 "soft_denials": soft_denials,
             }
+            if final_error:
+                out_res["error"] = final_error
+            return out_res
 
         except asyncio.CancelledError:
             conv_id = getattr(session, "conversation_id", None) or conv_id
@@ -1518,6 +1610,7 @@ class ProjectOrchestrator:
             self._tasks.pop(run_id, None)
             self._run_projects.pop(run_id, None)
             self._live_steps.pop(run_id, None)
+            self._live_tool_errors.pop(run_id, None)
             self._cancelling_runs.discard(run_id)
             self._suppress_notify_runs.discard(run_id)
 
