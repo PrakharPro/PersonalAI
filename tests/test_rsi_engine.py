@@ -2536,7 +2536,7 @@ async def test_rsi_merge_chat_shortcut_auto_records_diff_review(tmp_path: Path) 
     try:
         assert mem.has_rsi_diff_reviewed(rid) is False
         await bus.publish(Event(topic="user.quick_reply", payload={"text": f"merge rsi {rid}", "surface": "chat_window"}, source="avatar_ws"))
-        await bus.drain()
+        await bus.drain(timeout=15.0)
         assert mem.has_rsi_diff_reviewed(rid) is True
         assert mem.get_rsi_run(rid)["status"] == "merged"
         assert (repo / "auto_rev_mod.py").is_file()
