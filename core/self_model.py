@@ -332,12 +332,12 @@ def build_static_capability_manifest(
     rsi_registered = True if registry is None else (registry.get("rsi_list_runs") is not None)
     if rsi_cfg_enabled and rsi_registered:
         rsi_line = (
-            "- Self-Improvement (RSI): parallel isolated git-worktree upgrades & multi-bug campaigns "
-            "(rsi_start_upgrade, rsi_start_campaign, rsi_manage_backlog) via agy CLI with automatic native "
-            "worktree fallback, two-stage verification (fast per-worktree + full serialized LocalMergeQueue), "
-            "batched zero-blink hot-swap restart, and autonomous idle self-improvement; read "
-            "skill_read('rsi-playbook') before upgrades (Minimal Root-of-Trust: only launcher.py, "
-            "core/tools/catastrophic_fuse.py, secrets/.env, and existing evals/test deletions are immutable)."
+            "- Self-Improvement (RSI): AGY-Unified single-shot isolated git-worktree upgrades & read-only AGY "
+            "multi-bug campaigns (rsi_start_upgrade, rsi_start_campaign, rsi_manage_backlog) with fast targeted "
+            "verification, <2-12s serialized LocalMergeQueue landing, batched zero-blink hot-swap restart + "
+            "post-boot auto-push, and autonomous idle self-improvement; read skill_read('rsi-playbook') before "
+            "upgrades (Minimal Root-of-Trust: only launcher.py, core/tools/catastrophic_fuse.py, secrets/.env, "
+            "and existing evals/test deletions are immutable)."
         )
     else:
         rsi_line = "- Self-Improvement (RSI): disabled in configuration."

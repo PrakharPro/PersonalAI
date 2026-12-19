@@ -12,6 +12,7 @@ import shutil
 import sys
 import time
 from typing import Any
+import weakref
 
 from core.rsi.config import sanitize_rsi_text
 from core.tools.workspace import build_sanitized_subprocess_env, hidden_window_creationflags
@@ -20,10 +21,29 @@ logger = logging.getLogger(__name__)
 
 AGY_STREAM_BUFFER_LIMIT: int = 4 * 1024 * 1024  # 4 MB NDJSON line buffer
 AGY_QUOTA_EXIT_CODE: int = 3
-AGY_AUTH_TIMEOUT_S: float = 5.0
+AGY_AUTH_TIMEOUT_S: float = 15.0
+_AUTH_CACHE_TTL_S: float = 60.0
 _MAX_TEXT_DELTA_FALLBACK_BYTES: int = 256 * 1024
 _FORBIDDEN_FLAGS: frozenset[str] = frozenset({"-p", "--print", "--dangerously-skip-permissions"})
 VALID_AGY_MODES: frozenset[str] = frozenset({"auto", "accept-edits", "plan"})
+VALID_AGY_EFFORTS: frozenset[str] = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
+
+_AUTH_CACHE: dict[tuple[str, ...], tuple[float, bool, str]] = {}
+_AUTH_CACHE_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+
+def clear_agy_auth_cache() -> None:
+    """Clear the process-wide positive `agy login --status` TTL cache."""
+    _AUTH_CACHE.clear()
+
+
+def _get_auth_cache_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _AUTH_CACHE_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _AUTH_CACHE_LOCKS[loop] = lock
+    return lock
 
 
 class AgyError(RuntimeError):
@@ -133,8 +153,10 @@ def _validate_cli_abs_path(raw: Path | str, *, label: str) -> str:
 def build_agy_stream_args(
     *,
     model: str = "",
+    effort: str = "",
     conversation_id: str | None = None,
     mode: str = "auto",
+    json_schema: str | Mapping[str, Any] | Path | None = None,
     settings_path: Path | str | None = None,
     add_dirs: Sequence[Path | str] = (),
     log_file: Path | str | None = None,
@@ -157,9 +179,28 @@ def build_agy_stream_args(
     clean_model = str(model or "").strip()
     if clean_model:
         args.extend(["--model", clean_model])
+    clean_effort = str(effort or "").strip().lower()
+    if clean_effort:
+        if clean_effort not in VALID_AGY_EFFORTS:
+            raise ValueError(f"Invalid agy effort {effort!r}; expected one of {sorted(VALID_AGY_EFFORTS)}")
+        args.extend(["--effort", clean_effort])
     clean_conv = str(conversation_id or "").strip()
     if clean_conv:
         args.extend(["--conversation", clean_conv])
+    if json_schema is not None:
+        if isinstance(json_schema, Mapping):
+            schema_str = json.dumps(dict(json_schema), ensure_ascii=True, separators=(",", ":"))
+            args.extend(["--json-schema", schema_str])
+        elif isinstance(json_schema, Path):
+            args.extend(["--json-schema", _validate_cli_abs_path(json_schema, label="json_schema")])
+        elif isinstance(json_schema, str):
+            if any(ch in json_schema for ch in ("\x00", "\n", "\r")):
+                raise ValueError("json_schema contains forbidden control characters")
+            clean_schema = json_schema.strip()
+            if clean_schema:
+                args.extend(["--json-schema", clean_schema])
+        else:
+            raise TypeError(f"json_schema must be a Mapping, Path, str, or None, got {type(json_schema).__name__}")
     if settings_path is not None:
         args.extend(["--settings", _validate_cli_abs_path(settings_path, label="settings_path")])
     for idx, d in enumerate(add_dirs):
@@ -175,26 +216,13 @@ def build_agy_stream_args(
     return args
 
 
-async def check_agy_login_status(
+async def _run_agy_login_status_subprocess(
     *,
-    cwd: Path | None = None,
-    agy_binary: str = "",
-    command_prefix: Sequence[str] | None = None,
-    timeout_s: float = AGY_AUTH_TIMEOUT_S,
-    extra_env: Mapping[str, str] | None = None,
+    prefix: Sequence[str],
+    cwd: Path | None,
+    timeout_s: float,
+    merged_extra: Mapping[str, str] | None,
 ) -> tuple[bool, str]:
-    """Run `agy login --status` (5s timeout) via create_subprocess_exec with sanitized env."""
-    try:
-        prefix = resolve_agy_command_prefix(agy_binary=agy_binary, command_prefix=command_prefix)
-    except AgyNotFoundError as exc:
-        return False, str(exc)
-
-    merged_extra: dict[str, str] = {}
-    if command_prefix is not None and "FAKE_AGY_AUTH_OK" in os.environ:
-        merged_extra["FAKE_AGY_AUTH_OK"] = str(os.environ["FAKE_AGY_AUTH_OK"])
-    if extra_env:
-        merged_extra.update({str(k): str(v) for k, v in extra_env.items()})
-
     cmd = [*prefix, "login", "--status"]
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -228,6 +256,60 @@ async def check_agy_login_status(
     if detail:
         return False, f"agy CLI is not logged in ({sanitize_rsi_text(detail, max_len=160, single_line=True)})"
     return False, "agy CLI is not logged in"
+
+
+async def check_agy_login_status(
+    *,
+    cwd: Path | None = None,
+    agy_binary: str = "",
+    command_prefix: Sequence[str] | None = None,
+    timeout_s: float = AGY_AUTH_TIMEOUT_S,
+    extra_env: Mapping[str, str] | None = None,
+    use_cache: bool = True,
+) -> tuple[bool, str]:
+    """Run `agy login --status` (15s timeout, 60s positive TTL cache) via create_subprocess_exec."""
+    try:
+        prefix = resolve_agy_command_prefix(agy_binary=agy_binary, command_prefix=command_prefix)
+    except AgyNotFoundError as exc:
+        return False, str(exc)
+
+    merged_extra: dict[str, str] = {}
+    if command_prefix is not None and "FAKE_AGY_AUTH_OK" in os.environ:
+        merged_extra["FAKE_AGY_AUTH_OK"] = str(os.environ["FAKE_AGY_AUTH_OK"])
+    if extra_env:
+        merged_extra.update({str(k): str(v) for k, v in extra_env.items()})
+
+    cacheable = bool(use_cache and command_prefix is None and not merged_extra)
+    if not cacheable:
+        return await _run_agy_login_status_subprocess(
+            prefix=prefix,
+            cwd=cwd,
+            timeout_s=timeout_s,
+            merged_extra=merged_extra or None,
+        )
+
+    cache_key = tuple(prefix)
+    now = time.monotonic()
+    cached = _AUTH_CACHE.get(cache_key)
+    if cached is not None and cached[1] and (now - cached[0]) < _AUTH_CACHE_TTL_S:
+        return True, cached[2]
+
+    async with _get_auth_cache_lock():
+        now = time.monotonic()
+        cached = _AUTH_CACHE.get(cache_key)
+        if cached is not None and cached[1] and (now - cached[0]) < _AUTH_CACHE_TTL_S:
+            return True, cached[2]
+        ok, msg = await _run_agy_login_status_subprocess(
+            prefix=prefix,
+            cwd=cwd,
+            timeout_s=timeout_s,
+            merged_extra=None,
+        )
+        if ok:
+            _AUTH_CACHE[cache_key] = (time.monotonic(), True, msg)
+        else:
+            _AUTH_CACHE.pop(cache_key, None)
+        return ok, msg
 
 
 def _extract_step_update_summary(step_payload: Mapping[str, Any]) -> str:
@@ -316,12 +398,14 @@ class AgyStreamSession:
         repo_root: Path | None = None,
         agy_binary: str = "",
         model: str = "",
+        effort: str = "",
         conversation_id: str | None = None,
         turn_timeout_s: float = 420.0,
         auth_timeout_s: float = AGY_AUTH_TIMEOUT_S,
         command_prefix: Sequence[str] | None = None,
         skip_auth_preflight: bool = False,
         mode: str = "auto",
+        json_schema: str | Mapping[str, Any] | Path | None = None,
         settings_path: Path | str | None = None,
         add_dirs: Sequence[Path | str] = (),
         log_file: Path | str | None = None,
@@ -331,16 +415,21 @@ class AgyStreamSession:
             raise ValueError(f"Invalid agy mode {mode!r}; expected one of {sorted(VALID_AGY_MODES)}")
         if isinstance(add_dirs, (str, bytes, os.PathLike)):
             raise TypeError("add_dirs must be a sequence of paths, not a bare string/bytes/Path")
+        clean_effort = str(effort or "").strip().lower()
+        if clean_effort and clean_effort not in VALID_AGY_EFFORTS:
+            raise ValueError(f"Invalid agy effort {effort!r}; expected one of {sorted(VALID_AGY_EFFORTS)}")
         self.cwd = Path(cwd).resolve()
         self.repo_root = Path(repo_root).resolve() if repo_root is not None else None
         self.agy_binary = str(agy_binary or "").strip()
         self.model = str(model or "").strip()
+        self.effort = clean_effort
         self.conversation_id: str | None = str(conversation_id).strip() if conversation_id else None
         self.turn_timeout_s = max(1.0, float(turn_timeout_s))
         self.auth_timeout_s = max(0.5, float(auth_timeout_s))
         self._command_prefix = list(command_prefix) if command_prefix is not None else None
         self._skip_auth_preflight = bool(skip_auth_preflight)
         self.mode = mode
+        self.json_schema = json_schema
         self.settings_path = settings_path
         self.add_dirs: tuple[Path | str, ...] = tuple(add_dirs)
         self.log_file = log_file
@@ -400,8 +489,10 @@ class AgyStreamSession:
         )
         args = build_agy_stream_args(
             model=self.model,
+            effort=self.effort,
             conversation_id=self.conversation_id,
             mode=self.mode,
+            json_schema=self.json_schema,
             settings_path=self.settings_path,
             add_dirs=self.add_dirs,
             log_file=self.log_file,

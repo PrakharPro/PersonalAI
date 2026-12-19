@@ -660,6 +660,8 @@ async def run_backend(
         if verified_now and rsi_config.auto_push_after_boot_verify:
             def _safe_boot_push() -> None:
                 try:
+                    from core.tools.workspace import hidden_window_creationflags
+
                     branch_proc = subprocess.run(
                         ["git", "rev-parse", "--abbrev-ref", "HEAD"],
                         cwd=str(PROJECT_ROOT),
@@ -667,6 +669,7 @@ async def run_backend(
                         text=True,
                         timeout=15.0,
                         check=False,
+                        **hidden_window_creationflags(),
                     )
                     cur_branch = (branch_proc.stdout or "").strip()
                     if cur_branch != rsi_config.target_branch:
@@ -683,6 +686,7 @@ async def run_backend(
                         text=True,
                         timeout=60.0,
                         check=False,
+                        **hidden_window_creationflags(),
                     )
                     if push_proc.returncode == 0:
                         logger.info("Auto-pushed verified upgrade to origin/%s", rsi_config.target_branch)

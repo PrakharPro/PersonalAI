@@ -232,6 +232,7 @@ def build_isolated_plugins_config(
     copy_live_db: bool = True,
     ws_port: int | None = None,
     browser_bridge_port: int | None = None,
+    disable_workbench: bool = True,
 ) -> Path:
     """Copy plugins.toml into temp_dir, isolating [memory].db_path and [rules.idle_return].state_path.
 
@@ -239,6 +240,7 @@ def build_isolated_plugins_config(
     v2->v3 schema migration and startup run on the isolated copy without touching live data/memory.db.
     When ws_port or browser_bridge_port are given, rewrites [ws].port, [reactions.avatar_ws].port,
     and [senses.browser_bridge].port to those ephemeral loopback ports.
+    When disable_workbench is True, disables [workbench] so standalone probes never collide with port 8768.
     """
     source_path = Path(source_config_path).resolve()
     isolated_dir = Path(temp_dir).resolve()
@@ -262,9 +264,10 @@ def build_isolated_plugins_config(
     replaced_ws_port = ws_port is None
     replaced_avatar_ws_port = ws_port is None
     replaced_bridge_port = browser_bridge_port is None
+    replaced_workbench_enabled = not bool(disable_workbench)
 
     def _flush_missing_key(section: str) -> None:
-        nonlocal replaced_db, replaced_state, replaced_ws_port, replaced_avatar_ws_port, replaced_bridge_port
+        nonlocal replaced_db, replaced_state, replaced_ws_port, replaced_avatar_ws_port, replaced_bridge_port, replaced_workbench_enabled
         if section == "memory" and not replaced_db:
             out_lines.append(f"db_path = {_toml_basic_string(str(temp_db_path))}\n")
             replaced_db = True
@@ -280,6 +283,9 @@ def build_isolated_plugins_config(
         elif section == "senses.browser_bridge" and not replaced_bridge_port and browser_bridge_port is not None:
             out_lines.append(f"port = {int(browser_bridge_port)}\n")
             replaced_bridge_port = True
+        elif section == "workbench" and not replaced_workbench_enabled and disable_workbench:
+            out_lines.append("enabled = false\n")
+            replaced_workbench_enabled = True
 
     for line in lines:
         stripped = line.strip()
@@ -315,6 +321,10 @@ def build_isolated_plugins_config(
             out_lines.append(f"port = {int(browser_bridge_port)}\n")
             replaced_bridge_port = True
             continue
+        if current_section == "workbench" and disable_workbench and re.match(r"^\s*enabled\s*=", line):
+            out_lines.append("enabled = false\n")
+            replaced_workbench_enabled = True
+            continue
 
         out_lines.append(line)
 
@@ -330,6 +340,8 @@ def build_isolated_plugins_config(
         out_lines.append(f"\n[reactions.avatar_ws]\nport = {int(ws_port)}\n")
     if not replaced_bridge_port and browser_bridge_port is not None:
         out_lines.append(f"\n[senses.browser_bridge]\nport = {int(browser_bridge_port)}\n")
+    if not replaced_workbench_enabled and disable_workbench:
+        out_lines.append("\n[workbench]\nenabled = false\n")
 
     isolated_path = isolated_dir / "plugins.toml"
     isolated_path.write_text("".join(out_lines), encoding="utf-8")

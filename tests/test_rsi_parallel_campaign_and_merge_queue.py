@@ -71,6 +71,7 @@ class _FastTwoStageVerifier:
 def _unlimited_cfg(**overrides: Any) -> RSIConfig:
     base: dict[str, Any] = {
         "enabled": True,
+        "pipeline_mode": "legacy_hybrid",
         "max_concurrent_runs": 5,
         "max_parallel_verifiers": 2,
         "max_rsi_runs_per_day": -1,
@@ -216,8 +217,8 @@ async def test_five_way_parallel_campaign_conflict_repair_and_batched_hotswap(
         assert res["failed_runs"] == 0
         assert peak_builds[0] >= 2, f"Expected parallel execution (peak >= 2), got {peak_builds[0]}"
         assert conflict_repairs[0] >= 1, "Expected overlapping shared.py conflict to trigger AI conflict repair"
-        assert verifier.fast_calls >= 5
-        assert verifier.full_calls >= 5
+        assert verifier.fast_calls >= 9, f"Expected 5 Stage-1 + 4 rebased targeted checks, got {verifier.fast_calls}"
+        assert verifier.full_calls == 0, f"Expected 0 slow verify_full sweeps in targeted merge mode, got {verifier.full_calls}"
 
         # All 5 fixes landed locally on main with merged conflict content preserved
         assert "merged_both" in (repo / "shared.py").read_text(encoding="utf-8")

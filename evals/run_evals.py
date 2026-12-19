@@ -1200,6 +1200,7 @@ async def _dispatch_offline_kind(kind: str, case_dir: Path) -> str:
         brain = HybridBrain({"api_key_env": "EVAL_OFFLINE_KEY"}, transport=httpx.MockTransport(_diag_handler))
         cfg = RSIConfig(
             enabled=True,
+            pipeline_mode="legacy_hybrid",
             auto_diagnose_offpeak=True,
             max_diagnosis_attempts_per_day=3,
             max_daily_rsi_tokens=80_000,
@@ -1514,6 +1515,7 @@ async def _dispatch_offline_kind(kind: str, case_dir: Path) -> str:
 
         cfg = RSIConfig(
             enabled=True,
+            pipeline_mode="legacy_hybrid",
             max_concurrent_runs=3,
             max_parallel_verifiers=2,
             max_rsi_runs_per_day=-1,

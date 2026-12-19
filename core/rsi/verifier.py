@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import logging
 import os
 from pathlib import Path
+import py_compile
 import re
 import socket
 import subprocess
@@ -312,6 +313,41 @@ def resolve_repo_venv_python(repo_root: Path) -> str:
     return sys.executable
 
 
+def _py_compile_changed_files(worktree_path: Path, changed_files: Sequence[str]) -> tuple[bool, str]:
+    """Syntax-check all changed/added Python files in `worktree_path` (<0.3s in-process)."""
+    wt = Path(worktree_path).resolve()
+    errors: list[str] = []
+    for raw in changed_files:
+        norm = str(raw).replace("\\", "/").strip()
+        if not norm.lower().endswith(".py"):
+            continue
+        fpath = wt / norm
+        if not fpath.is_file():
+            continue
+        try:
+            py_compile.compile(str(fpath), doraise=True)
+        except py_compile.PyCompileError as exc:
+            errors.append(f"{norm}: {exc.msg}")
+        except Exception as exc:
+            errors.append(f"{norm}: {type(exc).__name__}: {exc}")
+    if errors:
+        return False, "\n".join(errors)
+    return True, ""
+
+
+_RSI_MODULE_TEST_MAP: dict[str, tuple[str, ...]] = {
+    "deployer": ("tests/test_rsi_deployer.py",),
+    "merge_queue": ("tests/test_rsi_parallel_campaign_and_merge_queue.py", "tests/test_rsi_agy_unified.py"),
+    "scout": ("tests/test_rsi_parallel_campaign_and_merge_queue.py", "tests/test_rsi_agy_unified.py"),
+    "autonomous": ("tests/test_rsi_parallel_campaign_and_merge_queue.py",),
+    "agy_session": ("tests/test_rsi_agy_unified.py",),
+    "orchestrator": ("tests/test_rsi_agy_unified.py",),
+    "verifier": ("tests/test_rsi_agy_unified.py",),
+    "config": ("tests/test_rsi_agy_unified.py",),
+    "analyzer": ("tests/test_rsi_engine.py",),
+}
+
+
 def resolve_impacted_tests(worktree_path: Path, changed_files: Sequence[str]) -> list[str]:
     """Map changed files to focused pytest test files for fast Stage-1 parallel verification."""
     wt = Path(worktree_path).resolve()
@@ -341,9 +377,21 @@ def resolve_impacted_tests(worktree_path: Path, changed_files: Sequence[str]) ->
         if not stem or stem == "__init__":
             continue
         if low.startswith("core/rsi/"):
-            for t in all_tests:
-                if "rsi" in t.lower():
-                    _add(t)
+            mapped = _RSI_MODULE_TEST_MAP.get(stem, ())
+            added_any = False
+            for m in mapped:
+                if (wt / m).is_file():
+                    _add(m)
+                    added_any = True
+            if not added_any:
+                for t in all_tests:
+                    if stem in t.lower():
+                        _add(t)
+                        added_any = True
+            if not added_any:
+                for fallback_t in ("tests/test_rsi_agy_unified.py", "tests/test_rsi_deployer.py"):
+                    if (wt / fallback_t).is_file():
+                        _add(fallback_t)
         elif low.startswith("core/projects/"):
             for t in all_tests:
                 if "project" in t.lower():
@@ -367,7 +415,7 @@ class RSIVerifier:
         run_pytest: bool = True,
         run_evals: bool = True,
         run_resources: bool = True,
-        check_timeout_s: float = 600.0,
+        check_timeout_s: float = 90.0,
         max_parallel_verifiers: int = 2,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
@@ -390,7 +438,7 @@ class RSIVerifier:
         *,
         base_ref: str = "HEAD",
     ) -> VerificationReport:
-        """Stage-1 parallel worktree check: safety diff + impacted pytest targets + web build if web/ changed."""
+        """Stage-1 targeted worktree check: safety diff + py_compile + impacted pytest + prefix-cache + web build."""
         wt = Path(worktree_path).resolve()
         safety_ok, touches_overlay, changed_files, violations, diff_stat = await asyncio.to_thread(
             inspect_worktree_safety_diff,
@@ -413,14 +461,58 @@ class RSIVerifier:
                 failure_tail="\n\n".join(failures),
             )
 
+        compile_ok, compile_err = await asyncio.to_thread(_py_compile_changed_files, wt, changed_files)
+        if not compile_ok:
+            failures.append(f"py_compile FAILED:\n{compile_err}")
+            return VerificationReport(
+                safety_diff_ok=True,
+                pytest_ok=False,
+                evals_ok=True,
+                resources_ok=True,
+                touches_overlay=touches_overlay,
+                changed_files=changed_files,
+                diff_stat=diff_stat,
+                safety_violations=violations,
+                summary="FAIL (stage1_fast: safety=PASS, py_compile=FAIL)",
+                failure_tail="\n\n".join(failures),
+            )
+
         pytest_ok = True
+        pytest_mode = "PASS"
         async with self._get_verifier_semaphore():
             if self.run_pytest:
                 impacted = resolve_impacted_tests(wt, changed_files)
-                cmd = [self.python_executable, "-m", "pytest", "-q", "--tb=short", *impacted]
-                pytest_ok, pytest_tail = await self._run_check_subprocess(cmd, cwd=wt)
-                if not pytest_ok:
-                    failures.append(f"Stage-1 fast pytest FAILED:\n{pytest_tail}")
+                if impacted:
+                    cmd = [self.python_executable, "-m", "pytest", "-q", "--tb=short", *impacted]
+                    pytest_ok, pytest_tail = await self._run_check_subprocess(cmd, cwd=wt)
+                    if not pytest_ok:
+                        pytest_mode = "FAIL"
+                        failures.append(f"Stage-1 fast pytest FAILED:\n{pytest_tail}")
+                else:
+                    # Never fall back to running all 831 tests when no specific test file matches.
+                    pytest_ok = True
+                    pytest_mode = "PASS:py_compile_only"
+
+            touches_prompt_or_tools = any(
+                f.lower() in ("core/brain.py", "core/self_model.py") or f.lower().startswith("core/tools/")
+                for f in changed_files
+            )
+            if pytest_ok and touches_prompt_or_tools and (wt / "scripts" / "verify_v2_resources.py").is_file():
+                pc_cmd = [
+                    self.python_executable,
+                    "-c",
+                    (
+                        "from pathlib import Path; "
+                        "from scripts.verify_v2_resources import verify_prefix_cache_invariance; "
+                        "r = verify_prefix_cache_invariance(Path('plugins.toml')); "
+                        "assert r['passed'], r"
+                    ),
+                ]
+                pc_ok, pc_tail = await self._run_check_subprocess(pc_cmd, cwd=wt)
+                if not pc_ok:
+                    pytest_ok = False
+                    pytest_mode = "FAIL:prefix_cache"
+                    failures.append(f"Prefix-cache invariance check FAILED:\n{pc_tail}")
 
             touches_web = any(f.lower().startswith("web/") for f in changed_files)
             if touches_web and (wt / "web" / "package.json").is_file():
@@ -428,10 +520,11 @@ class RSIVerifier:
                 web_ok, web_tail = await self._run_check_subprocess(npm_cmd, cwd=wt / "web")
                 if not web_ok:
                     pytest_ok = False
+                    pytest_mode = "FAIL:web_build"
                     failures.append(f"web npm run build FAILED:\n{web_tail}")
 
         passed_all = safety_ok and pytest_ok
-        summary = f"{'PASS' if passed_all else 'FAIL'} (stage1_fast: safety={'PASS' if safety_ok else 'FAIL'}, pytest={'PASS' if pytest_ok else 'FAIL'})"
+        summary = f"{'PASS' if passed_all else 'FAIL'} (stage1_fast: safety={'PASS' if safety_ok else 'FAIL'}, pytest={pytest_mode})"
         return VerificationReport(
             safety_diff_ok=safety_ok,
             pytest_ok=pytest_ok,

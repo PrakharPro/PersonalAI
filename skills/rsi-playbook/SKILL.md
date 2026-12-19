@@ -6,7 +6,7 @@ triggers: [rsi, self-improvement, upgrade yourself, rsi_start_upgrade, rsi_start
 
 # Kiri's RSI (Recursive Self-Improvement) Pre-Flight Playbook
 
-Read and follow this playbook **before** calling `rsi_start_upgrade` or `rsi_start_campaign`. Every RSI run executes in an isolated sibling git worktree with multi-provider proposal/scout analysis, hybrid `agy` CLI + automatic `NativeWorktreeBuilder` fallback, two-stage independent verification (Stage-1 fast per-worktree + Stage-2 full gatekeeper in `LocalMergeQueue`), local `--no-ff` merges onto `main`, and a single batched zero-blink `launcher.py` hot-swap restart.
+Read and follow this playbook **before** calling `rsi_start_upgrade` or `rsi_start_campaign`. Every RSI run executes via **AGY-Unified** (`pipeline_mode = "agy_unified"`, strict AGY-only with `enable_native_fallback = false`) in an isolated secret-free sibling git worktree: single-shot AGY (`--mode=auto --json-schema`) handles diagnosis, planning, building, and targeted unit testing (with read-only AGY `--mode=plan` scouting for multi-issue campaigns), followed by fast targeted verification (`<2–12s` serialized `LocalMergeQueue` landing onto `main`), a single batched zero-blink `launcher.py` hot-swap restart, and automatic `git push origin main` after boot health verification succeeds.
 
 ---
 
@@ -70,11 +70,11 @@ Every RSI plan and diff must satisfy all 5 gates:
 
 ---
 
-## 4. Parallel Execution, Local Merge Queue & Batched Hot-Swap
+## 4. Parallel AGY-Unified Execution, Fast Local Merge Queue & Batched Hot-Swap
 
-- Up to `max_concurrent_runs` (default `5`) RSI worktrees execute concurrently.
-- Each worktree runs `agy` CLI first and automatically falls back to `NativeWorktreeBuilder` if `agy` is missing, unauthenticated, or quota-exhausted (`enable_native_fallback = true`).
-- **Stage 1 (`verify_fast`)**: Runs per worktree in parallel under `max_parallel_verifiers = 2` (safety diff + `py_compile` + impacted tests).
-- **Stage 2 (`LocalMergeQueue`)**: Serializes merges onto local `main` one at a time, auto-merging latest `main` into each worktree (with 1 bounded AI conflict-repair turn if needed), running full verification (`verify_full`: full `pytest` + offline `evals` + resource harness), and landing `--no-ff` locally (`auto_push_after_boot_verify = false` by default).
-- **Batched Zero-Blink Restart**: When multiple upgrades land in a wave, `LocalMergeQueue` preserves the pre-batch `rollback_sha` in `data/upgrade_state.json` and emits **one** `system.upgrade_restart_requested` only after all active RSI runs, campaigns, project runs, and subagents settle.
+- Up to `max_concurrent_runs` (default `5`) RSI worktrees execute concurrently under strict AGY-only mode (`enable_native_fallback = false`, cached `agy login --status` preflight, default model `gemini-4-carbon-high`).
+- **Single-Shot AGY Worktree Turn**: `agy` diagnoses, plans, implements, writes unit tests, and runs targeted `pytest` inside the secret-free worktree in one continuous session (zero `RSIAnalyzer` prose-regex middleman).
+- **Stage 1 (`verify_fast`)**: Runs per worktree in parallel (`<8s`: static Root-of-Trust safety diff + `py_compile` + impacted `pytest` targets + in-process prefix-cache check when `brain`/tools change + `npm run build` only if `web/` changed).
+- **Fast Landing (`LocalMergeQueue`)**: Serializes merges onto local `main` one at a time — `<2s` fast-path safety-diff + `--no-ff` merge when `main` hasn't moved, or rebase + 1 bounded AGY conflict-repair turn + targeted `verify_fast` (`~5–12s`) when `main` advanced.
+- **Batched Zero-Blink Restart & Post-Boot Push**: `LocalMergeQueue` preserves the pre-batch `rollback_sha` in `data/upgrade_state.json` and emits **one** `system.upgrade_restart_requested` after active runs settle. Once `main.py` boots and verifies `upgrade_state.json`, `auto_push_after_boot_verify = true` pushes `main` to `origin/main` in a hidden subprocess.
 - **Autonomous Self-Improvement (`AutonomousRSIDaemon`)**: Captures runtime errors, tool friction, and `data/rsi_last_rollback.json` autopsies into `rsi_backlog` + `data/rsi_backlog.md`, and wakes on `sense.idle.threshold` when the PC is idle and healthy.

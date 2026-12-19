@@ -33,5 +33,10 @@ web/dist/
 data/organize_manifests/
 data/skills/
 data/mcp_servers.json
+data/tool_spillover/
+data/uploads/
+data/rsi_backlog.md
+data/_tmp_*
+
 
 

@@ -332,6 +332,7 @@ async def test_orchestrator_diagnosis_attempt_cap_token_budget_and_rglob_env_scr
         brain=brain,
         config=RSIConfig(
             enabled=True,
+            pipeline_mode="legacy_hybrid",
             max_rsi_runs_per_day=5,
             max_auto_rsi_runs_per_day=5,
             max_user_rsi_runs_per_day=5,

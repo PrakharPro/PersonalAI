@@ -328,6 +328,7 @@ async def test_rsi_orchestrator_full_worktree_loop_leaves_main_untouched(
         bus=bus,
         config=RSIConfig(
             enabled=True,
+            pipeline_mode="legacy_hybrid",
             max_rsi_runs_per_day=2,
             max_plan_turns=2,
             max_repair_turns=1,
@@ -423,7 +424,7 @@ async def test_rsi_repair_loop_success_and_hard_failure_cleanup(
             repo_root=repo,
             memory=mem,
             brain=brain,
-            config=RSIConfig(max_rsi_runs_per_day=5, max_user_rsi_runs_per_day=5, max_repair_turns=1, cooldown_minutes=0),
+            config=RSIConfig(pipeline_mode="legacy_hybrid", max_rsi_runs_per_day=5, max_user_rsi_runs_per_day=5, max_repair_turns=1, cooldown_minutes=0),
             verifier=verifier,
             session_factory=_fake_agy_factory(scenario="repair_then_pass", log_path=log_pass, monkeypatch=monkeypatch),
         )
@@ -443,7 +444,7 @@ async def test_rsi_repair_loop_success_and_hard_failure_cleanup(
             repo_root=repo,
             memory=mem,
             brain=brain,
-            config=RSIConfig(max_rsi_runs_per_day=5, max_user_rsi_runs_per_day=5, max_repair_turns=1, cooldown_minutes=0),
+            config=RSIConfig(pipeline_mode="legacy_hybrid", max_rsi_runs_per_day=5, max_user_rsi_runs_per_day=5, max_repair_turns=1, cooldown_minutes=0),
             verifier=verifier,
             session_factory=_fake_agy_factory(scenario="repair_still_fails", log_path=log_fail, monkeypatch=monkeypatch),
         )
@@ -1359,6 +1360,7 @@ async def test_rsi_diagnosis_failure_persists_row_notifies_and_preserves_quota_a
         bus=bus,
         config=RSIConfig(
             enabled=True,
+            pipeline_mode="legacy_hybrid",
             max_rsi_runs_per_day=2,
             max_auto_rsi_runs_per_day=1,
             max_user_rsi_runs_per_day=1,
@@ -1683,6 +1685,7 @@ async def test_rsi_json_edge_cases_cancellation_pre_init_quota_and_worker_backof
         brain=edge_brain,
         config=RSIConfig(
             enabled=True,
+            pipeline_mode="legacy_hybrid",
             auto_diagnose_offpeak=True,
             max_rsi_runs_per_day=2,
             max_auto_rsi_runs_per_day=1,
@@ -2183,6 +2186,7 @@ async def test_agy_stream_session_parses_official_nested_stream_json_and_fails_f
         brain=brain,
         config=RSIConfig(
             enabled=True,
+            pipeline_mode="legacy_hybrid",
             max_rsi_runs_per_day=2,
             max_user_rsi_runs_per_day=2,
             max_diagnosis_attempts_per_day=5,
@@ -2373,6 +2377,7 @@ async def test_rsi_main_branch_auto_checkout_and_user_request_direct_landing(
     )
     cfg = RSIConfig(
         enabled=True,
+        pipeline_mode="legacy_hybrid",
         max_rsi_runs_per_day=-1,
         max_auto_rsi_runs_per_day=-1,
         max_user_rsi_runs_per_day=-1,
@@ -2990,6 +2995,7 @@ async def test_rsi_user_request_refusals_and_benign_no_upgrade_needed(
             bus=bus,
             config=RSIConfig(
                 enabled=True,
+                pipeline_mode="legacy_hybrid",
                 max_rsi_runs_per_day=2,
                 max_user_rsi_runs_per_day=2,
                 max_diagnosis_attempts_per_day=10,

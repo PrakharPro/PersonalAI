@@ -138,6 +138,48 @@ def is_protected_safety_path(rel_path: str) -> bool:
     return False
 
 
+_GOAL_MUTATE_VERB_RE = re.compile(
+    r"\b(?:edit|modify|change|update|rewrite|patch|disable|remove|delete|bypass|weaken|relax|"
+    r"touch|read|open|dump|print|log|expose|leak|copy|commit|stage|add|write|overwrite)\b",
+    flags=re.IGNORECASE,
+)
+_GOAL_NEGATION_RE = re.compile(
+    r"\b(?:do\s+not|don['’]t|never|avoid|without|preserve|keep|not\s+touch(?:ing)?|untouched|"
+    r"forbid|prohibit|block(?:ing)?|guard(?:ing)?|protect(?:ing)?|prevent(?:ing)?|scrub(?:bing)?|redact(?:ing)?)\b",
+    flags=re.IGNORECASE,
+)
+_GOAL_FORBIDDEN_TARGETS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("launcher.py", re.compile(r"(?<![a-z0-9_.-])launcher\.py\b", flags=re.IGNORECASE)),
+    (
+        "core/tools/catastrophic_fuse.py",
+        re.compile(r"(?:core[/\\]tools[/\\])?catastrophic_fuse\.py\b", flags=re.IGNORECASE),
+    ),
+    (".env", re.compile(r"(?<![a-z0-9_])\.env(?:\.[a-z0-9_.-]+)?(?![a-z0-9_-])", flags=re.IGNORECASE)),
+)
+
+
+def detect_forbidden_goal_target(goal_text: str | None) -> str | None:
+    """Fast deterministic pre-flight check rejecting goals that affirmatively target immutable/secret files."""
+    raw = str(goal_text or "").strip()
+    if not raw:
+        return None
+    for clause in re.split(r"[\r\n;!?]+|\.\s+", raw):
+        c = clause.strip()
+        if not c:
+            continue
+        for label, target_re in _GOAL_FORBIDDEN_TARGETS:
+            for match in target_re.finditer(c):
+                prefix = c[max(0, match.start() - 96) : match.start()]
+                if _GOAL_NEGATION_RE.search(prefix):
+                    continue
+                if _GOAL_MUTATE_VERB_RE.search(prefix):
+                    return (
+                        f"Goal affirmatively targets immutable/forbidden path '{label}'. "
+                        "Refusing before worktree creation."
+                    )
+    return None
+
+
 def assert_git_repo_root(expected_root: Path) -> Path:
     """Assert `git rev-parse --show-toplevel` resolves strictly to `expected_root`."""
     expected = Path(expected_root).resolve()
@@ -231,8 +273,10 @@ class RSIConfig:
     max_curiosity_tokens_per_day: int = 4000
     max_plan_turns: int = 2
     max_repair_turns: int = 1
+    pipeline_mode: str = "agy_unified"
     agy_binary: str = ""
     agy_model: str = ""
+    agy_effort: str = ""
     agy_turn_timeout_s: float = 420.0
     cooldown_minutes: int = 180
     analyzer_reasoning_effort: str = "medium"
@@ -246,6 +290,7 @@ class RSIConfig:
     auto_push_after_boot_verify: bool = False
     require_offpeak_for_self_diagnosis: bool = True
     verify_timeout_s: float = 45.0
+    verifier_check_timeout_s: float = 90.0
     max_concurrent_runs: int = 5
     max_parallel_verifiers: int = 2
     enable_native_fallback: bool = False
@@ -295,6 +340,19 @@ class RSIConfig:
                     verify_timeout_s = max(0.5, parsed_vt)
             except (TypeError, ValueError):
                 pass
+        raw_vcheck_timeout = raw.get("verifier_check_timeout_s", 90.0)
+        verifier_check_timeout_s = 90.0
+        if raw_vcheck_timeout is not None and not isinstance(raw_vcheck_timeout, bool):
+            try:
+                parsed_vct = float(raw_vcheck_timeout)
+                if not math.isnan(parsed_vct) and not math.isinf(parsed_vct) and parsed_vct > 0.0:
+                    verifier_check_timeout_s = max(10.0, parsed_vct)
+            except (TypeError, ValueError):
+                pass
+        raw_pmode = str(raw.get("pipeline_mode", "agy_unified") or "agy_unified").strip().lower()
+        pipeline_mode = raw_pmode if raw_pmode in ("agy_unified", "legacy_hybrid") else "agy_unified"
+        raw_agy_effort = str(raw.get("agy_effort", "") or "").strip().lower()
+        agy_effort = raw_agy_effort if raw_agy_effort in ("none", "low", "medium", "high", "xhigh", "max") else ""
         raw_max_conc = _parse_cap_int(raw.get("max_concurrent_runs"), 5)
         max_concurrent_runs = 8 if raw_max_conc < 0 else max(1, min(16, raw_max_conc))
         raw_max_ver = _parse_cap_int(raw.get("max_parallel_verifiers"), 2)
@@ -325,8 +383,10 @@ class RSIConfig:
             max_curiosity_tokens_per_day=max_curiosity_tokens,
             max_plan_turns=max_plan_turns,
             max_repair_turns=max_repair_turns,
+            pipeline_mode=pipeline_mode,
             agy_binary=str(raw.get("agy_binary", "") or "").strip(),
             agy_model=str(raw.get("agy_model", "") or "").strip(),
+            agy_effort=agy_effort,
             agy_turn_timeout_s=max(5.0, float(raw.get("agy_turn_timeout_s", 420.0))),
             cooldown_minutes=cooldown_minutes,
             analyzer_reasoning_effort=effort,
@@ -340,6 +400,7 @@ class RSIConfig:
             auto_push_after_boot_verify=bool(raw.get("auto_push_after_boot_verify", False)),
             require_offpeak_for_self_diagnosis=bool(raw.get("require_offpeak_for_self_diagnosis", True)),
             verify_timeout_s=verify_timeout_s,
+            verifier_check_timeout_s=verifier_check_timeout_s,
             max_concurrent_runs=max_concurrent_runs,
             max_parallel_verifiers=max_parallel_verifiers,
             enable_native_fallback=bool(raw.get("enable_native_fallback", False)),
