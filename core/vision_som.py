@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import io
 import json
 import logging
+import math
 import sys
 from dataclasses import dataclass
 from typing import Any
@@ -158,6 +160,33 @@ async def enumerate_uia_elements(
     return elements
 
 
+def _validate_positive_scale(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite positive number")
+    val = float(value)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{name} must be a finite positive number")
+    return val
+
+
+def _validate_finite_number(name: str, value: int | float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number")
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be a finite number")
+    return val
+
+
+def _clamp_jpeg_quality(value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("jpeg_quality must be a finite number")
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError("jpeg_quality must be a finite number")
+    return max(1, min(95, int(val)))
+
+
 def render_som_overlay(
     image_bytes: bytes,
     elements: list[UIAElement],
@@ -169,26 +198,66 @@ def render_som_overlay(
     jpeg_quality: int = 80,
 ) -> str:
     """Draw numbered Set-of-Mark bounding boxes & ID badges onto an image and return base64 JPEG."""
-    from PIL import Image, ImageDraw
+    if not isinstance(image_bytes, (bytes, bytearray, memoryview)) or len(image_bytes) == 0:
+        raise ValueError("image_bytes must be non-empty bytes")
 
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    draw = ImageDraw.Draw(img)
-    w_img, h_img = img.size
+    scale_x_f = _validate_positive_scale("scale_x", scale_x)
+    scale_y_f = _validate_positive_scale("scale_y", scale_y)
+    origin_x_f = _validate_finite_number("origin_x", origin_x)
+    origin_y_f = _validate_finite_number("origin_y", origin_y)
+    clamped_quality = _clamp_jpeg_quality(jpeg_quality)
 
-    for el in elements:
-        x0 = max(0, min(w_img - 1, int((el.x - origin_x) * scale_x)))
-        y0 = max(0, min(h_img - 1, int((el.y - origin_y) * scale_y)))
-        x1 = max(x0 + 1, min(w_img - 1, int((el.x + el.width - origin_x) * scale_x)))
-        y1 = max(y0 + 1, min(h_img - 1, int((el.y + el.height - origin_y) * scale_y)))
-        draw.rectangle([x0, y0, x1, y1], outline=(124, 108, 255), width=2)
-        tag = str(el.som_id)
-        bw = max(18, len(tag) * 8 + 6)
-        bh = 15
-        bx0 = x0
-        by0 = max(0, y0 - bh)
-        draw.rectangle([bx0, by0, min(w_img - 1, bx0 + bw), min(h_img - 1, by0 + bh)], fill=(124, 108, 255))
-        draw.text((bx0 + 3, by0 + 2), tag, fill=(255, 255, 255))
+    from PIL import Image, ImageDraw, UnidentifiedImageError
 
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=max(40, min(95, int(jpeg_quality))))
-    return base64.b64encode(buf.getvalue()).decode("ascii")
+    try:
+        src_img = Image.open(io.BytesIO(image_bytes))
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError) as exc:
+        raise ValueError("Invalid or corrupt image bytes") from exc
+
+    with contextlib.closing(src_img):
+        try:
+            rgb_img = src_img.convert("RGB")
+        except (UnidentifiedImageError, OSError, SyntaxError, ValueError) as exc:
+            raise ValueError("Invalid or corrupt image bytes") from exc
+
+        with contextlib.closing(rgb_img) as img:
+            w_img, h_img = img.size
+            if w_img <= 0 or h_img <= 0:
+                raise ValueError("Image dimensions must be positive")
+            draw = ImageDraw.Draw(img)
+
+            for el in elements:
+                if el.width <= 0 or el.height <= 0:
+                    continue
+                raw_x0 = (el.x - origin_x_f) * scale_x_f
+                raw_y0 = (el.y - origin_y_f) * scale_y_f
+                raw_x1 = (el.x + el.width - origin_x_f) * scale_x_f
+                raw_y1 = (el.y + el.height - origin_y_f) * scale_y_f
+                if not (
+                    math.isfinite(raw_x0)
+                    and math.isfinite(raw_y0)
+                    and math.isfinite(raw_x1)
+                    and math.isfinite(raw_y1)
+                ):
+                    continue
+                if raw_x1 <= 0 or raw_y1 <= 0 or raw_x0 >= w_img or raw_y0 >= h_img:
+                    continue
+
+                x0 = max(0, min(w_img - 1, int(raw_x0)))
+                y0 = max(0, min(h_img - 1, int(raw_y0)))
+                x1 = max(x0, min(w_img - 1, int(raw_x1)))
+                y1 = max(y0, min(h_img - 1, int(raw_y1)))
+                draw.rectangle([x0, y0, x1, y1], outline=(124, 108, 255), width=2)
+                tag = str(el.som_id)
+                bw = max(18, len(tag) * 8 + 6)
+                bh = 15
+                bx0 = x0
+                by0 = max(0, y0 - bh)
+                bx1 = min(w_img - 1, bx0 + bw)
+                by1 = min(h_img - 1, by0 + bh)
+                draw.rectangle([bx0, by0, bx1, by1], fill=(124, 108, 255))
+                draw.text((bx0 + 3, by0 + 2), tag, fill=(255, 255, 255))
+
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=clamped_quality)
+            return base64.b64encode(buf.getvalue()).decode("ascii")
