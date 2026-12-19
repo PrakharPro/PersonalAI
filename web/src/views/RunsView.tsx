@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, GitMerge, Layers, RefreshCw } from "lucide-react";
+import { GitPushButton } from "../components/GitPushButton";
 import { InlineRunCard } from "../components/InlineRunCard";
 import {
   countActiveRuns,
@@ -110,15 +111,18 @@ export function RunsView() {
             Real-time telemetry across parallel subagents, project runs, background shell processes, worker jobs, and RSI upgrades.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => void handleRefresh()}
-          aria-label="Refresh background runs"
-          className="px-3 py-1.5 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-xs flex items-center gap-1.5 hover:bg-[var(--bg-hover)]"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`} />
-          Refresh
-        </button>
+        <div className="flex items-center gap-2">
+          <GitPushButton />
+          <button
+            type="button"
+            onClick={() => void handleRefresh()}
+            aria-label="Refresh background runs"
+            className="px-3 py-1.5 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-xs flex items-center gap-1.5 hover:bg-[var(--bg-hover)]"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`} />
+            Refresh
+          </button>
+        </div>
       </div>
 
       {/* Filter Bar */}

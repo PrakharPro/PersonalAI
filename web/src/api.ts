@@ -58,6 +58,38 @@ export interface ShellLogsResponse {
   stderr: string;
 }
 
+export interface GitStatusResponse {
+  ok: boolean;
+  branch: string;
+  target_branch: string;
+  on_target_branch: boolean;
+  has_origin: boolean;
+  head_sha: string;
+  dirty_count: number;
+  dirty_files: string[];
+  skipped_sensitive: string[];
+  ahead_count: number;
+  behind_count: number;
+  can_push: boolean;
+  error?: string;
+}
+
+export interface GitPushResponse {
+  ok: boolean;
+  branch?: string;
+  committed?: boolean;
+  commit_sha?: string;
+  commit_message?: string;
+  pushed?: boolean;
+  already_up_to_date?: boolean;
+  staged_count?: number;
+  staged_files?: string[];
+  skipped_sensitive?: string[];
+  ahead_before?: number;
+  message?: string;
+  error?: string;
+}
+
 export const api = {
   bootstrap: () => req<Record<string, unknown>>("/api/bootstrap"),
   listThreads: () => req<{ ok: boolean; threads: ThreadSummary[] }>("/api/threads"),
@@ -225,4 +257,21 @@ export const api = {
     req<{ ok: boolean; dir: string; files: Array<{ name: string; path: string; is_dir: boolean }> }>(
       `/api/context/files?dir=${encodeURIComponent(dir)}&q=${encodeURIComponent(q)}`
     ),
+  gitStatus: () => req<GitStatusResponse>("/api/git/status"),
+  gitPush: async (message?: string): Promise<GitPushResponse> => {
+    const res = await fetch("/api/git/push", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(message ? { message } : {}),
+    });
+    const data = (await res.json().catch(() => ({}))) as GitPushResponse;
+    if (!res.ok) {
+      return {
+        ...data,
+        ok: false,
+        error: data.error || `HTTP ${res.status}: ${res.statusText}`,
+      };
+    }
+    return data;
+  },
 };

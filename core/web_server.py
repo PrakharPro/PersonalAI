@@ -7,6 +7,7 @@ import mimetypes
 import os
 import re
 import shutil
+import subprocess
 import time
 import uuid
 from collections.abc import Mapping
@@ -26,9 +27,10 @@ from starlette.staticfiles import StaticFiles
 from core.bus import Event, Priority
 from core.personalities import save_persona_settings_file
 from core.providers import list_provider_catalog
+from core.rsi.config import assert_git_repo_root, is_forbidden_secret_path, sanitize_rsi_text
 from core.tools.approval_cards import build_approval_card
 from core.tools.policy import normalize_trust_mode
-from core.tools.workspace import is_reparse_or_junction
+from core.tools.workspace import hidden_window_creationflags, is_reparse_or_junction
 
 logger = logging.getLogger(__name__)
 
@@ -161,6 +163,308 @@ class WorkbenchContext:
     browser_bridge: Any = None
     ws_url: str = "ws://127.0.0.1:8765"
     web_dist_dir: Path | None = None
+    repo_root: Path | None = None
+
+
+def _get_repo_root(wctx: WorkbenchContext) -> Path:
+    if wctx.repo_root is not None:
+        return Path(wctx.repo_root).resolve(strict=False)
+    rsi_orch = wctx.rsi_orchestrator
+    if rsi_orch is not None:
+        orch_root = getattr(rsi_orch, "repo_root", None)
+        if orch_root is not None:
+            return Path(orch_root).resolve(strict=False)
+    return Path(__file__).resolve().parent.parent.resolve(strict=False)
+
+
+def _get_git_target_branch(wctx: WorkbenchContext) -> str:
+    cfg = wctx.config or {}
+    rsi_cfg = cfg.get("rsi", {}) if isinstance(cfg.get("rsi"), Mapping) else {}
+    branch = str(rsi_cfg.get("target_branch") or "main").strip()
+    return branch or "main"
+
+
+def _is_safe_git_stage_path(rel_path: str) -> bool:
+    """Return True if `rel_path` is safe to auto-stage on main (excludes .git, data/, and secrets)."""
+    raw = str(rel_path or "").strip().replace("\\", "/")
+    while raw.startswith("./"):
+        raw = raw[2:]
+    raw = raw.rstrip("/")
+    if not raw:
+        return False
+    low = raw.lower()
+    if low == ".git" or low.startswith(".git/"):
+        return False
+    if low == "data" or low.startswith("data/"):
+        return False
+    if is_forbidden_secret_path(raw):
+        return False
+    return True
+
+
+def _parse_git_porcelain_z(raw_output: str) -> list[str]:
+    """Parse `git status --porcelain=v1 -z` output into a deduplicated list of relative paths."""
+    tokens = str(raw_output or "").split("\x00")
+    paths: list[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        entry = tokens[i]
+        i += 1
+        if not entry or len(entry) < 4:
+            continue
+        xy = entry[:2]
+        path = entry[3:]
+        if path:
+            paths.append(path)
+        if ("R" in xy or "C" in xy) and i < n:
+            orig_path = tokens[i]
+            i += 1
+            if orig_path:
+                paths.append(orig_path)
+    return list(dict.fromkeys(paths))
+
+
+def _git_run_sync(repo_root: Path, args: list[str], *, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+        **hidden_window_creationflags(),
+    )
+
+
+def _inspect_main_git_status_sync(repo_root: Path, target_branch: str) -> dict[str, Any]:
+    root = assert_git_repo_root(repo_root)
+    branch_proc = _git_run_sync(root, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=10.0)
+    branch = (branch_proc.stdout or "").strip() if branch_proc.returncode == 0 else ""
+
+    head_proc = _git_run_sync(root, ["rev-parse", "--short", "HEAD"], timeout=10.0)
+    head_sha = (head_proc.stdout or "").strip() if head_proc.returncode == 0 else ""
+
+    origin_proc = _git_run_sync(root, ["remote", "get-url", "origin"], timeout=10.0)
+    has_origin = origin_proc.returncode == 0
+
+    ahead_count = 0
+    behind_count = 0
+    if has_origin and head_sha:
+        ref_proc = _git_run_sync(root, ["rev-parse", "--verify", f"origin/{target_branch}"], timeout=10.0)
+        if ref_proc.returncode == 0:
+            lr_proc = _git_run_sync(
+                root,
+                ["rev-list", "--left-right", "--count", f"HEAD...origin/{target_branch}"],
+                timeout=10.0,
+            )
+            if lr_proc.returncode == 0:
+                parts = (lr_proc.stdout or "").strip().split()
+                if len(parts) >= 2:
+                    try:
+                        ahead_count = int(parts[0])
+                        behind_count = int(parts[1])
+                    except ValueError:
+                        ahead_count = 0
+                        behind_count = 0
+        else:
+            cnt_proc = _git_run_sync(root, ["rev-list", "--count", "HEAD"], timeout=10.0)
+            if cnt_proc.returncode == 0:
+                try:
+                    ahead_count = int((cnt_proc.stdout or "").strip() or "0")
+                except ValueError:
+                    ahead_count = 0
+
+    st_proc = _git_run_sync(root, ["status", "--porcelain=v1", "-z", "-uall"], timeout=15.0)
+    all_paths = _parse_git_porcelain_z(st_proc.stdout or "") if st_proc.returncode == 0 else []
+    safe_paths: list[str] = []
+    skipped_sensitive: list[str] = []
+    for p in all_paths:
+        if _is_safe_git_stage_path(p):
+            safe_paths.append(p)
+        else:
+            skipped_sensitive.append(p)
+
+    on_target = branch == target_branch
+    return {
+        "ok": True,
+        "branch": branch,
+        "target_branch": target_branch,
+        "on_target_branch": on_target,
+        "has_origin": has_origin,
+        "head_sha": head_sha,
+        "dirty_count": len(safe_paths),
+        "dirty_files": safe_paths[:50],
+        "skipped_sensitive": skipped_sensitive[:50],
+        "ahead_count": ahead_count,
+        "behind_count": behind_count,
+        "can_push": on_target and has_origin and (len(safe_paths) > 0 or ahead_count > 0),
+    }
+
+
+def _commit_and_push_main_sync(
+    repo_root: Path,
+    target_branch: str,
+    commit_message: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    root = assert_git_repo_root(repo_root)
+    status = _inspect_main_git_status_sync(root, target_branch)
+
+    if not status["on_target_branch"]:
+        return 409, {
+            "ok": False,
+            "error": (
+                f"Current branch is '{status['branch']}', expected '{target_branch}'. "
+                f"Switch to '{target_branch}' before pushing."
+            ),
+            "branch": status["branch"],
+            "target_branch": target_branch,
+            "committed": False,
+            "pushed": False,
+        }
+
+    if not status["has_origin"]:
+        return 400, {
+            "ok": False,
+            "error": "Git remote 'origin' is not configured.",
+            "branch": status["branch"],
+            "target_branch": target_branch,
+            "committed": False,
+            "pushed": False,
+        }
+
+    st_proc = _git_run_sync(root, ["status", "--porcelain=v1", "-z", "-uall"], timeout=15.0)
+    if st_proc.returncode != 0:
+        err = sanitize_rsi_text(st_proc.stderr or st_proc.stdout, max_len=400, single_line=True)
+        return 500, {
+            "ok": False,
+            "error": f"git status failed: {err}",
+            "committed": False,
+            "pushed": False,
+        }
+
+    all_paths = _parse_git_porcelain_z(st_proc.stdout or "")
+    safe_paths: list[str] = []
+    skipped_sensitive: list[str] = []
+    for p in all_paths:
+        if _is_safe_git_stage_path(p):
+            safe_paths.append(p)
+        else:
+            skipped_sensitive.append(p)
+
+    # Stage safe changes in chunks of 100 to avoid Windows command-line length limits.
+    chunk_size = 100
+    for idx in range(0, len(safe_paths), chunk_size):
+        chunk = safe_paths[idx : idx + chunk_size]
+        add_proc = _git_run_sync(root, ["add", "-A", "--", *chunk], timeout=30.0)
+        if add_proc.returncode != 0:
+            err = sanitize_rsi_text(add_proc.stderr or add_proc.stdout, max_len=400, single_line=True)
+            return 500, {
+                "ok": False,
+                "error": f"git add failed: {err}",
+                "committed": False,
+                "pushed": False,
+                "skipped_sensitive": skipped_sensitive[:50],
+            }
+
+    # Safety belt: ensure no forbidden/sensitive path was pre-staged in the index.
+    cached_proc = _git_run_sync(root, ["diff", "--cached", "--name-only", "-z"], timeout=15.0)
+    cached_paths = [p for p in (cached_proc.stdout or "").split("\x00") if p] if cached_proc.returncode == 0 else []
+    unsafe_cached = [p for p in cached_paths if not _is_safe_git_stage_path(p)]
+    if unsafe_cached:
+        for idx in range(0, len(unsafe_cached), chunk_size):
+            _git_run_sync(root, ["reset", "-q", "HEAD", "--", *unsafe_cached[idx : idx + chunk_size]], timeout=15.0)
+        for p in unsafe_cached:
+            if p not in skipped_sensitive:
+                skipped_sensitive.append(p)
+        cached_proc = _git_run_sync(root, ["diff", "--cached", "--name-only", "-z"], timeout=15.0)
+        cached_paths = [p for p in (cached_proc.stdout or "").split("\x00") if p] if cached_proc.returncode == 0 else []
+
+    committed = False
+    commit_sha = str(status.get("head_sha") or "")
+    commit_msg_used = ""
+    if cached_paths:
+        cleaned_msg = sanitize_rsi_text(commit_message or "", max_len=120, single_line=True).strip()
+        commit_msg_used = cleaned_msg or f"chore: sync {len(cached_paths)} local change(s) from Kiri Workbench"
+        identity_args: list[str] = []
+        if _git_run_sync(root, ["config", "user.name"], timeout=5.0).returncode != 0:
+            identity_args.extend(["-c", "user.name=Kiri Workbench"])
+        if _git_run_sync(root, ["config", "user.email"], timeout=5.0).returncode != 0:
+            identity_args.extend(["-c", "user.email=kiri@local"])
+        commit_proc = _git_run_sync(root, [*identity_args, "commit", "-m", commit_msg_used], timeout=30.0)
+        if commit_proc.returncode != 0:
+            err = sanitize_rsi_text(commit_proc.stderr or commit_proc.stdout, max_len=500, single_line=True)
+            return 500, {
+                "ok": False,
+                "error": f"git commit failed: {err}",
+                "committed": False,
+                "pushed": False,
+                "staged_files": cached_paths[:50],
+                "skipped_sensitive": skipped_sensitive[:50],
+            }
+        committed = True
+        head_proc = _git_run_sync(root, ["rev-parse", "--short", "HEAD"], timeout=10.0)
+        if head_proc.returncode == 0:
+            commit_sha = (head_proc.stdout or "").strip()
+
+    ahead_before = int(status.get("ahead_count") or 0)
+    if not committed and ahead_before <= 0:
+        return 200, {
+            "ok": True,
+            "branch": target_branch,
+            "committed": False,
+            "commit_sha": commit_sha,
+            "commit_message": "",
+            "pushed": False,
+            "already_up_to_date": True,
+            "staged_count": 0,
+            "staged_files": [],
+            "skipped_sensitive": skipped_sensitive[:50],
+            "ahead_before": 0,
+            "message": f"Branch '{target_branch}' is already up to date with origin/{target_branch}.",
+        }
+
+    push_proc = _git_run_sync(root, ["push", "origin", target_branch], timeout=60.0)
+    if push_proc.returncode != 0:
+        err = sanitize_rsi_text(push_proc.stderr or push_proc.stdout, max_len=500, single_line=True)
+        return 500, {
+            "ok": False,
+            "error": f"git push failed: {err}",
+            "branch": target_branch,
+            "committed": committed,
+            "commit_sha": commit_sha,
+            "commit_message": commit_msg_used,
+            "pushed": False,
+            "already_up_to_date": False,
+            "staged_count": len(cached_paths),
+            "staged_files": cached_paths[:50],
+            "skipped_sensitive": skipped_sensitive[:50],
+            "ahead_before": ahead_before,
+        }
+
+    summary_parts: list[str] = []
+    if committed:
+        summary_parts.append(f"committed {len(cached_paths)} file(s)")
+    if ahead_before > 0:
+        summary_parts.append(f"pushed {ahead_before + (1 if committed else 0)} commit(s)")
+    else:
+        summary_parts.append("pushed to origin/" + target_branch)
+    return 200, {
+        "ok": True,
+        "branch": target_branch,
+        "committed": committed,
+        "commit_sha": commit_sha,
+        "commit_message": commit_msg_used,
+        "pushed": True,
+        "already_up_to_date": False,
+        "staged_count": len(cached_paths),
+        "staged_files": cached_paths[:50],
+        "skipped_sensitive": skipped_sensitive[:50],
+        "ahead_before": ahead_before,
+        "message": f"Synced {target_branch} ({', '.join(summary_parts)}) @ {commit_sha}.",
+    }
 
 
 async def _json_body(request: Request) -> dict[str, Any]:
@@ -177,6 +481,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
     wb_cfg = cfg.get("workbench", {}) if isinstance(cfg.get("workbench"), Mapping) else {}
     default_dist = Path(__file__).resolve().parent.parent / "web" / "dist"
     dist_dir = Path(wctx.web_dist_dir) if wctx.web_dist_dir is not None else default_dist
+    git_push_lock = asyncio.Lock()
 
     async def _collect_runs() -> dict[str, list[dict[str, Any]]]:
         from core.tools.shell_tools import get_background_process_manager
@@ -1516,6 +1821,71 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             )
         return JSONResponse({"ok": True})
 
+    async def api_git_status(_request: Request) -> JSONResponse:
+        try:
+            payload = await asyncio.to_thread(
+                _inspect_main_git_status_sync,
+                _get_repo_root(wctx),
+                _get_git_target_branch(wctx),
+            )
+            return JSONResponse(payload)
+        except Exception as exc:
+            return JSONResponse(
+                {"ok": False, "error": sanitize_rsi_text(exc, max_len=400, single_line=True)},
+                status_code=500,
+            )
+
+    async def api_git_push(request: Request) -> JSONResponse:
+        if git_push_lock.locked():
+            return JSONResponse(
+                {"ok": False, "error": "A git push is already in progress."},
+                status_code=409,
+            )
+        rsi_orch = wctx.rsi_orchestrator
+        mq = getattr(rsi_orch, "merge_queue", None) if rsi_orch is not None else None
+        merging_id = getattr(mq, "_merging_run_id", None) if mq is not None else None
+        if merging_id is not None:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": f"RSI merge queue is currently merging run #{merging_id}. Wait for merge to finish.",
+                },
+                status_code=409,
+            )
+
+        body = await _json_body(request)
+        custom_msg = str(body.get("message") or "").strip() or None
+        async with git_push_lock:
+            try:
+                status_code, payload = await asyncio.to_thread(
+                    _commit_and_push_main_sync,
+                    _get_repo_root(wctx),
+                    _get_git_target_branch(wctx),
+                    custom_msg,
+                )
+            except Exception as exc:
+                return JSONResponse(
+                    {"ok": False, "error": sanitize_rsi_text(exc, max_len=400, single_line=True)},
+                    status_code=500,
+                )
+
+            if (
+                status_code == 200
+                and payload.get("pushed")
+                and wctx.memory is not None
+                and hasattr(wctx.memory, "log_activity")
+            ):
+                try:
+                    await asyncio.to_thread(
+                        wctx.memory.log_activity,
+                        "git_push_main",
+                        str(payload.get("message") or "Pushed main branch to origin"),
+                    )
+                except Exception:
+                    logger.debug("Failed to log git_push_main activity", exc_info=True)
+
+            return JSONResponse(payload, status_code=status_code)
+
     async def spa_fallback(request: Request) -> Response:
         if request.url.path.startswith("/api/"):
             return JSONResponse({"ok": False, "error": "Not found"}, status_code=404)
@@ -1570,6 +1940,8 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/context/windows", api_context_windows, methods=["GET"]),
         Route("/api/context/tabs", api_context_tabs, methods=["GET"]),
         Route("/api/context/files", api_context_files, methods=["GET"]),
+        Route("/api/git/status", api_git_status, methods=["GET"]),
+        Route("/api/git/push", api_git_push, methods=["POST"]),
     ]
 
     assets_dir = dist_dir / "assets"

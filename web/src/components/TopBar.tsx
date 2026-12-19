@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { countActiveRuns, useWorkbenchStore } from "../store";
 import type { ThemeId, TrustMode } from "../types";
+import { GitPushButton } from "./GitPushButton";
 
 const TRUST_OPTIONS: Array<{ id: TrustMode; label: string; hint: string }> = [
   { id: "plan", label: "Plan", hint: "Read-only — asks before any edit or command" },
@@ -136,6 +137,8 @@ export function TopBar() {
           <span className="hidden sm:inline">Active Tasks</span>
           <span className="font-mono font-semibold">{activeTaskCount}</span>
         </button>
+
+        <GitPushButton compact />
 
         <div
           className="flex items-center p-0.5 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)]"
