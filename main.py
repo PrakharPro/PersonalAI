@@ -327,6 +327,11 @@ async def run_backend(
     from core.tools.doc_media_tools import register_doc_media_tools
     from core.tools.fs_tools import register_fs_tools
     from core.tools.gui_tools import register_gui_tools, start_gui_kill_hotkey, stop_gui_kill_hotkey
+    from core.tools.keepsake_tools import (
+        DEFAULT_KEEPSAKE_DB_FILENAME,
+        KeepsakeStore,
+        register_keepsake_tools,
+    )
     from core.tools.os_tools import register_os_tools
     from core.tools.rsi_tools import register_rsi_tools
     from core.tools.self_guard import register_self_guard_tools
@@ -406,6 +411,20 @@ async def run_backend(
         and str(memory_store.db_path) != ":memory:"
         else (PROJECT_ROOT / "data")
     )
+    keepsake_cfg = cfg.get("keepsake", {})
+    keepsake_rel_raw = (
+        str(keepsake_cfg.get("db_path", "") or "").strip()
+        if isinstance(keepsake_cfg, dict)
+        else ""
+    )
+    if keepsake_rel_raw:
+        keepsake_rel = Path(keepsake_rel_raw)
+        keepsake_db_path = keepsake_rel if keepsake_rel.is_absolute() else (PROJECT_ROOT / keepsake_rel)
+    else:
+        keepsake_db_path = data_dir / DEFAULT_KEEPSAKE_DB_FILENAME
+    keepsake_store = KeepsakeStore(db_path=keepsake_db_path)
+    setattr(state, "keepsake_store", keepsake_store)
+    register_keepsake_tools(tool_registry, store=keepsake_store)
     projects_config = ProjectsConfig.from_global_config(
         cfg,
         rsi_cfg=rsi_config,
@@ -800,6 +819,8 @@ async def run_backend(
                 except Exception:
                     logger.warning("Failed persisting affect_state on shutdown", exc_info=True)
             await asyncio.to_thread(memory_store.close)
+        if keepsake_store is not None:
+            await asyncio.to_thread(keepsake_store.close)
 
         if overlay_proc is not None and overlay_proc.poll() is None:
             try:
