@@ -10,6 +10,7 @@ from typing import Any
 
 from core.bus import Event, EventBus, Priority
 from core.rsi.config import sanitize_rsi_text
+from core.tools.workspace import hidden_window_creationflags
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +23,7 @@ def _git_sync(cwd: Path, args: list[str], *, timeout_s: float = 30.0) -> subproc
         text=True,
         timeout=timeout_s,
         check=False,
+        **hidden_window_creationflags(),
     )
 
 

@@ -4,6 +4,8 @@ import fnmatch
 import os
 import re
 import stat
+import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -87,6 +89,13 @@ _ASSISTANT_INTERNAL_SECRET_KEYS: Final[frozenset[str]] = frozenset(
         "DESKTOP_FRIEND_WEBHOOK_TOKEN",
     }
 )
+
+
+def hidden_window_creationflags() -> dict[str, int]:
+    """Return Windows CREATE_NO_WINDOW kwargs for subprocess calls, or empty dict elsewhere."""
+    if sys.platform == "win32":
+        return {"creationflags": int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))}
+    return {}
 
 
 def build_subprocess_env(extra_env: Mapping[str, str] | None = None) -> dict[str, str]:
