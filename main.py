@@ -327,6 +327,11 @@ async def run_backend(
     from core.tools.doc_media_tools import register_doc_media_tools
     from core.tools.fs_tools import register_fs_tools
     from core.tools.gui_tools import register_gui_tools, start_gui_kill_hotkey, stop_gui_kill_hotkey
+    from core.tools.habit_tools import (
+        DEFAULT_HABIT_DB_FILENAME,
+        HabitStore,
+        register_habit_tools,
+    )
     from core.tools.keepsake_tools import (
         DEFAULT_KEEPSAKE_DB_FILENAME,
         KeepsakeStore,
@@ -425,6 +430,20 @@ async def run_backend(
     keepsake_store = KeepsakeStore(db_path=keepsake_db_path)
     setattr(state, "keepsake_store", keepsake_store)
     register_keepsake_tools(tool_registry, store=keepsake_store)
+    habit_cfg = cfg.get("habit", {})
+    habit_rel_raw = (
+        str(habit_cfg.get("db_path", "") or "").strip()
+        if isinstance(habit_cfg, dict)
+        else ""
+    )
+    if habit_rel_raw:
+        habit_rel = Path(habit_rel_raw)
+        habit_db_path = habit_rel if habit_rel.is_absolute() else (PROJECT_ROOT / habit_rel)
+    else:
+        habit_db_path = data_dir / DEFAULT_HABIT_DB_FILENAME
+    habit_store = HabitStore(db_path=habit_db_path)
+    setattr(state, "habit_store", habit_store)
+    register_habit_tools(tool_registry, store=habit_store)
     projects_config = ProjectsConfig.from_global_config(
         cfg,
         rsi_cfg=rsi_config,
@@ -821,6 +840,8 @@ async def run_backend(
             await asyncio.to_thread(memory_store.close)
         if keepsake_store is not None:
             await asyncio.to_thread(keepsake_store.close)
+        if habit_store is not None:
+            await asyncio.to_thread(habit_store.close)
 
         if overlay_proc is not None and overlay_proc.poll() is None:
             try:
