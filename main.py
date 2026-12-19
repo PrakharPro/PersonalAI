@@ -361,6 +361,38 @@ async def run_backend(
 
     voice_engine = VoiceEngine()
     setattr(state, "voice_engine", voice_engine)
+    _main_loop = asyncio.get_running_loop()
+
+    def _on_voice_state(v_state: str, v_level: float, v_live: bool) -> None:
+        try:
+            _main_loop.call_soon_threadsafe(
+                bus.emit_nowait,
+                Event(
+                    topic="voice.state",
+                    payload={"state": str(v_state), "level": float(v_level), "live_mode": bool(v_live)},
+                    source="voice",
+                ),
+            )
+        except Exception:
+            pass
+
+    def _on_voice_ptt_hotkey() -> None:
+        try:
+            _main_loop.call_soon_threadsafe(
+                bus.emit_nowait,
+                Event(topic="voice.cmd.voice_ptt", payload={}, source="hotkey", priority=Priority.HIGH),
+            )
+        except Exception:
+            pass
+
+    voice_engine.set_state_callback(_on_voice_state)
+    p_init = getattr(state, "persona_settings", None)
+    if p_init is not None and bool(getattr(p_init, "voice_enabled", False)):
+        voice_engine.set_enabled(
+            True,
+            hotkey=str(getattr(p_init, "voice_hotkey", "ctrl+alt+v") or "ctrl+alt+v"),
+            on_ptt_toggle=_on_voice_ptt_hotkey,
+        )
 
     scheduler: TaskScheduler | None = None
     automation_engine: AutomationEngine | None = None

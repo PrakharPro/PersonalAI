@@ -258,6 +258,7 @@ class RSIConfig:
     allow_untracked_files: bool = False
     land_user_requests_on_target_branch: bool = False
     require_offpeak_for_self_diagnosis: bool = True
+    verify_timeout_s: float = 45.0
 
     @classmethod
     def from_mapping(
@@ -291,6 +292,15 @@ class RSIConfig:
         raw_cooldown = _parse_cap_int(raw.get("cooldown_minutes"), 180)
         cooldown_minutes = 0 if raw_cooldown < 0 else raw_cooldown
         target_branch = str(raw.get("target_branch", "main") or "main").strip() or "main"
+        raw_verify_timeout = raw.get("verify_timeout_s", 45.0)
+        verify_timeout_s = 45.0
+        if raw_verify_timeout is not None and not isinstance(raw_verify_timeout, bool):
+            try:
+                parsed_vt = float(raw_verify_timeout)
+                if not math.isnan(parsed_vt) and not math.isinf(parsed_vt) and parsed_vt > 0.0:
+                    verify_timeout_s = max(0.5, parsed_vt)
+            except (TypeError, ValueError):
+                pass
         return cls(
             enabled=bool(raw.get("enabled", True)),
             auto_diagnose_offpeak=bool(raw.get("auto_diagnose_offpeak", False)),
@@ -316,4 +326,5 @@ class RSIConfig:
             allow_untracked_files=bool(raw.get("allow_untracked_files", False)),
             land_user_requests_on_target_branch=bool(raw.get("land_user_requests_on_target_branch", False)),
             require_offpeak_for_self_diagnosis=bool(raw.get("require_offpeak_for_self_diagnosis", True)),
+            verify_timeout_s=verify_timeout_s,
         )

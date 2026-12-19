@@ -924,18 +924,59 @@ class RSIOrchestrator:
                     await self._record_brain_token_delta(stats_before, now_utc=now_utc)
 
                 if proposal is None:
-                    if hasattr(self.memory, "delete_rsi_run"):
-                        await asyncio.to_thread(self.memory.delete_rsi_run, run_id)
-                    else:
-                        await asyncio.to_thread(
-                            self.memory.update_rsi_run,
-                            run_id,
-                            status="failed",
-                            proposal={**placeholder_proposal, "status": "failed"},
-                            error="No actionable upgrade needed.",
-                            now=self._now_utc(),
+                    src_norm = str(trigger_source or "user_request").strip().lower()
+                    if src_norm == "self_diagnosis":
+                        if hasattr(self.memory, "delete_rsi_run"):
+                            await asyncio.to_thread(self.memory.delete_rsi_run, run_id)
+                        else:
+                            await asyncio.to_thread(
+                                self.memory.update_rsi_run,
+                                run_id,
+                                status="failed",
+                                proposal={**placeholder_proposal, "status": "failed"},
+                                error="No actionable upgrade needed.",
+                                now=self._now_utc(),
+                            )
+                        return {"ok": True, "no_upgrade_needed": True}
+
+                    reason = (
+                        sanitize_rsi_text(
+                            getattr(self.analyzer, "last_no_upgrade_reason", "") or "",
+                            max_len=400,
+                            single_line=True,
                         )
-                    return {"ok": True, "no_upgrade_needed": True}
+                        or "No actionable upgrade needed."
+                    )
+                    updated_row = await asyncio.to_thread(
+                        self.memory.update_rsi_run,
+                        run_id,
+                        status="failed",
+                        proposal={
+                            **placeholder_proposal,
+                            "status": "no_upgrade_needed",
+                            "no_upgrade_needed": True,
+                            "reason": reason,
+                        },
+                        error=f"No upgrade needed: {reason}",
+                        now=self._now_utc(),
+                    )
+                    await self._log_activity(
+                        "rsi_rejected",
+                        f"RSI #{run_id} ({run_title}): no upgrade needed — {reason}",
+                        run_id=run_id,
+                    )
+                    clean_title = sanitize_rsi_text(run_title, max_len=80, single_line=True) or f"RSI #{run_id}"
+                    self._notify_breakpoint_bubble(
+                        f"RSI #{run_id} ({clean_title}): no upgrade needed — {reason}",
+                        pose="chill",
+                    )
+                    return {
+                        "ok": True,
+                        "no_upgrade_needed": True,
+                        "run_id": run_id,
+                        "reason": reason,
+                        "run": updated_row,
+                    }
 
                 run_title = proposal.title
                 await asyncio.to_thread(

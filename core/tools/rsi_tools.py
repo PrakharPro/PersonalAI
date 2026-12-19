@@ -496,14 +496,21 @@ def register_rsi_tools(registry: ToolRegistry) -> None:
             description=(
                 "Queue an asynchronous RSI upgrade run anchored to main inside a temporary verification worktree "
                 "(automatically lands verified user-requested upgrades onto main when configured; autonomous "
-                "self-diagnosis stays human-gated)."
+                "self-diagnosis stays human-gated). Pre-flight: call skill_read('rsi-playbook') before starting "
+                "if scope or rules are uncertain. NEVER target immutable protected paths (core/rsi/*, core/memory.py, "
+                "core/tools/{approval,approval_cards,workspace,registry,rsi_tools,project_tools}.py, core/projects/*, "
+                "evals/*, scripts/verify_*.py) or .env/secret files, and never monkey-patch them from other modules; "
+                "if an edit requires an immutable path, inform the user directly instead of calling this tool."
             ),
             parameters={
                 "type": "object",
                 "properties": {
                     "goal": {
                         "type": ["string", "null"],
-                        "description": "Optional user-requested upgrade goal, or null to run self-diagnosis.",
+                        "description": (
+                            "Optional user-requested upgrade goal scoped to 1-5 editable owner files plus unit tests "
+                            "(must not target immutable protected safety paths or .env/secrets), or null to run self-diagnosis."
+                        ),
                     },
                 },
             },

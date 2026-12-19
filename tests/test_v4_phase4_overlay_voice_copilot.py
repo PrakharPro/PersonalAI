@@ -128,3 +128,92 @@ def test_overlay_strict_import_allowlist_and_bubble_action_pills() -> None:
     bubble.clear_immediately()
     bubble.close()
     del app
+
+
+@pytest.mark.asyncio
+async def test_voice_ptt_live_and_settings_endpoints(tmp_path: Path) -> None:
+    from starlette.testclient import TestClient
+
+    from core.bus import Event
+    from core.voice import _encode_wav_bytes, _pcm_rms_normalized
+    from core.web_server import WorkbenchContext, build_workbench_app
+    from plugins.rules.brain_chat import BrainChatRule
+
+    # Silence RMS gate skips transcription
+    silent_pcm = b"\x00\x00" * 1600
+    assert _pcm_rms_normalized(silent_pcm) < 0.008
+    assert _encode_wav_bytes(silent_pcm).startswith(b"RIFF")
+
+    ve = VoiceEngine()
+    state = CompanionState()
+    setattr(state, "voice_engine", ve)
+    bus = EventBus()
+    bus.bind_loop(asyncio.get_running_loop())
+
+    # REST settings endpoint persists persona_settings and enables voice_engine
+    app = build_workbench_app(WorkbenchContext(bus=bus, state=state, config={}))
+    client = TestClient(app)
+    res_set = client.post("/api/settings", json={"persona_settings": {"voice_enabled": True}})
+    assert res_set.status_code == 200
+    assert ve.enabled is True
+    assert client.get("/api/bootstrap").json()["voice_state"]["live_mode"] is False
+
+    # REST voice endpoints publish onto EventBus
+    seen_topics: list[str] = []
+    bus.subscribe("voice.cmd.voice_ptt", lambda ev: seen_topics.append(ev.topic))
+    bus.subscribe("voice.cmd.voice_live_set", lambda ev: seen_topics.append(ev.topic))
+    bus.subscribe("voice.cmd.voice_barge_in", lambda ev: seen_topics.append(ev.topic))
+    assert client.post("/api/voice/ptt", json={"active": True}).status_code == 200
+    assert client.post("/api/voice/live", json={"enabled": True}).status_code == 200
+    assert client.post("/api/voice/barge_in", json={}).status_code == 200
+
+    # BrainChatRule PTT start -> stop -> transcribe -> dispatches user.quick_reply with voice_reply=True
+    class _FakeVoice:
+        def __init__(self) -> None:
+            self.enabled = False
+            self.is_recording = False
+            self.live_mode = False
+
+        def set_enabled(self, v: bool) -> None:
+            self.enabled = v
+
+        def barge_in(self) -> None:
+            pass
+
+        def start_recording(self) -> bool:
+            self.is_recording = True
+            return True
+
+        async def stop_and_transcribe(self, _brain: Any) -> str:
+            self.is_recording = False
+            return "hello from mic"
+
+        def set_live_mode(self, enabled: bool, *, on_utterance: Any = None) -> bool:
+            self.live_mode = enabled
+            return enabled
+
+    fake_ve = _FakeVoice()
+    setattr(state, "voice_engine", fake_ve)
+    dispatched_replies: list[dict[str, Any]] = []
+    bus.subscribe("user.quick_reply", lambda ev: dispatched_replies.append(dict(ev.payload)))
+
+    rule = BrainChatRule()
+    class _FakeCtx:
+        def __init__(self) -> None:
+            self.bus = bus
+            self.state = state
+            self.brain = None
+            self.memory = None
+            self.gate = None
+            self.dialogue = None
+
+    rule._ctx = _FakeCtx()  # type: ignore[assignment]
+    await rule.on_event(Event(topic="voice.cmd.voice_ptt", payload={"active": True}, source="test"))
+    assert fake_ve.is_recording is True
+    await rule.on_event(Event(topic="voice.cmd.voice_ptt", payload={"active": False}, source="test"))
+    await bus.drain()
+    assert fake_ve.is_recording is False
+    assert dispatched_replies and dispatched_replies[0]["text"] == "hello from mic"
+    assert dispatched_replies[0]["voice_reply"] is True
+
+    ve.set_enabled(False)

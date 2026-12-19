@@ -51,17 +51,24 @@ def _parse_skill_md(text: str, *, default_slug: str) -> dict[str, Any]:
 
 
 class SkillManager:
-    """Manages teachable Markdown SOP skills under `data/skills/<slug>/SKILL.md`."""
+    """Manages teachable Markdown SOP skills under `data/skills/<slug>/SKILL.md` and optional built-ins."""
 
-    def __init__(self, root_dir: Path | None = None) -> None:
-        self.root_dir = Path(root_dir) if root_dir is not None else (Path(__file__).resolve().parent.parent / "data" / "skills")
+    def __init__(self, root_dir: Path | None = None, *, builtin_dir: Path | None = None) -> None:
+        if root_dir is not None:
+            self.root_dir = Path(root_dir)
+            self.builtin_dir: Path | None = Path(builtin_dir) if builtin_dir is not None else None
+        else:
+            repo_root = Path(__file__).resolve().parent.parent
+            self.root_dir = repo_root / "data" / "skills"
+            self.builtin_dir = Path(builtin_dir) if builtin_dir is not None else (repo_root / "skills")
         self.root_dir.mkdir(parents=True, exist_ok=True)
 
-    def list_skills(self) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
-        if not self.root_dir.is_dir():
-            return out
-        for entry in sorted(self.root_dir.iterdir()):
+    @staticmethod
+    def _scan_dir(directory: Path | None, *, is_builtin: bool) -> dict[str, dict[str, Any]]:
+        found: dict[str, dict[str, Any]] = {}
+        if directory is None or not directory.is_dir():
+            return found
+        for entry in sorted(directory.iterdir()):
             if not entry.is_dir():
                 continue
             md_path = entry / "SKILL.md"
@@ -70,19 +77,33 @@ class SkillManager:
             try:
                 parsed = _parse_skill_md(md_path.read_text(encoding="utf-8"), default_slug=entry.name)
                 parsed["path"] = str(md_path)
-                out.append(parsed)
+                parsed["builtin"] = is_builtin
+                found[parsed["slug"]] = parsed
             except OSError:
                 continue
-        return out
+        return found
+
+    def list_skills(self) -> list[dict[str, Any]]:
+        merged = self._scan_dir(self.builtin_dir, is_builtin=True)
+        merged.update(self._scan_dir(self.root_dir, is_builtin=False))
+        return [merged[k] for k in sorted(merged.keys())]
 
     def read_skill(self, slug: str) -> dict[str, Any] | None:
         clean = _slugify(slug)
-        md_path = self.root_dir / clean / "SKILL.md"
-        if not md_path.is_file():
-            return None
-        parsed = _parse_skill_md(md_path.read_text(encoding="utf-8"), default_slug=clean)
-        parsed["path"] = str(md_path)
-        return parsed
+        user_md = self.root_dir / clean / "SKILL.md"
+        if user_md.is_file():
+            parsed = _parse_skill_md(user_md.read_text(encoding="utf-8"), default_slug=clean)
+            parsed["path"] = str(user_md)
+            parsed["builtin"] = False
+            return parsed
+        if self.builtin_dir is not None:
+            builtin_md = self.builtin_dir / clean / "SKILL.md"
+            if builtin_md.is_file():
+                parsed = _parse_skill_md(builtin_md.read_text(encoding="utf-8"), default_slug=clean)
+                parsed["path"] = str(builtin_md)
+                parsed["builtin"] = True
+                return parsed
+        return None
 
     def create_skill(
         self,

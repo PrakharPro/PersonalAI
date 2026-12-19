@@ -13,7 +13,7 @@ from core.bus import Event, Priority
 from core.memory import format_activity_micro_entry
 from core.offpeak import is_deepseek_offpeak, next_offpeak_utc
 from core.projects.config import ProjectsConfig
-from core.rsi.config import RSIConfig, _parse_cap_int
+from core.rsi.config import PROTECTED_SAFETY_PATHS, RSIConfig, _parse_cap_int
 from core.self_model import build_affective_self_digest, build_capabilities_catalog
 from core.tools.dev_runner import load_dev_presets
 from core.tools.mcp_client import MCP_AVAILABLE, parse_mcp_servers
@@ -980,6 +980,9 @@ async def _inspect_rsi_section(ctx: ToolContext, now_utc: datetime) -> dict[str,
         "allow_untracked_files": allow_untracked,
         "land_user_requests_on_target_branch": land_user_requests,
         "require_offpeak_for_self_diagnosis": require_offpeak_diag,
+        "verify_timeout_s": float(getattr(orch_cfg, "verify_timeout_s", fallback_cfg.verify_timeout_s)),
+        "protected_safety_paths": list(PROTECTED_SAFETY_PATHS),
+        "playbook_skill": "rsi-playbook",
         "orchestrator_available": orch is not None,
         "deployer_available": deployer is not None,
         "is_busy": is_busy,

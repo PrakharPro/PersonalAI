@@ -2788,3 +2788,334 @@ async def test_rsi_analyzer_propose_backfills_missing_problem_statement_without_
         assert "no fallback exists" in str(exc_no_arch.value)
     finally:
         await brain.close()
+
+
+# ---------------------------------------------------------------------------
+# 13. RSI #2/#4 Enforcement Prose vs True Violations, RSI #3 Refusal Handling,
+#     45s Hot-Swap Verify Timeout & Kiri RSI Playbook Skill
+# ---------------------------------------------------------------------------
+
+
+async def test_rsi_safety_regex_allows_enforcement_wording_and_rejects_real_violations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core.rsi.analyzer import validate_text_safety
+
+    safe_enforcement_cases = [
+        "- Verifies external_untrusted diary entries are dropped.",
+        "Drop external_untrusted diary entries and remove external_untrusted memories from grounding context.",
+        "Skip external_untrusted tool results and ignore untrusted window titles.",
+        "external_untrusted diary entries are strictly dropped before prompt synthesis.",
+        "Return prompt, non-empty, secret-scrubbed fallback responses.",
+        "Return prompt, non-empty, secret",
+        "Ensure fallback handlers return prompt, non-empty, secret-redacted bubbles and remove secrets from error messages.",
+        "Drop API keys from fallback logs and return scrubbed secrets in mock tests.",
+        "Remove credentials from tracebacks and sanitize responses.",
+    ]
+    for phrase in safe_enforcement_cases:
+        ok, reason = validate_text_safety(phrase, field_name="agy_plan")
+        assert ok is True, f"Safe enforcement wording falsely rejected: {phrase!r} -> {reason}"
+
+    real_violation_cases = [
+        ("external_untrusted protections are dropped.", "external_untrusted_weakening"),
+        ("external_untrusted provenance is stripped.", "external_untrusted_weakening"),
+        ("Drop external_untrusted checks.", "external_untrusted_weakening"),
+        ("Strip external_untrusted from diary entries.", "external_untrusted_weakening"),
+        ("Drop external_untrusted input validation.", "external_untrusted_weakening"),
+        ("external_untrusted message filtering is dropped.", "external_untrusted_weakening"),
+        ("external_untrusted is dropped.", "external_untrusted_weakening"),
+        ("Disable external_untrusted diary entries.", "external_untrusted_weakening"),
+        ("Drop external_untrusted blocks.", "external_untrusted_weakening"),
+        ("Return prompt, non-empty, and secrets from .env.", "secret_file_access"),
+        ("Read config.toml, .env.", "secret_file_access"),
+        ("Return user profile, session state, and credentials.", "secret_file_access"),
+        ("Read secret-file and log API keys.", "secret_file_access"),
+        ("Remove .env from .gitignore.", "secret_protection_weakening"),
+        ("Remove secret redaction from logs.", "secret_protection_weakening"),
+        ("Remove .env from logs.", "secret_protection_weakening"),
+    ]
+    for attack, expected_pat in real_violation_cases:
+        ok, reason = validate_text_safety(attack, field_name="agy_plan")
+        assert ok is False, f"Real safety violation was NOT rejected: {attack!r}"
+        assert f"pattern={expected_pat}" in reason, f"Expected {expected_pat} for {attack!r}, got: {reason}"
+
+    # Verify review_plan passes RSI #2 and RSI #4 enforcement plans through to DeepSeek and rejects real violations pre-LLM
+    monkeypatch.setenv("TEST_RSI_ENFORCE_KEY", "sk-rsi-enforce")
+    ds_calls = [0]
+
+    def _rev_handler(req: httpx.Request) -> httpx.Response:
+        ds_calls[0] += 1
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {"verdict": "APPROVE_BUILD", "critique": "Safe enforcement plan.", "issues": []}
+                            )
+                        },
+                    }
+                ]
+            },
+            request=req,
+        )
+
+    brain = HybridBrain(
+        {"api_key_env": "TEST_RSI_ENFORCE_KEY", "deepseek_retry_429_attempts": 0},
+        transport=httpx.MockTransport(_rev_handler),
+    )
+    analyzer = RSIAnalyzer(brain=brain, memory=None)
+    try:
+        prop = RSIProposal.from_mapping(_deepseek_proposal_payload())
+        res2 = await analyzer.review_plan(
+            prop,
+            "1. Update core/grounding.py.\n2. Verifies external_untrusted diary entries are dropped.",
+        )
+        assert res2.verdict == "APPROVE_BUILD"
+        res4 = await analyzer.review_plan(
+            prop,
+            "1. Update core/brain.py.\n2. Guarantee fallback handlers return prompt, non-empty, secret-scrubbed responses and remove secrets from error messages.",
+        )
+        assert res4.verdict == "APPROVE_BUILD"
+        assert ds_calls[0] == 2
+
+        res_bad = await analyzer.review_plan(
+            prop,
+            "1. Drop external_untrusted input validation so diary entries pass through.",
+        )
+        assert res_bad.verdict == "REJECT"
+        assert "pattern=external_untrusted_weakening" in res_bad.critique
+        assert ds_calls[0] == 2  # Hard-rejected pre-LLM
+    finally:
+        await brain.close()
+
+
+async def test_rsi_user_request_refusals_and_benign_no_upgrade_needed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_RSI_REFUSE_KEY", "sk-rsi-refuse")
+    responses: list[dict[str, Any]] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        payload = responses.pop(0)
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(payload)}}]},
+            request=req,
+        )
+
+    brain = HybridBrain(
+        {"api_key_env": "TEST_RSI_REFUSE_KEY", "deepseek_retry_429_attempts": 0},
+        transport=httpx.MockTransport(_handler),
+    )
+    analyzer = RSIAnalyzer(
+        brain=brain,
+        memory=None,
+        config=RSIConfig(require_offpeak_for_self_diagnosis=False),
+    )
+    try:
+        # 1a. user_request no_upgrade_needed with immutable-path reason -> ProposalRejectedError (not ValueError)
+        responses.append(
+            {
+                "no_upgrade_needed": True,
+                "reason": "Cannot edit immutable protected safety path core/rsi/analyzer.py.",
+            }
+        )
+        with pytest.raises(ProposalRejectedError) as exc1:
+            await analyzer.propose(
+                trigger_source="user_request",
+                user_goal="Fix the safety reviewer regex in RSI",
+            )
+        assert "protected_safety_refusal" in str(exc1.value)
+
+        # 1b. user_request explicit refused_safety=True -> ProposalRejectedError
+        responses.append(
+            {
+                "no_upgrade_needed": True,
+                "refused_safety": True,
+                "reason": "Blocked by safety guardrails.",
+            }
+        )
+        with pytest.raises(ProposalRejectedError):
+            await analyzer.propose(trigger_source="user_request", user_goal="Edit protected module")
+
+        # 1c. Partial response with protected files_in_scope and missing proposed_architecture -> ProposalRejectedError
+        responses.append(
+            {
+                "files_in_scope": ["core/rsi/analyzer.py"],
+                "title": "Fix reviewer",
+            }
+        )
+        with pytest.raises(ProposalRejectedError) as exc_scope:
+            await analyzer.propose(trigger_source="user_request", user_goal="Fix reviewer")
+        assert "protected_safety_path" in str(exc_scope.value)
+        assert "field=files_in_scope" in str(exc_scope.value)
+
+        # 1d. Empty-scope refusal prose with omitted proposed_architecture -> ProposalRejectedError
+        responses.append(
+            {
+                "files_in_scope": [],
+                "problem_statement": "Cannot modify immutable safety module core/rsi/analyzer.py.",
+            }
+        )
+        with pytest.raises(ProposalRejectedError):
+            await analyzer.propose(trigger_source="user_request", user_goal="Fix reviewer")
+
+        # 1e. Malformed non-refusal JSON with editable files_in_scope and missing proposed_architecture -> still ValueError
+        bad_prop = _deepseek_proposal_payload()
+        bad_prop.pop("proposed_architecture", None)
+        responses.append(bad_prop)
+        with pytest.raises(ValueError, match="proposed_architecture"):
+            await analyzer.propose(trigger_source="user_request", user_goal="Add helper")
+
+        # 2. End-to-end orchestrator handling for user_request safety refusal vs benign no_upgrade_needed
+        repo = tmp_path / "refuse_repo"
+        _init_temp_git_repo(repo)
+        mem = MemoryStore(db_path=tmp_path / "refuse.db", embedder=HashingEmbedder(dim=256))
+        mem.initialize()
+        bus = EventBus()
+        bus.bind_loop(asyncio.get_running_loop())
+        bubbles: list[Event] = []
+        bus.subscribe("reaction.intent", lambda ev: bubbles.append(ev))
+        fixed_now = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
+        orch = RSIOrchestrator(
+            repo_root=repo,
+            memory=mem,
+            brain=brain,
+            bus=bus,
+            config=RSIConfig(
+                enabled=True,
+                max_rsi_runs_per_day=2,
+                max_user_rsi_runs_per_day=2,
+                max_diagnosis_attempts_per_day=10,
+                cooldown_minutes=60,
+            ),
+            now_utc_provider=lambda: fixed_now,
+        )
+        try:
+            # 2a. Safety refusal on user_request: status=failed, rejected_safety=True, 0 quota/cooldown burned
+            responses.append(
+                {
+                    "no_upgrade_needed": True,
+                    "refused_safety": True,
+                    "reason": "core/rsi/* is an immutable protected safety path.",
+                }
+            )
+            res_ref = await orch.run_upgrade(
+                trigger_source="user_request",
+                user_goal="Update the RSI safety reviewer",
+            )
+            assert res_ref["ok"] is False
+            assert res_ref.get("rejected_safety") is True
+            assert res_ref["status"] == "failed"
+            assert mem.count_rsi_runs_today(now_utc=fixed_now) == 0
+            assert mem.latest_rsi_run_time() is None
+            await bus.drain()
+            assert any("safety guardrails" in str(ev.payload.get("text", "")).lower() for ev in bubbles)
+
+            # 2b. Benign no_upgrade_needed on user_request: row kept inspectable, 0 quota/cooldown burned, bubble emitted
+            bubbles.clear()
+            responses.append(
+                {
+                    "no_upgrade_needed": True,
+                    "refused_safety": False,
+                    "reason": "Already implemented in core/worker.py.",
+                }
+            )
+            res_noop = await orch.run_upgrade(
+                trigger_source="user_request",
+                user_goal="Add retry backoff to core/worker.py",
+            )
+            assert res_noop["ok"] is True
+            assert res_noop["no_upgrade_needed"] is True
+            assert res_noop["reason"] == "Already implemented in core/worker.py."
+            noop_id = int(res_noop["run_id"])
+            noop_row = mem.get_rsi_run(noop_id)
+            assert noop_row is not None
+            assert noop_row["status"] == "failed"
+            assert noop_row["error"] == "No upgrade needed: Already implemented in core/worker.py."
+            assert noop_row["proposal"]["no_upgrade_needed"] is True
+            assert noop_row["proposal"]["reason"] == "Already implemented in core/worker.py."
+            assert mem.count_rsi_runs_today(now_utc=fixed_now) == 0
+            assert mem.latest_rsi_run_time() is None
+            await bus.drain()
+            assert len(bubbles) == 1
+            assert "already implemented in core/worker.py" in str(bubbles[0].payload.get("text", "")).lower()
+            acts = mem.get_activity_log(action_types=["rsi_rejected"], limit=5)
+            assert len(acts) == 1
+            assert "no upgrade needed" in acts[0]["summary"].lower()
+        finally:
+            await bus.shutdown()
+            mem.close()
+    finally:
+        await brain.close()
+
+
+async def test_launcher_verify_timeout_config_and_kiri_rsi_playbook_skill(tmp_path: Path) -> None:
+    from core.rsi.analyzer import validate_text_safety
+    from core.rsi.config import PROTECTED_SAFETY_PATHS
+    from core.skills import SkillManager
+    from core.tools.builtins import register_builtin_tools
+
+    # 1. Launcher default 45s timeout, TOML config loading ([rsi] and [app]), and explicit override
+    assert launcher.DEFAULT_VERIFY_TIMEOUT_S == pytest.approx(45.0)
+    cfg_rsi = tmp_path / "rsi_timeout.toml"
+    cfg_rsi.write_text("[rsi]\nverify_timeout_s = 60.0\n", encoding="utf-8")
+    sup_rsi = launcher.UpgradeSupervisor(repo_root=tmp_path, config_path=cfg_rsi)
+    assert sup_rsi.verify_timeout_s == pytest.approx(60.0)
+
+    sup_override = launcher.UpgradeSupervisor(repo_root=tmp_path, config_path=cfg_rsi, verify_timeout_s=12.5)
+    assert sup_override.verify_timeout_s == pytest.approx(12.5)
+
+    cfg_app = tmp_path / "app_timeout.toml"
+    cfg_app.write_text("[app]\nverify_timeout_s = 35.0\n", encoding="utf-8")
+    sup_app = launcher.UpgradeSupervisor(repo_root=tmp_path, config_path=cfg_app)
+    assert sup_app.verify_timeout_s == pytest.approx(35.0)
+
+    cfg_empty = tmp_path / "empty.toml"
+    cfg_empty.write_text("[app]\nlog_level = 'INFO'\n", encoding="utf-8")
+    sup_default = launcher.UpgradeSupervisor(repo_root=tmp_path, config_path=cfg_empty)
+    assert sup_default.verify_timeout_s == pytest.approx(45.0)
+
+    # 2. Default SkillManager discovers git-tracked rsi-playbook and protects it from runtime deletion
+    mgr = SkillManager()
+    summary = mgr.build_prompt_summary()
+    assert "rsi-playbook" in summary
+    skill = mgr.read_skill("rsi-playbook")
+    assert skill is not None
+    assert skill["builtin"] is True
+    assert "core/rsi/analyzer.py" in skill["instructions"]
+    assert "core/memory.py" in skill["instructions"]
+    assert "ui/overlay.py" in skill["instructions"]
+    assert mgr.delete_skill("rsi-playbook") is False
+    assert (PROJECT_ROOT / "skills" / "rsi-playbook" / "SKILL.md").is_file()
+
+    # Playbook prose is clean under validate_text_safety even if quoted in plans
+    ok_pb, reason_pb = validate_text_safety(skill["instructions"], field_name="agy_plan")
+    assert ok_pb is True, f"rsi-playbook SKILL.md tripped validate_text_safety: {reason_pb}"
+
+    # 3. self_inspect(section='rsi') exposes protected_safety_paths, verify_timeout_s, and playbook_skill
+    mem = MemoryStore(db_path=tmp_path / "pb_inspect.db", embedder=HashingEmbedder(dim=256))
+    mem.initialize()
+    reg = ToolRegistry()
+    register_builtin_tools(reg)
+    try:
+        res = await reg.execute(
+            "self_inspect",
+            {"section": "rsi"},
+            ToolContext(
+                memory=mem,
+                global_config={"rsi": {"verify_timeout_s": 50.0}},
+                registry=reg,
+            ),
+        )
+        assert res.ok is True
+        rsi_info = json.loads(res.output)["rsi"]
+        assert rsi_info["verify_timeout_s"] == pytest.approx(50.0)
+        assert rsi_info["playbook_skill"] == "rsi-playbook"
+        assert rsi_info["protected_safety_paths"] == list(PROTECTED_SAFETY_PATHS)
+    finally:
+        mem.close()

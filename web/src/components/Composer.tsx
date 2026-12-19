@@ -1,15 +1,17 @@
 import { useState, type ClipboardEvent, type KeyboardEvent } from "react";
 import {
   Camera,
+  Loader2,
   Mic,
   Paperclip,
   Radio,
   Send,
+  Square,
+  VolumeX,
   X,
 } from "lucide-react";
 import { api } from "../api";
 import { useWorkbenchStore } from "../store";
-import { wsClient } from "../ws";
 
 const SLASH_COMMANDS = [
   { cmd: "/plan", desc: "Switch to Plan (read-only) mode" },
@@ -227,6 +229,54 @@ export function Composer() {
           </div>
         )}
 
+        {(voiceState.state !== "idle" || voiceState.live_mode) && (
+          <div className="mb-2 px-3 py-1.5 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent)]/40 flex items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              {voiceState.state === "transcribing" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)] shrink-0" />
+              ) : (
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    voiceState.state === "recording"
+                      ? "bg-[var(--danger)] animate-pulse"
+                      : voiceState.state === "speaking"
+                      ? "bg-[var(--accent)] animate-pulse"
+                      : "bg-[var(--ok)] animate-pulse"
+                  }`}
+                />
+              )}
+              <span className="font-medium text-[var(--text-primary)] truncate">
+                {voiceState.state === "recording"
+                  ? "Recording — click mic to send"
+                  : voiceState.state === "transcribing"
+                  ? "Transcribing speech..."
+                  : voiceState.state === "speaking"
+                  ? "Kiri is speaking..."
+                  : "Live Voice: Listening"}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <div className="w-20 h-1.5 rounded-full bg-black/30 overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-100 ${
+                    voiceState.state === "recording" ? "bg-[var(--danger)]" : "bg-[var(--accent)]"
+                  }`}
+                  style={{ width: `${Math.max(6, Math.min(100, Math.round(voiceState.level * 100)))}%` }}
+                />
+              </div>
+              {voiceState.state === "speaking" && (
+                <button
+                  onClick={() => void api.voiceBargeIn()}
+                  className="px-2 py-0.5 rounded-md bg-black/30 hover:bg-black/50 text-[var(--text-primary)] flex items-center gap-1"
+                  title="Stop Kiri speaking"
+                >
+                  <VolumeX className="w-3 h-3" /> Stop
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         <div className="rounded-2xl glass-card border border-[var(--border-strong)] focus-within:border-[var(--accent)] transition p-2.5">
           <textarea
             value={text}
@@ -320,15 +370,27 @@ export function Composer() {
               </label>
 
               <button
-                onClick={() => wsClient.send({ type: "voice_ptt", active: true })}
-                className="p-1.5 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
-                title="Push-to-Talk (Ctrl+Alt+V)"
+                onClick={() => void api.voicePtt(voiceState.state !== "recording")}
+                className={`p-1.5 rounded-lg transition ${
+                  voiceState.state === "recording"
+                    ? "bg-[var(--danger)]/20 text-[var(--danger)] animate-pulse"
+                    : voiceState.state === "transcribing"
+                    ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
+                }`}
+                title={voiceState.state === "recording" ? "Stop Recording & Send" : "Push-to-Talk (Ctrl+Alt+V)"}
               >
-                <Mic className="w-4 h-4" />
+                {voiceState.state === "recording" ? (
+                  <Square className="w-4 h-4 fill-current" />
+                ) : voiceState.state === "transcribing" ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Mic className="w-4 h-4" />
+                )}
               </button>
 
               <button
-                onClick={() => wsClient.send({ type: "voice_live_set", enabled: !voiceState.live_mode })}
+                onClick={() => void api.voiceLive(!voiceState.live_mode)}
                 className={`p-1.5 rounded-lg transition ${
                   voiceState.live_mode
                     ? "bg-[var(--ok)]/20 text-[var(--ok)]"

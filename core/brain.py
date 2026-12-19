@@ -5561,7 +5561,11 @@ class HybridBrain:
                     "content": [
                         {
                             "type": "text",
-                            "text": "Transcribe the user's speech accurately. Return ONLY the plain transcript text with no extra commentary.",
+                            "text": (
+                                "Transcribe the user's speech accurately. Return ONLY the plain transcript text "
+                                "with no extra commentary. If the audio contains only silence, background noise, "
+                                "or no intelligible human speech, return an empty string."
+                            ),
                         },
                         {
                             "type": "input_audio",
@@ -5585,7 +5589,10 @@ class HybridBrain:
             choices = data.get("choices") or []
             if choices and isinstance(choices[0], Mapping):
                 msg = choices[0].get("message") or {}
-                return str(msg.get("content") or "").strip()
+                txt = str(msg.get("content") or "").strip()
+                if txt.lower() in ("[silence]", "(silence)", "[no speech]", "(no speech)", "silence", "none"):
+                    return ""
+                return txt
         except Exception as exc:
             logger.warning("Audio transcription failed: %s", self._scrub_secret(str(exc)))
         return ""

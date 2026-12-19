@@ -149,6 +149,11 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
         wsUrl: String(data.ws_url || "ws://127.0.0.1:8765"),
         theme,
         runtime: { ...DEFAULT_RUNTIME, ...st },
+        voiceState: (data.voice_state as { state: string; level: number; live_mode: boolean }) || {
+          state: "idle",
+          level: 0,
+          live_mode: false,
+        },
         personaSettings: (data.persona_settings as Record<string, unknown>) || {},
         models: (data.models as ProviderCatalogEntry[]) || [],
         threads: (data.threads as ThreadSummary[]) || [],

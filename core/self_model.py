@@ -333,7 +333,10 @@ def build_static_capability_manifest(
     if rsi_cfg_enabled and rsi_registered:
         rsi_line = (
             "- Self-Improvement (RSI): isolated worktree upgrades via agy CLI + independent pytest/eval/resource "
-            "verification (explicit user approval required to merge)."
+            "verification (explicit user approval required to merge); read skill_read('rsi-playbook') before "
+            "rsi_start_upgrade (core/rsi/*, core/memory.py, core/projects/*, "
+            "core/tools/{approval,approval_cards,workspace,registry,rsi_tools,project_tools}.py, evals/*, "
+            "and scripts/verify_*.py are immutable)."
         )
     else:
         rsi_line = "- Self-Improvement (RSI): disabled in configuration."

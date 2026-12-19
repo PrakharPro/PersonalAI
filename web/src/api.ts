@@ -56,6 +56,21 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ compact }),
     }),
+  voicePtt: (active?: boolean) =>
+    req<{ ok: boolean }>("/api/voice/ptt", {
+      method: "POST",
+      body: JSON.stringify(active === undefined ? {} : { active }),
+    }),
+  voiceLive: (enabled: boolean) =>
+    req<{ ok: boolean; enabled: boolean }>("/api/voice/live", {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }),
+  voiceBargeIn: () =>
+    req<{ ok: boolean }>("/api/voice/barge_in", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
   getMemory: (q = "") =>
     req<{ ok: boolean; memories: unknown[]; diary: unknown[]; open_loops: unknown[]; activity: unknown[] }>(
       `/api/memory${q ? `?q=${encodeURIComponent(q)}` : ""}`

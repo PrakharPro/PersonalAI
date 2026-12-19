@@ -279,6 +279,7 @@ auto_checkout_target_branch = true
 allow_untracked_files = true
 land_user_requests_on_target_branch = true
 require_offpeak_for_self_diagnosis = false
+verify_timeout_s = 45.0
 
 [projects]
 enabled = true

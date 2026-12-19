@@ -88,6 +88,20 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         )
         sub_mgr = wctx.subagent_manager or (getattr(st, "subagent_manager", None) if st else None)
         subagents = sub_mgr.list_runs(limit=20) if (sub_mgr and hasattr(sub_mgr, "list_runs")) else []
+        ve = getattr(st, "voice_engine", None) if st else None
+        voice_state = {
+            "state": (
+                "recording"
+                if (ve is not None and bool(getattr(ve, "is_recording", False)))
+                else (
+                    "speaking"
+                    if (ve is not None and bool(getattr(ve, "is_speaking", False)))
+                    else ("listening" if (ve is not None and bool(getattr(ve, "live_mode", False))) else "idle")
+                )
+            ),
+            "level": 0.0,
+            "live_mode": bool(getattr(ve, "live_mode", False)) if ve is not None else False,
+        }
 
         return JSONResponse(
             {
@@ -106,6 +120,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                     "active_thread_id": active_tid,
                     "active_workspace_path": str(getattr(st, "active_workspace_path", "") or "") if st else "",
                 },
+                "voice_state": voice_state,
                 "threads": threads,
                 "messages": messages,
                 "artifacts": artifacts,
@@ -302,12 +317,15 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 st.set_personality(str(body["personality"]))
             if "outfit" in body and hasattr(st, "set_outfit"):
                 st.set_outfit(str(body["outfit"]))
-            if isinstance(body.get("persona_settings"), Mapping) and hasattr(st, "update_persona_settings"):
-                updated = st.update_persona_settings(body["persona_settings"])
-                try:
-                    save_persona_settings_file(updated)
-                except Exception:
-                    logger.debug("Failed saving persona settings", exc_info=True)
+            if isinstance(body.get("persona_settings"), Mapping) and hasattr(st, "set_persona_settings"):
+                st.set_persona_settings(body["persona_settings"], persist_file=True)
+                updated = st.persona_settings
+                voice_eng = getattr(st, "voice_engine", None)
+                if voice_eng is not None and hasattr(voice_eng, "set_enabled"):
+                    voice_eng.set_enabled(
+                        bool(updated.voice_enabled),
+                        hotkey=str(updated.voice_hotkey or "ctrl+alt+v"),
+                    )
                 if wctx.bus is not None:
                     await wctx.bus.publish(
                         Event(
@@ -579,6 +597,38 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 pass
         return JSONResponse({"ok": True, "dir": str(base), "files": items})
 
+    async def api_voice_ptt(request: Request) -> JSONResponse:
+        body = await _json_body(request)
+        payload: dict[str, Any] = {}
+        if "active" in body and body["active"] is not None:
+            payload["active"] = bool(body["active"])
+        if wctx.bus is not None:
+            await wctx.bus.publish(
+                Event(topic="voice.cmd.voice_ptt", payload=payload, source="web_server", priority=Priority.HIGH)
+            )
+        return JSONResponse({"ok": True})
+
+    async def api_voice_live(request: Request) -> JSONResponse:
+        body = await _json_body(request)
+        enabled = bool(body.get("enabled", False))
+        if wctx.bus is not None:
+            await wctx.bus.publish(
+                Event(
+                    topic="voice.cmd.voice_live_set",
+                    payload={"enabled": enabled},
+                    source="web_server",
+                    priority=Priority.HIGH,
+                )
+            )
+        return JSONResponse({"ok": True, "enabled": enabled})
+
+    async def api_voice_barge_in(_request: Request) -> JSONResponse:
+        if wctx.bus is not None:
+            await wctx.bus.publish(
+                Event(topic="voice.cmd.voice_barge_in", payload={}, source="web_server", priority=Priority.HIGH)
+            )
+        return JSONResponse({"ok": True})
+
     async def spa_fallback(request: Request) -> Response:
         index_html = dist_dir / "index.html"
         if index_html.is_file():
@@ -605,6 +655,9 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/trust", api_trust, methods=["GET", "POST"]),
         Route("/api/dnd", api_dnd, methods=["GET", "POST"]),
         Route("/api/overlay/compact", api_overlay_compact, methods=["POST"]),
+        Route("/api/voice/ptt", api_voice_ptt, methods=["POST"]),
+        Route("/api/voice/live", api_voice_live, methods=["POST"]),
+        Route("/api/voice/barge_in", api_voice_barge_in, methods=["POST"]),
         Route("/api/models", api_models, methods=["GET"]),
         Route("/api/settings", api_settings, methods=["GET", "POST"]),
         Route("/api/memory", api_memory, methods=["GET"]),

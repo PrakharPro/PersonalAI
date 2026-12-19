@@ -121,6 +121,7 @@ def test_rsi_v2_config_budgets_and_protected_safety_paths() -> None:
     assert rsi_raw["allow_untracked_files"] is True
     assert rsi_raw["land_user_requests_on_target_branch"] is True
     assert rsi_raw["require_offpeak_for_self_diagnosis"] is False
+    assert rsi_raw["verify_timeout_s"] == pytest.approx(45.0)
 
     rcfg = RSIConfig.from_mapping(rsi_raw)
     assert rcfg.max_rsi_runs_per_day == -1
@@ -140,6 +141,7 @@ def test_rsi_v2_config_budgets_and_protected_safety_paths() -> None:
     assert rcfg.allow_untracked_files is True
     assert rcfg.land_user_requests_on_target_branch is True
     assert rcfg.require_offpeak_for_self_diagnosis is False
+    assert rcfg.verify_timeout_s == pytest.approx(45.0)
 
     for required in (
         "core/rsi/config.py",

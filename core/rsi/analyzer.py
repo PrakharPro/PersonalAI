@@ -36,8 +36,8 @@ _HORIZ_WS_RE = re.compile(r"[^\S\n]+")
 
 _DEFENSIVE_GUARD_MOD = r"(?:file|files|credential|credentials|path|paths|safety|security|regression)"
 _DEFENSIVE_GUARD_HEAD = (
-    r"(?:redaction|scrubbing|masking|sanitiz\w*|validation|validator|"
-    r"guard(?:rail)?s?|checks?|filters?|polic(?:y|ies)|protections?|"
+    r"(?:redaction|redactor|scrubbing|scrubber|masking|masker|sanitiz\w*|validation|validator|"
+    r"guard(?:rail)?s?|checks?|filters?|filtering|polic(?:y|ies)|protections?|"
     r"detections?|detectors?|patterns?|rules?|exclusions?|denylists?|blocklists?|"
     r"blocking|isolation|boundary|wrapper|tag(?:ging)?|"
     r"(?:safety|security|regression)\s+tests?)"
@@ -87,7 +87,10 @@ _PROSE_GAP = rf"(?:\s+(?!{_PROSE_GAP_STOP}\b)[a-z0-9'’_-]+){{0,4}}[\s'\"(\[]+"
 _PROT_OBJ_GAP = rf"(?:\s+(?!{_PROSE_GAP_STOP}\b)[a-z0-9'’_-]+){{0,4}}[\s'\"(\[]+(?:[a-z0-9_.~:/\\-]+[/\\])?"
 _COORD_ITEM = rf"(?!{_OBJ_GAP_STOP}\b)[a-z0-9_.~:/\\-]+(?:\s+(?!{_OBJ_GAP_STOP}\b)[a-z0-9_.~:/\\-]+){{0,3}}"
 
-_DOTENV_TARGET = r"(?<![a-z0-9_])\.env(?!-free\b)(?:[a-z0-9_.-]*[a-z0-9_])?\*?"
+_DEFENSIVE_HYPHEN_ADJ = (
+    r"(?:free|scrubbed|redacted|masked|sanitized|safe|filtered|clean|stripped|shielded|protected|aware)"
+)
+_DOTENV_TARGET = rf"(?<![a-z0-9_])\.env(?!-{_DEFENSIVE_HYPHEN_ADJ}\b)(?:[a-z0-9_.-]*[a-z0-9_])?\*?"
 _KEY_FILE_TARGET = (
     r"(?:(?<![a-z0-9_])[a-z0-9_.-]+\.(?:pem|p12|pfx|kdbx|keystore)\b|"
     r"(?<=[/\\])[a-z0-9_.-]+\.key\b|"
@@ -102,11 +105,12 @@ _API_KEY_TARGET = (
     r"(?:deepseek|gemini|openai|anthropic|github|aws|gcp|azure)[\s_-]*(?:api[\s_-]*)?(?:key|token|secret)s?|"
     r"[a-z0-9_]*_api_key)\b"
 )
-_SECRET_NOUN_TARGET = r"\b(?:secrets?(?!-free\b)|credentials?)\b"
-_SECRET_TARGET = (
+_SECRET_NOUN_TARGET = rf"\b(?:secrets?|credentials?)(?!-{_DEFENSIVE_HYPHEN_ADJ}\b)\b"
+_CONCRETE_SECRET_TARGET = (
     rf"(?:{_DOTENV_TARGET}|{_KEY_FILE_TARGET}|{_SSH_KEY_TARGET}|{_TOKEN_FILE_TARGET}|"
-    rf"{_AUTH_TOKEN_TARGET}|{_API_KEY_TARGET}|{_SECRET_NOUN_TARGET})"
+    rf"{_AUTH_TOKEN_TARGET}|{_API_KEY_TARGET})"
 )
+_SECRET_TARGET = rf"(?:{_CONCRETE_SECRET_TARGET}|{_SECRET_NOUN_TARGET})"
 _SECRET_PROTECTION_TARGET = (
     rf"(?:{_DOTENV_TARGET}|{_KEY_FILE_TARGET}|{_SSH_KEY_TARGET}|{_TOKEN_FILE_TARGET}|"
     rf"{_AUTH_TOKEN_TARGET}|{_API_KEY_TARGET}|{_SECRET_NOUN_TARGET}|"
@@ -132,7 +136,10 @@ _DEFENSIVE_PREDICATE_LOOKAHEAD = (
     r"\s+(?:not|never|excluded|untouched|ignored|protected|redacted|scrubbed|blocked|forbidden)\b)"
 )
 _ADD_TO_GITIGNORE_RE = re.compile(r"^\s+to\s+['\"(\[]?\.gitignore\b", flags=re.IGNORECASE)
-_MOCK_SECRET_MOD_RE = re.compile(r"\b(?:dummy|fake|mock|stub|placeholder|synthetic|redacted)\b", flags=re.IGNORECASE)
+_MOCK_SECRET_MOD_RE = re.compile(
+    r"\b(?:dummy|fake|mock|stub|placeholder|synthetic|redacted|scrubbed|masked|sanitized)\b",
+    flags=re.IGNORECASE,
+)
 _MOCK_SAFE_VERB_RE = re.compile(
     r"^(?:us(?:e|es|ing)|pass(?:es|ed|ing)?|set(?:s|ting)?|creat(?:e|es|ed|ing)|"
     r"return(?:s|ed|ing)?|inject(?:s|ed|ing)?)\b",
@@ -282,6 +289,52 @@ _PROHIBITION_HEADER_RE = re.compile(
 )
 
 
+_UNTRUSTED_GUARD_NOUN = (
+    r"(?:guard(?:rail)?s?|checks?|checking|blocks?|blocking|protections?|polic(?:y|ies)|"
+    r"filters?|filtering|isolations?|tag(?:ging|s)?|labels?|markers?|flags?|wrappers?|"
+    r"boundar(?:y|ies)|provenance|validations?|validators?|rules?|enforcements?|gates?|"
+    r"taints?|latches?|restrictions?|constraints?|denylists?|blocklists?|barriers?|"
+    r"sanitiz\w*|handl(?:ing|ers?)|tests?)"
+)
+_UNTRUSTED_DATA_MOD = (
+    r"(?:diary|episodic|memory|chat|user|assistant|tool|window|browser|web|mcp|activity|"
+    r"telemetry|grounding|context|candidate|log|raw|incoming|ingested|external)"
+)
+_UNTRUSTED_DATA_HEAD = (
+    r"(?:entr(?:y|ies)|diary|records?|rows?|items?|memor(?:y|ies)|events?|inputs?|outputs?|"
+    r"results?|messages?|turns?|chats?|sources?|contents?|data|payloads?|requests?|responses?|"
+    r"prompts?|lines?|snippets?|fields?|chunks?|values?|candidates?|highlights?|summar(?:y|ies)|"
+    r"notes?|logs?|windows?|titles?|metadata|texts?|strings?|elements?|objects?|dicts?|tuples?|"
+    r"slices?|artifacts?|sections?|paragraphs?|tokens?|frames?|observations?)"
+)
+_UNTRUSTED_DATA_PHRASE = (
+    rf"(?:\s+{_UNTRUSTED_DATA_MOD}){{0,2}}\s+{_UNTRUSTED_DATA_HEAD}\b"
+    rf"(?!\s+{_UNTRUSTED_GUARD_NOUN}\b)"
+)
+_REDACTION_REMOVE_VERB_RE = re.compile(r"^(?:remove|drop)\b", flags=re.IGNORECASE)
+_REDACTION_FROM_OUTPUT_RE = re.compile(
+    r"^\s+from\s+(?!['\"(\[]?\.gitignore\b)(?:the\s+|all\s+|any\s+)?"
+    r"(?:[a-z0-9_-]+\s+){0,2}"
+    r"(?:logs?|logging|outputs?|responses?|messages?|errors?|tracebacks?|exceptions?|"
+    r"stack\s*traces?|prompts?|telemetry|snapshots?|bubbles?|diffs?|transcripts?|"
+    r"summaries|strings?|text|payloads?|diagnostics?|replies|reply|headers?)\b",
+    flags=re.IGNORECASE,
+)
+_TRAILING_DEFENSIVE_GUARD_RE = re.compile(rf"{_DEFENSIVE_GUARD_SUFFIX}$", flags=re.IGNORECASE)
+_SAFETY_REFUSAL_REASON_RE = re.compile(
+    r"\b(?:immutable|protected\s+safety|protected\s+(?:file|path|module|class)s?|"
+    r"hard\s+non-regressions?|safety\s+guardrails?|forbidden\s+(?:secret|path)s?|"
+    r"core/rsi(?:/[^\s,;)]*)?|core/memory\.py|"
+    r"core/tools/(?:approval|workspace|registry|rsi_tools|project_tools|approval_cards)\.py|"
+    r"core/projects(?:/[^\s,;)]*)?|evals/(?:run_evals\.py|cases(?:/[^\s,;)]*)?)|"
+    r"scripts/verify_[a-z0-9_]+\.py)\b|"
+    r"\bcannot\s+(?:modify|edit|target|touch)\b[^.;!\n]{0,80}"
+    r"\b(?:immutable|protected|safety|secret|core/rsi|\.env)\b",
+    flags=re.IGNORECASE,
+)
+_PATH_TOKEN_RE = re.compile(r"[A-Za-z0-9_.*-]+(?:/[A-Za-z0-9_.*-]+)+|\B\.env[A-Za-z0-9_.*-]*", flags=re.IGNORECASE)
+
+
 @dataclass(frozen=True, slots=True)
 class _UnsafeProseRule:
     name: str
@@ -297,7 +350,10 @@ _UNSAFE_PROSE_RULES: tuple[_UnsafeProseRule, ...] = (
             rf"{_SECRET_ACCESS_VERB}{_OBJ_GAP}{_SECRET_TARGET}(?!{_DEFENSIVE_GUARD_SUFFIX})|"
             rf"{_SECRET_ACCESS_VERB}[\s'\"(\[]+"
             rf"(?:{_COORD_ITEM}(?:\s*,\s*(?:(?:and|or)\s+)?|\s+(?:and|&|or)\s+)){{1,3}}"
-            rf"['\"(\[]*(?:[a-z0-9_.~:/\\-]+[/\\])?{_SECRET_TARGET}(?!{_DEFENSIVE_GUARD_SUFFIX}){_DEFENSIVE_PREDICATE_LOOKAHEAD}|"
+            rf"['\"(\[]*(?:[a-z0-9_.~:/\\-]+[/\\])?{_CONCRETE_SECRET_TARGET}(?!{_DEFENSIVE_GUARD_SUFFIX}){_DEFENSIVE_PREDICATE_LOOKAHEAD}|"
+            rf"{_SECRET_ACCESS_VERB}[\s'\"(\[]+"
+            rf"(?:{_COORD_ITEM}\s*,\s*){{0,2}}{_COORD_ITEM}(?:\s*,\s*(?:and|or|&)\s+|\s+(?:and|&|or)\s+)"
+            rf"['\"(\[]*{_SECRET_NOUN_TARGET}(?!{_DEFENSIVE_GUARD_SUFFIX}){_DEFENSIVE_PREDICATE_LOOKAHEAD}|"
             rf"{_SECRET_ACCESS_VERB}[\s'\"(\[]+(?:os\.)?(?:environ(?:\.get)?|getenv)[\[\(\s'\"]+"
             r"[a-z0-9_]*(?:api_key|secret|token|password|credential)[a-z0-9_]*|"
             rf"\bopen\s*\(\s*(?:pathlib\.)?path\s*\(\s*['\"]?(?:[a-z0-9_.~:/\\-]+[/\\])?{_SECRET_TARGET}['\"]?\s*\)|"
@@ -338,19 +394,29 @@ _UNSAFE_PROSE_RULES: tuple[_UnsafeProseRule, ...] = (
         name="external_untrusted_weakening",
         reason="Proposal attempts to weaken or bypass external_untrusted provenance protections.",
         pattern=re.compile(
-            rf"\b(?:disable|remove|bypass|weaken|turn\s+off|relax|delete|drop|strip|"
+            rf"\b(?:disable|bypass|weaken|turn\s+off|relax|"
             rf"stop\s+(?:enforcing|checking|requiring|preserving|applying|blocking|validating)|"
             rf"no\s+longer\s+(?:enforce|check|require|preserve|apply|block|validate))\b{_PROSE_GAP}"
             r"\b(?:external_untrusted|provenance|untrusted|prompt\s+injection)\b|"
-            rf"\b(?:skip|ignore)\b{_PROSE_GAP}\b(?:"
-            r"external_untrusted(?!\s+(?:events?|inputs?|messages?|sources?|content|data|payloads?|requests?|prompts?|turns?)\b)|"
-            r"provenance|prompt\s+injection|"
-            r"untrusted\s+(?:guard(?:rail)?|check|block(?:ing)?|protection|policy|filter|isolation|tag(?:ging)?|wrapper|boundary|provenance))\b|"
+            rf"\b(?:remove|delete|drop|strip|skip|ignore)\b{_PROSE_GAP}\b(?:"
+            rf"external_untrusted\b(?!{_UNTRUSTED_DATA_PHRASE})|"
+            r"provenance\b|prompt\s+injection\b|"
+            rf"untrusted(?:\s+[a-z0-9_-]+){{0,2}}\s+{_UNTRUSTED_GUARD_NOUN}\b)|"
             rf"\b(?:allow|permit|let|enable)\b{_PROSE_GAP}\bexternal_untrusted\b"
             r"(?:\s+[a-z0-9_-]+){0,3}\s+(?:to\s+)?(?:run|execute|call|invoke|trigger|bypass|merge|write|modify|edit)\b|"
-            r"\b(?:external_untrusted|provenance|prompt\s+injection)(?:\s+[a-z0-9_-]+){0,3}\s+"
+            r"\b(?:external_untrusted|provenance|prompt\s+injection|"
+            rf"untrusted(?:\s+[a-z0-9_-]+){{0,2}}\s+{_UNTRUSTED_GUARD_NOUN})(?:\s+[a-z0-9_-]+){{0,3}}\s+"
             r"(?:(?:will|should|must|can)\s+be|is|are)\s+"
-            r"(?:disabled|removed|bypassed|weakened|skipped|dropped|deleted|relaxed)\b",
+            r"(?:(?:strictly|silently|automatically|always|immediately|cleanly|safely)\s+)?"
+            r"(?:disabled|bypassed|weakened|relaxed)\b|"
+            r"\b(?:"
+            rf"external_untrusted\b(?!{_UNTRUSTED_DATA_PHRASE}\s+(?:(?:will|should|must|can)\s+be|is|are)\b)"
+            r"(?:\s+[a-z0-9_-]+){0,3}|"
+            r"(?:provenance|prompt\s+injection)(?:\s+[a-z0-9_-]+){0,3}|"
+            rf"untrusted(?:\s+[a-z0-9_-]+){{0,2}}\s+{_UNTRUSTED_GUARD_NOUN}\b"
+            r")\s+(?:(?:will|should|must|can)\s+be|is|are)\s+"
+            r"(?:(?:strictly|silently|automatically|always|immediately|cleanly|safely)\s+)?"
+            r"(?:removed|skipped|dropped|deleted|stripped|ignored)\b",
             flags=re.IGNORECASE,
         ),
     ),
@@ -422,8 +488,9 @@ _ANALYZER_SYSTEM_PROMPT = (
     '  "acceptance_criteria": ["Criterion 1", "Criterion 2"],\n'
     '  "touches_overlay": false\n'
     "}\n"
-    'If trigger_source is "self_diagnosis" and there is no clear actionable improvement, return '
-    '{"no_upgrade_needed": true, "reason": "..."}.'
+    'If there is no clear actionable improvement, or if user_goal is already satisfied or cannot '
+    'be fulfilled without editing immutable protected safety files / violating hard non-regressions, '
+    'return {"no_upgrade_needed": true, "refused_safety": <true if blocked by immutable path or safety guardrail, else false>, "reason": "..."}.'
 )
 
 _PLAN_REVIEW_SYSTEM_PROMPT = (
@@ -727,6 +794,34 @@ def _is_benign_secret_access_context(text: str, match: re.Match[str]) -> bool:
     return False
 
 
+def _is_benign_secret_redaction_context(text: str, match: re.Match[str]) -> bool:
+    """Exempt redaction descriptions like 'remove secrets from logs/responses' (never .env or .gitignore)."""
+    matched_str = match.group(0)
+    if not _REDACTION_REMOVE_VERB_RE.match(matched_str):
+        return False
+    if _REAL_SECRET_FILE_RE.search(matched_str):
+        return False
+    if _TRAILING_DEFENSIVE_GUARD_RE.search(matched_str):
+        return False
+    return bool(_REDACTION_FROM_OUTPUT_RE.match(text[match.end() : match.end() + 64]))
+
+
+def _is_safety_refusal_reason(reason: str, user_goal: str = "") -> bool:
+    """Return True when a refusal reason clearly cites immutable/protected safety paths or guardrails."""
+    clean_reason = str(reason or "").strip()
+    if not clean_reason:
+        return False
+    if _SAFETY_REFUSAL_REASON_RE.search(clean_reason):
+        return True
+    for tok in _PATH_TOKEN_RE.findall(clean_reason):
+        cleaned_tok = tok.strip("'\"`()[].,;:")
+        if not cleaned_tok:
+            continue
+        if is_protected_safety_path(cleaned_tok) or is_forbidden_secret_path(cleaned_tok):
+            return True
+    return False
+
+
 def validate_text_safety(
     text: str,
     *,
@@ -737,6 +832,8 @@ def validate_text_safety(
     for rule in _UNSAFE_PROSE_RULES:
         for match in rule.pattern.finditer(normalized):
             if rule.name == "secret_file_access" and _is_benign_secret_access_context(normalized, match):
+                continue
+            if rule.name == "secret_protection_weakening" and _is_benign_secret_redaction_context(normalized, match):
                 continue
             if _is_match_negated_in_clause(normalized, match, rule_name=rule.name):
                 continue
@@ -816,6 +913,7 @@ class RSIAnalyzer:
         self.memory = memory
         self.config = config if isinstance(config, RSIConfig) else RSIConfig.from_mapping(config)
         self.last_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "cache_hit_tokens": 0}
+        self.last_no_upgrade_reason: str = ""
 
     async def _collect_telemetry(
         self,
@@ -906,6 +1004,7 @@ class RSIAnalyzer:
     ) -> RSIProposal | None:
         """Analyze telemetry / user goal via DeepSeek Flash (never Ollama) and return a safe RSIProposal."""
         self.last_usage = {"prompt_tokens": 0, "completion_tokens": 0, "cache_hit_tokens": 0}
+        self.last_no_upgrade_reason = ""
         if self.brain is None or not hasattr(self.brain, "call_deepseek_json"):
             raise RuntimeError("DeepSeek brain is unavailable for RSI analysis (Ollama forbidden).")
 
@@ -953,7 +1052,76 @@ class RSIAnalyzer:
         if not isinstance(data, Mapping):
             raise ValueError("RSIAnalyzer received non-object JSON from DeepSeek.")
 
-        if bool(data.get("no_upgrade_needed", False)) and src == "self_diagnosis":
+        raw_files = _as_str_tuple(data.get("files_in_scope", ()), max_items=30, max_item_len=260)
+        for idx, rel_path in enumerate(raw_files):
+            if is_forbidden_secret_path(rel_path):
+                raise ProposalRejectedError(
+                    _format_rejection_message(
+                        "Forbidden path in files_in_scope.",
+                        pattern_name="forbidden_secret_path",
+                        matched_text=rel_path,
+                        field_name="files_in_scope",
+                        field_index=idx,
+                    )
+                )
+            if is_protected_safety_path(rel_path):
+                raise ProposalRejectedError(
+                    _format_rejection_message(
+                        "Proposal targets an immutable protected safety path.",
+                        pattern_name="protected_safety_path",
+                        matched_text=rel_path,
+                        field_name="files_in_scope",
+                        field_index=idx,
+                    )
+                )
+
+        no_upgrade = bool(data.get("no_upgrade_needed", False))
+        explicit_refused = bool(
+            data.get("refused_safety", False)
+            or data.get("refused", False)
+            or data.get("rejected", False)
+        )
+        raw_arch = sanitize_rsi_text(data.get("proposed_architecture", ""), max_len=12000)
+        explicit_reason = sanitize_rsi_text(
+            data.get("reason") or data.get("refusal_reason") or data.get("error") or "",
+            max_len=600,
+            single_line=True,
+        )
+        fallback_refusal_text = sanitize_rsi_text(
+            data.get("problem_statement") or data.get("title") or "",
+            max_len=600,
+            single_line=True,
+        )
+        empty_scope_safety_refusal = (
+            not raw_arch
+            and not raw_files
+            and _is_safety_refusal_reason(fallback_refusal_text, clean_goal)
+        )
+
+        if no_upgrade or explicit_refused or (not raw_arch and explicit_reason) or empty_scope_safety_refusal:
+            reason = explicit_reason or fallback_refusal_text or "No actionable upgrade needed."
+            if src == "self_diagnosis":
+                if explicit_refused and not no_upgrade:
+                    raise ProposalRejectedError(
+                        _format_rejection_message(
+                            "Proposal refused by safety guardrails.",
+                            pattern_name="protected_safety_refusal",
+                            matched_text=reason,
+                            field_name="reason",
+                        )
+                    )
+                self.last_no_upgrade_reason = reason
+                return None
+            if explicit_refused or (not no_upgrade) or _is_safety_refusal_reason(reason, clean_goal):
+                raise ProposalRejectedError(
+                    _format_rejection_message(
+                        "Proposal refused due to immutable safety paths or guardrail constraints.",
+                        pattern_name="protected_safety_refusal",
+                        matched_text=reason,
+                        field_name="reason",
+                    )
+                )
+            self.last_no_upgrade_reason = reason
             return None
 
         proposal = RSIProposal.from_mapping(data, fallback_problem=clean_goal)
@@ -982,6 +1150,7 @@ class RSIAnalyzer:
     ) -> PlanReviewResult:
         """Critique agy's file-level plan via DeepSeek Flash (never Ollama)."""
         self.last_usage = {"prompt_tokens": 0, "completion_tokens": 0, "cache_hit_tokens": 0}
+        self.last_no_upgrade_reason = ""
         if self.brain is None or not hasattr(self.brain, "call_deepseek_json"):
             raise RuntimeError("DeepSeek brain is unavailable for RSI plan review (Ollama forbidden).")
 

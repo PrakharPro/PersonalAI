@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -20,7 +21,7 @@ from typing import Any
 PROJECT_ROOT = Path(__file__).resolve().parent
 
 EXIT_UPGRADE_RESTART = 42
-DEFAULT_VERIFY_TIMEOUT_S = 20.0
+DEFAULT_VERIFY_TIMEOUT_S = 45.0
 EXTERNAL_OVERLAY_ENV = "DESKTOP_FRIEND_EXTERNAL_OVERLAY"
 WS_PORT_ENV = "DESKTOP_FRIEND_WS_PORT"
 
@@ -91,6 +92,29 @@ def _load_toml(path: Path) -> dict[str, Any]:
     with path.open("rb") as fh:
         data = tomllib.load(fh)
     return dict(data) if isinstance(data, Mapping) else {}
+
+
+def _resolve_verify_timeout_s(
+    cfg: Mapping[str, Any],
+    explicit_timeout_s: float | None = None,
+) -> float:
+    if explicit_timeout_s is not None:
+        return max(0.5, float(explicit_timeout_s))
+    for section in ("rsi", "app"):
+        sec_cfg = cfg.get(section)
+        if not isinstance(sec_cfg, Mapping):
+            continue
+        raw_val = sec_cfg.get("verify_timeout_s")
+        if raw_val is None or isinstance(raw_val, bool):
+            continue
+        try:
+            parsed = float(raw_val)
+        except (TypeError, ValueError):
+            continue
+        if math.isnan(parsed) or math.isinf(parsed) or parsed <= 0.0:
+            continue
+        return max(0.5, parsed)
+    return DEFAULT_VERIFY_TIMEOUT_S
 
 
 def _resolve_ws_endpoint(cfg: Mapping[str, Any], env: Mapping[str, str] | None = None) -> tuple[str, int]:
@@ -188,7 +212,7 @@ class UpgradeSupervisor:
         overlay_script: Path | None = None,
         upgrade_state_path: Path | None = None,
         rollback_log_path: Path | None = None,
-        verify_timeout_s: float = DEFAULT_VERIFY_TIMEOUT_S,
+        verify_timeout_s: float | None = None,
         no_overlay: bool = False,
         extra_main_args: Sequence[str] = (),
         extra_env: Mapping[str, str] | None = None,
@@ -221,7 +245,13 @@ class UpgradeSupervisor:
             if rollback_log_path is not None
             else (self.repo_root / "data" / "rsi_last_rollback.json")
         )
-        self.verify_timeout_s = max(0.5, float(verify_timeout_s))
+        self._explicit_verify_timeout_s: float | None = (
+            max(0.5, float(verify_timeout_s)) if verify_timeout_s is not None else None
+        )
+        self.verify_timeout_s = _resolve_verify_timeout_s(
+            _load_toml(self.config_path),
+            self._explicit_verify_timeout_s,
+        )
         self.no_overlay = bool(no_overlay)
         self.extra_main_args = tuple(str(a) for a in extra_main_args)
         self.extra_env = dict(extra_env or {})
@@ -378,6 +408,7 @@ class UpgradeSupervisor:
 
     def run(self) -> int:
         cfg = _load_toml(self.config_path)
+        self.verify_timeout_s = _resolve_verify_timeout_s(cfg, self._explicit_verify_timeout_s)
         env = self._build_child_env()
         self._start_overlay_if_needed(cfg, env)
 
@@ -483,8 +514,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--verify-timeout",
         type=float,
-        default=DEFAULT_VERIFY_TIMEOUT_S,
-        help="Seconds to wait for upgraded main.py to mark upgrade_state.json verified=true",
+        default=None,
+        help="Seconds to wait for upgraded main.py to mark upgrade_state.json verified=true (overrides plugins.toml [rsi].verify_timeout_s; default 45.0s)",
     )
     args = parser.parse_args(argv)
 

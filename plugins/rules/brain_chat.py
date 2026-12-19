@@ -897,6 +897,7 @@ def _extract_hypervigilant_cues(
         "chat.cancel",
         "chat.approval_response",
         "bubble.action.clicked",
+        "voice.cmd.voice_ptt",
         "voice.cmd.voice_barge_in",
         "voice.cmd.voice_live_set",
     ),
@@ -1772,6 +1773,77 @@ class BrainChatRule:
                 )
             return
 
+        if event.topic == "voice.cmd.voice_ptt":
+            state = self._state()
+            ve = getattr(state, "voice_engine", None) if state is not None else None
+            if ve is None or self._ctx is None:
+                return
+            raw_active = (event.payload or {}).get("active")
+            want_rec = (not bool(getattr(ve, "is_recording", False))) if raw_active is None else bool(raw_active)
+            if want_rec:
+                if hasattr(ve, "barge_in"):
+                    ve.barge_in()
+                if hasattr(ve, "set_enabled"):
+                    ve.set_enabled(True)
+                ok = bool(ve.start_recording()) if hasattr(ve, "start_recording") else False
+                self._ctx.bus.emit_nowait(
+                    Event(
+                        topic="voice.state",
+                        payload={
+                            "state": "recording" if ok else "idle",
+                            "level": 0.4 if ok else 0.0,
+                            "live_mode": bool(getattr(ve, "live_mode", False)),
+                        },
+                        source="brain_chat",
+                    )
+                )
+            else:
+                self._ctx.bus.emit_nowait(
+                    Event(
+                        topic="voice.state",
+                        payload={
+                            "state": "transcribing",
+                            "level": 0.0,
+                            "live_mode": bool(getattr(ve, "live_mode", False)),
+                        },
+                        source="brain_chat",
+                    )
+                )
+                transcript = ""
+                if hasattr(ve, "stop_and_transcribe"):
+                    try:
+                        transcript = (await ve.stop_and_transcribe(self._ctx.brain) or "").strip()
+                    except Exception:
+                        logger.debug("PTT stop_and_transcribe failed", exc_info=True)
+                live_now = bool(getattr(ve, "live_mode", False))
+                self._ctx.bus.emit_nowait(
+                    Event(
+                        topic="voice.state",
+                        payload={
+                            "state": "listening" if live_now else "idle",
+                            "level": 0.0,
+                            "live_mode": live_now,
+                        },
+                        source="brain_chat",
+                    )
+                )
+                if transcript:
+                    await self._ctx.bus.publish(
+                        Event(
+                            topic="user.quick_reply",
+                            payload={
+                                "text": transcript,
+                                "provenance": "user_explicit",
+                                "surface": "chat_window",
+                                "stream_mode": True,
+                                "voice_reply": True,
+                            },
+                            source="voice_ptt",
+                            priority=Priority.HIGH,
+                        )
+                    )
+            return
+
         if event.topic == "voice.cmd.voice_barge_in":
             state = self._state()
             ve = getattr(state, "voice_engine", None) if state is not None else None
@@ -1784,7 +1856,59 @@ class BrainChatRule:
             ve = getattr(state, "voice_engine", None) if state is not None else None
             enabled = bool((event.payload or {}).get("enabled", False))
             if ve is not None and hasattr(ve, "set_live_mode"):
-                ve.set_live_mode(enabled)
+                if enabled:
+                    if hasattr(ve, "set_enabled"):
+                        ve.set_enabled(True)
+                    loop = asyncio.get_running_loop()
+                    ctx_ref = self._ctx
+
+                    def _on_utterance(wav_b64: str) -> None:
+                        if not wav_b64 or ctx_ref is None:
+                            return
+
+                        async def _handle_utt() -> None:
+                            ctx_ref.bus.emit_nowait(
+                                Event(
+                                    topic="voice.state",
+                                    payload={"state": "transcribing", "level": 0.0, "live_mode": True},
+                                    source="brain_chat",
+                                )
+                            )
+                            transcript = ""
+                            if ctx_ref.brain is not None and hasattr(ctx_ref.brain, "transcribe_audio"):
+                                try:
+                                    transcript = (await ctx_ref.brain.transcribe_audio(wav_b64) or "").strip()
+                                except Exception:
+                                    logger.debug("Live voice transcription failed", exc_info=True)
+                            live_now = bool(getattr(ve, "live_mode", False))
+                            ctx_ref.bus.emit_nowait(
+                                Event(
+                                    topic="voice.state",
+                                    payload={"state": "listening" if live_now else "idle", "level": 0.0, "live_mode": live_now},
+                                    source="brain_chat",
+                                )
+                            )
+                            if transcript:
+                                await ctx_ref.bus.publish(
+                                    Event(
+                                        topic="user.quick_reply",
+                                        payload={
+                                            "text": transcript,
+                                            "provenance": "user_explicit",
+                                            "surface": "chat_window",
+                                            "stream_mode": True,
+                                            "voice_reply": True,
+                                        },
+                                        source="voice_live",
+                                        priority=Priority.HIGH,
+                                    )
+                                )
+
+                        asyncio.run_coroutine_threadsafe(_handle_utt(), loop)
+
+                    ve.set_live_mode(True, on_utterance=_on_utterance)
+                else:
+                    ve.set_live_mode(False)
             if self._ctx is not None:
                 self._ctx.bus.emit_nowait(
                     Event(
@@ -2763,6 +2887,7 @@ class BrainChatRule:
         )
         raw_stream_mode = event.payload.get("stream_mode")
         stream_mode = bool(raw_stream_mode) if raw_stream_mode is not None else False
+        voice_reply = bool(event.payload.get("voice_reply", False))
 
         task = asyncio.create_task(
             self._run_brain_turn(
@@ -2784,6 +2909,7 @@ class BrainChatRule:
                 effort_override=raw_effort_override,
                 context_refs=context_refs,
                 stream_mode=stream_mode,
+                voice_reply=voice_reply,
             ),
             name=f"brain_chat:turn:{gen}",
         )
@@ -3627,19 +3753,26 @@ class BrainChatRule:
 
         voice_eng = getattr(state_after, "voice_engine", None) if state_after is not None else None
         p_set = getattr(state_after, "persona_settings", None) if state_after is not None else None
-        if (
+        want_speak = bool(
             voice_eng is not None
-            and p_set is not None
-            and bool(getattr(p_set, "voice_enabled", False))
+            and (
+                bool(getattr(self, "_turn_voice_reply", False))
+                or bool(getattr(voice_eng, "live_mode", False))
+                or (p_set is not None and bool(getattr(p_set, "voice_enabled", False)))
+            )
             and str(final_bubble).strip()
             and resp.provider != "local_fallback"
-        ):
+            and not bool(getattr(self, "_turn_spoken_via_stream", False))
+        )
+        if want_speak:
             try:
+                if hasattr(voice_eng, "set_enabled") and not bool(getattr(voice_eng, "enabled", False)):
+                    voice_eng.set_enabled(True)
                 voice_eng.speak_async(
                     str(final_bubble),
                     personality=str(getattr(state_after, "personality", "normal") or "normal"),
-                    rate_delta=int(getattr(p_set, "voice_rate", 0) or 0),
-                    pitch_delta=int(getattr(p_set, "voice_pitch", 0) or 0),
+                    rate_delta=int(getattr(p_set, "voice_rate", 0) or 0) if p_set is not None else 0,
+                    pitch_delta=int(getattr(p_set, "voice_pitch", 0) or 0) if p_set is not None else 0,
                 )
             except Exception:
                 logger.debug("Optional voice speak failed", exc_info=True)
@@ -3787,6 +3920,7 @@ class BrainChatRule:
         effort_override: str = "",
         context_refs: Sequence[str] = (),
         stream_mode: bool = False,
+        voice_reply: bool = False,
     ) -> None:
         eff_surface = "chat_window" if str(surface).strip().lower() == "chat_window" else "bubble"
         try:
@@ -4330,6 +4464,35 @@ class BrainChatRule:
             stream_id = f"turn_{gen}"
             stream_started = [False]
             self._last_turn_streamed = bool(stream_mode)
+            self._turn_voice_reply = bool(voice_reply)
+            self._turn_spoken_via_stream = False
+
+            ve_turn = getattr(state, "voice_engine", None) if state is not None else None
+            p_turn = getattr(state, "persona_settings", None) if state is not None else None
+            want_stream_tts = bool(
+                stream_mode
+                and ve_turn is not None
+                and (
+                    voice_reply
+                    or bool(getattr(ve_turn, "live_mode", False))
+                    or (p_turn is not None and bool(getattr(p_turn, "voice_enabled", False)))
+                )
+            )
+            speech_buf = None
+            if want_stream_tts:
+                from core.voice import SpeechStreamBuffer
+
+                if hasattr(ve_turn, "set_enabled") and not bool(getattr(ve_turn, "enabled", False)):
+                    ve_turn.set_enabled(True)
+                p_name = str(getattr(state, "personality", "normal") or "normal") if state is not None else "normal"
+                r_delta = int(getattr(p_turn, "voice_rate", 0) or 0) if p_turn is not None else 0
+                pt_delta = int(getattr(p_turn, "voice_pitch", 0) or 0) if p_turn is not None else 0
+
+                def _emit_sentence(sent: str) -> None:
+                    self._turn_spoken_via_stream = True
+                    ve_turn.speak_async(sent, personality=p_name, rate_delta=r_delta, pitch_delta=pt_delta)
+
+                speech_buf = SpeechStreamBuffer(on_sentence=_emit_sentence)
 
             def _on_stream_delta(delta: str) -> None:
                 if not delta or self._ctx is None or gen != self._generation:
@@ -4352,6 +4515,8 @@ class BrainChatRule:
                         priority=Priority.HIGH,
                     )
                 )
+                if speech_buf is not None:
+                    speech_buf.feed(delta)
 
             def _on_stream_meta(meta: dict[str, Any]) -> None:
                 if not meta or self._ctx is None or gen != self._generation:
@@ -4399,6 +4564,8 @@ class BrainChatRule:
                     effort_override=eff_effort_override,
                 )
 
+            if speech_buf is not None:
+                speech_buf.flush()
             if stream_started[0] and self._ctx is not None:
                 self._ctx.bus.emit_nowait(
                     Event(
