@@ -130,6 +130,8 @@ class RSIScout:
         self._session_factory = session_factory
 
     def _create_scout_session(self) -> Any:
+        # Omit --json-schema in stream-json mode: agy.exe v1.6.1 hangs when --json-schema
+        # is combined with --input-format stream-json. Prompt enforces structured JSON output.
         if self._session_factory is not None:
             kwargs: dict[str, Any] = {"cwd": self.repo_root, "conversation_id": None}
             try:
@@ -137,8 +139,6 @@ class RSIScout:
                 has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
                 if has_varkw or "mode" in sig.parameters:
                     kwargs["mode"] = "plan"
-                if has_varkw or "json_schema" in sig.parameters:
-                    kwargs["json_schema"] = _SCOUT_JSON_SCHEMA
             except (TypeError, ValueError):
                 pass
             return self._session_factory(**kwargs)
@@ -151,7 +151,6 @@ class RSIScout:
             conversation_id=None,
             turn_timeout_s=self.config.agy_turn_timeout_s,
             mode="plan",
-            json_schema=_SCOUT_JSON_SCHEMA,
         )
 
     def _build_readonly_scout_registry(self) -> ToolRegistry:

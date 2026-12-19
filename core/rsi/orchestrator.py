@@ -1638,12 +1638,22 @@ class RSIOrchestrator:
                     self._append_transcript(transcript, "system", "unified_request", unified_prompt)
 
                     last_step_emit = [0.0]
+                    last_step_summary = [""]
 
                     def _on_agy_step(step_ev: AgyStepEvent) -> None:
-                        now_m = time.monotonic()
-                        if (now_m - last_step_emit[0]) < 1.0:
+                        clean_summary = sanitize_rsi_text(step_ev.summary, max_len=160, single_line=True)
+                        if not clean_summary:
                             return
+                        is_tool_event = bool(step_ev.tool_name) or str(step_ev.step_type or "").strip().lower() == "tool"
+                        now_m = time.monotonic()
+                        if is_tool_event:
+                            if clean_summary == last_step_summary[0]:
+                                return
+                        else:
+                            if (now_m - last_step_emit[0]) < 1.0:
+                                return
                         last_step_emit[0] = now_m
+                        last_step_summary[0] = clean_summary
                         self._emit_rsi_event(
                             "rsi.run.progress",
                             {
@@ -1652,7 +1662,7 @@ class RSIOrchestrator:
                                 "title": run_title,
                                 "status": "building",
                                 "phase": "building",
-                                "summary": sanitize_rsi_text(step_ev.summary, max_len=160, single_line=True),
+                                "summary": clean_summary,
                                 "thread_id": eff_tid,
                             },
                         )
@@ -1675,11 +1685,12 @@ class RSIOrchestrator:
                         return res
 
                     try:
+                        # Omit --json-schema in stream-json mode: agy.exe v1.6.1 hangs waiting for EOF/result
+                        # when --json-schema is combined with --input-format stream-json. Prompt enforces JSON.
                         agy_sess = self._create_agy_session(
                             cwd=wt_path,
                             conversation_id=None,
                             mode="auto",
-                            json_schema=_AGY_BUILD_RESULT_SCHEMA,
                         )
                         build_res = await _run_unified_session(agy_sess, "agy")
                     except (AgyNotFoundError, AgyAuthError, AgyQuotaExhaustedError) as agy_exc:

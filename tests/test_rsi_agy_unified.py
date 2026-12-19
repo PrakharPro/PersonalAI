@@ -169,6 +169,16 @@ async def test_agy_unified_single_shot_zero_llm_calls_and_fast_landing(
                 on_step(
                     AgyStepEvent(
                         index=1,
+                        summary="agent_response (DONE)",
+                        step_type="agent_response",
+                        tool_name="",
+                        state="DONE",
+                        conversation_id=self.conversation_id,
+                    )
+                )
+                on_step(
+                    AgyStepEvent(
+                        index=2,
                         summary="tool:edit_file (COMPLETED)",
                         step_type="tool",
                         tool_name="edit_file",
@@ -243,15 +253,17 @@ async def test_agy_unified_single_shot_zero_llm_calls_and_fast_landing(
         assert res["status"] == "merged"
         assert len(captured_sessions) == 1
         assert captured_sessions[0]["mode"] == "auto"
-        assert captured_sessions[0]["has_schema"] is True
+        assert captured_sessions[0]["has_schema"] is False
         # Fast-path landing when main hasn't moved: 1 Stage-1 verify_fast, 0 Stage-2 verify_full!
         assert verifier.fast_calls == 1
         assert verifier.full_calls == 0
         assert (repo / "feature_a.py").is_file()
         assert len(restart_events) == 1
         phases = [e.payload.get("phase") for e in progress_events]
+        summaries = [e.payload.get("summary") for e in progress_events]
         assert "verifying_safety" in phases
         assert "landing_merge" in phases
+        assert "tool:edit_file (COMPLETED)" in summaries
         up_state = json.loads((repo / "data" / "upgrade_state.json").read_text(encoding="utf-8"))
         assert up_state["rollback_sha"] == pre_sha
     finally:
@@ -300,6 +312,7 @@ async def test_agy_unified_campaign_uses_readonly_agy_scout_and_rebased_targeted
 
         async def send_turn(self, prompt: str, **_kw: Any) -> AgyTurnResult:
             if self.mode == "plan":
+                assert self.json_schema is None, "RSIScout must not pass --json-schema in stream-json mode"
                 scout_modes.append(self.mode)
                 return AgyTurnResult(
                     conversation_id=self.conversation_id,

@@ -162,7 +162,12 @@ def build_agy_stream_args(
     log_file: Path | str | None = None,
     sandbox: bool = False,
 ) -> list[str]:
-    """Build official unmodified `agy` streaming CLI arguments."""
+    """Build official unmodified `agy` streaming CLI arguments.
+
+    Note: `agy.exe` v1.6.1 hangs when `--json-schema` is combined with
+    `--input-format stream-json`, so RSI orchestrator/scout omit `json_schema`
+    and parse prompt-instructed JSON instead.
+    """
     if not isinstance(mode, str) or mode not in VALID_AGY_MODES:
         raise ValueError(f"Invalid agy mode {mode!r}; expected one of {sorted(VALID_AGY_MODES)}")
     if isinstance(add_dirs, (str, bytes, os.PathLike)):
