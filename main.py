@@ -332,6 +332,11 @@ async def run_backend(
         FlashcardStore,
         register_flashcard_tools,
     )
+    from core.tools.habit_tools import (
+        DEFAULT_HABIT_DB_FILENAME,
+        HabitStore,
+        register_habit_tools,
+    )
     from core.tools.keepsake_tools import (
         DEFAULT_KEEPSAKE_DB_FILENAME,
         KeepsakeStore,
@@ -475,6 +480,20 @@ async def run_backend(
     flashcard_store = FlashcardStore(db_path=flashcard_db_path)
     setattr(state, "flashcard_store", flashcard_store)
     register_flashcard_tools(tool_registry, store=flashcard_store)
+    habit_cfg = cfg.get("habit", {})
+    habit_rel_raw = (
+        str(habit_cfg.get("db_path", "") or "").strip()
+        if isinstance(habit_cfg, dict)
+        else ""
+    )
+    if habit_rel_raw:
+        habit_rel = Path(habit_rel_raw)
+        habit_db_path = habit_rel if habit_rel.is_absolute() else (PROJECT_ROOT / habit_rel)
+    else:
+        habit_db_path = data_dir / DEFAULT_HABIT_DB_FILENAME
+    habit_store = HabitStore(db_path=habit_db_path)
+    setattr(state, "habit_store", habit_store)
+    register_habit_tools(tool_registry, store=habit_store)
     snippet_cfg = cfg.get("snippet", {})
     snippet_rel_raw = (
         str(snippet_cfg.get("db_path", "") or "").strip()
@@ -905,6 +924,8 @@ async def run_backend(
             await asyncio.to_thread(expense_store.close)
         if flashcard_store is not None:
             await asyncio.to_thread(flashcard_store.close)
+        if habit_store is not None:
+            await asyncio.to_thread(habit_store.close)
         if snippet_store is not None:
             await asyncio.to_thread(snippet_store.close)
         if time_capsule_store is not None:
