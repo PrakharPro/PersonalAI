@@ -16,6 +16,8 @@ logger = logging.getLogger(__name__)
 
 PluginKind = Literal["sense", "rule", "reaction"]
 
+MAX_LOAD_ERRORS: int = 100
+
 _KIND_DIR_MAP: tuple[tuple[PluginKind, str, str], ...] = (
     ("reaction", "reactions", "reactions"),
     ("rule", "rules", "rules"),
@@ -164,6 +166,7 @@ class PluginLoader:
         rsi_orchestrator: Any = None,
         rsi_deployer: Any = None,
         project_orchestrator: Any = None,
+        max_load_errors: int = MAX_LOAD_ERRORS,
     ) -> None:
         self.bus = bus
         self.config_path = Path(config_path)
@@ -181,18 +184,41 @@ class PluginLoader:
         self.rsi_orchestrator = rsi_orchestrator
         self.rsi_deployer = rsi_deployer
         self.project_orchestrator = project_orchestrator
-        self.global_config: dict[str, Any] = self._load_config()
+        self.max_load_errors: int = max(0, int(max_load_errors))
         self.loaded_plugins: dict[str, _LoadedPlugin] = {}
         self.start_order: list[str] = []
         self.stop_order: list[str] = []
         self.load_errors: list[str] = []
+        self.global_config: dict[str, Any] = self._load_config()
+
+    def _record_load_error(self, message: str) -> None:
+        cleaned = str(message).strip()
+        if not cleaned:
+            return
+        if cleaned in self.load_errors:
+            return
+        if len(self.load_errors) >= self.max_load_errors:
+            return
+        self.load_errors.append(cleaned)
 
     def _load_config(self) -> dict[str, Any]:
         if not self.config_path.exists():
             logger.warning("Config file %s not found; using empty defaults", self.config_path)
             return {}
-        with self.config_path.open("rb") as fh:
-            return tomllib.load(fh)
+        try:
+            with self.config_path.open("rb") as fh:
+                data = tomllib.load(fh)
+        except (tomllib.TOMLDecodeError, OSError) as exc:
+            msg = f"Failed parsing config {self.config_path}: {exc}"
+            self._record_load_error(msg)
+            logger.exception(msg)
+            return {}
+        if not isinstance(data, dict):
+            msg = f"Invalid config structure in {self.config_path}: expected table"
+            self._record_load_error(msg)
+            logger.error(msg)
+            return {}
+        return data
 
     def _plugin_config(self, kind: PluginKind, name: str) -> dict[str, Any]:
         section_name = f"{kind}s"
@@ -217,8 +243,24 @@ class PluginLoader:
         if spec is None or spec.loader is None:
             raise ImportError(f"Could not create module spec for {file_path}")
         module = importlib.util.module_from_spec(spec)
+        had_prev = module_name in sys.modules
+        prev_module = sys.modules.get(module_name)
+        sub_prefix = f"{module_name}."
+        existing_submodules = {name for name in sys.modules if name.startswith(sub_prefix)}
         sys.modules[module_name] = module
-        spec.loader.exec_module(module)
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            if had_prev:
+                if sys.modules.get(module_name) is module:
+                    sys.modules[module_name] = prev_module
+            else:
+                if sys.modules.get(module_name) is module:
+                    sys.modules.pop(module_name, None)
+            for name in list(sys.modules):
+                if name.startswith(sub_prefix) and name not in existing_submodules:
+                    sys.modules.pop(name, None)
+            raise
         return module
 
     def _discover_specs(self, kind: PluginKind, kind_dir: str) -> list[PluginSpec]:
@@ -234,15 +276,48 @@ class PluginLoader:
                 module = self._import_module(kind_dir, file_path)
             except Exception as exc:
                 msg = f"Failed importing {file_path}: {exc}"
-                self.load_errors.append(msg)
+                self._record_load_error(msg)
                 logger.exception(msg)
                 continue
 
-            for _, obj in inspect.getmembers(module):
+            try:
+                members = inspect.getmembers(module)
+            except Exception as exc:
+                msg = f"Failed inspecting {file_path}: {exc}"
+                self._record_load_error(msg)
+                logger.exception(msg)
+                continue
+
+            for _, obj in members:
                 plugin_spec = getattr(obj, "_plugin_spec", None)
                 if isinstance(plugin_spec, PluginSpec) and plugin_spec.kind == kind:
                     found.append(plugin_spec)
         return found
+
+    async def _cleanup_entry(self, key: str, entry: _LoadedPlugin) -> None:
+        for unsub in list(entry.unsubscribers):
+            try:
+                unsub()
+            except Exception:
+                logger.exception("Error unsubscribing '%s'", key)
+        entry.unsubscribers.clear()
+
+        tasks = list(entry.tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        entry.tasks.clear()
+
+        if entry.instance is not None:
+            try:
+                stop_fn = getattr(entry.instance, "stop", None)
+                if callable(stop_fn):
+                    res = stop_fn()
+                    if inspect.isawaitable(res):
+                        await res
+            except Exception:
+                logger.exception("Error stopping plugin '%s'", key)
 
     async def _start_spec(self, spec: PluginSpec) -> None:
         cfg = self._plugin_config(spec.kind, spec.name)
@@ -330,13 +405,13 @@ class PluginLoader:
                     entry.tasks.append(task)
             else:
                 raise TypeError(f"Unsupported plugin target for {key}: {spec.target!r}")
+        except asyncio.CancelledError:
+            await self._cleanup_entry(key, entry)
+            raise
         except Exception as exc:
-            for unsub in entry.unsubscribers:
-                unsub()
-            for task in entry.tasks:
-                task.cancel()
+            await self._cleanup_entry(key, entry)
             msg = f"Failed starting {key}: {exc}"
-            self.load_errors.append(msg)
+            self._record_load_error(msg)
             logger.exception(msg)
             return
 
@@ -361,28 +436,11 @@ class PluginLoader:
             if entry is None:
                 continue
 
-            for unsub in entry.unsubscribers:
-                try:
-                    unsub()
-                except Exception:
-                    logger.exception("Error unsubscribing '%s'", key)
-
-            for task in entry.tasks:
-                task.cancel()
-            if entry.tasks:
-                await asyncio.gather(*entry.tasks, return_exceptions=True)
-
-            if entry.instance is not None:
-                stop_fn = getattr(entry.instance, "stop", None)
-                if callable(stop_fn):
-                    try:
-                        res = stop_fn()
-                        if inspect.isawaitable(res):
-                            await res
-                    except Exception:
-                        logger.exception("Error stopping plugin '%s'", key)
+            await self._cleanup_entry(key, entry)
 
             self.stop_order.append(key)
             logger.info("Stopped %s plugin '%s'", entry.spec.kind, entry.spec.name)
 
         self.loaded_plugins.clear()
+        self.start_order.clear()
+        self.load_errors.clear()
