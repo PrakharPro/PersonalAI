@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
+  AlertTriangle,
   ArrowDown,
   Check,
   CheckCircle2,
@@ -14,15 +16,73 @@ import {
   Pencil,
   RotateCcw,
   Send,
+  ShieldCheck,
   Wrench,
   X,
   XCircle,
 } from "lucide-react";
-import { useWorkbenchStore } from "../store";
-import type { AttachmentMeta, ToolTrace } from "../types";
+import {
+  isProjectRunActive,
+  isRsiRunActive,
+  isShellJobActive,
+  isSubagentActive,
+  isWorkerJobActive,
+  useWorkbenchStore,
+} from "../store";
+import type { ApprovalRequestPayload, AttachmentMeta, ToolTrace } from "../types";
 import { ApprovalCard } from "./ApprovalCard";
 import { InlineRunCard, type InlineRunItem } from "./InlineRunCard";
 import { MarkdownRenderer } from "./MarkdownRenderer";
+
+function getInlineRunKey(item: InlineRunItem): string {
+  if (item.kind === "subagent") return item.data.id;
+  if (item.kind === "project") return `proj:${item.data.run_id ?? item.data.id}`;
+  if (item.kind === "shell") return `shell:${item.data.task_id}`;
+  if (item.kind === "worker") return `job:${item.data.job_id ?? item.data.id}`;
+  return `rsi:${item.data.run_id ?? item.data.id}`;
+}
+
+function getInlineRunLabel(item: InlineRunItem): string {
+  if (item.kind === "subagent") return item.data.role || "Subagent";
+  if (item.kind === "project") return item.data.slug || `Project #${item.data.run_id ?? item.data.id}`;
+  if (item.kind === "shell") return item.data.command || `Shell #${item.data.task_id}`;
+  if (item.kind === "worker") return item.data.title || item.data.job_type || "Worker Job";
+  return item.data.slug || `RSI Upgrade #${item.data.run_id ?? item.data.id}`;
+}
+
+function isInlineRunActive(item: InlineRunItem): boolean {
+  if (item.kind === "subagent") return isSubagentActive(item.data);
+  if (item.kind === "project") return isProjectRunActive(item.data);
+  if (item.kind === "shell") return isShellJobActive(item.data);
+  if (item.kind === "worker") return isWorkerJobActive(item.data);
+  return isRsiRunActive(item.data);
+}
+
+function isInlineRunError(item: InlineRunItem): boolean {
+  const st = String(item.data.status || "").toLowerCase();
+  if (st === "failed" || st === "killed" || st === "rejected") return true;
+  if (item.kind === "subagent" || item.kind === "project" || item.kind === "worker") {
+    return Boolean(item.data.error);
+  }
+  return false;
+}
+
+function getInlineRunSortMs(item: InlineRunItem): number {
+  const raw =
+    item.kind === "subagent"
+      ? item.data.created_at
+      : item.kind === "shell"
+      ? item.data.started_at
+      : item.data.updated_at ?? item.data.created_at;
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return raw < 1e12 ? raw * 1000 : raw;
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const parsed = Date.parse(raw);
+    if (!Number.isNaN(parsed)) return parsed;
+  }
+  return 0;
+}
 
 function ToolTraceCard({ trace }: { trace: ToolTrace }) {
   const [open, setOpen] = useState(false);
@@ -158,7 +218,8 @@ export function ChatStage() {
     liveTraces,
     pendingApproval,
     settledApprovalsByThread,
-    chatLinkedRunIdsByThread,
+    chatRunAnchorsByThread,
+    dismissedRunIdsByThread,
     subagents,
     projectRuns,
     shellJobs,
@@ -170,53 +231,103 @@ export function ChatStage() {
     sendMessage,
     clearThread,
     cancelRun,
+    dismissRun,
+    dismissRuns,
+    setNav,
   } = useWorkbenchStore();
 
   const activeTid = runtime.active_thread_id || "default";
   const activeThread = threads.find((t) => t.id === activeTid);
   const settledApprovals = settledApprovalsByThread[activeTid] || [];
+  const runAnchors = chatRunAnchorsByThread[activeTid] || [];
+  const dismissedRunIds = dismissedRunIdsByThread[activeTid] || [];
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const lastUserMsgKeyRef = useRef<string | null>(null);
   const [autoStick, setAutoStick] = useState(true);
+  const [activeDockCollapsed, setActiveDockCollapsed] = useState(false);
+  const [toggledRunSlots, setToggledRunSlots] = useState<Record<string, boolean>>({});
+  const [toggledApprovalSlots, setToggledApprovalSlots] = useState<Record<string, boolean>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [editingIdx, setEditingIdx] = useState<number | null>(null);
   const [editDraft, setEditDraft] = useState("");
   const [lightboxAtt, setLightboxAtt] = useState<AttachmentMeta | null>(null);
 
-  const threadRuns = useMemo<InlineRunItem[]>(() => {
-    const linkedIds = new Set(chatLinkedRunIdsByThread[activeTid] || []);
-    const items: InlineRunItem[] = [];
-    for (const s of subagents) {
-      if (s.thread_id === activeTid || linkedIds.has(s.id)) {
-        items.push({ kind: "subagent", data: s });
-      }
-    }
+  const { activeThreadRuns, completedRunSlots, totalCompletedAnchoredRuns } = useMemo(() => {
+    const anchoredSet = new Set(runAnchors.map((a) => a.runId));
+    const dismissedSet = new Set(dismissedRunIds);
+    const byId = new Map<string, InlineRunItem>();
+
+    for (const s of subagents) byId.set(s.id, { kind: "subagent", data: s });
     for (const p of projectRuns) {
       const pid = p.run_id ?? p.id;
-      if (p.thread_id === activeTid || (pid !== undefined && linkedIds.has(`proj:${pid}`))) {
-        items.push({ kind: "project", data: p });
-      }
+      if (pid !== undefined) byId.set(`proj:${pid}`, { kind: "project", data: p });
     }
     for (const sh of shellJobs) {
-      if (sh.thread_id === activeTid || linkedIds.has(`shell:${sh.task_id}`)) {
-        items.push({ kind: "shell", data: sh });
-      }
+      if (sh.task_id) byId.set(`shell:${sh.task_id}`, { kind: "shell", data: sh });
     }
     for (const w of workerJobs) {
       const wid = w.job_id ?? w.id;
-      if (w.thread_id === activeTid || (wid !== undefined && linkedIds.has(`job:${wid}`))) {
-        items.push({ kind: "worker", data: w });
-      }
+      if (wid !== undefined) byId.set(`job:${wid}`, { kind: "worker", data: w });
     }
     for (const r of rsiRuns) {
       const rid = r.run_id ?? r.id;
-      if (r.thread_id === activeTid || (rid !== undefined && linkedIds.has(`rsi:${rid}`))) {
-        items.push({ kind: "rsi", data: r });
+      if (rid !== undefined) byId.set(`rsi:${rid}`, { kind: "rsi", data: r });
+    }
+
+    const activeItems: InlineRunItem[] = [];
+    const activeIds = new Set<string>();
+    for (const [key, item] of byId.entries()) {
+      if (!isInlineRunActive(item)) continue;
+      if (item.data.thread_id === activeTid || anchoredSet.has(key)) {
+        activeItems.push(item);
+        activeIds.add(key);
       }
     }
-    return items.slice(0, 6);
-  }, [activeTid, chatLinkedRunIdsByThread, subagents, projectRuns, shellJobs, workerJobs, rsiRuns]);
+    activeItems.sort((a, b) => getInlineRunSortMs(b) - getInlineRunSortMs(a));
+
+    const slots = new Map<number, InlineRunItem[]>();
+    let completedCount = 0;
+    for (const anchor of runAnchors) {
+      if (activeIds.has(anchor.runId) || dismissedSet.has(anchor.runId)) continue;
+      const item = byId.get(anchor.runId);
+      if (!item || isInlineRunActive(item)) continue;
+      const slot = Math.max(0, Math.min(anchor.afterMessageCount, messages.length));
+      const list = slots.get(slot) || [];
+      list.push(item);
+      slots.set(slot, list);
+      completedCount += 1;
+    }
+
+    return {
+      activeThreadRuns: activeItems,
+      completedRunSlots: slots,
+      totalCompletedAnchoredRuns: completedCount,
+    };
+  }, [
+    activeTid,
+    runAnchors,
+    dismissedRunIds,
+    subagents,
+    projectRuns,
+    shellJobs,
+    workerJobs,
+    rsiRuns,
+    messages.length,
+  ]);
+
+  const settledApprovalSlots = useMemo(() => {
+    const slots = new Map<number, ApprovalRequestPayload[]>();
+    for (const card of settledApprovals) {
+      const rawSlot = card.after_message_count ?? messages.length;
+      const slot = Math.max(0, Math.min(rawSlot, messages.length));
+      const list = slots.get(slot) || [];
+      list.push(card);
+      slots.set(slot, list);
+    }
+    return slots;
+  }, [settledApprovals, messages.length]);
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
@@ -230,6 +341,18 @@ export function ChatStage() {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, []);
 
+  // Re-stick to bottom when the user sends a brand-new message in this thread
+  useEffect(() => {
+    const last = messages[messages.length - 1];
+    if (last && last.role === "user") {
+      const key = `${activeTid}:${messages.length}:${String(last.id ?? "")}:${last.created_at ?? ""}`;
+      if (lastUserMsgKeyRef.current !== key) {
+        lastUserMsgKeyRef.current = key;
+        setAutoStick(true);
+      }
+    }
+  }, [activeTid, messages]);
+
   useEffect(() => {
     if (autoStick) {
       bottomRef.current?.scrollIntoView({ behavior: "auto" });
@@ -238,16 +361,22 @@ export function ChatStage() {
     autoStick,
     messages.length,
     streamingText,
+    statusText,
     liveTraces.length,
     pendingApproval?.approval_id,
     settledApprovals.length,
-    threadRuns.length,
+    activeThreadRuns.length,
+    totalCompletedAnchoredRuns,
   ]);
 
   useEffect(() => {
     setEditingIdx(null);
     setEditDraft("");
     setLightboxAtt(null);
+    setAutoStick(true);
+    setToggledRunSlots({});
+    setToggledApprovalSlots({});
+    lastUserMsgKeyRef.current = null;
   }, [activeTid]);
 
   useEffect(() => {
@@ -293,6 +422,194 @@ export function ChatStage() {
   };
 
   const isStreamingBubbleActive = Boolean(streamingId || statusText || liveTraces.length > 0);
+  const hasClearableContent =
+    messages.length > 0 || totalCompletedAnchoredRuns > 0 || settledApprovals.length > 0;
+  const showEmptyState =
+    messages.length === 0 &&
+    !isStreamingBubbleActive &&
+    activeThreadRuns.length === 0 &&
+    totalCompletedAnchoredRuns === 0 &&
+    settledApprovals.length === 0 &&
+    !pendingApproval;
+
+  const renderTimelineSlot = (slotIdx: number) => {
+    const slotRuns = completedRunSlots.get(slotIdx) || [];
+    const slotApprovals = settledApprovalSlots.get(slotIdx) || [];
+    if (slotRuns.length === 0 && slotApprovals.length === 0) return null;
+
+    const isHistoricalSlot = slotIdx < messages.length;
+    const runSlotKey = `${activeTid}:runs:${slotIdx}`;
+    const approvalSlotKey = `${activeTid}:approvals:${slotIdx}`;
+
+    const runsDefaultExpanded = !isHistoricalSlot && slotRuns.length <= 2;
+    const runsExpanded = toggledRunSlots[runSlotKey] ?? runsDefaultExpanded;
+    const hasRunError = slotRuns.some(isInlineRunError);
+    const runPreview = slotRuns
+      .slice(0, 2)
+      .map(getInlineRunLabel)
+      .join(", ");
+    const extraRunCount = slotRuns.length > 2 ? ` +${slotRuns.length - 2}` : "";
+
+    const approvalsDefaultExpanded = !isHistoricalSlot;
+    const approvalsExpanded = toggledApprovalSlots[approvalSlotKey] ?? approvalsDefaultExpanded;
+    const approvedCount = slotApprovals.filter(
+      (a) => String(a.outcome || "").toLowerCase() === "approved"
+    ).length;
+    const deniedCount = slotApprovals.filter(
+      (a) => String(a.outcome || "").toLowerCase() === "denied"
+    ).length;
+
+    return (
+      <div
+        key={`slot-${slotIdx}`}
+        data-timeline-slot={slotIdx}
+        className="space-y-2"
+      >
+        {slotRuns.length > 0 && (
+          <div className="space-y-1.5" aria-label="Completed background tasks">
+            {!runsExpanded ? (
+              <div
+                data-collapsed-runs-slot={slotIdx}
+                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel)]/65 px-3 py-1.5 flex items-center justify-between gap-2 text-xs"
+              >
+                <button
+                  type="button"
+                  onClick={() =>
+                    setToggledRunSlots((prev) => ({ ...prev, [runSlotKey]: true }))
+                  }
+                  aria-expanded={false}
+                  className="flex items-center gap-2 min-w-0 text-left flex-1 hover:text-[var(--text-primary)]"
+                >
+                  {hasRunError ? (
+                    <AlertTriangle className="w-3.5 h-3.5 text-[var(--warn)] shrink-0" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-[var(--ok)] shrink-0" />
+                  )}
+                  <span className="font-medium text-[var(--text-primary)] shrink-0">
+                    {slotRuns.length === 1
+                      ? "1 background task finished"
+                      : `${slotRuns.length} background tasks finished`}
+                  </span>
+                  <span className="truncate text-[11px] text-[var(--text-muted)] font-mono">
+                    {runPreview}
+                    {extraRunCount}
+                  </span>
+                  <ChevronRight className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0 ml-auto" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => dismissRuns(slotRuns.map(getInlineRunKey), activeTid)}
+                  aria-label="Hide completed tasks from chat"
+                  title="Hide from chat (still available in Runs)"
+                  className="p-0.5 rounded hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text-primary)] shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ) : (
+              <>
+                {(slotRuns.length >= 2 || isHistoricalSlot) && (
+                  <div className="flex items-center justify-between gap-2 px-1 text-[11px] text-[var(--text-muted)]">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setToggledRunSlots((prev) => ({ ...prev, [runSlotKey]: false }))
+                      }
+                      aria-expanded={true}
+                      className="inline-flex items-center gap-1 hover:text-[var(--text-primary)]"
+                    >
+                      <ChevronDown className="w-3.5 h-3.5" />
+                      <span>
+                        {slotRuns.length === 1
+                          ? "1 background task finished"
+                          : `${slotRuns.length} background tasks finished`}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => dismissRuns(slotRuns.map(getInlineRunKey), activeTid)}
+                      className="hover:text-[var(--text-primary)]"
+                    >
+                      Dismiss all
+                    </button>
+                  </div>
+                )}
+                {slotRuns.map((item) => {
+                  const key = getInlineRunKey(item);
+                  return (
+                    <InlineRunCard
+                      key={key}
+                      item={item}
+                      onCancel={cancelRun}
+                      onDismiss={(id) => dismissRun(id, activeTid)}
+                    />
+                  );
+                })}
+              </>
+            )}
+          </div>
+        )}
+
+        {slotApprovals.length === 1 && (
+          <ApprovalCard key={slotApprovals[0].approval_id} card={slotApprovals[0]} />
+        )}
+
+        {slotApprovals.length >= 2 && (
+          <div className="space-y-1.5" aria-label="Settled approvals">
+            {!approvalsExpanded ? (
+              <button
+                type="button"
+                data-collapsed-approvals-slot={slotIdx}
+                onClick={() =>
+                  setToggledApprovalSlots((prev) => ({ ...prev, [approvalSlotKey]: true }))
+                }
+                aria-expanded={false}
+                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel)]/65 px-3 py-1.5 flex items-center justify-between gap-2 text-xs hover:bg-[var(--bg-hover)] text-left"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <ShieldCheck className="w-3.5 h-3.5 text-[var(--ok)] shrink-0" />
+                  <span className="font-medium text-[var(--text-primary)]">
+                    {slotApprovals.length} tool approvals settled
+                  </span>
+                  <span className="text-[11px] text-[var(--text-muted)] truncate">
+                    {[
+                      approvedCount > 0 ? `${approvedCount} approved` : "",
+                      deniedCount > 0 ? `${deniedCount} denied` : "",
+                    ]
+                      .filter(Boolean)
+                      .join(", ")}
+                  </span>
+                </div>
+                <span className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] shrink-0">
+                  Show
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </span>
+              </button>
+            ) : (
+              <>
+                <div className="flex items-center justify-between px-1 text-[11px] text-[var(--text-muted)]">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setToggledApprovalSlots((prev) => ({ ...prev, [approvalSlotKey]: false }))
+                    }
+                    aria-expanded={true}
+                    className="inline-flex items-center gap-1 hover:text-[var(--text-primary)]"
+                  >
+                    <ChevronDown className="w-3.5 h-3.5" />
+                    <span>{slotApprovals.length} tool approvals</span>
+                  </button>
+                </div>
+                {slotApprovals.map((card) => (
+                  <ApprovalCard key={card.approval_id} card={card} />
+                ))}
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className="flex-1 flex flex-col min-h-0 relative">
@@ -325,7 +642,7 @@ export function ChatStage() {
             <span>{showSubvocal ? "Subvocal On" : "Subvocal Hidden"}</span>
           </button>
 
-          {messages.length > 0 && (
+          {hasClearableContent && (
             <button
               type="button"
               onClick={() => void clearThread(activeTid)}
@@ -340,13 +657,67 @@ export function ChatStage() {
         </div>
       </div>
 
+      {/* Pinned Live Active Tasks Dock (only when tasks are actively running in this thread) */}
+      {activeThreadRuns.length > 0 && (
+        <div
+          aria-label="Active background tasks for this thread"
+          data-active-runs-dock="true"
+          className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/85 backdrop-blur-sm px-3 sm:px-4 md:px-8 py-2 z-10"
+        >
+          <div className="max-w-3xl mx-auto">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <button
+                type="button"
+                onClick={() => setActiveDockCollapsed((c) => !c)}
+                aria-expanded={!activeDockCollapsed}
+                className="flex items-center gap-2 min-w-0 text-left font-medium text-[var(--text-primary)] hover:text-[var(--accent)]"
+              >
+                <span className="relative flex h-2 w-2 shrink-0">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--accent)] opacity-75" />
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-[var(--accent)]" />
+                </span>
+                <Activity className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                <span className="shrink-0">
+                  Running in this thread ({activeThreadRuns.length})
+                </span>
+                {activeDockCollapsed && (
+                  <span className="truncate text-[11px] text-[var(--text-muted)] font-mono">
+                    {activeThreadRuns.slice(0, 2).map(getInlineRunLabel).join(", ")}
+                  </span>
+                )}
+                {activeDockCollapsed ? (
+                  <ChevronRight className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setNav("runs")}
+                className="text-[11px] px-2 py-0.5 rounded-md text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] shrink-0"
+              >
+                View Runs
+              </button>
+            </div>
+
+            {!activeDockCollapsed && (
+              <div className="mt-2 max-h-52 overflow-y-auto space-y-2 pr-0.5">
+                {activeThreadRuns.map((item) => (
+                  <InlineRunCard key={getInlineRunKey(item)} item={item} onCancel={cancelRun} />
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Scrollable Conversation Area */}
       <div
         ref={scrollRef}
         onScroll={handleScroll}
         className="flex-1 overflow-y-auto px-3 sm:px-4 md:px-8 py-5 space-y-4 select-text"
       >
-        {messages.length === 0 && !isStreamingBubbleActive && threadRuns.length === 0 && !pendingApproval && (
+        {showEmptyState && (
           <div className="max-w-2xl mx-auto pt-10 text-center space-y-3">
             <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-medium">
               Kiri Workbench v4
@@ -363,22 +734,28 @@ export function ChatStage() {
         )}
 
         <div className="max-w-3xl mx-auto space-y-3">
+          {renderTimelineSlot(0)}
+
           {messages.map((m, idx) => {
             const isUser = m.role === "user";
             const body = m.content || m.text || "";
             const prev = idx > 0 ? messages[idx - 1] : null;
-            const sameSenderAsPrev = Boolean(prev && prev.role === m.role);
+            const hasInterveningSlot =
+              (completedRunSlots.get(idx)?.length ?? 0) > 0 ||
+              (settledApprovalSlots.get(idx)?.length ?? 0) > 0;
+            const sameSenderAsPrev = Boolean(prev && prev.role === m.role && !hasInterveningSlot);
             const msgKey = String(m.id ?? idx);
             const tsLabel = formatTime(m.created_at || m.ts);
             const isEditing = editingIdx === idx;
 
             return (
-              <div
-                key={msgKey}
-                className={`group flex flex-col ${isUser ? "items-end" : "items-start"} ${
-                  sameSenderAsPrev ? "mt-1" : "mt-3"
-                }`}
-              >
+              <div key={msgKey} className="space-y-3">
+                <div
+                  data-message-role={m.role}
+                  className={`group flex flex-col ${isUser ? "items-end" : "items-start"} ${
+                    sameSenderAsPrev ? "mt-1" : "mt-3"
+                  }`}
+                >
                 {!sameSenderAsPrev && (
                   <div className="flex items-center gap-2 px-1 mb-1 text-[10px] text-[var(--text-muted)]">
                     <span className="font-semibold uppercase tracking-wider">
@@ -525,41 +902,11 @@ export function ChatStage() {
                     )}
                   </div>
                 )}
+                </div>
+                {renderTimelineSlot(idx + 1)}
               </div>
             );
           })}
-
-          {/* Inline R1 Background Task Cards for Active Thread */}
-          {threadRuns.length > 0 && (
-            <div className="space-y-2" aria-label="Background tasks for this thread">
-              {threadRuns.map((item) => {
-                const key =
-                  item.kind === "subagent"
-                    ? item.data.id
-                    : item.kind === "project"
-                    ? `proj:${item.data.run_id ?? item.data.id}`
-                    : item.kind === "shell"
-                    ? `shell:${item.data.task_id}`
-                    : item.kind === "worker"
-                    ? `job:${item.data.job_id ?? item.data.id}`
-                    : `rsi:${item.data.run_id ?? item.data.id}`;
-                return <InlineRunCard key={key} item={item} onCancel={cancelRun} />;
-              })}
-            </div>
-          )}
-
-          {/* Settled Approval Audit Cards */}
-          {settledApprovals.map((card) => (
-            <ApprovalCard key={card.approval_id} card={card} />
-          ))}
-
-          {/* Active Pending Approval Card */}
-          {pendingApproval && (
-            <ApprovalCard
-              card={pendingApproval}
-              onRespond={(decision) => void respondApproval(decision, activeTid)}
-            />
-          )}
 
           {/* Unified Active Streaming Bubble (traces + status + deltas inside one bubble) */}
           {isStreamingBubbleActive && (
@@ -594,17 +941,25 @@ export function ChatStage() {
             </div>
           )}
 
+          {/* Active Pending Approval Card */}
+          {pendingApproval && (
+            <ApprovalCard
+              card={pendingApproval}
+              onRespond={(decision) => void respondApproval(decision, activeTid)}
+            />
+          )}
+
           <div ref={bottomRef} />
         </div>
       </div>
 
-      {/* Smart Scroll Jump-to-Bottom Pill */}
+      {/* Smart Scroll Jump-to-Bottom Pill (centered to avoid bottom-right desktop avatar overlap) */}
       {!autoStick && (
         <button
           type="button"
           onClick={jumpToBottom}
           aria-label="Jump to bottom"
-          className="absolute bottom-4 right-6 z-20 px-3 py-1.5 rounded-full bg-[var(--bg-elevated)] border border-[var(--border-strong)] shadow-lg text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] inline-flex items-center gap-1.5 transition"
+          className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 px-3 py-1.5 rounded-full bg-[var(--bg-elevated)] border border-[var(--border-strong)] shadow-lg text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] inline-flex items-center gap-1.5 transition"
         >
           <ArrowDown className="w-3.5 h-3.5 text-[var(--accent)]" />
           Jump to bottom

@@ -14,6 +14,7 @@ import type {
   ProjectRunInfo,
   ProviderCatalogEntry,
   RsiRunInfo,
+  RunTimelineAnchor,
   ShellJobInfo,
   SkillItem,
   StreamingTurn,
@@ -46,7 +47,7 @@ export function isSubagentActive(s: SubagentInfo): boolean {
 
 export function isProjectRunActive(r: ProjectRunInfo): boolean {
   const st = String(r.status || "").toLowerCase();
-  return st === "running" || st === "queued" || st === "planning";
+  return st === "running" || st === "queued" || st === "planning" || st === "starting";
 }
 
 export function isShellJobActive(j: ShellJobInfo): boolean {
@@ -169,17 +170,48 @@ function mergeMessage(base: ChatMessage, incoming: ChatMessage): ChatMessage {
   };
 }
 
-function dedupeMessages(existing: ChatMessage[], incoming: ChatMessage[]): ChatMessage[] {
-  const result: ChatMessage[] = [];
+function dedupeMessages(
+  existing: ChatMessage[],
+  incoming: ChatMessage[],
+  mode: "append" | "history" = "append"
+): ChatMessage[] {
+  const result: ChatMessage[] = [...existing];
 
-  const addOrMerge = (msg: ChatMessage) => {
+  const insertChronologically = (msg: ChatMessage, msgMs: number | null) => {
+    if (mode !== "history" || msgMs === null || result.length === 0) {
+      result.push(msg);
+      return;
+    }
+    let lastTsMs: number | null = null;
+    for (let i = result.length - 1; i >= 0; i -= 1) {
+      const rMs = parseTimestampMs(result[i].created_at ?? result[i].ts);
+      if (rMs !== null) {
+        lastTsMs = rMs;
+        break;
+      }
+    }
+    if (lastTsMs === null || msgMs >= lastTsMs) {
+      result.push(msg);
+      return;
+    }
+    let insertIdx = 0;
+    for (let i = result.length - 1; i >= 0; i -= 1) {
+      const rMs = parseTimestampMs(result[i].created_at ?? result[i].ts);
+      if (rMs !== null && rMs <= msgMs) {
+        insertIdx = i + 1;
+        break;
+      }
+    }
+    result.splice(insertIdx, 0, msg);
+  };
+
+  for (const msg of incoming) {
     const content = msg.content || msg.text || "";
     const idStr =
       msg.id !== undefined && msg.id !== null && !isTempId(msg.id) ? String(msg.id) : "";
     const msgMs = parseTimestampMs(msg.created_at ?? msg.ts);
 
-    // 1. Exact non-temp ID match (only if same role, since chat_messages vs thread_messages
-    //    have independent auto-increment IDs on "default"!)
+    // 1. Exact non-temp ID match (same role & content)
     if (idStr) {
       const idIdx = result.findIndex((r) => {
         const rId = r.id !== undefined && r.id !== null && !isTempId(r.id) ? String(r.id) : "";
@@ -187,29 +219,65 @@ function dedupeMessages(existing: ChatMessage[], incoming: ChatMessage[]): ChatM
       });
       if (idIdx >= 0) {
         result[idIdx] = mergeMessage(result[idIdx], msg);
-        return;
+        continue;
       }
     }
 
-    // 2. Same (role, content) with temp ID OR normalized timestamp within 2000ms window
-    //    (deduplicates thread_messages ISO timestamps vs chat_messages float ts on "default" reload)
-    const matchIdx = result.findIndex((r) => {
-      if (r.role !== msg.role || (r.content || r.text || "") !== content) return false;
-      if (isTempId(r.id) || isTempId(msg.id)) return true;
-      const rMs = parseTimestampMs(r.created_at ?? r.ts);
-      if (msgMs === null || rMs === null) return true;
-      return Math.abs(msgMs - rMs) <= 2000;
-    });
-    if (matchIdx >= 0) {
-      result[matchIdx] = mergeMessage(result[matchIdx], msg);
-      return;
+    // 2. Exact stream_id match
+    if (msg.stream_id) {
+      const streamIdx = result.findIndex(
+        (r) => r.role === msg.role && r.stream_id && r.stream_id === msg.stream_id
+      );
+      if (streamIdx >= 0) {
+        result[streamIdx] = mergeMessage(result[streamIdx], msg);
+        continue;
+      }
     }
 
-    result.push(msg);
-  };
+    // 3. Content + ID/time match (best timestamp proximity, ties broken to latest index)
+    const msgIsTemp = isTempId(msg.id);
+    let bestIdx = -1;
+    let bestDiff = Number.POSITIVE_INFINITY;
 
-  for (const m of existing) addOrMerge(m);
-  for (const m of incoming) addOrMerge(m);
+    for (let i = result.length - 1; i >= 0; i -= 1) {
+      const r = result[i];
+      if (r.role !== msg.role || (r.content || r.text || "") !== content) continue;
+      const rIsTemp = isTempId(r.id);
+      const rMs = parseTimestampMs(r.created_at ?? r.ts);
+
+      if (rIsTemp !== msgIsTemp) {
+        // Temp <-> Persisted pair (optimistic local_ / asst_ / msg_ matched to DB row)
+        if (msgMs === null || rMs === null) {
+          if (bestIdx === -1) {
+            bestIdx = i;
+            bestDiff = 0;
+          }
+          continue;
+        }
+        const diff = Math.abs(msgMs - rMs);
+        if (diff <= 30_000 && diff < bestDiff) {
+          bestIdx = i;
+          bestDiff = diff;
+        }
+      } else if (!rIsTemp && !msgIsTemp) {
+        // Persisted <-> Persisted pair ("default" reload: thread_messages ISO vs chat_messages float ts)
+        if (msgMs === null || rMs === null) continue;
+        const diff = Math.abs(msgMs - rMs);
+        if (diff <= 2000 && diff < bestDiff) {
+          bestIdx = i;
+          bestDiff = diff;
+        }
+      }
+    }
+
+    if (bestIdx >= 0) {
+      result[bestIdx] = mergeMessage(result[bestIdx], msg);
+      continue;
+    }
+
+    insertChronologically(msg, msgMs);
+  }
+
   return result;
 }
 
@@ -261,15 +329,32 @@ function sortThreads(threads: ThreadSummary[]): ThreadSummary[] {
   });
 }
 
-function linkRunToThread(
+function anchorRunToThread(
+  map: Record<string, RunTimelineAnchor[]>,
+  threadId: string | undefined,
+  runId: string,
+  messageCount: number
+): Record<string, RunTimelineAnchor[]> {
+  if (!threadId || !runId) return map;
+  const existing = map[threadId] || [];
+  if (existing.some((a) => a.runId === runId)) return map;
+  const next: RunTimelineAnchor = {
+    runId,
+    afterMessageCount: Math.max(0, messageCount),
+    linkedAtMs: Date.now(),
+  };
+  return { ...map, [threadId]: [...existing, next].slice(-30) };
+}
+
+function undismissRun(
   map: Record<string, string[]>,
   threadId: string | undefined,
   runId: string
 ): Record<string, string[]> {
   if (!threadId || !runId) return map;
-  const existing = map[threadId] || [];
-  if (existing.includes(runId)) return map;
-  return { ...map, [threadId]: [runId, ...existing].slice(0, 30) };
+  const existing = map[threadId];
+  if (!existing || !existing.includes(runId)) return map;
+  return { ...map, [threadId]: existing.filter((id) => id !== runId) };
 }
 
 interface WorkbenchStore {
@@ -299,7 +384,8 @@ interface WorkbenchStore {
   liveTracesByThread: Record<string, ToolTrace[]>;
   approvalsByThread: Record<string, ApprovalRequestPayload | null>;
   settledApprovalsByThread: Record<string, ApprovalRequestPayload[]>;
-  chatLinkedRunIdsByThread: Record<string, string[]>;
+  chatRunAnchorsByThread: Record<string, RunTimelineAnchor[]>;
+  dismissedRunIdsByThread: Record<string, string[]>;
 
   // Active-thread mirrored slices for convenience
   messages: ChatMessage[];
@@ -355,6 +441,8 @@ interface WorkbenchStore {
   cancelChat: (threadId?: string) => Promise<void>;
   respondApproval: (decision: "approve" | "deny", threadId?: string) => Promise<void>;
   cancelRun: (runId: string) => Promise<CancelRunResponse>;
+  dismissRun: (runId: string, threadId?: string) => void;
+  dismissRuns: (runIds: string[], threadId?: string) => void;
   refreshRuns: () => Promise<void>;
   refreshAutomationsAndSkills: () => Promise<void>;
   refreshMcp: () => Promise<void>;
@@ -403,7 +491,8 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
   liveTracesByThread: {},
   approvalsByThread: {},
   settledApprovalsByThread: {},
-  chatLinkedRunIdsByThread: {},
+  chatRunAnchorsByThread: {},
+  dismissedRunIdsByThread: {},
 
   messages: [],
   artifacts: [],
@@ -451,44 +540,67 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
       const workerJobs = (runsObj.worker_jobs as WorkerJobInfo[]) || [];
       const rsiRuns = (runsObj.rsi_runs as RsiRunInfo[]) || [];
 
-      const nextApprovals: Record<string, ApprovalRequestPayload | null> = {
-        ...get().approvalsByThread,
-      };
       const rawApprovals = Array.isArray(data.active_approvals)
         ? data.active_approvals
         : data.active_approval
         ? [data.active_approval]
         : [];
-      for (const item of rawApprovals) {
-        const card = normalizeApproval(item, activeTid);
-        if (card) {
-          nextApprovals[card.thread_id || activeTid] = card;
+
+      set((prev) => {
+        const mergedActiveMsgs = dedupeMessages(
+          normMsgs,
+          prev.messagesByThread[activeTid] || [],
+          "history"
+        );
+        const msgCountFor = (tid: string) =>
+          tid === activeTid ? mergedActiveMsgs.length : (prev.messagesByThread[tid] || []).length;
+
+        const nextApprovals: Record<string, ApprovalRequestPayload | null> = {
+          ...prev.approvalsByThread,
+        };
+        for (const item of rawApprovals) {
+          const card = normalizeApproval(item, activeTid);
+          if (card) {
+            const cardTid = card.thread_id || activeTid;
+            nextApprovals[cardTid] = {
+              ...card,
+              after_message_count: msgCountFor(cardTid),
+            };
+          }
         }
-      }
 
-      // Link any runs that belong to threads
-      let linked = { ...get().chatLinkedRunIdsByThread };
-      for (const s of subagents) {
-        if (s.thread_id) linked = linkRunToThread(linked, s.thread_id, s.id);
-      }
-      for (const p of projectRuns) {
-        const pid = p.run_id ?? p.id;
-        if (p.thread_id && pid !== undefined) linked = linkRunToThread(linked, p.thread_id, `proj:${pid}`);
-      }
-      for (const sh of shellJobs) {
-        if (sh.thread_id && sh.task_id) linked = linkRunToThread(linked, sh.thread_id, `shell:${sh.task_id}`);
-      }
-      for (const w of workerJobs) {
-        const wid = w.job_id ?? w.id;
-        if (w.thread_id && wid !== undefined) linked = linkRunToThread(linked, w.thread_id, `job:${wid}`);
-      }
-      for (const r of rsiRuns) {
-        const rid = r.run_id ?? r.id;
-        if (r.thread_id && rid !== undefined) linked = linkRunToThread(linked, r.thread_id, `rsi:${rid}`);
-      }
+        // Only anchor currently ACTIVE runs on bootstrap (historical finished runs stay in RunsView / Inspector)
+        let anchors = { ...prev.chatRunAnchorsByThread };
+        for (const s of subagents) {
+          if (s.thread_id && isSubagentActive(s)) {
+            anchors = anchorRunToThread(anchors, s.thread_id, s.id, msgCountFor(s.thread_id));
+          }
+        }
+        for (const p of projectRuns) {
+          const pid = p.run_id ?? p.id;
+          if (p.thread_id && pid !== undefined && isProjectRunActive(p)) {
+            anchors = anchorRunToThread(anchors, p.thread_id, `proj:${pid}`, msgCountFor(p.thread_id));
+          }
+        }
+        for (const sh of shellJobs) {
+          if (sh.thread_id && sh.task_id && isShellJobActive(sh)) {
+            anchors = anchorRunToThread(anchors, sh.thread_id, `shell:${sh.task_id}`, msgCountFor(sh.thread_id));
+          }
+        }
+        for (const w of workerJobs) {
+          const wid = w.job_id ?? w.id;
+          if (w.thread_id && wid !== undefined && isWorkerJobActive(w)) {
+            anchors = anchorRunToThread(anchors, w.thread_id, `job:${wid}`, msgCountFor(w.thread_id));
+          }
+        }
+        for (const r of rsiRuns) {
+          const rid = r.run_id ?? r.id;
+          if (r.thread_id && rid !== undefined && isRsiRunActive(r)) {
+            anchors = anchorRunToThread(anchors, r.thread_id, `rsi:${rid}`, msgCountFor(r.thread_id));
+          }
+        }
 
-      set((prev) =>
-        withSyncedActive({
+        return withSyncedActive({
           ...prev,
           ready: true,
           wsUrl: String(data.ws_url || "ws://127.0.0.1:8765"),
@@ -504,14 +616,14 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
           threads: sortThreads((data.threads as ThreadSummary[]) || []),
           messagesByThread: {
             ...prev.messagesByThread,
-            [activeTid]: dedupeMessages(prev.messagesByThread[activeTid] || [], normMsgs),
+            [activeTid]: mergedActiveMsgs,
           },
           artifactsByThread: {
             ...prev.artifactsByThread,
             [activeTid]: rawArts,
           },
           approvalsByThread: nextApprovals,
-          chatLinkedRunIdsByThread: linked,
+          chatRunAnchorsByThread: anchors,
           subagents,
           projectRuns,
           shellJobs,
@@ -519,8 +631,8 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
           rsiRuns,
           automations: (data.automations as AutomationItem[]) || [],
           skills: (data.skills as SkillItem[]) || [],
-        })
-      );
+        });
+      });
     } catch {
       set({ ready: true });
     }
@@ -669,10 +781,34 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
     const listRes = await api.listThreads();
     set((s) => {
       const nextMsgs = { ...s.messagesByThread };
+      const nextArts = { ...s.artifactsByThread };
+      const nextStreaming = { ...s.streamingByThread };
+      const nextStatus = { ...s.statusByThread };
+      const nextTraces = { ...s.liveTracesByThread };
+      const nextApprovals = { ...s.approvalsByThread };
+      const nextSettled = { ...s.settledApprovalsByThread };
+      const nextAnchors = { ...s.chatRunAnchorsByThread };
+      const nextDismissed = { ...s.dismissedRunIdsByThread };
       delete nextMsgs[threadId];
+      delete nextArts[threadId];
+      delete nextStreaming[threadId];
+      delete nextStatus[threadId];
+      delete nextTraces[threadId];
+      delete nextApprovals[threadId];
+      delete nextSettled[threadId];
+      delete nextAnchors[threadId];
+      delete nextDismissed[threadId];
       return {
         threads: sortThreads(listRes.threads || []),
         messagesByThread: nextMsgs,
+        artifactsByThread: nextArts,
+        streamingByThread: nextStreaming,
+        statusByThread: nextStatus,
+        liveTracesByThread: nextTraces,
+        approvalsByThread: nextApprovals,
+        settledApprovalsByThread: nextSettled,
+        chatRunAnchorsByThread: nextAnchors,
+        dismissedRunIdsByThread: nextDismissed,
       };
     });
     if (get().runtime.active_thread_id === threadId) {
@@ -691,6 +827,8 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
         streamingByThread: { ...s.streamingByThread, [tid]: null },
         statusByThread: { ...s.statusByThread, [tid]: "" },
         settledApprovalsByThread: { ...s.settledApprovalsByThread, [tid]: [] },
+        chatRunAnchorsByThread: { ...s.chatRunAnchorsByThread, [tid]: [] },
+        dismissedRunIdsByThread: { ...s.dismissedRunIdsByThread, [tid]: [] },
       })
     );
   },
@@ -846,8 +984,14 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
                 ...(s.settledApprovalsByThread[tid] || []).filter(
                   (a) => a.approval_id !== card.approval_id
                 ),
-                { ...card, status: "settled", outcome },
-              ],
+                {
+                  ...card,
+                  status: "settled" as const,
+                  outcome,
+                  after_message_count:
+                    card.after_message_count ?? (s.messagesByThread[tid] || []).length,
+                },
+              ].slice(-20),
             },
           })
         );
@@ -870,6 +1014,48 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
     const res = await api.cancelRun(runId);
     await get().refreshRuns();
     return res;
+  },
+
+  dismissRun: (runId, threadId) => {
+    if (!runId) return;
+    const tid = threadId || get().runtime.active_thread_id || "default";
+    set((s) => {
+      const prevAnchors = s.chatRunAnchorsByThread[tid] || [];
+      const prevDismissed = s.dismissedRunIdsByThread[tid] || [];
+      return {
+        chatRunAnchorsByThread: {
+          ...s.chatRunAnchorsByThread,
+          [tid]: prevAnchors.filter((a) => a.runId !== runId),
+        },
+        dismissedRunIdsByThread: {
+          ...s.dismissedRunIdsByThread,
+          [tid]: prevDismissed.includes(runId)
+            ? prevDismissed
+            : [...prevDismissed, runId].slice(-60),
+        },
+      };
+    });
+  },
+
+  dismissRuns: (runIds, threadId) => {
+    if (!runIds.length) return;
+    const idSet = new Set(runIds);
+    const tid = threadId || get().runtime.active_thread_id || "default";
+    set((s) => {
+      const prevAnchors = s.chatRunAnchorsByThread[tid] || [];
+      const prevDismissed = s.dismissedRunIdsByThread[tid] || [];
+      const mergedDismissed = Array.from(new Set([...prevDismissed, ...runIds])).slice(-60);
+      return {
+        chatRunAnchorsByThread: {
+          ...s.chatRunAnchorsByThread,
+          [tid]: prevAnchors.filter((a) => !idSet.has(a.runId)),
+        },
+        dismissedRunIdsByThread: {
+          ...s.dismissedRunIdsByThread,
+          [tid]: mergedDismissed,
+        },
+      };
+    });
   },
 
   refreshRuns: async () => {
@@ -1092,7 +1278,7 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
           ...s,
           messagesByThread: {
             ...s.messagesByThread,
-            [msgTid]: dedupeMessages(s.messagesByThread[msgTid] || [], incoming),
+            [msgTid]: dedupeMessages(s.messagesByThread[msgTid] || [], incoming, "history"),
           },
         })
       );
@@ -1104,6 +1290,9 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
           liveTracesByThread: { ...s.liveTracesByThread, [msgTid]: [] },
           streamingByThread: { ...s.streamingByThread, [msgTid]: null },
           statusByThread: { ...s.statusByThread, [msgTid]: "" },
+          settledApprovalsByThread: { ...s.settledApprovalsByThread, [msgTid]: [] },
+          chatRunAnchorsByThread: { ...s.chatRunAnchorsByThread, [msgTid]: [] },
+          dismissedRunIdsByThread: { ...s.dismissedRunIdsByThread, [msgTid]: [] },
         })
       );
     } else if (t === "tool_trace") {
@@ -1135,7 +1324,13 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
       set((s) =>
         withSyncedActive({
           ...s,
-          approvalsByThread: { ...s.approvalsByThread, [tid]: card },
+          approvalsByThread: {
+            ...s.approvalsByThread,
+            [tid]: {
+              ...card,
+              after_message_count: (s.messagesByThread[tid] || []).length,
+            },
+          },
         })
       );
     } else if (t === "approval_resolved") {
@@ -1157,8 +1352,12 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
           }
         }
         if (!targetTid) targetTid = msgTid;
+        const anchorCount =
+          matchedCard?.after_message_count !== undefined
+            ? matchedCard.after_message_count
+            : (s.messagesByThread[targetTid] || []).length;
         const settledEntry: ApprovalRequestPayload = matchedCard
-          ? { ...matchedCard, status: "settled", outcome, reason }
+          ? { ...matchedCard, status: "settled", outcome, reason, after_message_count: anchorCount }
           : {
               approval_id: aid,
               tool_name: String(msg.tool_name || "tool"),
@@ -1171,6 +1370,7 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
               status: "settled",
               outcome,
               reason,
+              after_message_count: anchorCount,
             };
         const prevSettled = s.settledApprovalsByThread[targetTid] || [];
         const existingSettled = prevSettled.find((x) => x.approval_id === aid);
@@ -1205,7 +1405,7 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
             [targetTid]: [
               ...prevSettled.filter((x) => x.approval_id !== aid),
               settledEntry,
-            ].slice(-12),
+            ].slice(-20),
           },
         });
       });
@@ -1230,9 +1430,21 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
       const normSub: SubagentInfo = { ...sub, thread_id: tid };
       set((s) => {
         const others = s.subagents.filter((x) => x.id !== normSub.id);
+        const active = isSubagentActive(normSub);
+        const dismissed = tid ? s.dismissedRunIdsByThread[tid] || [] : [];
+        const nextDismissed = active ? undismissRun(s.dismissedRunIdsByThread, tid, normSub.id) : s.dismissedRunIdsByThread;
+        const shouldAnchor = Boolean(tid) && (active || !dismissed.includes(normSub.id));
         return {
           subagents: [normSub, ...others],
-          chatLinkedRunIdsByThread: linkRunToThread(s.chatLinkedRunIdsByThread, tid, normSub.id),
+          dismissedRunIdsByThread: nextDismissed,
+          chatRunAnchorsByThread: shouldAnchor
+            ? anchorRunToThread(
+                s.chatRunAnchorsByThread,
+                tid,
+                normSub.id,
+                (s.messagesByThread[tid!] || []).length
+              )
+            : s.chatRunAnchorsByThread,
         };
       });
     } else if (t === "project_progress") {
@@ -1257,13 +1469,23 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
         const nextRuns = [...s.projectRuns];
         if (existingIdx >= 0) nextRuns[existingIdx] = updated;
         else nextRuns.unshift(updated);
+        const runKey = `proj:${runId}`;
+        const effTid = updated.thread_id;
+        const active = isProjectRunActive(updated);
+        const dismissed = effTid ? s.dismissedRunIdsByThread[effTid] || [] : [];
+        const nextDismissed = active ? undismissRun(s.dismissedRunIdsByThread, effTid, runKey) : s.dismissedRunIdsByThread;
+        const shouldAnchor = Boolean(effTid) && (active || !dismissed.includes(runKey));
         return {
           projectRuns: nextRuns,
-          chatLinkedRunIdsByThread: linkRunToThread(
-            s.chatLinkedRunIdsByThread,
-            updated.thread_id,
-            `proj:${runId}`
-          ),
+          dismissedRunIdsByThread: nextDismissed,
+          chatRunAnchorsByThread: shouldAnchor
+            ? anchorRunToThread(
+                s.chatRunAnchorsByThread,
+                effTid,
+                runKey,
+                (s.messagesByThread[effTid!] || []).length
+              )
+            : s.chatRunAnchorsByThread,
         };
       });
     } else if (t === "shell_job_update") {
@@ -1290,13 +1512,23 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
         const nextJobs = [...s.shellJobs];
         if (idx >= 0) nextJobs[idx] = updated;
         else nextJobs.unshift(updated);
+        const runKey = `shell:${taskId}`;
+        const effTid = updated.thread_id;
+        const active = isShellJobActive(updated);
+        const dismissed = effTid ? s.dismissedRunIdsByThread[effTid] || [] : [];
+        const nextDismissed = active ? undismissRun(s.dismissedRunIdsByThread, effTid, runKey) : s.dismissedRunIdsByThread;
+        const shouldAnchor = Boolean(effTid) && (active || !dismissed.includes(runKey));
         return {
           shellJobs: nextJobs,
-          chatLinkedRunIdsByThread: linkRunToThread(
-            s.chatLinkedRunIdsByThread,
-            updated.thread_id,
-            `shell:${taskId}`
-          ),
+          dismissedRunIdsByThread: nextDismissed,
+          chatRunAnchorsByThread: shouldAnchor
+            ? anchorRunToThread(
+                s.chatRunAnchorsByThread,
+                effTid,
+                runKey,
+                (s.messagesByThread[effTid!] || []).length
+              )
+            : s.chatRunAnchorsByThread,
         };
       });
     } else if (t === "worker_job_update") {
@@ -1322,13 +1554,23 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
         const nextJobs = [...s.workerJobs];
         if (idx >= 0) nextJobs[idx] = updated;
         else nextJobs.unshift(updated);
+        const runKey = `job:${jobId}`;
+        const effTid = updated.thread_id;
+        const active = isWorkerJobActive(updated);
+        const dismissed = effTid ? s.dismissedRunIdsByThread[effTid] || [] : [];
+        const nextDismissed = active ? undismissRun(s.dismissedRunIdsByThread, effTid, runKey) : s.dismissedRunIdsByThread;
+        const shouldAnchor = Boolean(effTid) && (active || !dismissed.includes(runKey));
         return {
           workerJobs: nextJobs,
-          chatLinkedRunIdsByThread: linkRunToThread(
-            s.chatLinkedRunIdsByThread,
-            updated.thread_id,
-            `job:${jobId}`
-          ),
+          dismissedRunIdsByThread: nextDismissed,
+          chatRunAnchorsByThread: shouldAnchor
+            ? anchorRunToThread(
+                s.chatRunAnchorsByThread,
+                effTid,
+                runKey,
+                (s.messagesByThread[effTid!] || []).length
+              )
+            : s.chatRunAnchorsByThread,
         };
       });
     } else if (t === "rsi_run_update") {
@@ -1354,13 +1596,23 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
         const nextRuns = [...s.rsiRuns];
         if (idx >= 0) nextRuns[idx] = updated;
         else nextRuns.unshift(updated);
+        const runKey = `rsi:${runId}`;
+        const effTid = updated.thread_id;
+        const active = isRsiRunActive(updated);
+        const dismissed = effTid ? s.dismissedRunIdsByThread[effTid] || [] : [];
+        const nextDismissed = active ? undismissRun(s.dismissedRunIdsByThread, effTid, runKey) : s.dismissedRunIdsByThread;
+        const shouldAnchor = Boolean(effTid) && (active || !dismissed.includes(runKey));
         return {
           rsiRuns: nextRuns,
-          chatLinkedRunIdsByThread: linkRunToThread(
-            s.chatLinkedRunIdsByThread,
-            updated.thread_id,
-            `rsi:${runId}`
-          ),
+          dismissedRunIdsByThread: nextDismissed,
+          chatRunAnchorsByThread: shouldAnchor
+            ? anchorRunToThread(
+                s.chatRunAnchorsByThread,
+                effTid,
+                runKey,
+                (s.messagesByThread[effTid!] || []).length
+              )
+            : s.chatRunAnchorsByThread,
         };
       });
     } else if (t === "thread_updated") {

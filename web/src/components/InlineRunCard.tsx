@@ -10,6 +10,7 @@ import {
   Sparkles,
   StopCircle,
   Terminal,
+  X,
   XCircle,
 } from "lucide-react";
 import { api } from "../api";
@@ -121,9 +122,11 @@ function KindIcon({ kind }: { kind: InlineRunItem["kind"] }) {
 export function InlineRunCard({
   item,
   onCancel,
+  onDismiss,
 }: {
   item: InlineRunItem;
   onCancel: (runId: string) => Promise<unknown>;
+  onDismiss?: (runId: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [cancelling, setCancelling] = useState(false);
@@ -221,6 +224,17 @@ export function InlineRunCard({
               className="p-0.5 rounded hover:bg-[var(--bg-hover)] text-[var(--text-muted)]"
             >
               {expanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+            </button>
+          )}
+          {!meta.active && onDismiss && (
+            <button
+              type="button"
+              onClick={() => onDismiss(meta.runId)}
+              aria-label={`Dismiss ${meta.kindLabel}`}
+              title="Hide from chat (still available in Runs)"
+              className="p-0.5 rounded hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+            >
+              <X className="w-3.5 h-3.5" />
             </button>
           )}
         </div>

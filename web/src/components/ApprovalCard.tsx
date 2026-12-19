@@ -71,7 +71,7 @@ export function ApprovalCard({ card, onRespond }: ApprovalCardProps) {
     };
     return (
       <div
-        className="rounded-xl px-3.5 py-2.5 border border-[var(--border-subtle)] bg-[var(--bg-panel)] flex items-center justify-between gap-3 text-xs"
+        className="rounded-lg px-3 py-1.5 border border-[var(--border-subtle)] bg-[var(--bg-panel)]/70 flex items-center justify-between gap-3 text-xs"
         data-approval-id={card.approval_id}
         data-approval-status="settled"
       >

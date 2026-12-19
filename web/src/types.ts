@@ -104,9 +104,16 @@ export interface ApprovalRequestPayload {
   outcome?: ApprovalOutcome | string;
   reason?: string;
   error?: string;
+  after_message_count?: number;
 }
 
 export type ApprovalCard = ApprovalRequestPayload;
+
+export interface RunTimelineAnchor {
+  runId: string;
+  afterMessageCount: number;
+  linkedAtMs: number;
+}
 
 export interface SubagentInfo {
   id: string;
