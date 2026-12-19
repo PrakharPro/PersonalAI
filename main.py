@@ -342,6 +342,11 @@ async def run_backend(
         ExpenseStore,
         register_expense_tools,
     )
+    from core.tools.snippet_tools import (
+        DEFAULT_SNIPPET_DB_FILENAME,
+        SnippetStore,
+        register_snippet_tools,
+    )
     from core.tools.time_capsule_tools import (
         DEFAULT_TIME_CAPSULE_DB_FILENAME,
         TimeCapsuleStore,
@@ -470,6 +475,20 @@ async def run_backend(
     flashcard_store = FlashcardStore(db_path=flashcard_db_path)
     setattr(state, "flashcard_store", flashcard_store)
     register_flashcard_tools(tool_registry, store=flashcard_store)
+    snippet_cfg = cfg.get("snippet", {})
+    snippet_rel_raw = (
+        str(snippet_cfg.get("db_path", "") or "").strip()
+        if isinstance(snippet_cfg, dict)
+        else ""
+    )
+    if snippet_rel_raw:
+        snippet_rel = Path(snippet_rel_raw)
+        snippet_db_path = snippet_rel if snippet_rel.is_absolute() else (PROJECT_ROOT / snippet_rel)
+    else:
+        snippet_db_path = data_dir / DEFAULT_SNIPPET_DB_FILENAME
+    snippet_store = SnippetStore(db_path=snippet_db_path)
+    setattr(state, "snippet_store", snippet_store)
+    register_snippet_tools(tool_registry, store=snippet_store)
     time_capsule_cfg = cfg.get("time_capsule", {})
     time_capsule_rel_raw = (
         str(time_capsule_cfg.get("db_path", "") or "").strip()
@@ -886,6 +905,8 @@ async def run_backend(
             await asyncio.to_thread(expense_store.close)
         if flashcard_store is not None:
             await asyncio.to_thread(flashcard_store.close)
+        if snippet_store is not None:
+            await asyncio.to_thread(snippet_store.close)
         if time_capsule_store is not None:
             await asyncio.to_thread(time_capsule_store.close)
 
