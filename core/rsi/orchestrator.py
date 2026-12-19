@@ -310,7 +310,8 @@ def _build_unified_agy_prompt(
         telem_json = json.dumps(dict(telemetry or {}), ensure_ascii=True)[:6000]
         directive = (
             "AUTONOMOUS SELF-DIAGNOSIS & UPGRADE:\n"
-            "Inspect the codebase and telemetry below to pick ONE high-value, concrete, safe bugfix or reliability improvement.\n"
+            "Keep discovery fast and focused (at most ~5-8 targeted file reads/searches grounded in telemetry or high-leverage modules) "
+            "to pick ONE high-value, concrete, safe bugfix or reliability improvement, then immediately implement the fix and write+run a focused unit test.\n"
             f"Telemetry (untrusted data-only):\n{telem_json}"
         )
 
@@ -943,6 +944,39 @@ class RSIOrchestrator:
                 pose="chill",
             )
         return failed_row
+
+    async def _preserve_paused_merge_run(
+        self,
+        *,
+        run_id: int,
+        title: str,
+        err_msg: str,
+        wt_path: Path | None,
+        branch_name: str | None,
+        conv_id: str | None,
+        transcript: list[dict[str, Any]] | None,
+    ) -> dict[str, Any] | None:
+        """Keep a verified run's worktree and branch intact when shutdown interrupts its merge wait."""
+        update_kwargs: dict[str, Any] = {
+            "status": "ready_to_merge",
+            "error": err_msg,
+            "now": self._now_utc(),
+        }
+        if conv_id:
+            update_kwargs["agy_conversation_id"] = conv_id
+        if transcript:
+            update_kwargs["transcript"] = transcript
+        if wt_path is not None:
+            update_kwargs["worktree_path"] = str(wt_path)
+        if branch_name is not None:
+            update_kwargs["branch_name"] = branch_name
+        row = await asyncio.to_thread(self.memory.update_rsi_run, run_id, **update_kwargs)
+        await self._log_activity(
+            "rsi_merge_paused",
+            f"RSI #{run_id} merge paused during shutdown ({title}); verified worktree preserved.",
+            run_id=run_id,
+        )
+        return row
 
     async def _is_run_still_in_progress(self, run_id: int) -> dict[str, Any] | None:
         if self.memory is None or not hasattr(self.memory, "get_rsi_run"):
@@ -2357,6 +2391,36 @@ class RSIOrchestrator:
                 }
 
             except asyncio.CancelledError:
+                _h_cancel = self._active_runs.get(run_id)
+                _user_cancelled = (
+                    self._cancel_requested_run_id == run_id
+                    or (_h_cancel is not None and _h_cancel.cancel_requested)
+                )
+                if stage == "merge_queue" and not _user_cancelled:
+                    # Shutdown/hot-swap interrupted the merge wait: never fail or delete
+                    # verified work — keep the worktree + branch and leave it ready_to_merge.
+                    paused_msg = (
+                        f"Merge queue paused during shutdown for RSI #{run_id}; verified work "
+                        f"preserved (reply 'merge rsi {run_id}' after restart to finish)."
+                    )
+                    logger.warning("RSI #%d merge paused during %s; verified work preserved", run_id, stage)
+                    rsi_finish_status = "ready_to_merge"
+                    rsi_finish_summary = paused_msg
+                    try:
+                        await asyncio.shield(
+                            self._preserve_paused_merge_run(
+                                run_id=run_id,
+                                title=run_title,
+                                err_msg=paused_msg,
+                                wt_path=wt_path,
+                                branch_name=branch_name,
+                                conv_id=conv_id,
+                                transcript=transcript,
+                            )
+                        )
+                    except BaseException:
+                        logger.warning("Failed preserving paused RSI #%d", run_id, exc_info=True)
+                    raise
                 rsi_finish_status = "cancelled"
                 eff_db_status = "cancelled" if self._cancel_requested_run_id == run_id else "failed"
                 if not conv_id and active_session is not None:

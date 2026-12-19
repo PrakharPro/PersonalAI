@@ -98,6 +98,11 @@ class LocalMergeQueue:
         self._batch_rollback_sha: str | None = None
         self._pending_restart: bool = False
         self._unsub_deferred: list[Callable[[], None]] = []
+        self._stopping: bool = False
+
+    PAUSED_SHUTDOWN_MESSAGE = (
+        "Merge queue paused during shutdown; verified work preserved and left ready to merge."
+    )
 
     def bind_dependencies(
         self,
@@ -167,6 +172,7 @@ class LocalMergeQueue:
 
     def _ensure_consumer(self) -> None:
         if self._consumer_task is None or self._consumer_task.done():
+            self._stopping = False
             self._consumer_task = asyncio.create_task(self._consumer_loop(), name="rsi:merge_queue")
 
     async def enqueue(
@@ -207,17 +213,67 @@ class LocalMergeQueue:
         await self._queue.put(entry)
         return await fut
 
+    async def _pause_entry(self, entry: _MergeQueueEntry, *, abort_merge: bool = False) -> None:
+        """Preserve a verified entry when the queue stops; never fail or delete its work."""
+        if entry.run_id in self._merged_in_batch:
+            # The merge already landed before the stop arrived; report real success.
+            if not entry.future.done():
+                entry.future.set_result(
+                    {"ok": True, "run_id": entry.run_id, "status": "merged", "merged": True, "paused": True}
+                )
+            return
+        if abort_merge:
+            try:
+                await asyncio.to_thread(_git_sync, entry.wt_path, ["merge", "--abort"], timeout_s=15.0)
+            except Exception:
+                logger.debug("Failed aborting in-progress merge for RSI #%d", entry.run_id, exc_info=True)
+        try:
+            await asyncio.to_thread(
+                self.memory.update_rsi_run,
+                entry.run_id,
+                status="ready_to_merge",
+                error=self.PAUSED_SHUTDOWN_MESSAGE,
+            )
+        except Exception:
+            logger.debug("Failed marking RSI #%d ready_to_merge on pause", entry.run_id, exc_info=True)
+        self._emit_run_progress(entry, "ready_to_merge", "paused", self.PAUSED_SHUTDOWN_MESSAGE)
+        if not entry.future.done():
+            entry.future.set_result(
+                {
+                    "ok": True,
+                    "run_id": entry.run_id,
+                    "status": "ready_to_merge",
+                    "merged": False,
+                    "paused": True,
+                    "error": self.PAUSED_SHUTDOWN_MESSAGE,
+                }
+            )
+
     async def stop(self) -> None:
+        """Stop the consumer while preserving every verified entry (paused, not failed)."""
+        self._stopping = True
         for unsub in self._unsub_deferred:
             try:
                 unsub()
             except Exception:
                 pass
         self._unsub_deferred.clear()
+        pending_entries: list[_MergeQueueEntry] = []
+        while True:
+            try:
+                pending_entries.append(self._queue.get_nowait())
+            except asyncio.QueueEmpty:
+                break
         if self._consumer_task is not None and not self._consumer_task.done():
             self._consumer_task.cancel()
             await asyncio.gather(self._consumer_task, return_exceptions=True)
         self._consumer_task = None
+        self._merging_run_id = None
+        for entry in pending_entries:
+            if entry.run_id in self._queued_ids:
+                self._queued_ids.remove(entry.run_id)
+            await self._pause_entry(entry)
+        self._emit_queue_event()
 
     async def _consumer_loop(self) -> None:
         try:
@@ -233,17 +289,37 @@ class LocalMergeQueue:
                         if not entry.future.done():
                             entry.future.set_result(result)
                 except asyncio.CancelledError:
-                    if not entry.future.done():
-                        entry.future.cancel()
+                    # Shutdown / hot-swap stopped the queue mid-entry: preserve verified work.
+                    try:
+                        await asyncio.shield(self._pause_entry(entry, abort_merge=True))
+                    except BaseException:
+                        if not entry.future.done():
+                            entry.future.set_result(
+                                {
+                                    "ok": True,
+                                    "run_id": entry.run_id,
+                                    "status": "ready_to_merge",
+                                    "merged": False,
+                                    "paused": True,
+                                    "error": self.PAUSED_SHUTDOWN_MESSAGE,
+                                }
+                            )
                     raise
                 except Exception as exc:
                     if not entry.future.done():
                         entry.future.set_result({"ok": False, "run_id": entry.run_id, "merged": False, "error": str(exc)})
                 finally:
-                    self._merging_run_id = None
+                    if self._merging_run_id == entry.run_id:
+                        self._merging_run_id = None
                     self._emit_queue_event()
                     self._queue.task_done()
-                    await self.maybe_trigger_batched_restart()
+                    if not self._stopping:
+                        try:
+                            await self.maybe_trigger_batched_restart()
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            logger.debug("Batched restart check failed", exc_info=True)
         except asyncio.CancelledError:
             raise
 
