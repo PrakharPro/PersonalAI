@@ -32,6 +32,10 @@ async def _run_argv(argv: list[str], *, timeout_s: float = 90.0) -> tuple[int, s
             proc.kill()
         except ProcessLookupError:
             pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+        except (ProcessLookupError, TimeoutError):
+            pass
         return -1, "", f"Command timed out after {timeout_s}s"
     return (
         int(proc.returncode if proc.returncode is not None else -1),
@@ -136,13 +140,31 @@ def _list_listening_ports(port_filter: int | None = None) -> list[dict[str, Any]
     return rows
 
 
+def _validate_optional_port(raw_port: Any) -> tuple[int | None, str | None]:
+    if raw_port is None:
+        return None, None
+    if isinstance(raw_port, bool) or not isinstance(raw_port, int):
+        return None, "port must be an integer between 1 and 65535."
+    if not (1 <= raw_port <= 65535):
+        return None, f"port must be between 1 and 65535 (got {raw_port})."
+    return raw_port, None
+
+
+def _validate_pid(raw_pid: Any) -> int | None:
+    if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) or raw_pid <= 0:
+        return None
+    return raw_pid
+
+
 async def _handle_port_process_doctor(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
     action = str(args.get("action") or "list_ports").strip().lower()
     raw_port = args.get("port")
     raw_pid = args.get("pid")
 
     if action == "list_ports":
-        p_filter = int(raw_port) if isinstance(raw_port, int) else None
+        p_filter, port_err = _validate_optional_port(raw_port)
+        if port_err is not None:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": port_err}), summary="invalid port")
         rows = await asyncio.to_thread(_list_listening_ports, p_filter)
         return ToolResult(
             ok=True,
@@ -151,17 +173,18 @@ async def _handle_port_process_doctor(args: dict[str, Any], _ctx: ToolContext) -
         )
 
     if action == "kill_pid":
-        if not isinstance(raw_pid, int) or raw_pid <= 0:
+        pid = _validate_pid(raw_pid)
+        if pid is None:
             return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Valid positive pid is required."}), summary="invalid pid")
-        if raw_pid in _PROTECTED_PIDS or raw_pid == os.getpid():
-            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Refusing to kill protected PID {raw_pid}."}), summary="protected pid")
+        if pid in _PROTECTED_PIDS or pid == os.getpid():
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Refusing to kill protected PID {pid}."}), summary="protected pid")
         try:
-            proc = psutil.Process(raw_pid)
+            proc = psutil.Process(pid)
             name = proc.name().lower()
             if name in _PROTECTED_PROCESS_NAMES:
                 return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Refusing to kill critical OS process {name}."}), summary="protected process")
             proc.terminate()
-            return ToolResult(ok=True, output=json.dumps({"ok": True, "pid": raw_pid, "process": name, "action": "terminated"}), summary=f"terminated {name} ({raw_pid})")
+            return ToolResult(ok=True, output=json.dumps({"ok": True, "pid": pid, "process": name, "action": "terminated"}), summary=f"terminated {name} ({pid})")
         except Exception as exc:
             return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary=f"kill failed: {exc}")
 
