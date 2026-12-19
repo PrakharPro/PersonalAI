@@ -722,6 +722,21 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                     pass
                 cur_file_handle = None
 
+        def _cleanup_cur_file() -> None:
+            nonlocal cur_is_file, cur_filename, cur_file_ext, cur_file_mime, cur_file_bytes, cur_staging_path
+            _close_cur_file()
+            if cur_staging_path is not None:
+                try:
+                    cur_staging_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                cur_staging_path = None
+            cur_is_file = False
+            cur_filename = ""
+            cur_file_ext = ""
+            cur_file_mime = ""
+            cur_file_bytes = 0
+
         def _on_part_begin() -> None:
             part_headers.clear()
             header_name.clear()
@@ -742,13 +757,13 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         def _on_headers_finished() -> None:
             nonlocal cur_field_name, cur_filename, cur_is_file, cur_file_handle
             nonlocal cur_file_bytes, cur_file_ext, cur_file_mime, cur_staging_path, file_count
+            _cleanup_cur_file()
             cur_field_buf.clear()
             disp_raw = part_headers.get(b"content-disposition", b"")
             _, disp_params = parse_options_header(disp_raw)
             cur_field_name = disp_params.get(b"name", b"").decode("utf-8", errors="replace")
             raw_fname_b = disp_params.get(b"filename")
             if raw_fname_b is not None:
-                cur_is_file = True
                 file_count += 1
                 if file_count > _MAX_UPLOAD_FILES:
                     raise _UploadAbort(400, f"Maximum {_MAX_UPLOAD_FILES} files per upload")
@@ -760,17 +775,19 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 if "svg" in part_ct:
                     raise _UploadAbort(400, "SVG uploads are disallowed")
                 eff_mime = _RASTER_EXT_MIMES.get(ext) or part_ct or mimetypes.guess_type(orig_name)[0] or "application/octet-stream"
+                staging_path = staging_dir / f"{uuid.uuid4().hex[:8]}_{orig_name}"
+                cur_staging_path = staging_path
+                try:
+                    handle = open(staging_path, "wb")
+                except OSError as exc:
+                    _cleanup_cur_file()
+                    raise _UploadAbort(500, f"Failed to open upload staging file: {exc}") from exc
+                cur_file_handle = handle
+                cur_is_file = True
                 cur_filename = orig_name
                 cur_file_ext = ext
                 cur_file_mime = eff_mime
                 cur_file_bytes = 0
-                cur_staging_path = staging_dir / f"{uuid.uuid4().hex[:8]}_{orig_name}"
-                cur_file_handle = open(cur_staging_path, "wb")
-            else:
-                cur_is_file = False
-                cur_filename = ""
-                cur_staging_path = None
-                cur_file_handle = None
 
         def _on_part_data(data: bytes, start: int, end: int) -> None:
             nonlocal cur_file_bytes
@@ -780,9 +797,14 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             if cur_is_file:
                 cur_file_bytes += chunk_len
                 if cur_file_bytes > _MAX_UPLOAD_FILE_BYTES:
+                    _cleanup_cur_file()
                     raise _UploadAbort(413, "File exceeds 20 MB limit")
                 if cur_file_handle is not None:
-                    cur_file_handle.write(data[start:end])
+                    try:
+                        cur_file_handle.write(data[start:end])
+                    except OSError as exc:
+                        _cleanup_cur_file()
+                        raise _UploadAbort(500, f"Failed to write upload staging file: {exc}") from exc
             else:
                 if len(cur_field_buf) + chunk_len <= 4096:
                     cur_field_buf.extend(data[start:end])
@@ -833,11 +855,11 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 parser.write(chunk)
             parser.finalize()
         except _UploadAbort as abort_exc:
-            _close_cur_file()
+            _cleanup_cur_file()
             shutil.rmtree(staging_dir, ignore_errors=True)
             return JSONResponse({"ok": False, "error": abort_exc.message}, status_code=abort_exc.status_code)
         except Exception as exc:
-            _close_cur_file()
+            _cleanup_cur_file()
             shutil.rmtree(staging_dir, ignore_errors=True)
             msg = str(exc)
             if "size" in msg.lower() or "max_size" in msg.lower():
@@ -882,7 +904,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 )
             return JSONResponse({"ok": True, "thread_id": tid, "attachments": attachments_out})
         finally:
-            _close_cur_file()
+            _cleanup_cur_file()
             shutil.rmtree(staging_dir, ignore_errors=True)
 
     async def api_get_upload(request: Request) -> Response:
