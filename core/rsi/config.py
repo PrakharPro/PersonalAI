@@ -10,7 +10,7 @@ import re
 import subprocess
 from typing import Any
 
-from core.tools.workspace import build_sanitized_subprocess_env
+from core.tools.workspace import build_sanitized_subprocess_env, hidden_window_creationflags
 
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+", flags=re.IGNORECASE)
@@ -148,6 +148,7 @@ def assert_git_repo_root(expected_root: Path) -> Path:
         text=True,
         timeout=10.0,
         check=False,
+        **hidden_window_creationflags(),
     )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()

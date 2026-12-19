@@ -13,7 +13,7 @@ from typing import Any
 
 from core.bus import Event, EventBus, Priority
 from core.rsi.config import assert_git_repo_root, sanitize_rsi_text
-from core.tools.workspace import WorkspaceSecurityError, is_sensitive_path
+from core.tools.workspace import WorkspaceSecurityError, hidden_window_creationflags, is_sensitive_path
 
 logger = logging.getLogger(__name__)
 
@@ -279,6 +279,7 @@ def _git_sync(repo_root: Path, args: list[str], *, timeout_s: float = 30.0) -> s
         text=True,
         timeout=timeout_s,
         check=False,
+        **hidden_window_creationflags(),
     )
 
 

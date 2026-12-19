@@ -27,7 +27,7 @@ from core.tools.fs_tools import (
     _handle_fs_write,
 )
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
-from core.tools.workspace import WorkspaceManager
+from core.tools.workspace import WorkspaceManager, hidden_window_creationflags
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +173,7 @@ class NativeWorktreeBuilder:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
+                **hidden_window_creationflags(),
             )
             try:
                 out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=120.0)

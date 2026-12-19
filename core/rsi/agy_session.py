@@ -14,7 +14,7 @@ import time
 from typing import Any
 
 from core.rsi.config import sanitize_rsi_text
-from core.tools.workspace import build_sanitized_subprocess_env
+from core.tools.workspace import build_sanitized_subprocess_env, hidden_window_creationflags
 
 logger = logging.getLogger(__name__)
 
@@ -205,6 +205,7 @@ async def check_agy_login_status(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             limit=AGY_STREAM_BUFFER_LIMIT,
+            **hidden_window_creationflags(),
         )
     except OSError as exc:
         return False, f"Failed launching agy CLI: {exc}"
@@ -418,6 +419,7 @@ class AgyStreamSession:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 limit=AGY_STREAM_BUFFER_LIMIT,
+                **hidden_window_creationflags(),
             )
         except OSError as exc:
             raise AgyError(f"Failed launching agy subprocess: {exc}") from exc

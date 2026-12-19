@@ -18,6 +18,7 @@ from core.tools.workspace import (
     WorkspaceAmbiguityError,
     WorkspaceSecurityError,
     build_sanitized_subprocess_env,
+    hidden_window_creationflags,
     is_sensitive_path,
 )
 
@@ -116,6 +117,7 @@ async def _run_rg_search(
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        **hidden_window_creationflags(),
     )
     try:
         out_b, _err_b = await asyncio.wait_for(proc.communicate(), timeout=20.0)
@@ -530,6 +532,7 @@ async def _handle_code_diagnostics(args: dict[str, Any], ctx: ToolContext) -> To
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **hidden_window_creationflags(),
         )
         try:
             out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=min(30.0, timeout_s))
@@ -565,6 +568,7 @@ async def _handle_code_diagnostics(args: dict[str, Any], ctx: ToolContext) -> To
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
+            **hidden_window_creationflags(),
         )
         try:
             out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)

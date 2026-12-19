@@ -31,6 +31,7 @@ from core.rsi.deployer import ensure_git_on_target_branch_sync, remove_worktree_
 from core.rsi.native_builder import NativeWorktreeBuilder
 from core.rsi.scout import RSIScout
 from core.rsi.verifier import RSIVerifier, VerificationReport
+from core.tools.workspace import hidden_window_creationflags
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +143,7 @@ def _git_sync(cwd: Path, args: list[str], *, timeout_s: float = 30.0) -> subproc
         text=True,
         timeout=timeout_s,
         check=False,
+        **hidden_window_creationflags(),
     )
 
 

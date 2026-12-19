@@ -14,7 +14,7 @@ import sys
 from typing import Any
 
 from core.rsi.config import is_forbidden_secret_path, is_protected_safety_path, sanitize_rsi_text
-from core.tools.workspace import build_sanitized_subprocess_env
+from core.tools.workspace import build_sanitized_subprocess_env, hidden_window_creationflags
 
 logger = logging.getLogger(__name__)
 
@@ -177,6 +177,7 @@ def _run_git_sync(worktree_path: Path, args: list[str], *, timeout_s: float = 20
         text=True,
         timeout=timeout_s,
         check=False,
+        **hidden_window_creationflags(),
     )
 
 
@@ -473,6 +474,7 @@ class RSIVerifier:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             limit=2 * 1024 * 1024,
+            **hidden_window_creationflags(),
         )
         try:
             out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=self.check_timeout_s)
