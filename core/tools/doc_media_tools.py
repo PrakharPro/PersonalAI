@@ -56,13 +56,18 @@ def _doc_read_sync(path: Path, max_chars: int = 24_000) -> dict[str, Any]:
         return {"ok": False, "error": f"File not found: {path}"}
     ext = path.suffix.lower()
     if ext == ".pdf":
-        import fitz  # pymupdf
+        try:
+            import fitz  # pymupdf
 
-        doc = fitz.open(str(path))
-        pages = [page.get_text("text") for page in doc]
-        text = "\n\n--- Page Break ---\n\n".join(pages)
-        page_count = len(doc)
-        doc.close()
+            doc = fitz.open(str(path))
+            try:
+                pages = [page.get_text("text") for page in doc]
+                text = "\n\n--- Page Break ---\n\n".join(pages)
+                page_count = len(doc)
+            finally:
+                doc.close()
+        except Exception as exc:
+            return {"ok": False, "error": f"Failed to read PDF {path}: {exc}"}
         return {"ok": True, "kind": "pdf", "pages": page_count, "text": text[:max_chars]}
     if ext == ".docx":
         import docx
@@ -102,13 +107,18 @@ def _doc_create_sync(path: Path, kind: str, content: str, rows: list[list[Any]] 
     path.parent.mkdir(parents=True, exist_ok=True)
     eff_kind = (kind or path.suffix.lstrip(".")).strip().lower()
     if eff_kind == "pdf":
-        import fitz
+        try:
+            import fitz
 
-        doc = fitz.open()
-        page = doc.new_page()
-        page.insert_text((50, 60), content, fontsize=11)
-        doc.save(str(path))
-        doc.close()
+            doc = fitz.open()
+            try:
+                page = doc.new_page()
+                page.insert_text((50, 60), content, fontsize=11)
+                doc.save(str(path))
+            finally:
+                doc.close()
+        except Exception as exc:
+            return {"ok": False, "error": f"Failed to create PDF {path}: {exc}"}
         return {"ok": True, "kind": "pdf", "path": str(path)}
     if eff_kind == "docx":
         import docx
