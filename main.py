@@ -332,6 +332,11 @@ async def run_backend(
         KeepsakeStore,
         register_keepsake_tools,
     )
+    from core.tools.time_capsule_tools import (
+        DEFAULT_TIME_CAPSULE_DB_FILENAME,
+        TimeCapsuleStore,
+        register_time_capsule_tools,
+    )
     from core.tools.os_tools import register_os_tools
     from core.tools.rsi_tools import register_rsi_tools
     from core.tools.self_guard import register_self_guard_tools
@@ -425,6 +430,22 @@ async def run_backend(
     keepsake_store = KeepsakeStore(db_path=keepsake_db_path)
     setattr(state, "keepsake_store", keepsake_store)
     register_keepsake_tools(tool_registry, store=keepsake_store)
+    time_capsule_cfg = cfg.get("time_capsule", {})
+    time_capsule_rel_raw = (
+        str(time_capsule_cfg.get("db_path", "") or "").strip()
+        if isinstance(time_capsule_cfg, dict)
+        else ""
+    )
+    if time_capsule_rel_raw:
+        time_capsule_rel = Path(time_capsule_rel_raw)
+        time_capsule_db_path = (
+            time_capsule_rel if time_capsule_rel.is_absolute() else (PROJECT_ROOT / time_capsule_rel)
+        )
+    else:
+        time_capsule_db_path = data_dir / DEFAULT_TIME_CAPSULE_DB_FILENAME
+    time_capsule_store = TimeCapsuleStore(db_path=time_capsule_db_path)
+    setattr(state, "time_capsule_store", time_capsule_store)
+    register_time_capsule_tools(tool_registry, store=time_capsule_store)
     projects_config = ProjectsConfig.from_global_config(
         cfg,
         rsi_cfg=rsi_config,
@@ -821,6 +842,8 @@ async def run_backend(
             await asyncio.to_thread(memory_store.close)
         if keepsake_store is not None:
             await asyncio.to_thread(keepsake_store.close)
+        if time_capsule_store is not None:
+            await asyncio.to_thread(time_capsule_store.close)
 
         if overlay_proc is not None and overlay_proc.poll() is None:
             try:
