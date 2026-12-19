@@ -1,10 +1,26 @@
 from __future__ import annotations
 
-import json
 import os
+import sys
+
+if __name__ == "__main__" and not os.environ.get("FAKE_AGY_LOG_PATH", "").strip():
+    _argv = sys.argv[1:]
+    if "--version" in _argv:
+        sys.stdout.write(f"{os.environ.get('FAKE_AGY_VERSION', '1.5.30').strip()}\n")
+        sys.stdout.flush()
+        raise SystemExit(0)
+    if len(_argv) >= 2 and _argv[0] == "login" and _argv[1] == "--status":
+        if os.environ.get("FAKE_AGY_AUTH_OK", "1").strip() != "0":
+            sys.stdout.write("Logged in as fake-user@example.com\n")
+            sys.stdout.flush()
+            raise SystemExit(0)
+        sys.stderr.write("Not logged in\n")
+        sys.stderr.flush()
+        raise SystemExit(1)
+
+import json
 from pathlib import Path
 import subprocess
-import sys
 import time
 
 
