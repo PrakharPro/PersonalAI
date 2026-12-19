@@ -263,8 +263,15 @@ def test_pc_awareness_tool_registration_and_worker_eligibility() -> None:
         assert spec.mutating is False
         assert spec.worker_allowed is True
         assert reg.is_worker_eligible(spec) is True
-        assert name in worker_names
-        assert name in chat_names
+        # pc_list_dir / pc_find_files / pc_read_text_slice are hidden legacy jailed
+        # tools: omitted from OpenAI schemas (v4 policy) but still registered and
+        # worker-eligible for direct execution.
+        if name == "pc_usage_summary":
+            assert name in worker_names
+            assert name in chat_names
+        else:
+            assert name not in worker_names
+            assert name not in chat_names
 
 
 async def test_pc_usage_summary_tool_and_empty_pc_roots_default_block(tmp_path: Path) -> None:

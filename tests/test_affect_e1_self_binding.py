@@ -114,6 +114,8 @@ async def test_main_run_backend_rehydrates_and_flushes_affect_state(
                 "[ws]",
                 'host = "127.0.0.1"',
                 "port = 0",
+                "[workbench]",
+                "enabled = false",
                 "[senses.win32_window]",
                 "enabled = false",
                 "[senses.idle_sense]",

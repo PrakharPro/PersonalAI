@@ -106,7 +106,7 @@ def test_chat_turns_table_pruning_and_chronological_query(tmp_path: Path) -> Non
     )
     store.initialize()
     try:
-        assert store.get_meta("schema_version") == "5"
+        assert store.get_meta("schema_version") == "6"
 
         # Add 6 turns with max_rows=4 -> keeps newest 4 in chronological order
         for idx in range(6):

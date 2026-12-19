@@ -1251,7 +1251,7 @@ def test_memory_projects_tables_on_fresh_and_v2_migrated_db(tmp_path: Path) -> N
     fresh_mem = MemoryStore(db_path=tmp_path / "fresh.db", embedder=HashingEmbedder(dim=256))
     fresh_mem.initialize()
     try:
-        assert fresh_mem.get_meta("schema_version") == "5"
+        assert fresh_mem.get_meta("schema_version") == "6"
         tables = {
             r["name"]
             for r in fresh_mem._require_conn().execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -1295,7 +1295,7 @@ def test_memory_projects_tables_on_fresh_and_v2_migrated_db(tmp_path: Path) -> N
     mig_mem = MemoryStore(db_path=mig_path, embedder=embedder)
     mig_mem.initialize()
     try:
-        assert mig_mem.get_meta("schema_version") == "5"
+        assert mig_mem.get_meta("schema_version") == "6"
         tables = {
             r["name"]
             for r in mig_mem._require_conn().execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()

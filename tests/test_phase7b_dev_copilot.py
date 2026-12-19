@@ -381,7 +381,7 @@ async def test_thinking_effort_bump_on_stuck_and_dev_tools(
 ) -> None:
     monkeypatch.setenv("TEST_DF_7B_KEY", "sk-7b-test")
     assert "dev_git_status_diff" in STATIC_SYSTEM_PROMPT
-    assert "prefer zero-vision dev_* inspection tools" in STATIC_SYSTEM_PROMPT
+    assert "dev_run_check" in STATIC_SYSTEM_PROMPT
 
     cfg = tomllib.loads((PROJECT_ROOT / "plugins.toml").read_text(encoding="utf-8"))
     assert cfg["agent"]["workspaces"]["default_workspace"] == "desktop_friend"

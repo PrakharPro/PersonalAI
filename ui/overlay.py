@@ -3002,9 +3002,10 @@ class AvatarOverlay(QWidget):
 
     def open_chat_window(self) -> None:
         if self._chat_proc is not None and self._chat_proc.poll() is None:
-            if not _focus_window_by_title(WORKBENCH_WINDOW_TITLE, target_pid=self._chat_proc.pid):
+            child_pid = getattr(self._chat_proc, "pid", None)
+            if not _focus_window_by_title(WORKBENCH_WINDOW_TITLE, target_pid=child_pid):
                 if not _focus_window_by_title(WORKBENCH_WINDOW_TITLE):
-                    if not _focus_window_by_title(CHAT_WINDOW_TITLE, target_pid=self._chat_proc.pid):
+                    if not _focus_window_by_title(CHAT_WINDOW_TITLE, target_pid=child_pid):
                         _focus_window_by_title(CHAT_WINDOW_TITLE)
             return
         wb_host = PROJECT_ROOT / "ui" / "workbench_host.py"

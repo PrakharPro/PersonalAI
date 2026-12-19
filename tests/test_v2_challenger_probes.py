@@ -140,7 +140,7 @@ def test_challenger_v2_to_v3_idempotent_migration_and_triggers(tmp_path: Path) -
     store.initialize()
     try:
         with sqlite3.connect(v2_db) as c:
-            assert c.execute("SELECT value FROM memory_meta WHERE key='schema_version'").fetchone()[0] == "5"
+            assert c.execute("SELECT value FROM memory_meta WHERE key='schema_version'").fetchone()[0] == "6"
             assert c.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 16
             assert c.execute("SELECT COUNT(*) FROM chat_turns").fetchone()[0] == 62
             assert c.execute("SELECT COUNT(*) FROM chat_messages").fetchone()[0] == 96

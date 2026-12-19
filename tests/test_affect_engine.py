@@ -603,7 +603,7 @@ def test_sqlite_v3_to_v4_idempotent_migration_open_loops_and_triggers(tmp_path: 
     store.initialize()
     store.initialize()
     try:
-        assert store.get_meta("schema_version") == "5"
+        assert store.get_meta("schema_version") == "6"
         assert "curiosity" in VALID_OPEN_LOOP_SOURCE_TYPES
         assert "affective_residue" in VALID_OPEN_LOOP_SOURCE_TYPES
         assert "curiosity" in OPEN_LOOP_SOURCE_TYPES

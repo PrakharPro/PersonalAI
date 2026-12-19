@@ -108,7 +108,7 @@ async def test_background_worker_lifecycle_recovery_and_isolation(
     mem = MemoryStore(db_path=db_path, embedder=HashingEmbedder(dim=256))
     mem.initialize()
     mem.initialize()  # idempotent migration
-    assert mem.get_meta("schema_version") == "5"
+    assert mem.get_meta("schema_version") == "6"
 
     # Peak UTC Monday 02:00
     clock_now = [datetime(2026, 12, 14, 2, 0, tzinfo=timezone.utc)]

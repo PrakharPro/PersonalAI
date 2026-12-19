@@ -176,7 +176,7 @@ def test_memory_store_chat_messages_persistence_and_pruning(tmp_path: Path) -> N
     )
     store.initialize()
     try:
-        assert store.get_meta("schema_version") == "5"
+        assert store.get_meta("schema_version") == "6"
         assert store.chat_history_max_rows == 5
 
         for i in range(7):
@@ -603,8 +603,8 @@ def test_speech_bubble_copy_hover_noactivate_and_overlay_chat_launch(
         overlay.open_chat_window()
         overlay.open_chat_window()  # single-instance guard
         assert len(spawned_cmds) == 1
-        assert Path(spawned_cmds[0][1]).resolve() == (PROJECT_ROOT / "ui" / "chat_window.py").resolve()
-        assert spawned_cmds[0][2:] == ["--ws-url", "ws://127.0.0.1:8765", "--config", str(cfg_file.resolve())]
+        assert Path(spawned_cmds[0][1]).resolve() == (PROJECT_ROOT / "ui" / "workbench_host.py").resolve()
+        assert spawned_cmds[0][2:] == ["--url", "http://127.0.0.1:8768"]
         overlay._terminate_chat_window()
     finally:
         overlay._terminate_chat_window()

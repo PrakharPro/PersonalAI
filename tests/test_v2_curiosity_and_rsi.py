@@ -633,7 +633,9 @@ async def test_track_a_curiosity_wondering_offpeak_readonly_and_quotas(
             assert "memory_list" in tool_list
             assert "activity_log_read" in tool_list
             assert "dev_git_log" in tool_list
-            assert "dev_search_code" in tool_list
+            # dev_search_code is a hidden legacy jailed tool (v4 policy): omitted
+            # from OpenAI schemas, so the curiosity worker sees dev_git_log only.
+            assert "dev_search_code" not in tool_list
             assert "memory_add" not in tool_list
             assert "rsi_start_upgrade" not in tool_list
             assert "rsi_merge_run" not in tool_list

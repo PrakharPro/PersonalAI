@@ -158,7 +158,7 @@ async def test_config_migration_and_plugin_loader(tmp_path: Path) -> None:
     store = MemoryStore(db_path=old_db, embedder=embedder)
     store.initialize()
     try:
-        assert store.get_meta("schema_version") == "5"
+        assert store.get_meta("schema_version") == "6"
         rid1 = store.log_activity("contract_auto_set", "Auto-started VS Code", trigger_source="proactive_rule")
         rid2 = store.log_activity("contract_auto_dismissed", "Dismissed auto-focus", trigger_source="user_chat")
         assert rid1 > 0 and rid2 > rid1
