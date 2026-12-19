@@ -277,6 +277,8 @@ class RSIConfig:
     agy_binary: str = ""
     agy_model: str = ""
     agy_effort: str = ""
+    agy_orchestrator_planner: str = ""
+    agy_orchestrator_executor: str = ""
     agy_turn_timeout_s: float = 420.0
     cooldown_minutes: int = 180
     analyzer_reasoning_effort: str = "medium"
@@ -298,6 +300,14 @@ class RSIConfig:
     idle_autonomous_trigger_s: float = 600.0
     autonomous_batch_size: int = 3
     autonomous_cooldown_minutes: int = 60
+
+    def build_agy_settings_override(self) -> dict[str, Any] | None:
+        """Return inline `--settings` JSON object for AGY Orchestrator planner/executor overrides, or None."""
+        planner = str(self.agy_orchestrator_planner or "").strip()
+        executor = str(self.agy_orchestrator_executor or "").strip()
+        if not planner and not executor:
+            return None
+        return {"orchestrator": {"planner": planner, "executor": executor}}
 
     @classmethod
     def from_mapping(
@@ -387,6 +397,8 @@ class RSIConfig:
             agy_binary=str(raw.get("agy_binary", "") or "").strip(),
             agy_model=str(raw.get("agy_model", "") or "").strip(),
             agy_effort=agy_effort,
+            agy_orchestrator_planner=str(raw.get("agy_orchestrator_planner", "") or "").strip(),
+            agy_orchestrator_executor=str(raw.get("agy_orchestrator_executor", "") or "").strip(),
             agy_turn_timeout_s=max(5.0, float(raw.get("agy_turn_timeout_s", 420.0))),
             cooldown_minutes=cooldown_minutes,
             analyzer_reasoning_effort=effort,

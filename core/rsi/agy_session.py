@@ -158,6 +158,7 @@ def build_agy_stream_args(
     mode: str = "auto",
     json_schema: str | Mapping[str, Any] | Path | None = None,
     settings_path: Path | str | None = None,
+    settings_override: Mapping[str, Any] | None = None,
     add_dirs: Sequence[Path | str] = (),
     log_file: Path | str | None = None,
     sandbox: bool = False,
@@ -188,7 +189,9 @@ def build_agy_stream_args(
     if clean_effort:
         if clean_effort not in VALID_AGY_EFFORTS:
             raise ValueError(f"Invalid agy effort {effort!r}; expected one of {sorted(VALID_AGY_EFFORTS)}")
-        args.extend(["--effort", clean_effort])
+        # Standalone --effort does not apply to Orchestrator models (planner/executor effort is set via settings).
+        if not clean_model.lower().startswith(("gemini-pro-orchestrator", "orchestrator")):
+            args.extend(["--effort", clean_effort])
     clean_conv = str(conversation_id or "").strip()
     if clean_conv:
         args.extend(["--conversation", clean_conv])
@@ -208,6 +211,14 @@ def build_agy_stream_args(
             raise TypeError(f"json_schema must be a Mapping, Path, str, or None, got {type(json_schema).__name__}")
     if settings_path is not None:
         args.extend(["--settings", _validate_cli_abs_path(settings_path, label="settings_path")])
+    elif settings_override is not None:
+        if not isinstance(settings_override, Mapping):
+            raise TypeError(f"settings_override must be a Mapping or None, got {type(settings_override).__name__}")
+        if settings_override:
+            serialized = json.dumps(dict(settings_override), ensure_ascii=True, separators=(",", ":"))
+            if any(ch in serialized for ch in ("\x00", "\n", "\r")):
+                raise ValueError("settings_override contains forbidden control characters")
+            args.extend(["--settings", serialized])
     for idx, d in enumerate(add_dirs):
         args.extend(["--add-dir", _validate_cli_abs_path(d, label=f"add_dirs[{idx}]")])
     if log_file is not None:
@@ -412,6 +423,7 @@ class AgyStreamSession:
         mode: str = "auto",
         json_schema: str | Mapping[str, Any] | Path | None = None,
         settings_path: Path | str | None = None,
+        settings_override: Mapping[str, Any] | None = None,
         add_dirs: Sequence[Path | str] = (),
         log_file: Path | str | None = None,
         sandbox: bool = False,
@@ -436,6 +448,7 @@ class AgyStreamSession:
         self.mode = mode
         self.json_schema = json_schema
         self.settings_path = settings_path
+        self.settings_override: dict[str, Any] | None = dict(settings_override) if isinstance(settings_override, Mapping) and settings_override else None
         self.add_dirs: tuple[Path | str, ...] = tuple(add_dirs)
         self.log_file = log_file
         self.sandbox = bool(sandbox)
@@ -499,6 +512,7 @@ class AgyStreamSession:
             mode=self.mode,
             json_schema=self.json_schema,
             settings_path=self.settings_path,
+            settings_override=self.settings_override,
             add_dirs=self.add_dirs,
             log_file=self.log_file,
             sandbox=self.sandbox,

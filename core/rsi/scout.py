@@ -151,6 +151,7 @@ class RSIScout:
             conversation_id=None,
             turn_timeout_s=self.config.agy_turn_timeout_s,
             mode="plan",
+            settings_override=self.config.build_agy_settings_override(),
         )
 
     def _build_readonly_scout_registry(self) -> ToolRegistry:

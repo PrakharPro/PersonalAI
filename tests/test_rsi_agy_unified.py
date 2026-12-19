@@ -526,3 +526,32 @@ def test_build_isolated_plugins_config_disables_workbench_to_prevent_port_8768_c
     cfg = tomllib.loads(iso.read_text(encoding="utf-8"))
     assert cfg["workbench"]["enabled"] is False
     assert cfg["ws"]["port"] == 9991
+
+
+def test_plugins_toml_orchestrator_neon_xhigh_and_helium_high_stream_args() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    raw = tomllib.loads((repo_root / "plugins.toml").read_text(encoding="utf-8"))
+    rcfg = RSIConfig.from_mapping(raw["rsi"])
+    assert rcfg.agy_model == "gemini-pro-orchestrator-neon"
+    assert rcfg.agy_orchestrator_planner == "gemini-4-neon-xhigh"
+    assert rcfg.agy_orchestrator_executor == "gemini-helium-high"
+
+    override = rcfg.build_agy_settings_override()
+    assert override == {
+        "orchestrator": {
+            "planner": "gemini-4-neon-xhigh",
+            "executor": "gemini-helium-high",
+        }
+    }
+
+    args = build_agy_stream_args(
+        model=rcfg.agy_model,
+        effort="high",
+        mode="auto",
+        settings_override=override,
+    )
+    assert "--model" in args and "gemini-pro-orchestrator-neon" in args
+    assert "--effort" not in args  # Standalone --effort must be omitted for Orchestrator models
+    assert "--settings" in args
+    idx = args.index("--settings")
+    assert json.loads(args[idx + 1]) == override

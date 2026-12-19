@@ -577,6 +577,7 @@ class RSIOrchestrator:
             turn_timeout_s=self.config.agy_turn_timeout_s,
             mode=mode,
             json_schema=json_schema,
+            settings_override=self.config.build_agy_settings_override(),
         )
 
     def _worktrees_root(self) -> Path:

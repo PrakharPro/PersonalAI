@@ -72,7 +72,7 @@ Every RSI plan and diff must satisfy all 5 gates:
 
 ## 4. Parallel AGY-Unified Execution, Fast Local Merge Queue & Batched Hot-Swap
 
-- Up to `max_concurrent_runs` (default `5`) RSI worktrees execute concurrently under strict AGY-only mode (`enable_native_fallback = false`, cached `agy login --status` preflight, default model `gemini-4-carbon-high`).
+- Up to `max_concurrent_runs` (default `5`) RSI worktrees execute concurrently under strict AGY-only mode (`enable_native_fallback = false`, cached `agy login --status` preflight, default model `gemini-pro-orchestrator-neon` with `gemini-4-neon-xhigh` planner + `gemini-helium-high` executor).
 - **Single-Shot AGY Worktree Turn**: `agy` diagnoses, plans, implements, writes unit tests, and runs targeted `pytest` inside the secret-free worktree in one continuous session (zero `RSIAnalyzer` prose-regex middleman).
 - **Stage 1 (`verify_fast`)**: Runs per worktree in parallel (`<8s`: static Root-of-Trust safety diff + `py_compile` + impacted `pytest` targets + in-process prefix-cache check when `brain`/tools change + `npm run build` only if `web/` changed).
 - **Fast Landing (`LocalMergeQueue`)**: Serializes merges onto local `main` one at a time — `<2s` fast-path safety-diff + `--no-ff` merge when `main` hasn't moved, or rebase + 1 bounded AGY conflict-repair turn + targeted `verify_fast` (`~5–12s`) when `main` advanced.
