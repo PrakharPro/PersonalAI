@@ -1682,20 +1682,29 @@ def _extract_choice_finish_reason(data: Mapping[str, Any]) -> str:
     return reason or "unknown"
 
 
+def _safe_nonneg_int(val: Any) -> int:
+    if val is None or isinstance(val, bool):
+        return 0
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _extract_usage_tokens(data: Mapping[str, Any]) -> tuple[int, int, int]:
     if not isinstance(data, Mapping):
         return 0, 0, 0
     usage = data.get("usage")
     if not isinstance(usage, Mapping):
         return 0, 0, 0
-    prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
-    completion_tokens = int(usage.get("completion_tokens", 0) or 0)
+    prompt_tokens = _safe_nonneg_int(usage.get("prompt_tokens", 0))
+    completion_tokens = _safe_nonneg_int(usage.get("completion_tokens", 0))
     cache_hit = usage.get("prompt_cache_hit_tokens")
     if cache_hit is None:
         details = usage.get("prompt_tokens_details")
         if isinstance(details, Mapping):
             cache_hit = details.get("cached_tokens", 0)
-    cache_hit_tokens = int(cache_hit or 0)
+    cache_hit_tokens = _safe_nonneg_int(cache_hit)
     return prompt_tokens, completion_tokens, cache_hit_tokens
 
 
@@ -4017,6 +4026,8 @@ class HybridBrain:
             resp = await client.post(url, json=payload, timeout=timeout_s)
             resp.raise_for_status()
             data = resp.json()
+            if not isinstance(data, Mapping):
+                raise ValueError("Ollama returned non-object JSON payload")
             msg = data.get("message")
             content = str(msg.get("content", "")).strip() if isinstance(msg, Mapping) else ""
             if not content:
@@ -4094,7 +4105,7 @@ class HybridBrain:
             return "parse_error", f"{label} response JSON decode error: {exc.msg}"
         if isinstance(exc, ValueError):
             msg = self._sanitize_diagnostic_preview(str(exc), max_len=160)
-            if "empty content" in msg.lower():
+            if "empty content" in msg.lower() or "empty brain response" in msg.lower():
                 return (
                     "empty_content",
                     f"{label} HTTP 200 returned empty content (parse/model bug, not network): {msg}",
@@ -4190,8 +4201,19 @@ class HybridBrain:
                     if grounded
                     else f"{prov_label} is unreachable right now—can't run tools until it's back."
                 )
+        elif grounded and (
+            eff_kind in ("empty_content", "parse_error")
+            or isinstance(ollama_err, (ValueError, json.JSONDecodeError))
+        ):
+            fallback_bubble = "I'm right here—that reply came back garbled, try sending it again."
         elif grounded:
             fallback_bubble = "I'm right here—brain's offline for a second, take one small step."
+        elif eff_kind in ("empty_content", "parse_error") or isinstance(
+            ollama_err, (ValueError, json.JSONDecodeError)
+        ):
+            fallback_bubble = (
+                "Got a blank or garbled reply back from the model—give me a second and try that again."
+            )
         elif isinstance(ollama_err, FileNotFoundError):
             fallback_bubble = "Local Ollama isn't installed (ollama.exe not found)."
         elif isinstance(ollama_err, httpx.HTTPStatusError) and ollama_err.response.status_code == 404:
@@ -5006,9 +5028,9 @@ class HybridBrain:
                     elif budget_exhausted or tools_executed:
                         eff_content = _TOOL_BUDGET_EMPTY_FALLBACK
                     else:
-                        eff_content = "Done."
+                        eff_content = ""
                 else:
-                    eff_content = cleaned_content if (cleaned_content or self._last_finish_reason == "length") else "Done."
+                    eff_content = cleaned_content if (cleaned_content or self._last_finish_reason == "length") else ""
                 try:
                     parsed = self._parse_output_with_salvage(
                         eff_content,
@@ -5019,9 +5041,54 @@ class HybridBrain:
                         allow_lookup=allow_lookup and not tools_executed,
                         is_worker=is_worker,
                     )
-                except ValueError as pexc:
+                except (ValueError, TypeError, KeyError) as pexc:
                     if not is_worker:
-                        raise
+                        fail_key = "gemini_failures" if step_provider == "gemini" else "deepseek_failures"
+                        self.stats[fail_key] += 1
+                        logger.warning(
+                            "Cloud completion parse failed (%s) at step=%d: %s",
+                            step_provider,
+                            step,
+                            self._scrub_secret(str(pexc)),
+                        )
+                        is_empty_err = (
+                            not eff_content.strip()
+                            or "empty content" in str(pexc).lower()
+                            or "empty brain response" in str(pexc).lower()
+                        )
+                        parse_exc: Exception = (
+                            ValueError(f"{step_provider.capitalize()} returned empty content")
+                            if is_empty_err
+                            else (pexc if isinstance(pexc, ValueError) else ValueError(str(pexc)))
+                        )
+                        fb_resp = self._build_local_fallback_response(
+                            snark_locked=snark_locked,
+                            frustration_active=frustration_active,
+                            auto_grounded=auto_grounded,
+                            privacy_active=privacy_active,
+                            tools_or_vision_blocked=bool(
+                                tools_executed or step0_tool_intent or image_b64 is not None
+                            ),
+                            deepseek_err=parse_exc,
+                            session_tainted=session_tainted,
+                            finish_reason=self._last_finish_reason,
+                            raw_provider=step_provider,
+                            raw_model=step_model,
+                            prompt_tokens=total_p_tok,
+                            completion_tokens=total_c_tok,
+                            cache_hit_tokens=total_hit_tok,
+                        )
+                        return replace(
+                            fb_resp,
+                            used_vision=used_vision,
+                            raw_text=content,
+                            tool_calls_executed=calls_used,
+                            used_dev_tools=used_dev_tools,
+                            reasoning_effort_used=self._last_effort_used or current_effort,
+                            turn_tool_failures=tuple(turn_tool_failures),
+                            turn_read_tools=tuple(dict.fromkeys(turn_read_tools)),
+                            tool_traces=tuple(turn_tool_traces),
+                        )
                     return BrainResponse(
                         mood="grounded" if snark_locked else "copilot",
                         delay_seconds=0.2,
