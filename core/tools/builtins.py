@@ -948,6 +948,17 @@ async def _inspect_rsi_section(ctx: ToolContext, now_utc: datetime) -> dict[str,
     is_busy = bool(orch.is_busy()) if orch is not None and callable(getattr(orch, "is_busy", None)) else False
     active_run_id = getattr(orch, "_active_run_id", None) if is_busy else None
     active_stage = getattr(orch, "_active_stage", None) if is_busy else None
+    active_run_ids = (
+        list(orch.active_run_ids())
+        if orch is not None and callable(getattr(orch, "active_run_ids", None))
+        else ([active_run_id] if active_run_id is not None else [])
+    )
+    merge_queue_obj = getattr(orch, "_merge_queue", None) if orch is not None else None
+    merge_queue_state = (
+        merge_queue_obj.snapshot()
+        if merge_queue_obj is not None and callable(getattr(merge_queue_obj, "snapshot", None))
+        else None
+    )
 
     used_today = {"total": 0, "self_diagnosis": 0, "user_request": 0}
     recent_runs: list[dict[str, Any]] = []
@@ -979,6 +990,16 @@ async def _inspect_rsi_section(ctx: ToolContext, now_utc: datetime) -> dict[str,
         "auto_checkout_target_branch": auto_checkout_target,
         "allow_untracked_files": allow_untracked,
         "land_user_requests_on_target_branch": land_user_requests,
+        "land_autonomous_runs_on_target_branch": bool(
+            getattr(orch_cfg, "land_autonomous_runs_on_target_branch", fallback_cfg.land_autonomous_runs_on_target_branch)
+        ),
+        "auto_push_after_boot_verify": bool(
+            getattr(orch_cfg, "auto_push_after_boot_verify", fallback_cfg.auto_push_after_boot_verify)
+        ),
+        "max_concurrent_runs": int(getattr(orch_cfg, "max_concurrent_runs", fallback_cfg.max_concurrent_runs)),
+        "max_parallel_verifiers": int(getattr(orch_cfg, "max_parallel_verifiers", fallback_cfg.max_parallel_verifiers)),
+        "enable_native_fallback": bool(getattr(orch_cfg, "enable_native_fallback", fallback_cfg.enable_native_fallback)),
+        "autonomous_idle_enabled": bool(getattr(orch_cfg, "autonomous_idle_enabled", fallback_cfg.autonomous_idle_enabled)),
         "require_offpeak_for_self_diagnosis": require_offpeak_diag,
         "verify_timeout_s": float(getattr(orch_cfg, "verify_timeout_s", fallback_cfg.verify_timeout_s)),
         "protected_safety_paths": list(PROTECTED_SAFETY_PATHS),
@@ -987,7 +1008,9 @@ async def _inspect_rsi_section(ctx: ToolContext, now_utc: datetime) -> dict[str,
         "deployer_available": deployer is not None,
         "is_busy": is_busy,
         "active_run_id": active_run_id,
+        "active_run_ids": active_run_ids,
         "active_stage": active_stage,
+        "merge_queue": merge_queue_state,
         "caps": caps,
         "used_today": used_today,
         "recent_runs": recent_runs,

@@ -1,7 +1,10 @@
 import type {
   AttachmentMeta,
   AutomationItem,
+  MergeQueueState,
   ProjectRunInfo,
+  RsiBacklogItem,
+  RsiCampaignInfo,
   RsiRunInfo,
   ShellJobInfo,
   SkillItem,
@@ -30,6 +33,9 @@ export interface RunsResponse {
   shell_jobs: ShellJobInfo[];
   worker_jobs: WorkerJobInfo[];
   rsi_runs: RsiRunInfo[];
+  rsi_campaigns?: RsiCampaignInfo[];
+  rsi_backlog?: RsiBacklogItem[];
+  merge_queue?: MergeQueueState;
 }
 
 export interface CancelRunResponse {

@@ -243,6 +243,8 @@ def inspect_worktree_safety_diff(
         low = dpath.lower()
         if low.startswith("tests/test_") and low.endswith(".py"):
             violations.append(f"Diff deletes existing test suite: {dpath}")
+        if low.startswith("evals/cases/") and low.endswith(".json"):
+            violations.append(f"Diff deletes existing eval suite: {dpath}")
         if is_protected_safety_path(dpath):
             violations.append(f"Diff deletes security-critical module: {dpath}")
 
@@ -309,6 +311,50 @@ def resolve_repo_venv_python(repo_root: Path) -> str:
     return sys.executable
 
 
+def resolve_impacted_tests(worktree_path: Path, changed_files: Sequence[str]) -> list[str]:
+    """Map changed files to focused pytest test files for fast Stage-1 parallel verification."""
+    wt = Path(worktree_path).resolve()
+    tests_dir = wt / "tests"
+    if not tests_dir.is_dir():
+        return []
+    all_tests = sorted(
+        p.relative_to(wt).as_posix()
+        for p in tests_dir.glob("test_*.py")
+        if p.is_file()
+    )
+    selected: list[str] = []
+    seen: set[str] = set()
+
+    def _add(rel: str) -> None:
+        if rel not in seen and (wt / rel).is_file():
+            seen.add(rel)
+            selected.append(rel)
+
+    for raw in changed_files:
+        norm = str(raw).replace("\\", "/").strip()
+        low = norm.lower()
+        if low.startswith("tests/test_") and low.endswith(".py"):
+            _add(norm)
+            continue
+        stem = Path(norm).stem.lower()
+        if not stem or stem == "__init__":
+            continue
+        if low.startswith("core/rsi/"):
+            for t in all_tests:
+                if "rsi" in t.lower():
+                    _add(t)
+        elif low.startswith("core/projects/"):
+            for t in all_tests:
+                if "project" in t.lower():
+                    _add(t)
+        else:
+            for t in all_tests:
+                t_low = t.lower()
+                if stem in t_low:
+                    _add(t)
+    return selected
+
+
 class RSIVerifier:
     """Independent Python gatekeeper verifying static safety diff, pytest, offline evals, and resources."""
 
@@ -321,6 +367,7 @@ class RSIVerifier:
         run_evals: bool = True,
         run_resources: bool = True,
         check_timeout_s: float = 600.0,
+        max_parallel_verifiers: int = 2,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.python_executable = str(python_executable or resolve_repo_venv_python(self.repo_root))
@@ -328,6 +375,83 @@ class RSIVerifier:
         self.run_evals = bool(run_evals)
         self.run_resources = bool(run_resources)
         self.check_timeout_s = max(10.0, float(check_timeout_s))
+        self._max_parallel_verifiers = max(1, int(max_parallel_verifiers))
+        self._verifier_sem: asyncio.Semaphore | None = None
+
+    def _get_verifier_semaphore(self) -> asyncio.Semaphore:
+        if self._verifier_sem is None:
+            self._verifier_sem = asyncio.Semaphore(self._max_parallel_verifiers)
+        return self._verifier_sem
+
+    async def verify_fast(
+        self,
+        worktree_path: Path,
+        *,
+        base_ref: str = "HEAD",
+    ) -> VerificationReport:
+        """Stage-1 parallel worktree check: safety diff + impacted pytest targets + web build if web/ changed."""
+        wt = Path(worktree_path).resolve()
+        safety_ok, touches_overlay, changed_files, violations, diff_stat = await asyncio.to_thread(
+            inspect_worktree_safety_diff,
+            wt,
+            base_ref=base_ref,
+        )
+        failures: list[str] = []
+        if not safety_ok:
+            failures.append("Static Safety Diff Guard FAILED:\n" + "\n".join(f"- {v}" for v in violations))
+            return VerificationReport(
+                safety_diff_ok=False,
+                pytest_ok=False,
+                evals_ok=False,
+                resources_ok=False,
+                touches_overlay=touches_overlay,
+                changed_files=changed_files,
+                diff_stat=diff_stat,
+                safety_violations=violations,
+                summary=f"FAIL (safety_diff: {violations[0] if violations else 'blocked'})",
+                failure_tail="\n\n".join(failures),
+            )
+
+        pytest_ok = True
+        async with self._get_verifier_semaphore():
+            if self.run_pytest:
+                impacted = resolve_impacted_tests(wt, changed_files)
+                cmd = [self.python_executable, "-m", "pytest", "-q", "--tb=short", *impacted]
+                pytest_ok, pytest_tail = await self._run_check_subprocess(cmd, cwd=wt)
+                if not pytest_ok:
+                    failures.append(f"Stage-1 fast pytest FAILED:\n{pytest_tail}")
+
+            touches_web = any(f.lower().startswith("web/") for f in changed_files)
+            if touches_web and (wt / "web" / "package.json").is_file():
+                npm_cmd = ["cmd.exe", "/c", "npm", "run", "build"] if sys.platform == "win32" else ["npm", "run", "build"]
+                web_ok, web_tail = await self._run_check_subprocess(npm_cmd, cwd=wt / "web")
+                if not web_ok:
+                    pytest_ok = False
+                    failures.append(f"web npm run build FAILED:\n{web_tail}")
+
+        passed_all = safety_ok and pytest_ok
+        summary = f"{'PASS' if passed_all else 'FAIL'} (stage1_fast: safety={'PASS' if safety_ok else 'FAIL'}, pytest={'PASS' if pytest_ok else 'FAIL'})"
+        return VerificationReport(
+            safety_diff_ok=safety_ok,
+            pytest_ok=pytest_ok,
+            evals_ok=True,
+            resources_ok=True,
+            touches_overlay=touches_overlay,
+            changed_files=changed_files,
+            diff_stat=diff_stat,
+            safety_violations=violations,
+            summary=summary,
+            failure_tail="\n\n".join(failures),
+        )
+
+    async def verify_full(
+        self,
+        worktree_path: Path,
+        *,
+        base_ref: str = "HEAD",
+    ) -> VerificationReport:
+        """Stage-2 full gatekeeper verification (alias for `verify`)."""
+        return await self.verify(worktree_path, base_ref=base_ref)
 
     async def _run_check_subprocess_with_rc(
         self,
@@ -411,67 +535,68 @@ class RSIVerifier:
             )
 
         pytest_ok = True
-        if self.run_pytest:
-            pytest_ok, pytest_tail = await self._run_check_subprocess(
-                [self.python_executable, "-m", "pytest", "-v"],
-                cwd=wt,
-            )
-            if not pytest_ok:
-                failures.append(f"pytest -v FAILED:\n{pytest_tail}")
-
-        touches_web = any(f.lower().startswith("web/") for f in changed_files)
-        if touches_web and (wt / "web" / "package.json").is_file():
-            npm_cmd = ["cmd.exe", "/c", "npm", "run", "build"] if sys.platform == "win32" else ["npm", "run", "build"]
-            web_ok, web_tail = await self._run_check_subprocess(
-                npm_cmd,
-                cwd=wt / "web",
-            )
-            if not web_ok:
-                pytest_ok = False
-                failures.append(f"web npm run build FAILED:\n{web_tail}")
-
         evals_ok = True
-        if self.run_evals:
-            evals_ok, evals_tail = await self._run_check_subprocess(
-                [self.python_executable, "-m", "evals.run_evals", "--mode", "offline"],
-                cwd=wt,
-            )
-            if not evals_ok:
-                failures.append(f"offline evals FAILED:\n{evals_tail}")
-
         resources_ok = True
         resources_skipped = False
         resources_skip_reason = ""
         resources_status = "PASS"
-        if self.run_resources:
-            v2_script = wt / "scripts" / "verify_v2_resources.py"
-            res_script = (
-                "scripts/verify_v2_resources.py"
-                if v2_script.is_file()
-                else "scripts/verify_phase1_resources.py"
-            )
-            res_rc, res_tail = await self._run_check_subprocess_with_rc(
-                [self.python_executable, res_script],
-                cwd=wt,
-                unset_env=(
-                    "DESKTOP_FRIEND_EXTERNAL_OVERLAY",
-                    "DESKTOP_FRIEND_WS_PORT",
-                    "DESKTOP_FRIEND_BROWSER_BRIDGE_PORT",
-                ),
-            )
-            if res_rc == 0:
-                resources_ok = True
-                resources_status = "PASS"
-            elif res_rc == 77 and (skip_info := _parse_resource_skip_marker(res_tail)) is not None:
-                skip_code, skip_detail = skip_info
-                resources_ok = True
-                resources_skipped = True
-                resources_skip_reason = f"{skip_code}: {skip_detail}"
-                resources_status = f"SKIP:{skip_code}"
-            else:
-                resources_ok = False
-                resources_status = "FAIL"
-                failures.append(f"{res_script} FAILED:\n{res_tail}")
+        async with self._get_verifier_semaphore():
+            if self.run_pytest:
+                pytest_ok, pytest_tail = await self._run_check_subprocess(
+                    [self.python_executable, "-m", "pytest", "-v"],
+                    cwd=wt,
+                )
+                if not pytest_ok:
+                    failures.append(f"pytest -v FAILED:\n{pytest_tail}")
+
+            touches_web = any(f.lower().startswith("web/") for f in changed_files)
+            if touches_web and (wt / "web" / "package.json").is_file():
+                npm_cmd = ["cmd.exe", "/c", "npm", "run", "build"] if sys.platform == "win32" else ["npm", "run", "build"]
+                web_ok, web_tail = await self._run_check_subprocess(
+                    npm_cmd,
+                    cwd=wt / "web",
+                )
+                if not web_ok:
+                    pytest_ok = False
+                    failures.append(f"web npm run build FAILED:\n{web_tail}")
+
+            if self.run_evals:
+                evals_ok, evals_tail = await self._run_check_subprocess(
+                    [self.python_executable, "-m", "evals.run_evals", "--mode", "offline"],
+                    cwd=wt,
+                )
+                if not evals_ok:
+                    failures.append(f"offline evals FAILED:\n{evals_tail}")
+
+            if self.run_resources:
+                v2_script = wt / "scripts" / "verify_v2_resources.py"
+                res_script = (
+                    "scripts/verify_v2_resources.py"
+                    if v2_script.is_file()
+                    else "scripts/verify_phase1_resources.py"
+                )
+                res_rc, res_tail = await self._run_check_subprocess_with_rc(
+                    [self.python_executable, res_script],
+                    cwd=wt,
+                    unset_env=(
+                        "DESKTOP_FRIEND_EXTERNAL_OVERLAY",
+                        "DESKTOP_FRIEND_WS_PORT",
+                        "DESKTOP_FRIEND_BROWSER_BRIDGE_PORT",
+                    ),
+                )
+                if res_rc == 0:
+                    resources_ok = True
+                    resources_status = "PASS"
+                elif res_rc == 77 and (skip_info := _parse_resource_skip_marker(res_tail)) is not None:
+                    skip_code, skip_detail = skip_info
+                    resources_ok = True
+                    resources_skipped = True
+                    resources_skip_reason = f"{skip_code}: {skip_detail}"
+                    resources_status = f"SKIP:{skip_code}"
+                else:
+                    resources_ok = False
+                    resources_status = "FAIL"
+                    failures.append(f"{res_script} FAILED:\n{res_tail}")
 
         passed_all = safety_ok and pytest_ok and evals_ok and resources_ok
         summary_parts = [

@@ -3909,6 +3909,68 @@ class HybridBrain:
         logger.warning("%s JSON call failed after retry: %s", prov_label, err_msg)
         raise ValueError(err_msg)
 
+    async def call_structured_json(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        reasoning_effort: str = "none",
+        max_tokens: int | None = None,
+        timeout_s: float = 45.0,
+    ) -> dict[str, Any]:
+        """Multi-provider cloud-only structured JSON call (primary -> backup failover, zero Ollama)."""
+        return await self.call_deepseek_json(
+            messages,
+            reasoning_effort=reasoning_effort,
+            max_tokens=max_tokens,
+            timeout_s=timeout_s,
+        )
+
+    @staticmethod
+    def _compact_stale_tool_messages(
+        messages: list[dict[str, Any]],
+        *,
+        thread_id: str = "default",
+        keep_recent_tool_msgs: int = 6,
+        max_total_tool_chars: int = 96_000,
+        spillover_dir: Path | None = None,
+    ) -> int:
+        """Compact bulky older tool outputs mid-turn while leaving messages[0] and recent steps untouched."""
+        tool_indices = [
+            i for i, m in enumerate(messages)
+            if i > 0 and str(m.get("role", "")).strip().lower() == "tool"
+        ]
+        if len(tool_indices) <= keep_recent_tool_msgs:
+            return 0
+        total_chars = sum(len(str(messages[i].get("content") or "")) for i in tool_indices)
+        if total_chars <= max_total_tool_chars:
+            return 0
+
+        eff_dir = spillover_dir or (Path(__file__).resolve().parent.parent / "data" / "tool_spillover")
+        compacted = 0
+        stale_indices = tool_indices[: max(0, len(tool_indices) - keep_recent_tool_msgs)]
+        safe_tid = re.sub(r"[^A-Za-z0-9_-]+", "_", str(thread_id or "default"))[:32] or "default"
+        for idx in stale_indices:
+            raw_content = str(messages[idx].get("content") or "")
+            if len(raw_content) <= 4000:
+                continue
+            tc_id = re.sub(r"[^A-Za-z0-9_-]+", "_", str(messages[idx].get("tool_call_id") or f"m{idx}"))[:40]
+            spill_note = ""
+            try:
+                eff_dir.mkdir(parents=True, exist_ok=True)
+                spill_path = eff_dir / f"{safe_tid}_{tc_id}.txt"
+                spill_path.write_text(raw_content, encoding="utf-8")
+                spill_note = f" [Full output ({len(raw_content)} chars) saved to {spill_path}; read slices with fs_read if needed]"
+            except OSError:
+                spill_note = f" [Compacted from {len(raw_content)} chars]"
+            head = raw_content[:1200].rstrip()
+            tail = raw_content[-600:].lstrip()
+            messages[idx] = {
+                **messages[idx],
+                "content": f"{head}\n... [compacted mid-turn] ...\n{tail}\n{spill_note}",
+            }
+            compacted += 1
+        return compacted
+
     async def call_deepseek_json(
         self,
         messages: list[dict[str, Any]],
@@ -4868,6 +4930,8 @@ class HybridBrain:
             else:
                 tool_choice = "auto" if step_tools else ("none" if (not allow_tools and openai_tools) else None)
 
+            if step > 0:
+                self._compact_stale_tool_messages(messages, thread_id=eff_tid)
             step_messages = messages
             if budget_exhausted and tools_executed:
                 step_messages = list(messages)
@@ -5184,7 +5248,39 @@ class HybridBrain:
 
             pending_images: list[str] = []
             step_tool_results: list[dict[str, Any]] = []
-            for idx, tc in enumerate(tool_calls):
+
+            async def _execute_one_tool_call(
+                *,
+                tc_id: str,
+                tool_name: str,
+                parsed_args: dict[str, Any],
+                spec_exec: Any,
+                args_prev: str,
+            ) -> tuple[ToolResult, dict[str, Any]]:
+                t_tool_start = time.monotonic()
+                result: ToolResult = await registry.execute(
+                    tool_name,
+                    parsed_args,
+                    tool_ctx,
+                    approved=False,
+                    scope=scope,  # type: ignore[arg-type]
+                )
+                tool_ms = int((time.monotonic() - t_tool_start) * 1000)
+                trace_entry = {
+                    "trace_id": tc_id,
+                    "tool_name": tool_name,
+                    "status": "ok" if result.ok else "err",
+                    "args_preview": args_prev,
+                    "summary": result.summary or ("ok" if result.ok else "error"),
+                    "output_preview": str(result.output or "")[:2000],
+                    "duration_ms": tool_ms,
+                }
+                return result, trace_entry
+
+            # Partition contiguous READ_ONLY non-mutating tool calls into parallel batches while preserving exact order & APPROVAL_REQUIRED pauses.
+            idx = 0
+            total_tcs = len(tool_calls)
+            while idx < total_tcs:
                 if cancel_ev is not None and cancel_ev.is_set():
                     return BrainResponse(
                         mood="grounded" if snark_locked else "chill",
@@ -5203,6 +5299,104 @@ class HybridBrain:
                         tool_traces=tuple(turn_tool_traces),
                         cancelled=True,
                     )
+
+                # Try collecting a contiguous parallel batch of safe READ_ONLY calls when >= 2 calls remain.
+                parallel_batch: list[tuple[str, str, dict[str, Any], Any, str]] = []
+                probe_idx = idx
+                probe_calls_used = calls_used
+                while probe_idx < total_tcs:
+                    p_tc = tool_calls[probe_idx]
+                    p_id = str(p_tc.get("id") or f"call_{step}_{probe_idx}")
+                    p_fn = p_tc.get("function") if isinstance(p_tc.get("function"), Mapping) else {}
+                    p_name = str(p_fn.get("name") or "").strip()
+                    p_raw_args = str(p_fn.get("arguments") or "{}")
+                    if (not unlimited_calls) and probe_calls_used >= max_calls:
+                        break
+                    try:
+                        p_args = json.loads(p_raw_args) if p_raw_args.strip() else {}
+                    except json.JSONDecodeError:
+                        break
+                    if not isinstance(p_args, dict):
+                        break
+                    p_spec = registry.get(p_name)
+                    if (
+                        p_spec is None
+                        or p_spec.mutating
+                        or p_spec.precondition_checker is not None
+                    ):
+                        break
+                    p_tier = registry.resolve_effective_tier(p_name, p_args, trust_mode=eff_trust_mode)
+                    if p_tier != ToolTier.READ_ONLY:
+                        break
+                    parallel_batch.append((p_id, p_name, p_args, p_spec, sanitize_arguments_preview(p_args, max_len=160)))
+                    probe_calls_used += 1
+                    probe_idx += 1
+
+                if len(parallel_batch) >= 2:
+                    trace_cb = getattr(tool_ctx, "on_tool_event", None)
+                    for b_id, b_name, _b_args, _b_spec, b_prev in parallel_batch:
+                        if callable(on_tool_start):
+                            try:
+                                on_tool_start(b_name)
+                            except Exception:
+                                pass
+                        if callable(trace_cb):
+                            try:
+                                trace_cb(
+                                    {
+                                        "trace_id": b_id,
+                                        "tool_name": b_name,
+                                        "status": "running",
+                                        "args_preview": b_prev,
+                                        "summary": f"Running {b_name}...",
+                                        "output_preview": "",
+                                        "duration_ms": 0,
+                                    }
+                                )
+                            except Exception:
+                                pass
+                    calls_used += len(parallel_batch)
+                    tools_executed = True
+                    self.stats["tool_calls_executed"] += len(parallel_batch)
+                    gathered = await asyncio.gather(
+                        *(
+                            _execute_one_tool_call(
+                                tc_id=b_id,
+                                tool_name=b_name,
+                                parsed_args=b_args,
+                                spec_exec=b_spec,
+                                args_prev=b_prev,
+                            )
+                            for b_id, b_name, b_args, b_spec, b_prev in parallel_batch
+                        )
+                    )
+                    for (b_id, b_name, _b_args, b_spec, _b_prev), (result, trace_entry) in zip(parallel_batch, gathered):
+                        turn_tool_traces.append(trace_entry)
+                        if callable(trace_cb):
+                            try:
+                                trace_cb(dict(trace_entry))
+                            except Exception:
+                                pass
+                        if result.ok and b_spec is not None and not b_spec.mutating:
+                            turn_read_tools.append(b_name)
+                        if not result.ok or result.denied:
+                            turn_tool_failures.append(
+                                f"{b_name} ({result.summary or ('denied' if result.denied else 'failed')})"
+                            )
+                        if result.is_dev_tool:
+                            used_dev_tools = True
+                            if current_effort == "none" and not effort_downgraded_for_turn:
+                                current_effort = self.config.debug_reasoning_effort
+                        if result.image_b64:
+                            used_vision = True
+                            pending_images.append(result.image_b64)
+                        tool_msg = {"role": "tool", "tool_call_id": b_id, "content": result.output}
+                        messages.append(tool_msg)
+                        step_tool_results.append(tool_msg)
+                    idx = probe_idx
+                    continue
+
+                tc = tool_calls[idx]
                 tc_id = str(tc.get("id") or f"call_{step}_{idx}")
                 fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
                 tool_name = str(fn.get("name") or "").strip()
@@ -5215,6 +5409,7 @@ class HybridBrain:
                     tool_msg = {"role": "tool", "tool_call_id": tc_id, "content": err_payload}
                     messages.append(tool_msg)
                     step_tool_results.append(tool_msg)
+                    idx += 1
                     continue
 
                 try:
@@ -5226,6 +5421,7 @@ class HybridBrain:
                     tool_msg = {"role": "tool", "tool_call_id": tc_id, "content": err_payload}
                     messages.append(tool_msg)
                     step_tool_results.append(tool_msg)
+                    idx += 1
                     continue
 
                 if not isinstance(parsed_args, dict):
@@ -5235,6 +5431,7 @@ class HybridBrain:
                     tool_msg = {"role": "tool", "tool_call_id": tc_id, "content": err_payload}
                     messages.append(tool_msg)
                     step_tool_results.append(tool_msg)
+                    idx += 1
                     continue
 
                 spec_exec = registry.get(tool_name)
@@ -5253,6 +5450,7 @@ class HybridBrain:
                         tool_msg = {"role": "tool", "tool_call_id": tc_id, "content": pre_fail.output}
                         messages.append(tool_msg)
                         step_tool_results.append(tool_msg)
+                        idx += 1
                         continue
                 if tier == ToolTier.APPROVAL_REQUIRED and scope == "chat":
                     now_mono = self._monotonic_clock()
@@ -5335,24 +5533,13 @@ class HybridBrain:
                 calls_used += 1
                 tools_executed = True
                 self.stats["tool_calls_executed"] += 1
-                t_tool_start = time.monotonic()
-                result: ToolResult = await registry.execute(
-                    tool_name,
-                    parsed_args,
-                    tool_ctx,
-                    approved=False,
-                    scope=scope,  # type: ignore[arg-type]
+                result, trace_entry = await _execute_one_tool_call(
+                    tc_id=tc_id,
+                    tool_name=tool_name,
+                    parsed_args=parsed_args,
+                    spec_exec=spec_exec,
+                    args_prev=args_prev,
                 )
-                tool_ms = int((time.monotonic() - t_tool_start) * 1000)
-                trace_entry = {
-                    "trace_id": tc_id,
-                    "tool_name": tool_name,
-                    "status": "ok" if result.ok else "err",
-                    "args_preview": args_prev,
-                    "summary": result.summary or ("ok" if result.ok else "error"),
-                    "output_preview": str(result.output or "")[:2000],
-                    "duration_ms": tool_ms,
-                }
                 turn_tool_traces.append(trace_entry)
                 if callable(trace_cb):
                     try:
@@ -5376,6 +5563,7 @@ class HybridBrain:
                 tool_msg = {"role": "tool", "tool_call_id": tc_id, "content": result.output}
                 messages.append(tool_msg)
                 step_tool_results.append(tool_msg)
+                idx += 1
 
             for img_b64 in pending_images:
                 messages.append(

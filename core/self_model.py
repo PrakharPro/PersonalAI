@@ -260,7 +260,7 @@ def build_static_capability_manifest(
     persistence_line = (
         "- Persistence: local WAL SQLite (memories, chat_turns, assistant_activity_log, "
         "focus_sessions, background_jobs, inner_life_state, episodic_diary, open_loops, "
-        "daily_engagement, app_usage_daily, rsi_runs, projects, project_runs) surviving restarts."
+        "daily_engagement, app_usage_daily, rsi_runs, projects, project_runs, rsi_campaigns, rsi_backlog) surviving restarts."
         if memory_enabled
         else "- Persistence: local SQLite persistence is disabled in configuration."
     )
@@ -332,11 +332,12 @@ def build_static_capability_manifest(
     rsi_registered = True if registry is None else (registry.get("rsi_list_runs") is not None)
     if rsi_cfg_enabled and rsi_registered:
         rsi_line = (
-            "- Self-Improvement (RSI): isolated worktree upgrades via agy CLI + independent pytest/eval/resource "
-            "verification (explicit user approval required to merge); read skill_read('rsi-playbook') before "
-            "rsi_start_upgrade (core/rsi/*, core/memory.py, core/projects/*, "
-            "core/tools/{approval,approval_cards,workspace,registry,rsi_tools,project_tools}.py, evals/*, "
-            "and scripts/verify_*.py are immutable)."
+            "- Self-Improvement (RSI): parallel isolated git-worktree upgrades & multi-bug campaigns "
+            "(rsi_start_upgrade, rsi_start_campaign, rsi_manage_backlog) via agy CLI with automatic native "
+            "worktree fallback, two-stage verification (fast per-worktree + full serialized LocalMergeQueue), "
+            "batched zero-blink hot-swap restart, and autonomous idle self-improvement; read "
+            "skill_read('rsi-playbook') before upgrades (Minimal Root-of-Trust: only launcher.py, "
+            "core/tools/catastrophic_fuse.py, secrets/.env, and existing evals/test deletions are immutable)."
         )
     else:
         rsi_line = "- Self-Improvement (RSI): disabled in configuration."
@@ -586,8 +587,8 @@ def build_capabilities_catalog(
             "installed": rsi_reg,
             "configured": rsi_enabled,
             "summary": (
-                "Isolated git-worktree self-upgrades via agy CLI with independent pytest/eval/resource verification "
-                "and approval-gated merge."
+                "Parallel git-worktree self-upgrades & campaigns via agy CLI + native fallback, two-stage "
+                "verification, serialized LocalMergeQueue, batched zero-blink hot-swap, and autonomous idle daemon."
                 if rsi_ready
                 else "Self-Improvement (RSI) is disabled."
             ),

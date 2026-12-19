@@ -222,10 +222,13 @@ async def run_backend(
 
     from core.projects import ProjectJail, ProjectsConfig
     from core.projects.orchestrator import ProjectOrchestrator
+    from core.rsi.autonomous import AutonomousRSIDaemon
     from core.rsi.config import RSIConfig
     from core.rsi.deployer import RSIDeployer
+    from core.rsi.merge_queue import LocalMergeQueue
     from core.rsi.orchestrator import RSIOrchestrator
     from core.tools.builtins import register_builtin_tools
+    from core.tools.code_intel_tools import register_code_intel_tools
     from core.tools.dev_runner import register_dev_runner_tools
     from core.tools.dev_tools import register_dev_tools
     from core.tools.mcp_client import MCPClientManager, parse_mcp_servers
@@ -244,6 +247,7 @@ async def run_backend(
     from core.tools.rsi_tools import register_rsi_tools
     from core.tools.self_guard import register_self_guard_tools
     from core.tools.shell_tools import get_background_process_manager, register_shell_tools
+    from core.tools.todo_tools import register_todo_tools
     from core.tools.web_tools import register_web_and_browser_tools
     from core.tools.workspace import WorkspaceManager
     from core.worker import BackgroundWorker, register_worker_tools
@@ -269,6 +273,8 @@ async def run_backend(
     register_automation_tools(tool_registry)
     register_skill_tools(tool_registry)
     register_self_guard_tools(tool_registry)
+    register_code_intel_tools(tool_registry)
+    register_todo_tools(tool_registry)
     subagent_manager = SubagentManager()
     setattr(state, "subagent_manager", subagent_manager)
     skill_manager = SkillManager()
@@ -339,6 +345,33 @@ async def run_backend(
         orchestrator=project_orchestrator,
         config=projects_config,
     )
+
+    rsi_merge_queue: LocalMergeQueue | None = None
+    autonomous_rsi_daemon: AutonomousRSIDaemon | None = None
+    if rsi_orchestrator is not None and rsi_deployer is not None and memory_store is not None:
+        rsi_merge_queue = LocalMergeQueue(
+            repo_root=PROJECT_ROOT,
+            memory=memory_store,
+            verifier=rsi_orchestrator.verifier,
+            deployer=rsi_deployer,
+            orchestrator=rsi_orchestrator,
+            project_orchestrator=project_orchestrator,
+            subagent_manager=subagent_manager,
+            bus=bus,
+            target_branch=rsi_config.target_branch,
+        )
+        rsi_orchestrator.set_merge_queue(rsi_merge_queue)
+        setattr(state, "rsi_merge_queue", rsi_merge_queue)
+        autonomous_rsi_daemon = AutonomousRSIDaemon(
+            repo_root=PROJECT_ROOT,
+            memory=memory_store,
+            orchestrator=rsi_orchestrator,
+            bus=bus,
+            state=state,
+            project_orchestrator=project_orchestrator,
+            config=rsi_config,
+        )
+        setattr(state, "autonomous_rsi_daemon", autonomous_rsi_daemon)
 
     worker: BackgroundWorker | None = None
     if memory_store is not None:
@@ -428,11 +461,15 @@ async def run_backend(
     try:
         if memory_store is not None:
             await asyncio.to_thread(memory_store.initialize)
+            if autonomous_rsi_daemon is not None:
+                await autonomous_rsi_daemon.ingest_rollback_autopsy()
             await asyncio.to_thread(
                 _ingest_last_rollback_log,
                 PROJECT_ROOT / "data" / "rsi_last_rollback.json",
                 memory_store,
             )
+            if hasattr(memory_store, "recover_interrupted_rsi_runs"):
+                await asyncio.to_thread(memory_store.recover_interrupted_rsi_runs)
             contract_max_h = max(0.0, float(memory_cfg.get("contract_resume_max_hours", 6.0)))
             snapshot = await asyncio.to_thread(memory_store.load_runtime_state)
             rehydrate_res = state.apply_runtime_snapshot(
@@ -470,6 +507,8 @@ async def run_backend(
             await scheduler.start()
         if automation_engine is not None:
             await automation_engine.start()
+        if autonomous_rsi_daemon is not None:
+            await autonomous_rsi_daemon.start()
         start_gui_kill_hotkey(bus=bus)
         if worker is not None:
             bus.subscribe(
@@ -528,11 +567,50 @@ async def run_backend(
                 logger.warning("Failed starting Kiri Workbench HTTP gateway", exc_info=True)
                 workbench_server = None
 
-        await asyncio.to_thread(
+        verified_now = await asyncio.to_thread(
             _mark_upgrade_state_verified,
             PROJECT_ROOT / "data" / "upgrade_state.json",
             bound_port=bound_ws_port,
         )
+        if verified_now and rsi_config.auto_push_after_boot_verify:
+            def _safe_boot_push() -> None:
+                try:
+                    branch_proc = subprocess.run(
+                        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                        cwd=str(PROJECT_ROOT),
+                        capture_output=True,
+                        text=True,
+                        timeout=15.0,
+                        check=False,
+                    )
+                    cur_branch = (branch_proc.stdout or "").strip()
+                    if cur_branch != rsi_config.target_branch:
+                        logger.warning(
+                            "Skipping auto_push_after_boot_verify: on branch %r != %r",
+                            cur_branch,
+                            rsi_config.target_branch,
+                        )
+                        return
+                    push_proc = subprocess.run(
+                        ["git", "push", "origin", rsi_config.target_branch],
+                        cwd=str(PROJECT_ROOT),
+                        capture_output=True,
+                        text=True,
+                        timeout=60.0,
+                        check=False,
+                    )
+                    if push_proc.returncode == 0:
+                        logger.info("Auto-pushed verified upgrade to origin/%s", rsi_config.target_branch)
+                    else:
+                        logger.warning(
+                            "auto_push_after_boot_verify failed (rc=%d): %s",
+                            push_proc.returncode,
+                            (push_proc.stderr or push_proc.stdout or "").strip()[:300],
+                        )
+                except Exception:
+                    logger.warning("auto_push_after_boot_verify raised exception", exc_info=True)
+
+            await asyncio.to_thread(_safe_boot_push)
 
         auto_launch = bool(app_cfg.get("auto_launch_overlay", True))
         if auto_launch and not no_overlay and not eff_external_overlay:
@@ -585,6 +663,10 @@ async def run_backend(
             await worker.stop()
         if project_orchestrator is not None:
             await project_orchestrator.stop()
+        if autonomous_rsi_daemon is not None:
+            await autonomous_rsi_daemon.stop()
+        if rsi_merge_queue is not None:
+            await rsi_merge_queue.stop()
         if rsi_orchestrator is not None:
             await rsi_orchestrator.stop()
         await loader.stop_all()

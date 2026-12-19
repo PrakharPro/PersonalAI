@@ -269,6 +269,207 @@ async def _handle_fs_edit(args: dict[str, Any], _ctx: ToolContext) -> ToolResult
     )
 
 
+async def _handle_fs_multi_edit(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
+    try:
+        target = _expand_path(args.get("path"))
+    except ValueError as exc:
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary="invalid path")
+    if not target.is_file():
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"File not found: {target}"}), summary="not found")
+
+    raw_edits = args.get("edits")
+    if not isinstance(raw_edits, list) or not raw_edits:
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "edits must be a non-empty list of {target, replacement}."}), summary="empty edits")
+
+    text = await asyncio.to_thread(target.read_text, encoding="utf-8", errors="replace")
+    spans: list[tuple[int, int, str, int]] = []
+    errors: list[str] = []
+
+    for idx, item in enumerate(raw_edits):
+        if not isinstance(item, dict):
+            errors.append(f"edits[{idx}]: must be an object.")
+            continue
+        old_str = str(item.get("target") or "")
+        new_str = str(item.get("replacement") if item.get("replacement") is not None else "")
+        replace_all = bool(item.get("replace_all", False))
+        if not old_str:
+            errors.append(f"edits[{idx}]: target must not be empty.")
+            continue
+        cnt = text.count(old_str)
+        if cnt == 0:
+            first_line = old_str.splitlines()[0].strip() if old_str.splitlines() else ""
+            hint = ""
+            if first_line:
+                for ln_no, ln_txt in enumerate(text.splitlines(), start=1):
+                    if first_line in ln_txt:
+                        hint = f" (nearest partial match at line {ln_no})"
+                        break
+            errors.append(f"edits[{idx}]: target not found{hint}.")
+            continue
+        if cnt > 1 and not replace_all:
+            errors.append(f"edits[{idx}]: target matched {cnt} times; provide more context or set replace_all=true.")
+            continue
+        start = 0
+        while True:
+            pos = text.find(old_str, start)
+            if pos < 0:
+                break
+            spans.append((pos, pos + len(old_str), new_str, idx))
+            start = pos + len(old_str)
+            if not replace_all:
+                break
+
+    if errors:
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": "Atomic multi-edit validation failed.", "errors": errors}, ensure_ascii=False),
+            summary=f"multi-edit failed ({len(errors)} error(s))",
+        )
+
+    spans.sort(key=lambda s: (s[0], s[1]))
+    for i in range(1, len(spans)):
+        prev_s, prev_e, _prev_r, prev_idx = spans[i - 1]
+        cur_s, _cur_e, _cur_r, cur_idx = spans[i]
+        if cur_s < prev_e:
+            return ToolResult(
+                ok=False,
+                output=json.dumps(
+                    {
+                        "ok": False,
+                        "error": f"Overlapping edits detected between edits[{prev_idx}] and edits[{cur_idx}].",
+                    },
+                    ensure_ascii=False,
+                ),
+                summary="overlapping multi-edit spans",
+            )
+
+    parts: list[str] = []
+    cursor = 0
+    for s_pos, e_pos, rep_text, _idx in spans:
+        parts.append(text[cursor:s_pos])
+        parts.append(rep_text)
+        cursor = e_pos
+    parts.append(text[cursor:])
+    updated = "".join(parts)
+
+    in_self = is_in_self_repo(target, DEFAULT_REPO_ROOT)
+    backup_path = snapshot_self_file(target, DEFAULT_REPO_ROOT) if in_self else None
+    await asyncio.to_thread(target.write_text, updated, encoding="utf-8")
+
+    if in_self and target.suffix.lower() == ".py":
+        syn_ok, syn_err = verify_python_syntax(target)
+        if not syn_ok:
+            restore_self_file_from_backup(target, backup_path, existed_before=True)
+            return ToolResult(
+                ok=False,
+                output=json.dumps(
+                    {
+                        "ok": False,
+                        "error": f"Self-repo Python syntax check failed; restored original file. {syn_err}",
+                        "restored": True,
+                    },
+                    ensure_ascii=False,
+                ),
+                summary=f"syntax check failed on {target.name} (restored)",
+            )
+
+    return ToolResult(
+        ok=True,
+        output=json.dumps(
+            {
+                "ok": True,
+                "path": str(target),
+                "applied_edits": len(spans),
+                "self_repo_snapshot": str(backup_path) if backup_path else None,
+            },
+            ensure_ascii=False,
+        ),
+        summary=f"multi-edited {target.name} ({len(spans)} hunk(s))",
+    )
+
+
+async def _handle_fs_apply_patch(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
+    import re as _re
+
+    try:
+        target = _expand_path(args.get("path"))
+    except ValueError as exc:
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary="invalid path")
+    if not target.is_file():
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"File not found: {target}"}), summary="not found")
+    patch_text = str(args.get("patch") or "")
+    if not patch_text.strip():
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "patch must not be empty."}), summary="empty patch")
+
+    hunk_hdr_re = _re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+    raw_lines = patch_text.replace("\r\n", "\n").splitlines()
+    hunks: list[tuple[int, list[str]]] = []
+    cur_start: int | None = None
+    cur_body: list[str] = []
+    for ln in raw_lines:
+        m = hunk_hdr_re.match(ln)
+        if m:
+            if cur_start is not None:
+                hunks.append((cur_start, cur_body))
+            cur_start = max(1, int(m.group(1)))
+            cur_body = []
+        elif cur_start is not None:
+            if ln.startswith((" ", "+", "-")):
+                cur_body.append(ln)
+            elif ln.startswith("\\ No newline"):
+                continue
+    if cur_start is not None:
+        hunks.append((cur_start, cur_body))
+    if not hunks:
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "No valid unified diff hunks (@@ ... @@) found."}), summary="invalid patch")
+
+    orig_text = await asyncio.to_thread(target.read_text, encoding="utf-8", errors="replace")
+    trailing_nl = orig_text.endswith("\n")
+    file_lines = orig_text.replace("\r\n", "\n").splitlines()
+
+    offset = 0
+    for h_idx, (old_start, body) in enumerate(hunks):
+        expected_old = [ln[1:] for ln in body if ln.startswith((" ", "-"))]
+        replacement_new = [ln[1:] for ln in body if ln.startswith((" ", "+"))]
+        base_idx = max(0, old_start - 1 + offset)
+        matched_at: int | None = None
+        for delta in (0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5):
+            cand = base_idx + delta
+            if 0 <= cand and cand + len(expected_old) <= len(file_lines):
+                if file_lines[cand : cand + len(expected_old)] == expected_old:
+                    matched_at = cand
+                    break
+        if matched_at is None:
+            return ToolResult(
+                ok=False,
+                output=json.dumps({"ok": False, "error": f"Patch hunk #{h_idx + 1} (line {old_start}) failed to match file context."}, ensure_ascii=False),
+                summary=f"patch hunk #{h_idx + 1} mismatch",
+            )
+        file_lines[matched_at : matched_at + len(expected_old)] = replacement_new
+        offset += len(replacement_new) - len(expected_old)
+
+    updated = "\n".join(file_lines) + ("\n" if trailing_nl else "")
+    in_self = is_in_self_repo(target, DEFAULT_REPO_ROOT)
+    backup_path = snapshot_self_file(target, DEFAULT_REPO_ROOT) if in_self else None
+    await asyncio.to_thread(target.write_text, updated, encoding="utf-8")
+
+    if in_self and target.suffix.lower() == ".py":
+        syn_ok, syn_err = verify_python_syntax(target)
+        if not syn_ok:
+            restore_self_file_from_backup(target, backup_path, existed_before=True)
+            return ToolResult(
+                ok=False,
+                output=json.dumps({"ok": False, "error": f"Self-repo Python syntax check failed; restored original file. {syn_err}", "restored": True}, ensure_ascii=False),
+                summary=f"syntax check failed on {target.name} (restored)",
+            )
+
+    return ToolResult(
+        ok=True,
+        output=json.dumps({"ok": True, "path": str(target), "hunks_applied": len(hunks)}, ensure_ascii=False),
+        summary=f"patched {target.name} ({len(hunks)} hunk(s))",
+    )
+
+
 async def _handle_fs_list(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
     try:
         base = _expand_path(args.get("path") or ".")
@@ -646,6 +847,58 @@ def register_fs_tools(registry: ToolRegistry) -> None:
             handler=_handle_fs_delete,
             mutating=True,
             worker_allowed=False,
+            source="filesystem",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="fs_multi_edit",
+            description=(
+                "Apply multiple non-overlapping exact target->replacement edits to a single file atomically in one call "
+                "(all-or-nothing with line hints and Python syntax rollback guard for self-repo files)."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path to edit."},
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "target": {"type": "string"},
+                                "replacement": {"type": "string"},
+                                "replace_all": {"type": ["boolean", "null"]},
+                            },
+                        },
+                        "description": "List of non-overlapping {target, replacement} edits.",
+                    },
+                },
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_fs_multi_edit,
+            mutating=True,
+            worker_allowed=False,
+            is_dev_tool=True,
+            source="filesystem",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="fs_apply_patch",
+            description="Apply a unified diff patch (@@ -l,s +l,s @@ hunks) atomically to a file with fuzzy context matching and syntax rollback.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Target file path."},
+                    "patch": {"type": "string", "description": "Unified diff hunk text."},
+                },
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_fs_apply_patch,
+            mutating=True,
+            worker_allowed=False,
+            is_dev_tool=True,
             source="filesystem",
         )
     )

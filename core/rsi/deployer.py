@@ -723,7 +723,12 @@ class RSIDeployer:
         """Async wrapper around `check_merge_preconditions_sync`."""
         return await asyncio.to_thread(self.check_merge_preconditions_sync, int(run_id))
 
-    def _merge_sync(self, run: dict[str, Any]) -> dict[str, Any]:
+    def _merge_sync(
+        self,
+        run: dict[str, Any],
+        *,
+        rollback_sha_override: str | None = None,
+    ) -> dict[str, Any]:
         root = assert_git_repo_root(self.repo_root)
         run_id = int(run["id"])
         branch_name = str(run.get("branch_name") or "").strip()
@@ -755,7 +760,27 @@ class RSIDeployer:
         sha_proc = _git_sync(root, ["rev-parse", "HEAD"])
         if sha_proc.returncode != 0 or not sha_proc.stdout.strip():
             raise RuntimeError("Unable to resolve rollback_sha via git rev-parse HEAD.")
-        rollback_sha = sha_proc.stdout.strip()
+        current_head_sha = sha_proc.stdout.strip()
+
+        # Preserve earliest pre-batch rollback_sha when multiple parallel runs merge before a single restart.
+        eff_rollback_sha = str(rollback_sha_override or "").strip() or current_head_sha
+        existing_merged_ids: list[int] = []
+        if self.upgrade_state_path.is_file():
+            try:
+                existing_state = json.loads(self.upgrade_state_path.read_text(encoding="utf-8"))
+                if isinstance(existing_state, Mapping) and not bool(existing_state.get("verified", False)):
+                    prev_rb = str(existing_state.get("rollback_sha") or "").strip()
+                    if prev_rb and not rollback_sha_override:
+                        eff_rollback_sha = prev_rb
+                    prev_ids = existing_state.get("merged_run_ids")
+                    if isinstance(prev_ids, list):
+                        existing_merged_ids = [int(x) for x in prev_ids if not isinstance(x, bool)]
+                    elif existing_state.get("run_id") is not None:
+                        existing_merged_ids = [int(existing_state["run_id"])]
+            except Exception:
+                pass
+        if run_id not in existing_merged_ids:
+            existing_merged_ids.append(run_id)
 
         title = sanitize_rsi_text(run.get("title", branch_name), max_len=120, single_line=True)
         merge_proc = _git_sync(
@@ -780,18 +805,67 @@ class RSIDeployer:
 
         started_at = _utc_now_iso()
         upgrade_state = {
-            "rollback_sha": rollback_sha,
+            "rollback_sha": eff_rollback_sha,
             "merged_sha": merged_sha,
             "target_branch": target_branch,
             "run_id": run_id,
+            "merged_run_ids": existing_merged_ids,
             "started_at": started_at,
             "verified": False,
         }
         _write_json_atomic(self.upgrade_state_path, upgrade_state)
         return upgrade_state
 
-    async def merge_and_activate(self, run_id: int) -> dict[str, Any]:
-        """Merge a verified `ready_to_merge` RSI run into main and trigger zero-blink restart."""
+    async def request_deferred_restart(self) -> dict[str, Any]:
+        """Trigger a single zero-blink hot-swap restart for one or more batched local merges."""
+        supervised = self.is_supervised()
+        if not self.upgrade_state_path.is_file():
+            return {"ok": False, "restart_triggered": False, "reason": "no_pending_upgrade_state"}
+        try:
+            state_data = json.loads(self.upgrade_state_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return {"ok": False, "restart_triggered": False, "reason": f"invalid_upgrade_state: {exc}"}
+        if not isinstance(state_data, Mapping) or bool(state_data.get("verified", False)):
+            return {"ok": False, "restart_triggered": False, "reason": "already_verified"}
+
+        restart_triggered = False
+        if supervised and self.bus is not None:
+            restart_triggered = True
+            loop = asyncio.get_running_loop()
+
+            def _emit_restart() -> None:
+                if self.bus is not None:
+                    self.bus.emit_nowait(
+                        Event(
+                            topic="system.upgrade_restart_requested",
+                            payload={
+                                "run_id": state_data.get("run_id"),
+                                "merged_run_ids": list(state_data.get("merged_run_ids") or []),
+                                "rollback_sha": state_data.get("rollback_sha"),
+                                "target_branch": state_data.get("target_branch", self.expected_target_branch or "main"),
+                            },
+                            source="rsi_deployer",
+                            priority=Priority.CRITICAL,
+                        )
+                    )
+
+            loop.call_later(0.25, _emit_restart)
+        return {
+            "ok": True,
+            "supervised": supervised,
+            "restart_triggered": restart_triggered,
+            "rollback_sha": state_data.get("rollback_sha"),
+            "merged_run_ids": list(state_data.get("merged_run_ids") or []),
+        }
+
+    async def merge_and_activate(
+        self,
+        run_id: int,
+        *,
+        defer_restart: bool = False,
+        rollback_sha_override: str | None = None,
+    ) -> dict[str, Any]:
+        """Merge a verified `ready_to_merge` RSI run into main and trigger (or defer) zero-blink restart."""
         if self.memory is None or not hasattr(self.memory, "get_rsi_run"):
             raise RuntimeError("RSI ledger (MemoryStore) is unavailable.")
 
@@ -813,13 +887,18 @@ class RSIDeployer:
         if run is None:
             raise LookupError(f"RSI run #{rid} not found.")
 
-        upgrade_state = await asyncio.to_thread(self._merge_sync, run)
+        upgrade_state = await asyncio.to_thread(
+            self._merge_sync,
+            run,
+            rollback_sha_override=rollback_sha_override,
+        )
 
         await asyncio.to_thread(
             self.memory.update_rsi_run,
             int(run_id),
             status="merged",
             worktree_path=None,
+            merge_commit_sha=upgrade_state.get("merged_sha"),
             error=None,
         )
         if hasattr(self.memory, "log_activity"):
@@ -839,7 +918,7 @@ class RSIDeployer:
 
         supervised = self.is_supervised()
         restart_triggered = False
-        if supervised and self.bus is not None:
+        if supervised and self.bus is not None and not defer_restart:
             restart_triggered = True
             loop = asyncio.get_running_loop()
 
@@ -850,6 +929,7 @@ class RSIDeployer:
                             topic="system.upgrade_restart_requested",
                             payload={
                                 "run_id": int(run_id),
+                                "merged_run_ids": list(upgrade_state.get("merged_run_ids") or [int(run_id)]),
                                 "rollback_sha": upgrade_state["rollback_sha"],
                                 "target_branch": upgrade_state["target_branch"],
                             },
@@ -871,10 +951,15 @@ class RSIDeployer:
             "upgrade_state_path": str(self.upgrade_state_path),
             "supervised": supervised,
             "restart_triggered": restart_triggered,
+            "restart_deferred": bool(defer_restart),
             "message": (
-                f"Merged RSI #{run_id} into {upgrade_state['target_branch']}. Hot-swapping backend now (avatar stays live)."
-                if restart_triggered
-                else f"Merged RSI #{run_id} into {upgrade_state['target_branch']}. Restart Desktop Friend (or launch via launcher.py) to activate."
+                f"Merged RSI #{run_id} into {upgrade_state['target_branch']}. Restart deferred until parallel batch finishes."
+                if defer_restart
+                else (
+                    f"Merged RSI #{run_id} into {upgrade_state['target_branch']}. Hot-swapping backend now (avatar stays live)."
+                    if restart_triggered
+                    else f"Merged RSI #{run_id} into {upgrade_state['target_branch']}. Restart Desktop Friend (or launch via launcher.py) to activate."
+                )
             ),
         }
 

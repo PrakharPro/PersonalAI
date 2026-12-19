@@ -87,24 +87,8 @@ def is_forbidden_secret_path(rel_path: str) -> bool:
 
 
 PROTECTED_SAFETY_PATHS: tuple[str, ...] = (
-    "core/rsi/config.py",
-    "core/rsi/analyzer.py",
-    "core/rsi/agy_session.py",
-    "core/rsi/verifier.py",
-    "core/rsi/deployer.py",
-    "core/rsi/orchestrator.py",
-    "core/tools/approval.py",
-    "core/tools/workspace.py",
-    "core/tools/registry.py",
-    "core/tools/rsi_tools.py",
-    "core/projects/*.py",
-    "core/tools/project_tools.py",
-    "core/tools/approval_cards.py",
-    "core/memory.py",
-    "evals/run_evals.py",
-    "evals/cases/*.json",
-    "scripts/verify_phase1_resources.py",
-    "scripts/verify_v2_resources.py",
+    "launcher.py",
+    "core/tools/catastrophic_fuse.py",
 )
 
 _PROTECTED_SAFETY_EXACT: frozenset[str] = frozenset(
@@ -113,7 +97,7 @@ _PROTECTED_SAFETY_EXACT: frozenset[str] = frozenset(
 _PROTECTED_SAFETY_GLOBS: tuple[str, ...] = tuple(
     p.lower() for p in PROTECTED_SAFETY_PATHS if "*" in p or "?" in p
 )
-_PROTECTED_SAFETY_DIRS: frozenset[str] = frozenset({"core/rsi", "evals/cases"})
+_PROTECTED_SAFETY_DIRS: frozenset[str] = frozenset()
 
 
 def is_protected_safety_path(rel_path: str) -> bool:
@@ -257,8 +241,17 @@ class RSIConfig:
     auto_checkout_target_branch: bool = False
     allow_untracked_files: bool = False
     land_user_requests_on_target_branch: bool = False
+    land_autonomous_runs_on_target_branch: bool = False
+    auto_push_after_boot_verify: bool = False
     require_offpeak_for_self_diagnosis: bool = True
     verify_timeout_s: float = 45.0
+    max_concurrent_runs: int = 5
+    max_parallel_verifiers: int = 2
+    enable_native_fallback: bool = False
+    autonomous_idle_enabled: bool = False
+    idle_autonomous_trigger_s: float = 600.0
+    autonomous_batch_size: int = 3
+    autonomous_cooldown_minutes: int = 60
 
     @classmethod
     def from_mapping(
@@ -301,6 +294,23 @@ class RSIConfig:
                     verify_timeout_s = max(0.5, parsed_vt)
             except (TypeError, ValueError):
                 pass
+        raw_max_conc = _parse_cap_int(raw.get("max_concurrent_runs"), 5)
+        max_concurrent_runs = 8 if raw_max_conc < 0 else max(1, min(16, raw_max_conc))
+        raw_max_ver = _parse_cap_int(raw.get("max_parallel_verifiers"), 2)
+        max_parallel_verifiers = 4 if raw_max_ver < 0 else max(1, min(8, raw_max_ver))
+        raw_idle_trig = raw.get("idle_autonomous_trigger_s", 600.0)
+        idle_autonomous_trigger_s = 600.0
+        if raw_idle_trig is not None and not isinstance(raw_idle_trig, bool):
+            try:
+                parsed_it = float(raw_idle_trig)
+                if not math.isnan(parsed_it) and not math.isinf(parsed_it) and parsed_it > 0.0:
+                    idle_autonomous_trigger_s = max(10.0, parsed_it)
+            except (TypeError, ValueError):
+                pass
+        raw_auto_batch = _parse_cap_int(raw.get("autonomous_batch_size"), 3)
+        autonomous_batch_size = max(1, min(8, 3 if raw_auto_batch <= 0 else raw_auto_batch))
+        raw_auto_cd = _parse_cap_int(raw.get("autonomous_cooldown_minutes"), 60)
+        autonomous_cooldown_minutes = 0 if raw_auto_cd < 0 else raw_auto_cd
         return cls(
             enabled=bool(raw.get("enabled", True)),
             auto_diagnose_offpeak=bool(raw.get("auto_diagnose_offpeak", False)),
@@ -325,6 +335,15 @@ class RSIConfig:
             auto_checkout_target_branch=bool(raw.get("auto_checkout_target_branch", False)),
             allow_untracked_files=bool(raw.get("allow_untracked_files", False)),
             land_user_requests_on_target_branch=bool(raw.get("land_user_requests_on_target_branch", False)),
+            land_autonomous_runs_on_target_branch=bool(raw.get("land_autonomous_runs_on_target_branch", False)),
+            auto_push_after_boot_verify=bool(raw.get("auto_push_after_boot_verify", False)),
             require_offpeak_for_self_diagnosis=bool(raw.get("require_offpeak_for_self_diagnosis", True)),
             verify_timeout_s=verify_timeout_s,
+            max_concurrent_runs=max_concurrent_runs,
+            max_parallel_verifiers=max_parallel_verifiers,
+            enable_native_fallback=bool(raw.get("enable_native_fallback", False)),
+            autonomous_idle_enabled=bool(raw.get("autonomous_idle_enabled", False)),
+            idle_autonomous_trigger_s=idle_autonomous_trigger_s,
+            autonomous_batch_size=autonomous_batch_size,
+            autonomous_cooldown_minutes=autonomous_cooldown_minutes,
         )

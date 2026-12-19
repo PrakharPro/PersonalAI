@@ -805,6 +805,7 @@ def register_project_tools(
             trigger_source=ctx.trigger_source,
             extra_dirs=extra_dirs,
             thread_id=str(getattr(ctx, "thread_id", "default") or "default"),
+            isolate_worktree=bool(args.get("isolate_worktree", False)),
         )
         if not res.get("ok"):
             return _handler_err(
@@ -988,6 +989,39 @@ def register_project_tools(
         _ = args
         return None
 
+    async def _handle_project_run_batch(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        if orchestrator is None:
+            return _handler_err("PROJECTS_UNAVAILABLE", "Project orchestrator is unavailable.")
+        if ctx.trigger_source != "user_chat":
+            return _handler_err("UNTRUSTED_SOURCE", "project_run_batch is only permitted from trusted user chat.")
+        proj, p_code, p_err = await _resolve_project_ref(args.get("project"), orchestrator=orchestrator)
+        if proj is None:
+            return _handler_err(p_code or "UNKNOWN_PROJECT", p_err or "Unknown project.")
+        raw_tasks = args.get("tasks")
+        if not isinstance(raw_tasks, list) or not raw_tasks:
+            return _handler_err("INVALID_TASK", "tasks must be a non-empty list of strings.")
+        raw_mode = args.get("mode")
+        eff_mode = (
+            str(raw_mode).strip().lower()
+            if isinstance(raw_mode, str) and raw_mode.strip()
+            else orchestrator.config.default_mode
+        )
+        res = await orchestrator.start_batch(
+            project_id=int(proj["id"]),
+            tasks=[str(t) for t in raw_tasks],
+            mode=eff_mode,
+            auto_merge=bool(args.get("auto_merge", True)),
+            trigger_source=ctx.trigger_source,
+            thread_id=str(getattr(ctx, "thread_id", "default") or "default"),
+        )
+        if not res.get("ok"):
+            return _handler_err("BATCH_FAILED", str(res.get("error") or "Failed starting project batch."), errors=res.get("errors"))
+        return ToolResult(
+            ok=True,
+            output=json.dumps(res, ensure_ascii=True),
+            summary=f"queued {res['queued_count']} parallel worktree task(s) on {proj['slug']}",
+        )
+
     async def _handle_project_cancel_run(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         if orchestrator is None:
             return _handler_err("PROJECTS_UNAVAILABLE", "Project orchestrator is unavailable.")
@@ -1118,6 +1152,10 @@ def register_project_tools(
                         "items": {"type": "string"},
                         "description": "Optional list of up to 4 additional registered project refs ('project_<id>' or 'root/slug') for --add-dir.",
                     },
+                    "isolate_worktree": {
+                        "type": ["boolean", "null"],
+                        "description": "When true on a git-initialized project, run in an isolated sibling git worktree and auto-merge back to the local branch.",
+                    },
                 },
             },
             tier=ToolTier.SAFE_WRITE,
@@ -1128,6 +1166,43 @@ def register_project_tools(
             untrusted_output=False,
             source="projects",
             precondition_checker=_check_project_run,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="project_run_batch",
+            description=(
+                "Launch multiple parallel coding tasks simultaneously on the same git-initialized user project using "
+                "isolated sibling worktrees, auto-detected verification, and serialized local branch merging."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "project": {
+                        "type": "string",
+                        "description": "Project reference ('project_<id>', '<root_alias>/<slug>', or absolute git directory path).",
+                    },
+                    "tasks": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "List of independent tasks to execute concurrently in isolated git worktrees.",
+                    },
+                    "mode": {
+                        "type": ["string", "null"],
+                        "enum": ["plan", "accept-edits", "auto", None],
+                    },
+                    "auto_merge": {
+                        "type": ["boolean", "null"],
+                        "description": "Automatically merge verified worktree branches into the project's active local branch (default true).",
+                    },
+                },
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_project_run_batch,
+            mutating=True,
+            worker_allowed=False,
+            untrusted_output=False,
+            source="projects",
         )
     )
     registry.register(

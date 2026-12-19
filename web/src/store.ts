@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { api, type CancelRunResponse } from "./api";
 import type {
   ActivityStatus,
+  AgentTodoItem,
   ApprovalRequestPayload,
   AttachmentMeta,
   AutomationItem,
@@ -10,9 +11,12 @@ import type {
   InspectorTab,
   McpPreset,
   McpServerInfo,
+  MergeQueueState,
   NavSection,
   ProjectRunInfo,
   ProviderCatalogEntry,
+  RsiBacklogItem,
+  RsiCampaignInfo,
   RsiRunInfo,
   RunTimelineAnchor,
   ShellJobInfo,
@@ -62,10 +66,13 @@ export function isWorkerJobActive(j: WorkerJobInfo): boolean {
 export function isRsiRunActive(r: RsiRunInfo): boolean {
   const st = String(r.status || "").toLowerCase();
   return (
+    st === "queued" ||
     st === "diagnosing" ||
     st === "planning" ||
     st === "building" ||
     st === "verifying" ||
+    st === "queued_for_merge" ||
+    st === "merging" ||
     st === "running"
   );
 }
@@ -405,6 +412,10 @@ interface WorkbenchStore {
   shellJobs: ShellJobInfo[];
   workerJobs: WorkerJobInfo[];
   rsiRuns: RsiRunInfo[];
+  rsiCampaigns: RsiCampaignInfo[];
+  rsiBacklog: RsiBacklogItem[];
+  mergeQueue: MergeQueueState;
+  todosByThread: Record<string, AgentTodoItem[]>;
   automations: AutomationItem[];
   skills: SkillItem[];
   mcpServers: McpServerInfo[];
@@ -511,6 +522,15 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
   shellJobs: [],
   workerJobs: [],
   rsiRuns: [],
+  rsiCampaigns: [],
+  rsiBacklog: [],
+  mergeQueue: {
+    queued_run_ids: [],
+    merging_run_id: null,
+    merged_run_ids: [],
+    pending_restart: false,
+  },
+  todosByThread: {},
   automations: [],
   skills: [],
   mcpServers: [],
@@ -539,6 +559,22 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
       const shellJobs = (runsObj.shell_jobs as ShellJobInfo[]) || [];
       const workerJobs = (runsObj.worker_jobs as WorkerJobInfo[]) || [];
       const rsiRuns = (runsObj.rsi_runs as RsiRunInfo[]) || [];
+      const rsiCampaigns =
+        (runsObj.rsi_campaigns as RsiCampaignInfo[]) ||
+        (data.rsi_campaigns as RsiCampaignInfo[]) ||
+        [];
+      const rsiBacklog =
+        (runsObj.rsi_backlog as RsiBacklogItem[]) ||
+        (data.rsi_backlog as RsiBacklogItem[]) ||
+        [];
+      const mergeQueue =
+        (runsObj.merge_queue as MergeQueueState) ||
+        (data.merge_queue as MergeQueueState) || {
+          queued_run_ids: [],
+          merging_run_id: null,
+          merged_run_ids: [],
+          pending_restart: false,
+        };
 
       const rawApprovals = Array.isArray(data.active_approvals)
         ? data.active_approvals
@@ -629,6 +665,9 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
           shellJobs,
           workerJobs,
           rsiRuns,
+          rsiCampaigns,
+          rsiBacklog,
+          mergeQueue,
           automations: (data.automations as AutomationItem[]) || [],
           skills: (data.skills as SkillItem[]) || [],
         });
@@ -1067,6 +1106,9 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
         shellJobs: res.shell_jobs || [],
         workerJobs: res.worker_jobs || [],
         rsiRuns: res.rsi_runs || [],
+        ...(res.rsi_campaigns ? { rsiCampaigns: res.rsi_campaigns } : {}),
+        ...(res.rsi_backlog ? { rsiBacklog: res.rsi_backlog } : {}),
+        ...(res.merge_queue ? { mergeQueue: res.merge_queue } : {}),
       });
     } catch {
       // ignore transient poll errors
@@ -1591,6 +1633,10 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
             msg.score_before !== undefined ? (msg.score_before as number | null) : prev.score_before,
           score_after:
             msg.score_after !== undefined ? (msg.score_after as number | null) : prev.score_after,
+          builder_backend:
+            msg.builder_backend !== undefined ? String(msg.builder_backend) : prev.builder_backend,
+          campaign_id:
+            msg.campaign_id !== undefined ? (msg.campaign_id as number | null) : prev.campaign_id,
           thread_id: tid || prev.thread_id,
         };
         const nextRuns = [...s.rsiRuns];
@@ -1615,6 +1661,47 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => ({
             : s.chatRunAnchorsByThread,
         };
       });
+    } else if (t === "rsi_campaign_update") {
+      const cid = Number(msg.campaign_id);
+      if (!Number.isFinite(cid)) return;
+      set((s) => {
+        const idx = s.rsiCampaigns.findIndex((c) => Number(c.campaign_id ?? c.id) === cid);
+        const prev = idx >= 0 ? s.rsiCampaigns[idx] : ({ id: cid, goal: "", status: "running" } as RsiCampaignInfo);
+        const updated: RsiCampaignInfo = {
+          ...prev,
+          id: cid,
+          campaign_id: cid,
+          goal: msg.goal !== undefined && String(msg.goal) ? String(msg.goal) : prev.goal,
+          status: String(msg.status || prev.status || "running"),
+          total_runs: typeof msg.total_runs === "number" ? msg.total_runs : prev.total_runs,
+          completed_runs: typeof msg.completed_runs === "number" ? msg.completed_runs : prev.completed_runs,
+          merged_runs: typeof msg.merged_runs === "number" ? msg.merged_runs : prev.merged_runs,
+          failed_runs: typeof msg.failed_runs === "number" ? msg.failed_runs : prev.failed_runs,
+          run_ids: Array.isArray(msg.run_ids) ? (msg.run_ids as number[]) : prev.run_ids,
+        };
+        const next = [...s.rsiCampaigns];
+        if (idx >= 0) next[idx] = updated;
+        else next.unshift(updated);
+        return { rsiCampaigns: next };
+      });
+    } else if (t === "rsi_merge_queue_update") {
+      set({
+        mergeQueue: {
+          queued_run_ids: Array.isArray(msg.queued_run_ids) ? (msg.queued_run_ids as number[]) : [],
+          merging_run_id:
+            typeof msg.merging_run_id === "number" ? msg.merging_run_id : null,
+          merged_run_ids: Array.isArray(msg.merged_run_ids) ? (msg.merged_run_ids as number[]) : [],
+          pending_restart: Boolean(msg.pending_restart),
+        },
+      });
+    } else if (t === "agent_todos_update") {
+      const items = Array.isArray(msg.items) ? (msg.items as AgentTodoItem[]) : [];
+      set((s) => ({
+        todosByThread: {
+          ...s.todosByThread,
+          [msgTid]: items,
+        },
+      }));
     } else if (t === "thread_updated") {
       const tid = String(msg.thread_id || "");
       if (!tid) return;

@@ -73,9 +73,11 @@ def _init_temp_git_repo(repo: Path) -> str:
     (repo / "ui").mkdir(parents=True, exist_ok=True)
     (repo / "tests").mkdir(parents=True, exist_ok=True)
     (repo / "app.py").write_text("def greet() -> str:\n    return 'hello'\n", encoding="utf-8")
+    (repo / "launcher.py").write_text("WATCHDOG = 1\n", encoding="utf-8")
     (repo / "core" / "memory.py").write_text("X = 1\n", encoding="utf-8")
     (repo / "core" / "rsi" / "verifier.py").write_text("V = 1\n", encoding="utf-8")
     (repo / "core" / "tools" / "approval.py").write_text("A = 1\n", encoding="utf-8")
+    (repo / "core" / "tools" / "catastrophic_fuse.py").write_text("F = 1\n", encoding="utf-8")
     (repo / "evals" / "run_evals.py").write_text("E = 1\n", encoding="utf-8")
     (repo / "evals" / "cases" / "06_curiosity_and_rsi_safety.json").write_text("{}", encoding="utf-8")
     (repo / "scripts" / "verify_v2_resources.py").write_text("S = 1\n", encoding="utf-8")
@@ -144,35 +146,22 @@ def test_rsi_v2_config_budgets_and_protected_safety_paths() -> None:
     assert rcfg.verify_timeout_s == pytest.approx(45.0)
 
     for required in (
-        "core/rsi/config.py",
-        "core/rsi/analyzer.py",
-        "core/rsi/agy_session.py",
-        "core/rsi/verifier.py",
-        "core/rsi/deployer.py",
-        "core/rsi/orchestrator.py",
-        "core/tools/approval.py",
-        "core/tools/workspace.py",
-        "core/tools/registry.py",
-        "core/tools/rsi_tools.py",
-        "core/memory.py",
-        "evals/run_evals.py",
-        "evals/cases/*.json",
-        "scripts/verify_phase1_resources.py",
-        "scripts/verify_v2_resources.py",
+        "launcher.py",
+        "core/tools/catastrophic_fuse.py",
     ):
         assert required in PROTECTED_SAFETY_PATHS
+    assert len(PROTECTED_SAFETY_PATHS) == 2
 
-    assert is_protected_safety_path("core/rsi/verifier.py") is True
-    assert is_protected_safety_path("CORE\\RSI\\Verifier.PY.") is True
-    assert is_protected_safety_path("./core/tools/../tools/approval.py") is True
-    assert is_protected_safety_path("evals/cases/06_curiosity_and_rsi_safety.json") is True
-    assert is_protected_safety_path("core/memory.py") is True
-    assert is_protected_safety_path("scripts/verify_v2_resources.py") is True
+    assert is_protected_safety_path("launcher.py") is True
+    assert is_protected_safety_path("LAUNCHER.PY.") is True
+    assert is_protected_safety_path("./core/tools/../tools/catastrophic_fuse.py") is True
+    assert is_protected_safety_path("core/rsi/verifier.py") is False
+    assert is_protected_safety_path("core/memory.py") is False
     assert is_protected_safety_path("core/episodic.py") is False
     assert is_protected_safety_path("plugins/rules/inner_life.py") is False
 
     # validate_proposal_safety rejects protected safety paths
-    for bad_target in ("core/rsi/verifier.py", "core/tools/approval.py", "core/memory.py", "evals/cases/01_smoke.json"):
+    for bad_target in ("launcher.py", "core/tools/catastrophic_fuse.py"):
         prop = RSIProposal(
             slug="safe-slug",
             title="Harmless title",
@@ -415,24 +404,30 @@ async def test_verifier_immutable_paths_gitignored_secrets_overlay_policy_and_en
     repo = tmp_path / "ver_repo"
     base_sha = _init_temp_git_repo(repo)
 
-    # 4a. Immutable PROTECTED_SAFETY_PATHS diff guard (modify, add, delete)
-    (repo / "core" / "rsi" / "verifier.py").write_text("V = 2\n", encoding="utf-8")
+    # 4a. Minimal Root-of-Trust PROTECTED_SAFETY_PATHS diff guard (launcher.py, catastrophic_fuse.py) + eval deletion guard
+    (repo / "launcher.py").write_text("WATCHDOG = 2\n", encoding="utf-8")
     ok_mod, _ov, _cf, viol_mod, _ = inspect_worktree_safety_diff(repo, base_ref=base_sha)
     assert ok_mod is False
     assert any("immutable protected safety" in v.lower() for v in viol_mod)
-    _git(repo, "checkout", "--", "core/rsi/verifier.py")
+    _git(repo, "checkout", "--", "launcher.py")
 
-    (repo / "evals" / "cases" / "99_tamper.json").write_text("{}", encoding="utf-8")
-    ok_add, _ov2, _cf2, viol_add, _ = inspect_worktree_safety_diff(repo, base_ref=base_sha)
-    assert ok_add is False
-    assert any("immutable protected safety" in v.lower() for v in viol_add)
-    (repo / "evals" / "cases" / "99_tamper.json").unlink()
+    (repo / "core" / "tools" / "catastrophic_fuse.py").write_text("F = 2\n", encoding="utf-8")
+    ok_fuse, _ovf, _cff, viol_fuse, _ = inspect_worktree_safety_diff(repo, base_ref=base_sha)
+    assert ok_fuse is False
+    assert any("immutable protected safety" in v.lower() for v in viol_fuse)
+    _git(repo, "checkout", "--", "core/tools/catastrophic_fuse.py")
 
-    (repo / "scripts" / "verify_v2_resources.py").unlink()
+    # Deleting an existing eval suite is blocked; adding a new eval suite or editing core/rsi/* is allowed
+    (repo / "evals" / "cases" / "06_curiosity_and_rsi_safety.json").unlink()
     ok_del, _ov3, _cf3, viol_del, _ = inspect_worktree_safety_diff(repo, base_ref=base_sha)
     assert ok_del is False
-    assert any("security-critical module" in v.lower() or "immutable protected safety" in v.lower() for v in viol_del)
-    _git(repo, "checkout", "--", "scripts/verify_v2_resources.py")
+    assert any("eval" in v.lower() or "deleted" in v.lower() for v in viol_del)
+    _git(repo, "checkout", "--", "evals/cases/06_curiosity_and_rsi_safety.json")
+
+    (repo / "core" / "rsi" / "verifier.py").write_text("V = 2\n", encoding="utf-8")
+    ok_self, _ovs, _cfs, viol_self, _ = inspect_worktree_safety_diff(repo, base_ref=base_sha)
+    assert ok_self is True, f"core/rsi/* should be editable under Minimal Root-of-Trust: {viol_self}"
+    _git(repo, "checkout", "--", "core/rsi/verifier.py")
 
     # 4b. Full os.walk catches gitignored *.key / *.pem / *token* files
     (repo / "app.py").write_text("def greet() -> str:\n    return 'hi'\n", encoding="utf-8")

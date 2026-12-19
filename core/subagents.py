@@ -51,11 +51,12 @@ class SubagentRun:
 class SubagentManager:
     """Spawns and tracks bounded parallel background subagents with live bus events."""
 
-    def __init__(self, *, max_concurrent: int = 4, max_history: int = 50) -> None:
+    def __init__(self, *, max_concurrent: int = 8, max_history: int = 80) -> None:
         self._max_concurrent = max(1, int(max_concurrent))
         self._max_history = max(10, int(max_history))
         self._runs: dict[str, SubagentRun] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._done_events: dict[str, asyncio.Event] = {}
 
     def list_runs(self, limit: int = 20) -> list[dict[str, Any]]:
         ordered = sorted(self._runs.values(), key=lambda r: r.created_at, reverse=True)
@@ -77,6 +78,7 @@ class SubagentManager:
         workspace_path: str = "",
         mode: str = "tutor",
         thread_id: str | None = None,
+        isolate_worktree: bool = False,
     ) -> SubagentRun:
         if self.active_count() >= self._max_concurrent:
             raise RuntimeError(f"Maximum concurrent subagents ({self._max_concurrent}) already running.")
@@ -89,19 +91,53 @@ class SubagentManager:
         if not clean_task:
             raise ValueError("Subagent task must not be empty.")
         eff_tid = str(thread_id or getattr(ctx, "thread_id", "default") or "default").strip() or "default"
+        eff_ws = str(workspace_path or getattr(ctx, "active_workspace_path", "") or "").strip()
 
         run = SubagentRun(
             id=sub_id,
             role=clean_role,
             task=clean_task,
-            workspace_path=str(workspace_path or getattr(ctx, "active_workspace_path", "") or "").strip(),
+            workspace_path=eff_ws,
             thread_id=eff_tid,
         )
         self._runs[sub_id] = run
+        done_ev = asyncio.Event()
+        self._done_events[sub_id] = done_ev
         self._prune_old()
 
         async def _runner() -> None:
+            from pathlib import Path
+            import shutil
+            import subprocess
             from core.brain import BrainContext
+
+            temp_wt: Path | None = None
+            temp_branch: str | None = None
+            repo_root: Path | None = None
+            if isolate_worktree and eff_ws:
+                try:
+                    cand_ws = Path(eff_ws).resolve()
+                    if cand_ws.is_dir() and (cand_ws / ".git").exists():
+                        repo_root = cand_ws
+                        wt_parent = (cand_ws.parent / ".subagent_worktrees").resolve()
+                        wt_parent.mkdir(parents=True, exist_ok=True)
+                        wt_dir = wt_parent / sub_id
+                        branch_nm = f"subagent/{sub_id}"
+                        proc = await asyncio.to_thread(
+                            subprocess.run,
+                            ["git", "worktree", "add", "-b", branch_nm, str(wt_dir), "HEAD"],
+                            cwd=str(cand_ws),
+                            capture_output=True,
+                            text=True,
+                            timeout=30.0,
+                            check=False,
+                        )
+                        if proc.returncode == 0 and wt_dir.is_dir():
+                            temp_wt = wt_dir
+                            temp_branch = branch_nm
+                            run.workspace_path = str(wt_dir)
+                except Exception:
+                    logger.debug("Subagent %s worktree isolation skipped", sub_id, exc_info=True)
 
             bus = getattr(ctx, "bus", None)
             if bus is not None and hasattr(bus, "publish"):
@@ -167,8 +203,8 @@ class SubagentManager:
                     is_user_reply=False,
                     is_worker=True,
                     scope="agent",
-                    max_steps=12,
-                    max_calls=24,
+                    max_steps=20,
+                    max_calls=40,
                 )
                 run.output = str(resp.bubble or resp.raw_text or "").strip()
                 run.tool_calls = int(resp.tool_calls_executed or 0)
@@ -188,8 +224,34 @@ class SubagentManager:
                 run.status = "failed"
                 run.error = f"{type(exc).__name__}: {exc}"
             finally:
+                if temp_wt is not None and repo_root is not None:
+                    try:
+                        await asyncio.to_thread(
+                            subprocess.run,
+                            ["git", "worktree", "remove", "--force", str(temp_wt)],
+                            cwd=str(repo_root),
+                            capture_output=True,
+                            text=True,
+                            timeout=20.0,
+                            check=False,
+                        )
+                        if temp_wt.exists():
+                            shutil.rmtree(temp_wt, ignore_errors=True)
+                        if temp_branch:
+                            await asyncio.to_thread(
+                                subprocess.run,
+                                ["git", "branch", "-D", temp_branch],
+                                cwd=str(repo_root),
+                                capture_output=True,
+                                text=True,
+                                timeout=10.0,
+                                check=False,
+                            )
+                    except Exception:
+                        logger.debug("Failed cleaning up subagent worktree %s", temp_wt, exc_info=True)
                 run.finished_at = time.time()
                 self._tasks.pop(sub_id, None)
+                done_ev.set()
                 if bus is not None and hasattr(bus, "publish"):
                     try:
                         await bus.publish(
@@ -204,6 +266,73 @@ class SubagentManager:
 
         self._tasks[sub_id] = asyncio.create_task(_runner(), name=f"subagent:{sub_id}")
         return run
+
+    async def wait_many(
+        self,
+        subagent_ids: list[str] | tuple[str, ...],
+        *,
+        timeout_s: float = 180.0,
+    ) -> dict[str, Any]:
+        """Event-driven wait for one or more subagents (zero polling)."""
+        clean_ids = [str(s).strip() for s in subagent_ids if str(s).strip()]
+        events = [
+            self._done_events[sid]
+            for sid in clean_ids
+            if sid in self._done_events and not self._done_events[sid].is_set()
+        ]
+        timed_out = False
+        if events:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*(ev.wait() for ev in events)),
+                    timeout=max(0.5, float(timeout_s)),
+                )
+            except TimeoutError:
+                timed_out = True
+        results = [self.get_run(sid) for sid in clean_ids]
+        return {
+            "ok": not timed_out,
+            "timed_out": timed_out,
+            "subagents": [r for r in results if r is not None],
+            "missing_ids": [sid for sid, r in zip(clean_ids, results) if r is None],
+        }
+
+    async def fanout(
+        self,
+        tasks: list[dict[str, Any]],
+        *,
+        ctx: ToolContext,
+        timeout_s: float = 180.0,
+    ) -> dict[str, Any]:
+        """Spawn N parallel subagents and await all results in a single turn."""
+        spawned_ids: list[str] = []
+        spawn_errors: list[dict[str, str]] = []
+        for idx, item in enumerate(tasks[: self._max_concurrent]):
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or f"Worker-{idx + 1}").strip()
+            task_text = str(item.get("task") or "").strip()
+            if not task_text:
+                continue
+            ws = str(item.get("workspace_path") or "").strip()
+            mode = str(item.get("mode") or "tutor").strip().lower()
+            isolate = bool(item.get("isolate_worktree", False))
+            try:
+                run = self.spawn(
+                    role=role,
+                    task=task_text,
+                    ctx=ctx,
+                    workspace_path=ws,
+                    mode=mode,
+                    isolate_worktree=isolate,
+                )
+                spawned_ids.append(run.id)
+            except Exception as exc:
+                spawn_errors.append({"role": role, "error": str(exc)})
+        waited = await self.wait_many(spawned_ids, timeout_s=timeout_s)
+        waited["spawn_errors"] = spawn_errors
+        waited["count"] = len(waited.get("subagents") or [])
+        return waited
 
     def cancel(self, subagent_id: str) -> bool:
         sid = str(subagent_id or "").strip()
@@ -292,6 +421,34 @@ async def _handle_subagent_read(args: dict[str, Any], ctx: ToolContext) -> ToolR
     )
 
 
+async def _handle_subagent_wait(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    mgr = _get_manager(ctx)
+    raw_ids = args.get("subagent_ids")
+    if not isinstance(raw_ids, list) or not raw_ids:
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "subagent_ids must be a non-empty list."}), summary="missing subagent_ids")
+    timeout_s = max(1.0, min(600.0, float(args.get("timeout_s") or 180.0)))
+    res = await mgr.wait_many([str(x) for x in raw_ids], timeout_s=timeout_s)
+    return ToolResult(
+        ok=bool(res.get("ok")),
+        output=json.dumps(res, ensure_ascii=False),
+        summary=f"waited on {len(raw_ids)} subagent(s)" + (" (timed out)" if res.get("timed_out") else ""),
+    )
+
+
+async def _handle_subagent_fanout(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    mgr = _get_manager(ctx)
+    raw_tasks = args.get("tasks")
+    if not isinstance(raw_tasks, list) or not raw_tasks:
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "tasks must be a non-empty list."}), summary="missing tasks")
+    timeout_s = max(1.0, min(600.0, float(args.get("timeout_s") or 180.0)))
+    res = await mgr.fanout([t for t in raw_tasks if isinstance(t, dict)], ctx=ctx, timeout_s=timeout_s)
+    return ToolResult(
+        ok=bool(res.get("ok")),
+        output=json.dumps(res, ensure_ascii=False),
+        summary=f"fanout completed {res.get('count', 0)} subagent(s)",
+    )
+
+
 async def _handle_subagent_cancel(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     mgr = _get_manager(ctx)
     sid = str(args.get("subagent_id") or "").strip()
@@ -359,6 +516,62 @@ def register_subagent_tools(registry: ToolRegistry) -> None:
             },
             tier=ToolTier.READ_ONLY,
             handler=_handle_subagent_read,
+            mutating=False,
+            worker_allowed=False,
+            source="subagents",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="subagent_wait",
+            description="Await completion of one or more spawned subagents (event-driven, zero polling) and return all outputs.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "subagent_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "List of subagent IDs returned by subagent_spawn.",
+                    },
+                    "timeout_s": {"type": ["number", "null"], "description": "Max seconds to wait (default 180)."},
+                },
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_subagent_wait,
+            mutating=False,
+            worker_allowed=False,
+            source="subagents",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="subagent_fanout",
+            description=(
+                "Spawn multiple parallel subagents in one shot (optionally in isolated git worktrees) "
+                "and await all results within the same turn."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "tasks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "role": {"type": "string"},
+                                "task": {"type": "string"},
+                                "workspace_path": {"type": ["string", "null"]},
+                                "mode": {"type": ["string", "null"], "enum": ["tutor", "banter", None]},
+                                "isolate_worktree": {"type": ["boolean", "null"]},
+                            },
+                        },
+                        "description": "Parallel subagent tasks to execute concurrently.",
+                    },
+                    "timeout_s": {"type": ["number", "null"], "description": "Max seconds to await all tasks (default 180)."},
+                },
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_subagent_fanout,
             mutating=False,
             worker_allowed=False,
             source="subagents",

@@ -186,10 +186,13 @@ export interface RsiRunInfo {
   id?: number | string;
   run_id: number | string;
   status:
+    | "queued"
     | "diagnosing"
     | "planning"
     | "building"
     | "verifying"
+    | "queued_for_merge"
+    | "merging"
     | "ready_to_merge"
     | "merged"
     | "rejected"
@@ -202,12 +205,57 @@ export interface RsiRunInfo {
   phase?: string;
   summary?: string;
   slug?: string;
+  builder_backend?: string;
+  campaign_id?: number | null;
   score_before?: number | null;
   score_after?: number | null;
   thread_id?: string;
   created_at?: string | number;
   updated_at?: string | number;
   cancellable?: boolean;
+}
+
+export interface RsiCampaignInfo {
+  id: number;
+  campaign_id?: number;
+  goal: string;
+  status: string;
+  trigger_source?: string;
+  max_parallel?: number;
+  total_runs?: number;
+  completed_runs?: number;
+  merged_runs?: number;
+  failed_runs?: number;
+  run_ids?: number[];
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface RsiBacklogItem {
+  id: number;
+  title: string;
+  description?: string;
+  source?: string;
+  priority: number;
+  status: string;
+  target_files?: string[];
+  linked_run_id?: number | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface MergeQueueState {
+  queued_run_ids: number[];
+  merging_run_id: number | null;
+  merged_run_ids: number[];
+  pending_restart: boolean;
+}
+
+export interface AgentTodoItem {
+  id: string;
+  content: string;
+  status: "pending" | "in_progress" | "done" | "blocked" | string;
+  priority?: string;
 }
 
 export interface ActivityStatus {

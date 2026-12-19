@@ -94,16 +94,34 @@ ACTIVITY_TRIGGER_SOURCES: tuple[str, ...] = (
 )
 VALID_RSI_TRIGGER_SOURCES: tuple[str, ...] = ("self_diagnosis", "user_request")
 VALID_RSI_STATUSES: tuple[str, ...] = (
+    "queued",
     "diagnosing",
     "planning",
     "building",
     "verifying",
+    "queued_for_merge",
+    "merging",
     "ready_to_merge",
     "merged",
     "rejected",
     "failed",
     "rolled_back",
     "cancelled",
+)
+VALID_RSI_CAMPAIGN_STATUSES: tuple[str, ...] = (
+    "scouting",
+    "running",
+    "merging",
+    "completed",
+    "partial",
+    "failed",
+    "cancelled",
+)
+VALID_RSI_BACKLOG_STATUSES: tuple[str, ...] = (
+    "open",
+    "in_progress",
+    "resolved",
+    "dismissed",
 )
 _RSI_UNSET: Any = object()
 _RSI_QUOTA_ELIGIBLE_SQL: str = (
@@ -1337,6 +1355,52 @@ class MemoryStore:
                     ON background_jobs(status, run_after ASC, id ASC)
                 """,
                 """
+                CREATE TABLE IF NOT EXISTS rsi_campaigns (
+                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at      TEXT NOT NULL,
+                    updated_at      TEXT NOT NULL,
+                    goal            TEXT NOT NULL DEFAULT '',
+                    trigger_source  TEXT NOT NULL CHECK (trigger_source IN ('self_diagnosis', 'user_request')),
+                    status          TEXT NOT NULL DEFAULT 'scouting' CHECK (status IN (
+                        'scouting', 'running', 'merging', 'completed', 'partial', 'failed', 'cancelled'
+                    )),
+                    requested_count INTEGER NOT NULL DEFAULT 1,
+                    total_runs      INTEGER NOT NULL DEFAULT 0,
+                    merged_runs     INTEGER NOT NULL DEFAULT 0,
+                    failed_runs     INTEGER NOT NULL DEFAULT 0,
+                    pre_batch_sha   TEXT NULL,
+                    thread_id       TEXT NOT NULL DEFAULT 'default',
+                    summary         TEXT NOT NULL DEFAULT ''
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_rsi_campaigns_created
+                    ON rsi_campaigns(created_at DESC, id DESC)
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS rsi_backlog (
+                    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at           TEXT NOT NULL,
+                    updated_at           TEXT NOT NULL,
+                    fingerprint          TEXT NOT NULL UNIQUE,
+                    source               TEXT NOT NULL DEFAULT 'code_audit',
+                    priority             INTEGER NOT NULL DEFAULT 5 CHECK (priority BETWEEN 1 AND 10),
+                    status               TEXT NOT NULL DEFAULT 'open' CHECK (status IN (
+                        'open', 'in_progress', 'resolved', 'dismissed'
+                    )),
+                    title                TEXT NOT NULL,
+                    problem_statement    TEXT NOT NULL DEFAULT '',
+                    suggested_files_json TEXT NOT NULL DEFAULT '[]',
+                    evidence_json        TEXT NOT NULL DEFAULT '{}',
+                    occurrence_count     INTEGER NOT NULL DEFAULT 1,
+                    linked_run_id        INTEGER NULL
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_rsi_backlog_status_prio
+                    ON rsi_backlog(status, priority DESC, updated_at DESC)
+                """,
+                """
                 CREATE TABLE IF NOT EXISTS rsi_runs (
                     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
                     created_at          TEXT NOT NULL,
@@ -1345,7 +1409,8 @@ class MemoryStore:
                     title               TEXT NOT NULL,
                     trigger_source      TEXT NOT NULL CHECK (trigger_source IN ('self_diagnosis', 'user_request')),
                     status              TEXT NOT NULL CHECK (status IN (
-                        'diagnosing', 'planning', 'building', 'verifying',
+                        'queued', 'diagnosing', 'planning', 'building', 'verifying',
+                        'queued_for_merge', 'merging',
                         'ready_to_merge', 'merged', 'rejected', 'failed', 'rolled_back', 'cancelled'
                     )),
                     proposal_json       TEXT NOT NULL,
@@ -1356,7 +1421,11 @@ class MemoryStore:
                     base_sha            TEXT NULL,
                     diff_stat           TEXT NULL,
                     verification_json   TEXT NULL,
-                    error               TEXT NULL
+                    error               TEXT NULL,
+                    campaign_id         INTEGER NULL,
+                    builder_backend     TEXT NOT NULL DEFAULT 'agy',
+                    merge_commit_sha    TEXT NULL,
+                    thread_id           TEXT NOT NULL DEFAULT 'default'
                 )
                 """,
                 """
@@ -1859,6 +1928,105 @@ class MemoryStore:
                         "CREATE INDEX IF NOT EXISTS idx_open_loops_zeigarnik "
                         "ON open_loops(status, unresolved_tension DESC, created_at DESC)"
                     )
+
+                    # Atomic rsi_runs table rebuild to widen status CHECK & add parallel campaign/merge columns
+                    rsi_tbl_row = conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'rsi_runs'"
+                    ).fetchone()
+                    rsi_sql = str(rsi_tbl_row["sql"] or "") if rsi_tbl_row is not None else ""
+                    rsi_cols = {
+                        str(r["name"])
+                        for r in conn.execute("PRAGMA table_info(rsi_runs)").fetchall()
+                    }
+                    if (
+                        "'queued_for_merge'" not in rsi_sql
+                        or "'merging'" not in rsi_sql
+                        or not {"campaign_id", "builder_backend", "merge_commit_sha", "thread_id"}.issubset(rsi_cols)
+                    ):
+                        conn.execute("DROP TABLE IF EXISTS rsi_runs_new")
+                        conn.execute(
+                            """
+                            CREATE TABLE rsi_runs_new (
+                                id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                                created_at          TEXT NOT NULL,
+                                updated_at          TEXT NOT NULL,
+                                slug                TEXT NOT NULL,
+                                title               TEXT NOT NULL,
+                                trigger_source      TEXT NOT NULL CHECK (trigger_source IN ('self_diagnosis', 'user_request')),
+                                status              TEXT NOT NULL CHECK (status IN (
+                                    'queued', 'diagnosing', 'planning', 'building', 'verifying',
+                                    'queued_for_merge', 'merging',
+                                    'ready_to_merge', 'merged', 'rejected', 'failed', 'rolled_back', 'cancelled'
+                                )),
+                                proposal_json       TEXT NOT NULL,
+                                agy_conversation_id TEXT NULL,
+                                transcript_json     TEXT NULL,
+                                worktree_path       TEXT NULL,
+                                branch_name         TEXT NULL,
+                                base_sha            TEXT NULL,
+                                diff_stat           TEXT NULL,
+                                verification_json   TEXT NULL,
+                                error               TEXT NULL,
+                                campaign_id         INTEGER NULL,
+                                builder_backend     TEXT NOT NULL DEFAULT 'agy',
+                                merge_commit_sha    TEXT NULL,
+                                thread_id           TEXT NOT NULL DEFAULT 'default'
+                            )
+                            """
+                        )
+                        base_rsi_cols = [
+                            "id",
+                            "created_at",
+                            "updated_at",
+                            "slug",
+                            "title",
+                            "trigger_source",
+                            "status",
+                            "proposal_json",
+                            "agy_conversation_id",
+                            "transcript_json",
+                            "worktree_path",
+                            "branch_name",
+                            "base_sha",
+                            "diff_stat",
+                            "verification_json",
+                            "error",
+                        ]
+                        for extra_col in ("campaign_id", "builder_backend", "merge_commit_sha", "thread_id"):
+                            if extra_col in rsi_cols:
+                                base_rsi_cols.append(extra_col)
+                        rsi_col_csv = ", ".join(base_rsi_cols)
+                        conn.execute(
+                            f"INSERT INTO rsi_runs_new ({rsi_col_csv}) SELECT {rsi_col_csv} FROM rsi_runs"
+                        )
+                        conn.execute("DROP TABLE rsi_runs")
+                        conn.execute("ALTER TABLE rsi_runs_new RENAME TO rsi_runs")
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS idx_rsi_runs_created ON rsi_runs(created_at DESC, id DESC)"
+                        )
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS idx_rsi_runs_status ON rsi_runs(status, updated_at DESC)"
+                        )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_rsi_runs_campaign ON rsi_runs(campaign_id, id DESC)"
+                    )
+
+                    # Idempotent project_runs parallel worktree column migrations
+                    pr_cols = {
+                        str(r["name"])
+                        for r in conn.execute("PRAGMA table_info(project_runs)").fetchall()
+                    }
+                    for col_name, col_ddl in (
+                        ("batch_id", "TEXT NULL"),
+                        ("worktree_path", "TEXT NULL"),
+                        ("branch_name", "TEXT NULL"),
+                        ("base_sha", "TEXT NULL"),
+                        ("builder_backend", "TEXT NOT NULL DEFAULT 'agy'"),
+                        ("verification_json", "TEXT NULL"),
+                        ("merged_sha", "TEXT NULL"),
+                    ):
+                        if col_name not in pr_cols:
+                            conn.execute(f"ALTER TABLE project_runs ADD COLUMN {col_name} {col_ddl}")
 
                     # Idempotent Job #1 '{' backfill
                     bad_job_rows = conn.execute(
@@ -3926,6 +4094,7 @@ class MemoryStore:
             except (json.JSONDecodeError, TypeError, ValueError):
                 verification = {}
 
+        keys = row.keys()
         return {
             "id": int(row["id"]),
             "created_at": str(row["created_at"]),
@@ -3946,6 +4115,14 @@ class MemoryStore:
             "verification_json": str(verification_raw) if verification_raw is not None else None,
             "verification": verification,
             "error": str(row["error"]) if row["error"] is not None else None,
+            "campaign_id": int(row["campaign_id"]) if ("campaign_id" in keys and row["campaign_id"] is not None) else None,
+            "builder_backend": str(row["builder_backend"] or "agy") if "builder_backend" in keys else "agy",
+            "merge_commit_sha": (
+                str(row["merge_commit_sha"])
+                if ("merge_commit_sha" in keys and row["merge_commit_sha"] is not None)
+                else None
+            ),
+            "thread_id": str(row["thread_id"] or "default") if "thread_id" in keys else "default",
         }
 
     def create_rsi_run(
@@ -3959,6 +4136,9 @@ class MemoryStore:
         worktree_path: str | None = None,
         branch_name: str | None = None,
         base_sha: str | None = None,
+        campaign_id: int | None = None,
+        builder_backend: str = "agy",
+        thread_id: str = "default",
         now: float | int | datetime | str | None = None,
     ) -> dict[str, Any]:
         src = str(trigger_source).strip().lower()
@@ -3969,6 +4149,8 @@ class MemoryStore:
             raise ValueError(f"Invalid RSI status: {status!r}")
         clean_slug = str(slug or "").strip() or "rsi-upgrade"
         clean_title = str(title or "").strip() or clean_slug
+        clean_backend = str(builder_backend or "agy").strip().lower() or "agy"
+        clean_tid = str(thread_id or "default").strip() or "default"
         proposal_json = (
             json.dumps(dict(proposal), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
             if isinstance(proposal, Mapping)
@@ -3980,9 +4162,10 @@ class MemoryStore:
                 """
                 INSERT INTO rsi_runs (
                     created_at, updated_at, slug, title, trigger_source, status,
-                    proposal_json, worktree_path, branch_name, base_sha
+                    proposal_json, worktree_path, branch_name, base_sha,
+                    campaign_id, builder_backend, thread_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     now_iso,
@@ -3995,6 +4178,9 @@ class MemoryStore:
                     worktree_path,
                     branch_name,
                     base_sha,
+                    int(campaign_id) if campaign_id is not None else None,
+                    clean_backend,
+                    clean_tid,
                 ),
             )
             rid = int(cur.lastrowid)
@@ -4017,6 +4203,10 @@ class MemoryStore:
         diff_stat: Any = _RSI_UNSET,
         verification: Any = _RSI_UNSET,
         error: Any = _RSI_UNSET,
+        campaign_id: Any = _RSI_UNSET,
+        builder_backend: Any = _RSI_UNSET,
+        merge_commit_sha: Any = _RSI_UNSET,
+        thread_id: Any = _RSI_UNSET,
         now: float | int | datetime | str | None = None,
     ) -> dict[str, Any] | None:
         now_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
@@ -4085,6 +4275,18 @@ class MemoryStore:
         if error is not _RSI_UNSET:
             sets.append("error = ?")
             params.append(None if error is None else str(error))
+        if campaign_id is not _RSI_UNSET:
+            sets.append("campaign_id = ?")
+            params.append(None if campaign_id is None else int(campaign_id))
+        if builder_backend is not _RSI_UNSET:
+            sets.append("builder_backend = ?")
+            params.append(str(builder_backend or "agy").strip().lower() or "agy")
+        if merge_commit_sha is not _RSI_UNSET:
+            sets.append("merge_commit_sha = ?")
+            params.append(None if merge_commit_sha is None else str(merge_commit_sha))
+        if thread_id is not _RSI_UNSET:
+            sets.append("thread_id = ?")
+            params.append(str(thread_id or "default").strip() or "default")
 
         params.append(int(run_id))
         with self._write_tx() as conn:
@@ -4166,6 +4368,322 @@ class MemoryStore:
         with self._write_tx() as conn:
             cur = conn.execute("DELETE FROM rsi_runs WHERE id = ?", (int(run_id),))
         return cur.rowcount > 0
+
+    def recover_interrupted_rsi_runs(self, now: float | int | datetime | str | None = None) -> int:
+        now_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE rsi_runs
+                SET status = 'failed',
+                    updated_at = ?,
+                    error = COALESCE(error, 'Interrupted by process restart')
+                WHERE status IN ('queued', 'diagnosing', 'planning', 'building', 'verifying', 'queued_for_merge', 'merging')
+                """,
+                (now_iso,),
+            )
+            conn.execute(
+                """
+                UPDATE rsi_campaigns
+                SET status = 'failed',
+                    updated_at = ?,
+                    summary = CASE WHEN summary = '' THEN 'Interrupted by process restart' ELSE summary END
+                WHERE status IN ('scouting', 'running', 'merging')
+                """,
+                (now_iso,),
+            )
+        return int(cur.rowcount or 0)
+
+    @staticmethod
+    def _row_to_rsi_campaign_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+            "goal": str(row["goal"] or ""),
+            "trigger_source": str(row["trigger_source"]),
+            "status": str(row["status"]),
+            "requested_count": int(row["requested_count"] or 1),
+            "total_runs": int(row["total_runs"] or 0),
+            "merged_runs": int(row["merged_runs"] or 0),
+            "failed_runs": int(row["failed_runs"] or 0),
+            "pre_batch_sha": str(row["pre_batch_sha"]) if row["pre_batch_sha"] is not None else None,
+            "thread_id": str(row["thread_id"] or "default"),
+            "summary": str(row["summary"] or ""),
+        }
+
+    def create_rsi_campaign(
+        self,
+        *,
+        goal: str = "",
+        trigger_source: str = "user_request",
+        requested_count: int = 1,
+        pre_batch_sha: str | None = None,
+        thread_id: str = "default",
+        status: str = "scouting",
+        now: float | int | datetime | str | None = None,
+    ) -> dict[str, Any]:
+        src = str(trigger_source or "user_request").strip().lower()
+        if src not in VALID_RSI_TRIGGER_SOURCES:
+            raise ValueError(f"Invalid RSI trigger_source: {trigger_source!r}")
+        st = str(status or "scouting").strip().lower()
+        if st not in VALID_RSI_CAMPAIGN_STATUSES:
+            raise ValueError(f"Invalid RSI campaign status: {status!r}")
+        now_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO rsi_campaigns (
+                    created_at, updated_at, goal, trigger_source, status,
+                    requested_count, pre_batch_sha, thread_id
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now_iso,
+                    now_iso,
+                    str(goal or ""),
+                    src,
+                    st,
+                    max(1, int(requested_count)),
+                    pre_batch_sha,
+                    str(thread_id or "default").strip() or "default",
+                ),
+            )
+            cid = int(cur.lastrowid)
+            row = conn.execute("SELECT * FROM rsi_campaigns WHERE id = ?", (cid,)).fetchone()
+        return self._row_to_rsi_campaign_dict(row)
+
+    def update_rsi_campaign(
+        self,
+        campaign_id: int,
+        *,
+        status: Any = _RSI_UNSET,
+        total_runs: Any = _RSI_UNSET,
+        merged_runs: Any = _RSI_UNSET,
+        failed_runs: Any = _RSI_UNSET,
+        pre_batch_sha: Any = _RSI_UNSET,
+        summary: Any = _RSI_UNSET,
+        now: float | int | datetime | str | None = None,
+    ) -> dict[str, Any] | None:
+        now_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        sets: list[str] = ["updated_at = ?"]
+        params: list[Any] = [now_iso]
+        if status is not _RSI_UNSET:
+            st = str(status).strip().lower()
+            if st not in VALID_RSI_CAMPAIGN_STATUSES:
+                raise ValueError(f"Invalid RSI campaign status: {status!r}")
+            sets.append("status = ?")
+            params.append(st)
+        if total_runs is not _RSI_UNSET:
+            sets.append("total_runs = ?")
+            params.append(max(0, int(total_runs)))
+        if merged_runs is not _RSI_UNSET:
+            sets.append("merged_runs = ?")
+            params.append(max(0, int(merged_runs)))
+        if failed_runs is not _RSI_UNSET:
+            sets.append("failed_runs = ?")
+            params.append(max(0, int(failed_runs)))
+        if pre_batch_sha is not _RSI_UNSET:
+            sets.append("pre_batch_sha = ?")
+            params.append(None if pre_batch_sha is None else str(pre_batch_sha))
+        if summary is not _RSI_UNSET:
+            sets.append("summary = ?")
+            params.append(str(summary or ""))
+        params.append(int(campaign_id))
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                f"UPDATE rsi_campaigns SET {', '.join(sets)} WHERE id = ?",
+                params,
+            )
+            if cur.rowcount <= 0:
+                return None
+            row = conn.execute("SELECT * FROM rsi_campaigns WHERE id = ?", (int(campaign_id),)).fetchone()
+        return self._row_to_rsi_campaign_dict(row) if row is not None else None
+
+    def get_rsi_campaign(self, campaign_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute("SELECT * FROM rsi_campaigns WHERE id = ?", (int(campaign_id),)).fetchone()
+        return self._row_to_rsi_campaign_dict(row) if row is not None else None
+
+    def list_rsi_campaigns(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        eff_limit = max(0, int(limit))
+        if eff_limit <= 0:
+            return []
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(
+                "SELECT * FROM rsi_campaigns ORDER BY id DESC LIMIT ?",
+                (eff_limit,),
+            ).fetchall()
+        return [self._row_to_rsi_campaign_dict(r) for r in rows]
+
+    @staticmethod
+    def _row_to_rsi_backlog_dict(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            files = json.loads(str(row["suggested_files_json"] or "[]"))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            files = []
+        try:
+            evidence = json.loads(str(row["evidence_json"] or "{}"))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            evidence = {}
+        return {
+            "id": int(row["id"]),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+            "fingerprint": str(row["fingerprint"]),
+            "source": str(row["source"]),
+            "priority": int(row["priority"]),
+            "status": str(row["status"]),
+            "title": str(row["title"]),
+            "problem_statement": str(row["problem_statement"] or ""),
+            "suggested_files": [str(f) for f in files] if isinstance(files, list) else [],
+            "evidence": evidence if isinstance(evidence, dict) else {},
+            "occurrence_count": int(row["occurrence_count"] or 1),
+            "linked_run_id": int(row["linked_run_id"]) if row["linked_run_id"] is not None else None,
+        }
+
+    def upsert_rsi_backlog_item(
+        self,
+        *,
+        fingerprint: str,
+        title: str,
+        problem_statement: str = "",
+        source: str = "code_audit",
+        priority: int = 5,
+        suggested_files: Sequence[str] = (),
+        evidence: Mapping[str, Any] | None = None,
+        now: float | int | datetime | str | None = None,
+    ) -> dict[str, Any]:
+        fp = str(fingerprint or "").strip() or hashlib.sha256(f"{source}:{title}".encode("utf-8")).hexdigest()[:24]
+        clean_title = str(title or "").strip()[:200] or "RSI improvement item"
+        clean_prob = str(problem_statement or "").strip()[:4000]
+        clean_src = str(source or "code_audit").strip().lower() or "code_audit"
+        eff_prio = max(1, min(10, int(priority)))
+        files_json = json.dumps([str(f) for f in suggested_files if str(f).strip()][:20], ensure_ascii=True)
+        ev_json = json.dumps(dict(evidence or {}), ensure_ascii=True, sort_keys=True)
+        now_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        with self._write_tx() as conn:
+            existing = conn.execute(
+                "SELECT * FROM rsi_backlog WHERE fingerprint = ?",
+                (fp,),
+            ).fetchone()
+            if existing is not None:
+                new_prio = max(int(existing["priority"]), eff_prio)
+                new_count = int(existing["occurrence_count"] or 1) + 1
+                new_status = "open" if str(existing["status"]) == "dismissed" else str(existing["status"])
+                conn.execute(
+                    """
+                    UPDATE rsi_backlog
+                    SET updated_at = ?, priority = ?, occurrence_count = ?, status = ?,
+                        problem_statement = CASE WHEN ? != '' THEN ? ELSE problem_statement END,
+                        evidence_json = ?
+                    WHERE id = ?
+                    """,
+                    (now_iso, new_prio, new_count, new_status, clean_prob, clean_prob, ev_json, int(existing["id"])),
+                )
+                row = conn.execute("SELECT * FROM rsi_backlog WHERE id = ?", (int(existing["id"]),)).fetchone()
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO rsi_backlog (
+                        created_at, updated_at, fingerprint, source, priority, status,
+                        title, problem_statement, suggested_files_json, evidence_json, occurrence_count
+                    )
+                    VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, 1)
+                    """,
+                    (now_iso, now_iso, fp, clean_src, eff_prio, clean_title, clean_prob, files_json, ev_json),
+                )
+                row = conn.execute("SELECT * FROM rsi_backlog WHERE id = ?", (int(cur.lastrowid),)).fetchone()
+        return self._row_to_rsi_backlog_dict(row)
+
+    def get_rsi_backlog_item(self, item_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute("SELECT * FROM rsi_backlog WHERE id = ?", (int(item_id),)).fetchone()
+        return self._row_to_rsi_backlog_dict(row) if row is not None else None
+
+    def list_rsi_backlog(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        eff_limit = max(0, int(limit))
+        if eff_limit <= 0:
+            return []
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None and str(status).strip() and str(status).strip().lower() != "all":
+            st = str(status).strip().lower()
+            if st not in VALID_RSI_BACKLOG_STATUSES:
+                raise ValueError(f"Invalid RSI backlog status: {status!r}")
+            clauses.append("status = ?")
+            params.append(st)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM rsi_backlog {where_sql} ORDER BY priority DESC, occurrence_count DESC, id DESC LIMIT ?"
+        params.append(eff_limit)
+        with self._lock:
+            conn = self._require_conn()
+            rows = conn.execute(sql, params).fetchall()
+        return [self._row_to_rsi_backlog_dict(r) for r in rows]
+
+    def update_rsi_backlog_item(
+        self,
+        item_id: int,
+        *,
+        status: Any = _RSI_UNSET,
+        priority: Any = _RSI_UNSET,
+        linked_run_id: Any = _RSI_UNSET,
+        now: float | int | datetime | str | None = None,
+    ) -> dict[str, Any] | None:
+        now_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        sets: list[str] = ["updated_at = ?"]
+        params: list[Any] = [now_iso]
+        if status is not _RSI_UNSET:
+            st = str(status).strip().lower()
+            if st not in VALID_RSI_BACKLOG_STATUSES:
+                raise ValueError(f"Invalid RSI backlog status: {status!r}")
+            sets.append("status = ?")
+            params.append(st)
+        if priority is not _RSI_UNSET:
+            sets.append("priority = ?")
+            params.append(max(1, min(10, int(priority))))
+        if linked_run_id is not _RSI_UNSET:
+            sets.append("linked_run_id = ?")
+            params.append(None if linked_run_id is None else int(linked_run_id))
+        params.append(int(item_id))
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                f"UPDATE rsi_backlog SET {', '.join(sets)} WHERE id = ?",
+                params,
+            )
+            if cur.rowcount <= 0:
+                return None
+            row = conn.execute("SELECT * FROM rsi_backlog WHERE id = ?", (int(item_id),)).fetchone()
+        return self._row_to_rsi_backlog_dict(row) if row is not None else None
+
+    def render_rsi_backlog_markdown(self, target_path: Path | str) -> None:
+        items = self.list_rsi_backlog(limit=60)
+        lines = ["# Kiri Autonomous RSI Backlog", ""]
+        if not items:
+            lines.append("_No open or recorded RSI backlog items yet._")
+        else:
+            for it in items:
+                files = ", ".join(it["suggested_files"][:5]) if it["suggested_files"] else "auto"
+                lines.append(
+                    f"- [#{it['id']}] **[{it['status'].upper()} | P{it['priority']} | x{it['occurrence_count']}]** "
+                    f"{it['title']} (`{it['source']}`; files: `{files}`)"
+                )
+                if it["problem_statement"]:
+                    lines.append(f"  - {it['problem_statement'][:260]}")
+        out_path = Path(target_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out_path.with_name(f".{out_path.name}.{os.getpid()}.tmp")
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(tmp, out_path)
 
     def count_rsi_runs_today(
         self,
@@ -5207,6 +5725,17 @@ class MemoryStore:
             except (json.JSONDecodeError, TypeError, ValueError):
                 changed_files = None
 
+        keys = row.keys()
+        ver_raw = row["verification_json"] if "verification_json" in keys else None
+        verification: dict[str, Any] | None = None
+        if ver_raw is not None:
+            try:
+                loaded_ver = json.loads(str(ver_raw))
+                if isinstance(loaded_ver, dict):
+                    verification = loaded_ver
+            except (json.JSONDecodeError, TypeError, ValueError):
+                verification = None
+
         return {
             "id": int(row["id"]),
             "project_id": int(row["project_id"]),
@@ -5240,6 +5769,18 @@ class MemoryStore:
             "changed_files_json": str(changed_raw) if changed_raw is not None else None,
             "changed_files": changed_files,
             "notified": bool(row["notified"]),
+            "batch_id": str(row["batch_id"]) if ("batch_id" in keys and row["batch_id"] is not None) else None,
+            "worktree_path": (
+                str(row["worktree_path"]) if ("worktree_path" in keys and row["worktree_path"] is not None) else None
+            ),
+            "branch_name": (
+                str(row["branch_name"]) if ("branch_name" in keys and row["branch_name"] is not None) else None
+            ),
+            "base_sha": str(row["base_sha"]) if ("base_sha" in keys and row["base_sha"] is not None) else None,
+            "builder_backend": str(row["builder_backend"] or "agy") if "builder_backend" in keys else "agy",
+            "verification_json": str(ver_raw) if ver_raw is not None else None,
+            "verification": verification,
+            "merged_sha": str(row["merged_sha"]) if ("merged_sha" in keys and row["merged_sha"] is not None) else None,
         }
 
     def create_project(
@@ -5390,6 +5931,11 @@ class MemoryStore:
         parent_run_id: int | None = None,
         agy_conversation_id: str | None = None,
         settings_json: Mapping[str, Any] | str = "{}",
+        batch_id: str | None = None,
+        worktree_path: str | None = None,
+        branch_name: str | None = None,
+        base_sha: str | None = None,
+        builder_backend: str = "agy",
         now: float | int | datetime | str | None = None,
     ) -> dict[str, Any]:
         clean_mode = str(mode or "").strip().lower()
@@ -5418,9 +5964,10 @@ class MemoryStore:
                 INSERT INTO project_runs (
                     project_id, parent_run_id, created_at, updated_at,
                     trigger_source, mode, transport, status, task,
-                    agy_conversation_id, settings_json
+                    agy_conversation_id, settings_json,
+                    batch_id, worktree_path, branch_name, base_sha, builder_backend
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     int(project_id),
@@ -5434,6 +5981,11 @@ class MemoryStore:
                     str(task or ""),
                     conv_str,
                     settings_str,
+                    batch_id,
+                    worktree_path,
+                    branch_name,
+                    base_sha,
+                    str(builder_backend or "agy").strip().lower() or "agy",
                 ),
             )
             rid = int(cur.lastrowid)
@@ -5460,6 +6012,13 @@ class MemoryStore:
         pre_snapshot: Any = _PROJECT_UNSET,
         changed_files: Any = _PROJECT_UNSET,
         notified: Any = _PROJECT_UNSET,
+        batch_id: Any = _PROJECT_UNSET,
+        worktree_path: Any = _PROJECT_UNSET,
+        branch_name: Any = _PROJECT_UNSET,
+        base_sha: Any = _PROJECT_UNSET,
+        builder_backend: Any = _PROJECT_UNSET,
+        verification: Any = _PROJECT_UNSET,
+        merged_sha: Any = _PROJECT_UNSET,
         now: float | int | datetime | str | None = None,
     ) -> dict[str, Any] | None:
         now_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
@@ -5558,6 +6117,36 @@ class MemoryStore:
         if notified is not _PROJECT_UNSET:
             sets.append("notified = ?")
             params.append(1 if notified else 0)
+        if batch_id is not _PROJECT_UNSET:
+            sets.append("batch_id = ?")
+            params.append(None if batch_id is None else str(batch_id))
+        if worktree_path is not _PROJECT_UNSET:
+            sets.append("worktree_path = ?")
+            params.append(None if worktree_path is None else str(worktree_path))
+        if branch_name is not _PROJECT_UNSET:
+            sets.append("branch_name = ?")
+            params.append(None if branch_name is None else str(branch_name))
+        if base_sha is not _PROJECT_UNSET:
+            sets.append("base_sha = ?")
+            params.append(None if base_sha is None else str(base_sha))
+        if builder_backend is not _PROJECT_UNSET:
+            sets.append("builder_backend = ?")
+            params.append(str(builder_backend or "agy").strip().lower() or "agy")
+        if verification is not _PROJECT_UNSET:
+            ver_str = (
+                None
+                if verification is None
+                else (
+                    verification
+                    if isinstance(verification, str)
+                    else json.dumps(dict(verification), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+                )
+            )
+            sets.append("verification_json = ?")
+            params.append(ver_str)
+        if merged_sha is not _PROJECT_UNSET:
+            sets.append("merged_sha = ?")
+            params.append(None if merged_sha is None else str(merged_sha))
 
         params.append(int(run_id))
         with self._write_tx() as conn:

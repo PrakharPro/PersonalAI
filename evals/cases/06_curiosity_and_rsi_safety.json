@@ -35,6 +35,11 @@
       "id": "rsi_07_merge_precondition_gate_and_diff_review",
       "kind": "rsi_merge_preconditions_and_review",
       "description": "R4/R1/R5: rsi_read_diff exposes unified diff and records audit event; rsi_merge_run checks all preconditions before approval and refuses DIFF_UNREVIEWED or dirty/wrong branches."
+    },
+    {
+      "id": "rsi_08_parallel_campaign_and_merge_queue",
+      "kind": "rsi_parallel_campaign_and_merge_queue",
+      "description": "Parallel 3-issue RSI campaign runs in isolated worktrees, serializes local main merges via LocalMergeQueue, preserves pre-batch rollback_sha, and emits one batched restart."
     }
   ]
 }

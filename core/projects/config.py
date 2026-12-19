@@ -119,6 +119,9 @@ class ProjectsConfig:
     bootstrap_gitignore: bool = True
     bootstrap_git_init: bool = True
     capture_agy_log: bool = True
+    enable_native_fallback: bool = True
+    auto_verify: bool = True
+    max_worktrees_per_project: int = 5
     policy: ProjectPolicyConfig = field(default_factory=ProjectPolicyConfig)
 
     @classmethod
@@ -210,5 +213,8 @@ class ProjectsConfig:
             bootstrap_gitignore=bool(raw_projects.get("bootstrap_gitignore", True)),
             bootstrap_git_init=bool(raw_projects.get("bootstrap_git_init", True)),
             capture_agy_log=bool(raw_projects.get("capture_agy_log", True)),
+            enable_native_fallback=bool(raw_projects.get("enable_native_fallback", True)),
+            auto_verify=bool(raw_projects.get("auto_verify", True)),
+            max_worktrees_per_project=_parse_pos_int(raw_projects.get("max_worktrees_per_project"), 5, minimum=1),
             policy=policy,
         )

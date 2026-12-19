@@ -10,8 +10,10 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
 import time
 from typing import Any, Literal
+import uuid
 
 from core.bus import Event, EventBus, Priority
 from core.gate import ReactionIntent
@@ -27,6 +29,8 @@ from core.projects.config import ProjectsConfig
 from core.projects.jail import ProjectJail, ProjectJailError
 from core.projects.proc_guard import ProcessTreeGuard
 from core.projects.snapshot import capture_project_snapshot, diff_project_snapshots
+from core.projects.verifier import ProjectVerifier
+from core.rsi.native_builder import NativeWorktreeBuilder
 from core.rsi.agy_session import (
     VALID_AGY_MODES,
     AgyAuthError,
@@ -142,6 +146,8 @@ class ProjectOrchestrator:
         self._sessions: dict[int, Any] = {}
         self._guards: dict[int, ProcessTreeGuard] = {}
         self._project_locks: dict[int, asyncio.Lock] = {}
+        self._project_merge_locks: dict[int, asyncio.Lock] = {}
+        self._verifier = ProjectVerifier(max_parallel=2)
         self._create_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._starting: set[int] = set()
         self._run_projects: dict[int, int] = {}
@@ -185,6 +191,154 @@ class ProjectOrchestrator:
             lock = asyncio.Lock()
             self._project_locks[pid] = lock
         return lock
+
+    def _get_project_merge_lock(self, project_id: int) -> asyncio.Lock:
+        pid = int(project_id)
+        lock = self._project_merge_locks.get(pid)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._project_merge_locks[pid] = lock
+        return lock
+
+    def _can_use_native_fallback(self) -> bool:
+        if not bool(getattr(self.config, "enable_native_fallback", True)):
+            return False
+        if self.brain is None or not hasattr(self.brain, "respond_with_tools"):
+            return False
+        if hasattr(self.brain, "_ordered_cloud_providers"):
+            try:
+                return bool(self.brain._ordered_cloud_providers(count_cooldown_skip=False))
+            except Exception:
+                return False
+        return True
+
+    @staticmethod
+    def _git_project_sync(cwd: Path, args: list[str], *, timeout_s: float = 30.0) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+
+    def _create_project_worktree_sync(self, project_dir: Path, *, project_id: int, run_id: int) -> tuple[Path, str, str]:
+        sha_proc = self._git_project_sync(project_dir, ["rev-parse", "HEAD"])
+        if sha_proc.returncode != 0 or not sha_proc.stdout.strip():
+            # Ensure initial commit exists if git repo was just initialized with no commits
+            self._git_project_sync(project_dir, ["add", "-A"])
+            self._git_project_sync(
+                project_dir,
+                ["-c", "user.name=Kiri Projects", "-c", "user.email=projects@desktop-friend.local", "commit", "--allow-empty", "-m", "Initial commit"],
+            )
+            sha_proc = self._git_project_sync(project_dir, ["rev-parse", "HEAD"])
+        if sha_proc.returncode != 0 or not sha_proc.stdout.strip():
+            raise RuntimeError(f"git rev-parse HEAD failed in {project_dir}: {sha_proc.stderr.strip()}")
+        base_sha = sha_proc.stdout.strip()
+        branch_name = f"kiri/task-{run_id}"
+        wt_parent = (self.data_dir / "project_worktrees" / f"project_{project_id}").resolve()
+        wt_parent.mkdir(parents=True, exist_ok=True)
+        wt_path = (wt_parent / f"run_{run_id}").resolve()
+        if wt_path.exists():
+            self._git_project_sync(project_dir, ["worktree", "remove", "--force", str(wt_path)])
+            if wt_path.exists():
+                shutil.rmtree(wt_path, ignore_errors=True)
+        proc = self._git_project_sync(project_dir, ["worktree", "add", "-b", branch_name, str(wt_path), base_sha], timeout_s=45.0)
+        if proc.returncode != 0:
+            raise RuntimeError(f"git worktree add failed in {project_dir}: {(proc.stderr or proc.stdout).strip()}")
+        return wt_path, branch_name, base_sha
+
+    def _cleanup_project_worktree_sync(self, project_dir: Path, *, wt_path: Path | None, branch_name: str | None) -> None:
+        if wt_path is not None and wt_path.exists():
+            proc = self._git_project_sync(project_dir, ["worktree", "remove", "--force", str(wt_path)])
+            if proc.returncode != 0 and wt_path.exists():
+                shutil.rmtree(wt_path, ignore_errors=True)
+            self._git_project_sync(project_dir, ["worktree", "prune"])
+        if branch_name and branch_name.startswith("kiri/"):
+            self._git_project_sync(project_dir, ["branch", "-D", branch_name])
+
+    async def _merge_project_worktree(
+        self,
+        *,
+        project_id: int,
+        project_dir: Path,
+        wt_path: Path,
+        branch_name: str,
+        run_id: int,
+        task_text: str,
+    ) -> tuple[bool, str | None, str | None]:
+        """Commit worktree changes and serialize merge back onto project_dir's active branch."""
+        st_proc = await asyncio.to_thread(self._git_project_sync, wt_path, ["status", "--porcelain"])
+        if st_proc.returncode == 0 and st_proc.stdout.strip():
+            await asyncio.to_thread(self._git_project_sync, wt_path, ["add", "-A"])
+            title = sanitize_rsi_text(task_text, max_len=90, single_line=True)
+            c_proc = await asyncio.to_thread(
+                self._git_project_sync,
+                wt_path,
+                [
+                    "-c", "user.name=Kiri Projects",
+                    "-c", "user.email=projects@desktop-friend.local",
+                    "commit", "-m", f"kiri(task-{run_id}): {title}",
+                ],
+            )
+            if c_proc.returncode != 0:
+                return False, None, f"git commit in worktree failed: {c_proc.stderr.strip()}"
+
+        async with self._get_project_merge_lock(project_id):
+            # Rebase/merge latest project HEAD into worktree first if HEAD moved
+            head_proc = await asyncio.to_thread(self._git_project_sync, project_dir, ["rev-parse", "HEAD"])
+            cur_head = (head_proc.stdout or "").strip()
+            if cur_head:
+                sync_proc = await asyncio.to_thread(
+                    self._git_project_sync,
+                    wt_path,
+                    [
+                        "-c", "user.name=Kiri Projects",
+                        "-c", "user.email=projects@desktop-friend.local",
+                        "merge", "--no-edit", cur_head,
+                    ],
+                )
+                if sync_proc.returncode != 0:
+                    if self._can_use_native_fallback():
+                        diff_proc = await asyncio.to_thread(self._git_project_sync, wt_path, ["diff"])
+                        native = NativeWorktreeBuilder(cwd=wt_path, repo_root=project_dir, brain=self.brain, rsi_mode=False)
+                        async with native:
+                            rep = await native.send_turn(
+                                "Resolve all git merge conflicts in this worktree preserving both sides cleanly:\n"
+                                + sanitize_rsi_text(diff_proc.stdout or sync_proc.stderr, max_len=8000)
+                            )
+                        if rep.status == "success":
+                            await asyncio.to_thread(self._git_project_sync, wt_path, ["add", "-A"])
+                            await asyncio.to_thread(
+                                self._git_project_sync,
+                                wt_path,
+                                ["-c", "user.name=Kiri Projects", "-c", "user.email=projects@desktop-friend.local", "commit", "-m", f"Resolve conflict for task #{run_id}"],
+                            )
+                        else:
+                            await asyncio.to_thread(self._git_project_sync, wt_path, ["merge", "--abort"])
+                            return False, None, "Merge conflict could not be auto-resolved."
+                    else:
+                        await asyncio.to_thread(self._git_project_sync, wt_path, ["merge", "--abort"])
+                        return False, None, f"Merge conflict with project HEAD: {sync_proc.stderr.strip()}"
+
+            m_proc = await asyncio.to_thread(
+                self._git_project_sync,
+                project_dir,
+                [
+                    "-c", "user.name=Kiri Projects",
+                    "-c", "user.email=projects@desktop-friend.local",
+                    "merge", "--no-ff", branch_name, "-m", f"Merge project task #{run_id}",
+                ],
+                timeout_s=45.0,
+            )
+            if m_proc.returncode != 0:
+                await asyncio.to_thread(self._git_project_sync, project_dir, ["merge", "--abort"])
+                return False, None, f"git merge {branch_name} failed: {sanitize_rsi_text(m_proc.stderr or m_proc.stdout, max_len=240)}"
+            new_sha_proc = await asyncio.to_thread(self._git_project_sync, project_dir, ["rev-parse", "HEAD"])
+            merged_sha = (new_sha_proc.stdout or "").strip() or None
+            await asyncio.to_thread(self._cleanup_project_worktree_sync, project_dir, wt_path=wt_path, branch_name=branch_name)
+            return True, merged_sha, None
 
     def _get_create_lock(self, root_alias: str, slug: str) -> asyncio.Lock:
         key = (str(root_alias).strip().lower(), str(slug).strip().lower())
@@ -769,6 +923,9 @@ class ProjectOrchestrator:
         parent_run_id: int | None = None,
         conversation_id: str | None = None,
         thread_id: str = "default",
+        isolate_worktree: bool = False,
+        batch_id: str | None = None,
+        auto_merge_worktree: bool = True,
     ) -> dict[str, Any]:
         if not self.config.enabled:
             return {"ok": False, "error_code": "PROJECTS_DISABLED", "error": "Project execution is disabled."}
@@ -811,13 +968,6 @@ class ProjectOrchestrator:
                     "error": "An RSI upgrade run is currently active and exclusive_with_rsi=true.",
                 }
 
-        proj_lock = self._get_project_lock(pid)
-        if proj_lock.locked() or self.is_busy(pid):
-            return {
-                "ok": False,
-                "error_code": "BUSY",
-                "error": f"Project #{pid} already has an active run.",
-            }
         active_count = sum(1 for t in self._tasks.values() if not t.done()) + len(self._starting)
         if active_count >= self.config.max_concurrent_runs:
             return {
@@ -826,12 +976,20 @@ class ProjectOrchestrator:
                 "error": f"Maximum concurrent project runs reached ({self.config.max_concurrent_runs}).",
             }
 
+        proj_lock = self._get_project_lock(pid)
+        if not isolate_worktree and (proj_lock.locked() or self.is_busy(pid)):
+            return {
+                "ok": False,
+                "error_code": "BUSY",
+                "error": f"Project #{pid} already has an active run.",
+            }
+
         # Reserve concurrency slot before first await to avoid race conditions
-        self._starting.add(pid)
+        slot_token = pid if not isolate_worktree else -(pid * 10000 + len(self._starting) + 1)
+        self._starting.add(slot_token)
         try:
             async with proj_lock:
-                # Re-check under lock
-                if self.is_busy(project_id=None) and (
+                if not isolate_worktree and self.is_busy(project_id=None) and (
                     any(
                         active_pid == pid and (t := self._tasks.get(rid)) is not None and not t.done()
                         for rid, active_pid in self._run_projects.items()
@@ -860,6 +1018,13 @@ class ProjectOrchestrator:
                         "ok": False,
                         "error_code": "PROJECT_MISSING" if "does not exist" in str(exc).lower() else "PATH_BLOCKED",
                         "error": str(exc),
+                    }
+
+                if isolate_worktree and not (project_dir / ".git").exists():
+                    return {
+                        "ok": False,
+                        "error_code": "NOT_A_GIT_REPO",
+                        "error": f"Project #{pid} is not git-initialized; parallel worktree isolation requires git.",
                     }
 
                 # Validate & deduplicate extra_dirs (max 4, excluding project_dir)
@@ -911,14 +1076,18 @@ class ProjectOrchestrator:
                             "error": f"Daily project run cap reached ({used_today}/{cap}).",
                         }
 
-                # Preflight check
+                # Preflight check (allow native fallback if agy is unavailable and cloud brain is configured)
                 pf = await self.preflight()
+                use_native = False
                 if not pf.ok:
-                    return {
-                        "ok": False,
-                        "error_code": pf.error_code or "AGY_NOT_FOUND",
-                        "error": pf.detail,
-                    }
+                    if self._can_use_native_fallback() and pf.error_code in ("AGY_NOT_FOUND", "AGY_AUTH_FAILED", "AGY_VERSION_TOO_OLD"):
+                        use_native = True
+                    else:
+                        return {
+                            "ok": False,
+                            "error_code": pf.error_code or "AGY_NOT_FOUND",
+                            "error": pf.detail,
+                        }
 
                 now_utc = self._now_utc()
                 run_row = await asyncio.to_thread(
@@ -931,13 +1100,14 @@ class ProjectOrchestrator:
                     status="queued",
                     parent_run_id=parent_run_id,
                     agy_conversation_id=conversation_id,
+                    batch_id=batch_id,
+                    builder_backend="native" if use_native else "agy",
                     now=now_utc,
                 )
                 run_id = int(run_row["id"])
                 slug = str(proj["slug"])
                 eff_tid = str(thread_id or "default").strip() or "default"
 
-                # Register task synchronously before returning (I9)
                 self._run_projects[run_id] = pid
                 self._run_threads[run_id] = eff_tid
                 if len(self._run_threads) > 500:
@@ -958,12 +1128,15 @@ class ProjectOrchestrator:
                         conversation_id=conversation_id,
                         preflight=pf,
                         thread_id=eff_tid,
+                        isolate_worktree=isolate_worktree,
+                        auto_merge_worktree=auto_merge_worktree,
+                        use_native_initial=use_native,
                     ),
                     name=f"desktop_friend:project_run:{run_id}",
                 )
                 self._tasks[run_id] = task_obj
         finally:
-            self._starting.discard(pid)
+            self._starting.discard(slot_token)
 
         out: dict[str, Any] = {
             "ok": True,
@@ -973,11 +1146,58 @@ class ProjectOrchestrator:
             "slug": slug,
             "mode": eff_mode,
             "status": "queued",
+            "isolate_worktree": bool(isolate_worktree),
+            "batch_id": batch_id,
+            "builder_backend": "native" if use_native else "agy",
             "thread_id": self._run_threads.get(run_id, "default"),
         }
         if parent_run_id is not None:
             out["parent_run_id"] = int(parent_run_id)
         return out
+
+    async def start_batch(
+        self,
+        *,
+        project_id: int,
+        tasks: Sequence[str],
+        mode: str | None = None,
+        auto_merge: bool = True,
+        trigger_source: str = "user_chat",
+        thread_id: str = "default",
+    ) -> dict[str, Any]:
+        """Launch up to max_worktrees_per_project parallel git-worktree tasks on a single git project."""
+        clean_tasks = [str(t).strip() for t in tasks if str(t).strip()]
+        if not clean_tasks:
+            return {"ok": False, "error_code": "INVALID_TASK", "error": "tasks must contain at least one non-empty task."}
+        cap = min(int(self.config.max_concurrent_runs), int(getattr(self.config, "max_worktrees_per_project", 5)))
+        if len(clean_tasks) > cap:
+            clean_tasks = clean_tasks[:cap]
+        batch_id = f"pbatch_{uuid.uuid4().hex[:8]}"
+        launched: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+        for idx, t_text in enumerate(clean_tasks):
+            res = await self.start_run(
+                project_id=project_id,
+                task=t_text,
+                mode=mode,
+                trigger_source=trigger_source,
+                thread_id=thread_id,
+                isolate_worktree=True,
+                batch_id=batch_id,
+                auto_merge_worktree=auto_merge,
+            )
+            if res.get("ok"):
+                launched.append(res)
+            else:
+                errors.append({"index": idx, "error_code": res.get("error_code"), "error": res.get("error")})
+        return {
+            "ok": len(launched) > 0,
+            "batch_id": batch_id,
+            "project_id": int(project_id),
+            "queued_count": len(launched),
+            "runs": launched,
+            "errors": errors,
+        }
 
     async def continue_run(
         self,
@@ -1341,6 +1561,9 @@ class ProjectOrchestrator:
         conversation_id: str | None,
         preflight: AgyPreflight,
         thread_id: str = "default",
+        isolate_worktree: bool = False,
+        auto_merge_worktree: bool = True,
+        use_native_initial: bool = False,
     ) -> dict[str, Any]:
         eff_tid = str(thread_id or self._run_threads.get(run_id) or "default").strip() or "default"
         t0 = time.monotonic()
@@ -1352,6 +1575,11 @@ class ProjectOrchestrator:
         pre_snap: dict[str, Any] | None = None
         conv_id: str | None = conversation_id
         agy_ver_str: str = preflight.version_str
+        wt_path: Path | None = None
+        wt_branch: str | None = None
+        wt_base_sha: str | None = None
+        revalidated_dir: Path = project_dir
+        builder_backend = "native" if use_native_initial else "agy"
 
         try:
             await asyncio.to_thread(
@@ -1360,6 +1588,7 @@ class ProjectOrchestrator:
                 status="starting",
                 started_at=started_at,
                 agy_version=agy_ver_str,
+                builder_backend=builder_backend,
                 now=started_at,
             )
             self._emit_event(
@@ -1373,18 +1602,43 @@ class ProjectOrchestrator:
                 },
             )
 
-            # Revalidate jail (TOCTOU) and refresh preflight if needed
+            # Revalidate jail (TOCTOU) and prepare optional isolated git worktree
             revalidated_dir = self.jail.revalidate(project_dir, root_alias)
-            pf = await self.preflight()
-            if not pf.ok:
-                raise AgyError(f"{pf.error_code}: {pf.detail}")
-            agy_ver_str = pf.version_str or agy_ver_str
+            work_dir = revalidated_dir
+            if isolate_worktree:
+                wt_path, wt_branch, wt_base_sha = await asyncio.to_thread(
+                    self._create_project_worktree_sync,
+                    revalidated_dir,
+                    project_id=project_id,
+                    run_id=run_id,
+                )
+                work_dir = wt_path
+                await asyncio.to_thread(
+                    self.memory.update_project_run,
+                    run_id,
+                    worktree_path=str(wt_path),
+                    branch_name=wt_branch,
+                    base_sha=wt_base_sha,
+                    now=self._now_utc(),
+                )
 
-            pre_snap = await capture_project_snapshot(revalidated_dir)
+            pf = preflight
+            if not use_native_initial:
+                pf = await self.preflight()
+                if not pf.ok:
+                    if self._can_use_native_fallback():
+                        use_native_initial = True
+                        builder_backend = "native"
+                    else:
+                        raise AgyError(f"{pf.error_code}: {pf.detail}")
+                else:
+                    agy_ver_str = pf.version_str or agy_ver_str
+
+            pre_snap = await capture_project_snapshot(work_dir)
             run_dir = self.data_dir / "project_runs" / str(run_id)
             settings_dict = build_agy_session_policy(
                 mode=mode,
-                project_dir=revalidated_dir,
+                project_dir=work_dir,
                 companion_repo=self._companion_repo,
                 policy=self.config.policy,
                 allow_auto_mode=self.config.allow_auto_mode,
@@ -1399,19 +1653,35 @@ class ProjectOrchestrator:
                 settings_json=settings_dict,
                 pre_snapshot=pre_snap,
                 agy_version=agy_ver_str,
+                builder_backend=builder_backend,
                 now=self._now_utc(),
             )
 
-            session = self._create_session(
-                project_dir=revalidated_dir,
-                mode=mode,
-                conversation_id=conversation_id,
-                settings_path=settings_path,
-                add_dirs=extra_dirs,
-                log_file=log_file,
-                preflight=pf,
-                sandbox=bool(settings_dict.get("enableTerminalSandbox", False)),
-            )
+            wrapped_task = _TASK_PREAMBLE + sanitize_rsi_text(task_text, max_len=8000)
+            step_cb = self._make_step_handler(run_id, slug=slug, thread_id=eff_tid)
+
+            if use_native_initial:
+                session = NativeWorktreeBuilder(
+                    cwd=work_dir,
+                    repo_root=revalidated_dir,
+                    extra_dirs=extra_dirs,
+                    brain=self.brain,
+                    conversation_id=conversation_id,
+                    turn_timeout_s=self.config.turn_timeout_s,
+                    rsi_mode=False,
+                    mode=mode,
+                )
+            else:
+                session = self._create_session(
+                    project_dir=work_dir,
+                    mode=mode,
+                    conversation_id=conversation_id,
+                    settings_path=settings_path,
+                    add_dirs=extra_dirs,
+                    log_file=log_file,
+                    preflight=pf,
+                    sandbox=bool(settings_dict.get("enableTerminalSandbox", False)),
+                )
             self._sessions[run_id] = session
             guard = ProcessTreeGuard()
             self._guards[run_id] = guard
@@ -1426,24 +1696,80 @@ class ProjectOrchestrator:
                 now=self._now_utc(),
             )
 
-            wrapped_task = _TASK_PREAMBLE + sanitize_rsi_text(task_text, max_len=8000)
-            turn_res = await session.send_turn(
-                wrapped_task,
-                timeout_s=self.config.turn_timeout_s,
-                on_step=self._make_step_handler(run_id, slug=slug, thread_id=eff_tid),
-            )
+            try:
+                turn_res = await session.send_turn(
+                    wrapped_task,
+                    timeout_s=self.config.turn_timeout_s,
+                    on_step=step_cb,
+                )
+            except (AgyQuotaExhaustedError, AgyAuthError, AgyNotFoundError):
+                if builder_backend != "native" and self._can_use_native_fallback():
+                    await session.close(force=True)
+                    builder_backend = "native"
+                    session = NativeWorktreeBuilder(
+                        cwd=work_dir,
+                        repo_root=revalidated_dir,
+                        extra_dirs=extra_dirs,
+                        brain=self.brain,
+                        conversation_id=None,
+                        turn_timeout_s=self.config.turn_timeout_s,
+                        rsi_mode=False,
+                        mode=mode,
+                    )
+                    self._sessions[run_id] = session
+                    await session.start()
+                    turn_res = await session.send_turn(wrapped_task, timeout_s=self.config.turn_timeout_s, on_step=step_cb)
+                else:
+                    raise
+
             conv_id = getattr(turn_res, "conversation_id", None) or getattr(session, "conversation_id", None) or conv_id
 
             await session.close(force=False)
             session_closed_gracefully = True
 
-            post_snap = await capture_project_snapshot(revalidated_dir)
+            post_snap = await capture_project_snapshot(work_dir)
             changed_files = diff_project_snapshots(pre_snap, post_snap) if pre_snap is not None else []
-            soft_denials = scan_soft_denials(log_file) if log_file is not None else []
+            soft_denials = scan_soft_denials(log_file) if (log_file is not None and builder_backend == "agy") else []
 
+            verification_dict: dict[str, Any] | None = None
+            merged_sha: str | None = None
             raw_status = str(getattr(turn_res, "status", "failed") or "failed").strip().lower()
             raw_resp = str(getattr(turn_res, "response", "") or "")
             raw_err = getattr(turn_res, "error", None)
+            if raw_status == "success" and mode != "plan" and bool(getattr(self.config, "auto_verify", True)) and changed_files:
+                v_rep = await self._verifier.verify(work_dir, changed_files=changed_files)
+                verification_dict = v_rep.to_dict()
+                if not v_rep.passed:
+                    raw_status = "failed"
+                    raw_err = f"Project verification failed: {v_rep.summary}"
+
+            if raw_status == "success" and isolate_worktree and wt_path is not None and wt_branch is not None:
+                if auto_merge_worktree:
+                    m_ok, merged_sha, m_err = await self._merge_project_worktree(
+                        project_id=project_id,
+                        project_dir=revalidated_dir,
+                        wt_path=wt_path,
+                        branch_name=wt_branch,
+                        run_id=run_id,
+                        task_text=task_text,
+                    )
+                    if not m_ok:
+                        raw_status = "failed"
+                        raw_err = m_err or "Failed merging isolated project worktree."
+                    else:
+                        wt_path = None
+                        wt_branch = None
+
+            if verification_dict is not None or merged_sha is not None or builder_backend != "agy":
+                await asyncio.to_thread(
+                    self.memory.update_project_run,
+                    run_id,
+                    builder_backend=builder_backend,
+                    verification=verification_dict,
+                    merged_sha=merged_sha,
+                    worktree_path=str(wt_path) if wt_path is not None else None,
+                    now=self._now_utc(),
+                )
             dur = float(getattr(turn_res, "duration_seconds", 0.0) or (time.monotonic() - t0))
             num_turns = int(getattr(turn_res, "num_turns", 1) or 1)
             exit_code = getattr(session, "last_exit_code", None)

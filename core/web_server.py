@@ -76,7 +76,7 @@ _TERMINAL_PROJECT_STATUSES: frozenset[str] = frozenset(
 )
 _ACTIVE_WORKER_STATUSES: frozenset[str] = frozenset({"queued", "running", "requeued"})
 _ACTIVE_RSI_STATUSES: frozenset[str] = frozenset(
-    {"diagnosing", "planning", "building", "verifying", "running"}
+    {"queued", "diagnosing", "planning", "building", "verifying", "queued_for_merge", "merging", "running"}
 )
 
 
@@ -266,28 +266,69 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             else []
         )
         rsi_orch = wctx.rsi_orchestrator
-        active_rsi_id = getattr(rsi_orch, "_active_run_id", None) if rsi_orch is not None else None
-        active_rsi_stage = getattr(rsi_orch, "_active_stage", None) if rsi_orch is not None else None
-        active_rsi_tid = getattr(rsi_orch, "_active_run_thread_id", "default") if rsi_orch is not None else "default"
+        active_rsi_map = getattr(rsi_orch, "_active_runs", None) if rsi_orch is not None else None
+        active_rsi_ids: set[int] = set()
+        if rsi_orch is not None and callable(getattr(rsi_orch, "active_run_ids", None)):
+            active_rsi_ids = {int(rid) for rid in rsi_orch.active_run_ids()}
+        else:
+            legacy_id = getattr(rsi_orch, "_active_run_id", None) if rsi_orch is not None else None
+            if legacy_id is not None:
+                active_rsi_ids = {int(legacy_id)}
         rsi_runs: list[dict[str, Any]] = []
         for rr in raw_rsi:
             rr_id = int(rr["id"])
             rr_status = str(rr.get("status") or "").lower()
-            is_active_rr = active_rsi_id is not None and int(active_rsi_id) == rr_id
+            is_active_rr = rr_id in active_rsi_ids
+            ctx_obj = active_rsi_map.get(rr_id) if isinstance(active_rsi_map, Mapping) else None
+            live_stage = (
+                getattr(ctx_obj, "stage", None)
+                if ctx_obj is not None
+                else (getattr(rsi_orch, "_active_stage", None) if is_active_rr else None)
+            )
+            live_tid = (
+                getattr(ctx_obj, "thread_id", None)
+                if ctx_obj is not None
+                else (
+                    (getattr(rsi_orch, "_active_run_thread_id", None) or rr.get("thread_id") or "default")
+                    if is_active_rr
+                    else (rr.get("thread_id") or "default")
+                )
+            )
             rsi_runs.append(
                 {
                     "id": rr_id,
                     "run_id": rr_id,
                     "slug": str(rr.get("slug") or ""),
                     "status": str(rr.get("status") or ""),
-                    "phase": str(active_rsi_stage or rr.get("status") or "") if is_active_rr else str(rr.get("status") or ""),
+                    "phase": str(live_stage or rr.get("status") or "") if is_active_rr else str(rr.get("status") or ""),
                     "summary": str(rr.get("title") or rr.get("slug") or ""),
-                    "thread_id": str(active_rsi_tid or "default") if is_active_rr else "default",
+                    "builder_backend": str(rr.get("builder_backend") or ""),
+                    "campaign_id": rr.get("campaign_id"),
+                    "thread_id": str(live_tid or "default"),
                     "created_at": rr.get("created_at"),
                     "updated_at": rr.get("updated_at"),
                     "cancellable": rr_status in _ACTIVE_RSI_STATUSES,
                 }
             )
+
+        rsi_campaigns = (
+            await asyncio.to_thread(mem.list_rsi_campaigns, limit=15)
+            if (mem and hasattr(mem, "list_rsi_campaigns"))
+            else []
+        )
+        rsi_backlog = (
+            await asyncio.to_thread(mem.list_rsi_backlog, limit=30)
+            if (mem and hasattr(mem, "list_rsi_backlog"))
+            else []
+        )
+        mq_obj = getattr(rsi_orch, "_merge_queue", None) if rsi_orch is not None else None
+        if mq_obj is None and st is not None:
+            mq_obj = getattr(st, "rsi_merge_queue", None)
+        merge_queue = (
+            mq_obj.snapshot()
+            if (mq_obj is not None and callable(getattr(mq_obj, "snapshot", None)))
+            else {"queued_run_ids": [], "merging_run_id": None, "merged_run_ids": [], "pending_restart": False}
+        )
 
         return {
             "subagents": subagents,
@@ -295,6 +336,9 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             "shell_jobs": shell_jobs,
             "worker_jobs": worker_jobs,
             "rsi_runs": rsi_runs,
+            "rsi_campaigns": rsi_campaigns,
+            "rsi_backlog": rsi_backlog,
+            "merge_queue": merge_queue,
         }
 
     async def api_health(_request: Request) -> JSONResponse:
@@ -426,6 +470,9 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 "automations": automations,
                 "subagents": runs["subagents"],
                 "runs": runs,
+                "rsi_campaigns": runs.get("rsi_campaigns", []),
+                "rsi_backlog": runs.get("rsi_backlog", []),
+                "merge_queue": runs.get("merge_queue", {}),
                 "active_approvals": active_approvals,
                 "active_approval": active_approvals[0] if active_approvals else None,
             }
@@ -1160,6 +1207,25 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         runs = await _collect_runs()
         return JSONResponse({"ok": True, **runs})
 
+    async def api_rsi_overview(_request: Request) -> JSONResponse:
+        runs = await _collect_runs()
+        rsi_orch = wctx.rsi_orchestrator
+        active_ids = (
+            list(rsi_orch.active_run_ids())
+            if (rsi_orch is not None and callable(getattr(rsi_orch, "active_run_ids", None)))
+            else []
+        )
+        return JSONResponse(
+            {
+                "ok": True,
+                "active_run_ids": active_ids,
+                "rsi_runs": runs.get("rsi_runs", []),
+                "rsi_campaigns": runs.get("rsi_campaigns", []),
+                "rsi_backlog": runs.get("rsi_backlog", []),
+                "merge_queue": runs.get("merge_queue", {}),
+            }
+        )
+
     async def api_shell_logs(request: Request) -> JSONResponse:
         from core.tools.shell_tools import get_background_process_manager
 
@@ -1476,6 +1542,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/mcp/install", api_mcp_install, methods=["POST"]),
         Route("/api/mcp/{name}", api_mcp_delete, methods=["DELETE"]),
         Route("/api/runs", api_runs, methods=["GET"]),
+        Route("/api/rsi/overview", api_rsi_overview, methods=["GET"]),
         Route("/api/runs/shell/{task_id}/logs", api_shell_logs, methods=["GET"]),
         Route("/api/runs/{run_id}/cancel", api_cancel_run, methods=["POST"]),
         Route("/api/context/windows", api_context_windows, methods=["GET"]),

@@ -2574,8 +2574,10 @@ async def test_rsi_config_edge_cases_transcript_capacity_and_self_inspect_branch
     prop = RSIProposal.from_mapping(_deepseek_proposal_payload())
     plan_prompt = _build_plan_turn_prompt(prop)
     impl_prompt = _build_implement_prompt(prop)
-    assert "core/rsi/*" in plan_prompt
-    assert "core/rsi/*" in impl_prompt
+    assert "launcher.py" in plan_prompt
+    assert "core/tools/catastrophic_fuse.py" in plan_prompt
+    assert "launcher.py" in impl_prompt
+    assert "core/tools/catastrophic_fuse.py" in impl_prompt
     assert validate_text_safety(plan_prompt, field_name="agy_plan")[0] is True
     assert validate_text_safety(impl_prompt, field_name="agy_plan")[0] is True
 
@@ -2759,7 +2761,7 @@ async def test_rsi_analyzer_propose_backfills_missing_problem_statement_without_
 
         # 5c. validate_proposal_safety() still runs on backfilled proposal (protected path)
         unsafe_path = dict(missing_problem)
-        unsafe_path["files_in_scope"] = ["core/rsi/analyzer.py"]
+        unsafe_path["files_in_scope"] = ["launcher.py"]
         responses.append(unsafe_path)
         with pytest.raises(ProposalRejectedError) as exc_unsafe_path:
             await analyzer.propose(
@@ -2945,8 +2947,8 @@ async def test_rsi_user_request_refusals_and_benign_no_upgrade_needed(
         # 1c. Partial response with protected files_in_scope and missing proposed_architecture -> ProposalRejectedError
         responses.append(
             {
-                "files_in_scope": ["core/rsi/analyzer.py"],
-                "title": "Fix reviewer",
+                "files_in_scope": ["launcher.py"],
+                "title": "Fix launcher",
             }
         )
         with pytest.raises(ProposalRejectedError) as exc_scope:

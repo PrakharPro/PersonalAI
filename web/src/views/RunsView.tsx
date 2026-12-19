@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { ChevronDown, ChevronRight, GitMerge, Layers, RefreshCw } from "lucide-react";
 import { InlineRunCard } from "../components/InlineRunCard";
 import {
   countActiveRuns,
@@ -19,12 +19,16 @@ export function RunsView() {
     shellJobs,
     workerJobs,
     rsiRuns,
+    rsiCampaigns,
+    rsiBacklog,
+    mergeQueue,
     refreshRuns,
     cancelRun,
   } = useWorkbenchStore();
 
   const [filter, setFilter] = useState<RunFilterKind>("all");
   const [refreshing, setRefreshing] = useState(false);
+  const [backlogOpen, setBacklogOpen] = useState(false);
 
   useEffect(() => {
     void refreshRuns();
@@ -227,10 +231,121 @@ export function RunsView() {
       )}
 
       {showRsi && (
-        <section className="space-y-2.5">
+        <section className="space-y-3">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
             RSI Self-Upgrade Runs ({rsiRuns.length})
           </h3>
+
+          {/* Live Merge Queue & Campaigns Summary */}
+          {(rsiCampaigns.length > 0 ||
+            mergeQueue.merging_run_id !== null ||
+            mergeQueue.queued_run_ids.length > 0 ||
+            mergeQueue.pending_restart) && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              <div className="p-3 rounded-xl glass-card border border-[var(--border-subtle)] space-y-2 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold inline-flex items-center gap-1.5 text-[var(--text-primary)]">
+                    <GitMerge className="w-3.5 h-3.5 text-[var(--accent)]" />
+                    Local Merge Queue
+                  </span>
+                  {mergeQueue.pending_restart && (
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[var(--warn)]/20 text-[var(--warn)]">
+                      Hot-Swap Pending
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-3 text-[11px] text-[var(--text-secondary)] font-mono">
+                  <span>
+                    Merging:{" "}
+                    {mergeQueue.merging_run_id !== null ? `#${mergeQueue.merging_run_id}` : "idle"}
+                  </span>
+                  <span>
+                    Queued:{" "}
+                    {mergeQueue.queued_run_ids.length > 0
+                      ? mergeQueue.queued_run_ids.map((id) => `#${id}`).join(", ")
+                      : "none"}
+                  </span>
+                  <span>
+                    Batch Merged: {mergeQueue.merged_run_ids.length}
+                  </span>
+                </div>
+              </div>
+
+              {rsiCampaigns.length > 0 && (
+                <div className="p-3 rounded-xl glass-card border border-[var(--border-subtle)] space-y-2 text-xs">
+                  <div className="font-semibold inline-flex items-center gap-1.5 text-[var(--text-primary)]">
+                    <Layers className="w-3.5 h-3.5 text-[var(--accent)]" />
+                    RSI Campaigns ({rsiCampaigns.length})
+                  </div>
+                  <div className="space-y-1.5 max-h-28 overflow-y-auto">
+                    {rsiCampaigns.slice(0, 4).map((c) => {
+                      const cid = c.campaign_id ?? c.id;
+                      return (
+                        <div
+                          key={cid}
+                          className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]"
+                        >
+                          <span className="truncate font-medium text-[var(--text-primary)]">
+                            #{cid}: {c.goal || "Autonomous campaign"}
+                          </span>
+                          <span className="shrink-0 font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-subtle)]">
+                            {c.status}
+                            {typeof c.total_runs === "number"
+                              ? ` • ${c.merged_runs ?? 0}/${c.total_runs} merged`
+                              : ""}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Collapsible Autonomous RSI Backlog */}
+          {rsiBacklog.length > 0 && (
+            <div className="rounded-xl glass-card border border-[var(--border-subtle)] text-xs">
+              <button
+                type="button"
+                onClick={() => setBacklogOpen((prev) => !prev)}
+                className="w-full px-3 py-2 flex items-center justify-between text-left hover:bg-[var(--bg-hover)] rounded-xl"
+              >
+                <span className="font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5">
+                  {backlogOpen ? (
+                    <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                  )}
+                  Autonomous RSI Backlog ({rsiBacklog.length})
+                </span>
+                <span className="text-[10px] font-mono text-[var(--text-muted)]">
+                  {rsiBacklog.filter((b) => b.status === "open").length} open
+                </span>
+              </button>
+              {backlogOpen && (
+                <div className="px-3 pb-3 space-y-1.5 border-t border-[var(--border-subtle)] pt-2">
+                  {rsiBacklog.slice(0, 12).map((item) => (
+                    <div
+                      key={item.id}
+                      className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]"
+                    >
+                      <span className="truncate">
+                        <span className="font-mono text-[var(--text-muted)] mr-1.5">
+                          [P{item.priority}]
+                        </span>
+                        {item.title}
+                      </span>
+                      <span className="shrink-0 font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] capitalize">
+                        {item.status}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           {rsiRuns.length === 0 ? (
             <div className="p-4 rounded-xl glass-card text-xs text-[var(--text-muted)]">No RSI runs recorded.</div>
           ) : (

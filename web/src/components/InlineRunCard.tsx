@@ -102,11 +102,17 @@ function getRunMeta(item: InlineRunItem): {
   const rid = r.run_id ?? r.id;
   return {
     runId: `rsi:${rid}`,
-    kindLabel: "RSI Run",
+    kindLabel: r.builder_backend ? `RSI (${r.builder_backend})` : "RSI Run",
     title: r.slug ? `RSI: ${r.slug} (#${rid})` : `RSI Upgrade #${rid}`,
     status: r.status || "diagnosing",
     active: isRsiRunActive(r),
-    summary: [r.phase ? `Phase: ${r.phase}` : "", r.summary || ""].filter(Boolean).join(" • "),
+    summary: [
+      r.campaign_id ? `Campaign #${r.campaign_id}` : "",
+      r.phase ? `Phase: ${r.phase}` : "",
+      r.summary || "",
+    ]
+      .filter(Boolean)
+      .join(" • "),
     error: "",
   };
 }

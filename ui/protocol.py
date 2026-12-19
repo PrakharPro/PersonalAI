@@ -64,10 +64,13 @@ VALID_WORKER_WS_STATUSES: tuple[str, ...] = (
 )
 VALID_SHELL_JOB_STATUSES: tuple[str, ...] = ("running", "completed", "failed", "killed")
 VALID_RSI_WS_STATUSES: tuple[str, ...] = (
+    "queued",
     "diagnosing",
     "planning",
     "building",
     "verifying",
+    "queued_for_merge",
+    "merging",
     "ready_to_merge",
     "merged",
     "rejected",
@@ -1319,6 +1322,8 @@ def msg_rsi_run_update(
     summary: str = "",
     score_before: float | None = None,
     score_after: float | None = None,
+    builder_backend: str = "",
+    campaign_id: int | None = None,
     ts: float | None = None,
     thread_id: str | None = None,
 ) -> dict[str, Any]:
@@ -1335,6 +1340,74 @@ def msg_rsi_run_update(
         "summary": str(summary),
         "score_before": score_before,
         "score_after": score_after,
+        "ts": time.time() if ts is None else ts,
+    }
+    if builder_backend:
+        payload["builder_backend"] = str(builder_backend)
+    if campaign_id is not None:
+        payload["campaign_id"] = int(campaign_id)
+    if thread_id is not None and str(thread_id).strip():
+        payload["thread_id"] = str(thread_id).strip()
+    return payload
+
+
+def msg_rsi_campaign_update(
+    *,
+    campaign_id: int,
+    goal: str = "",
+    status: str = "running",
+    total_runs: int = 0,
+    completed_runs: int = 0,
+    merged_runs: int = 0,
+    failed_runs: int = 0,
+    run_ids: Sequence[int] = (),
+    ts: float | None = None,
+    thread_id: str | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "type": "rsi_campaign_update",
+        "campaign_id": int(campaign_id),
+        "goal": str(goal),
+        "status": str(status or "running").strip().lower(),
+        "total_runs": max(0, int(total_runs)),
+        "completed_runs": max(0, int(completed_runs)),
+        "merged_runs": max(0, int(merged_runs)),
+        "failed_runs": max(0, int(failed_runs)),
+        "run_ids": [int(r) for r in run_ids],
+        "ts": time.time() if ts is None else ts,
+    }
+    if thread_id is not None and str(thread_id).strip():
+        payload["thread_id"] = str(thread_id).strip()
+    return payload
+
+
+def msg_rsi_merge_queue_update(
+    *,
+    queued_run_ids: Sequence[int] = (),
+    merging_run_id: int | None = None,
+    merged_run_ids: Sequence[int] = (),
+    pending_restart: bool = False,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "rsi_merge_queue_update",
+        "queued_run_ids": [int(r) for r in queued_run_ids],
+        "merging_run_id": int(merging_run_id) if merging_run_id is not None else None,
+        "merged_run_ids": [int(r) for r in merged_run_ids],
+        "pending_restart": bool(pending_restart),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_agent_todos_update(
+    *,
+    items: Sequence[Mapping[str, Any]],
+    thread_id: str | None = None,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "type": "agent_todos_update",
+        "items": [dict(item) for item in items if isinstance(item, Mapping)],
         "ts": time.time() if ts is None else ts,
     }
     if thread_id is not None and str(thread_id).strip():

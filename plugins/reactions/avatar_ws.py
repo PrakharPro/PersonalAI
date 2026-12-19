@@ -31,6 +31,7 @@ from ui.protocol import (
     is_valid_touch_gesture,
     is_valid_touch_zone,
     msg_activity_status,
+    msg_agent_todos_update,
     msg_approval_request,
     msg_approval_resolved,
     msg_chat_artifact,
@@ -45,6 +46,8 @@ from ui.protocol import (
     msg_get_perf_stats,
     msg_perf_stats,
     msg_project_progress,
+    msg_rsi_campaign_update,
+    msg_rsi_merge_queue_update,
     msg_rsi_run_update,
     msg_set_ambient_env,
     msg_set_dnd_mode,
@@ -602,6 +605,36 @@ class AvatarWsReaction:
                 self._on_rsi_run_update,
                 priority=Priority.HIGH,
                 name="avatar_ws.rsi_run_finished",
+            ),
+            ctx.bus.subscribe(
+                "rsi.campaign.started",
+                self._on_rsi_campaign_update,
+                priority=Priority.HIGH,
+                name="avatar_ws.rsi_campaign_started",
+            ),
+            ctx.bus.subscribe(
+                "rsi.campaign.progress",
+                self._on_rsi_campaign_update,
+                priority=Priority.HIGH,
+                name="avatar_ws.rsi_campaign_progress",
+            ),
+            ctx.bus.subscribe(
+                "rsi.campaign.finished",
+                self._on_rsi_campaign_update,
+                priority=Priority.HIGH,
+                name="avatar_ws.rsi_campaign_finished",
+            ),
+            ctx.bus.subscribe(
+                "rsi.merge_queue.updated",
+                self._on_rsi_merge_queue_update,
+                priority=Priority.HIGH,
+                name="avatar_ws.rsi_merge_queue_updated",
+            ),
+            ctx.bus.subscribe(
+                "agent.todos.updated",
+                self._on_agent_todos_update,
+                priority=Priority.NORMAL,
+                name="avatar_ws.agent_todos_updated",
             ),
             ctx.bus.subscribe(
                 "thread.updated",
@@ -2122,6 +2155,8 @@ class AvatarWsReaction:
             status = "finished" if event.topic == "rsi.run.finished" else "running"
         sb = p.get("score_before")
         sa = p.get("score_after")
+        raw_cid = p.get("campaign_id")
+        campaign_id = int(raw_cid) if isinstance(raw_cid, int) and not isinstance(raw_cid, bool) else None
         payload = msg_rsi_run_update(
             run_id=run_id,
             status=status,
@@ -2129,6 +2164,65 @@ class AvatarWsReaction:
             summary=str(p.get("summary") or p.get("title") or ""),
             score_before=(float(sb) if isinstance(sb, (int, float)) and not isinstance(sb, bool) else None),
             score_after=(float(sa) if isinstance(sa, (int, float)) and not isinstance(sa, bool) else None),
+            builder_backend=str(p.get("builder_backend") or ""),
+            campaign_id=campaign_id,
+            thread_id=str(p.get("thread_id") or "default").strip() or "default",
+        )
+        if self._chat_order_lock is None:
+            self._chat_order_lock = asyncio.Lock()
+        async with self._chat_order_lock:
+            await self._broadcast_chat(payload)
+
+    async def _on_rsi_campaign_update(self, event: Event) -> None:
+        p = event.payload or {}
+        raw_cid = p.get("campaign_id")
+        if raw_cid is None or isinstance(raw_cid, bool):
+            return
+        try:
+            campaign_id = int(raw_cid)
+        except (TypeError, ValueError):
+            return
+        raw_rids = p.get("run_ids") or ()
+        run_ids = [int(r) for r in raw_rids if isinstance(r, int) and not isinstance(r, bool)]
+        payload = msg_rsi_campaign_update(
+            campaign_id=campaign_id,
+            goal=str(p.get("goal") or ""),
+            status=str(p.get("status") or ("finished" if event.topic.endswith(".finished") else "running")),
+            total_runs=int(p.get("total_runs") or len(run_ids)),
+            completed_runs=int(p.get("completed_runs") or 0),
+            merged_runs=int(p.get("merged_runs") or 0),
+            failed_runs=int(p.get("failed_runs") or 0),
+            run_ids=run_ids,
+            thread_id=str(p.get("thread_id") or "default").strip() or "default",
+        )
+        if self._chat_order_lock is None:
+            self._chat_order_lock = asyncio.Lock()
+        async with self._chat_order_lock:
+            await self._broadcast_chat(payload)
+
+    async def _on_rsi_merge_queue_update(self, event: Event) -> None:
+        p = event.payload or {}
+        raw_q = p.get("queued_run_ids") or ()
+        raw_m = p.get("merged_run_ids") or ()
+        raw_cur = p.get("merging_run_id")
+        payload = msg_rsi_merge_queue_update(
+            queued_run_ids=[int(r) for r in raw_q if isinstance(r, int) and not isinstance(r, bool)],
+            merging_run_id=(int(raw_cur) if isinstance(raw_cur, int) and not isinstance(raw_cur, bool) else None),
+            merged_run_ids=[int(r) for r in raw_m if isinstance(r, int) and not isinstance(r, bool)],
+            pending_restart=bool(p.get("pending_restart", False)),
+        )
+        if self._chat_order_lock is None:
+            self._chat_order_lock = asyncio.Lock()
+        async with self._chat_order_lock:
+            await self._broadcast_chat(payload)
+
+    async def _on_agent_todos_update(self, event: Event) -> None:
+        p = event.payload or {}
+        items = p.get("items") or ()
+        if not isinstance(items, (list, tuple)):
+            return
+        payload = msg_agent_todos_update(
+            items=items,
             thread_id=str(p.get("thread_id") or "default").strip() or "default",
         )
         if self._chat_order_lock is None:
