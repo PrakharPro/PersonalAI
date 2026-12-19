@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 import json
 import logging
@@ -18,6 +18,246 @@ from core.tools.workspace import WorkspaceSecurityError, hidden_window_creationf
 logger = logging.getLogger(__name__)
 
 EXTERNAL_OVERLAY_ENV = "DESKTOP_FRIEND_EXTERNAL_OVERLAY"
+TERMINAL_CHAT_STATUSES: frozenset[str] = frozenset({"idle", "done", "cancelled", "error"})
+DEFAULT_RESTART_TURN_WAIT_TIMEOUT_S: float = 30.0
+DEFAULT_RESTART_FLUSH_DELAY_S: float = 0.25
+
+
+def collect_active_chat_threads(state: Any) -> tuple[list[str], list[asyncio.Future[Any]]]:
+    """Return `(active_thread_ids, active_futures)` from `state.active_chat_threads`."""
+    active_map = getattr(state, "active_chat_threads", None) if state is not None else None
+    if not isinstance(active_map, Mapping) or not active_map:
+        return [], []
+    thread_ids: list[str] = []
+    seen_tids: set[str] = set()
+    futures: list[asyncio.Future[Any]] = []
+    for raw_tid, entry in list(active_map.items()):
+        if entry is None:
+            continue
+        if isinstance(entry, asyncio.Future):
+            if entry.done():
+                continue
+            futures.append(entry)
+        tid = str(raw_tid or "default").strip() or "default"
+        if tid not in seen_tids:
+            seen_tids.add(tid)
+            thread_ids.append(tid)
+    return thread_ids, futures
+
+
+def emit_terminal_chat_events(
+    bus: EventBus | None,
+    thread_ids: Iterable[str],
+    *,
+    source: str = "rsi_deployer",
+    reason: str = "upgrade_restart",
+) -> list[str]:
+    """Emit terminal `chat.stream.end` and `chat.status(idle)` events for active threads."""
+    if bus is None:
+        return []
+    emitted: list[str] = []
+    seen: set[str] = set()
+    for raw_tid in thread_ids:
+        tid = str(raw_tid or "default").strip() or "default"
+        if tid in seen:
+            continue
+        seen.add(tid)
+        bus.emit_nowait(
+            Event(
+                topic="chat.stream.end",
+                payload={
+                    "thread_id": tid,
+                    "surface": "chat_window",
+                    "text": "",
+                    "cancelled": True,
+                    "reason": reason,
+                },
+                source=source,
+                priority=Priority.HIGH,
+            )
+        )
+        bus.emit_nowait(
+            Event(
+                topic="chat.status",
+                payload={"status": "idle", "detail": "", "thread_id": tid},
+                source=source,
+                priority=Priority.HIGH,
+            )
+        )
+        emitted.append(tid)
+    return emitted
+
+
+async def wait_for_active_chat_turns(
+    state: Any,
+    bus: EventBus | None = None,
+    *,
+    timeout_s: float = DEFAULT_RESTART_TURN_WAIT_TIMEOUT_S,
+    stop_event: asyncio.Event | None = None,
+) -> dict[str, Any]:
+    """Wait (event-driven, zero polling) for active chat turns to finish up to `timeout_s`."""
+    active_map = getattr(state, "active_chat_threads", None) if state is not None else None
+    if not isinstance(active_map, Mapping) or not active_map:
+        return {
+            "had_active": False,
+            "timed_out": False,
+            "interrupted": False,
+            "remaining_thread_ids": [],
+        }
+
+    pending_futs: set[asyncio.Future[Any]] = set()
+    non_future_tids: set[str] = set()
+    had_active = False
+    for raw_tid, entry in list(active_map.items()):
+        if entry is None:
+            continue
+        tid = str(raw_tid or "default").strip() or "default"
+        if isinstance(entry, asyncio.Future):
+            if entry.done():
+                continue
+            pending_futs.add(entry)
+            had_active = True
+        else:
+            non_future_tids.add(tid)
+            had_active = True
+
+    if not had_active:
+        return {
+            "had_active": False,
+            "timed_out": False,
+            "interrupted": False,
+            "remaining_thread_ids": [],
+        }
+
+    if stop_event is not None and stop_event.is_set():
+        rem_tids, _ = collect_active_chat_threads(state)
+        return {
+            "had_active": True,
+            "timed_out": False,
+            "interrupted": True,
+            "remaining_thread_ids": rem_tids,
+        }
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.0, float(timeout_s))
+
+    # 1. Await all running asyncio.Task / Future chat turns directly (zero polling).
+    if pending_futs:
+        stop_task: asyncio.Task[bool] | None = (
+            loop.create_task(stop_event.wait()) if stop_event is not None else None
+        )
+        try:
+            while pending_futs:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                wait_set: set[asyncio.Future[Any]] = set(pending_futs)
+                if stop_task is not None:
+                    wait_set.add(stop_task)
+                done, _ = await asyncio.wait(
+                    wait_set,
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    break
+                if stop_task is not None and stop_task in done:
+                    rem_tids, _ = collect_active_chat_threads(state)
+                    return {
+                        "had_active": True,
+                        "timed_out": False,
+                        "interrupted": True,
+                        "remaining_thread_ids": rem_tids,
+                    }
+                pending_futs.difference_update(done)
+        finally:
+            if stop_task is not None and not stop_task.done():
+                stop_task.cancel()
+                try:
+                    await stop_task
+                except asyncio.CancelledError:
+                    pass
+
+    # 2. For any non-Future active thread entries, wait event-driven on terminal chat bus events.
+    completed_non_future_tids: set[str] = set()
+    if non_future_tids and bus is not None and (stop_event is None or not stop_event.is_set()):
+        # Filter to entries still present after step 1.
+        cur_tids, _ = collect_active_chat_threads(state)
+        pending_tids = {tid for tid in non_future_tids if tid in cur_tids}
+        if pending_tids:
+            remaining = deadline - loop.time()
+            if remaining > 0:
+                done_ev = asyncio.Event()
+                unsubs: list[Any] = []
+
+                def _on_terminal_chat_event(ev: Event) -> None:
+                    p = ev.payload or {}
+                    tid = str(p.get("thread_id") or "default").strip() or "default"
+                    if ev.topic == "chat.status":
+                        st_val = str(p.get("status") or "").strip().lower()
+                        if st_val not in TERMINAL_CHAT_STATUSES:
+                            return
+                    if tid in pending_tids:
+                        pending_tids.discard(tid)
+                        completed_non_future_tids.add(tid)
+                    cur_now, _ = collect_active_chat_threads(state)
+                    pending_tids.intersection_update(cur_now)
+                    if not pending_tids:
+                        done_ev.set()
+
+                for topic in ("chat.status", "chat.assistant.reply", "chat.stream.end"):
+                    unsubs.append(
+                        bus.subscribe(
+                            topic,
+                            _on_terminal_chat_event,
+                            priority=Priority.LOW,
+                            name=f"rsi_deployer.wait_chat.{topic}",
+                        )
+                    )
+                done_task = loop.create_task(done_ev.wait())
+                stop_task2: asyncio.Task[bool] | None = (
+                    loop.create_task(stop_event.wait()) if stop_event is not None else None
+                )
+                try:
+                    wait_set2: set[asyncio.Future[Any]] = {done_task}
+                    if stop_task2 is not None:
+                        wait_set2.add(stop_task2)
+                    done2, _ = await asyncio.wait(
+                        wait_set2,
+                        timeout=remaining,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if stop_task2 is not None and stop_task2 in done2:
+                        rem_tids, _ = collect_active_chat_threads(state)
+                        rem_tids = [t for t in rem_tids if t not in completed_non_future_tids]
+                        return {
+                            "had_active": True,
+                            "timed_out": False,
+                            "interrupted": True,
+                            "remaining_thread_ids": rem_tids,
+                        }
+                finally:
+                    for unsub in unsubs:
+                        try:
+                            unsub()
+                        except Exception:
+                            pass
+                    for t_cleanup in (done_task, stop_task2):
+                        if t_cleanup is not None and not t_cleanup.done():
+                            t_cleanup.cancel()
+                            try:
+                                await t_cleanup
+                            except asyncio.CancelledError:
+                                pass
+
+    rem_tids, _ = collect_active_chat_threads(state)
+    rem_tids = [t for t in rem_tids if t not in completed_non_future_tids]
+    return {
+        "had_active": True,
+        "timed_out": bool(rem_tids),
+        "interrupted": False,
+        "remaining_thread_ids": rem_tids,
+    }
 
 
 def _utc_now_iso() -> str:
@@ -222,15 +462,19 @@ class RSIDeployer:
         repo_root: Path,
         memory: Any,
         bus: EventBus | None = None,
+        state: Any = None,
         upgrade_state_path: Path | None = None,
         expected_target_branch: str | None = "main",
         supervised_override: bool | None = None,
         allow_untracked_files: bool = False,
         auto_checkout_target_branch: bool = False,
+        restart_turn_wait_timeout_s: float = DEFAULT_RESTART_TURN_WAIT_TIMEOUT_S,
+        restart_flush_delay_s: float = DEFAULT_RESTART_FLUSH_DELAY_S,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.memory = memory
         self.bus = bus
+        self.state = state
         self.upgrade_state_path = (
             Path(upgrade_state_path).resolve()
             if upgrade_state_path is not None
@@ -240,6 +484,97 @@ class RSIDeployer:
         self._supervised_override = supervised_override
         self.allow_untracked_files = bool(allow_untracked_files)
         self.auto_checkout_target_branch = bool(auto_checkout_target_branch)
+        self.restart_turn_wait_timeout_s = max(0.0, float(restart_turn_wait_timeout_s))
+        self.restart_flush_delay_s = max(0.0, float(restart_flush_delay_s))
+        self._pending_restart_task: asyncio.Task[None] | None = None
+        self._pending_restart_merged_ids: list[int] = []
+
+    def cancel_pending_restart(self) -> None:
+        """Cancel any scheduled deferred hot-swap restart task."""
+        task = self._pending_restart_task
+        self._pending_restart_task = None
+        self._pending_restart_merged_ids.clear()
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _schedule_upgrade_restart(self, payload: dict[str, Any]) -> bool:
+        """Schedule a single deduplicated hot-swap restart, deferring while chat turns are active."""
+        if self.bus is None:
+            return False
+
+        # Merge any previously queued merged_run_ids so rapid back-to-back merges emit one event.
+        combined_ids: list[int] = list(self._pending_restart_merged_ids)
+        for raw_id in payload.get("merged_run_ids") or []:
+            if isinstance(raw_id, bool):
+                continue
+            try:
+                val = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            if val not in combined_ids:
+                combined_ids.append(val)
+        if not combined_ids and payload.get("run_id") is not None and not isinstance(payload.get("run_id"), bool):
+            try:
+                combined_ids.append(int(payload["run_id"]))
+            except (TypeError, ValueError):
+                pass
+
+        eff_payload = dict(payload)
+        eff_payload["merged_run_ids"] = list(combined_ids)
+
+        prev = self._pending_restart_task
+        if prev is not None and not prev.done():
+            prev.cancel()
+
+        self._pending_restart_merged_ids = list(combined_ids)
+        active_tids, _ = collect_active_chat_threads(self.state)
+        deferred_for_chat = bool(active_tids)
+        loop = asyncio.get_running_loop()
+
+        async def _emit_restart_when_chat_idle() -> None:
+            current = asyncio.current_task()
+            try:
+                wait_res = await wait_for_active_chat_turns(
+                    self.state,
+                    self.bus,
+                    timeout_s=self.restart_turn_wait_timeout_s,
+                )
+                if wait_res.get("timed_out") and wait_res.get("remaining_thread_ids"):
+                    emitted = emit_terminal_chat_events(
+                        self.bus,
+                        wait_res["remaining_thread_ids"],
+                        source="rsi_deployer",
+                        reason="upgrade_restart",
+                    )
+                    eff_payload["active_chat_timed_out"] = True
+                    eff_payload["terminal_events_emitted"] = bool(emitted)
+                if wait_res.get("had_active") and self.bus is not None and hasattr(self.bus, "drain"):
+                    await self.bus.drain(timeout=1.0)
+                if self.restart_flush_delay_s > 0:
+                    await asyncio.sleep(self.restart_flush_delay_s)
+                if self.bus is not None:
+                    self.bus.emit_nowait(
+                        Event(
+                            topic="system.upgrade_restart_requested",
+                            payload=eff_payload,
+                            source="rsi_deployer",
+                            priority=Priority.CRITICAL,
+                        )
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Failed scheduling deferred upgrade restart")
+            finally:
+                if self._pending_restart_task is current:
+                    self._pending_restart_task = None
+                    self._pending_restart_merged_ids.clear()
+
+        self._pending_restart_task = loop.create_task(
+            _emit_restart_when_chat_idle(),
+            name="rsi_deployer:deferred_restart",
+        )
+        return deferred_for_chat
 
     def is_supervised(self) -> bool:
         if self._supervised_override is not None:
@@ -830,31 +1165,22 @@ class RSIDeployer:
             return {"ok": False, "restart_triggered": False, "reason": "already_verified"}
 
         restart_triggered = False
+        restart_deferred_for_chat = False
         if supervised and self.bus is not None:
             restart_triggered = True
-            loop = asyncio.get_running_loop()
-
-            def _emit_restart() -> None:
-                if self.bus is not None:
-                    self.bus.emit_nowait(
-                        Event(
-                            topic="system.upgrade_restart_requested",
-                            payload={
-                                "run_id": state_data.get("run_id"),
-                                "merged_run_ids": list(state_data.get("merged_run_ids") or []),
-                                "rollback_sha": state_data.get("rollback_sha"),
-                                "target_branch": state_data.get("target_branch", self.expected_target_branch or "main"),
-                            },
-                            source="rsi_deployer",
-                            priority=Priority.CRITICAL,
-                        )
-                    )
-
-            loop.call_later(0.25, _emit_restart)
+            restart_deferred_for_chat = self._schedule_upgrade_restart(
+                {
+                    "run_id": state_data.get("run_id"),
+                    "merged_run_ids": list(state_data.get("merged_run_ids") or []),
+                    "rollback_sha": state_data.get("rollback_sha"),
+                    "target_branch": state_data.get("target_branch", self.expected_target_branch or "main"),
+                }
+            )
         return {
             "ok": True,
             "supervised": supervised,
             "restart_triggered": restart_triggered,
+            "restart_deferred_for_chat": restart_deferred_for_chat,
             "rollback_sha": state_data.get("rollback_sha"),
             "merged_run_ids": list(state_data.get("merged_run_ids") or []),
         }
@@ -919,28 +1245,17 @@ class RSIDeployer:
 
         supervised = self.is_supervised()
         restart_triggered = False
+        restart_deferred_for_chat = False
         if supervised and self.bus is not None and not defer_restart:
             restart_triggered = True
-            loop = asyncio.get_running_loop()
-
-            def _emit_restart() -> None:
-                if self.bus is not None:
-                    self.bus.emit_nowait(
-                        Event(
-                            topic="system.upgrade_restart_requested",
-                            payload={
-                                "run_id": int(run_id),
-                                "merged_run_ids": list(upgrade_state.get("merged_run_ids") or [int(run_id)]),
-                                "rollback_sha": upgrade_state["rollback_sha"],
-                                "target_branch": upgrade_state["target_branch"],
-                            },
-                            source="rsi_deployer",
-                            priority=Priority.CRITICAL,
-                        )
-                    )
-
-            # Yield briefly so chat/WS response flushes cleanly before main.py exits with code 42.
-            loop.call_later(0.25, _emit_restart)
+            restart_deferred_for_chat = self._schedule_upgrade_restart(
+                {
+                    "run_id": int(run_id),
+                    "merged_run_ids": list(upgrade_state.get("merged_run_ids") or [int(run_id)]),
+                    "rollback_sha": upgrade_state["rollback_sha"],
+                    "target_branch": upgrade_state["target_branch"],
+                }
+            )
 
         return {
             "ok": True,
@@ -953,13 +1268,18 @@ class RSIDeployer:
             "supervised": supervised,
             "restart_triggered": restart_triggered,
             "restart_deferred": bool(defer_restart),
+            "restart_deferred_for_chat": restart_deferred_for_chat,
             "message": (
                 f"Merged RSI #{run_id} into {upgrade_state['target_branch']}. Restart deferred until parallel batch finishes."
                 if defer_restart
                 else (
-                    f"Merged RSI #{run_id} into {upgrade_state['target_branch']}. Hot-swapping backend now (avatar stays live)."
-                    if restart_triggered
-                    else f"Merged RSI #{run_id} into {upgrade_state['target_branch']}. Restart Desktop Friend (or launch via launcher.py) to activate."
+                    f"Merged RSI #{run_id} into {upgrade_state['target_branch']}. Hot-swap restart will run once this reply finishes (avatar stays live)."
+                    if restart_deferred_for_chat
+                    else (
+                        f"Merged RSI #{run_id} into {upgrade_state['target_branch']}. Hot-swapping backend now (avatar stays live)."
+                        if restart_triggered
+                        else f"Merged RSI #{run_id} into {upgrade_state['target_branch']}. Restart Desktop Friend (or launch via launcher.py) to activate."
+                    )
                 )
             ),
         }

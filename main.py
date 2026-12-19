@@ -21,6 +21,12 @@ from core.bus import Event, EventBus, Priority
 from core.dialogue import DialogueEngine
 from core.gate import InterruptionGate
 from core.loader import PluginLoader
+from core.rsi.deployer import (
+    DEFAULT_RESTART_TURN_WAIT_TIMEOUT_S,
+    collect_active_chat_threads,
+    emit_terminal_chat_events,
+    wait_for_active_chat_turns,
+)
 from core.self_model import build_static_capability_manifest
 from core.state import CompanionState
 from plugins.senses._win32 import enable_per_monitor_dpi_awareness
@@ -34,6 +40,74 @@ EXTERNAL_OVERLAY_ENV = "DESKTOP_FRIEND_EXTERNAL_OVERLAY"
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _schedule_upgrade_restart_stop(
+    ev: Event,
+    *,
+    bus: EventBus,
+    state: Any,
+    stop_event: asyncio.Event,
+    upgrade_restart_requested: list[bool],
+    exit_code_box: list[int],
+    restart_task_box: list[asyncio.Task[None] | None],
+    terminal_events_emitted_box: list[bool],
+    turn_wait_timeout_s: float = DEFAULT_RESTART_TURN_WAIT_TIMEOUT_S,
+    flush_delay_s: float = 0.05,
+) -> asyncio.Task[None] | None:
+    """Handle `system.upgrade_restart_requested` while deferring shutdown until active chat turns finish."""
+    logger.info("Upgrade hot-swap restart requested via bus (%s)", ev.payload)
+    upgrade_restart_requested[0] = True
+    exit_code_box[0] = EXIT_UPGRADE_RESTART
+
+    payload = ev.payload if isinstance(ev.payload, dict) else {}
+    if bool(payload.get("terminal_events_emitted", False)):
+        terminal_events_emitted_box[0] = True
+
+    active_tids, _ = collect_active_chat_threads(state)
+    if not active_tids or bool(payload.get("active_chat_timed_out", False)):
+        stop_event.set()
+        return None
+
+    existing = restart_task_box[0]
+    if existing is not None and not existing.done():
+        return existing
+
+    loop = asyncio.get_running_loop()
+
+    async def _defer_stop() -> None:
+        try:
+            wait_res = await wait_for_active_chat_turns(
+                state,
+                bus,
+                timeout_s=turn_wait_timeout_s,
+                stop_event=stop_event,
+            )
+            if wait_res.get("interrupted"):
+                return
+            if wait_res.get("timed_out") and wait_res.get("remaining_thread_ids"):
+                emitted = emit_terminal_chat_events(
+                    bus,
+                    wait_res["remaining_thread_ids"],
+                    source="main",
+                    reason="upgrade_restart",
+                )
+                if emitted:
+                    terminal_events_emitted_box[0] = True
+            if hasattr(bus, "drain"):
+                await bus.drain(timeout=1.0)
+            if flush_delay_s > 0 and not stop_event.is_set():
+                await asyncio.sleep(flush_delay_s)
+            stop_event.set()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("Deferred upgrade restart wait failed; stopping immediately", exc_info=True)
+            stop_event.set()
+
+    task = loop.create_task(_defer_stop(), name="main:deferred_upgrade_restart")
+    restart_task_box[0] = task
+    return task
 
 
 def _mark_upgrade_state_verified(upgrade_state_path: Path, *, bound_port: int) -> bool:
@@ -137,6 +211,9 @@ async def run_backend(
     stop_event = asyncio.Event()
     exit_code_box = [0]
     upgrade_restart_requested = [False]
+    restart_task_box: list[asyncio.Task[None] | None] = [None]
+    terminal_events_emitted_box = [False]
+    state_box: list[Any] = [None]
     bus = EventBus()
     loop = asyncio.get_running_loop()
     bus.bind_loop(loop)
@@ -158,10 +235,16 @@ async def run_backend(
         stop_event.set()
 
     def _on_upgrade_restart_requested(ev: Event) -> None:
-        logger.info("Upgrade hot-swap restart requested via bus (%s)", ev.payload)
-        upgrade_restart_requested[0] = True
-        exit_code_box[0] = EXIT_UPGRADE_RESTART
-        stop_event.set()
+        _schedule_upgrade_restart_stop(
+            ev,
+            bus=bus,
+            state=state_box[0],
+            stop_event=stop_event,
+            upgrade_restart_requested=upgrade_restart_requested,
+            exit_code_box=exit_code_box,
+            restart_task_box=restart_task_box,
+            terminal_events_emitted_box=terminal_events_emitted_box,
+        )
 
     bus.subscribe(
         "system.quit_requested",
@@ -192,6 +275,7 @@ async def run_backend(
         allow_assistant_peek=bool(vision_cfg.get("allow_assistant_peek", True)),
     )
     state.attach(bus)
+    state_box[0] = state
 
     pool_rel = Path(str(dialogue_cfg.get("pool_path", "data/dialogue_pool.json")))
     pool_path = pool_rel if pool_rel.is_absolute() else (PROJECT_ROOT / pool_rel)
@@ -303,6 +387,7 @@ async def run_backend(
             repo_root=PROJECT_ROOT,
             memory=memory_store,
             bus=bus,
+            state=state,
             upgrade_state_path=PROJECT_ROOT / "data" / "upgrade_state.json",
             expected_target_branch=rsi_config.target_branch,
             allow_untracked_files=rsi_config.allow_untracked_files,
@@ -634,6 +719,30 @@ async def run_backend(
     finally:
         signal.signal(signal.SIGINT, previous_sigint)
         signal.signal(signal.SIGTERM, previous_sigterm)
+
+        pending_restart_task = restart_task_box[0]
+        if pending_restart_task is not None and not pending_restart_task.done():
+            pending_restart_task.cancel()
+            try:
+                await pending_restart_task
+            except asyncio.CancelledError:
+                pass
+        if rsi_deployer is not None:
+            rsi_deployer.cancel_pending_restart()
+
+        if upgrade_restart_requested[0] and not terminal_events_emitted_box[0]:
+            remaining_chat_tids, _ = collect_active_chat_threads(state)
+            if remaining_chat_tids:
+                emitted_tids = emit_terminal_chat_events(
+                    bus,
+                    remaining_chat_tids,
+                    source="main",
+                    reason="upgrade_restart",
+                )
+                if emitted_tids:
+                    terminal_events_emitted_box[0] = True
+                    await bus.drain(timeout=1.0)
+                    await asyncio.sleep(0.05)
 
         if upgrade_restart_requested[0] and eff_external_overlay:
             avatar_reaction_stop = loader.loaded_plugins.get("reaction.avatar_ws")
