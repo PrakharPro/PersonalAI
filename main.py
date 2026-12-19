@@ -332,6 +332,11 @@ async def run_backend(
         KeepsakeStore,
         register_keepsake_tools,
     )
+    from core.tools.expense_tools import (
+        DEFAULT_EXPENSE_DB_FILENAME,
+        ExpenseStore,
+        register_expense_tools,
+    )
     from core.tools.os_tools import register_os_tools
     from core.tools.rsi_tools import register_rsi_tools
     from core.tools.self_guard import register_self_guard_tools
@@ -425,6 +430,20 @@ async def run_backend(
     keepsake_store = KeepsakeStore(db_path=keepsake_db_path)
     setattr(state, "keepsake_store", keepsake_store)
     register_keepsake_tools(tool_registry, store=keepsake_store)
+    expense_cfg = cfg.get("expense", {})
+    expense_rel_raw = (
+        str(expense_cfg.get("db_path", "") or "").strip()
+        if isinstance(expense_cfg, dict)
+        else ""
+    )
+    if expense_rel_raw:
+        expense_rel = Path(expense_rel_raw)
+        expense_db_path = expense_rel if expense_rel.is_absolute() else (PROJECT_ROOT / expense_rel)
+    else:
+        expense_db_path = data_dir / DEFAULT_EXPENSE_DB_FILENAME
+    expense_store = ExpenseStore(db_path=expense_db_path)
+    setattr(state, "expense_store", expense_store)
+    register_expense_tools(tool_registry, store=expense_store)
     projects_config = ProjectsConfig.from_global_config(
         cfg,
         rsi_cfg=rsi_config,
@@ -821,6 +840,8 @@ async def run_backend(
             await asyncio.to_thread(memory_store.close)
         if keepsake_store is not None:
             await asyncio.to_thread(keepsake_store.close)
+        if expense_store is not None:
+            await asyncio.to_thread(expense_store.close)
 
         if overlay_proc is not None and overlay_proc.poll() is None:
             try:
