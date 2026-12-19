@@ -332,6 +332,11 @@ async def run_backend(
         KeepsakeStore,
         register_keepsake_tools,
     )
+    from core.tools.snippet_tools import (
+        DEFAULT_SNIPPET_DB_FILENAME,
+        SnippetStore,
+        register_snippet_tools,
+    )
     from core.tools.os_tools import register_os_tools
     from core.tools.rsi_tools import register_rsi_tools
     from core.tools.self_guard import register_self_guard_tools
@@ -425,6 +430,20 @@ async def run_backend(
     keepsake_store = KeepsakeStore(db_path=keepsake_db_path)
     setattr(state, "keepsake_store", keepsake_store)
     register_keepsake_tools(tool_registry, store=keepsake_store)
+    snippet_cfg = cfg.get("snippet", {})
+    snippet_rel_raw = (
+        str(snippet_cfg.get("db_path", "") or "").strip()
+        if isinstance(snippet_cfg, dict)
+        else ""
+    )
+    if snippet_rel_raw:
+        snippet_rel = Path(snippet_rel_raw)
+        snippet_db_path = snippet_rel if snippet_rel.is_absolute() else (PROJECT_ROOT / snippet_rel)
+    else:
+        snippet_db_path = data_dir / DEFAULT_SNIPPET_DB_FILENAME
+    snippet_store = SnippetStore(db_path=snippet_db_path)
+    setattr(state, "snippet_store", snippet_store)
+    register_snippet_tools(tool_registry, store=snippet_store)
     projects_config = ProjectsConfig.from_global_config(
         cfg,
         rsi_cfg=rsi_config,
@@ -821,6 +840,8 @@ async def run_backend(
             await asyncio.to_thread(memory_store.close)
         if keepsake_store is not None:
             await asyncio.to_thread(keepsake_store.close)
+        if snippet_store is not None:
+            await asyncio.to_thread(snippet_store.close)
 
         if overlay_proc is not None and overlay_proc.poll() is None:
             try:
