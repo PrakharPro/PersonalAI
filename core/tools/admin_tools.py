@@ -11,6 +11,7 @@ from typing import Any
 import psutil
 
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
+from core.tools.workspace import hidden_window_creationflags, resolve_console_python
 
 _PROTECTED_PIDS: frozenset[int] = frozenset({0, 4})
 _PROTECTED_PROCESS_NAMES: frozenset[str] = frozenset(
@@ -24,6 +25,7 @@ async def _run_argv(argv: list[str], *, timeout_s: float = 90.0) -> tuple[int, s
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        **hidden_window_creationflags(),
     )
     try:
         out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
@@ -58,7 +60,7 @@ async def _handle_pkg_manage(args: dict[str, Any], _ctx: ToolContext) -> ToolRes
 
     argv: list[str]
     if manager == "pip":
-        base = [sys.executable, "-m", "pip"]
+        base = [resolve_console_python(), "-m", "pip"]
         if action == "list":
             argv = [*base, "list", "--format=columns"]
         elif action == "search":

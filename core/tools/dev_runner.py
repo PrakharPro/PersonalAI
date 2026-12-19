@@ -7,7 +7,6 @@ import json
 import logging
 from pathlib import Path
 import re
-import sys
 import time
 from typing import Any, Final
 
@@ -17,6 +16,8 @@ from core.tools.workspace import (
     WorkspaceManager,
     WorkspaceSecurityError,
     build_sanitized_subprocess_env,
+    hidden_window_creationflags,
+    resolve_console_python,
 )
 
 logger = logging.getLogger(__name__)
@@ -28,8 +29,12 @@ ALLOWED_EXECUTABLES: Final[frozenset[str]] = frozenset(
     {
         "python",
         "python.exe",
+        "pythonw",
+        "pythonw.exe",
         "python3",
         "python3.exe",
+        "pythonw3",
+        "pythonw3.exe",
         "pytest",
         "pytest.exe",
         "git",
@@ -74,18 +79,29 @@ def _validate_executable(exe: str) -> None:
         raise ValueError(f"Executable {exe!r} is not in the non-shell dev_checks allowlist.")
 
 
+def _normalize_preset_argv(argv: Sequence[str]) -> tuple[str, ...]:
+    tokens = tuple(str(tok) for tok in argv if str(tok))
+    if not tokens:
+        return ()
+    head_low = Path(tokens[0].strip()).name.lower()
+    if head_low in ("pythonw", "pythonw.exe", "pythonw3", "pythonw3.exe"):
+        return (resolve_console_python(tokens[0]), *tokens[1:])
+    return tokens
+
+
 def default_dev_presets() -> dict[str, DevCheckPreset]:
+    py_exe = resolve_console_python()
     return {
         "pytest": DevCheckPreset(
             name="pytest",
-            argv=(sys.executable, "-m", "pytest", "-q"),
+            argv=(py_exe, "-m", "pytest", "-q"),
             supports_target=True,
             read_only_check=False,
             auto_approve=False,
         ),
         "python_syntax": DevCheckPreset(
             name="python_syntax",
-            argv=(sys.executable, "-m", "py_compile"),
+            argv=(py_exe, "-m", "py_compile"),
             supports_target=True,
             read_only_check=True,
             auto_approve=True,
@@ -117,9 +133,9 @@ def load_dev_presets(global_config: Mapping[str, Any] | None) -> dict[str, DevCh
             continue
         raw_cmd = raw_entry.get("command")
         if isinstance(raw_cmd, Sequence) and not isinstance(raw_cmd, (str, bytes)):
-            argv = tuple(str(tok) for tok in raw_cmd if str(tok))
+            argv = _normalize_preset_argv([str(tok) for tok in raw_cmd if str(tok)])
         elif name in presets:
-            argv = presets[name].argv
+            argv = _normalize_preset_argv(presets[name].argv)
         else:
             continue
         if not argv:
@@ -214,8 +230,23 @@ async def _handle_dev_run_check(
     except (WorkspaceSecurityError, WorkspaceAmbiguityError) as exc:
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary=f"blocked: {exc}", is_dev_tool=True)
 
-    argv = list(preset.argv)
-    _validate_executable(argv[0])
+    argv = list(_normalize_preset_argv(preset.argv))
+    if not argv:
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": f"Preset '{preset.name}' has an empty command."}),
+            summary=f"empty command for {preset.name}",
+            is_dev_tool=True,
+        )
+    try:
+        _validate_executable(argv[0])
+    except ValueError as exc:
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": str(exc)}),
+            summary=f"blocked: {exc}",
+            is_dev_tool=True,
+        )
 
     raw_target = args.get("target")
     if raw_target is not None and str(raw_target).strip():
@@ -245,14 +276,23 @@ async def _handle_dev_run_check(
         )
 
     t0 = time.monotonic()
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        cwd=str(root),
-        env=build_sanitized_subprocess_env(),
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=str(root),
+            env=build_sanitized_subprocess_env(),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            **hidden_window_creationflags(),
+        )
+    except OSError as exc:
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": str(exc)}),
+            summary=f"spawn failed: {exc}",
+            is_dev_tool=True,
+        )
     timed_out = False
     try:
         out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=preset.timeout_s)
@@ -262,7 +302,10 @@ async def _handle_dev_run_check(
             proc.kill()
         except ProcessLookupError:
             pass
-        out_b, err_b = await proc.communicate()
+        try:
+            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+        except (TimeoutError, ProcessLookupError):
+            out_b, err_b = b"", b""
 
     duration_ms = int(round((time.monotonic() - t0) * 1000.0))
     exit_code = int(proc.returncode if proc.returncode is not None else -1)

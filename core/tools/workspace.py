@@ -98,6 +98,27 @@ def hidden_window_creationflags() -> dict[str, int]:
     return {}
 
 
+def resolve_console_python(executable: str | Path | None = None) -> str:
+    """Prefer console `python.exe`/`python` when `executable` (default `sys.executable`) is `pythonw.exe`."""
+    raw = str(executable if executable is not None else sys.executable).strip()
+    if not raw:
+        raw = str(sys.executable or "python").strip() or "python"
+    cand = Path(raw)
+    name_low = cand.name.lower()
+    if name_low not in ("pythonw", "pythonw.exe", "pythonw3", "pythonw3.exe"):
+        return raw
+    console_name = name_low.replace("pythonw", "python", 1)
+    if len(cand.parts) == 1 and not cand.is_absolute():
+        return console_name
+    sibling = cand.with_name(console_name)
+    try:
+        if sibling.is_file():
+            return str(sibling)
+    except OSError:
+        pass
+    return raw
+
+
 def build_subprocess_env(extra_env: Mapping[str, str] | None = None) -> dict[str, str]:
     """Return full inherited user os.environ plus optional extra_env for unrestricted shell/tools."""
     env = {str(k): str(v) for k, v in os.environ.items()}
