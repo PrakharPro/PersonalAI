@@ -327,6 +327,11 @@ async def run_backend(
     from core.tools.doc_media_tools import register_doc_media_tools
     from core.tools.fs_tools import register_fs_tools
     from core.tools.gui_tools import register_gui_tools, start_gui_kill_hotkey, stop_gui_kill_hotkey
+    from core.tools.flashcard_tools import (
+        DEFAULT_FLASHCARD_DB_FILENAME,
+        FlashcardStore,
+        register_flashcard_tools,
+    )
     from core.tools.keepsake_tools import (
         DEFAULT_KEEPSAKE_DB_FILENAME,
         KeepsakeStore,
@@ -336,6 +341,11 @@ async def run_backend(
         DEFAULT_EXPENSE_DB_FILENAME,
         ExpenseStore,
         register_expense_tools,
+    )
+    from core.tools.time_capsule_tools import (
+        DEFAULT_TIME_CAPSULE_DB_FILENAME,
+        TimeCapsuleStore,
+        register_time_capsule_tools,
     )
     from core.tools.os_tools import register_os_tools
     from core.tools.rsi_tools import register_rsi_tools
@@ -444,6 +454,38 @@ async def run_backend(
     expense_store = ExpenseStore(db_path=expense_db_path)
     setattr(state, "expense_store", expense_store)
     register_expense_tools(tool_registry, store=expense_store)
+    flashcard_cfg = cfg.get("flashcard", {})
+    flashcard_rel_raw = (
+        str(flashcard_cfg.get("db_path", "") or "").strip()
+        if isinstance(flashcard_cfg, dict)
+        else ""
+    )
+    if flashcard_rel_raw:
+        flashcard_rel = Path(flashcard_rel_raw)
+        flashcard_db_path = (
+            flashcard_rel if flashcard_rel.is_absolute() else (PROJECT_ROOT / flashcard_rel)
+        )
+    else:
+        flashcard_db_path = data_dir / DEFAULT_FLASHCARD_DB_FILENAME
+    flashcard_store = FlashcardStore(db_path=flashcard_db_path)
+    setattr(state, "flashcard_store", flashcard_store)
+    register_flashcard_tools(tool_registry, store=flashcard_store)
+    time_capsule_cfg = cfg.get("time_capsule", {})
+    time_capsule_rel_raw = (
+        str(time_capsule_cfg.get("db_path", "") or "").strip()
+        if isinstance(time_capsule_cfg, dict)
+        else ""
+    )
+    if time_capsule_rel_raw:
+        time_capsule_rel = Path(time_capsule_rel_raw)
+        time_capsule_db_path = (
+            time_capsule_rel if time_capsule_rel.is_absolute() else (PROJECT_ROOT / time_capsule_rel)
+        )
+    else:
+        time_capsule_db_path = data_dir / DEFAULT_TIME_CAPSULE_DB_FILENAME
+    time_capsule_store = TimeCapsuleStore(db_path=time_capsule_db_path)
+    setattr(state, "time_capsule_store", time_capsule_store)
+    register_time_capsule_tools(tool_registry, store=time_capsule_store)
     projects_config = ProjectsConfig.from_global_config(
         cfg,
         rsi_cfg=rsi_config,
@@ -842,6 +884,10 @@ async def run_backend(
             await asyncio.to_thread(keepsake_store.close)
         if expense_store is not None:
             await asyncio.to_thread(expense_store.close)
+        if flashcard_store is not None:
+            await asyncio.to_thread(flashcard_store.close)
+        if time_capsule_store is not None:
+            await asyncio.to_thread(time_capsule_store.close)
 
         if overlay_proc is not None and overlay_proc.poll() is None:
             try:
