@@ -16,6 +16,94 @@ def _slugify(name: str) -> str:
     return slug[:60] or "skill"
 
 
+def _format_frontmatter_scalar(value: str) -> str:
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def _format_frontmatter_list(values: list[str]) -> str:
+    return json.dumps([str(v) for v in values], ensure_ascii=False)
+
+
+def _parse_frontmatter_scalar(raw_val: str) -> str:
+    val = raw_val.strip()
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        try:
+            parsed = json.loads(val)
+            if isinstance(parsed, str):
+                return parsed
+        except json.JSONDecodeError:
+            inner = val[1:-1]
+            if '"' not in inner.replace('\\"', ""):
+                return inner
+            return val
+    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+        inner = val[1:-1]
+        if "'" not in inner.replace("''", ""):
+            return inner.replace("''", "'")
+    return val
+
+
+def _split_legacy_list(text: str) -> list[str]:
+    items: list[str] = []
+    buf: list[str] = []
+    in_quote: str | None = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_quote is not None:
+            if in_quote == '"' and ch == "\\" and i + 1 < n:
+                buf.append(ch)
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            if in_quote == "'" and ch == "'" and i + 1 < n and text[i + 1] == "'":
+                buf.append("''")
+                i += 2
+                continue
+            buf.append(ch)
+            if ch == in_quote:
+                in_quote = None
+        else:
+            if ch in ('"', "'") and not "".join(buf).strip():
+                in_quote = ch
+                buf.append(ch)
+            elif ch == ",":
+                items.append("".join(buf))
+                buf = []
+            else:
+                buf.append(ch)
+        i += 1
+    if buf or items:
+        items.append("".join(buf))
+    return items
+
+
+def _parse_frontmatter_list(raw_val: str) -> list[str]:
+    val = raw_val.strip()
+    if not val:
+        return []
+    if val.startswith("[") and val.endswith("]"):
+        try:
+            parsed = json.loads(val)
+            if isinstance(parsed, list):
+                return [str(t).strip() for t in parsed if str(t).strip()]
+        except json.JSONDecodeError:
+            pass
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        tokens = _split_legacy_list(inner)
+    else:
+        tokens = _split_legacy_list(val)
+    result: list[str] = []
+    for tok in tokens:
+        item = _parse_frontmatter_scalar(tok).strip()
+        if item:
+            result.append(item)
+    return result
+
+
 def _parse_skill_md(text: str, *, default_slug: str) -> dict[str, Any]:
     raw = str(text or "")
     name = default_slug.replace("-", " ").title()
@@ -23,23 +111,45 @@ def _parse_skill_md(text: str, *, default_slug: str) -> dict[str, Any]:
     triggers: list[str] = []
     body = raw.strip()
 
-    if raw.startswith("---"):
-        parts = raw.split("---", 2)
-        if len(parts) == 3:
-            fm, body_part = parts[1], parts[2]
-            body = body_part.strip()
-            for line in fm.splitlines():
-                if ":" not in line:
+    lines = raw.splitlines(keepends=True)
+    if lines and lines[0].lstrip("\ufeff").strip() == "---":
+        end_idx: int | None = None
+        for idx in range(1, len(lines)):
+            if lines[idx].strip() == "---":
+                end_idx = idx
+                break
+        if end_idx is not None:
+            fm_lines = lines[1:end_idx]
+            body = "".join(lines[end_idx + 1 :]).strip()
+            in_triggers_block = False
+            for line in fm_lines:
+                stripped = line.strip()
+                if in_triggers_block and stripped.startswith("- "):
+                    item_raw = stripped[2:].strip()
+                    if item_raw:
+                        item = _parse_frontmatter_scalar(item_raw).strip()
+                        if item:
+                            triggers.append(item)
                     continue
+                if ":" not in line:
+                    if stripped:
+                        in_triggers_block = False
+                    continue
+                in_triggers_block = False
                 k, v = line.split(":", 1)
                 key = k.strip().lower()
-                val = v.strip().strip('"').strip("'")
-                if key == "name" and val:
-                    name = val
+                if key == "name":
+                    val = _parse_frontmatter_scalar(v)
+                    if val:
+                        name = val
                 elif key == "description":
-                    description = val
+                    description = _parse_frontmatter_scalar(v)
                 elif key == "triggers":
-                    triggers = [t.strip() for t in val.strip("[]").split(",") if t.strip()]
+                    if v.strip():
+                        triggers = _parse_frontmatter_list(v)
+                    else:
+                        triggers = []
+                        in_triggers_block = True
 
     return {
         "slug": default_slug,
@@ -64,23 +174,44 @@ class SkillManager:
         self.root_dir.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
+    def _read_skill_file(
+        md_path: Path,
+        *,
+        default_slug: str,
+        is_builtin: bool,
+    ) -> dict[str, Any] | None:
+        try:
+            text = md_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+        parsed = _parse_skill_md(text, default_slug=default_slug)
+        parsed["path"] = str(md_path)
+        parsed["builtin"] = is_builtin
+        return parsed
+
+    @staticmethod
     def _scan_dir(directory: Path | None, *, is_builtin: bool) -> dict[str, dict[str, Any]]:
         found: dict[str, dict[str, Any]] = {}
-        if directory is None or not directory.is_dir():
+        if directory is None:
             return found
-        for entry in sorted(directory.iterdir()):
-            if not entry.is_dir():
-                continue
-            md_path = entry / "SKILL.md"
-            if not md_path.is_file():
-                continue
+        try:
+            if not directory.is_dir():
+                return found
+            entries = sorted(directory.iterdir())
+        except OSError:
+            return found
+        for entry in entries:
             try:
-                parsed = _parse_skill_md(md_path.read_text(encoding="utf-8"), default_slug=entry.name)
-                parsed["path"] = str(md_path)
-                parsed["builtin"] = is_builtin
-                found[parsed["slug"]] = parsed
+                if not entry.is_dir():
+                    continue
+                md_path = entry / "SKILL.md"
+                if not md_path.is_file():
+                    continue
             except OSError:
                 continue
+            parsed = SkillManager._read_skill_file(md_path, default_slug=entry.name, is_builtin=is_builtin)
+            if parsed is not None:
+                found[parsed["slug"]] = parsed
         return found
 
     def list_skills(self) -> list[dict[str, Any]]:
@@ -91,18 +222,20 @@ class SkillManager:
     def read_skill(self, slug: str) -> dict[str, Any] | None:
         clean = _slugify(slug)
         user_md = self.root_dir / clean / "SKILL.md"
-        if user_md.is_file():
-            parsed = _parse_skill_md(user_md.read_text(encoding="utf-8"), default_slug=clean)
-            parsed["path"] = str(user_md)
-            parsed["builtin"] = False
-            return parsed
+        try:
+            user_exists = user_md.is_file()
+        except OSError:
+            return None
+        if user_exists:
+            return self._read_skill_file(user_md, default_slug=clean, is_builtin=False)
         if self.builtin_dir is not None:
             builtin_md = self.builtin_dir / clean / "SKILL.md"
-            if builtin_md.is_file():
-                parsed = _parse_skill_md(builtin_md.read_text(encoding="utf-8"), default_slug=clean)
-                parsed["path"] = str(builtin_md)
-                parsed["builtin"] = True
-                return parsed
+            try:
+                builtin_exists = builtin_md.is_file()
+            except OSError:
+                return None
+            if builtin_exists:
+                return self._read_skill_file(builtin_md, default_slug=clean, is_builtin=True)
         return None
 
     def create_skill(
@@ -116,23 +249,26 @@ class SkillManager:
         slug = _slugify(name)
         skill_dir = self.root_dir / slug
         skill_dir.mkdir(parents=True, exist_ok=True)
+        clean_name = str(name).strip()
+        clean_description = str(description).strip()
+        clean_instructions = str(instructions).strip()
         trig_list = [str(t).strip() for t in (triggers or []) if str(t).strip()]
         frontmatter = (
             "---\n"
-            f"name: {str(name).strip()}\n"
-            f"description: {str(description).strip()}\n"
-            f"triggers: [{', '.join(trig_list)}]\n"
+            f"name: {_format_frontmatter_scalar(clean_name)}\n"
+            f"description: {_format_frontmatter_scalar(clean_description)}\n"
+            f"triggers: {_format_frontmatter_list(trig_list)}\n"
             "---\n\n"
-            f"{str(instructions).strip()}\n"
+            f"{clean_instructions}\n"
         )
         md_path = skill_dir / "SKILL.md"
         md_path.write_text(frontmatter, encoding="utf-8")
         return {
             "slug": slug,
-            "name": str(name).strip(),
-            "description": str(description).strip(),
+            "name": clean_name,
+            "description": clean_description,
             "triggers": trig_list,
-            "instructions": str(instructions).strip(),
+            "instructions": clean_instructions,
             "path": str(md_path),
         }
 
