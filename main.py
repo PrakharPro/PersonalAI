@@ -331,6 +331,7 @@ async def run_backend(
     from core.tools.rsi_tools import register_rsi_tools
     from core.tools.self_guard import register_self_guard_tools
     from core.tools.shell_tools import get_background_process_manager, register_shell_tools
+    from core.tools.scratchpad_tools import register_scratchpad_tools
     from core.tools.todo_tools import register_todo_tools
     from core.tools.web_tools import register_web_and_browser_tools
     from core.tools.workspace import WorkspaceManager
@@ -358,6 +359,7 @@ async def run_backend(
     register_skill_tools(tool_registry)
     register_self_guard_tools(tool_registry)
     register_code_intel_tools(tool_registry)
+    register_scratchpad_tools(tool_registry)
     register_todo_tools(tool_registry)
     subagent_manager = SubagentManager()
     setattr(state, "subagent_manager", subagent_manager)
