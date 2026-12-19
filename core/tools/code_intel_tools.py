@@ -9,7 +9,6 @@ from pathlib import Path
 import py_compile
 import re
 import shutil
-import sys
 from typing import Any, Final
 
 from core.tools.dev_tools import _resolve_workspace_and_manager
@@ -20,6 +19,7 @@ from core.tools.workspace import (
     build_sanitized_subprocess_env,
     hidden_window_creationflags,
     is_sensitive_path,
+    resolve_console_python,
 )
 
 _IGNORED_DIRS: Final[frozenset[str]] = frozenset(
@@ -558,7 +558,7 @@ async def _handle_code_diagnostics(args: dict[str, Any], ctx: ToolContext) -> To
     if run_tests:
         py_exe = str(root / ".venv" / "Scripts" / "python.exe")
         if not Path(py_exe).is_file():
-            py_exe = sys.executable
+            py_exe = resolve_console_python()
         t_args = [str(t).strip() for t in (raw_test_targets or []) if str(t).strip()] if isinstance(raw_test_targets, list) else []
         cmd = [py_exe, "-m", "pytest", "-q", "--tb=short", *t_args]
         proc = await asyncio.create_subprocess_exec(

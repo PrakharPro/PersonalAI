@@ -18,6 +18,7 @@ from core.tools.workspace import (
     WorkspaceManager,
     WorkspaceSecurityError,
     build_sanitized_subprocess_env,
+    hidden_window_creationflags,
     is_reparse_or_junction,
     is_sensitive_path,
 )
@@ -187,6 +188,7 @@ async def _run_exec(
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        **hidden_window_creationflags(),
     )
     timed_out = False
     try:
