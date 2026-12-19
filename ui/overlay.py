@@ -429,16 +429,105 @@ def _load_manifest_pose_layers(manifest_path: Path, pose: str) -> dict[str, Any]
     return {"layers": layers, "eye_socket": pose_entry.get("eye_socket")}
 
 
-def _focus_window_by_title(title: str) -> bool:
-    """Restore and focus an existing top-level window matching `title` on Windows."""
-    if sys.platform != "win32" or _user32 is None or not title:
+_IGNORED_FOCUS_CLASSES: frozenset[str] = frozenset(
+    {
+        "windows.internal.shell.tabproxywindow",
+        "shell_traywnd",
+        "shell_secondarytraywnd",
+        "progman",
+        "workerw",
+        "applicationframewindow",
+    }
+)
+
+
+def _focus_window_by_title(title: str, *, target_pid: int | None = None) -> bool:
+    """Restore and focus an existing genuine top-level window matching `title` on Windows."""
+    if sys.platform != "win32" or not title:
         return False
     try:
-        hwnd = _user32.FindWindowW(None, str(title))
-        if not hwnd:
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.IsWindowVisible.argtypes, u32.IsWindowVisible.restype = [wt.HWND], wt.BOOL
+        u32.IsIconic.argtypes, u32.IsIconic.restype = [wt.HWND], wt.BOOL
+        u32.GetWindowTextLengthW.argtypes, u32.GetWindowTextLengthW.restype = [wt.HWND], ctypes.c_int
+        u32.GetWindowTextW.argtypes, u32.GetWindowTextW.restype = [wt.HWND, wt.LPWSTR, ctypes.c_int], ctypes.c_int
+        u32.GetClassNameW.argtypes, u32.GetClassNameW.restype = [wt.HWND, wt.LPWSTR, ctypes.c_int], ctypes.c_int
+        u32.GetWindowThreadProcessId.argtypes, u32.GetWindowThreadProcessId.restype = [wt.HWND, ctypes.POINTER(wt.DWORD)], wt.DWORD
+        u32.GetWindowRect.argtypes, u32.GetWindowRect.restype = [wt.HWND, ctypes.POINTER(wt.RECT)], wt.BOOL
+        u32.ShowWindow.argtypes, u32.ShowWindow.restype = [wt.HWND, ctypes.c_int], wt.BOOL
+        u32.BringWindowToTop.argtypes, u32.BringWindowToTop.restype = [wt.HWND], wt.BOOL
+        u32.SetForegroundWindow.argtypes, u32.SetForegroundWindow.restype = [wt.HWND], wt.BOOL
+
+        dwm: Any = None
+        try:
+            dwm = ctypes.WinDLL("dwmapi")
+            dwm.DwmGetWindowAttribute.argtypes = [wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD]
+            dwm.DwmGetWindowAttribute.restype = ctypes.c_long
+        except Exception:
+            dwm = None
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes, k32.OpenProcess.restype = [wt.DWORD, wt.BOOL, wt.DWORD], wt.HANDLE
+        k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+        k32.QueryFullProcessImageNameW.restype = wt.BOOL
+        k32.CloseHandle.argtypes, k32.CloseHandle.restype = [wt.HANDLE], wt.BOOL
+
+        target_str = str(title)
+        found: list[int] = []
+
+        @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+        def _enum_cb(hwnd: int, _lparam: int) -> bool:
+            if not hwnd or not bool(u32.IsWindowVisible(hwnd)):
+                return True
+            tlen = int(u32.GetWindowTextLengthW(hwnd))
+            if tlen <= 0:
+                return True
+            tbuf = ctypes.create_unicode_buffer(tlen + 1)
+            u32.GetWindowTextW(hwnd, tbuf, tlen + 1)
+            if tbuf.value != target_str:
+                return True
+            cbuf = ctypes.create_unicode_buffer(256)
+            u32.GetClassNameW(hwnd, cbuf, 256)
+            cls_norm = cbuf.value.strip().lower()
+            if cls_norm in _IGNORED_FOCUS_CLASSES or cls_norm.startswith("windows.internal.shell."):
+                return True
+            if dwm is not None:
+                cloaked = ctypes.c_int(0)
+                if dwm.DwmGetWindowAttribute(wt.HWND(hwnd), wt.DWORD(14), ctypes.byref(cloaked), wt.DWORD(ctypes.sizeof(cloaked))) == 0 and cloaked.value != 0:
+                    return True
+            pid = wt.DWORD(0)
+            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if target_pid is not None:
+                if int(pid.value) != int(target_pid):
+                    return True
+            else:
+                handle = k32.OpenProcess(0x1000, False, int(pid.value))
+                if handle:
+                    try:
+                        blen = wt.DWORD(1024)
+                        bbuf = ctypes.create_unicode_buffer(blen.value)
+                        if k32.QueryFullProcessImageNameW(handle, 0, bbuf, ctypes.byref(blen)):
+                            if Path(bbuf.value).name.lower() == "explorer.exe":
+                                return True
+                    finally:
+                        k32.CloseHandle(handle)
+            iconic = bool(u32.IsIconic(hwnd))
+            if not iconic:
+                rect = wt.RECT()
+                if not u32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                    return True
+                if (rect.right - rect.left) < 200 or (rect.bottom - rect.top) < 150:
+                    return True
+            found.append(int(hwnd))
             return False
-        _user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-        return bool(_user32.SetForegroundWindow(hwnd))
+
+        u32.EnumWindows(_enum_cb, 0)
+        if not found:
+            return False
+        hwnd = found[0]
+        u32.ShowWindow(wt.HWND(hwnd), 9 if bool(u32.IsIconic(wt.HWND(hwnd))) else 5)
+        u32.BringWindowToTop(wt.HWND(hwnd))
+        return bool(u32.SetForegroundWindow(wt.HWND(hwnd)))
     except Exception:
         return False
 
@@ -2913,8 +3002,10 @@ class AvatarOverlay(QWidget):
 
     def open_chat_window(self) -> None:
         if self._chat_proc is not None and self._chat_proc.poll() is None:
-            _focus_window_by_title(WORKBENCH_WINDOW_TITLE)
-            _focus_window_by_title(CHAT_WINDOW_TITLE)
+            if not _focus_window_by_title(WORKBENCH_WINDOW_TITLE, target_pid=self._chat_proc.pid):
+                if not _focus_window_by_title(WORKBENCH_WINDOW_TITLE):
+                    if not _focus_window_by_title(CHAT_WINDOW_TITLE, target_pid=self._chat_proc.pid):
+                        _focus_window_by_title(CHAT_WINDOW_TITLE)
             return
         wb_host = PROJECT_ROOT / "ui" / "workbench_host.py"
         if wb_host.is_file():

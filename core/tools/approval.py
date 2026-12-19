@@ -111,6 +111,14 @@ class PendingApproval:
     needs_vision: bool = False
     allow_actions: bool = True
     provenance: str = "user_explicit"
+    thread_id: str = "default"
+    workspace_path: str = ""
+    provider_override: str | None = None
+    model_override: str | None = None
+    effort_override: str | None = None
+    context_refs: tuple[str, ...] = ()
+    attachments: tuple[dict[str, Any], ...] = ()
+    stream_mode: bool = True
 
     def is_expired(self, now: float | None = None) -> bool:
         cur = time.monotonic() if now is None else float(now)

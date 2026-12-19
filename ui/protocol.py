@@ -53,6 +53,30 @@ VALID_APPROVAL_OUTCOMES: tuple[str, ...] = (
     "stale",
 )
 VALID_PROJECT_PROGRESS_STATUSES: tuple[str, ...] = ("running", "finished")
+VALID_WORKER_WS_STATUSES: tuple[str, ...] = (
+    "queued",
+    "running",
+    "completed",
+    "succeeded",
+    "failed",
+    "cancelled",
+    "requeued",
+)
+VALID_SHELL_JOB_STATUSES: tuple[str, ...] = ("running", "completed", "failed", "killed")
+VALID_RSI_WS_STATUSES: tuple[str, ...] = (
+    "diagnosing",
+    "planning",
+    "building",
+    "verifying",
+    "ready_to_merge",
+    "merged",
+    "rejected",
+    "failed",
+    "rolled_back",
+    "cancelled",
+    "running",
+    "succeeded",
+)
 
 DEFAULT_PERSONALITY: str = "normal"
 DEFAULT_OUTFIT: str = "casual"
@@ -537,8 +561,12 @@ def msg_chat_message(
     used_vision: bool = False,
     msg_id: int | None = None,
     ts: float | None = None,
+    thread_id: str | None = None,
+    stream_id: str | None = None,
+    attachments: Sequence[Mapping[str, Any]] | None = None,
+    tool_traces: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "type": "chat_message",
         "role": str(role),
         "text": str(text),
@@ -551,6 +579,19 @@ def msg_chat_message(
         "id": msg_id,
         "ts": time.time() if ts is None else ts,
     }
+    if thread_id is not None and str(thread_id).strip():
+        payload["thread_id"] = str(thread_id).strip()
+    if stream_id is not None and str(stream_id).strip():
+        payload["stream_id"] = str(stream_id).strip()
+    if attachments:
+        norm_atts = [dict(a) for a in attachments if isinstance(a, Mapping)]
+        if norm_atts:
+            payload["attachments"] = norm_atts
+    if tool_traces:
+        norm_traces = [dict(t) for t in tool_traces if isinstance(t, Mapping)]
+        if norm_traces:
+            payload["tool_traces"] = norm_traces
+    return payload
 
 
 def msg_chat_status(
@@ -558,13 +599,17 @@ def msg_chat_status(
     status: str,
     detail: str = "",
     ts: float | None = None,
+    thread_id: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "type": "chat_status",
         "status": str(status),
         "detail": str(detail),
         "ts": time.time() if ts is None else ts,
     }
+    if thread_id is not None and str(thread_id).strip():
+        payload["thread_id"] = str(thread_id).strip()
+    return payload
 
 
 def msg_chat_history(
@@ -736,6 +781,7 @@ def msg_approval_request(
     risk: str,
     expires_in_s: float,
     ts: float | None = None,
+    thread_id: str | None = None,
 ) -> dict[str, Any]:
     clean_id = str(approval_id or "").strip()
     if not clean_id:
@@ -769,7 +815,7 @@ def msg_approval_request(
     if not math.isfinite(raw_expires):
         raise ValueError("expires_in_s must be finite")
     eff_expires = max(0.0, raw_expires)
-    return {
+    payload: dict[str, Any] = {
         "type": "approval_request",
         "approval_id": clean_id,
         "tool_name": clean_tool,
@@ -780,6 +826,9 @@ def msg_approval_request(
         "expires_in_s": eff_expires,
         "ts": time.time() if ts is None else ts,
     }
+    if thread_id is not None and str(thread_id).strip():
+        payload["thread_id"] = str(thread_id).strip()
+    return payload
 
 
 def msg_approval_response(
@@ -807,6 +856,8 @@ def msg_approval_resolved(
     approval_id: str,
     outcome: str,
     ts: float | None = None,
+    thread_id: str | None = None,
+    reason: str = "",
 ) -> dict[str, Any]:
     clean_id = str(approval_id or "").strip()
     if not clean_id:
@@ -814,12 +865,17 @@ def msg_approval_resolved(
     outcome_norm = str(outcome or "").strip().lower()
     if outcome_norm not in VALID_APPROVAL_OUTCOMES:
         raise ValueError(f"Invalid approval outcome: {outcome!r}. Expected one of {VALID_APPROVAL_OUTCOMES}")
-    return {
+    payload: dict[str, Any] = {
         "type": "approval_resolved",
         "approval_id": clean_id,
         "outcome": outcome_norm,
         "ts": time.time() if ts is None else ts,
     }
+    if thread_id is not None and str(thread_id).strip():
+        payload["thread_id"] = str(thread_id).strip()
+    if str(reason or "").strip():
+        payload["reason"] = str(reason).strip()
+    return payload
 
 
 def msg_project_progress(
@@ -830,6 +886,7 @@ def msg_project_progress(
     status: str = "running",
     slug: str = "",
     ts: float | None = None,
+    thread_id: str | None = None,
 ) -> dict[str, Any]:
     if isinstance(run_id, bool):
         raise ValueError("run_id must be an integer")
@@ -840,7 +897,7 @@ def msg_project_progress(
         raise ValueError(
             f"Invalid project progress status: {status!r}. Expected one of {VALID_PROJECT_PROGRESS_STATUSES}"
         )
-    return {
+    payload: dict[str, Any] = {
         "type": "project_progress",
         "run_id": int(run_id),
         "index": int(index),
@@ -849,6 +906,9 @@ def msg_project_progress(
         "slug": str(slug),
         "ts": time.time() if ts is None else ts,
     }
+    if thread_id is not None and str(thread_id).strip():
+        payload["thread_id"] = str(thread_id).strip()
+    return payload
 
 
 def msg_project_cancel(
@@ -1011,8 +1071,9 @@ def msg_tool_trace(
     output_preview: str = "",
     duration_ms: int = 0,
     ts: float | None = None,
+    thread_id: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "type": "tool_trace",
         "trace_id": str(trace_id),
         "tool_name": str(tool_name),
@@ -1023,6 +1084,9 @@ def msg_tool_trace(
         "duration_ms": max(0, int(duration_ms)),
         "ts": time.time() if ts is None else ts,
     }
+    if thread_id is not None and str(thread_id).strip():
+        payload["thread_id"] = str(thread_id).strip()
+    return payload
 
 
 def msg_set_gui_ghost(
@@ -1077,13 +1141,14 @@ def msg_chat_stream_end(
     text: str = "",
     thread_id: str = "default",
     surface: str = "chat_window",
-    mood: str = "chill",
+    mood: str | None = "chill",
     provider: str = "",
     model: str = "",
     subvocal: str = "",
     ts: float | None = None,
+    cancelled: bool = False,
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "type": "chat_stream_end",
         "stream_id": str(stream_id),
         "thread_id": str(thread_id or "default"),
@@ -1095,6 +1160,9 @@ def msg_chat_stream_end(
         "subvocal": str(subvocal or ""),
         "ts": time.time() if ts is None else ts,
     }
+    if cancelled:
+        payload["cancelled"] = True
+    return payload
 
 
 def msg_chat_artifact(
@@ -1165,10 +1233,131 @@ def msg_subagent_update(
     subagent: Mapping[str, Any],
     *,
     ts: float | None = None,
+    thread_id: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "type": "subagent_update",
         "subagent": dict(subagent),
+        "ts": time.time() if ts is None else ts,
+    }
+    if thread_id is not None and str(thread_id).strip():
+        payload["thread_id"] = str(thread_id).strip()
+    return payload
+
+
+def msg_worker_job_update(
+    *,
+    job_id: int | str,
+    job_type: str,
+    status: str,
+    title: str = "",
+    summary: str = "",
+    error: str = "",
+    duration_ms: int = 0,
+    ts: float | None = None,
+    thread_id: str | None = None,
+) -> dict[str, Any]:
+    status_norm = str(status or "").strip().lower()
+    if status_norm not in VALID_WORKER_WS_STATUSES:
+        raise ValueError(
+            f"Invalid worker job status: {status!r}. Expected one of {VALID_WORKER_WS_STATUSES}"
+        )
+    payload: dict[str, Any] = {
+        "type": "worker_job_update",
+        "job_id": job_id,
+        "job_type": str(job_type),
+        "status": status_norm,
+        "title": str(title),
+        "summary": str(summary),
+        "error": str(error),
+        "duration_ms": max(0, int(duration_ms)),
+        "ts": time.time() if ts is None else ts,
+    }
+    if thread_id is not None and str(thread_id).strip():
+        payload["thread_id"] = str(thread_id).strip()
+    return payload
+
+
+def msg_shell_job_update(
+    *,
+    task_id: str,
+    command: str,
+    status: str,
+    pid: int | None = None,
+    returncode: int | None = None,
+    stdout_tail: str = "",
+    stderr_tail: str = "",
+    ts: float | None = None,
+    thread_id: str | None = None,
+) -> dict[str, Any]:
+    status_norm = str(status or "").strip().lower()
+    if status_norm not in VALID_SHELL_JOB_STATUSES:
+        raise ValueError(
+            f"Invalid shell job status: {status!r}. Expected one of {VALID_SHELL_JOB_STATUSES}"
+        )
+    payload: dict[str, Any] = {
+        "type": "shell_job_update",
+        "task_id": str(task_id),
+        "command": str(command),
+        "status": status_norm,
+        "pid": pid,
+        "returncode": returncode,
+        "stdout_tail": str(stdout_tail or "")[-2000:],
+        "stderr_tail": str(stderr_tail or "")[-2000:],
+        "ts": time.time() if ts is None else ts,
+    }
+    if thread_id is not None and str(thread_id).strip():
+        payload["thread_id"] = str(thread_id).strip()
+    return payload
+
+
+def msg_rsi_run_update(
+    *,
+    run_id: int | str,
+    status: str,
+    phase: str = "",
+    summary: str = "",
+    score_before: float | None = None,
+    score_after: float | None = None,
+    ts: float | None = None,
+    thread_id: str | None = None,
+) -> dict[str, Any]:
+    status_norm = str(status or "").strip().lower()
+    if status_norm not in VALID_RSI_WS_STATUSES:
+        raise ValueError(
+            f"Invalid RSI run status: {status!r}. Expected one of {VALID_RSI_WS_STATUSES}"
+        )
+    payload: dict[str, Any] = {
+        "type": "rsi_run_update",
+        "run_id": run_id,
+        "status": status_norm,
+        "phase": str(phase),
+        "summary": str(summary),
+        "score_before": score_before,
+        "score_after": score_after,
+        "ts": time.time() if ts is None else ts,
+    }
+    if thread_id is not None and str(thread_id).strip():
+        payload["thread_id"] = str(thread_id).strip()
+    return payload
+
+
+def msg_thread_updated(
+    *,
+    thread_id: str,
+    title: str,
+    pinned: bool = False,
+    workspace_path: str = "",
+    updated_at: str = "",
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "thread_updated",
+        "thread_id": str(thread_id),
+        "title": str(title),
+        "pinned": bool(pinned),
+        "workspace_path": str(workspace_path),
+        "updated_at": str(updated_at),
         "ts": time.time() if ts is None else ts,
     }
 

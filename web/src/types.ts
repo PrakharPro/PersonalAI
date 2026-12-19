@@ -2,6 +2,7 @@ export type TrustMode = "plan" | "supervised" | "full_auto";
 export type ThemeId = "obsidian" | "midnight" | "paper" | "sakura";
 export type NavSection = "chat" | "runs" | "automations" | "memory" | "mcp" | "studio";
 export type InspectorTab = "artifacts" | "runs" | "vision";
+export type RunFilterKind = "all" | "subagents" | "project_runs" | "shell_jobs" | "worker_jobs" | "rsi_runs";
 
 export interface ThreadSummary {
   id: string;
@@ -12,6 +13,18 @@ export interface ThreadSummary {
   message_count?: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface AttachmentMeta {
+  id?: string;
+  kind: "image" | "file" | string;
+  name: string;
+  mime?: string;
+  size?: number;
+  path?: string;
+  url?: string;
+  preview_url?: string;
+  data_url?: string;
 }
 
 export interface ToolTrace {
@@ -28,17 +41,22 @@ export interface ToolTrace {
 export interface ChatMessage {
   id?: number | string;
   thread_id?: string;
+  stream_id?: string;
   role: "user" | "assistant" | "system";
   content: string;
   text?: string;
   pose?: string | null;
   mood?: string | null;
   subvocal?: string;
+  source?: string;
   provider?: string;
   model?: string;
   used_vision?: boolean;
+  cancelled?: boolean;
   tool_traces?: ToolTrace[];
-  attachments?: Array<{ kind: string; name?: string; path?: string; data_url?: string }>;
+  attachments?: AttachmentMeta[];
+  status?: "sending" | "sent" | "error";
+  error?: string;
   created_at?: string;
   ts?: string | number;
 }
@@ -64,13 +82,31 @@ export interface ProviderCatalogEntry {
   model_options?: Array<{ id: string; label: string; tier?: string }>;
 }
 
-export interface ApprovalCard {
+export interface ApprovalDetail {
+  label: string;
+  value: string;
+}
+
+export type ApprovalOutcome = "approved" | "denied" | "expired" | "superseded" | "stale";
+
+export interface ApprovalRequestPayload {
   approval_id: string;
   tool_name: string;
-  arguments_preview: string;
-  risk: string;
-  expires_at?: number;
+  title: string;
+  summary: string;
+  details: ApprovalDetail[];
+  risk: "low" | "medium" | "high" | string;
+  expires_in_s: number;
+  thread_id?: string;
+  ts?: number;
+  received_at_ms?: number;
+  status?: "pending" | "submitting" | "settled";
+  outcome?: ApprovalOutcome | string;
+  reason?: string;
+  error?: string;
 }
+
+export type ApprovalCard = ApprovalRequestPayload;
 
 export interface SubagentInfo {
   id: string;
@@ -81,8 +117,102 @@ export interface SubagentInfo {
   output: string;
   error: string;
   tool_calls: number;
+  thread_id?: string;
   created_at: number;
   finished_at?: number | null;
+  cancellable?: boolean;
+}
+
+export interface ProjectRunInfo {
+  id: number | string;
+  run_id?: number | string;
+  project_id?: number;
+  slug?: string;
+  task?: string;
+  summary?: string;
+  status: string;
+  index?: number;
+  phase?: string;
+  thread_id?: string;
+  created_at?: string | number;
+  updated_at?: string | number;
+  finished_at?: string | number | null;
+  error?: string;
+  cancellable?: boolean;
+}
+
+export interface ShellJobInfo {
+  task_id: string;
+  command: string;
+  shell?: string;
+  cwd?: string;
+  status: "running" | "completed" | "failed" | "killed" | string;
+  pid?: number | null;
+  returncode?: number | null;
+  exit_code?: number | null;
+  stdout_tail?: string;
+  stderr_tail?: string;
+  lines_tail?: string[];
+  thread_id?: string;
+  started_at?: number;
+  finished_at?: number | null;
+  cancellable?: boolean;
+}
+
+export interface WorkerJobInfo {
+  id?: number | string;
+  job_id: number | string;
+  job_type: string;
+  title?: string;
+  status: "queued" | "running" | "completed" | "succeeded" | "failed" | "cancelled" | "requeued" | string;
+  summary?: string;
+  result_summary?: string;
+  error?: string;
+  duration_ms?: number;
+  thread_id?: string;
+  created_at?: string | number;
+  updated_at?: string | number;
+  cancellable?: boolean;
+}
+
+export interface RsiRunInfo {
+  id?: number | string;
+  run_id: number | string;
+  status:
+    | "diagnosing"
+    | "planning"
+    | "building"
+    | "verifying"
+    | "ready_to_merge"
+    | "merged"
+    | "rejected"
+    | "failed"
+    | "rolled_back"
+    | "cancelled"
+    | "running"
+    | "succeeded"
+    | string;
+  phase?: string;
+  summary?: string;
+  slug?: string;
+  score_before?: number | null;
+  score_after?: number | null;
+  thread_id?: string;
+  created_at?: string | number;
+  updated_at?: string | number;
+  cancellable?: boolean;
+}
+
+export interface ActivityStatus {
+  kind: string;
+  label: string;
+  detail: string;
+  ts?: number;
+}
+
+export interface StreamingTurn {
+  streamId: string;
+  text: string;
 }
 
 export interface AutomationItem {

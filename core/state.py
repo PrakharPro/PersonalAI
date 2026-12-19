@@ -652,6 +652,8 @@ class CompanionState:
         self._bus: EventBus | None = None
         self._local_system_events: deque[dict[str, str]] = deque(maxlen=20)
         self.pending_approval: Any = None
+        self.pending_approvals_by_thread: dict[str, Any] = {}
+        self.active_chat_threads: dict[str, dict[str, Any]] = {}
         self.active_workspace_override: str | None = None
         self.trust_mode: str = "full_auto"
         self.dnd_mode: bool = False
@@ -999,16 +1001,52 @@ class CompanionState:
     def set_allow_assistant_peek(self, enabled: bool) -> None:
         self.allow_assistant_peek = bool(enabled)
 
-    def set_pending_approval(self, pending: Any) -> None:
+    def set_pending_approval(self, pending: Any, *, thread_id: str | None = None) -> None:
+        if pending is None:
+            if thread_id is not None:
+                tid = str(thread_id or "default").strip() or "default"
+                self.pending_approvals_by_thread.pop(tid, None)
+                if self.pending_approval is not None and (
+                    str(getattr(self.pending_approval, "thread_id", "default") or "default").strip() or "default"
+                ) == tid:
+                    self.pending_approval = next(iter(self.pending_approvals_by_thread.values()), None)
+            else:
+                if self.pending_approval is not None:
+                    prev_tid = str(getattr(self.pending_approval, "thread_id", "default") or "default").strip() or "default"
+                    self.pending_approvals_by_thread.pop(prev_tid, None)
+                self.pending_approval = None
+            return
+        tid = str(thread_id or getattr(pending, "thread_id", "default") or "default").strip() or "default"
+        self.pending_approvals_by_thread[tid] = pending
         self.pending_approval = pending
 
-    def clear_pending_approval(self) -> Any:
+    def clear_pending_approval(self, *, thread_id: str | None = None) -> Any:
+        if thread_id is not None:
+            tid = str(thread_id or "default").strip() or "default"
+            prev = self.pending_approvals_by_thread.pop(tid, None)
+            if self.pending_approval is not None and (
+                str(getattr(self.pending_approval, "thread_id", "default") or "default").strip() or "default"
+            ) == tid:
+                self.pending_approval = next(iter(self.pending_approvals_by_thread.values()), None)
+            return prev
         prev = self.pending_approval
         self.pending_approval = None
+        if prev is not None:
+            prev_tid = str(getattr(prev, "thread_id", "default") or "default").strip() or "default"
+            if self.pending_approvals_by_thread.get(prev_tid) is prev:
+                self.pending_approvals_by_thread.pop(prev_tid, None)
         return prev
 
-    def get_active_pending_approval(self, now: float | None = None) -> Any | None:
-        pending = self.pending_approval
+    def get_active_pending_approval(self, now: float | None = None, *, thread_id: str | None = None) -> Any | None:
+        if thread_id is not None:
+            tid = str(thread_id or "default").strip() or "default"
+            pending = self.pending_approvals_by_thread.get(tid)
+            if pending is None and self.pending_approval is not None:
+                p_tid = str(getattr(self.pending_approval, "thread_id", "default") or "default").strip() or "default"
+                if p_tid == tid:
+                    pending = self.pending_approval
+        else:
+            pending = self.pending_approval
         if pending is None:
             return None
         cur = self._clock() if now is None else float(now)

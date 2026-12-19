@@ -103,11 +103,12 @@ VALID_RSI_STATUSES: tuple[str, ...] = (
     "rejected",
     "failed",
     "rolled_back",
+    "cancelled",
 )
 _RSI_UNSET: Any = object()
 _RSI_QUOTA_ELIGIBLE_SQL: str = (
     "NOT ("
-    "status = 'failed' "
+    "status IN ('failed', 'cancelled') "
     "AND (agy_conversation_id IS NULL OR TRIM(agy_conversation_id) = '') "
     "AND (worktree_path IS NULL OR TRIM(worktree_path) = '') "
     "AND (transcript_json IS NULL OR TRIM(transcript_json) IN ('', '[]'))"
@@ -259,6 +260,69 @@ def _to_unix_ts(value: Any, clock: Callable[[], float]) -> float:
 
 def _format_utc_iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _normalize_iso_ts(raw_val: Any, clock: Callable[[], float]) -> str:
+    if raw_val is None:
+        return _format_utc_iso(_to_utc_datetime(None, clock))
+    if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+        return _format_utc_iso(_to_utc_datetime(float(raw_val), clock))
+    text = str(raw_val).strip()
+    if not text:
+        return _format_utc_iso(_to_utc_datetime(None, clock))
+    try:
+        numeric = float(text)
+        if math.isfinite(numeric):
+            return _format_utc_iso(_to_utc_datetime(numeric, clock))
+    except (TypeError, ValueError):
+        pass
+    try:
+        return _format_utc_iso(_to_utc_datetime(text, clock))
+    except (TypeError, ValueError):
+        return text
+
+
+def _sanitize_thread_attachments(attachments: Sequence[Mapping[str, Any]] | None) -> list[dict[str, Any]]:
+    if not attachments:
+        return []
+    out: list[dict[str, Any]] = []
+    allowed_keys = ("id", "name", "kind", "mime", "size", "path", "url", "preview_url", "source")
+    for item in attachments:
+        if not isinstance(item, Mapping):
+            continue
+        clean: dict[str, Any] = {}
+        for k in allowed_keys:
+            if k in item and item[k] is not None:
+                clean[k] = item[k]
+        if clean:
+            out.append(clean)
+    return out
+
+
+def _sanitize_thread_tool_traces(tool_traces: Sequence[Mapping[str, Any]] | None) -> list[dict[str, Any]]:
+    if not tool_traces:
+        return []
+    out: list[dict[str, Any]] = []
+    for item in tool_traces:
+        if not isinstance(item, Mapping):
+            continue
+        raw_dur = item.get("duration_ms", 0)
+        try:
+            dur = max(0, int(raw_dur or 0))
+        except (TypeError, ValueError):
+            dur = 0
+        out.append(
+            {
+                "trace_id": str(item.get("trace_id") or ""),
+                "tool_name": str(item.get("tool_name") or ""),
+                "status": str(item.get("status") or ""),
+                "args_preview": str(item.get("args_preview") or ""),
+                "summary": str(item.get("summary") or ""),
+                "output_preview": str(item.get("output_preview") or "")[:2000],
+                "duration_ms": dur,
+            }
+        )
+    return out
 
 
 def _salvage_job_markdown_and_summary(raw_text: str) -> tuple[str, str] | None:
@@ -1282,7 +1346,7 @@ class MemoryStore:
                     trigger_source      TEXT NOT NULL CHECK (trigger_source IN ('self_diagnosis', 'user_request')),
                     status              TEXT NOT NULL CHECK (status IN (
                         'diagnosing', 'planning', 'building', 'verifying',
-                        'ready_to_merge', 'merged', 'rejected', 'failed', 'rolled_back'
+                        'ready_to_merge', 'merged', 'rejected', 'failed', 'rolled_back', 'cancelled'
                     )),
                     proposal_json       TEXT NOT NULL,
                     agy_conversation_id TEXT NULL,
@@ -2048,6 +2112,59 @@ class MemoryStore:
                     conn.execute(
                         "INSERT OR REPLACE INTO memory_meta(key, value) VALUES ('schema_version', '6')"
                     )
+                    rsi_row = conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'rsi_runs'"
+                    ).fetchone()
+                    rsi_sql = str(rsi_row["sql"] or "") if rsi_row is not None else ""
+                    if rsi_sql and "'cancelled'" not in rsi_sql:
+                        conn.execute("DROP TABLE IF EXISTS rsi_runs_new")
+                        conn.execute(
+                            """
+                            CREATE TABLE rsi_runs_new (
+                                id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                                created_at          TEXT NOT NULL,
+                                updated_at          TEXT NOT NULL,
+                                slug                TEXT NOT NULL,
+                                title               TEXT NOT NULL,
+                                trigger_source      TEXT NOT NULL CHECK (trigger_source IN ('self_diagnosis', 'user_request')),
+                                status              TEXT NOT NULL CHECK (status IN (
+                                    'diagnosing', 'planning', 'building', 'verifying',
+                                    'ready_to_merge', 'merged', 'rejected', 'failed', 'rolled_back', 'cancelled'
+                                )),
+                                proposal_json       TEXT NOT NULL,
+                                agy_conversation_id TEXT NULL,
+                                transcript_json     TEXT NULL,
+                                worktree_path       TEXT NULL,
+                                branch_name         TEXT NULL,
+                                base_sha            TEXT NULL,
+                                diff_stat           TEXT NULL,
+                                verification_json   TEXT NULL,
+                                error               TEXT NULL
+                            )
+                            """
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO rsi_runs_new (
+                                id, created_at, updated_at, slug, title, trigger_source, status,
+                                proposal_json, agy_conversation_id, transcript_json,
+                                worktree_path, branch_name, base_sha, diff_stat, verification_json, error
+                            )
+                            SELECT
+                                id, created_at, updated_at, slug, title, trigger_source, status,
+                                proposal_json, agy_conversation_id, transcript_json,
+                                worktree_path, branch_name, base_sha, diff_stat, verification_json, error
+                            FROM rsi_runs
+                            """
+                        )
+                        conn.execute("DROP TABLE rsi_runs")
+                        conn.execute("ALTER TABLE rsi_runs_new RENAME TO rsi_runs")
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS idx_rsi_runs_created ON rsi_runs(created_at DESC, id DESC)"
+                        )
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS idx_rsi_runs_status ON rsi_runs(status, updated_at DESC)"
+                        )
             except BaseException:
                 if opened_here:
                     self.close()
@@ -3115,6 +3232,7 @@ class MemoryStore:
         model: str = "",
         used_vision: bool = False,
         created_at: float | None = None,
+        mirror_default_thread: bool = True,
     ) -> dict[str, Any]:
         """Persist a chat transcript message and prune rows past chat_history_max_rows."""
         clean_role = str(role).strip().lower()
@@ -3124,6 +3242,7 @@ class MemoryStore:
         if not clean_content:
             raise ValueError("Chat message content must not be empty.")
         ts_val = float(self._clock() if created_at is None else created_at)
+        ts_iso = _format_utc_iso(_to_utc_datetime(ts_val, self._clock))
         pose_val = str(pose).strip() if pose else ""
         mood_val = str(mood).strip() if mood else ""
         source_val = str(source or "chat").strip() or "chat"
@@ -3163,37 +3282,38 @@ class MemoryStore:
                 """,
                 (self._chat_history_max_rows,),
             )
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO chat_threads (
-                    id, title, workspace_path, trust_mode, pinned, created_at, updated_at
-                ) VALUES ('default', 'Main Chat', '', 'full_auto', 1, ?, ?)
-                """,
-                (ts_val, ts_val),
-            )
-            conn.execute(
-                """
-                INSERT INTO thread_messages (
-                    thread_id, role, content, pose, mood, subvocal, source,
-                    provider, model, used_vision, tool_traces_json, attachments_json, created_at
-                ) VALUES ('default', ?, ?, ?, ?, '', ?, ?, ?, ?, '[]', '[]', ?)
-                """,
-                (
-                    clean_role,
-                    clean_content,
-                    pose_val,
-                    mood_val,
-                    source_val,
-                    provider_val,
-                    model_val,
-                    vision_int,
-                    ts_val,
-                ),
-            )
-            conn.execute(
-                "UPDATE chat_threads SET updated_at = ? WHERE id = 'default'",
-                (ts_val,),
-            )
+            if mirror_default_thread:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO chat_threads (
+                        id, title, workspace_path, trust_mode, pinned, created_at, updated_at
+                    ) VALUES ('default', 'Main Chat', '', 'full_auto', 1, ?, ?)
+                    """,
+                    (ts_iso, ts_iso),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO thread_messages (
+                        thread_id, role, content, pose, mood, subvocal, source,
+                        provider, model, used_vision, tool_traces_json, attachments_json, created_at
+                    ) VALUES ('default', ?, ?, ?, ?, '', ?, ?, ?, ?, '[]', '[]', ?)
+                    """,
+                    (
+                        clean_role,
+                        clean_content,
+                        pose_val,
+                        mood_val,
+                        source_val,
+                        provider_val,
+                        model_val,
+                        vision_int,
+                        ts_iso,
+                    ),
+                )
+                conn.execute(
+                    "UPDATE chat_threads SET updated_at = ? WHERE id = 'default'",
+                    (ts_iso,),
+                )
 
         return {
             "id": row_id,
@@ -5644,17 +5764,31 @@ class MemoryStore:
 
     # ── v6 Multi-Thread Chat, Artifacts & Automations CRUD ──────────────
 
-    @staticmethod
-    def _row_to_thread(row: sqlite3.Row) -> dict[str, Any]:
+    def _row_to_thread(self, row: sqlite3.Row) -> dict[str, Any]:
         return {
             "id": str(row["id"]),
             "title": str(row["title"]),
             "workspace_path": str(row["workspace_path"] or ""),
             "trust_mode": str(row["trust_mode"] or "full_auto"),
             "pinned": bool(row["pinned"]),
-            "created_at": str(row["created_at"]),
-            "updated_at": str(row["updated_at"]),
+            "created_at": _normalize_iso_ts(row["created_at"], self._clock),
+            "updated_at": _normalize_iso_ts(row["updated_at"], self._clock),
         }
+
+    def ensure_default_thread(self) -> dict[str, Any]:
+        now_iso = _format_utc_iso(_to_utc_datetime(None, self._clock))
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO chat_threads (
+                    id, title, workspace_path, trust_mode, pinned, created_at, updated_at
+                ) VALUES ('default', 'Main Chat', '', 'full_auto', 1, ?, ?)
+                """,
+                (now_iso, now_iso),
+            )
+            row = conn.execute("SELECT * FROM chat_threads WHERE id = 'default'").fetchone()
+        assert row is not None
+        return self._row_to_thread(row)
 
     def create_thread(
         self,
@@ -5694,6 +5828,8 @@ class MemoryStore:
         tid = str(thread_id or "").strip()
         if not tid:
             return None
+        if tid == "default":
+            return self.ensure_default_thread()
         with self._lock:
             conn = self._require_conn()
             row = conn.execute("SELECT * FROM chat_threads WHERE id = ?", (tid,)).fetchone()
@@ -5701,6 +5837,7 @@ class MemoryStore:
 
     def list_threads(self, *, limit: int = 100) -> list[dict[str, Any]]:
         eff_limit = max(1, min(500, int(limit)))
+        self.ensure_default_thread()
         with self._lock:
             conn = self._require_conn()
             rows = conn.execute(
@@ -5708,17 +5845,15 @@ class MemoryStore:
                 SELECT t.*,
                        (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id) AS message_count
                 FROM chat_threads t
-                ORDER BY t.pinned DESC, t.updated_at DESC
-                LIMIT ?
-                """,
-                (eff_limit,),
+                """
             ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
             item = self._row_to_thread(r)
             item["message_count"] = int(r["message_count"] or 0)
             out.append(item)
-        return out
+        out.sort(key=lambda t: (1 if t["pinned"] else 0, str(t["updated_at"])), reverse=True)
+        return out[:eff_limit]
 
     def update_thread(
         self,
@@ -5780,9 +5915,15 @@ class MemoryStore:
         tid = str(thread_id or "default").strip() or "default"
         clean_role = str(role or "user").strip().lower()
         clean_content = str(content or "")
-        now_iso = str(created_at or "").strip() or _format_utc_iso(_to_utc_datetime(None, self._clock))
-        traces_json = json.dumps(list(tool_traces or ()), ensure_ascii=False)
-        att_json = json.dumps(list(attachments or ()), ensure_ascii=False)
+        now_iso = (
+            _normalize_iso_ts(created_at, self._clock)
+            if str(created_at or "").strip()
+            else _format_utc_iso(_to_utc_datetime(None, self._clock))
+        )
+        clean_traces = _sanitize_thread_tool_traces(tool_traces)
+        clean_atts = _sanitize_thread_attachments(attachments)
+        traces_json = json.dumps(clean_traces, ensure_ascii=False)
+        att_json = json.dumps(clean_atts, ensure_ascii=False)
         with self._write_tx() as conn:
             conn.execute(
                 """
@@ -5830,11 +5971,20 @@ class MemoryStore:
             "provider": str(provider or ""),
             "model": str(model or ""),
             "used_vision": bool(used_vision),
-            "tool_traces": list(tool_traces or ()),
-            "attachments": list(attachments or ()),
+            "tool_traces": clean_traces,
+            "attachments": clean_atts,
             "created_at": now_iso,
             "ts": now_iso,
         }
+
+    def clear_thread_messages(self, thread_id: str) -> int:
+        tid = str(thread_id or "default").strip() or "default"
+        with self._write_tx() as conn:
+            cur = conn.execute("DELETE FROM thread_messages WHERE thread_id = ?", (tid,))
+            deleted = int(cur.rowcount or 0)
+            if tid == "default":
+                conn.execute("DELETE FROM chat_messages")
+            return deleted
 
     def list_thread_messages(self, thread_id: str, *, limit: int = 200) -> list[dict[str, Any]]:
         tid = str(thread_id or "default").strip() or "default"
@@ -5862,6 +6012,7 @@ class MemoryStore:
                 atts = json.loads(str(r["attachments_json"] or "[]"))
             except json.JSONDecodeError:
                 atts = []
+            iso_ts = _normalize_iso_ts(r["created_at"], self._clock)
             out.append(
                 {
                     "id": int(r["id"]),
@@ -5878,8 +6029,8 @@ class MemoryStore:
                     "used_vision": bool(r["used_vision"]),
                     "tool_traces": traces if isinstance(traces, list) else [],
                     "attachments": atts if isinstance(atts, list) else [],
-                    "created_at": str(r["created_at"]),
-                    "ts": str(r["created_at"]),
+                    "created_at": iso_ts,
+                    "ts": iso_ts,
                 }
             )
         return out

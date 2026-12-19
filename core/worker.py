@@ -433,6 +433,9 @@ class BackgroundWorker:
         self._wake_event = asyncio.Event()
         self._stop_requested = False
         self._task: asyncio.Task[None] | None = None
+        self._active_job_id: int | None = None
+        self._active_job_task: asyncio.Task[None] | None = None
+        self._cancelled_job_ids: set[int] = set()
         self._rsi_backoff_until_utc: datetime | None = None
         self.stats: dict[str, int] = {
             "jobs_completed": 0,
@@ -477,6 +480,16 @@ class BackgroundWorker:
         """Wake the zero-polling worker loop immediately (e.g. enqueue, promote, privacy off)."""
         self._wake_event.set()
 
+    def cancel_active_job(self, job_id: int) -> bool:
+        """Cancel an in-flight worker execution task matching `job_id`."""
+        jid = int(job_id)
+        task = self._active_job_task
+        if self._active_job_id == jid and task is not None and not task.done():
+            self._cancelled_job_ids.add(jid)
+            task.cancel()
+            return True
+        return False
+
     def _is_privacy_active(self) -> bool:
         if self.brain is not None and bool(getattr(self.brain, "privacy_mode", False)):
             return True
@@ -504,6 +517,9 @@ class BackgroundWorker:
     async def stop(self) -> None:
         self._stop_requested = True
         self._wake_event.set()
+        active_job_task = self._active_job_task
+        if active_job_task is not None and not active_job_task.done():
+            active_job_task.cancel()
         task = self._task
         self._task = None
         if task is not None and not task.done():
@@ -546,7 +562,21 @@ class BackgroundWorker:
                 return "processed_curiosity"
             return "idle"
 
-        await self._execute_claimed_job(job, now_utc=now_utc)
+        jid = int(job["id"])
+        exec_task = asyncio.create_task(
+            self._execute_claimed_job(job, now_utc=now_utc),
+            name=f"desktop_friend:worker_job:{jid}",
+        )
+        self._active_job_id = jid
+        self._active_job_task = exec_task
+        try:
+            await exec_task
+        finally:
+            if self._active_job_task is exec_task:
+                self._active_job_task = None
+            if self._active_job_id == jid:
+                self._active_job_id = None
+            self._cancelled_job_ids.discard(jid)
         return "processed"
 
     async def _maybe_run_autonomous_rsi(self, *, now_utc: datetime) -> bool:
@@ -1053,19 +1083,36 @@ class BackgroundWorker:
         jid = int(job["id"])
         jtype = str(job["job_type"])
         retry_count = int(job.get("retry_count", 0) or 0)
+        payload = job.get("payload") if isinstance(job.get("payload"), Mapping) else {}
+        thread_id = str(payload.get("thread_id") or "default").strip() or "default"
+        job_title = str(
+            payload.get("title")
+            or payload.get("name")
+            or payload.get("prompt")
+            or payload.get("task")
+            or jtype
+        ).strip()[:120]
         prompt = _build_job_prompt(job)
+        t0 = time.monotonic()
 
         if self.bus is not None:
             self.bus.emit_nowait(
                 Event(
                     topic="worker.job.started",
-                    payload={"job_id": jid, "job_type": jtype},
+                    payload={
+                        "job_id": jid,
+                        "job_type": jtype,
+                        "title": job_title,
+                        "thread_id": thread_id,
+                    },
                     source="background_worker",
                     priority=Priority.NORMAL,
                 )
             )
 
         finish_status = "failed"
+        result_summary = ""
+        error_str = ""
         try:
             snark_locked = bool(getattr(self.state, "snark_locked", False)) if self.state is not None else False
             frustration = bool(getattr(self.state, "frustration_active", False)) if self.state is not None else False
@@ -1082,19 +1129,23 @@ class BackgroundWorker:
             personality = str(getattr(self.state, "personality", "normal") or "normal") if self.state is not None else "normal"
             active_outfit = str(getattr(self.state, "outfit", "casual") or "casual") if self.state is not None else "casual"
             persona_settings = getattr(self.state, "persona_settings", None) if self.state is not None else None
-            ctx = BrainContext(
-                local_time_str=now_utc.strftime("%Y-%m-%d %H:%M UTC"),
-                snark_locked=snark_locked,
-                frustration_active=frustration,
-                auto_grounded=grounded_locked,
-                privacy_mode=False,
-                actions_allowed=False,
-                lookup_allowed=False,
-                screen_peek_allowed=is_agent_task,
-                surface="chat_window",
-                personality=personality,
-                active_outfit=active_outfit,
-            )
+            ctx_kwargs: dict[str, Any] = {
+                "local_time_str": now_utc.strftime("%Y-%m-%d %H:%M UTC"),
+                "snark_locked": snark_locked,
+                "frustration_active": frustration,
+                "auto_grounded": grounded_locked,
+                "privacy_mode": False,
+                "actions_allowed": False,
+                "lookup_allowed": False,
+                "screen_peek_allowed": is_agent_task,
+                "surface": "chat_window",
+                "personality": personality,
+                "active_outfit": active_outfit,
+            }
+            valid_bctx_fields = {f.name for f in fields(BrainContext)}
+            if "thread_id" in valid_bctx_fields:
+                ctx_kwargs["thread_id"] = thread_id
+            ctx = BrainContext(**ctx_kwargs)
             if hasattr(ctx, "persona_settings"):
                 object.__setattr__(ctx, "persona_settings", persona_settings)
             tool_ctx_kwargs: dict[str, Any] = {
@@ -1113,6 +1164,8 @@ class BackgroundWorker:
                 "allow_screen_peek": is_agent_task,
             }
             valid_ctx_fields = {f.name for f in fields(ToolContext)}
+            if "thread_id" in valid_ctx_fields:
+                tool_ctx_kwargs["thread_id"] = thread_id
             if "project_orchestrator" in valid_ctx_fields:
                 tool_ctx_kwargs["project_orchestrator"] = self.project_orchestrator
             if "loaded_plugins" in valid_ctx_fields:
@@ -1135,6 +1188,8 @@ class BackgroundWorker:
                     max_steps=self.config.max_tool_steps,
                     max_calls=self.config.max_tool_calls_per_job,
                 )
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 logger.warning("Background job #%d (%s) hit exception: %s", jid, jtype, exc)
                 is_transient = isinstance(exc, (httpx.TimeoutException, TimeoutError, httpx.RequestError))
@@ -1147,39 +1202,43 @@ class BackgroundWorker:
                     elif http_code in (400, 422):
                         is_bad_request = True
                 if is_transient:
+                    error_str = f"DeepSeek transient error ({type(exc).__name__}): {_clean_text(exc, max_len=160)}"
                     await asyncio.to_thread(
                         self.memory.requeue_job,
                         jid,
                         run_after=now_utc + timedelta(seconds=self.config.outage_backoff_s),
-                        error=f"DeepSeek transient error ({type(exc).__name__}): {_clean_text(exc, max_len=160)}",
+                        error=error_str,
                         increment_retry=False,
                         now=now_utc,
                     )
                     self.stats["jobs_requeued_outage"] += 1
                     finish_status = "requeued"
                 elif is_bad_request:
+                    error_str = f"Model request rejected (HTTP {http_code}, not network): {_clean_text(exc, max_len=160)}"
                     finish_status = await self._requeue_or_fail_non_outage(
                         jid,
                         retry_count=retry_count,
-                        error=f"Model request rejected (HTTP {http_code}, not network): {_clean_text(exc, max_len=160)}",
+                        error=error_str,
                         now_utc=now_utc,
                         allow_retry=False,
                     )
                 else:
+                    error_str = f"Worker execution error ({type(exc).__name__}, not network): {_clean_text(exc, max_len=160)}"
                     finish_status = await self._requeue_or_fail_non_outage(
                         jid,
                         retry_count=retry_count,
-                        error=f"Worker execution error ({type(exc).__name__}, not network): {_clean_text(exc, max_len=160)}",
+                        error=error_str,
                         now_utc=now_utc,
                         allow_retry=True,
                     )
                 return
 
             if resp is None:
+                error_str = "Model call returned no response (None, not a confirmed network outage)"
                 finish_status = await self._requeue_or_fail_non_outage(
                     jid,
                     retry_count=retry_count,
-                    error="Model call returned no response (None, not a confirmed network outage)",
+                    error=error_str,
                     now_utc=now_utc,
                     allow_retry=True,
                 )
@@ -1199,11 +1258,12 @@ class BackgroundWorker:
             )
 
             if resp_error_kind == "privacy_paused" or resp_model == "privacy_paused":
+                error_str = resp_error or "Privacy mode active; job deferred"
                 await asyncio.to_thread(
                     self.memory.requeue_job,
                     jid,
                     run_after=now_utc + timedelta(seconds=self.config.outage_backoff_s),
-                    error=resp_error or "Privacy mode active; job deferred",
+                    error=error_str,
                     increment_retry=False,
                     now=now_utc,
                 )
@@ -1212,11 +1272,12 @@ class BackgroundWorker:
                 return
 
             if resp_error_kind in _CONFIG_AUTH_ERROR_KINDS:
+                error_str = f"Model auth/config error [{resp_error_kind}] (not network): {resp_error or resp_bubble}"
                 await asyncio.to_thread(
                     self.memory.requeue_job,
                     jid,
                     run_after=now_utc + timedelta(seconds=self.config.outage_backoff_s),
-                    error=f"Model auth/config error [{resp_error_kind}] (not network): {resp_error or resp_bubble}",
+                    error=error_str,
                     increment_retry=False,
                     now=now_utc,
                 )
@@ -1226,11 +1287,12 @@ class BackgroundWorker:
 
             if classification == PROVIDER_UNREACHABLE:
                 detail = resp_error or str(tel["actual_transport_error"] or resp_error_kind or "transport error")
+                error_str = f"{PROVIDER_UNREACHABLE} [{resp_error_kind or 'transport'}]: {_clean_text(detail, max_len=160)}"
                 await asyncio.to_thread(
                     self.memory.requeue_job,
                     jid,
                     run_after=now_utc + timedelta(seconds=self.config.outage_backoff_s),
-                    error=f"{PROVIDER_UNREACHABLE} [{resp_error_kind or 'transport'}]: {_clean_text(detail, max_len=160)}",
+                    error=error_str,
                     increment_retry=False,
                     now=now_utc,
                 )
@@ -1260,6 +1322,7 @@ class BackgroundWorker:
                     tel["completion_tokens"],
                     tel["cache_hit_tokens"],
                 )
+                error_str = diag
                 await asyncio.to_thread(
                     self.memory.fail_job,
                     jid,
@@ -1272,46 +1335,51 @@ class BackgroundWorker:
 
             if resp_provider not in _ALLOWED_CLOUD_PROVIDERS:
                 if resp_error_kind in _NON_RETRYABLE_ERROR_KINDS:
+                    error_str = f"Model request rejected [{resp_error_kind}] (not network): {resp_error or resp_bubble}"
                     finish_status = await self._requeue_or_fail_non_outage(
                         jid,
                         retry_count=retry_count,
-                        error=f"Model request rejected [{resp_error_kind}] (not network): {resp_error or resp_bubble}",
+                        error=error_str,
                         now_utc=now_utc,
                         allow_retry=False,
                     )
                     return
                 if resp_error_kind:
+                    error_str = f"Model call failed [{resp_error_kind}] (not network): {resp_error or resp_bubble}"
                     finish_status = await self._requeue_or_fail_non_outage(
                         jid,
                         retry_count=retry_count,
-                        error=f"Model call failed [{resp_error_kind}] (not network): {resp_error or resp_bubble}",
+                        error=error_str,
                         now_utc=now_utc,
                         allow_retry=True,
                     )
                     return
                 if resp_error:
+                    error_str = f"Model call failed ({resp_provider or 'unknown'}): {resp_error}"
                     finish_status = await self._requeue_or_fail_non_outage(
                         jid,
                         retry_count=retry_count,
-                        error=f"Model call failed ({resp_provider or 'unknown'}): {resp_error}",
+                        error=error_str,
                         now_utc=now_utc,
                         allow_retry=True,
                     )
                     return
+                error_str = f"Deferred: non-DeepSeek provider ({resp_provider or 'unknown'})"
                 finish_status = await self._requeue_or_fail_non_outage(
                     jid,
                     retry_count=retry_count,
-                    error=f"Deferred: non-DeepSeek provider ({resp_provider or 'unknown'})",
+                    error=error_str,
                     now_utc=now_utc,
                     allow_retry=True,
                 )
                 return
 
             if resp_error:
+                error_str = f"Model output error [{resp_error_kind or 'parse_error'}] (not network): {resp_error}"
                 finish_status = await self._requeue_or_fail_non_outage(
                     jid,
                     retry_count=retry_count,
-                    error=f"Model output error [{resp_error_kind or 'parse_error'}] (not network): {resp_error}",
+                    error=error_str,
                     now_utc=now_utc,
                     allow_retry=(resp_error_kind not in _NON_RETRYABLE_ERROR_KINDS),
                 )
@@ -1319,10 +1387,11 @@ class BackgroundWorker:
 
             result_md, summary = _extract_worker_markdown_and_summary(resp_bubble)
             if not result_md:
+                error_str = "Worker returned unparseable or truncated JSON result (not network)"
                 await asyncio.to_thread(
                     self.memory.fail_job,
                     jid,
-                    error="Worker returned unparseable or truncated JSON result (not network)",
+                    error=error_str,
                     now=now_utc,
                 )
                 self.stats["jobs_failed"] += 1
@@ -1344,6 +1413,7 @@ class BackgroundWorker:
             )
             self.stats["jobs_completed"] += 1
             finish_status = "completed"
+            result_summary = summary
 
             if hasattr(self.memory, "log_activity"):
                 await asyncio.to_thread(
@@ -1368,6 +1438,7 @@ class BackgroundWorker:
                                 "provider": resp_provider,
                                 "model": str(getattr(resp, "model", "") or ""),
                                 "used_vision": False,
+                                "thread_id": thread_id,
                             },
                             source="background_worker",
                             priority=Priority.HIGH,
@@ -1393,12 +1464,31 @@ class BackgroundWorker:
                     )
                 )
                 await asyncio.to_thread(self.memory.mark_job_notified, jid)
+        except asyncio.CancelledError:
+            finish_status = "cancelled"
+            error_str = "Cancelled by user"
+            try:
+                await asyncio.shield(asyncio.to_thread(self.memory.cancel_job, jid))
+            except Exception:
+                pass
+            if self._stop_requested or jid not in self._cancelled_job_ids:
+                raise
         finally:
             if self.bus is not None:
+                duration_ms = max(0, int((time.monotonic() - t0) * 1000))
                 self.bus.emit_nowait(
                     Event(
                         topic="worker.job.finished",
-                        payload={"job_id": jid, "job_type": jtype, "status": finish_status},
+                        payload={
+                            "job_id": jid,
+                            "job_type": jtype,
+                            "title": job_title,
+                            "status": finish_status,
+                            "result_summary": result_summary,
+                            "error": error_str,
+                            "duration_ms": duration_ms,
+                            "thread_id": thread_id,
+                        },
                         source="background_worker",
                         priority=Priority.NORMAL,
                     )
@@ -1553,12 +1643,39 @@ async def _handle_queue_job(args: dict[str, Any], ctx: ToolContext) -> ToolResul
     else:
         payload = {}
 
+    thread_id = str(getattr(ctx, "thread_id", "default") or "default").strip() or "default"
+    payload.setdefault("thread_id", thread_id)
+    if not str(payload.get("thread_id") or "").strip():
+        payload["thread_id"] = thread_id
+
     job = await asyncio.to_thread(
         ctx.memory.enqueue_job,
         jtype,
         payload=payload,
         priority=prio,
     )
+    job_title = str(
+        payload.get("title")
+        or payload.get("name")
+        or payload.get("prompt")
+        or payload.get("task")
+        or jtype
+    ).strip()[:120]
+    if ctx.bus is not None:
+        ctx.bus.emit_nowait(
+            Event(
+                topic="worker.job.queued",
+                payload={
+                    "job_id": int(job["id"]),
+                    "job_type": jtype,
+                    "title": job_title,
+                    "status": "queued",
+                    "thread_id": str(payload.get("thread_id") or thread_id),
+                },
+                source="background_worker",
+                priority=Priority.NORMAL,
+            )
+        )
     if ctx.worker is not None and hasattr(ctx.worker, "wake"):
         ctx.worker.wake()
     return ToolResult(
@@ -1635,9 +1752,35 @@ async def _handle_cancel_job(args: dict[str, Any], ctx: ToolContext) -> ToolResu
     except (TypeError, ValueError):
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Invalid job_id."}), summary="invalid job_id")
 
+    was_active = bool(
+        ctx.worker is not None
+        and getattr(ctx.worker, "_active_job_id", None) == jid
+    )
+    if ctx.worker is not None and hasattr(ctx.worker, "cancel_active_job"):
+        if ctx.worker.cancel_active_job(jid):
+            was_active = True
     cancelled = await asyncio.to_thread(ctx.memory.cancel_job, jid)
     if not cancelled:
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Job #{jid} is not queued/running."}), summary=f"cancel #{jid} noop")
+    if ctx.bus is not None and not was_active:
+        job_row = await asyncio.to_thread(ctx.memory.get_job, jid)
+        if job_row is not None:
+            p_j = job_row.get("payload") if isinstance(job_row.get("payload"), Mapping) else {}
+            ctx.bus.emit_nowait(
+                Event(
+                    topic="worker.job.finished",
+                    payload={
+                        "job_id": jid,
+                        "job_type": str(job_row.get("job_type") or ""),
+                        "title": str(p_j.get("title") or p_j.get("name") or p_j.get("prompt") or job_row.get("job_type") or "")[:120],
+                        "status": "cancelled",
+                        "error": "Cancelled by user",
+                        "thread_id": str(p_j.get("thread_id") or "default"),
+                    },
+                    source="background_worker",
+                    priority=Priority.NORMAL,
+                )
+            )
     return ToolResult(
         ok=True,
         output=json.dumps({"ok": True, "cancelled_job_id": jid}, ensure_ascii=True),

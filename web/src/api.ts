@@ -1,4 +1,15 @@
-import type { AutomationItem, SkillItem, ThreadSummary, TrustMode } from "./types";
+import type {
+  AttachmentMeta,
+  AutomationItem,
+  ProjectRunInfo,
+  RsiRunInfo,
+  ShellJobInfo,
+  SkillItem,
+  SubagentInfo,
+  ThreadSummary,
+  TrustMode,
+  WorkerJobInfo,
+} from "./types";
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
@@ -10,6 +21,35 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     throw new Error(`HTTP ${res.status}: ${txt || res.statusText}`);
   }
   return (await res.json()) as T;
+}
+
+export interface RunsResponse {
+  ok: boolean;
+  subagents: SubagentInfo[];
+  project_runs: ProjectRunInfo[];
+  shell_jobs: ShellJobInfo[];
+  worker_jobs: WorkerJobInfo[];
+  rsi_runs: RsiRunInfo[];
+}
+
+export interface CancelRunResponse {
+  ok: boolean;
+  run_id?: string;
+  cancelled?: boolean;
+  status?: string;
+  conflict?: boolean;
+  error?: string;
+}
+
+export interface ShellLogsResponse {
+  ok: boolean;
+  task_id: string;
+  command: string;
+  status: string;
+  pid?: number | null;
+  returncode?: number | null;
+  stdout: string;
+  stderr: string;
 }
 
 export const api = {
@@ -27,6 +67,11 @@ export const api = {
     }),
   deleteThread: (id: string) =>
     req<{ ok: boolean }>(`/api/threads/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  clearThread: (id: string) =>
+    req<{ ok: boolean; thread_id?: string; deleted?: number }>(
+      `/api/threads/${encodeURIComponent(id)}/clear`,
+      { method: "POST", body: JSON.stringify({}) }
+    ),
   threadMessages: (id: string) =>
     req<{ ok: boolean; messages: unknown[] }>(`/api/threads/${encodeURIComponent(id)}/messages`),
   threadArtifacts: (id: string) =>
@@ -36,10 +81,41 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  sendApproval: (approval_id: string, decision: "approve" | "deny") =>
-    req<{ ok: boolean }>("/api/chat/approval", {
+  cancelChat: (thread_id: string) =>
+    req<{ ok: boolean; cancelled?: boolean; thread_id?: string }>("/api/chat/cancel", {
       method: "POST",
-      body: JSON.stringify({ approval_id, decision }),
+      body: JSON.stringify({ thread_id }),
+    }),
+  uploadAttachments: async (
+    threadId: string,
+    files: File[]
+  ): Promise<{ ok: boolean; attachments: AttachmentMeta[]; error?: string }> => {
+    const fd = new FormData();
+    fd.append("thread_id", threadId || "default");
+    for (const file of files) {
+      fd.append("files", file, file.name);
+    }
+    const res = await fetch("/api/chat/upload", {
+      method: "POST",
+      body: fd,
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => "");
+      let msg = txt || res.statusText;
+      try {
+        const parsed = JSON.parse(txt) as { error?: string };
+        if (parsed.error) msg = parsed.error;
+      } catch {
+        // use raw text
+      }
+      throw new Error(`Upload failed (${res.status}): ${msg}`);
+    }
+    return (await res.json()) as { ok: boolean; attachments: AttachmentMeta[]; error?: string };
+  },
+  sendApproval: (approval_id: string, decision: "approve" | "deny", thread_id?: string) =>
+    req<{ ok: boolean; decision?: string }>("/api/chat/approval", {
+      method: "POST",
+      body: JSON.stringify({ approval_id, decision, ...(thread_id ? { thread_id } : {}) }),
     }),
   setTrustMode: (trust_mode: TrustMode) =>
     req<{ ok: boolean; trust_mode: TrustMode }>("/api/trust", {
@@ -76,10 +152,31 @@ export const api = {
       `/api/memory${q ? `?q=${encodeURIComponent(q)}` : ""}`
     ),
   deleteMemory: (id: number) => req<{ ok: boolean }>(`/api/memory/${id}`, { method: "DELETE" }),
-  getRuns: () =>
-    req<{ ok: boolean; subagents: unknown[]; project_runs: unknown[]; shell_jobs: unknown[] }>("/api/runs"),
-  cancelRun: (id: string) =>
-    req<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
+  getRuns: () => req<RunsResponse>("/api/runs"),
+  cancelRun: async (id: string): Promise<CancelRunResponse> => {
+    const res = await fetch(`/api/runs/${encodeURIComponent(id)}/cancel`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    if (res.status === 409) {
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      return {
+        ok: false,
+        conflict: true,
+        run_id: id,
+        status: String(data.status || "finished"),
+        error: String(data.error || "Run already finished"),
+      };
+    }
+    if (!res.ok) {
+      const txt = await res.text().catch(() => "");
+      throw new Error(`HTTP ${res.status}: ${txt || res.statusText}`);
+    }
+    return (await res.json()) as CancelRunResponse;
+  },
+  getShellLogs: (taskId: string) =>
+    req<ShellLogsResponse>(`/api/runs/shell/${encodeURIComponent(taskId)}/logs`),
   listAutomations: () => req<{ ok: boolean; automations: AutomationItem[] }>("/api/automations"),
   createAutomation: (payload: Record<string, unknown>) =>
     req<{ ok: boolean; automation: AutomationItem }>("/api/automations", {

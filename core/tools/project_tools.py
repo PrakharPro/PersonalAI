@@ -708,6 +708,7 @@ def register_project_tools(
                 task=raw_it,
                 mode=eff_im,
                 trigger_source=ctx.trigger_source,
+                thread_id=str(getattr(ctx, "thread_id", "default") or "default"),
             )
             if run_res.get("ok"):
                 res["run"] = run_res
@@ -803,6 +804,7 @@ def register_project_tools(
             mode=eff_mode,
             trigger_source=ctx.trigger_source,
             extra_dirs=extra_dirs,
+            thread_id=str(getattr(ctx, "thread_id", "default") or "default"),
         )
         if not res.get("ok"):
             return _handler_err(
@@ -882,6 +884,7 @@ def register_project_tools(
             run_id=rid,
             task=str(args.get("task") or ""),
             mode=mode_arg,
+            thread_id=str(getattr(ctx, "thread_id", "default") or "default"),
         )
         if not res.get("ok"):
             return _handler_err(

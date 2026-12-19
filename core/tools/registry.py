@@ -173,6 +173,7 @@ class ToolContext:
     automation_engine: Any = None
     skill_manager: Any = None
     active_workspace_path: str = ""
+    thread_id: str = "default"
     on_artifact: Callable[[dict[str, Any]], None] | None = None
 
 

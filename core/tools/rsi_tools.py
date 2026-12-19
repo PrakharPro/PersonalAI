@@ -313,10 +313,12 @@ async def _handle_rsi_start_upgrade(args: dict[str, Any], ctx: ToolContext) -> T
 
     raw_goal = args.get("goal")
     goal = sanitize_rsi_text(raw_goal, max_len=8000) if isinstance(raw_goal, str) and raw_goal.strip() else None
+    thread_id = str(getattr(ctx, "thread_id", "default") or "default").strip() or "default"
 
     res = await orchestrator.start_background_run(
         trigger_source="user_request",
         user_goal=goal,
+        thread_id=thread_id,
     )
     if not res.get("ok"):
         return ToolResult(

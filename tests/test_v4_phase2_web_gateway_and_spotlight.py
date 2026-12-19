@@ -140,3 +140,160 @@ def test_workbench_host_cli_boots_as_direct_script() -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert "Kiri Workbench" in proc.stdout
+
+
+def test_workbench_window_predicate_rejects_shell_tab_proxies() -> None:
+    from ui.workbench_host import _is_valid_workbench_window
+
+    # Windows 11 Edge TabProxyWindow owned by explorer.exe must never match
+    assert not _is_valid_workbench_window(
+        title="Kiri Workbench",
+        target_title="Kiri Workbench",
+        class_name="Windows.Internal.Shell.TabProxyWindow",
+        visible=True,
+        iconic=False,
+        cloaked=True,
+        pid=22192,
+        process_name="explorer.exe",
+        width=133,
+        height=38,
+    )
+    # Reject cloaked windows, explorer.exe, tiny proxy rects, invisible windows, and excluded PID
+    assert not _is_valid_workbench_window(
+        title="Kiri Workbench",
+        target_title="Kiri Workbench",
+        class_name="WindowsForms10.Window.8.app.0.aec740_r17_ad1",
+        visible=True,
+        iconic=False,
+        cloaked=True,
+        pid=1234,
+        process_name="pythonw.exe",
+        width=1280,
+        height=820,
+    )
+    assert not _is_valid_workbench_window(
+        title="Kiri Workbench",
+        target_title="Kiri Workbench",
+        class_name="SomeOtherClass",
+        visible=True,
+        iconic=False,
+        cloaked=False,
+        pid=22192,
+        process_name="explorer.exe",
+        width=1280,
+        height=820,
+    )
+    assert not _is_valid_workbench_window(
+        title="Kiri Workbench",
+        target_title="Kiri Workbench",
+        class_name="WindowsForms10.Window.8.app.0.aec740_r17_ad1",
+        visible=True,
+        iconic=False,
+        cloaked=False,
+        pid=1234,
+        process_name="pythonw.exe",
+        width=133,
+        height=38,
+    )
+    assert not _is_valid_workbench_window(
+        title="Kiri Workbench",
+        target_title="Kiri Workbench",
+        class_name="WindowsForms10.Window.8.app.0.aec740_r17_ad1",
+        visible=False,
+        iconic=False,
+        cloaked=False,
+        pid=1234,
+        process_name="pythonw.exe",
+        width=1280,
+        height=820,
+    )
+    assert not _is_valid_workbench_window(
+        title="Kiri Workbench",
+        target_title="Kiri Workbench",
+        class_name="WindowsForms10.Window.8.app.0.aec740_r17_ad1",
+        visible=True,
+        iconic=False,
+        cloaked=False,
+        pid=1234,
+        process_name="pythonw.exe",
+        width=1280,
+        height=820,
+        exclude_pid=1234,
+    )
+
+    # Accept real pywebview and Chromium --app windows (normal and minimized/iconic)
+    assert _is_valid_workbench_window(
+        title="Kiri Workbench",
+        target_title="Kiri Workbench",
+        class_name="WindowsForms10.Window.8.app.0.aec740_r17_ad1",
+        visible=True,
+        iconic=False,
+        cloaked=False,
+        pid=1234,
+        process_name="pythonw.exe",
+        width=1280,
+        height=820,
+    )
+    assert _is_valid_workbench_window(
+        title="Kiri Workbench",
+        target_title="Kiri Workbench",
+        class_name="WindowsForms10.Window.8.app.0.aec740_r17_ad1",
+        visible=True,
+        iconic=True,
+        cloaked=False,
+        pid=1234,
+        process_name="python.exe",
+        width=160,
+        height=28,
+    )
+    assert _is_valid_workbench_window(
+        title="Kiri Workbench",
+        target_title="Kiri Workbench",
+        class_name="Chrome_WidgetWin_1",
+        visible=True,
+        iconic=False,
+        cloaked=False,
+        pid=5678,
+        process_name="msedge.exe",
+        width=1280,
+        height=820,
+    )
+    # target_pid enforcement
+    assert _is_valid_workbench_window(
+        title="Kiri Workbench",
+        target_title="Kiri Workbench",
+        class_name="WindowsForms10.Window.8.app.0.aec740_r17_ad1",
+        visible=True,
+        iconic=False,
+        cloaked=False,
+        pid=1234,
+        process_name="",
+        width=1280,
+        height=820,
+        target_pid=1234,
+    )
+    assert not _is_valid_workbench_window(
+        title="Kiri Workbench",
+        target_title="Kiri Workbench",
+        class_name="WindowsForms10.Window.8.app.0.aec740_r17_ad1",
+        visible=True,
+        iconic=False,
+        cloaked=False,
+        pid=9999,
+        process_name="pythonw.exe",
+        width=1280,
+        height=820,
+        target_pid=1234,
+    )
+
+
+def test_focus_existing_workbench_window_ignores_nonexistent_or_proxy_windows() -> None:
+    import sys
+
+    from ui.workbench_host import find_real_window_by_title, focus_existing_workbench_window
+
+    if sys.platform == "win32":
+        # Even if Windows Shell has an Edge TabProxyWindow titled "Kiri Workbench",
+        # targeting an impossible PID or nonexistent title must not false-match.
+        assert find_real_window_by_title("Kiri Workbench", target_pid=99999999) == 0
+        assert focus_existing_workbench_window("Kiri Workbench — Nonexistent Sentinel Title") is False

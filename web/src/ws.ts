@@ -12,8 +12,23 @@ class WorkbenchWsClient {
       const ws = new WebSocket(url);
       this.ws = ws;
       ws.onopen = () => {
-        useWorkbenchStore.getState().setWsConnected(true);
-        ws.send(JSON.stringify({ type: "chat_history_request", limit: 1 }));
+        const st = useWorkbenchStore.getState();
+        st.setWsConnected(true);
+        ws.send(
+          JSON.stringify({
+            type: "hello",
+            pid: 0,
+            pose: st.runtime.mood || "chill",
+            client: "chat",
+          })
+        );
+        ws.send(
+          JSON.stringify({
+            type: "chat_history_request",
+            limit: 100,
+            thread_id: st.runtime.active_thread_id || "default",
+          })
+        );
       };
       ws.onmessage = (ev) => {
         try {

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import math
@@ -13,7 +14,7 @@ import time
 import urllib.parse
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Final
@@ -792,6 +793,7 @@ class BrainContext:
     stream_mode: bool = False
     skills_summary: str = ""
     context_refs: tuple[str, ...] = ()
+    cancel_event: asyncio.Event | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -829,6 +831,26 @@ class BrainResponse:
     turn_read_tools: tuple[str, ...] = ()
     subvocal: str = ""
     hesitation_ms: int = 0
+    tool_traces: tuple[dict[str, Any], ...] = ()
+    cancelled: bool = False
+
+
+class _TurnCancelledError(BaseException):
+    """Internal cooperative cancellation signal raised when BrainContext.cancel_event is set."""
+
+    def __init__(
+        self,
+        *,
+        partial_text: str = "",
+        provider: str = "",
+        model: str = "",
+        usage: tuple[int, int, int] = (0, 0, 0),
+    ) -> None:
+        super().__init__("Turn cancelled")
+        self.partial_text = partial_text
+        self.provider = provider
+        self.model = model
+        self.usage = usage
 
 
 def _salvage_truncated_brain_json(raw: str) -> str | None:
@@ -1827,12 +1849,20 @@ class HybridBrain:
         self._provider_cooldown_until: dict[str, float] = {}
         self._last_provider_used: str = self.config.primary_provider
         self._last_model_used: str = self._model_for_provider(self.config.primary_provider)
-        hist_maxlen = None if int(self.config.max_history_turns) < 0 else max(0, int(self.config.max_history_turns))
-        self._history: deque[tuple[str, str]] = deque(maxlen=hist_maxlen)
-        self._subvocal_history: deque[str] = deque(maxlen=hist_maxlen)
-        self._history_signatures: deque[str] = deque(maxlen=hist_maxlen)
+        self._hist_maxlen: int | None = (
+            None if int(self.config.max_history_turns) < 0 else max(0, int(self.config.max_history_turns))
+        )
+        self._histories: dict[str, deque[tuple[str, str]]] = {
+            "default": deque(maxlen=self._hist_maxlen)
+        }
+        self._subvocal_histories: dict[str, deque[str]] = {
+            "default": deque(maxlen=self._hist_maxlen)
+        }
+        self._history_signatures_map: dict[str, deque[str]] = {
+            "default": deque(maxlen=self._hist_maxlen)
+        }
         self._last_persona_signature: str = ""
-        self._turn_count: int = 0
+        self._turn_counts: dict[str, int] = {"default": 0}
         self._autonomous_budget_date: str = ""
         self._autonomous_quips_used: int = 0
         self._autonomous_inflight: int = 0
@@ -1898,6 +1928,52 @@ class HybridBrain:
     @property
     def system_prompt(self) -> str:
         return self._system_prompt
+
+    def _ensure_thread_history(
+        self, thread_id: str = "default"
+    ) -> tuple[deque[tuple[str, str]], deque[str], deque[str]]:
+        tid = str(thread_id or "default").strip() or "default"
+        if tid not in self._histories:
+            self._histories[tid] = deque(maxlen=self._hist_maxlen)
+        if tid not in self._subvocal_histories:
+            self._subvocal_histories[tid] = deque(maxlen=self._hist_maxlen)
+        if tid not in self._history_signatures_map:
+            self._history_signatures_map[tid] = deque(maxlen=self._hist_maxlen)
+        if tid not in self._turn_counts:
+            self._turn_counts[tid] = 0
+        return self._histories[tid], self._subvocal_histories[tid], self._history_signatures_map[tid]
+
+    @property
+    def _history(self) -> deque[tuple[str, str]]:
+        return self._ensure_thread_history("default")[0]
+
+    @_history.setter
+    def _history(self, value: deque[tuple[str, str]]) -> None:
+        self._histories["default"] = value
+
+    @property
+    def _subvocal_history(self) -> deque[str]:
+        return self._ensure_thread_history("default")[1]
+
+    @_subvocal_history.setter
+    def _subvocal_history(self, value: deque[str]) -> None:
+        self._subvocal_histories["default"] = value
+
+    @property
+    def _history_signatures(self) -> deque[str]:
+        return self._ensure_thread_history("default")[2]
+
+    @_history_signatures.setter
+    def _history_signatures(self, value: deque[str]) -> None:
+        self._history_signatures_map["default"] = value
+
+    @property
+    def _turn_count(self) -> int:
+        return self._turn_counts.get("default", 0)
+
+    @_turn_count.setter
+    def _turn_count(self, value: int) -> None:
+        self._turn_counts["default"] = int(value)
 
     def set_static_capability_manifest(self, manifest: str | None) -> None:
         """Freeze the boot-time capability manifest onto the static system prompt prefix."""
@@ -2215,24 +2291,34 @@ class HybridBrain:
             await self._client.aclose()
             self._client = None
 
-    def _append_history_pair(self, user_msg: str, bubble: str, subvocal: str = "") -> None:
-        """Append plain (user, bubble) 2-tuple to _history and lockstep subvocal to _subvocal_history."""
-        while len(self._subvocal_history) < len(self._history):
-            self._subvocal_history.append("")
-        while len(self._subvocal_history) > len(self._history):
-            self._subvocal_history.popleft()
-        while len(self._history_signatures) > len(self._history):
-            self._history_signatures.popleft()
+    def _append_history_pair(
+        self,
+        user_msg: str,
+        bubble: str,
+        subvocal: str = "",
+        *,
+        thread_id: str = "default",
+    ) -> None:
+        """Append plain (user, bubble) 2-tuple to thread history and lockstep subvocal."""
+        hist_q, sub_q, sig_q = self._ensure_thread_history(thread_id)
+        while len(sub_q) < len(hist_q):
+            sub_q.append("")
+        while len(sub_q) > len(hist_q):
+            sub_q.popleft()
+        while len(sig_q) > len(hist_q):
+            sig_q.popleft()
         clean_sub = " ".join(_UNPROMPTED_CTRL_RE.sub(" ", str(subvocal or "")).split()).strip()[:320]
-        self._history.append((str(user_msg), str(bubble)))
-        self._subvocal_history.append(clean_sub)
-        self._history_signatures.append(self._last_persona_signature)
+        hist_q.append((str(user_msg), str(bubble)))
+        sub_q.append(clean_sub)
+        sig_q.append(self._last_persona_signature)
 
-    def clear_history(self) -> None:
-        self._history.clear()
-        self._subvocal_history.clear()
-        self._history_signatures.clear()
-        self._turn_count = 0
+    def clear_history(self, thread_id: str = "default") -> None:
+        tid = str(thread_id or "default").strip() or "default"
+        hist_q, sub_q, sig_q = self._ensure_thread_history(tid)
+        hist_q.clear()
+        sub_q.clear()
+        sig_q.clear()
+        self._turn_counts[tid] = 0
 
     @staticmethod
     def _format_relative_age(age_seconds: float) -> str:
@@ -2261,14 +2347,13 @@ class HybridBrain:
         self,
         turns: Sequence[Mapping[str, Any]],
         *,
+        thread_id: str = "default",
         now_dt: datetime | None = None,
         age_annotate_minutes: float = 15.0,
     ) -> int:
-        """Populate rolling _history and lockstep _subvocal_history from trusted chat_turns rows."""
-        self._history.clear()
-        self._subvocal_history.clear()
-        self._history_signatures.clear()
-        self._turn_count = 0
+        """Populate rolling history and lockstep subvocal history for `thread_id` from trusted rows."""
+        tid = str(thread_id or "default").strip() or "default"
+        self.clear_history(tid)
         if not turns:
             return 0
 
@@ -2318,21 +2403,28 @@ class HybridBrain:
                 pending_user = None
 
         for user_msg, asst_msg, sub_msg in pairs:
-            self._append_history_pair(user_msg, asst_msg, sub_msg)
-        return len(self._history)
+            self._append_history_pair(user_msg, asst_msg, sub_msg, thread_id=tid)
+        return len(self._ensure_thread_history(tid)[0])
 
-    def replace_last_assistant_reply(self, bubble: str, *, subvocal: str | None = None) -> None:
+    def replace_last_assistant_reply(
+        self,
+        bubble: str,
+        *,
+        subvocal: str | None = None,
+        thread_id: str = "default",
+    ) -> None:
         clean = str(bubble).strip()
-        if clean and self._history:
-            prev_user, _ = self._history[-1]
-            self._history[-1] = (prev_user, clean)
-            while len(self._subvocal_history) < len(self._history):
-                self._subvocal_history.append("")
-            while len(self._subvocal_history) > len(self._history):
-                self._subvocal_history.popleft()
-            if subvocal is not None and self._subvocal_history:
+        hist_q, sub_q, _ = self._ensure_thread_history(thread_id)
+        if clean and hist_q:
+            prev_user, _ = hist_q[-1]
+            hist_q[-1] = (prev_user, clean)
+            while len(sub_q) < len(hist_q):
+                sub_q.append("")
+            while len(sub_q) > len(hist_q):
+                sub_q.popleft()
+            if subvocal is not None and sub_q:
                 clean_sub = " ".join(_UNPROMPTED_CTRL_RE.sub(" ", str(subvocal)).split()).strip()[:320]
-                self._subvocal_history[-1] = clean_sub
+                sub_q[-1] = clean_sub
 
     def _current_date_str(self) -> str:
         return self._now_dt_provider().strftime("%Y-%m-%d")
@@ -2636,14 +2728,64 @@ class HybridBrain:
             if profile.id != "normal":
                 reanchor_line += f" Active personality: {profile.id} ({profile.prompt_directive})"
             lines.append(reanchor_line)
+        extra_image_urls: list[str] = []
         if ctx.attachments:
             att_lines: list[str] = ["[ATTACHED FILES / FOLDERS]"]
+            seen_img_from_b64 = bool(image_b64)
+            _raster_mimes = {
+                ".png": "image/png",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".webp": "image/webp",
+                ".gif": "image/gif",
+                ".bmp": "image/bmp",
+            }
             for att in ctx.attachments:
-                if isinstance(att, Mapping):
-                    ap = str(att.get("path") or att.get("name") or "").strip()
-                    ak = str(att.get("kind") or "file").strip()
-                    if ap:
-                        att_lines.append(f"- ({ak}) {ap}")
+                if not isinstance(att, Mapping):
+                    continue
+                ap = str(att.get("path") or "").strip()
+                name = str(att.get("name") or (Path(ap).name if ap else "") or "").strip()
+                ak = str(att.get("kind") or "file").strip().lower()
+                mime = str(att.get("mime") or "").strip().lower()
+                size_val = att.get("size")
+                meta_parts: list[str] = []
+                if mime:
+                    meta_parts.append(mime)
+                if isinstance(size_val, (int, float)) and not isinstance(size_val, bool) and int(size_val) >= 0:
+                    meta_parts.append(f"{int(size_val)}B")
+                meta_str = f" ({', '.join(meta_parts)})" if meta_parts else ""
+                if ap and name and name != ap:
+                    att_lines.append(f"- [Attached {ak}: {name}{meta_str} at {ap}]")
+                elif ap:
+                    att_lines.append(f"- ({ak}) {ap}{meta_str}")
+                elif name:
+                    att_lines.append(f"- [Attached {ak}: {name}{meta_str}]")
+
+                is_img = ak == "image" or mime.startswith("image/") or (
+                    bool(ap) and Path(ap).suffix.lower() in _raster_mimes
+                )
+                if is_img:
+                    if seen_img_from_b64:
+                        # First image attachment was already passed via image_b64 by caller
+                        seen_img_from_b64 = False
+                        continue
+                    data_url = str(att.get("data_url") or "").strip()
+                    if data_url.startswith("data:image/") and ";base64," in data_url:
+                        extra_image_urls.append(data_url)
+                    elif ap:
+                        try:
+                            p_obj = Path(ap)
+                            if p_obj.is_file() and p_obj.stat().st_size <= 20 * 1024 * 1024:
+                                raw_bytes = p_obj.read_bytes()
+                                eff_mime = (
+                                    mime
+                                    if mime.startswith("image/")
+                                    else _raster_mimes.get(p_obj.suffix.lower(), "image/png")
+                                )
+                                b64_s = base64.b64encode(raw_bytes).decode("ascii")
+                                extra_image_urls.append(f"data:{eff_mime};base64,{b64_s}")
+                        except OSError:
+                            pass
             if len(att_lines) > 1:
                 lines.extend(att_lines)
         lines.append(f"User: {str(user_text).strip()}")
@@ -2658,9 +2800,11 @@ class HybridBrain:
         )
         messages: list[dict[str, Any]] = [{"role": "system", "content": eff_sys_prompt}]
         if include_history:
-            hist_list = list(self._history)
-            sub_list = list(self._subvocal_history)
-            sig_list = list(self._history_signatures)
+            eff_tid = str(getattr(ctx, "thread_id", "default") or "default").strip() or "default"
+            hist_q, sub_q, sig_q = self._ensure_thread_history(eff_tid)
+            hist_list = list(hist_q)
+            sub_list = list(sub_q)
+            sig_list = list(sig_q)
             if len(sub_list) < len(hist_list):
                 sub_list = [""] * (len(hist_list) - len(sub_list)) + sub_list
             elif len(sub_list) > len(hist_list):
@@ -2729,19 +2873,23 @@ class HybridBrain:
                     }
                 )
 
-        if image_b64:
-            messages.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": dynamic_user_text},
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"},
-                        },
-                    ],
-                }
-            )
+        if image_b64 or extra_image_urls:
+            content_parts: list[dict[str, Any]] = [{"type": "text", "text": dynamic_user_text}]
+            if image_b64:
+                content_parts.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"},
+                    }
+                )
+            for img_url in extra_image_urls:
+                content_parts.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": img_url},
+                    }
+                )
+            messages.append({"role": "user", "content": content_parts})
         else:
             messages.append({"role": "user", "content": dynamic_user_text})
         return messages
@@ -3016,6 +3164,7 @@ class HybridBrain:
         stream_mode: bool = False,
         on_text_delta: Callable[[str], None] | None = None,
         on_meta: Callable[[dict[str, Any]], None] | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> tuple[str, list[dict[str, Any]], str | None, int, int, int]:
         is_tutor = mode == "tutor"
         is_gemini = provider == "gemini"
@@ -3138,6 +3287,8 @@ class HybridBrain:
             (stream_mode and callable(on_text_delta))
             or provider in ("openrouter", "openai", "anthropic", "custom")
         )
+        if cancel_event is not None and cancel_event.is_set():
+            raise _TurnCancelledError(provider=provider, model=model_name)
         if use_universal_stream:
             parser = StreamEnvelopeParser()
             stream_payload = dict(base_payload)
@@ -3154,39 +3305,55 @@ class HybridBrain:
             s_c_tok = 0
             s_hit_tok = 0
 
-            async for ev in stream_provider_completion(
+            stream_iter = stream_provider_completion(
                 client,
                 provider=provider,
                 base_url=base_url,
                 api_key=api_key,
                 payload=stream_payload,
                 timeout_s=timeout_s,
-            ):
-                etype = str(ev.get("type") or "")
-                if etype == "text_delta":
-                    raw_chunk = str(ev.get("delta") or "")
-                    if raw_chunk and callable(on_text_delta):
-                        visible = parser.feed(raw_chunk)
-                        if callable(on_meta):
-                            meta = parser.extract_meta()
-                            if meta:
+            )
+            try:
+                async for ev in stream_iter:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise _TurnCancelledError(
+                            partial_text=parser.emitted_text,
+                            provider=provider,
+                            model=model_name,
+                            usage=(s_p_tok, s_c_tok, s_hit_tok),
+                        )
+                    etype = str(ev.get("type") or "")
+                    if etype == "text_delta":
+                        raw_chunk = str(ev.get("delta") or "")
+                        if raw_chunk and callable(on_text_delta):
+                            visible = parser.feed(raw_chunk)
+                            if callable(on_meta):
+                                meta = parser.extract_meta()
+                                if meta:
+                                    try:
+                                        on_meta(meta)
+                                    except Exception:
+                                        pass
+                            if visible:
                                 try:
-                                    on_meta(meta)
+                                    on_text_delta(visible)
                                 except Exception:
                                     pass
-                        if visible:
-                            try:
-                                on_text_delta(visible)
-                            except Exception:
-                                pass
-                elif etype == "done":
-                    s_content = str(ev.get("content") or "")
-                    s_tool_calls = list(ev.get("tool_calls") or [])
-                    s_reasoning = ev.get("reasoning_content")
-                    s_finish_reason = str(ev.get("finish_reason") or "stop")
-                    usage = ev.get("usage")
-                    if isinstance(usage, (tuple, list)) and len(usage) >= 3:
-                        s_p_tok, s_c_tok, s_hit_tok = int(usage[0]), int(usage[1]), int(usage[2])
+                    elif etype == "done":
+                        s_content = str(ev.get("content") or "")
+                        s_tool_calls = list(ev.get("tool_calls") or [])
+                        s_reasoning = ev.get("reasoning_content")
+                        s_finish_reason = str(ev.get("finish_reason") or "stop")
+                        usage = ev.get("usage")
+                        if isinstance(usage, (tuple, list)) and len(usage) >= 3:
+                            s_p_tok, s_c_tok, s_hit_tok = int(usage[0]), int(usage[1]), int(usage[2])
+            finally:
+                aclose = getattr(stream_iter, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
 
             self.stats["prompt_tokens"] += s_p_tok
             self.stats["completion_tokens"] += s_c_tok
@@ -3367,6 +3534,7 @@ class HybridBrain:
         stream_mode: bool = False,
         on_text_delta: Callable[[str], None] | None = None,
         on_meta: Callable[[dict[str, Any]], None] | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> tuple[str, str, str, list[dict[str, Any]], str | None, int, int, int]:
         """Try ordered cloud providers with tiered smart routing (fast quips vs agentic/chat) and failover."""
         candidates = self._ordered_cloud_providers(
@@ -3434,6 +3602,8 @@ class HybridBrain:
                 per_provider_timeout = min(eff_total_timeout, float(self.config.gemini_banter_timeout_s))
 
             try:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _TurnCancelledError(provider=provider, model=model_name)
                 if provider == "deepseek" and not (stream_mode and callable(on_text_delta)):
                     content, tool_calls, reasoning_content, p_tok, c_tok, hit_tok = await self._call_deepseek_full(
                         messages,
@@ -3472,11 +3642,14 @@ class HybridBrain:
                         stream_mode=stream_mode,
                         on_text_delta=on_text_delta,
                         on_meta=on_meta,
+                        cancel_event=cancel_event,
                     )
                 self._mark_provider_success(provider)
                 self._last_provider_used = provider
                 self._last_model_used = model_name
                 return provider, model_name, content, tool_calls, reasoning_content, p_tok, c_tok, hit_tok
+            except _TurnCancelledError:
+                raise
             except Exception as exc:
                 fail_key = "gemini_failures" if provider == "gemini" else "deepseek_failures"
                 self.stats[fail_key] += 1
@@ -4195,11 +4368,23 @@ class HybridBrain:
         )
         privacy_active = bool(self._privacy_mode or ctx.privacy_mode)
         session_tainted = bool(untrusted_vision or self._is_untrusted_vision_attachment(ctx, image_b64))
+        eff_tid = str(getattr(ctx, "thread_id", "default") or "default").strip() or "default"
+        self._ensure_thread_history(eff_tid)
+        tid_turn_count = self._turn_counts.get(eff_tid, 0)
+        has_image_att = any(
+            isinstance(a, Mapping)
+            and (
+                str(a.get("kind") or "").strip().lower() == "image"
+                or str(a.get("mime") or "").strip().lower().startswith("image/")
+            )
+            for a in (getattr(ctx, "attachments", ()) or ())
+        )
+        eff_used_vision = bool(image_b64) or has_image_att
 
         include_reanchor = (
             self.config.reanchor_every_turns > 0
-            and self._turn_count > 0
-            and (self._turn_count % self.config.reanchor_every_turns == 0)
+            and tid_turn_count > 0
+            and (tid_turn_count % self.config.reanchor_every_turns == 0)
         )
         messages = self.build_messages(
             user_text,
@@ -4264,6 +4449,9 @@ class HybridBrain:
                     surface=eff_surface,
                     is_worker=False,
                     persona_settings=getattr(ctx, "persona_settings", None),
+                    provider_override=str(getattr(ctx, "provider_override", "") or "").strip() or None,
+                    model_override=str(getattr(ctx, "model_override", "") or "").strip() or None,
+                    cancel_event=getattr(ctx, "cancel_event", None),
                 )
                 cloud_returned = True
                 parsed = self._parse_output_with_salvage(
@@ -4283,8 +4471,9 @@ class HybridBrain:
                         str(user_text).strip(),
                         parsed["bubble"],
                         parsed.get("subvocal", ""),
+                        thread_id=eff_tid,
                     )
-                    self._turn_count += 1
+                    self._turn_counts[eff_tid] = self._turn_counts.get(eff_tid, 0) + 1
                 eff_delay, hesitation_ms = self._apply_hesitation_floor(
                     parsed["delay_seconds"],
                     affect_modulation=ctx.affect_modulation,
@@ -4301,7 +4490,7 @@ class HybridBrain:
                     memory_candidate=None if session_tainted else parsed["memory_candidate"],
                     provider=used_provider,
                     model=used_model,
-                    used_vision=bool(image_b64),
+                    used_vision=eff_used_vision,
                     cache_hit_tokens=hit_tok,
                     prompt_tokens=p_tok,
                     completion_tokens=c_tok,
@@ -4316,6 +4505,21 @@ class HybridBrain:
                     raw_model=used_model,
                     subvocal=str(parsed.get("subvocal", "") or ""),
                     hesitation_ms=hesitation_ms,
+                )
+            except _TurnCancelledError as cancel_exc:
+                return BrainResponse(
+                    mood="grounded" if snark_locked else "chill",
+                    delay_seconds=0.0,
+                    bubble=cancel_exc.partial_text,
+                    follow_up_mode="none",
+                    provider=cancel_exc.provider or used_provider,
+                    model=cancel_exc.model or used_model,
+                    used_vision=eff_used_vision,
+                    prompt_tokens=cancel_exc.usage[0],
+                    completion_tokens=cancel_exc.usage[1],
+                    cache_hit_tokens=cancel_exc.usage[2],
+                    session_tainted=session_tainted,
+                    cancelled=True,
                 )
             except Exception as exc:
                 cloud_err = exc
@@ -4375,8 +4579,9 @@ class HybridBrain:
                     str(user_text).strip(),
                     bubble,
                     parsed.get("subvocal", ""),
+                    thread_id=eff_tid,
                 )
-                self._turn_count += 1
+                self._turn_counts[eff_tid] = self._turn_counts.get(eff_tid, 0) + 1
             return BrainResponse(
                 mood=parsed["mood"],
                 delay_seconds=parsed["delay_seconds"],
@@ -4412,6 +4617,23 @@ class HybridBrain:
     @staticmethod
     def _is_untrusted_vision_attachment(context: BrainContext, image_b64: str | None) -> bool:
         if not image_b64:
+            return False
+        atts = getattr(context, "attachments", ()) or ()
+        has_web_upload_img = any(
+            isinstance(att, Mapping)
+            and str(att.get("source") or "").strip().lower() == "web_upload"
+            and (
+                str(att.get("kind") or "").strip().lower() == "image"
+                or str(att.get("mime") or "").strip().lower().startswith("image/")
+            )
+            for att in atts
+        )
+        has_screen_capture = any(
+            isinstance(att, Mapping)
+            and str(att.get("source") or "").strip().lower() in ("screen", "screen_capture", "screen_peek")
+            for att in atts
+        )
+        if has_web_upload_img and not has_screen_capture:
             return False
         proc = str(context.active_window_process or "").strip().lower()
         return proc in _BROWSER_PROCESS_NAMES
@@ -4459,6 +4681,7 @@ class HybridBrain:
         initial_session_tainted: bool = False,
         on_text_delta: Callable[[str], None] | None = None,
         on_meta: Callable[[dict[str, Any]], None] | None = None,
+        initial_tool_traces: Sequence[Mapping[str, Any]] = (),
     ) -> BrainResponse:
         custom_p = _extract_custom_personalities(getattr(context, "persona_settings", None))
         profile = get_personality_profile(context.personality, custom_personalities=custom_p)
@@ -4524,12 +4747,32 @@ class HybridBrain:
         total_hit_tok = 0
         turn_read_tools: list[str] = []
         turn_tool_failures: list[str] = []
+        turn_tool_traces: list[dict[str, Any]] = [dict(t) for t in initial_tool_traces if isinstance(t, Mapping)]
+        eff_tid = str(getattr(context, "thread_id", "default") or "default").strip() or "default"
+        self._ensure_thread_history(eff_tid)
+        cancel_ev = getattr(context, "cancel_event", None)
         step_provider = self.config.primary_provider
         step_model = self._model_for_provider(
             step_provider,
             tier="agent",
             persona_settings=getattr(context, "persona_settings", None),
         )
+
+        if cancel_ev is not None and cancel_ev.is_set():
+            return BrainResponse(
+                mood="grounded" if snark_locked else "chill",
+                delay_seconds=0.0,
+                bubble="",
+                follow_up_mode="none",
+                provider=step_provider,
+                model=step_model,
+                used_vision=used_vision,
+                tool_calls_executed=calls_used,
+                used_dev_tools=used_dev_tools,
+                session_tainted=session_tainted,
+                tool_traces=tuple(turn_tool_traces),
+                cancelled=True,
+            )
 
         step0_tool_intent = bool(
             allow_tools
@@ -4577,6 +4820,24 @@ class HybridBrain:
         step_limit = max(start_step + 250, 250) if unlimited_steps else max_steps
 
         for step in range(start_step, step_limit + 1):
+            if cancel_ev is not None and cancel_ev.is_set():
+                return BrainResponse(
+                    mood="grounded" if snark_locked else "chill",
+                    delay_seconds=0.0,
+                    bubble="",
+                    follow_up_mode="none",
+                    provider=step_provider,
+                    model=step_model,
+                    used_vision=used_vision,
+                    cache_hit_tokens=total_hit_tok,
+                    prompt_tokens=total_p_tok,
+                    completion_tokens=total_c_tok,
+                    tool_calls_executed=calls_used,
+                    used_dev_tools=used_dev_tools,
+                    session_tainted=session_tainted,
+                    tool_traces=tuple(turn_tool_traces),
+                    cancelled=True,
+                )
             calls_exhausted = (not unlimited_calls) and (calls_used >= max_calls)
             budget_exhausted = bool(eff_tools and (step >= step_limit or calls_exhausted))
             step_tools = eff_tools if (allow_tools and eff_tools) else None
@@ -4635,6 +4896,7 @@ class HybridBrain:
                     stream_mode=bool(getattr(context, "stream_mode", False)) and not is_worker,
                     on_text_delta=on_text_delta if (bool(getattr(context, "stream_mode", False)) and not is_worker) else None,
                     on_meta=on_meta if (bool(getattr(context, "stream_mode", False)) and not is_worker) else None,
+                    cancel_event=cancel_ev,
                 )
                 total_p_tok += p_tok
                 total_c_tok += c_tok
@@ -4642,6 +4904,24 @@ class HybridBrain:
                 if step_provider == "deepseek" and self._last_effort_used == "none" and current_effort != "none":
                     current_effort = "none"
                     effort_downgraded_for_turn = True
+            except _TurnCancelledError as cancel_exc:
+                return BrainResponse(
+                    mood="grounded" if snark_locked else "chill",
+                    delay_seconds=0.0,
+                    bubble=cancel_exc.partial_text,
+                    follow_up_mode="none",
+                    provider=cancel_exc.provider or step_provider,
+                    model=cancel_exc.model or step_model,
+                    used_vision=used_vision,
+                    cache_hit_tokens=total_hit_tok + cancel_exc.usage[2],
+                    prompt_tokens=total_p_tok + cancel_exc.usage[0],
+                    completion_tokens=total_c_tok + cancel_exc.usage[1],
+                    tool_calls_executed=calls_used,
+                    used_dev_tools=used_dev_tools,
+                    session_tainted=session_tainted,
+                    tool_traces=tuple(turn_tool_traces),
+                    cancelled=True,
+                )
             except Exception as exc:
                 logger.warning(
                     "Cloud agent loop failed (%s) at step=%d: %s",
@@ -4690,8 +4970,9 @@ class HybridBrain:
                             str(user_text).strip(),
                             bubble,
                             parsed.get("subvocal", ""),
+                            thread_id=eff_tid,
                         )
-                        self._turn_count += 1
+                        self._turn_counts[eff_tid] = self._turn_counts.get(eff_tid, 0) + 1
                     return BrainResponse(
                         mood=parsed["mood"],
                         delay_seconds=parsed["delay_seconds"],
@@ -4785,8 +5066,9 @@ class HybridBrain:
                         str(user_text).strip(),
                         parsed["bubble"],
                         parsed.get("subvocal", ""),
+                        thread_id=eff_tid,
                     )
-                    self._turn_count += 1
+                    self._turn_counts[eff_tid] = self._turn_counts.get(eff_tid, 0) + 1
                 eff_delay, hesitation_ms = self._apply_hesitation_floor(
                     parsed["delay_seconds"],
                     affect_modulation=context.affect_modulation,
@@ -4821,6 +5103,7 @@ class HybridBrain:
                     raw_model=step_model,
                     turn_tool_failures=tuple(turn_tool_failures),
                     turn_read_tools=tuple(dict.fromkeys(turn_read_tools)),
+                    tool_traces=tuple(turn_tool_traces),
                 )
 
             assistant_msg: dict[str, Any] = {
@@ -4835,6 +5118,24 @@ class HybridBrain:
             pending_images: list[str] = []
             step_tool_results: list[dict[str, Any]] = []
             for idx, tc in enumerate(tool_calls):
+                if cancel_ev is not None and cancel_ev.is_set():
+                    return BrainResponse(
+                        mood="grounded" if snark_locked else "chill",
+                        delay_seconds=0.0,
+                        bubble="",
+                        follow_up_mode="none",
+                        provider=step_provider,
+                        model=step_model,
+                        used_vision=used_vision,
+                        cache_hit_tokens=total_hit_tok,
+                        prompt_tokens=total_p_tok,
+                        completion_tokens=total_c_tok,
+                        tool_calls_executed=calls_used,
+                        used_dev_tools=used_dev_tools,
+                        session_tainted=session_tainted,
+                        tool_traces=tuple(turn_tool_traces),
+                        cancelled=True,
+                    )
                 tc_id = str(tc.get("id") or f"call_{step}_{idx}")
                 fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
                 tool_name = str(fn.get("name") or "").strip()
@@ -4908,6 +5209,14 @@ class HybridBrain:
                         used_vision=used_vision,
                         used_dev_tools=used_dev_tools,
                         image_b64=image_b64,
+                        thread_id=eff_tid,
+                        workspace_path=str(getattr(context, "workspace_path", "") or ""),
+                        provider_override=str(getattr(context, "provider_override", "") or "").strip() or None,
+                        model_override=str(getattr(context, "model_override", "") or "").strip() or None,
+                        effort_override=str(getattr(context, "effort_override", "") or "").strip() or None,
+                        context_refs=tuple(getattr(context, "context_refs", ()) or ()),
+                        attachments=tuple(getattr(context, "attachments", ()) or ()),
+                        stream_mode=bool(getattr(context, "stream_mode", True)),
                     )
                     approval_bubble = (
                         f"Approval needed to run `{tool_name}` ({preview}). "
@@ -4929,6 +5238,7 @@ class HybridBrain:
                         used_dev_tools=used_dev_tools,
                         reasoning_effort_used=self._last_effort_used or current_effort,
                         session_tainted=session_tainted,
+                        tool_traces=tuple(turn_tool_traces),
                     )
 
                 if callable(on_tool_start):
@@ -4967,19 +5277,19 @@ class HybridBrain:
                     scope=scope,  # type: ignore[arg-type]
                 )
                 tool_ms = int((time.monotonic() - t_tool_start) * 1000)
+                trace_entry = {
+                    "trace_id": tc_id,
+                    "tool_name": tool_name,
+                    "status": "ok" if result.ok else "err",
+                    "args_preview": args_prev,
+                    "summary": result.summary or ("ok" if result.ok else "error"),
+                    "output_preview": str(result.output or "")[:2000],
+                    "duration_ms": tool_ms,
+                }
+                turn_tool_traces.append(trace_entry)
                 if callable(trace_cb):
                     try:
-                        trace_cb(
-                            {
-                                "trace_id": tc_id,
-                                "tool_name": tool_name,
-                                "status": "ok" if result.ok else "err",
-                                "args_preview": args_prev,
-                                "summary": result.summary or ("ok" if result.ok else "error"),
-                                "output_preview": str(result.output or "")[:600],
-                                "duration_ms": tool_ms,
-                            }
-                        )
+                        trace_cb(dict(trace_entry))
                     except Exception:
                         pass
                 if result.ok and spec_exec is not None and not spec_exec.mutating:
@@ -5045,14 +5355,25 @@ class HybridBrain:
     ) -> BrainResponse:
         """Run a bounded multi-step tool loop with emergency-only Ollama isolation and optional SSE streaming."""
         ctx = context or BrainContext()
+        eff_tid = str(getattr(ctx, "thread_id", "default") or "default").strip() or "default"
+        self._ensure_thread_history(eff_tid)
+        tid_turn_count = self._turn_counts.get(eff_tid, 0)
         eff_mode = "tutor" if str(mode).strip().lower() == "tutor" else "banter"
         ctx_effort_override = str(getattr(ctx, "effort_override", "") or "").strip().lower() or None
         eff_effort_arg = effort_override if effort_override is not None else ctx_effort_override
         include_reanchor = (
             not is_worker
             and self.config.reanchor_every_turns > 0
-            and self._turn_count > 0
-            and (self._turn_count % self.config.reanchor_every_turns == 0)
+            and tid_turn_count > 0
+            and (tid_turn_count % self.config.reanchor_every_turns == 0)
+        )
+        has_image_att = any(
+            isinstance(a, Mapping)
+            and (
+                str(a.get("kind") or "").strip().lower() == "image"
+                or str(a.get("mime") or "").strip().lower().startswith("image/")
+            )
+            for a in (getattr(ctx, "attachments", ()) or ())
         )
         messages = self.build_messages(
             user_text,
@@ -5100,7 +5421,7 @@ class HybridBrain:
             start_step=0,
             calls_used=0,
             initial_effort=eff_effort,
-            initial_used_vision=bool(image_b64),
+            initial_used_vision=bool(image_b64) or has_image_att,
             initial_used_dev_tools=False,
             image_b64=image_b64,
             on_tool_start=on_tool_start,
@@ -5120,6 +5441,33 @@ class HybridBrain:
         on_meta: Callable[[dict[str, Any]], None] | None = None,
     ) -> BrainResponse:
         """Execute an approved PendingApproval call, finish remaining step calls, and continue the loop."""
+        p_tid = str(getattr(pending, "thread_id", "default") or "default").strip() or "default"
+        c_tid = str(getattr(context, "thread_id", "default") or "default").strip() or "default"
+        eff_tid = p_tid if (c_tid == "default" and p_tid != "default") else c_tid
+        eff_ws = getattr(context, "workspace_path", "") or str(getattr(pending, "workspace_path", "") or "")
+        eff_prov = getattr(context, "provider_override", "") or str(getattr(pending, "provider_override", "") or "")
+        eff_mod = getattr(context, "model_override", "") or str(getattr(pending, "model_override", "") or "")
+        eff_eff = getattr(context, "effort_override", "") or str(getattr(pending, "effort_override", "") or "")
+        eff_refs = getattr(context, "context_refs", ()) or tuple(getattr(pending, "context_refs", ()) or ())
+        eff_atts = getattr(context, "attachments", ()) or tuple(getattr(pending, "attachments", ()) or ())
+        eff_stream = bool(
+            getattr(context, "stream_mode", False)
+            or (callable(on_text_delta) and bool(getattr(pending, "stream_mode", True)))
+        )
+        eff_context = replace(
+            context,
+            thread_id=eff_tid,
+            workspace_path=eff_ws,
+            provider_override=eff_prov,
+            model_override=eff_mod,
+            effort_override=eff_eff,
+            context_refs=eff_refs,
+            attachments=eff_atts,
+            stream_mode=eff_stream,
+        )
+        if tool_ctx is not None and hasattr(tool_ctx, "thread_id"):
+            tool_ctx.thread_id = eff_tid
+
         messages = list(pending.continuation_messages)
         calls_used = int(pending.calls_used) + 1
         self.stats["tool_calls_executed"] += 1
@@ -5129,7 +5477,26 @@ class HybridBrain:
             except Exception:
                 pass
 
-        approved_spec = registry.get(pending.tool_name)
+        trace_cb = getattr(tool_ctx, "on_tool_event", None)
+        collected_traces: list[dict[str, Any]] = []
+        app_args_prev = sanitize_arguments_preview(pending.arguments, max_len=160)
+        if callable(trace_cb):
+            try:
+                trace_cb(
+                    {
+                        "trace_id": pending.tool_call_id,
+                        "tool_name": pending.tool_name,
+                        "status": "running",
+                        "args_preview": app_args_prev,
+                        "summary": f"Running {pending.tool_name}...",
+                        "output_preview": "",
+                        "duration_ms": 0,
+                    }
+                )
+            except Exception:
+                pass
+
+        t_app_start = time.monotonic()
         approved_res = await registry.execute(
             pending.tool_name,
             pending.arguments,
@@ -5137,9 +5504,26 @@ class HybridBrain:
             approved=True,
             scope="chat",
         )
+        app_ms = int((time.monotonic() - t_app_start) * 1000)
+        app_trace = {
+            "trace_id": pending.tool_call_id,
+            "tool_name": pending.tool_name,
+            "status": "ok" if approved_res.ok else "err",
+            "args_preview": app_args_prev,
+            "summary": approved_res.summary or ("ok" if approved_res.ok else "error"),
+            "output_preview": str(approved_res.output or "")[:2000],
+            "duration_ms": app_ms,
+        }
+        collected_traces.append(app_trace)
+        if callable(trace_cb):
+            try:
+                trace_cb(dict(app_trace))
+            except Exception:
+                pass
+
         used_dev_tools = bool(pending.used_dev_tools or approved_res.is_dev_tool)
         used_vision = bool(pending.used_vision or approved_res.image_b64)
-        current_effort = pending.reasoning_effort or self.config.banter_reasoning_effort
+        current_effort = eff_eff or pending.reasoning_effort or self.config.banter_reasoning_effort
         if approved_res.is_dev_tool and current_effort == "none":
             current_effort = self.config.debug_reasoning_effort
 
@@ -5171,7 +5555,7 @@ class HybridBrain:
                 tname,
                 pargs,
                 trust_mode=normalize_trust_mode(
-                    getattr(context, "trust_mode", None) or getattr(tool_ctx, "trust_mode", "full_auto")
+                    getattr(eff_context, "trust_mode", None) or getattr(tool_ctx, "trust_mode", "full_auto")
                 ),
             )
             if tier == ToolTier.APPROVAL_REQUIRED:
@@ -5180,8 +5564,40 @@ class HybridBrain:
                 continue
             calls_used += 1
             self.stats["tool_calls_executed"] += 1
-            rem_spec = registry.get(tname)
+            rem_args_prev = sanitize_arguments_preview(pargs, max_len=160)
+            if callable(trace_cb):
+                try:
+                    trace_cb(
+                        {
+                            "trace_id": tc_id,
+                            "tool_name": tname,
+                            "status": "running",
+                            "args_preview": rem_args_prev,
+                            "summary": f"Running {tname}...",
+                            "output_preview": "",
+                            "duration_ms": 0,
+                        }
+                    )
+                except Exception:
+                    pass
+            t_rem_start = time.monotonic()
             res = await registry.execute(tname, pargs, tool_ctx, approved=False, scope="chat")
+            rem_ms = int((time.monotonic() - t_rem_start) * 1000)
+            rem_trace = {
+                "trace_id": tc_id,
+                "tool_name": tname,
+                "status": "ok" if res.ok else "err",
+                "args_preview": rem_args_prev,
+                "summary": res.summary or ("ok" if res.ok else "error"),
+                "output_preview": str(res.output or "")[:2000],
+                "duration_ms": rem_ms,
+            }
+            collected_traces.append(rem_trace)
+            if callable(trace_cb):
+                try:
+                    trace_cb(dict(rem_trace))
+                except Exception:
+                    pass
             if res.is_dev_tool:
                 used_dev_tools = True
                 if current_effort == "none":
@@ -5206,7 +5622,7 @@ class HybridBrain:
         return await self._run_tool_loop(
             messages=messages,
             user_text=pending.user_text,
-            context=context,
+            context=eff_context,
             mode=pending.mode,
             registry=registry,
             tool_ctx=tool_ctx,
@@ -5227,6 +5643,7 @@ class HybridBrain:
             initial_session_tainted=bool(tool_ctx.session_tainted),
             on_text_delta=on_text_delta,
             on_meta=on_meta,
+            initial_tool_traces=collected_traces,
         )
 
     @staticmethod

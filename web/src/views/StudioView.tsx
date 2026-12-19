@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Check } from "lucide-react";
 import { api } from "../api";
 import { useWorkbenchStore } from "../store";
@@ -13,6 +13,12 @@ export function StudioView() {
   const [voiceEnabled, setVoiceEnabled] = useState(Boolean(personaSettings.voice_enabled));
   const [saved, setSaved] = useState(false);
 
+  useEffect(() => {
+    setPersonality(runtime.personality);
+    setOutfit(runtime.outfit);
+    setVoiceEnabled(Boolean(personaSettings.voice_enabled));
+  }, [runtime.personality, runtime.outfit, personaSettings.voice_enabled]);
+
   const save = async () => {
     await api.updateSettings({
       personality,
@@ -25,7 +31,7 @@ export function StudioView() {
   };
 
   return (
-    <div className="flex-1 overflow-y-auto p-6 space-y-6 max-w-3xl">
+    <div className="flex-1 overflow-y-auto p-4 md:p-6 space-y-6 max-w-3xl select-text">
       <div>
         <h2 className="text-lg font-semibold">Persona, Outfit, Voice &amp; Provider Studio</h2>
         <p className="text-xs text-[var(--text-secondary)]">
@@ -40,10 +46,10 @@ export function StudioView() {
             <select
               value={personality}
               onChange={(e) => setPersonality(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg bg-[var(--bg-base)] border border-[var(--border-subtle)] outline-none capitalize"
+              className="w-full px-3 py-2 rounded-lg bg-[var(--select-bg)] text-[var(--select-text)] border border-[var(--border-subtle)] outline-none capitalize"
             >
               {PERSONALITIES.map((p) => (
-                <option key={p} value={p}>
+                <option key={p} value={p} className="bg-[var(--select-bg)] text-[var(--select-text)]">
                   {p}
                 </option>
               ))}
@@ -55,10 +61,10 @@ export function StudioView() {
             <select
               value={outfit}
               onChange={(e) => setOutfit(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg bg-[var(--bg-base)] border border-[var(--border-subtle)] outline-none capitalize"
+              className="w-full px-3 py-2 rounded-lg bg-[var(--select-bg)] text-[var(--select-text)] border border-[var(--border-subtle)] outline-none capitalize"
             >
               {OUTFITS.map((o) => (
-                <option key={o} value={o}>
+                <option key={o} value={o} className="bg-[var(--select-bg)] text-[var(--select-text)]">
                   {o}
                 </option>
               ))}
@@ -77,8 +83,9 @@ export function StudioView() {
         </label>
 
         <button
+          type="button"
           onClick={() => void save()}
-          className="px-4 py-2 rounded-lg bg-[var(--accent)] text-white font-semibold inline-flex items-center gap-1.5"
+          className="px-4 py-2 rounded-lg bg-[var(--accent)] text-white font-semibold inline-flex items-center gap-1.5 hover:opacity-90 transition"
         >
           {saved && <Check className="w-3.5 h-3.5" />}
           {saved ? "Saved!" : "Save Studio Settings"}
@@ -91,19 +98,21 @@ export function StudioView() {
           {models.map((m) => (
             <div
               key={m.id}
-              className="p-2.5 rounded-lg bg-[var(--bg-base)] border border-[var(--border-subtle)] flex items-center justify-between"
+              className="p-2.5 rounded-lg bg-[var(--bg-base)] border border-[var(--border-subtle)] flex items-center justify-between gap-2"
             >
-              <div>
+              <div className="min-w-0">
                 <div className="font-semibold">{m.label}</div>
-                <div className="text-[10px] text-[var(--text-muted)]">
+                <div className="text-[10px] text-[var(--text-muted)] truncate">
                   {m.model_options && m.model_options.length > 0
                     ? m.model_options.map((o) => o.label).join(", ")
                     : m.models.join(", ") || "Custom"}
                 </div>
               </div>
               <span
-                className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
-                  m.configured ? "bg-[var(--ok)]/20 text-[var(--ok)]" : "bg-white/5 text-[var(--text-muted)]"
+                className={`px-2 py-0.5 rounded-full text-[10px] font-medium shrink-0 ${
+                  m.configured
+                    ? "bg-[var(--ok)]/20 text-[var(--ok)]"
+                    : "bg-[var(--bg-subtle)] text-[var(--text-muted)]"
                 }`}
               >
                 {m.configured ? "Ready" : "No Key"}
@@ -114,7 +123,16 @@ export function StudioView() {
       </div>
 
       <div className="p-4 rounded-xl glass-card space-y-1.5 text-xs text-[var(--text-secondary)]">
-        <h3 className="font-semibold text-sm text-[var(--text-primary)]">Global Shortcuts</h3>
+        <h3 className="font-semibold text-sm text-[var(--text-primary)]">Shortcuts</h3>
+        <div>
+          <code>Ctrl+K</code> / <code>Cmd+K</code> — Focus thread search
+        </div>
+        <div>
+          <code>Ctrl+N</code> / <code>Cmd+N</code> — Create a new chat thread
+        </div>
+        <div>
+          <code>Esc</code> — Close drawers / overlays
+        </div>
         <div>
           <code>Ctrl+Alt+C</code> — Open / Focus Kiri Workbench
         </div>

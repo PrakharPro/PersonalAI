@@ -28,6 +28,7 @@ class SubagentRun:
     tool_calls: int = 0
     provider: str = ""
     model: str = ""
+    thread_id: str = "default"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -43,6 +44,7 @@ class SubagentRun:
             "tool_calls": self.tool_calls,
             "provider": self.provider,
             "model": self.model,
+            "thread_id": self.thread_id,
         }
 
 
@@ -74,6 +76,7 @@ class SubagentManager:
         ctx: ToolContext,
         workspace_path: str = "",
         mode: str = "tutor",
+        thread_id: str | None = None,
     ) -> SubagentRun:
         if self.active_count() >= self._max_concurrent:
             raise RuntimeError(f"Maximum concurrent subagents ({self._max_concurrent}) already running.")
@@ -85,12 +88,14 @@ class SubagentManager:
         clean_task = str(task or "").strip()
         if not clean_task:
             raise ValueError("Subagent task must not be empty.")
+        eff_tid = str(thread_id or getattr(ctx, "thread_id", "default") or "default").strip() or "default"
 
         run = SubagentRun(
             id=sub_id,
             role=clean_role,
             task=clean_task,
             workspace_path=str(workspace_path or getattr(ctx, "active_workspace_path", "") or "").strip(),
+            thread_id=eff_tid,
         )
         self._runs[sub_id] = run
         self._prune_old()
@@ -135,6 +140,7 @@ class SubagentManager:
                 automation_engine=getattr(ctx, "automation_engine", None),
                 skill_manager=getattr(ctx, "skill_manager", None),
                 active_workspace_path=run.workspace_path,
+                thread_id=eff_tid,
             )
             prompt = (
                 f"[SUBAGENT ROLE: {clean_role}]\n"
@@ -148,6 +154,7 @@ class SubagentManager:
                 actions_allowed=False,
                 lookup_allowed=False,
                 screen_peek_allowed=False,
+                thread_id=eff_tid,
             )
             try:
                 resp = await ctx.brain.respond_with_tools(

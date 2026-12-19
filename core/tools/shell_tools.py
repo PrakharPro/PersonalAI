@@ -6,6 +6,7 @@ import logging
 import os
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from collections import deque
@@ -53,10 +54,34 @@ class _BgProcessEntry:
     cwd: str
     proc: asyncio.subprocess.Process
     started_at: float
+    thread_id: str = "default"
     lines: deque[str] = field(default_factory=lambda: deque(maxlen=600))
+    stdout_lines: deque[str] = field(default_factory=lambda: deque(maxlen=600))
+    stderr_lines: deque[str] = field(default_factory=lambda: deque(maxlen=600))
     reader_tasks: list[asyncio.Task[Any]] = field(default_factory=list)
     exit_code: int | None = None
     finished_at: float | None = None
+    _finished_emitted: bool = False
+    _kill_requested: bool = False
+    _last_output_emit_mono: float = 0.0
+    _emit_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def stdout_tail(self, max_chars: int = 2000) -> str:
+        joined = "\n".join(self.stdout_lines)
+        return joined[-max_chars:] if max_chars > 0 and len(joined) > max_chars else joined
+
+    def stderr_tail(self, max_chars: int = 2000) -> str:
+        joined = "\n".join(self.stderr_lines)
+        return joined[-max_chars:] if max_chars > 0 and len(joined) > max_chars else joined
+
+    def status_str(self) -> str:
+        if self._kill_requested:
+            return "killed"
+        if self.proc.returncode is None:
+            return "running"
+        if self.exit_code == 0:
+            return "completed"
+        return "failed"
 
 
 class BackgroundProcessManager:
@@ -64,9 +89,47 @@ class BackgroundProcessManager:
 
     def __init__(self) -> None:
         self._entries: dict[str, _BgProcessEntry] = {}
+        self._bus: Any = None
 
-    async def start(self, command: str, *, shell: str = "powershell", cwd: Path | None = None) -> _BgProcessEntry:
+    def set_event_bus(self, bus: Any) -> None:
+        self._bus = bus
+
+    def _publish_event(self, topic: str, payload: dict[str, Any]) -> None:
+        bus = self._bus
+        if bus is None:
+            return
+        try:
+            from core.bus import Event, Priority
+
+            ev = Event(
+                topic=topic,
+                payload=payload,
+                source="shell_tools",
+                priority=Priority.NORMAL,
+            )
+            emit_nowait = getattr(bus, "emit_nowait", None)
+            if callable(emit_nowait):
+                emit_nowait(ev)
+                return
+            publish = getattr(bus, "publish", None)
+            if callable(publish):
+                loop = asyncio.get_running_loop()
+                loop.create_task(publish(ev))
+        except RuntimeError:
+            pass
+        except Exception:
+            logger.debug("Failed publishing shell event %s", topic, exc_info=True)
+
+    async def start(
+        self,
+        command: str,
+        *,
+        shell: str = "powershell",
+        cwd: Path | None = None,
+        thread_id: str = "default",
+    ) -> _BgProcessEntry:
         eff_cwd = cwd or Path.cwd()
+        eff_tid = str(thread_id or "default").strip() or "default"
         argv = _build_shell_argv(command, shell)
         proc = await asyncio.create_subprocess_exec(
             *argv,
@@ -84,10 +147,21 @@ class BackgroundProcessManager:
             cwd=str(eff_cwd),
             proc=proc,
             started_at=time.time(),
+            thread_id=eff_tid,
         )
         self._entries[tid] = entry
 
-        async def _pump(stream: asyncio.StreamReader | None, prefix: str) -> None:
+        self._publish_event(
+            "shell.job.started",
+            {
+                "task_id": tid,
+                "command": command[:320],
+                "pid": proc.pid,
+                "thread_id": eff_tid,
+            },
+        )
+
+        async def _pump(stream: asyncio.StreamReader | None, prefix: str, *, is_stderr: bool) -> None:
             if stream is None:
                 return
             try:
@@ -97,17 +171,73 @@ class BackgroundProcessManager:
                         break
                     text = raw.decode("utf-8", errors="replace").rstrip("\r\n")
                     entry.lines.append(f"{prefix}{text}")
+                    if is_stderr:
+                        entry.stderr_lines.append(text)
+                    else:
+                        entry.stdout_lines.append(text)
+
+                    now_mono = time.monotonic()
+                    should_emit = False
+                    with entry._emit_lock:
+                        if not entry._finished_emitted and (now_mono - entry._last_output_emit_mono) >= 0.4:
+                            entry._last_output_emit_mono = now_mono
+                            should_emit = True
+                    if should_emit:
+                        self._publish_event(
+                            "shell.job.output",
+                            {
+                                "task_id": tid,
+                                "command": entry.command[:320],
+                                "status": "running",
+                                "pid": entry.proc.pid,
+                                "stdout_tail": entry.stdout_tail(2000),
+                                "stderr_tail": entry.stderr_tail(2000),
+                                "thread_id": eff_tid,
+                            },
+                        )
             except Exception:
                 pass
 
+        pump_tasks = [
+            asyncio.create_task(_pump(proc.stdout, "", is_stderr=False)),
+            asyncio.create_task(_pump(proc.stderr, "[stderr] ", is_stderr=True)),
+        ]
+
         async def _waiter() -> None:
             rc = await proc.wait()
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pump_tasks, return_exceptions=True),
+                    timeout=1.0,
+                )
+            except Exception:
+                pass
             entry.exit_code = int(rc)
             entry.finished_at = time.time()
+            emit_payload: dict[str, Any] | None = None
+            with entry._emit_lock:
+                if not entry._finished_emitted:
+                    entry._finished_emitted = True
+                    fin_status = (
+                        "killed"
+                        if entry._kill_requested
+                        else ("completed" if entry.exit_code == 0 else "failed")
+                    )
+                    emit_payload = {
+                        "task_id": tid,
+                        "command": entry.command[:320],
+                        "status": fin_status,
+                        "pid": entry.proc.pid,
+                        "returncode": entry.exit_code,
+                        "stdout_tail": entry.stdout_tail(2000),
+                        "stderr_tail": entry.stderr_tail(2000),
+                        "thread_id": eff_tid,
+                    }
+            if emit_payload is not None:
+                self._publish_event("shell.job.finished", emit_payload)
 
         entry.reader_tasks = [
-            asyncio.create_task(_pump(proc.stdout, "")),
-            asyncio.create_task(_pump(proc.stderr, "[stderr] ")),
+            *pump_tasks,
             asyncio.create_task(_waiter()),
         ]
         return entry
@@ -119,6 +249,9 @@ class BackgroundProcessManager:
         out: list[dict[str, Any]] = []
         for entry in self._entries.values():
             running = entry.proc.returncode is None
+            status = "running" if running else (
+                "killed" if entry._kill_requested else ("completed" if entry.exit_code == 0 else "failed")
+            )
             out.append(
                 {
                     "task_id": entry.task_id,
@@ -126,13 +259,50 @@ class BackgroundProcessManager:
                     "shell": entry.shell,
                     "command": entry.command[:160],
                     "cwd": entry.cwd,
+                    "thread_id": entry.thread_id,
                     "running": running,
+                    "status": status,
                     "exit_code": entry.exit_code if not running else None,
+                    "returncode": entry.exit_code if not running else None,
                     "started_at": entry.started_at,
+                    "finished_at": entry.finished_at,
                     "buffered_lines": len(entry.lines),
+                    "stdout_tail": entry.stdout_tail(2000),
+                    "stderr_tail": entry.stderr_tail(2000),
                 }
             )
         return out
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        return self.list_all()
+
+    def get_logs(self, task_id: str, *, max_bytes: int = 32768) -> dict[str, Any] | None:
+        entry = self.get(task_id)
+        if entry is None:
+            return None
+        cap = max(256, int(max_bytes))
+
+        def _cap_tail_bytes(lines: deque[str]) -> str:
+            text = "\n".join(lines)
+            raw = text.encode("utf-8", errors="replace")
+            if len(raw) <= cap:
+                return text
+            return raw[-cap:].decode("utf-8", errors="ignore")
+
+        running = entry.proc.returncode is None
+        status = "running" if running else (
+            "killed" if entry._kill_requested else ("completed" if entry.exit_code == 0 else "failed")
+        )
+        return {
+            "task_id": entry.task_id,
+            "command": entry.command,
+            "status": status,
+            "pid": entry.proc.pid,
+            "returncode": entry.exit_code if not running else None,
+            "stdout": _cap_tail_bytes(entry.stdout_lines),
+            "stderr": _cap_tail_bytes(entry.stderr_lines),
+            "thread_id": entry.thread_id,
+        }
 
     async def send_input(self, task_id: str, text: str) -> tuple[bool, str]:
         entry = self.get(task_id)
@@ -147,11 +317,23 @@ class BackgroundProcessManager:
         await entry.proc.stdin.drain()
         return True, "input delivered"
 
+    def is_terminal_or_killing(self, task_id: str) -> bool:
+        entry = self.get(task_id)
+        if entry is None:
+            return False
+        with entry._emit_lock:
+            return bool(entry._kill_requested or entry._finished_emitted or entry.proc.returncode is not None)
+
     async def kill(self, task_id: str) -> tuple[bool, str]:
         entry = self.get(task_id)
         if entry is None:
             return False, f"Unknown background task_id: {task_id!r}"
-        if entry.proc.returncode is None:
+        with entry._emit_lock:
+            if entry._kill_requested or entry._finished_emitted or entry.proc.returncode is not None:
+                return False, f"Task {task_id} already finished or being killed."
+            entry._kill_requested = True
+        was_running = entry.proc.returncode is None
+        if was_running:
             try:
                 entry.proc.kill()
                 await asyncio.wait_for(entry.proc.wait(), timeout=5.0)
@@ -159,6 +341,22 @@ class BackgroundProcessManager:
                 pass
         entry.exit_code = entry.proc.returncode
         entry.finished_at = time.time()
+        emit_payload: dict[str, Any] | None = None
+        with entry._emit_lock:
+            if not entry._finished_emitted:
+                entry._finished_emitted = True
+                emit_payload = {
+                    "task_id": entry.task_id,
+                    "command": entry.command[:320],
+                    "status": "killed",
+                    "pid": entry.proc.pid,
+                    "returncode": entry.exit_code,
+                    "stdout_tail": entry.stdout_tail(2000),
+                    "stderr_tail": entry.stderr_tail(2000),
+                    "thread_id": entry.thread_id,
+                }
+        if emit_payload is not None:
+            self._publish_event("shell.job.finished", emit_payload)
         return True, f"killed task {task_id}"
 
     async def shutdown_all(self) -> None:
@@ -341,13 +539,14 @@ async def _handle_shell_exec_elevated(args: dict[str, Any], _ctx: ToolContext) -
             pass
 
 
-async def _handle_shell_bg_start(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
+async def _handle_shell_bg_start(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     command = str(args.get("command") or "").strip()
     if not command:
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "command must not be empty."}), summary="empty command")
     shell = str(args.get("shell") or "powershell").strip().lower()
     cwd = _resolve_cwd(args.get("cwd"))
-    entry = await _BG_MANAGER.start(command, shell=shell, cwd=cwd)
+    thread_id = str(getattr(ctx, "thread_id", "default") or "default").strip() or "default"
+    entry = await _BG_MANAGER.start(command, shell=shell, cwd=cwd, thread_id=thread_id)
     return ToolResult(
         ok=True,
         output=json.dumps(

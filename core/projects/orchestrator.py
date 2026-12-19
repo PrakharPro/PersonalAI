@@ -145,6 +145,7 @@ class ProjectOrchestrator:
         self._create_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._starting: set[int] = set()
         self._run_projects: dict[int, int] = {}
+        self._run_threads: dict[int, str] = {}
         self._live_steps: dict[int, deque[str]] = {}
         self._live_tool_errors: dict[int, list[str]] = {}
         self._bg_db_tasks: set[asyncio.Task[Any]] = set()
@@ -767,6 +768,7 @@ class ProjectOrchestrator:
         extra_dirs: Sequence[Path | str] = (),
         parent_run_id: int | None = None,
         conversation_id: str | None = None,
+        thread_id: str = "default",
     ) -> dict[str, Any]:
         if not self.config.enabled:
             return {"ok": False, "error_code": "PROJECTS_DISABLED", "error": "Project execution is disabled."}
@@ -933,9 +935,15 @@ class ProjectOrchestrator:
                 )
                 run_id = int(run_row["id"])
                 slug = str(proj["slug"])
+                eff_tid = str(thread_id or "default").strip() or "default"
 
                 # Register task synchronously before returning (I9)
                 self._run_projects[run_id] = pid
+                self._run_threads[run_id] = eff_tid
+                if len(self._run_threads) > 500:
+                    oldest_rid = next(iter(self._run_threads))
+                    if oldest_rid != run_id:
+                        self._run_threads.pop(oldest_rid, None)
                 self._live_steps[run_id] = deque(maxlen=_MAX_STEPS_MEMORY)
                 task_obj = asyncio.create_task(
                     self._run_body(
@@ -949,6 +957,7 @@ class ProjectOrchestrator:
                         extra_dirs=tuple(dedup_extra),
                         conversation_id=conversation_id,
                         preflight=pf,
+                        thread_id=eff_tid,
                     ),
                     name=f"desktop_friend:project_run:{run_id}",
                 )
@@ -964,6 +973,7 @@ class ProjectOrchestrator:
             "slug": slug,
             "mode": eff_mode,
             "status": "queued",
+            "thread_id": self._run_threads.get(run_id, "default"),
         }
         if parent_run_id is not None:
             out["parent_run_id"] = int(parent_run_id)
@@ -975,6 +985,7 @@ class ProjectOrchestrator:
         run_id: int,
         task: str,
         mode: str | None = None,
+        thread_id: str | None = None,
     ) -> dict[str, Any]:
         if not self.config.enabled:
             return {"ok": False, "error_code": "PROJECTS_DISABLED", "error": "Project execution is disabled."}
@@ -1000,6 +1011,7 @@ class ProjectOrchestrator:
             }
 
         eff_mode = str(mode).strip().lower() if mode is not None and str(mode).strip() else str(parent["mode"])
+        eff_tid = str(thread_id or self._run_threads.get(rid) or "default").strip() or "default"
         return await self.start_run(
             project_id=int(parent["project_id"]),
             task=task,
@@ -1007,6 +1019,7 @@ class ProjectOrchestrator:
             trigger_source="user_chat",
             parent_run_id=rid,
             conversation_id=conv_id,
+            thread_id=eff_tid,
         )
 
     def _create_session(
@@ -1069,7 +1082,14 @@ class ProjectOrchestrator:
             sandbox=bool(sandbox),
         )
 
-    def _make_step_handler(self, run_id: int, *, slug: str) -> Callable[[AgyStepEvent], None]:
+    def _make_step_handler(
+        self,
+        run_id: int,
+        *,
+        slug: str,
+        thread_id: str = "default",
+    ) -> Callable[[AgyStepEvent], None]:
+        eff_tid = str(thread_id or self._run_threads.get(run_id) or "default").strip() or "default"
         ring = self._live_steps.setdefault(run_id, deque(maxlen=_MAX_STEPS_MEMORY))
         tool_errors = self._live_tool_errors.setdefault(run_id, [])
         last_emit_ts = [0.0]
@@ -1104,6 +1124,7 @@ class ProjectOrchestrator:
                         "index": int(step_ev.index),
                         "summary": summary,
                         "slug": slug,
+                        "thread_id": eff_tid,
                     },
                 )
 
@@ -1183,6 +1204,7 @@ class ProjectOrchestrator:
         num_turns: int | None = None,
         changed_files: list[str] | None = None,
         notify: bool = True,
+        thread_id: str | None = None,
     ) -> dict[str, Any] | None:
         async with self._finalize_lock:
             if run_id in self._finalized_runs:
@@ -1246,6 +1268,7 @@ class ProjectOrchestrator:
                 except Exception:
                     logger.debug("Failed logging project run completion activity for #%d", run_id, exc_info=True)
 
+            eff_tid = str(thread_id or self._run_threads.get(run_id) or "default").strip() or "default"
             self._emit_event(
                 "project.run.finished",
                 {
@@ -1253,6 +1276,7 @@ class ProjectOrchestrator:
                     "project_id": int(project_id),
                     "slug": slug,
                     "status": status,
+                    "thread_id": eff_tid,
                 },
             )
 
@@ -1271,6 +1295,7 @@ class ProjectOrchestrator:
                         "text": reply_text,
                         "source": "project",
                         "pose": "copilot",
+                        "thread_id": eff_tid,
                     },
                 )
                 self._notify_breakpoint_bubble(reply_text, pose="copilot")
@@ -1299,6 +1324,7 @@ class ProjectOrchestrator:
             status="cancelled",
             error=f"Cancelled ({reason}).",
             notify=notify,
+            thread_id=self._run_threads.get(run_id, "default"),
         )
 
     async def _run_body(
@@ -1314,7 +1340,9 @@ class ProjectOrchestrator:
         extra_dirs: tuple[Path, ...],
         conversation_id: str | None,
         preflight: AgyPreflight,
+        thread_id: str = "default",
     ) -> dict[str, Any]:
+        eff_tid = str(thread_id or self._run_threads.get(run_id) or "default").strip() or "default"
         t0 = time.monotonic()
         started_at = self._now_utc()
         session: Any = None
@@ -1341,6 +1369,7 @@ class ProjectOrchestrator:
                     "project_id": int(project_id),
                     "slug": slug,
                     "mode": mode,
+                    "thread_id": eff_tid,
                 },
             )
 
@@ -1401,7 +1430,7 @@ class ProjectOrchestrator:
             turn_res = await session.send_turn(
                 wrapped_task,
                 timeout_s=self.config.turn_timeout_s,
-                on_step=self._make_step_handler(run_id, slug=slug),
+                on_step=self._make_step_handler(run_id, slug=slug, thread_id=eff_tid),
             )
             conv_id = getattr(turn_res, "conversation_id", None) or getattr(session, "conversation_id", None) or conv_id
 
@@ -1711,4 +1740,5 @@ class ProjectOrchestrator:
             "error": row.get("error"),
             "changed_files": row.get("changed_files"),
             "soft_denials": row.get("soft_denials") or [],
+            "thread_id": self._run_threads.get(rid, "default"),
         }

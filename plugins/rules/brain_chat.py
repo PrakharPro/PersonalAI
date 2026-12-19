@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import inspect
 import logging
+import os
 import re
 import time
+import uuid
 from collections import deque
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from core.affect import (
@@ -28,12 +32,121 @@ from core.personalities import get_personality_default_pose, get_personality_pro
 from core.self_model import build_affective_self_digest, format_affective_self_digest_lines
 from core.somatic import SomaticTransducer
 from core.state import CompanionState
-from core.tools.approval import DEFAULT_APPROVAL_TTL_S, PendingApproval, classify_approval_reply
+from core.tools.approval import APPROVE_REPLIES, DEFAULT_APPROVAL_TTL_S, DENY_REPLIES, PendingApproval, classify_approval_reply
 from core.tools.approval_cards import build_approval_card
 from core.tools.registry import ToolContext
 from core.vision import DEFAULT_PEEK_DENYLIST, capture_screen_on_demand, check_sensitive_window
 from plugins.rules.late_night import is_late_night_time
 from ui.protocol import VALID_PERSONALITIES, is_valid_personality, sanitize_outfit_id
+
+_UPLOAD_THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_DATA_URL_RE = re.compile(r"^data:([^;,]+);base64,(.+)$", flags=re.IGNORECASE | re.DOTALL)
+_UPLOAD_MAX_BYTES = 20 * 1024 * 1024
+_UPLOAD_EXT_BY_MIME: dict[str, str] = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "text/plain": ".txt",
+    "text/markdown": ".md",
+    "text/csv": ".csv",
+    "application/json": ".json",
+    "application/pdf": ".pdf",
+}
+_DEFAULT_THREAD_TITLES = frozenset({"", "New Chat", "New Thread", "Untitled"})
+
+
+def _safe_upload_thread_id(raw_thread_id: str) -> str:
+    clean = str(raw_thread_id or "").strip()
+    if _UPLOAD_THREAD_ID_RE.match(clean):
+        return clean
+    return "default"
+
+
+def _is_within_dir(path_obj: Path, base_dir: Path) -> bool:
+    try:
+        path_obj.resolve().relative_to(base_dir.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _prepare_web_attachments(
+    raw_attachments: Any,
+    *,
+    thread_id: str,
+    upload_root: Path,
+    jail_paths: bool = False,
+) -> list[dict[str, Any]]:
+    if not isinstance(raw_attachments, list):
+        return []
+    safe_tid = _safe_upload_thread_id(thread_id)
+    thread_dir = (upload_root / safe_tid).resolve()
+    prepared: list[dict[str, Any]] = []
+    for item in raw_attachments:
+        if not isinstance(item, Mapping):
+            continue
+        att = dict(item)
+        data_url = att.pop("data_url", None)
+        mime_val = str(att.get("mime") or "").split(";", 1)[0].strip().lower()
+        name_val = Path(str(att.get("name") or "")).name
+        if name_val.lower().endswith(".svg") or mime_val == "image/svg+xml":
+            continue
+
+        if isinstance(data_url, str) and data_url.strip():
+            m = _DATA_URL_RE.match(data_url.strip())
+            if m is None:
+                continue
+            parsed_mime = m.group(1).strip().lower()
+            if parsed_mime == "image/svg+xml" or parsed_mime not in _UPLOAD_EXT_BY_MIME:
+                continue
+            b64_body = m.group(2).strip()
+            if len(b64_body) > ((_UPLOAD_MAX_BYTES * 4) // 3) + 64:
+                continue
+            try:
+                raw_bytes = base64.b64decode(b64_body, validate=True)
+            except Exception:
+                continue
+            if not raw_bytes or len(raw_bytes) > _UPLOAD_MAX_BYTES:
+                continue
+            ext = _UPLOAD_EXT_BY_MIME[parsed_mime]
+            thread_dir.mkdir(parents=True, exist_ok=True)
+            fname = f"{uuid.uuid4().hex[:16]}{ext}"
+            dest = (thread_dir / fname).resolve()
+            if not _is_within_dir(dest, thread_dir):
+                continue
+            dest.write_bytes(raw_bytes)
+            att["id"] = str(att.get("id") or uuid.uuid4().hex[:12])
+            att["kind"] = "image" if parsed_mime.startswith("image/") else "file"
+            att["name"] = name_val or fname
+            att["mime"] = parsed_mime
+            att["size"] = len(raw_bytes)
+            att["path"] = str(dest)
+            att["url"] = f"/api/uploads/{safe_tid}/{fname}"
+            att["source"] = "web_upload"
+            prepared.append(att)
+            continue
+
+        raw_path = att.get("path")
+        if isinstance(raw_path, str) and raw_path.strip():
+            p_raw = Path(raw_path.strip())
+            try:
+                is_sym = os.path.islink(p_raw)
+                p_res = p_raw.resolve()
+                inside_jail = _is_within_dir(p_res, thread_dir)
+                if not is_sym and inside_jail and p_res.is_file():
+                    att["path"] = str(p_res)
+                    att["url"] = att.get("url") or f"/api/uploads/{safe_tid}/{p_res.name}"
+                    att["source"] = "web_upload"
+                elif jail_paths:
+                    att.pop("path", None)
+            except Exception:
+                if jail_paths:
+                    att.pop("path", None)
+        prepared.append(att)
+    return prepared
+
 
 logger = logging.getLogger(__name__)
 
@@ -924,8 +1037,10 @@ class BrainChatRule:
         self._state_persist_debounce_s = max(0.0, float(state_persist_debounce_s))
         self._sv_debounce_s = max(0.0, float(state_vector_flush_debounce_s))
         self._ctx: PluginContext | None = None
-        self._generation: int = 0
-        self._active_task: asyncio.Task[None] | None = None
+        self._generations: dict[str, int] = {}
+        self._active_tasks: dict[str, asyncio.Task[None]] = {}
+        self._cancel_events: dict[str, asyncio.Event] = {}
+        self._active_stream_ids: dict[str, str] = {}
         self._allow_assistant_peek: bool = True
         self._peek_denylist: tuple[str, ...] = DEFAULT_PEEK_DENYLIST
         self._contract_resume_max_hours: float = 6.0
@@ -944,7 +1059,7 @@ class BrainChatRule:
         self._last_meaningful_mono: float | None = None
         self._last_meaningful_wall: float | None = None
         self._meaningful_hour_window: deque[tuple[float, float]] = deque()
-        self._recent_approval_resolution: tuple[str, str, float] | None = None
+        self._recent_approval_resolutions: dict[str, tuple[str, str, float]] = {}
         self._somatic_transducer: SomaticTransducer = SomaticTransducer()
         self._last_user_msg_wall: float | None = None
         self._last_kiri_msg_wall: float | None = None
@@ -953,12 +1068,44 @@ class BrainChatRule:
         self._neg_valence_since_wall: float | None = None
         self._last_turn_hesitation_ms: int = 0
 
+    @property
+    def _generation(self) -> int:
+        return int(self._generations.get("default", 0))
+
+    @_generation.setter
+    def _generation(self, value: int) -> None:
+        self._generations["default"] = int(value)
+
+    @property
+    def _active_task(self) -> asyncio.Task[None] | None:
+        return self._active_tasks.get("default")
+
+    @_active_task.setter
+    def _active_task(self, value: asyncio.Task[None] | None) -> None:
+        if value is None:
+            self._active_tasks.pop("default", None)
+        else:
+            self._active_tasks["default"] = value
+
+    @property
+    def _recent_approval_resolution(self) -> tuple[str, str, float] | None:
+        return self._recent_approval_resolutions.get("default")
+
+    @_recent_approval_resolution.setter
+    def _recent_approval_resolution(self, value: tuple[str, str, float] | None) -> None:
+        if value is None:
+            self._recent_approval_resolutions.pop("default", None)
+        else:
+            self._recent_approval_resolutions["default"] = value
+
     async def start(self, ctx: PluginContext) -> None:
         self._ctx = ctx
-        self._generation = 0
-        self._active_task = None
+        self._generations.clear()
+        self._active_tasks.clear()
+        self._cancel_events.clear()
+        self._active_stream_ids.clear()
         self._core_memories_cache = None
-        self._recent_approval_resolution = None
+        self._recent_approval_resolutions.clear()
         self._cancel_persist_timer()
         self._cancel_sv_persist_timer()
         self._persist_dirty = False
@@ -1097,12 +1244,24 @@ class BrainChatRule:
         if self._persist_tasks:
             await asyncio.gather(*list(self._persist_tasks), return_exceptions=True)
             self._persist_tasks.clear()
-        self._generation += 1
-        task = self._active_task
-        self._active_task = None
-        if task is not None and not task.done():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        for tid in list(self._generations.keys()):
+            self._generations[tid] = self._generations.get(tid, 0) + 1
+        for tid, ce in list(self._cancel_events.items()):
+            ce.set()
+        self._cancel_events.clear()
+        self._active_stream_ids.clear()
+        tasks = list(self._active_tasks.values())
+        self._active_tasks.clear()
+        st = self._state()
+        if st is not None and hasattr(st, "active_chat_threads") and isinstance(st.active_chat_threads, dict):
+            st.active_chat_threads.clear()
+        pending_cancel = []
+        for task in tasks:
+            if task is not None and not task.done():
+                task.cancel()
+                pending_cancel.append(task)
+        if pending_cancel:
+            await asyncio.gather(*pending_cancel, return_exceptions=True)
         self._ctx = None
 
     def invalidate_core_memories_cache(self) -> None:
@@ -1424,13 +1583,37 @@ class BrainChatRule:
         except Exception:
             logger.debug("Failed logging activity %s", action_type, exc_info=True)
 
-    def _emit_chat_status(self, status: str, detail: str = "") -> None:
+    def _get_uploads_root(self) -> Path:
+        if self._ctx is not None:
+            for cfg in (self._ctx.config, self._ctx.global_config):
+                if isinstance(cfg, Mapping):
+                    raw_custom = cfg.get("uploads_dir")
+                    if isinstance(raw_custom, (str, Path)) and str(raw_custom).strip():
+                        return Path(raw_custom).resolve(strict=False)
+            mem = self._ctx.memory
+            if mem is not None:
+                db_path = getattr(mem, "db_path", None)
+                if db_path is not None and str(db_path) != ":memory:":
+                    return (Path(db_path).resolve(strict=False).parent / "uploads").resolve(strict=False)
+        return (Path(__file__).resolve().parent.parent.parent / "data" / "uploads").resolve(strict=False)
+
+    def _consume_active_stream_id(self, thread_id: str, expected_stream_id: str | None = None) -> str | None:
+        cur = self._active_stream_ids.get(thread_id)
+        if cur is None:
+            return None
+        if expected_stream_id is not None and cur != expected_stream_id:
+            return None
+        self._active_stream_ids.pop(thread_id, None)
+        return cur
+
+    def _emit_chat_status(self, status: str, detail: str = "", *, thread_id: str = "default") -> None:
         if self._ctx is None:
             return
+        eff_tid = str(thread_id or "default").strip() or "default"
         self._ctx.bus.emit_nowait(
             Event(
                 topic="chat.status",
-                payload={"status": str(status), "detail": str(detail)},
+                payload={"status": str(status), "detail": str(detail), "thread_id": eff_tid},
                 source="brain_chat",
                 priority=Priority.HIGH,
             )
@@ -1442,6 +1625,8 @@ class BrainChatRule:
             global_config=ctx.global_config,
             memory=ctx.memory,
         )
+        eff_tid = str(getattr(pending, "thread_id", "default") or "default").strip() or "default"
+        card["thread_id"] = eff_tid
         ctx.bus.emit_nowait(
             Event(
                 topic="approval.requested",
@@ -1451,14 +1636,30 @@ class BrainChatRule:
             )
         )
 
-    def _emit_approval_resolved(self, approval_id: str, outcome: str) -> None:
+    def _emit_approval_resolved(
+        self,
+        approval_id: str,
+        outcome: str,
+        *,
+        thread_id: str = "default",
+        reason: str = "",
+    ) -> None:
         clean_id = str(approval_id or "").strip()
         if self._ctx is None or not clean_id:
             return
+        eff_tid = str(thread_id or "default").strip() or "default"
+        payload: dict[str, Any] = {
+            "approval_id": clean_id,
+            "outcome": str(outcome),
+        }
+        if eff_tid != "default":
+            payload["thread_id"] = eff_tid
+        if reason:
+            payload["reason"] = str(reason)
         self._ctx.bus.emit_nowait(
             Event(
                 topic="approval.resolved",
-                payload={"approval_id": clean_id, "outcome": str(outcome)},
+                payload=payload,
                 source="brain_chat",
                 priority=Priority.HIGH,
             )
@@ -1480,10 +1681,11 @@ class BrainChatRule:
 
         now_mono = self._clock()
         approval_id = str(getattr(pending, "tool_call_id", "") or "").strip()
+        p_tid = str(getattr(pending, "thread_id", "default") or "default").strip() or "default"
         if pending.is_expired(now_mono):
-            state.clear_pending_approval()
-            self._recent_approval_resolution = (approval_id, "expired", now_mono)
-            self._emit_approval_resolved(approval_id, "expired")
+            state.clear_pending_approval(thread_id=p_tid)
+            self._recent_approval_resolutions[p_tid] = (approval_id, "expired", now_mono)
+            self._emit_approval_resolved(approval_id, "expired", thread_id=p_tid)
             await self._log_activity(
                 self._ctx.memory,
                 "tool_denied",
@@ -1495,36 +1697,42 @@ class BrainChatRule:
                     text=f"Approval for `{pending.tool_name}` expired—ask again if you still want me to run it.",
                     pose="grounded" if snark_locked_now else "chill",
                     surface=surface,
+                    thread_id=p_tid,
                 )
                 return True
             return False
 
         if decision == "approve":
-            state.clear_pending_approval()
-            self._recent_approval_resolution = (approval_id, "approved", now_mono)
-            self._emit_approval_resolved(approval_id, "approved")
+            state.clear_pending_approval(thread_id=p_tid)
+            self._recent_approval_resolutions[p_tid] = (approval_id, "approved", now_mono)
+            self._emit_approval_resolved(approval_id, "approved", thread_id=p_tid)
             if self._ctx.brain is not None and self._ctx.tools is not None:
-                self._generation += 1
-                gen = self._generation
-                prev_task = self._active_task
+                gen = self._generations.get(p_tid, 0) + 1
+                self._generations[p_tid] = gen
+                prev_task = self._active_tasks.get(p_tid)
                 if prev_task is not None and not prev_task.done():
                     prev_task.cancel()
+                cancel_ev = asyncio.Event()
+                self._cancel_events[p_tid] = cancel_ev
                 task = asyncio.create_task(
                     self._run_approved_tool_turn(
                         gen=gen,
                         pending=pending,
                         surface=surface,
+                        cancel_event=cancel_ev,
                     ),
-                    name=f"brain_chat:approve:{gen}",
+                    name=f"brain_chat:approve:{p_tid}:{gen}",
                 )
-                self._active_task = task
+                self._active_tasks[p_tid] = task
+                if hasattr(state, "active_chat_threads") and isinstance(state.active_chat_threads, dict):
+                    state.active_chat_threads[p_tid] = task
                 return True
             return False
 
         if decision == "deny":
-            state.clear_pending_approval()
-            self._recent_approval_resolution = (approval_id, "denied", now_mono)
-            self._emit_approval_resolved(approval_id, "denied")
+            state.clear_pending_approval(thread_id=p_tid)
+            self._recent_approval_resolutions[p_tid] = (approval_id, "denied", now_mono)
+            self._emit_approval_resolved(approval_id, "denied", thread_id=p_tid)
             await self._log_activity(
                 self._ctx.memory,
                 "tool_denied",
@@ -1535,12 +1743,13 @@ class BrainChatRule:
                 text=f"Cancelled `{pending.tool_name}`.",
                 pose="grounded" if snark_locked_now else "chill",
                 surface=surface,
+                thread_id=p_tid,
             )
             return True
 
-        state.clear_pending_approval()
-        self._recent_approval_resolution = (approval_id, "superseded", now_mono)
-        self._emit_approval_resolved(approval_id, "superseded")
+        state.clear_pending_approval(thread_id=p_tid)
+        self._recent_approval_resolutions[p_tid] = (approval_id, "superseded", now_mono)
+        self._emit_approval_resolved(approval_id, "superseded", thread_id=p_tid)
         await self._log_activity(
             self._ctx.memory,
             "tool_denied",
@@ -1560,11 +1769,23 @@ class BrainChatRule:
         provider: str = "",
         model: str = "",
         used_vision: bool = False,
+        thread_id: str = "default",
+        stream_id: str | None = None,
+        attachments: Sequence[Mapping[str, Any]] | None = None,
+        tool_traces: Sequence[Mapping[str, Any]] | None = None,
+        persisted_in_thread: bool = False,
+        msg_id: int | None = None,
+        ts: float | None = None,
     ) -> None:
         if self._ctx is None:
             return
         state = self._state()
-        eff_surface = "chat_window" if str(surface).strip().lower() == "chat_window" else "bubble"
+        eff_surface = (
+            "chat_window"
+            if str(surface).strip().lower() in ("chat_window", "web_workbench")
+            else "bubble"
+        )
+        eff_tid = str(thread_id or "default").strip() or "default"
         clean = str(text).strip()
         if not clean:
             return
@@ -1578,18 +1799,31 @@ class BrainChatRule:
                         priority=Priority.HIGH,
                     )
                 )
+            reply_payload: dict[str, Any] = {
+                "text": clean,
+                "pose": pose,
+                "mood": mood or pose,
+                "source": "chat_window",
+                "provider": str(provider or ""),
+                "model": str(model or ""),
+                "used_vision": bool(used_vision),
+                "thread_id": eff_tid,
+                "persisted_in_thread": bool(persisted_in_thread),
+            }
+            if stream_id:
+                reply_payload["stream_id"] = str(stream_id)
+            if attachments:
+                reply_payload["attachments"] = [dict(a) for a in attachments]
+            if tool_traces:
+                reply_payload["tool_traces"] = [dict(t) for t in tool_traces]
+            if msg_id is not None:
+                reply_payload["msg_id"] = int(msg_id)
+            if ts is not None:
+                reply_payload["ts"] = float(ts)
             self._ctx.bus.emit_nowait(
                 Event(
                     topic="chat.assistant.reply",
-                    payload={
-                        "text": clean,
-                        "pose": pose,
-                        "mood": mood or pose,
-                        "source": "chat_window",
-                        "provider": str(provider or ""),
-                        "model": str(model or ""),
-                        "used_vision": bool(used_vision),
-                    },
+                    payload=reply_payload,
                     source="brain_chat",
                     priority=Priority.HIGH,
                 )
@@ -1625,14 +1859,25 @@ class BrainChatRule:
             return
 
         if event.topic == "system.stopping":
-            self._recent_approval_resolution = None
+            self._recent_approval_resolutions.clear()
             state = self._state()
             if state is not None:
+                by_t = getattr(state, "pending_approvals_by_thread", None)
+                cleared_seen: set[str] = set()
+                if isinstance(by_t, dict):
+                    for p_tid in list(by_t.keys()):
+                        pending = state.clear_pending_approval(thread_id=p_tid)
+                        if pending is not None:
+                            old_id = str(getattr(pending, "tool_call_id", "") or "").strip()
+                            if old_id and old_id not in cleared_seen:
+                                cleared_seen.add(old_id)
+                                self._emit_approval_resolved(old_id, "superseded", thread_id=p_tid)
                 pending = state.clear_pending_approval()
                 if pending is not None:
                     old_id = str(getattr(pending, "tool_call_id", "") or "").strip()
-                    if old_id:
-                        self._emit_approval_resolved(old_id, "superseded")
+                    p_tid = str(getattr(pending, "thread_id", "default") or "default").strip() or "default"
+                    if old_id and old_id not in cleared_seen:
+                        self._emit_approval_resolved(old_id, "superseded", thread_id=p_tid)
             self._cancel_persist_timer()
             self._cancel_sv_persist_timer()
             await self.flush_runtime_state()
@@ -1682,42 +1927,84 @@ class BrainChatRule:
             return
 
         if event.topic == "chat.clear":
-            self._generation += 1
-            self._recent_approval_resolution = None
-            prev_task = self._active_task
-            self._active_task = None
+            tid = str((event.payload or {}).get("thread_id") or "default").strip() or "default"
+            self._generations[tid] = self._generations.get(tid, 0) + 1
+            self._recent_approval_resolutions.pop(tid, None)
+            self._active_stream_ids.pop(tid, None)
+            ce = self._cancel_events.pop(tid, None)
+            if ce is not None:
+                ce.set()
+            prev_task = self._active_tasks.pop(tid, None)
             if prev_task is not None and not prev_task.done():
                 prev_task.cancel()
             state = self._state()
             if state is not None:
-                pending = state.clear_pending_approval()
+                if hasattr(state, "active_chat_threads") and isinstance(state.active_chat_threads, dict):
+                    state.active_chat_threads.pop(tid, None)
+                pending = state.clear_pending_approval(thread_id=tid)
                 if pending is not None:
                     old_id = str(getattr(pending, "tool_call_id", "") or "").strip()
                     if old_id:
-                        self._emit_approval_resolved(old_id, "superseded")
+                        self._emit_approval_resolved(old_id, "superseded", thread_id=tid)
             if self._ctx.brain is not None and hasattr(self._ctx.brain, "clear_history"):
-                self._ctx.brain.clear_history()
-            if self._ctx.memory is not None and hasattr(self._ctx.memory, "clear_chat_turns"):
                 try:
-                    await asyncio.to_thread(self._ctx.memory.clear_chat_turns)
-                except Exception:
-                    logger.debug("Failed clearing persisted chat turns", exc_info=True)
-            self._emit_chat_status("idle", "")
+                    sig = inspect.signature(self._ctx.brain.clear_history).parameters
+                except (TypeError, ValueError):
+                    sig = {}
+                if "thread_id" in sig:
+                    self._ctx.brain.clear_history(tid)
+                elif tid == "default":
+                    self._ctx.brain.clear_history()
+            if self._ctx.memory is not None:
+                if hasattr(self._ctx.memory, "clear_thread_messages"):
+                    try:
+                        await asyncio.to_thread(self._ctx.memory.clear_thread_messages, tid)
+                    except Exception:
+                        logger.debug("Failed clearing thread messages for %s", tid, exc_info=True)
+                if tid == "default" and hasattr(self._ctx.memory, "clear_chat_turns"):
+                    try:
+                        await asyncio.to_thread(self._ctx.memory.clear_chat_turns)
+                    except Exception:
+                        logger.debug("Failed clearing persisted chat turns", exc_info=True)
+            self._emit_chat_status("idle", "", thread_id=tid)
             return
 
         if event.topic == "chat.cancel":
-            self._generation += 1
-            prev_task = self._active_task
-            self._active_task = None
+            tid = str((event.payload or {}).get("thread_id") or "default").strip() or "default"
+            ce = self._cancel_events.pop(tid, None)
+            if ce is not None:
+                ce.set()
+            self._generations[tid] = self._generations.get(tid, 0) + 1
+            prev_task = self._active_tasks.pop(tid, None)
             if prev_task is not None and not prev_task.done():
                 prev_task.cancel()
+            state = self._state()
+            if state is not None and hasattr(state, "active_chat_threads") and isinstance(state.active_chat_threads, dict):
+                state.active_chat_threads.pop(tid, None)
+            active_sid = self._consume_active_stream_id(tid)
+            if active_sid:
+                self._ctx.bus.emit_nowait(
+                    Event(
+                        topic="chat.stream.end",
+                        payload={
+                            "stream_id": active_sid,
+                            "thread_id": tid,
+                            "surface": "chat_window",
+                            "text": "",
+                            "cancelled": True,
+                        },
+                        source="brain_chat",
+                        priority=Priority.HIGH,
+                    )
+                )
             try:
                 from core.tools.gui_tools import abort_active_gui
 
                 abort_active_gui()
             except Exception:
                 pass
-            self._emit_chat_status("cancelled", "Cancelled")
+            self._emit_chat_status("cancelled", "Cancelled", thread_id=tid)
+            self._emit_chat_status("idle", "", thread_id=tid)
             return
 
         if event.topic == "chat.approval_response":
@@ -1737,13 +2024,34 @@ class BrainChatRule:
             if not approval_id or decision not in ("approve", "deny"):
                 return
             state = self._state()
-            pending = getattr(state, "pending_approval", None) if state is not None else None
-            if pending is None or str(getattr(pending, "tool_call_id", "") or "").strip() != approval_id:
-                self._emit_approval_resolved(approval_id, "stale")
+            pending: PendingApproval | None = None
+            req_tid = str(event.payload.get("thread_id") or "").strip()
+            if state is not None:
+                by_t = getattr(state, "pending_approvals_by_thread", None)
+                if req_tid and isinstance(by_t, dict):
+                    cand = by_t.get(req_tid)
+                    if cand is not None and str(getattr(cand, "tool_call_id", "") or "").strip() == approval_id:
+                        pending = cand
+                if pending is None and isinstance(by_t, dict):
+                    for cand in by_t.values():
+                        if str(getattr(cand, "tool_call_id", "") or "").strip() == approval_id:
+                            pending = cand
+                            break
+                if pending is None:
+                    cand = getattr(state, "pending_approval", None)
+                    if cand is not None and str(getattr(cand, "tool_call_id", "") or "").strip() == approval_id:
+                        pending = cand
+            if pending is None:
+                for res_tid, (res_id, _res_outcome, _res_ts) in list(self._recent_approval_resolutions.items()):
+                    if res_id == approval_id:
+                        t_task = self._active_tasks.get(res_tid)
+                        if t_task is not None and not t_task.done() and ":approve:" in t_task.get_name():
+                            return
+                self._emit_approval_resolved(approval_id, "stale", thread_id=req_tid or "default")
                 return
             surface = (
                 "chat_window"
-                if str(event.payload.get("surface", "chat_window")).strip().lower() == "chat_window"
+                if str(event.payload.get("surface", "chat_window")).strip().lower() in ("chat_window", "web_workbench")
                 else "bubble"
             )
             snark_locked_now = _is_grounded_locked(state)
@@ -1922,10 +2230,19 @@ class BrainChatRule:
         if event.topic not in ("user.quick_reply", "brain.query"):
             return
 
-        surface = "chat_window" if str(event.payload.get("surface", "")).strip().lower() == "chat_window" else "bubble"
+        surface = (
+            "chat_window"
+            if str(event.payload.get("surface", "")).strip().lower() in ("chat_window", "web_workbench")
+            else "bubble"
+        )
         requested_mode = str(event.payload.get("requested_mode", "auto")).strip().lower()
 
         state = self._state()
+        raw_thread_id = str(
+            event.payload.get("thread_id")
+            or (getattr(state, "active_thread_id", "default") if state is not None else "default")
+            or "default"
+        ).strip() or "default"
         if event.topic == "user.quick_reply" and state is not None:
             if state.get_fact("study.quiz_consumed_ts") == event.ts:
                 return
@@ -2021,7 +2338,14 @@ class BrainChatRule:
         snark_locked_now = _is_grounded_locked(state)
 
         if is_trusted_user and event.topic == "user.quick_reply" and state is not None:
-            pending = getattr(state, "pending_approval", None)
+            by_t = getattr(state, "pending_approvals_by_thread", None)
+            pending: PendingApproval | None = by_t.get(raw_thread_id) if isinstance(by_t, dict) else None
+            if pending is None:
+                cand_pa = getattr(state, "pending_approval", None)
+                if cand_pa is not None and (
+                    str(getattr(cand_pa, "thread_id", "default") or "default").strip() or "default"
+                ) == raw_thread_id:
+                    pending = cand_pa
             if pending is not None:
                 decision = classify_approval_reply(text)
                 if await self._resolve_pending_approval(
@@ -2031,19 +2355,117 @@ class BrainChatRule:
                     snark_locked_now=snark_locked_now,
                 ):
                     return
-            elif self._recent_approval_resolution is not None:
-                decision = classify_approval_reply(text)
+            elif raw_thread_id in self._recent_approval_resolutions:
                 norm_tok = " ".join(text.lower().rstrip(".!").split())
-                if decision in ("approve", "deny") or norm_tok in ("y", "n"):
-                    recent_id, _recent_outcome, recent_ts = self._recent_approval_resolution
+                is_bare_keyword = norm_tok in APPROVE_REPLIES or norm_tok in DENY_REPLIES or norm_tok in ("y", "n")
+                if is_bare_keyword:
+                    recent_id, _recent_outcome, _recent_ts = self._recent_approval_resolutions[raw_thread_id]
+                    t_task = self._active_tasks.get(raw_thread_id)
                     approved_task_active = (
-                        self._active_task is not None
-                        and not self._active_task.done()
-                        and self._active_task.get_name().startswith("brain_chat:approve:")
+                        t_task is not None
+                        and not t_task.done()
+                        and ":approve:" in t_task.get_name()
                     )
-                    if approved_task_active or (self._clock() - recent_ts) <= 5.0:
-                        self._emit_approval_resolved(recent_id, "stale")
+                    if approved_task_active:
+                        self._emit_approval_resolved(recent_id, "stale", thread_id=raw_thread_id)
                         return
+
+        upload_root = self._get_uploads_root()
+        raw_attachments_ev = event.payload.get("attachments")
+        prepared_attachments = _prepare_web_attachments(
+            raw_attachments_ev,
+            thread_id=raw_thread_id,
+            upload_root=upload_root,
+            jail_paths=(str(event.source or "").strip().lower() in ("web_server", "avatar_ws")),
+        )
+        if (
+            is_trusted_user
+            and event.topic == "user.quick_reply"
+            and surface == "chat_window"
+            and not bool(event.payload.get("persisted_in_thread", False))
+        ):
+            user_ts = float(self._wall_clock())
+            user_msg_id: int | None = None
+            title_updated: dict[str, Any] | None = None
+            if self._ctx.memory is not None:
+                mem_u = self._ctx.memory
+
+                def _persist_user_and_title() -> tuple[int | None, dict[str, Any] | None]:
+                    saved_id: int | None = None
+                    updated_meta: dict[str, Any] | None = None
+                    if hasattr(mem_u, "append_thread_message"):
+                        saved_row = mem_u.append_thread_message(
+                            raw_thread_id,
+                            role="user",
+                            content=text,
+                            source="chat_window",
+                            used_vision=include_vision_flag,
+                            attachments=prepared_attachments or None,
+                            created_at=user_ts,
+                        )
+                        if isinstance(saved_row, dict) and saved_row.get("id") is not None:
+                            saved_id = int(saved_row["id"])
+                    if raw_thread_id == "default" and hasattr(mem_u, "add_chat_message"):
+                        legacy_row = mem_u.add_chat_message(
+                            role="user",
+                            content=text,
+                            source="chat_window",
+                            used_vision=include_vision_flag,
+                            created_at=user_ts,
+                            mirror_default_thread=False,
+                        )
+                        if saved_id is None and isinstance(legacy_row, dict) and legacy_row.get("id") is not None:
+                            saved_id = int(legacy_row["id"])
+                    if (
+                        raw_thread_id != "default"
+                        and hasattr(mem_u, "get_thread")
+                        and hasattr(mem_u, "update_thread")
+                    ):
+                        t_info = mem_u.get_thread(raw_thread_id)
+                        cur_title = str((t_info or {}).get("title") or "").strip() if isinstance(t_info, dict) else ""
+                        if cur_title in _DEFAULT_THREAD_TITLES:
+                            collapsed = " ".join(text.split())
+                            new_title = collapsed[:48] + ("..." if len(collapsed) > 48 else "")
+                            if new_title:
+                                updated_meta = mem_u.update_thread(raw_thread_id, title=new_title)
+                    return saved_id, updated_meta
+
+                try:
+                    user_msg_id, title_updated = await asyncio.to_thread(_persist_user_and_title)
+                except Exception:
+                    logger.debug("Failed persisting user thread message for %s", raw_thread_id, exc_info=True)
+
+            if isinstance(title_updated, dict):
+                self._ctx.bus.emit_nowait(
+                    Event(
+                        topic="thread.updated",
+                        payload={
+                            "thread_id": raw_thread_id,
+                            "title": str(title_updated.get("title") or "New Chat"),
+                            "pinned": bool(title_updated.get("pinned", False)),
+                            "workspace_path": str(title_updated.get("workspace_path") or ""),
+                            "updated_at": str(title_updated.get("updated_at") or ""),
+                        },
+                        source="brain_chat",
+                        priority=Priority.HIGH,
+                    )
+                )
+            self._ctx.bus.emit_nowait(
+                Event(
+                    topic="chat.user.message",
+                    payload={
+                        "thread_id": raw_thread_id,
+                        "text": text,
+                        "source": "chat_window",
+                        "used_vision": include_vision_flag,
+                        "attachments": prepared_attachments,
+                        "msg_id": user_msg_id,
+                        "ts": user_ts,
+                    },
+                    source="brain_chat",
+                    priority=Priority.HIGH,
+                )
+            )
 
         if is_trusted_user:
             if classified.kind == "jobs_list":
@@ -2846,12 +3268,14 @@ class BrainChatRule:
                 {"mode": mode, "provenance": provenance},
             )
 
-        self._recent_approval_resolution = None
-        self._generation += 1
-        gen = self._generation
-        prev_task = self._active_task
+        self._recent_approval_resolutions.pop(raw_thread_id, None)
+        gen = self._generations.get(raw_thread_id, 0) + 1
+        self._generations[raw_thread_id] = gen
+        prev_task = self._active_tasks.get(raw_thread_id)
         if prev_task is not None and not prev_task.done():
             prev_task.cancel()
+        cancel_ev = asyncio.Event()
+        self._cancel_events[raw_thread_id] = cancel_ev
 
         unanswered_bid_snap = (
             bool(state.get_fact("affect.last_proactive_unanswered", False))
@@ -2864,13 +3288,7 @@ class BrainChatRule:
             else None
         )
 
-        raw_attachments = event.payload.get("attachments")
-        attachments = list(raw_attachments) if isinstance(raw_attachments, list) else []
-        raw_thread_id = str(
-            event.payload.get("thread_id")
-            or (getattr(state, "active_thread_id", "default") if state is not None else "default")
-            or "default"
-        ).strip() or "default"
+        attachments = prepared_attachments
         raw_workspace_path = str(
             event.payload.get("workspace_path")
             or (getattr(state, "active_workspace_path", "") if state is not None else "")
@@ -2910,10 +3328,13 @@ class BrainChatRule:
                 context_refs=context_refs,
                 stream_mode=stream_mode,
                 voice_reply=voice_reply,
+                cancel_event=cancel_ev,
             ),
-            name=f"brain_chat:turn:{gen}",
+            name=f"brain_chat:turn:{raw_thread_id}:{gen}",
         )
-        self._active_task = task
+        self._active_tasks[raw_thread_id] = task
+        if state is not None and hasattr(state, "active_chat_threads") and isinstance(state.active_chat_threads, dict):
+            state.active_chat_threads[raw_thread_id] = task
 
     async def _execute_actions(
         self,
@@ -3269,7 +3690,14 @@ class BrainChatRule:
 
         return ("unsupported lookup type",)
 
-    def _build_tool_context(self, ctx: PluginContext) -> ToolContext:
+    def _build_tool_context(
+        self,
+        ctx: PluginContext,
+        *,
+        thread_id: str = "default",
+        workspace_path: str = "",
+    ) -> ToolContext:
+        eff_tid = str(thread_id or "default").strip() or "default"
         kwargs: dict[str, Any] = {
             "bus": ctx.bus,
             "state": self._state(),
@@ -3296,6 +3724,8 @@ class BrainChatRule:
         accepts_var_kw = any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
         )
+        if accepts_var_kw or "thread_id" in tool_fields or "thread_id" in sig_params:
+            kwargs["thread_id"] = eff_tid
         if accepts_var_kw or "project_orchestrator" in tool_fields or "project_orchestrator" in sig_params:
             kwargs["project_orchestrator"] = getattr(ctx, "project_orchestrator", None)
         if accepts_var_kw or "loaded_plugins" in tool_fields or "loaded_plugins" in sig_params:
@@ -3303,8 +3733,8 @@ class BrainChatRule:
         if accepts_var_kw or "load_errors" in tool_fields or "load_errors" in sig_params:
             kwargs["load_errors"] = tuple(getattr(ctx, "load_errors", ()) or ())
         if accepts_var_kw or "on_tool_event" in tool_fields or "on_tool_event" in sig_params:
-            kwargs["on_tool_event"] = lambda ev: ctx.bus.emit_nowait(
-                Event(topic="chat.tool_trace", payload=dict(ev), source="brain_chat", priority=Priority.HIGH)
+            kwargs["on_tool_event"] = lambda ev, _tid=eff_tid: ctx.bus.emit_nowait(
+                Event(topic="chat.tool_trace", payload={**dict(ev), "thread_id": _tid}, source="brain_chat", priority=Priority.HIGH)
             )
         if accepts_var_kw or "scheduler" in tool_fields or "scheduler" in sig_params:
             kwargs["scheduler"] = getattr(self._state(), "scheduler", None)
@@ -3324,10 +3754,10 @@ class BrainChatRule:
         if accepts_var_kw or "skill_manager" in tool_fields or "skill_manager" in sig_params:
             kwargs["skill_manager"] = getattr(st, "skill_manager", None) if st is not None else None
         if accepts_var_kw or "active_workspace_path" in tool_fields or "active_workspace_path" in sig_params:
-            kwargs["active_workspace_path"] = str(getattr(st, "active_workspace_path", "") or "") if st is not None else ""
+            kwargs["active_workspace_path"] = workspace_path or (str(getattr(st, "active_workspace_path", "") or "") if st is not None else "")
         if accepts_var_kw or "on_artifact" in tool_fields or "on_artifact" in sig_params:
-            kwargs["on_artifact"] = lambda art: ctx.bus.emit_nowait(
-                Event(topic="chat.artifact", payload=dict(art), source="brain_chat", priority=Priority.HIGH)
+            kwargs["on_artifact"] = lambda art, _tid=eff_tid: ctx.bus.emit_nowait(
+                Event(topic="chat.artifact", payload={**dict(art), "thread_id": _tid}, source="brain_chat", priority=Priority.HIGH)
             )
         return ToolContext(**kwargs)
 
@@ -3341,6 +3771,15 @@ class BrainChatRule:
         trusted_user_turn: bool = True,
         screen_peek_allowed: bool = False,
         surface: str = "bubble",
+        thread_id: str = "default",
+        workspace_path: str = "",
+        provider_override: str = "",
+        model_override: str = "",
+        effort_override: str = "",
+        context_refs: Sequence[str] = (),
+        attachments: Sequence[Mapping[str, Any]] = (),
+        stream_mode: bool = False,
+        cancel_event: asyncio.Event | None = None,
     ) -> BrainContext:
         cur_win = state.current_window if state is not None else None
         late_night = bool(state.has_fact("late_night.pose_applied") or state.mood == "sleepy") if state is not None else False
@@ -3388,6 +3827,16 @@ class BrainChatRule:
             ),
             active_outfit=str(getattr(state, "outfit", "casual") or "casual") if state is not None else "casual",
             persona_settings=getattr(state, "persona_settings", None) if state is not None else None,
+            thread_id=str(thread_id or "default").strip() or "default",
+            workspace_path=workspace_path or (str(getattr(state, "active_workspace_path", "") or "") if state is not None else ""),
+            trust_mode=str(getattr(state, "trust_mode", "full_auto") or "full_auto") if state is not None else "full_auto",
+            provider_override=str(provider_override or ""),
+            model_override=str(model_override or ""),
+            effort_override=str(effort_override or ""),
+            stream_mode=bool(stream_mode),
+            context_refs=tuple(str(r) for r in context_refs if str(r).strip()),
+            attachments=tuple(dict(a) for a in attachments if isinstance(a, Mapping)),
+            cancel_event=cancel_event,
         )
 
     async def _finalize_brain_response(
@@ -3408,8 +3857,12 @@ class BrainChatRule:
         eff_surface: str,
         force_tainted: bool = False,
         affect_turn_meta: Mapping[str, Any] | None = None,
+        thread_id: str = "default",
+        stream_id: str | None = None,
+        turn_flags: Mapping[str, Any] | None = None,
     ) -> None:
-        if gen != self._generation or self._ctx is None:
+        eff_tid = str(thread_id or "default").strip() or "default"
+        if gen != self._generations.get(eff_tid, 0) or self._ctx is None:
             return
         state_after = self._state()
         if state_after is not None and state_after.fullscreen_active and eff_surface != "chat_window":
@@ -3423,16 +3876,67 @@ class BrainChatRule:
             pending.needs_vision = needs_vision
             pending.allow_actions = allow_actions
             pending.provenance = provenance
-            old_pending = getattr(state_after, "pending_approval", None)
+            pending.thread_id = eff_tid
+            old_pending = (
+                state_after.get_active_pending_approval(thread_id=eff_tid)
+                if hasattr(state_after, "get_active_pending_approval")
+                else getattr(state_after, "pending_approval", None)
+            )
             if old_pending is not None:
+                old_tid = str(getattr(old_pending, "thread_id", "default") or "default").strip() or "default"
                 old_id = str(getattr(old_pending, "tool_call_id", "") or "").strip()
                 new_id = str(getattr(pending, "tool_call_id", "") or "").strip()
-                if old_id and old_id != new_id:
-                    self._emit_approval_resolved(old_id, "superseded")
-            self._recent_approval_resolution = None
-            state_after.set_pending_approval(pending)
+                if old_tid == eff_tid and old_id and old_id != new_id:
+                    self._emit_approval_resolved(old_id, "superseded", thread_id=eff_tid)
+            self._recent_approval_resolutions.pop(eff_tid, None)
+            state_after.set_pending_approval(pending, thread_id=eff_tid)
             self._emit_approval_requested(pending, ctx)
             locked_now = _is_grounded_locked(state_after)
+            asst_traces = [dict(t) for t in (getattr(resp, "tool_traces", ()) or ()) if isinstance(t, Mapping)]
+            persisted_pending = False
+            pending_msg_id: int | None = None
+            pending_ts: float | None = None
+            if eff_surface == "chat_window" and str(resp.bubble or "").strip() and ctx.memory is not None:
+                pending_ts = float(self._wall_clock())
+                try:
+                    def _persist_pending_reply() -> int | None:
+                        pid: int | None = None
+                        if hasattr(ctx.memory, "append_thread_message"):
+                            saved = ctx.memory.append_thread_message(
+                                eff_tid,
+                                role="assistant",
+                                content=str(resp.bubble),
+                                pose="grounded" if locked_now else str(resp.mood or "chill"),
+                                mood="grounded" if locked_now else str(resp.mood or "chill"),
+                                subvocal=str(getattr(resp, "subvocal", "") or ""),
+                                source="chat_window",
+                                provider=str(resp.provider or ""),
+                                model=str(resp.model or ""),
+                                used_vision=bool(resp.used_vision),
+                                tool_traces=asst_traces or None,
+                                created_at=pending_ts,
+                            )
+                            if isinstance(saved, dict) and saved.get("id") is not None:
+                                pid = int(saved["id"])
+                        if eff_tid == "default" and hasattr(ctx.memory, "add_chat_message"):
+                            ctx.memory.add_chat_message(
+                                role="assistant",
+                                content=str(resp.bubble),
+                                pose="grounded" if locked_now else str(resp.mood or "chill"),
+                                mood="grounded" if locked_now else str(resp.mood or "chill"),
+                                source="chat_window",
+                                provider=str(resp.provider or ""),
+                                model=str(resp.model or ""),
+                                used_vision=bool(resp.used_vision),
+                                created_at=pending_ts,
+                                mirror_default_thread=False,
+                            )
+                        return pid
+
+                    pending_msg_id = await asyncio.to_thread(_persist_pending_reply)
+                    persisted_pending = True
+                except Exception:
+                    logger.debug("Failed persisting approval prompt message for %s", eff_tid, exc_info=True)
             self._emit_reply_intent(
                 text=resp.bubble,
                 pose="grounded" if locked_now else resp.mood,
@@ -3442,6 +3946,12 @@ class BrainChatRule:
                 provider=resp.provider,
                 model=resp.model,
                 used_vision=resp.used_vision,
+                thread_id=eff_tid,
+                stream_id=stream_id,
+                tool_traces=asst_traces or None,
+                persisted_in_thread=persisted_pending,
+                msg_id=pending_msg_id,
+                ts=pending_ts,
             )
             return
 
@@ -3472,7 +3982,13 @@ class BrainChatRule:
                     final_bubble = err_text
                 else:
                     final_bubble = f"{resp.bubble} (Note: {err_text})"
-                brain.replace_last_assistant_reply(final_bubble)
+                try:
+                    if "thread_id" in inspect.signature(brain.replace_last_assistant_reply).parameters:
+                        brain.replace_last_assistant_reply(final_bubble, thread_id=eff_tid)
+                    else:
+                        brain.replace_last_assistant_reply(final_bubble)
+                except (TypeError, ValueError):
+                    brain.replace_last_assistant_reply(final_bubble)
             elif (
                 (is_mgmt_turn or is_activity_turn)
                 and report.attempted == 0
@@ -3481,7 +3997,13 @@ class BrainChatRule:
                 and _claims_unbacked_mutation(resp.bubble)
             ):
                 final_bubble = "No changes were applied—no valid update action was emitted."
-                brain.replace_last_assistant_reply(final_bubble)
+                try:
+                    if "thread_id" in inspect.signature(brain.replace_last_assistant_reply).parameters:
+                        brain.replace_last_assistant_reply(final_bubble, thread_id=eff_tid)
+                    else:
+                        brain.replace_last_assistant_reply(final_bubble)
+                except (TypeError, ValueError):
+                    brain.replace_last_assistant_reply(final_bubble)
 
         if (
             provenance == "user_explicit"
@@ -3496,7 +4018,13 @@ class BrainChatRule:
                 "Nothing was created yet—no project tool ran. "
                 "Say the word and I'll set it up with project_create (you'll get an approval card)."
             )
-            brain.replace_last_assistant_reply(final_bubble)
+            try:
+                if "thread_id" in inspect.signature(brain.replace_last_assistant_reply).parameters:
+                    brain.replace_last_assistant_reply(final_bubble, thread_id=eff_tid)
+                else:
+                    brain.replace_last_assistant_reply(final_bubble)
+            except (TypeError, ValueError):
+                brain.replace_last_assistant_reply(final_bubble)
 
         if (
             resp.memory_candidate is not None
@@ -3739,30 +4267,33 @@ class BrainChatRule:
             post_snap = aff_eng.snapshot(last_hesitation_ms=self._last_turn_hesitation_ms)
 
         # Skip artificial hesitation sleep on streaming Workbench turns; preserve legacy non-stream rhythm
+        was_streamed = bool(turn_flags.get("streamed", False)) if turn_flags is not None else bool(getattr(self, "_last_turn_streamed", False))
+        want_voice_reply = bool(turn_flags.get("voice_reply", False)) if turn_flags is not None else bool(getattr(self, "_turn_voice_reply", False))
+        spoken_via_stream = bool(turn_flags.get("spoken_via_stream", False)) if turn_flags is not None else bool(getattr(self, "_turn_spoken_via_stream", False))
         if (
             eff_surface == "chat_window"
-            and not getattr(self, "_last_turn_streamed", False)
+            and not was_streamed
             and not turn_tainted
             and resp.provider != "local_fallback"
             and float(resp.delay_seconds) >= 1.60
         ):
             pause_s = min(1.5, max(0.25, float(resp.delay_seconds) - 1.0))
-            self._emit_chat_status("thinking", "...")
+            self._emit_chat_status("thinking", "...", thread_id=eff_tid)
             await self._sleep_fn(pause_s)
-            self._emit_chat_status("idle", "")
+            self._emit_chat_status("idle", "", thread_id=eff_tid)
 
         voice_eng = getattr(state_after, "voice_engine", None) if state_after is not None else None
         p_set = getattr(state_after, "persona_settings", None) if state_after is not None else None
         want_speak = bool(
             voice_eng is not None
             and (
-                bool(getattr(self, "_turn_voice_reply", False))
+                want_voice_reply
                 or bool(getattr(voice_eng, "live_mode", False))
                 or (p_set is not None and bool(getattr(p_set, "voice_enabled", False)))
             )
             and str(final_bubble).strip()
             and resp.provider != "local_fallback"
-            and not bool(getattr(self, "_turn_spoken_via_stream", False))
+            and not spoken_via_stream
         )
         if want_speak:
             try:
@@ -3831,6 +4362,62 @@ class BrainChatRule:
             except Exception:
                 logger.debug("Failed persisting chat turns", exc_info=True)
 
+        asst_traces = [
+            dict(t) for t in (getattr(resp, "tool_traces", ()) or ())
+            if isinstance(t, Mapping)
+        ]
+        persisted_asst = False
+        asst_msg_id: int | None = None
+        asst_ts: float | None = None
+        if (
+            eff_surface == "chat_window"
+            and ctx.memory is not None
+            and str(final_bubble).strip()
+        ):
+            asst_ts = float(self._wall_clock())
+
+            def _persist_assistant_thread_msg() -> int | None:
+                aid: int | None = None
+                if hasattr(ctx.memory, "append_thread_message"):
+                    saved_a = ctx.memory.append_thread_message(
+                        eff_tid,
+                        role="assistant",
+                        content=str(final_bubble),
+                        pose=str(reply_pose),
+                        mood=str(reply_mood),
+                        subvocal=str(getattr(resp, "subvocal", "") or ""),
+                        source="chat_window",
+                        provider=str(resp.provider or ""),
+                        model=str(resp.model or ""),
+                        used_vision=bool(resp.used_vision),
+                        tool_traces=asst_traces or None,
+                        created_at=asst_ts,
+                    )
+                    if isinstance(saved_a, dict) and saved_a.get("id") is not None:
+                        aid = int(saved_a["id"])
+                if eff_tid == "default" and hasattr(ctx.memory, "add_chat_message"):
+                    legacy_a = ctx.memory.add_chat_message(
+                        role="assistant",
+                        content=str(final_bubble),
+                        pose=reply_pose,
+                        mood=reply_mood,
+                        source="chat_window",
+                        provider=str(resp.provider or ""),
+                        model=str(resp.model or ""),
+                        used_vision=bool(resp.used_vision),
+                        created_at=asst_ts,
+                        mirror_default_thread=False,
+                    )
+                    if aid is None and isinstance(legacy_a, dict) and legacy_a.get("id") is not None:
+                        aid = int(legacy_a["id"])
+                return aid
+
+            try:
+                asst_msg_id = await asyncio.to_thread(_persist_assistant_thread_msg)
+                persisted_asst = True
+            except Exception:
+                logger.debug("Failed persisting assistant thread message for %s", eff_tid, exc_info=True)
+
         self._emit_reply_intent(
             text=final_bubble,
             pose=reply_pose,
@@ -3840,6 +4427,12 @@ class BrainChatRule:
             provider=resp.provider,
             model=resp.model,
             used_vision=resp.used_vision,
+            thread_id=eff_tid,
+            stream_id=stream_id,
+            tool_traces=asst_traces or None,
+            persisted_in_thread=persisted_asst,
+            msg_id=asst_msg_id,
+            ts=asst_ts,
         )
 
     async def _run_approved_tool_turn(
@@ -3848,13 +4441,22 @@ class BrainChatRule:
         gen: int,
         pending: PendingApproval,
         surface: str,
+        cancel_event: asyncio.Event | None = None,
     ) -> None:
-        eff_surface = "chat_window" if str(surface).strip().lower() == "chat_window" else "bubble"
+        eff_surface = (
+            "chat_window"
+            if str(surface).strip().lower() in ("chat_window", "web_workbench")
+            else "bubble"
+        )
+        tid = str(getattr(pending, "thread_id", "default") or "default").strip() or "default"
+        stream_mode = bool(getattr(pending, "stream_mode", False))
+        stream_id = f"approve_{tid}_{gen}"
+        stream_started = [False]
         try:
             ctx = self._ctx
-            if ctx is None or ctx.brain is None or ctx.tools is None or gen != self._generation:
+            if ctx is None or ctx.brain is None or ctx.tools is None or gen != self._generations.get(tid, 0):
                 return
-            self._emit_chat_status("thinking", f"Running {pending.tool_name}...")
+            self._emit_chat_status("thinking", f"Running {pending.tool_name}...", thread_id=tid)
             state = self._state()
             privacy_active = bool(ctx.brain.privacy_mode) or (
                 bool(getattr(state, "privacy_mode", False)) if state is not None else False
@@ -3867,14 +4469,110 @@ class BrainChatRule:
                 trusted_user_turn=True,
                 screen_peek_allowed=self._is_screen_peek_enabled(state) and not privacy_active,
                 surface=eff_surface,
+                thread_id=tid,
+                workspace_path=str(getattr(pending, "workspace_path", "") or ""),
+                provider_override=str(getattr(pending, "provider_override", "") or ""),
+                model_override=str(getattr(pending, "model_override", "") or ""),
+                effort_override=str(getattr(pending, "effort_override", "") or ""),
+                context_refs=tuple(getattr(pending, "context_refs", ()) or ()),
+                attachments=tuple(getattr(pending, "attachments", ()) or ()),
+                stream_mode=stream_mode,
+                cancel_event=cancel_event,
             )
-            resp = await ctx.brain.resume_after_approval(
-                pending,
-                context=brain_ctx,
-                registry=ctx.tools,
-                tool_ctx=self._build_tool_context(ctx),
-                on_tool_start=lambda tname: self._emit_chat_status("thinking", f"Running {tname}..."),
-            )
+
+            def _on_approve_delta(delta: str) -> None:
+                if not delta or self._ctx is None or gen != self._generations.get(tid, 0):
+                    return
+                if not stream_started[0]:
+                    stream_started[0] = True
+                    self._active_stream_ids[tid] = stream_id
+                    self._ctx.bus.emit_nowait(
+                        Event(
+                            topic="chat.stream.start",
+                            payload={"stream_id": stream_id, "thread_id": tid, "surface": eff_surface},
+                            source="brain_chat",
+                            priority=Priority.HIGH,
+                        )
+                    )
+                self._ctx.bus.emit_nowait(
+                    Event(
+                        topic="chat.stream.delta",
+                        payload={"stream_id": stream_id, "thread_id": tid, "delta": delta, "surface": eff_surface},
+                        source="brain_chat",
+                        priority=Priority.HIGH,
+                    )
+                )
+
+            def _on_approve_meta(meta: dict[str, Any]) -> None:
+                if not meta or self._ctx is None or gen != self._generations.get(tid, 0):
+                    return
+                mood_val = str(meta.get("mood") or "").strip()
+                if mood_val:
+                    self._ctx.bus.emit_nowait(
+                        Event(
+                            topic="avatar.pose.set",
+                            payload={"pose": mood_val, "reason": "stream_mood"},
+                            source="brain_chat",
+                        )
+                    )
+
+            resume_kw: dict[str, Any] = {
+                "context": brain_ctx,
+                "registry": ctx.tools,
+                "tool_ctx": self._build_tool_context(
+                    ctx,
+                    thread_id=tid,
+                    workspace_path=str(getattr(pending, "workspace_path", "") or ""),
+                ),
+                "on_tool_start": lambda tname: self._emit_chat_status("thinking", f"Running {tname}...", thread_id=tid),
+            }
+            try:
+                resume_params = inspect.signature(ctx.brain.resume_after_approval).parameters
+            except (TypeError, ValueError):
+                resume_params = {}
+            if stream_mode and "on_text_delta" in resume_params:
+                resume_kw["on_text_delta"] = _on_approve_delta
+            if stream_mode and "on_meta" in resume_params:
+                resume_kw["on_meta"] = _on_approve_meta
+
+            resp = await ctx.brain.resume_after_approval(pending, **resume_kw)
+            if getattr(resp, "cancelled", False) or (cancel_event is not None and cancel_event.is_set()):
+                if stream_started[0] and self._ctx is not None and self._consume_active_stream_id(tid, stream_id) is not None:
+                    self._ctx.bus.emit_nowait(
+                        Event(
+                            topic="chat.stream.end",
+                            payload={
+                                "stream_id": stream_id,
+                                "thread_id": tid,
+                                "surface": eff_surface,
+                                "text": "",
+                                "cancelled": True,
+                            },
+                            source="brain_chat",
+                            priority=Priority.HIGH,
+                        )
+                    )
+                return
+
+            if stream_started[0] and self._ctx is not None and self._consume_active_stream_id(tid, stream_id) is not None:
+                self._ctx.bus.emit_nowait(
+                    Event(
+                        topic="chat.stream.end",
+                        payload={
+                            "stream_id": stream_id,
+                            "thread_id": tid,
+                            "surface": eff_surface,
+                            "text": str(resp.bubble or ""),
+                            "mood": str(resp.mood or "chill"),
+                            "provider": str(resp.provider or ""),
+                            "model": str(resp.model or ""),
+                            "subvocal": str(resp.subvocal or ""),
+                        },
+                        source="brain_chat",
+                        priority=Priority.HIGH,
+                    )
+                )
+
             await self._finalize_brain_response(
                 gen=gen,
                 ctx=ctx,
@@ -3889,15 +4587,42 @@ class BrainChatRule:
                 is_mgmt_turn=is_memory_management_intent(pending.user_text),
                 is_activity_turn=is_activity_log_intent(pending.user_text),
                 eff_surface=eff_surface,
+                thread_id=tid,
+                stream_id=(stream_id if stream_started[0] else None),
+                turn_flags={
+                    "streamed": stream_mode,
+                    "voice_reply": False,
+                    "spoken_via_stream": False,
+                },
             )
         except asyncio.CancelledError:
+            if stream_started[0] and self._ctx is not None and self._consume_active_stream_id(tid, stream_id) is not None:
+                self._ctx.bus.emit_nowait(
+                    Event(
+                        topic="chat.stream.end",
+                        payload={
+                            "stream_id": stream_id,
+                            "thread_id": tid,
+                            "surface": eff_surface,
+                            "text": "",
+                            "cancelled": True,
+                        },
+                        source="brain_chat",
+                        priority=Priority.HIGH,
+                    )
+                )
             raise
         except Exception:
             logger.exception("Unhandled error in approved tool turn")
         finally:
-            if gen == self._generation:
-                self._active_task = None
-                self._emit_chat_status("idle", "")
+            if gen == self._generations.get(tid, 0):
+                self._active_tasks.pop(tid, None)
+                self._cancel_events.pop(tid, None)
+                self._consume_active_stream_id(tid, stream_id)
+                st_fin = self._state()
+                if st_fin is not None and hasattr(st_fin, "active_chat_threads") and isinstance(st_fin.active_chat_threads, dict):
+                    st_fin.active_chat_threads.pop(tid, None)
+                self._emit_chat_status("idle", "", thread_id=tid)
 
     async def _run_brain_turn(
         self,
@@ -3921,8 +4646,16 @@ class BrainChatRule:
         context_refs: Sequence[str] = (),
         stream_mode: bool = False,
         voice_reply: bool = False,
+        cancel_event: asyncio.Event | None = None,
     ) -> None:
-        eff_surface = "chat_window" if str(surface).strip().lower() == "chat_window" else "bubble"
+        eff_surface = (
+            "chat_window"
+            if str(surface).strip().lower() in ("chat_window", "web_workbench")
+            else "bubble"
+        )
+        thread_id = str(thread_id or "default").strip() or "default"
+        stream_id = f"turn_{thread_id}_{gen}"
+        stream_started = [False]
         try:
             from core.tools.gui_tools import reset_gui_abort
 
@@ -3931,13 +4664,14 @@ class BrainChatRule:
             pass
         try:
             ctx = self._ctx
-            if ctx is None or ctx.brain is None or gen != self._generation:
+            if ctx is None or ctx.brain is None or gen != self._generations.get(thread_id, 0):
                 return
 
             if eff_surface == "chat_window" or is_user_reply:
                 self._emit_chat_status(
                     "thinking",
                     "Capturing screen..." if needs_vision else "Thinking...",
+                    thread_id=thread_id,
                 )
 
             brain = ctx.brain
@@ -4000,7 +4734,7 @@ class BrainChatRule:
                     except Exception:
                         logger.warning("On-demand screen capture failed", exc_info=True)
 
-            if gen != self._generation or self._ctx is None:
+            if gen != self._generations.get(thread_id, 0) or self._ctx is None:
                 return
 
             trusted_user_turn = bool(allow_actions and provenance == "user_explicit" and is_user_reply)
@@ -4313,7 +5047,7 @@ class BrainChatRule:
                 except Exception:
                     logger.debug("Fallback affective self digest build failed", exc_info=True)
 
-            if gen != self._generation or self._ctx is None:
+            if gen != self._generations.get(thread_id, 0) or self._ctx is None:
                 return
 
             late_night = False
@@ -4447,6 +5181,7 @@ class BrainChatRule:
                     else ""
                 ),
                 context_refs=tuple(str(r) for r in context_refs if str(r).strip()),
+                cancel_event=cancel_event,
             )
 
             eff_effort_override: str | None = effort_override or None
@@ -4461,11 +5196,11 @@ class BrainChatRule:
                 if is_coding_context:
                     eff_effort_override = getattr(brain.config, "debug_reasoning_effort", "medium")
 
-            stream_id = f"turn_{gen}"
-            stream_started = [False]
-            self._last_turn_streamed = bool(stream_mode)
-            self._turn_voice_reply = bool(voice_reply)
-            self._turn_spoken_via_stream = False
+            turn_flags: dict[str, Any] = {
+                "streamed": bool(stream_mode),
+                "voice_reply": bool(voice_reply),
+                "spoken_via_stream": False,
+            }
 
             ve_turn = getattr(state, "voice_engine", None) if state is not None else None
             p_turn = getattr(state, "persona_settings", None) if state is not None else None
@@ -4489,16 +5224,17 @@ class BrainChatRule:
                 pt_delta = int(getattr(p_turn, "voice_pitch", 0) or 0) if p_turn is not None else 0
 
                 def _emit_sentence(sent: str) -> None:
-                    self._turn_spoken_via_stream = True
+                    turn_flags["spoken_via_stream"] = True
                     ve_turn.speak_async(sent, personality=p_name, rate_delta=r_delta, pitch_delta=pt_delta)
 
                 speech_buf = SpeechStreamBuffer(on_sentence=_emit_sentence)
 
             def _on_stream_delta(delta: str) -> None:
-                if not delta or self._ctx is None or gen != self._generation:
+                if not delta or self._ctx is None or gen != self._generations.get(thread_id, 0):
                     return
                 if not stream_started[0]:
                     stream_started[0] = True
+                    self._active_stream_ids[thread_id] = stream_id
                     self._ctx.bus.emit_nowait(
                         Event(
                             topic="chat.stream.start",
@@ -4519,7 +5255,7 @@ class BrainChatRule:
                     speech_buf.feed(delta)
 
             def _on_stream_meta(meta: dict[str, Any]) -> None:
-                if not meta or self._ctx is None or gen != self._generation:
+                if not meta or self._ctx is None or gen != self._generations.get(thread_id, 0):
                     return
                 mood_val = str(meta.get("mood") or "").strip()
                 if mood_val:
@@ -4533,9 +5269,7 @@ class BrainChatRule:
 
             tools_registry = getattr(ctx, "tools", None)
             if tools_registry is not None and hasattr(brain, "respond_with_tools"):
-                tctx = self._build_tool_context(ctx)
-                if workspace_path:
-                    tctx.active_workspace_path = workspace_path
+                tctx = self._build_tool_context(ctx, thread_id=thread_id, workspace_path=workspace_path)
                 resp = await brain.respond_with_tools(
                     clean_text,
                     context=brain_ctx,
@@ -4547,7 +5281,7 @@ class BrainChatRule:
                     is_user_reply=is_user_reply,
                     effort_override=eff_effort_override,
                     on_tool_start=(
-                        (lambda tname: self._emit_chat_status("thinking", f"Running {tname}..."))
+                        (lambda tname: self._emit_chat_status("thinking", f"Running {tname}...", thread_id=thread_id))
                         if (eff_surface == "chat_window" or is_user_reply)
                         else None
                     ),
@@ -4566,7 +5300,8 @@ class BrainChatRule:
 
             if speech_buf is not None:
                 speech_buf.flush()
-            if stream_started[0] and self._ctx is not None:
+            was_cancelled = bool(getattr(resp, "cancelled", False)) or (cancel_event is not None and cancel_event.is_set())
+            if stream_started[0] and self._ctx is not None and self._consume_active_stream_id(thread_id, stream_id) is not None:
                 self._ctx.bus.emit_nowait(
                     Event(
                         topic="chat.stream.end",
@@ -4574,49 +5309,21 @@ class BrainChatRule:
                             "stream_id": stream_id,
                             "thread_id": thread_id,
                             "surface": eff_surface,
-                            "text": str(resp.bubble or ""),
+                            "text": "" if was_cancelled else str(resp.bubble or ""),
                             "mood": str(resp.mood or "chill"),
                             "provider": str(resp.provider or ""),
                             "model": str(resp.model or ""),
                             "subvocal": str(resp.subvocal or ""),
+                            "cancelled": was_cancelled,
                         },
                         source="brain_chat",
                         priority=Priority.HIGH,
                     )
                 )
+            if was_cancelled:
+                return
 
-            if (
-                thread_id != "default"
-                and trusted_user_turn
-                and ctx.memory is not None
-                and hasattr(ctx.memory, "append_thread_message")
-                and str(resp.bubble or "").strip()
-            ):
-                try:
-                    await asyncio.to_thread(
-                        ctx.memory.append_thread_message,
-                        thread_id,
-                        role="user",
-                        content=clean_text,
-                        source=eff_surface,
-                    )
-                    await asyncio.to_thread(
-                        ctx.memory.append_thread_message,
-                        thread_id,
-                        role="assistant",
-                        content=str(resp.bubble or ""),
-                        pose=str(resp.mood or "chill"),
-                        mood=str(resp.mood or "chill"),
-                        subvocal=str(resp.subvocal or ""),
-                        source=eff_surface,
-                        provider=str(resp.provider or ""),
-                        model=str(resp.model or ""),
-                        used_vision=bool(resp.used_vision),
-                    )
-                except Exception:
-                    logger.debug("Failed persisting thread message for %s", thread_id, exc_info=True)
-
-            if gen != self._generation or self._ctx is None:
+            if gen != self._generations.get(thread_id, 0) or self._ctx is None:
                 return
 
             hop1_tainted = False
@@ -4683,7 +5390,7 @@ class BrainChatRule:
                                         )
                                     )
                                 if eff_surface == "chat_window" or is_user_reply:
-                                    self._emit_chat_status("thinking", "Peeking at screen...")
+                                    self._emit_chat_status("thinking", "Peeking at screen...", thread_id=thread_id)
                                 try:
                                     captured = await asyncio.to_thread(
                                         capture_screen_on_demand,
@@ -4707,7 +5414,7 @@ class BrainChatRule:
                                 lookup=resp.lookup,
                             )
 
-                        if gen != self._generation or self._ctx is None:
+                        if gen != self._generations.get(thread_id, 0) or self._ctx is None:
                             peek_b64 = None
                             captured = None
                             return
@@ -4777,7 +5484,7 @@ class BrainChatRule:
                         finally:
                             peek_b64 = None
                             captured = None
-                        if gen != self._generation or self._ctx is None:
+                        if gen != self._generations.get(thread_id, 0) or self._ctx is None:
                             return
                         if not str(resp.bubble).strip():
                             resp = BrainResponse(
@@ -4809,13 +5516,36 @@ class BrainChatRule:
                 eff_surface=eff_surface,
                 force_tainted=hop1_tainted,
                 affect_turn_meta=affect_turn_meta,
+                thread_id=thread_id,
+                stream_id=(stream_id if stream_started[0] else None),
+                turn_flags=turn_flags,
             )
         except asyncio.CancelledError:
+            if stream_started[0] and self._ctx is not None and self._consume_active_stream_id(thread_id, stream_id) is not None:
+                self._ctx.bus.emit_nowait(
+                    Event(
+                        topic="chat.stream.end",
+                        payload={
+                            "stream_id": stream_id,
+                            "thread_id": thread_id,
+                            "surface": eff_surface,
+                            "text": "",
+                            "cancelled": True,
+                        },
+                        source="brain_chat",
+                        priority=Priority.HIGH,
+                    )
+                )
             raise
         except Exception:
             logger.exception("Unhandled error in brain_chat background turn")
         finally:
-            if gen == self._generation:
-                self._active_task = None
+            if gen == self._generations.get(thread_id, 0):
+                self._active_tasks.pop(thread_id, None)
+                self._cancel_events.pop(thread_id, None)
+                self._consume_active_stream_id(thread_id, stream_id)
+                st_fin = self._state()
+                if st_fin is not None and hasattr(st_fin, "active_chat_threads") and isinstance(st_fin.active_chat_threads, dict):
+                    st_fin.active_chat_threads.pop(thread_id, None)
                 if eff_surface == "chat_window" or is_user_reply:
-                    self._emit_chat_status("idle", "")
+                    self._emit_chat_status("idle", "", thread_id=thread_id)

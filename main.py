@@ -257,6 +257,7 @@ async def run_backend(
     register_rsi_tools(tool_registry)
     register_pc_awareness_tools(tool_registry)
     register_shell_tools(tool_registry)
+    get_background_process_manager().set_event_bus(bus)
     register_fs_tools(tool_registry)
     register_os_tools(tool_registry)
     register_gui_tools(tool_registry)
@@ -510,6 +511,8 @@ async def run_backend(
                     mcp_manager=mcp_manager,
                     project_orchestrator=project_orchestrator,
                     subagent_manager=subagent_manager,
+                    worker=worker,
+                    rsi_orchestrator=rsi_orchestrator,
                     automation_engine=getattr(state, "automation_engine", None),
                     skill_manager=getattr(state, "skill_manager", None),
                     browser_bridge=bb_inst,
