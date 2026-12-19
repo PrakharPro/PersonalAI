@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import urllib.parse
 from html.parser import HTMLParser
 from pathlib import Path
@@ -18,6 +19,50 @@ from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec,
 logger = logging.getLogger(__name__)
 
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+DEFAULT_MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
+HARD_MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+class _DownloadSizeLimitExceeded(ValueError):
+    """Raised when a streaming web download exceeds its configured byte cap."""
+
+
+def _validate_http_url(raw_url: Any) -> tuple[str | None, str | None]:
+    """Validate an HTTP/HTTPS URL strictly before any network or disk I/O."""
+    if not isinstance(raw_url, str):
+        return None, "url must be a non-empty http:// or https:// URL."
+    if _CONTROL_CHAR_RE.search(raw_url):
+        return None, "url must not contain control characters."
+    url = raw_url.strip(" ")
+    if not url:
+        return None, "url must be a non-empty http:// or https:// URL."
+    if any(ch.isspace() for ch in url):
+        return None, "url must not contain whitespace."
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        _ = parsed.port
+    except ValueError as exc:
+        return None, f"Invalid url: {exc}"
+    if parsed.scheme not in ("http", "https"):
+        return None, "url must start with http:// or https://"
+    if not parsed.netloc or not parsed.hostname:
+        return None, "url must include a valid hostname."
+    return url, None
+
+
+def _parse_max_download_bytes(raw_value: Any) -> tuple[int | None, str | None]:
+    if raw_value is None:
+        return DEFAULT_MAX_DOWNLOAD_BYTES, None
+    if isinstance(raw_value, (bool, float)):
+        return None, "max_bytes must be a positive integer."
+    try:
+        parsed = int(raw_value)
+    except (TypeError, ValueError):
+        return None, "max_bytes must be a positive integer."
+    if parsed <= 0:
+        return None, "max_bytes must be greater than zero."
+    return min(parsed, HARD_MAX_DOWNLOAD_BYTES), None
 
 
 class _CleanTextHTMLParser(HTMLParser):
@@ -132,9 +177,9 @@ async def _handle_web_search(args: dict[str, Any], _ctx: ToolContext) -> ToolRes
 
 
 async def _handle_web_fetch(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
-    url = str(args.get("url") or "").strip()
-    if not url.startswith(("http://", "https://")):
-        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "url must start with http:// or https://"}), summary="invalid url")
+    url, url_err = _validate_http_url(args.get("url"))
+    if url_err or not url:
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": url_err or "Invalid url."}), summary="invalid url")
     try:
         max_chars = max(500, min(60_000, int(args.get("max_chars") or 24_000)))
     except (TypeError, ValueError):
@@ -170,21 +215,71 @@ async def _handle_web_fetch(args: dict[str, Any], _ctx: ToolContext) -> ToolResu
 
 
 async def _handle_web_download(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
-    url = str(args.get("url") or "").strip()
+    url, url_err = _validate_http_url(args.get("url"))
+    if url_err or not url:
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": url_err or "Invalid url."}), summary="invalid url")
+
     raw_save = str(args.get("save_path") or "").strip()
-    if not url.startswith(("http://", "https://")) or not raw_save:
-        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Provide valid url and save_path."}), summary="invalid args")
+    if not raw_save:
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Provide a valid save_path."}), summary="invalid args")
+
+    max_bytes, cap_err = _parse_max_download_bytes(args.get("max_bytes"))
+    if cap_err or max_bytes is None:
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": cap_err or "Invalid max_bytes."}), summary="invalid args")
+
     dest = Path(os.path.expandvars(os.path.expanduser(raw_save))).resolve(strict=False)
+    if dest.exists() and dest.is_dir():
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": f"save_path is a directory: {dest}"}),
+            summary="invalid save_path",
+        )
+
+    tmp_path: Path | None = None
+    tmp_fh: Any = None
+    replaced = False
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
         total = 0
         async with httpx.AsyncClient(timeout=60.0, follow_redirects=True, headers={"User-Agent": _UA}) as client:
             async with client.stream("GET", url) as resp:
                 resp.raise_for_status()
-                with open(dest, "wb") as fh:
+                raw_cl = resp.headers.get("content-length")
+                if raw_cl is not None:
+                    try:
+                        declared_size = int(str(raw_cl).strip())
+                    except ValueError:
+                        declared_size = -1
+                    if declared_size > max_bytes:
+                        raise _DownloadSizeLimitExceeded(
+                            f"Download size ({declared_size} bytes) exceeds limit of {max_bytes} bytes."
+                        )
+
+                tmp_fh = tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=dest.parent,
+                    prefix=f".{dest.name[:40]}.",
+                    suffix=".tmp",
+                    delete=False,
+                )
+                tmp_path = Path(tmp_fh.name)
+                try:
                     async for chunk in resp.aiter_bytes(65_536):
-                        fh.write(chunk)
+                        if not chunk:
+                            continue
+                        if total + len(chunk) > max_bytes:
+                            raise _DownloadSizeLimitExceeded(
+                                f"Download exceeded limit of {max_bytes} bytes."
+                            )
+                        tmp_fh.write(chunk)
                         total += len(chunk)
+                    tmp_fh.flush()
+                finally:
+                    tmp_fh.close()
+                    tmp_fh = None
+
+        os.replace(tmp_path, dest)
+        replaced = True
         return ToolResult(
             ok=True,
             output=json.dumps({"ok": True, "url": url, "save_path": str(dest), "bytes": total}, ensure_ascii=False),
@@ -192,6 +287,17 @@ async def _handle_web_download(args: dict[str, Any], _ctx: ToolContext) -> ToolR
         )
     except Exception as exc:
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Download failed: {exc}"}), summary="download failed")
+    finally:
+        if tmp_fh is not None:
+            try:
+                tmp_fh.close()
+            except OSError:
+                pass
+        if not replaced and tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 async def _call_playwright_fallback(action: str, params: dict[str, Any]) -> ToolResult:
@@ -300,6 +406,7 @@ def register_web_and_browser_tools(registry: ToolRegistry) -> None:
                 "properties": {
                     "url": {"type": "string"},
                     "save_path": {"type": "string"},
+                    "max_bytes": {"type": ["integer", "null"]},
                 },
             },
             tier=ToolTier.SAFE_WRITE,
