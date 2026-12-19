@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import math
 import random
 import time
 from collections import defaultdict
@@ -15,6 +17,70 @@ from ui.protocol import is_valid_pose
 
 if TYPE_CHECKING:
     from core.state import CompanionState
+
+logger = logging.getLogger(__name__)
+
+_TRUE_STRINGS: frozenset[str] = frozenset({"true", "1", "yes", "y", "on"})
+_FALSE_STRINGS: frozenset[str] = frozenset({"false", "0", "no", "n", "off"})
+
+
+def _coerce_float(value: Any, *, default: float, minimum: float) -> float:
+    """Safely coerce a numeric field to a finite float clamped at minimum."""
+    if value is None or isinstance(value, bool):
+        return max(minimum, default)
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return max(minimum, default)
+    if not math.isfinite(parsed):
+        return max(minimum, default)
+    return max(minimum, parsed)
+
+
+def _coerce_bool(value: Any, *, default: bool) -> bool:
+    """Safely coerce a boolean field including string/numeric representations."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            return default
+        return value != 0
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in _TRUE_STRINGS:
+            return True
+        if normalized in _FALSE_STRINGS:
+            return False
+        return default
+    return default
+
+
+def _require_text_field(
+    raw: Mapping[str, Any],
+    field: str,
+    *,
+    strip_result: bool = False,
+) -> str:
+    """Extract a required non-empty scalar text field from a dialogue entry."""
+    if field not in raw:
+        raise ValueError(f"Missing required dialogue field: {field}")
+    val = raw[field]
+    if val is None or isinstance(val, (bool, Mapping, list, tuple, set, bytes, bytearray)):
+        raise ValueError(f"Invalid dialogue field {field!r}: {type(val).__name__}")
+    text = str(val)
+    stripped = text.strip()
+    if not stripped:
+        raise ValueError(f"Empty required dialogue field: {field}")
+    return stripped if strip_result else text
+
+
+def _normalize_rule_id(rule_id: Any) -> str:
+    """Return a trimmed rule identifier or empty string when absent/None."""
+    if rule_id is None:
+        return ""
+    return str(rule_id).strip()
 
 GROUNDED_SAFE_CATEGORIES: frozenset[str] = frozenset(
     {
@@ -65,29 +131,55 @@ class DialogueLine:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> DialogueLine:
-        pose = str(raw.get("pose", raw.get("mood", "chill")))
-        mood = str(raw.get("mood", pose))
+        if not isinstance(raw, Mapping):
+            raise TypeError("Dialogue line entry must be a mapping")
+        line_id = _require_text_field(raw, "id", strip_result=True)
+        category = _require_text_field(raw, "category", strip_result=True)
+        text = _require_text_field(raw, "text", strip_result=False)
+
+        raw_pose = raw.get("pose")
+        raw_mood = raw.get("mood")
+        pose_src = (
+            raw_pose
+            if raw_pose is not None and str(raw_pose).strip()
+            else (raw_mood if raw_mood is not None and str(raw_mood).strip() else "chill")
+        )
+        pose = str(pose_src).strip()
         if not is_valid_pose(pose):
             pose = "chill"
+
+        mood_src = raw_mood if raw_mood is not None and str(raw_mood).strip() else pose
+        mood = str(mood_src).strip()
         if not is_valid_pose(mood):
             mood = pose
-        tier = str(raw.get("tier", "evergreen")).lower()
+
+        raw_tier = raw.get("tier")
+        tier = str(raw_tier).strip().lower() if raw_tier is not None else "evergreen"
         if tier not in ("specific", "evergreen"):
             tier = "evergreen"
+
         raw_tags = raw.get("tags", ())
-        tags = tuple(str(t).strip().lower() for t in raw_tags if str(t).strip()) if isinstance(raw_tags, Iterable) and not isinstance(raw_tags, (str, bytes)) else ()
+        if isinstance(raw_tags, Iterable) and not isinstance(raw_tags, (str, bytes, Mapping)):
+            tags = tuple(
+                str(t).strip().lower()
+                for t in raw_tags
+                if t is not None and str(t).strip()
+            )
+        else:
+            tags = ()
+
         return cls(
-            id=str(raw["id"]),
-            category=str(raw["category"]),
+            id=line_id,
+            category=category,
             tier=tier,
             tags=tags,
             mood=mood,
             pose=pose,
-            delay_seconds=max(0.0, float(raw.get("delay_seconds", 0.0))),
-            weight=max(0.01, float(raw.get("weight", 1.0))),
-            cooldown_s=max(0.0, float(raw.get("cooldown_s", 300.0))),
-            snark_safe=bool(raw.get("snark_safe", True)),
-            text=str(raw["text"]),
+            delay_seconds=_coerce_float(raw.get("delay_seconds", 0.0), default=0.0, minimum=0.0),
+            weight=_coerce_float(raw.get("weight", 1.0), default=1.0, minimum=0.01),
+            cooldown_s=_coerce_float(raw.get("cooldown_s", 300.0), default=300.0, minimum=0.0),
+            snark_safe=_coerce_bool(raw.get("snark_safe", True), default=True),
+            text=text,
         )
 
 
@@ -113,7 +205,8 @@ class UtilityScorer:
         *,
         now: float | None = None,
     ) -> float:
-        current = time.monotonic() if now is None else float(now)
+        clock = getattr(dialogue, "_clock", time.monotonic)
+        current = clock() if now is None else float(now)
         priority_val = int(getattr(intent, "priority", Priority.NORMAL))
         # Lower Priority IntEnum means higher urgency.
         base = max(0.0, 120.0 - float(priority_val))
@@ -147,11 +240,11 @@ class UtilityScorer:
             ):
                 base += 8.0
 
-        rule_id = str(getattr(intent, "rule_id", ""))
+        rule_id = _normalize_rule_id(getattr(intent, "rule_id", ""))
         if rule_id:
             last_scored = dialogue.last_rule_scored_ts(rule_id)
             if last_scored is not None:
-                elapsed = current - last_scored
+                elapsed = max(0.0, current - last_scored)
                 if elapsed < 60.0:
                     base -= 12.0 * (1.0 - elapsed / 60.0)
         return round(base, 3)
@@ -190,9 +283,92 @@ class DialogueEngine:
         file_path = Path(path)
         if not file_path.exists():
             return cls((), clock=clock, rng=rng)
-        data = json.loads(file_path.read_text(encoding="utf-8"))
-        raw_lines = data.get("lines", []) if isinstance(data, dict) else []
-        lines = [DialogueLine.from_dict(item) for item in raw_lines if isinstance(item, Mapping)]
+        try:
+            content = file_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            logger.warning("Failed to read dialogue pool %s: %s", file_path, exc)
+            return cls((), clock=clock, rng=rng)
+
+        lines: list[DialogueLine] = []
+        try:
+            data = json.loads(content)
+        except json.JSONDecodeError as exc:
+            logger.warning(
+                "Malformed JSON in dialogue pool %s (%s); attempting line-by-line fallback",
+                file_path,
+                exc,
+            )
+            for lineno, raw_line in enumerate(content.splitlines(), start=1):
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                try:
+                    item = json.loads(stripped)
+                except json.JSONDecodeError as line_exc:
+                    logger.warning(
+                        "Skipping malformed JSON line %d in %s: %s",
+                        lineno,
+                        file_path,
+                        line_exc,
+                    )
+                    continue
+                if not isinstance(item, Mapping):
+                    logger.warning(
+                        "Skipping non-object JSON line %d in %s",
+                        lineno,
+                        file_path,
+                    )
+                    continue
+                try:
+                    lines.append(DialogueLine.from_dict(item))
+                except (KeyError, TypeError, ValueError) as item_exc:
+                    logger.warning(
+                        "Skipping invalid dialogue line %d in %s: %s",
+                        lineno,
+                        file_path,
+                        item_exc,
+                    )
+            return cls(lines, clock=clock, rng=rng)
+
+        raw_lines: Iterable[Any]
+        if isinstance(data, Mapping):
+            candidate = data.get("lines", [])
+            if isinstance(candidate, Iterable) and not isinstance(candidate, (str, bytes, Mapping)):
+                raw_lines = candidate
+            else:
+                logger.warning(
+                    "Invalid 'lines' container in dialogue pool %s: %s",
+                    file_path,
+                    type(candidate).__name__,
+                )
+                raw_lines = ()
+        elif isinstance(data, list):
+            raw_lines = data
+        else:
+            logger.warning(
+                "Unexpected root JSON type in dialogue pool %s: %s",
+                file_path,
+                type(data).__name__,
+            )
+            raw_lines = ()
+
+        for idx, item in enumerate(raw_lines):
+            if not isinstance(item, Mapping):
+                logger.warning(
+                    "Skipping non-mapping dialogue entry #%d in %s",
+                    idx,
+                    file_path,
+                )
+                continue
+            try:
+                lines.append(DialogueLine.from_dict(item))
+            except (KeyError, TypeError, ValueError) as item_exc:
+                logger.warning(
+                    "Skipping invalid dialogue entry #%d in %s: %s",
+                    idx,
+                    file_path,
+                    item_exc,
+                )
         return cls(lines, clock=clock, rng=rng)
 
     @property
@@ -204,11 +380,15 @@ class DialogueEngine:
         return tuple(sorted(self._by_category.keys()))
 
     def last_rule_scored_ts(self, rule_id: str) -> float | None:
-        return self._rule_last_scored_ts.get(rule_id)
+        clean = _normalize_rule_id(rule_id)
+        if not clean:
+            return None
+        return self._rule_last_scored_ts.get(clean)
 
     def mark_rule_emitted(self, rule_id: str, now: float | None = None) -> None:
-        if rule_id:
-            self._rule_last_scored_ts[rule_id] = self._clock() if now is None else float(now)
+        clean = _normalize_rule_id(rule_id)
+        if clean:
+            self._rule_last_scored_ts[clean] = self._clock() if now is None else float(now)
 
     def score_intent(
         self,
@@ -216,7 +396,12 @@ class DialogueEngine:
         state: CompanionState,
         now: float | None = None,
     ) -> float:
-        return UtilityScorer.score(intent, state, self, now=now)
+        current = self._clock() if now is None else float(now)
+        score = UtilityScorer.score(intent, state, self, now=current)
+        rule_id = _normalize_rule_id(getattr(intent, "rule_id", ""))
+        if rule_id:
+            self._rule_last_scored_ts[rule_id] = current
+        return score
 
     def _eligible_lines(self, category: str, *, snark_locked: bool) -> list[DialogueLine]:
         pool = self._by_category.get(category, [])
@@ -285,32 +470,58 @@ class DialogueEngine:
             profile = get_personality_profile(p_norm)
             p_lines = profile.fallback_quips.get(category)
             if p_lines:
-                raw_text = self._rng.choice(p_lines)
-                fmt_ctx = _SafeFormatDict({k: v for k, v in (context or {}).items() if v is not None and v != ""})
-                try:
-                    rendered = raw_text.format_map(fmt_ctx)
-                except Exception:
-                    rendered = raw_text
-                synth = DialogueLine(
-                    id=f"persona:{p_norm}:{category}",
-                    category=category,
-                    tier="evergreen",
-                    tags=(),
-                    mood=profile.default_pose,
-                    pose=profile.default_pose,
-                    delay_seconds=0.25,
-                    weight=1.0,
-                    cooldown_s=0.0,
-                    snark_safe=True,
-                    text=raw_text,
-                )
-                return SelectedDialogue(
-                    line=synth,
-                    rendered_text=rendered,
-                    pose=profile.default_pose,
-                    mood=profile.default_pose,
-                    delay_seconds=0.25,
-                )
+                pose = profile.default_pose if is_valid_pose(profile.default_pose) else "chill"
+                candidates = [
+                    DialogueLine(
+                        id=f"persona:{p_norm}:{category}:{idx}",
+                        category=category,
+                        tier="evergreen",
+                        tags=(),
+                        mood=pose,
+                        pose=pose,
+                        delay_seconds=0.25,
+                        weight=1.0,
+                        cooldown_s=0.0,
+                        snark_safe=True,
+                        text=raw_text,
+                    )
+                    for idx, raw_text in enumerate(p_lines)
+                    if isinstance(raw_text, str) and raw_text.strip()
+                ]
+                if candidates:
+                    persona_cat_key = f"persona:{p_norm}:{category}"
+                    unseen = [line for line in candidates if line.id not in self._used_ids]
+                    if unseen:
+                        chosen_persona = self._weighted_pick(
+                            self._avoid_back_to_back(persona_cat_key, unseen)
+                        )
+                    else:
+                        fallback_candidates = list(
+                            self._avoid_back_to_back(persona_cat_key, candidates)
+                        )
+                        fallback_candidates.sort(
+                            key=lambda line: self._last_used_ts.get(line.id, -1e9)
+                        )
+                        chosen_persona = fallback_candidates[0]
+
+                    self._used_ids.add(chosen_persona.id)
+                    self._last_used_ts[chosen_persona.id] = current
+                    self._last_id_by_category[persona_cat_key] = chosen_persona.id
+
+                    fmt_ctx = _SafeFormatDict(
+                        {k: v for k, v in (context or {}).items() if v is not None and v != ""}
+                    )
+                    try:
+                        rendered = chosen_persona.text.format_map(fmt_ctx)
+                    except Exception:
+                        rendered = chosen_persona.text
+                    return SelectedDialogue(
+                        line=chosen_persona,
+                        rendered_text=rendered,
+                        pose=chosen_persona.pose,
+                        mood=chosen_persona.mood,
+                        delay_seconds=chosen_persona.delay_seconds,
+                    )
         effective_category = (
             category if category in GROUNDED_SAFE_CATEGORIES else "grounded_support"
         ) if snark_locked else category
