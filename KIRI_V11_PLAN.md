@@ -367,6 +367,122 @@ Add `nano_model: str` to `ProviderSpec` and expose `resolve_provider_tier_model(
 
 ---
 
+## 5B. Cross-Track Interface Contracts (Lock Before Parallel Coding)
+
+To guarantee zero drift between Track A (backend) and Track B (gateway + React UI), both tracks MUST adhere strictly to these exact constructors, JSON shapes, and event names.
+
+### 5B.1 Python Constructor Signatures (Test-Injectable `tmp_path` Ready)
+```python
+class TokenOptimizer:
+    def __init__(self, state_path: Path | str | None = None, *, event_bus: Any = None) -> None: ...
+
+class HeavenlyPrinciples:
+    def __init__(
+        self,
+        state_path: Path | str | None = None,
+        *,
+        event_bus: Any = None,
+        token_optimizer: TokenOptimizer | None = None,
+    ) -> None: ...
+
+class ShadeConclaveManager:
+    def __init__(
+        self,
+        hp: HeavenlyPrinciples,
+        archive_path: Path | str | None = None,
+        *,
+        event_bus: Any = None,
+        token_optimizer: TokenOptimizer | None = None,
+    ) -> None: ...
+```
+*(When `state_path` / `archive_path` is `None`, default to `Path("data/token_optimizer.json")`, `Path("data/heavenly_principles.json")`, and `Path("data/shade_conclaves.jsonl")`. Every unit test MUST pass `tmp_path / "..."` so tests never pollute real `data/`.)*
+
+### 5B.2 Persisted `data/heavenly_principles.json` & `GET /api/shades/status` Contract
+```json
+{
+  "sovereign": "The Heavenly Principles",
+  "auto_tribunal": true,
+  "shades": {
+    "reason": {
+      "id": "reason",
+      "name": "Logos",
+      "title": "Shade of Reason",
+      "accent": "#60a5fa",
+      "motto": "Clarity precedes action; sloppy premises earn defeat.",
+      "voice_prompt": "Cold-fire chess grandmaster; numbered premises, calm surgical precision, zero asterisk roleplay.",
+      "cognitive_bias": "Decompose invariants and challenge hidden assumptions before acting.",
+      "default_tier": "deep",
+      "current_tier": "deep",
+      "status": "active",
+      "mood_state": "focused",
+      "autonomy_paused": false,
+      "merit_score": 80,
+      "pride": 65,
+      "resentment": 5,
+      "loyalty": 85,
+      "error_streak": 0,
+      "redemption_turns_left": 0,
+      "authorities": ["tree_of_thought", "cognitive_council", "deep_research", "goal_decomposition", "smart_routing"],
+      "default_authorities": ["tree_of_thought", "cognitive_council", "deep_research", "goal_decomposition", "smart_routing"],
+      "stripped_authorities": {},
+      "granted_authorities": [],
+      "bonds": { "space": -20, "time": 35, "life": 5, "death": 20 },
+      "memories": [
+        { "ts": "2026-12-20T09:00:00Z", "kind": "triumph", "weight": 6, "actors": ["reason"], "summary": "Initialized on the Throne of Celestia." }
+      ],
+      "stats": { "invocations": 0, "successes": 0, "failures": 0, "censures": 0, "exiles": 0, "redemptions": 0 }
+    }
+  },
+  "edicts": [
+    {
+      "id": "edict_0001",
+      "ts": "2026-12-20T09:15:00Z",
+      "action": "strip",
+      "shade_id": "life",
+      "authority": "tool_forge",
+      "transfer_to": "death",
+      "reason": "Three unverified forge failures",
+      "proclamation": "EDICT OF REVOCATION — Naberius is stripped of [tool_forge]. Authority held by Ronova."
+    }
+  ]
+}
+```
+*(Note: `stripped_authorities` is a dict mapping `authority_key -> holder_id`, e.g. `{"tool_forge": "death"}` or `{"browser_gui": "heavenly_principles"}`, so the UI immediately knows WHO holds every stripped power!)*
+
+### 5B.3 `GET /api/shades/meetings` & `GET /api/shades/chronicle` Contracts
+- `GET /api/shades/meetings` returns:
+  ```json
+  {
+    "total": 12,
+    "offset": 0,
+    "limit": 50,
+    "stats": {
+      "total_meetings": 12,
+      "unsupervised_count": 7,
+      "supervised_count": 3,
+      "audience_count": 2,
+      "total_rejections": 4,
+      "total_interventions": 3,
+      "avg_tokens": 840
+    },
+    "items": [ /* full MeetingRecord objects, newest first */ ]
+  }
+  ```
+- `GET /api/shades/chronicle` returns `{"items": [{"id", "ts", "kind": "meeting"|"rsvp_rejected"|"audience"|"edict"|"trial", "title", "summary", "actors": [...], "meeting_id"?: "...", "supervised"?: bool, "accent": "#..."}]}`.
+
+### 5B.4 Canonical WebSocket Event Names (`/ws/events`)
+- `celestia.shade.invoked` (`{shade_id, status, mood_state, tier, ok}`)
+- `celestia.shade.decree_complete` (`{goal, participating_shades, exiled_takeovers, summary}`)
+- `celestia.edict.issued` (`{edict}`)
+- `celestia.meeting.invite` (`{meeting_id, caller_id, invitee_ids, supervised, topic}`)
+- `celestia.meeting.rsvp` (`{meeting_id, shade_id, decision, reply}`)
+- `celestia.meeting.turn` (`{meeting_id, round, speaker_id, mood_state, text}`)
+- `celestia.meeting.intervened` (`{meeting_id, action, target_shade_id, edict}`)
+- `celestia.meeting.closed` (`{meeting_id, mode, total_tokens, bond_deltas, accord}`)
+- `token_optimizer.routed` (`{complexity, tier, tools_sent, tools_pruned, est_tokens_saved}`)
+
+---
+
 ## 6. Track A — Backend Core, Self-Awareness & Tests
 
 **Disjoint Owned Files:**
@@ -410,6 +526,21 @@ Add `nano_model: str` to `ProviderSpec` and expose `resolve_provider_tier_model(
    - Test 5-Shade `issue_sovereign_decree` order + exiled Shade takeover by Heavenly Principles.
    - Test **Shade Conclaves & Sovereign Audiences**: unsupervised invite accepted by ally vs. rejected by resentful rival (recording refusal line + snub memory); supervised invite forcing rival attendance; exiled Shade blocked from private meetings yet summonable by Heavenly Principles; `convene_sovereign_audience` applying live `commend` (reward) and `discipline` (censure/strip) inside the meeting transcript; `intervene_in_meeting` crashing an unsupervised conclave cleanly; and `nano`/0-tool token budget enforcement.
    - Test `TokenOptimizer` routing (`trivial`->`nano`+0 tools, `easy`->`fast`, `standard`->`agent`, `hard`->`deep`), Shade-scoped pruning, and traceback-preserving middle-fold compression.
+
+### 6B. Critical Execution & Code-Safety Rules (Read Before Editing `core/`)
+1. **Zero Regression in `core/brain.py`:**
+   - Guard all `TokenOptimizer` hooks with `opt = getattr(state, "token_optimizer", None)` and `if opt and opt.enabled and not model_override:`. Existing unit tests that construct minimal fake `state` objects without `token_optimizer` or pass `model_override` MUST behave identically to before.
+   - **Anti-Pruning Safety Rule:** If `_EXPLICIT_TOOL_NAME_RE` or `_TOOL_ACTION_TARGET_RE` matches the user message, force `needs_tools=True` and ALWAYS retain any explicitly referenced tool name in `select_scoped_tools()` so explicit tool calls can never be pruned away.
+   - **Prefix-Cache Invariance:** Keep `STATIC_SYSTEM_PROMPT` a static constant string. Inject `compile_shade_persona_block()` ONLY inside Shade/Conclave execution calls — never mutate `STATIC_SYSTEM_PROMPT`.
+   - **Manifest Length Ceiling:** Verify `len(build_static_capability_manifest()) < 700` after editing `core/self_model.py` (`tests/test_self_model.py` enforces this!).
+2. **Deterministic Character-Authentic Offline Fallback (Zero HTTP-500 Without API Keys!):**
+   - When `runner=None` AND no live LLM client/API key is available (offline survival mode, pytest, or headless Playwright E2E), `HeavenlyPrinciples.invoke_shade()`, `issue_sovereign_decree()`, `ShadeConclaveManager.call_meeting()`, and `convene_sovereign_audience()` MUST execute a **deterministic in-character synthesis fallback** that reflects each Shade's exact voice, `mood_state`, stripped authorities, and top memory — returning valid non-empty replies and `200 OK` rather than raising `RuntimeError` or HTTP 500!
+3. **Windows Atomic I/O & Crash-Safe JSONL Concurrency:**
+   - Guard every state mutation in `TokenOptimizer`, `HeavenlyPrinciples`, and `ShadeConclaveManager` with `threading.RLock()`.
+   - Persist `data/*.json` via write-to-temp-sibling + `os.replace()` (atomic on Windows).
+   - For `data/shade_conclaves.jsonl`, use **append-only writes + latest-`id`-wins deduplication on read** so `intervene_in_meeting()` and accord approvals simply append an updated revision line for that `meeting_id` — 100% crash-proof and preserves full historical auditability without lock contention or file truncation risk!
+4. **Deep-Linking Between UI Tabs (`CelestiaView.tsx`):**
+   - Wire a lightweight custom event or shared state callback (`celestia:navigate` with `{tab: "throne"|"conclaves"|..., shadeFilter?: string}`) so Command Palette actions (`Open Conclave & Meeting Logs`, `Call Inter-Shade Conclave`) and Shade card `View Meetings` buttons jump directly into the right tab with the chosen Shade pre-filtered!
 
 ---
 
@@ -476,23 +607,61 @@ Wired as a **dedicated 2nd tab `Conclaves & Logs`** inside `CelestiaView.tsx` (a
 
 ---
 
-## 8. Final Verification & Ship Checklist
+## 8. 4-Wave Execution Playbook, Pitfalls & Acceptance Criteria
 
+### 8.1 Recommended Execution Sequence (Single-Agent OR 2-Worker Disjoint Parallel)
+- **Wave 1 — Core Engines (Track A Part 1):**
+  1. Edit `core/providers.py` (`nano_model` + `resolve_provider_tier_model`).
+  2. Create `core/token_optimizer.py` (`TokenOptimizer`).
+  3. Create `core/shades.py` (`HeavenlyPrinciples` + 5 Shades + 6-Layer Psyche + 25-Authority tool map + `compile_shade_persona_block`).
+  4. Create `core/shade_conclave.py` (`ShadeConclaveManager` + RSVP engine + Sovereign Audiences + JSONL archive + Chronicle + `register_shades_tools`).
+- **Wave 2 — Runtime Wiring, Self-Awareness & Backend Tests (Track A Part 2):**
+  5. Wire `core/brain.py`, `core/self_model.py`, `core/tools/builtins.py`, `skills/celestia-self-awareness/SKILL.md`, `main.py`.
+  6. Create `tests/test_v11_shades_and_tokens.py` and run targeted check:
+     ```powershell
+     .venv\Scripts\python.exe -m pytest -q -p no:cacheprovider tests/test_v11_shades_and_tokens.py tests/test_v10_self_awareness.py tests/test_self_model.py tests/test_brain.py tests/test_v2_evals_and_resources.py
+     ```
+- **Wave 3 — Gateway & Obsidian-Gold UI (Track B — can start in parallel with Wave 1/2 using Section 5B contracts!):**
+  7. Update `core/web_server.py` (REST endpoints + `/ws/events` forwarding).
+  8. Update `web/src/types.ts` and `web/src/api.ts`.
+  9. Create `web/src/components/ShadesThronePanel.tsx` and `web/src/components/ConclaveChroniclePanel.tsx`.
+  10. Wire into `CelestiaView.tsx`, `TelemetryDashboard.tsx`, `CommandCenterView.tsx`, and `CommandPalette.tsx`.
+  11. Build frontend (`cd web; npm.cmd run typecheck; npm.cmd run build; cd ..`) and run `tests/test_v11_shades_workbench.py`.
+- **Wave 4 — Full Verification, Visual QA & Git Ship:**
+  12. Run full verification below, capture live 1440×900 verification screenshots (write Playwright helper script strictly outside repo in temp/scratch!), inspect visually, commit explicitly, and push to `origin/main`.
+
+### 8.2 Windows & Repository Pitfalls (Do Not Hit These!)
+- **PowerShell 5.1:** Do NOT use `&&` or `||` — chain with `;` and check `$LASTEXITCODE`.
+- **Binaries:** Always run `.venv\Scripts\python.exe` and `npm.cmd` (never bare `python` or `npm`).
+- **Git Hygiene (`AGENTS.md`):** Untracked runtime files under `data/` (`data/workbench_host_ipc.json`, `data/workbench_window.json`, `data/*.json`, `data/*.jsonl`) and `.env` MUST NEVER be staged or committed. Always inspect `git status --short` before committing.
+- **No Unintended Edits to `ui/overlay.py`:** `ui/overlay.py` has a strict AST import allowlist test — do not modify it for v11.
+
+### 8.3 Final Verification Commands
 Run from repository root (`c:\Users\hp\Downloads\Personal AI`):
 
 ```powershell
 # 1. Frontend typecheck & production build
-cd web; npm.cmd run typecheck; npm.cmd run build; cd ..
+cd web; npm.cmd run typecheck; if ($LASTEXITCODE -eq 0) { npm.cmd run build }; cd ..
 
 # 2. Python syntax verification
 .venv\Scripts\python.exe -m compileall -q core plugins ui main.py launcher.py scripts
 
-# 3. Full regression test suite (expecting ~760+ passed, 0 failed)
+# 3. Full regression test suite (expecting ~765+ passed, 0 failed)
 .venv\Scripts\python.exe -m pytest -q -p no:cacheprovider --tb=short
 
 # 4. Clean git commit & push (NEVER stage .env or data/*)
 git status --short
 git add -A -- main.py core plugins skills tests web
-git commit -m "feat: Kiri v11 THE HEAVENLY PRINCIPLES — Five Personality-Rich Shades, Revocable Authority Tribunal & Token Efficiency Optimizer"
+git commit -m "feat: Kiri v11 THE HEAVENLY PRINCIPLES — Five Personality-Rich Shades, Conclave Logs & Token Efficiency Optimizer"
 git push origin main
 ```
+
+### 8.4 Binary Definition of Done (Acceptance Checklist)
+- [ ] All 5 Shades (`Logos`, `Asmoday`, `Istaroth`, `Naberius`, `Ronova`) have distinct voices, mottos, cognitive biases, psyche gauges, rival bonds, and persistent Pride/Grievance memories (`compile_shade_persona_block() <= 120` tokens).
+- [ ] `strip_authority(..., transfer_to=...)` removes real tools from the Shade's live tool schema, transfers them to the recipient, and logs linked grievance/rivalry memories on both Shades.
+- [ ] `exile_shade` blocks execution & unsupervised meetings until `pardon_shade` or passing `run_redemption_trial`; Auto-Tribunal triggers automatically at `error_streak >= 3`.
+- [ ] Shade-to-Shade meetings support both `supervised=False` (personality-driven `accepted`/`rejected` RSVPs with refusal quotes) and `supervised=True` (mandatory), plus Heavenly Principles `convene_sovereign_audience` (`commend`/`discipline`/`mediate`/`counsel`) and live `intervene_in_meeting`.
+- [ ] Every meeting is permanently logged in `data/shade_conclaves.jsonl` with query filtering, unified Event Chronicle, and Markdown export, displayed in the dedicated `Conclaves & Logs` UI tab (`ConclaveChroniclePanel.tsx`).
+- [ ] `TokenOptimizer` routes `trivial` -> `nano` + `0` tool schemas, `easy` -> `fast`, prunes domain/Shade tool packs, middle-folds large tool outputs preserving tracebacks, and exposes live stats & toggles in `TelemetryDashboard.tsx`.
+- [ ] Kiri is self-aware (`STATIC_SYSTEM_PROMPT` byte-invariant, `build_static_capability_manifest() < 700` chars, `self_inspect` exposes live Shades/Meetings/Token savings, `skills/celestia-self-awareness/SKILL.md` updated).
+- [ ] `npm.cmd run typecheck`, `npm.cmd run build`, `compileall`, full `pytest` (0 failures), and headless Playwright E2E (0 console errors, 0 page errors, 0 HTTP 5xx) all pass, and clean changes are pushed to `origin/main`.
