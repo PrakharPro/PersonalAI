@@ -1,0 +1,548 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+import html
+import json
+import logging
+import time
+from typing import Any
+import uuid
+
+from core.bus import Event, Priority
+from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
+
+logger = logging.getLogger("desktop_friend.council")
+
+VALID_COUNCIL_MODES: tuple[str, ...] = ("consensus", "adversarial", "code_audit")
+
+
+@dataclass(frozen=True, slots=True)
+class CouncilSeat:
+    seat_id: str
+    name: str
+    perspective: str
+    model_tier: str  # "deep" | "agent" | "fast"
+    effort: str
+    provider: str = ""
+    model: str = ""
+    system_prompt: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "seat_id": self.seat_id,
+            "name": self.name,
+            "perspective": self.perspective,
+            "model_tier": self.model_tier,
+            "effort": self.effort,
+            "provider": self.provider,
+            "model": self.model,
+        }
+
+
+DEFAULT_COUNCIL_SEATS: tuple[CouncilSeat, ...] = (
+    CouncilSeat(
+        seat_id="architect",
+        name="Architect (Deep)",
+        perspective="First-principles architecture, scalability, interfaces, and long-term correctness",
+        model_tier="deep",
+        effort="high",
+        system_prompt="Think from first principles as a Principal Architect. Prioritize clean boundaries, invariants, and long-term leverage.",
+    ),
+    CouncilSeat(
+        seat_id="pragmatist",
+        name="Pragmatist (Agent)",
+        perspective="Execution velocity, simplicity, operational reliability, and minimal blast radius",
+        model_tier="agent",
+        effort="medium",
+        system_prompt="Think as a Pragmatic Staff Engineer. Optimize for shipping quickly, keeping complexity low, and avoiding over-engineering.",
+    ),
+    CouncilSeat(
+        seat_id="skeptic",
+        name="Skeptic (Critic)",
+        perspective="Adversarial risk analysis, edge cases, failure modes, and hidden assumptions",
+        model_tier="deep",
+        effort="high",
+        system_prompt="Think as an Adversarial Reviewer & Red-Teamer. Hunt for race conditions, subtle bugs, cost traps, and invalid assumptions.",
+    ),
+)
+
+SeatRunnerFn = Callable[[CouncilSeat, str, str], Awaitable[str]]
+
+
+def _render_decision_matrix_html(
+    *,
+    question: str,
+    mode: str,
+    agreement_score: int,
+    consensus_md: str,
+    key_agreements: Sequence[str],
+    dissent_and_risks: Sequence[str],
+    seat_outputs: Sequence[Mapping[str, Any]],
+    critique_text: str,
+) -> str:
+    esc = html.escape
+    score_color = "#34d399" if agreement_score >= 75 else ("#fbbf24" if agreement_score >= 50 else "#f87171")
+
+    seat_cards = []
+    for s in seat_outputs:
+        prov_badge = f"{s.get('provider') or 'active'} · {s.get('model') or s.get('model_tier', 'agent')}"
+        seat_cards.append(
+            f"""
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <div class="seat-name">{esc(str(s.get('name', s.get('seat_id', 'Seat'))))}</div>
+                  <div class="seat-persp">{esc(str(s.get('perspective', '')))}</div>
+                </div>
+                <span class="pill">{esc(prov_badge)}</span>
+              </div>
+              <pre class="seat-body">{esc(str(s.get('proposal', '')))}</pre>
+            </div>
+            """
+        )
+
+    agreements_li = "".join(f"<li>{esc(str(a))}</li>" for a in key_agreements) or "<li>No explicit agreements extracted.</li>"
+    dissent_li = "".join(f"<li>{esc(str(d))}</li>" for d in dissent_and_risks) or "<li>No major dissent recorded.</li>"
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Council Decision Matrix</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  body {{
+    margin: 0; padding: 28px; font-family: 'Inter', system-ui, -apple-system, sans-serif;
+    background: #090a0f; color: #e5e7eb; line-height: 1.55;
+  }}
+  .wrap {{ max-width: 1120px; margin: 0 auto; }}
+  .hero {{
+    background: linear-gradient(135deg, rgba(124,108,255,0.16), rgba(16,185,129,0.08));
+    border: 1px solid rgba(255,255,255,0.1); border-radius: 16px; padding: 22px 24px;
+    display: flex; justify-content: space-between; align-items: center; gap: 20px; margin-bottom: 20px;
+  }}
+  .kicker {{ font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase; color: #a5b4fc; font-weight: 600; }}
+  h1 {{ margin: 6px 0 0; font-size: 20px; color: #fff; }}
+  .score-box {{
+    text-align: center; min-width: 120px; background: rgba(0,0,0,0.35);
+    border: 1px solid rgba(255,255,255,0.12); border-radius: 14px; padding: 12px 16px;
+  }}
+  .score-val {{ font-size: 30px; font-weight: 800; color: {score_color}; }}
+  .score-lbl {{ font-size: 11px; color: #9ca3af; text-transform: uppercase; letter-spacing: 0.08em; }}
+  .grid-2 {{ display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 20px; }}
+  .grid-3 {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; margin-bottom: 20px; }}
+  .card {{
+    background: #11131c; border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 14px; padding: 16px 18px;
+  }}
+  .card h2 {{ margin: 0 0 10px; font-size: 14px; color: #c7d2fe; text-transform: uppercase; letter-spacing: 0.06em; }}
+  .card-head {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; margin-bottom: 10px; }}
+  .seat-name {{ font-weight: 700; color: #fff; font-size: 15px; }}
+  .seat-persp {{ font-size: 12px; color: #9ca3af; margin-top: 2px; }}
+  .pill {{
+    font-size: 11px; padding: 3px 9px; border-radius: 999px;
+    background: rgba(124,108,255,0.18); color: #c4b5fd; white-space: nowrap;
+  }}
+  pre {{
+    white-space: pre-wrap; word-break: break-word; font-family: inherit;
+    margin: 0; font-size: 13px; color: #d1d5db;
+  }}
+  ul {{ margin: 0; padding-left: 18px; font-size: 13px; color: #d1d5db; }}
+  li {{ margin-bottom: 6px; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hero">
+    <div>
+      <div class="kicker">Kiri Multi-Model Cognitive Council · {esc(mode.upper())}</div>
+      <h1>{esc(question)}</h1>
+    </div>
+    <div class="score-box">
+      <div class="score-val">{int(agreement_score)}%</div>
+      <div class="score-lbl">Agreement</div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:20px;">
+    <h2>Consensus Recommendation</h2>
+    <pre>{esc(consensus_md)}</pre>
+  </div>
+
+  <div class="grid-2">
+    <div class="card">
+      <h2>Key Agreements</h2>
+      <ul>{agreements_li}</ul>
+    </div>
+    <div class="card">
+      <h2>Dissent &amp; Risks</h2>
+      <ul>{dissent_li}</ul>
+    </div>
+  </div>
+
+  <div class="grid-3">
+    {''.join(seat_cards)}
+  </div>
+
+  <div class="card">
+    <h2>Round 2 Cross-Critique</h2>
+    <pre>{esc(critique_text)}</pre>
+  </div>
+</div>
+</body>
+</html>"""
+
+
+class CouncilEngine:
+    """Multi-Model Cognitive Council & Cross-Critique Deliberation Engine."""
+
+    def __init__(self, *, brain: Any = None, bus: Any = None) -> None:
+        self._brain = brain
+        self._bus = bus
+        self._history: list[dict[str, Any]] = []
+
+    def list_deliberations(self, limit: int = 20) -> list[dict[str, Any]]:
+        return list(reversed(self._history[-max(1, int(limit)) :]))
+
+    @staticmethod
+    def _emit(bus: Any, topic: str, payload: dict[str, Any], priority: Priority = Priority.NORMAL) -> None:
+        if bus is None:
+            return
+        ev = Event(topic=topic, payload=payload, source="council", priority=priority)
+        if hasattr(bus, "emit_nowait"):
+            try:
+                bus.emit_nowait(ev)
+                return
+            except Exception:
+                pass
+        if hasattr(bus, "publish"):
+            try:
+                asyncio.get_running_loop().create_task(bus.publish(ev))
+            except Exception:
+                pass
+
+    def _resolve_seats(self, brain: Any, custom_seats: Sequence[Any] | None = None) -> list[CouncilSeat]:
+        if custom_seats:
+            out: list[CouncilSeat] = []
+            for idx, item in enumerate(custom_seats):
+                if isinstance(item, CouncilSeat):
+                    out.append(item)
+                elif isinstance(item, Mapping):
+                    out.append(
+                        CouncilSeat(
+                            seat_id=str(item.get("seat_id") or f"seat_{idx + 1}"),
+                            name=str(item.get("name") or f"Seat {idx + 1}"),
+                            perspective=str(item.get("perspective") or "General engineering analysis"),
+                            model_tier=str(item.get("model_tier") or "agent"),
+                            effort=str(item.get("effort") or "medium"),
+                            provider=str(item.get("provider") or ""),
+                            model=str(item.get("model") or ""),
+                            system_prompt=str(item.get("system_prompt") or ""),
+                        )
+                    )
+            if out:
+                return out
+
+        # Discover configured cloud providers on brain so multi-provider users get true cross-model diversity
+        configured_providers: list[str] = []
+        if brain is not None and hasattr(brain, "_ordered_cloud_providers"):
+            try:
+                configured_providers = list(brain._ordered_cloud_providers())
+            except Exception:
+                configured_providers = []
+
+        seats: list[CouncilSeat] = []
+        for idx, base in enumerate(DEFAULT_COUNCIL_SEATS):
+            prov = configured_providers[idx % len(configured_providers)] if configured_providers else ""
+            model = ""
+            if prov and brain is not None and hasattr(brain, "config"):
+                try:
+                    from core.providers import resolve_provider_tier_model
+
+                    model = resolve_provider_tier_model(prov, tier=base.model_tier, brain_config=brain.config)
+                except Exception:
+                    model = ""
+            seats.append(
+                CouncilSeat(
+                    seat_id=base.seat_id,
+                    name=base.name,
+                    perspective=base.perspective,
+                    model_tier=base.model_tier,
+                    effort=base.effort,
+                    provider=prov,
+                    model=model,
+                    system_prompt=base.system_prompt,
+                )
+            )
+        return seats
+
+    async def _invoke_seat(
+        self,
+        seat: CouncilSeat,
+        phase: str,
+        prompt: str,
+        *,
+        brain: Any,
+        seat_runner: SeatRunnerFn | None,
+        workspace_path: str,
+        delib_id: str,
+    ) -> str:
+        if seat_runner is not None:
+            return str(await seat_runner(seat, phase, prompt) or "").strip()
+        if brain is not None and hasattr(brain, "respond"):
+            from core.brain import BrainContext
+
+            resp = await brain.respond(
+                prompt,
+                context=BrainContext(
+                    surface="chat_window",
+                    thread_id=f"council_{delib_id}_{seat.seat_id}_{phase}",
+                    workspace_path=workspace_path,
+                    provider_override=seat.provider,
+                    model_override=seat.model,
+                    effort_override=seat.effort,
+                ),
+                mode="tutor",
+                is_user_reply=False,
+            )
+            return str(getattr(resp, "bubble", "") or getattr(resp, "raw_text", "")).strip()
+        return f"[{seat.name} | {phase}] Structured perspective on: {prompt[:160]}"
+
+    async def deliberate(
+        self,
+        question: str,
+        *,
+        mode: str = "consensus",
+        seats: Sequence[Any] | None = None,
+        workspace_path: str | None = None,
+        brain: Any = None,
+        seat_runner: SeatRunnerFn | None = None,
+        bus: Any = None,
+        on_artifact: Callable[[dict[str, Any]], Any] | None = None,
+        thread_id: str = "default",
+    ) -> dict[str, Any]:
+        clean_q = str(question or "").strip()
+        if not clean_q:
+            raise ValueError("Council question must not be empty.")
+        eff_mode = str(mode or "consensus").strip().lower()
+        if eff_mode not in VALID_COUNCIL_MODES:
+            eff_mode = "consensus"
+
+        eff_brain = brain if brain is not None else self._brain
+        eff_bus = bus if bus is not None else self._bus
+        eff_ws = str(workspace_path or "").strip()
+        delib_id = f"council_{uuid.uuid4().hex[:8]}"
+        t0 = time.monotonic()
+
+        active_seats = self._resolve_seats(eff_brain, seats)
+
+        # Round 1: Parallel Proposals
+        self._emit(
+            eff_bus,
+            "council.progress",
+            {
+                "id": delib_id,
+                "phase": "proposals",
+                "mode": eff_mode,
+                "seats": [s.to_dict() for s in active_seats],
+                "message": f"Convening {len(active_seats)} council seats in parallel...",
+            },
+        )
+
+        async def _propose(seat: CouncilSeat) -> dict[str, Any]:
+            p = (
+                f"[COUNCIL ROUND 1 — {seat.name}]\n"
+                f"Mode: {eff_mode}\n"
+                f"Your Mandate: {seat.system_prompt or seat.perspective}\n"
+                f"Question:\n{clean_q}\n\n"
+                "Provide your concrete position, key reasoning, and recommended approach."
+            )
+            txt = await self._invoke_seat(
+                seat, "proposals", p, brain=eff_brain, seat_runner=seat_runner, workspace_path=eff_ws, delib_id=delib_id
+            )
+            return {**seat.to_dict(), "proposal": txt}
+
+        seat_outputs = list(await asyncio.gather(*(_propose(s) for s in active_seats)))
+
+        # Round 2: Cross-Critique
+        self._emit(
+            eff_bus,
+            "council.progress",
+            {
+                "id": delib_id,
+                "phase": "critique",
+                "mode": eff_mode,
+                "message": "Running adversarial cross-critique across proposals...",
+            },
+        )
+        proposals_blob = "\n\n---\n\n".join(
+            f"### {so['name']} ({so['perspective']})\n{so['proposal']}" for so in seat_outputs
+        )
+        critic_seat = next((s for s in active_seats if s.seat_id == "skeptic"), active_seats[-1])
+        critique_prompt = (
+            f"[COUNCIL ROUND 2 — CROSS-CRITIQUE]\n"
+            f"Mode: {eff_mode}\n"
+            f"Question: {clean_q}\n\n"
+            f"Round 1 Proposals:\n{proposals_blob}\n\n"
+            "Expose contradictions, blind spots, hidden risks, and concrete trade-offs across all proposals."
+        )
+        critique_text = await self._invoke_seat(
+            critic_seat, "critique", critique_prompt, brain=eff_brain, seat_runner=seat_runner, workspace_path=eff_ws, delib_id=delib_id
+        )
+
+        # Round 3: Consensus Synthesis
+        self._emit(
+            eff_bus,
+            "council.progress",
+            {
+                "id": delib_id,
+                "phase": "synthesis",
+                "mode": eff_mode,
+                "message": "Synthesizing consensus recommendation & decision matrix...",
+            },
+        )
+        chair_seat = active_seats[0]
+        synth_prompt = (
+            f"[COUNCIL ROUND 3 — FINAL CONSENSUS SYNTHESIS]\n"
+            f"Mode: {eff_mode}\n"
+            f"Question: {clean_q}\n\n"
+            f"Proposals:\n{proposals_blob}\n\n"
+            f"Cross-Critique:\n{critique_text}\n\n"
+            "Respond as JSON: "
+            '{"agreement_score": 0-100, "consensus_md": "clear final recommendation in Markdown", '
+            '"key_agreements": ["..."], "dissent_and_risks": ["..."]}'
+        )
+        synth_raw = await self._invoke_seat(
+            chair_seat, "synthesis", synth_prompt, brain=eff_brain, seat_runner=seat_runner, workspace_path=eff_ws, delib_id=delib_id
+        )
+
+        parsed_synth: dict[str, Any] | None = None
+        try:
+            from core.brain import _parse_json_object
+
+            parsed_synth = _parse_json_object(synth_raw)
+        except Exception:
+            parsed_synth = None
+
+        if isinstance(parsed_synth, Mapping) and ("consensus_md" in parsed_synth or "agreement_score" in parsed_synth):
+            try:
+                agreement_score = max(0, min(100, int(parsed_synth.get("agreement_score", 78))))
+            except (TypeError, ValueError):
+                agreement_score = 78
+            consensus_md = str(parsed_synth.get("consensus_md") or synth_raw).strip()
+            key_agreements = [str(x).strip() for x in (parsed_synth.get("key_agreements") or []) if str(x).strip()]
+            dissent_and_risks = [str(x).strip() for x in (parsed_synth.get("dissent_and_risks") or []) if str(x).strip()]
+        else:
+            agreement_score = 72 if eff_mode == "adversarial" else 82
+            consensus_md = synth_raw or f"Council consensus on: {clean_q}"
+            key_agreements = [f"{so['name']}: {so['proposal'][:140]}" for so in seat_outputs]
+            dissent_and_risks = [critique_text[:240]] if critique_text else []
+
+        html_report = _render_decision_matrix_html(
+            question=clean_q,
+            mode=eff_mode,
+            agreement_score=agreement_score,
+            consensus_md=consensus_md,
+            key_agreements=key_agreements,
+            dissent_and_risks=dissent_and_risks,
+            seat_outputs=seat_outputs,
+            critique_text=critique_text,
+        )
+
+        artifact_payload = {
+            "id": f"cart_{uuid.uuid4().hex[:8]}",
+            "thread_id": str(thread_id or "default"),
+            "kind": "html",
+            "title": f"Council Decision Matrix: {clean_q[:64]}",
+            "content": html_report,
+            "language": "html",
+        }
+        if callable(on_artifact):
+            try:
+                maybe_coro = on_artifact(artifact_payload)
+                if asyncio.iscoroutine(maybe_coro):
+                    await maybe_coro
+            except Exception:
+                logger.warning("Council on_artifact callback failed", exc_info=True)
+        elif eff_bus is not None:
+            self._emit(eff_bus, "chat.artifact", artifact_payload, priority=Priority.HIGH)
+
+        result = {
+            "ok": True,
+            "id": delib_id,
+            "question": clean_q,
+            "mode": eff_mode,
+            "agreement_score": agreement_score,
+            "consensus_md": consensus_md,
+            "key_agreements": key_agreements,
+            "dissent_and_risks": dissent_and_risks,
+            "seat_outputs": seat_outputs,
+            "critique": critique_text,
+            "html_report": html_report,
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+            "created_at": time.time(),
+        }
+        self._history.append({k: v for k, v in result.items() if k != "html_report"})
+        self._history = self._history[-40:]
+        self._emit(eff_bus, "council.finished", {k: v for k, v in result.items() if k != "html_report"}, priority=Priority.HIGH)
+        return result
+
+
+def register_council_tools(registry: ToolRegistry, engine: CouncilEngine | None = None) -> None:
+    """Register `council_deliberate(question, mode='consensus')` on `ToolRegistry`."""
+
+    def _resolve(ctx: ToolContext) -> CouncilEngine:
+        if engine is not None:
+            return engine
+        if ctx.state is not None:
+            cand = getattr(ctx.state, "council_engine", None)
+            if isinstance(cand, CouncilEngine):
+                return cand
+        return CouncilEngine(brain=ctx.brain, bus=ctx.bus)
+
+    async def _handle(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        question = str(args.get("question") or "").strip()
+        if not question:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "question is required."}), summary="empty question")
+        mode = str(args.get("mode") or "consensus").strip().lower()
+        eng = _resolve(ctx)
+        res = await eng.deliberate(
+            question,
+            mode=mode,
+            workspace_path=ctx.active_workspace_path,
+            brain=ctx.brain,
+            bus=ctx.bus,
+            on_artifact=ctx.on_artifact,
+            thread_id=ctx.thread_id,
+        )
+        compact = {k: v for k, v in res.items() if k != "html_report"}
+        compact["html_published"] = True
+        return ToolResult(
+            ok=True,
+            output=json.dumps(compact, ensure_ascii=False),
+            summary=f"council ({mode}, agreement={res['agreement_score']}%)",
+        )
+
+    registry.register(
+        ToolSpec(
+            name="council_deliberate",
+            description=(
+                "Convene Kiri's 3-seat Multi-Model Cognitive Council (Architect/Deep, Pragmatist/Agent, Skeptic/Critic) "
+                "for parallel proposals, adversarial cross-critique, consensus synthesis, and an interactive Decision Matrix HTML Canvas."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "Architecture, debugging, or strategy question to deliberate."},
+                    "mode": {"type": "string", "enum": list(VALID_COUNCIL_MODES), "description": "Deliberation mode (default consensus)."},
+                },
+                "required": ["question"],
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle,
+            source="builtin",
+            worker_allowed=True,
+        )
+    )

@@ -10,6 +10,7 @@ import { TopBar } from "./components/TopBar";
 import { VoiceOrbOverlay } from "./components/VoiceOrbOverlay";
 import { useWorkbenchStore } from "./store";
 import { CapabilitiesView } from "./views/CapabilitiesView";
+import { CommandCenterView } from "./views/CommandCenterView";
 import { MemoryJournalView } from "./views/MemoryJournalView";
 import { RunsView } from "./views/RunsView";
 import { wsClient } from "./ws";
@@ -99,6 +100,11 @@ export function App() {
         openSettingsModal("general");
         return;
       }
+      if (mod && !e.altKey && k === "0") {
+        e.preventDefault();
+        setNav("command");
+        return;
+      }
       if (mod && !e.altKey && k === "1") {
         e.preventDefault();
         setNav("chat");
@@ -174,6 +180,7 @@ export function App() {
               }}
               onDrop={handleChatDrop}
             >
+              {nav === "command" && <CommandCenterView />}
               {nav === "chat" && (
                 <>
                   <ChatStage />

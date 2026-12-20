@@ -1,10 +1,10 @@
 export type TrustMode = "plan" | "supervised" | "full_auto";
 export type ThemeId = "obsidian" | "midnight" | "daylight";
-export type NavSection = "chat" | "runs" | "capabilities" | "memory";
-export type CapabilitiesTab = "skills" | "mcp" | "automations" | "workflows";
+export type NavSection = "command" | "chat" | "runs" | "capabilities" | "memory";
+export type CapabilitiesTab = "skills" | "mcp" | "automations" | "workflows" | "forge";
 export type SettingsTab = "general" | "providers" | "voice" | "companion";
 export type CanvasMode = "preview" | "code" | "edit" | "diff";
-export type RunFilterKind = "all" | "active" | "teams" | "subagents" | "project_runs" | "shell_jobs" | "worker_jobs" | "rsi_runs";
+export type RunFilterKind = "all" | "active" | "missions" | "teams" | "subagents" | "project_runs" | "shell_jobs" | "worker_jobs" | "rsi_runs";
 
 export interface PyWebViewWindowState {
   frameless?: boolean;
@@ -550,4 +550,141 @@ export interface VoicePresetInfo {
   rate?: string;
   pitch?: string;
   style?: string;
+}
+
+export interface MissionInfo {
+  id: number | string;
+  name: string;
+  goal: string;
+  objective_criteria?: string;
+  workspace_path?: string;
+  cadence_s?: number;
+  status: "active" | "paused" | "completed" | string;
+  scratchpad_md?: string;
+  run_count?: number;
+  last_run_at?: string;
+  next_run_at?: string;
+  created_at?: string;
+}
+
+export interface MissionFinding {
+  id: number | string;
+  mission_id: number | string;
+  urgency: "actionable" | "important" | "info" | string;
+  title: string;
+  summary: string;
+  artifact_html?: string;
+  created_at?: string;
+  acknowledged?: boolean | number;
+}
+
+export interface ForgedToolInfo {
+  name: string;
+  description: string;
+  parameters?: Record<string, unknown>;
+  tier?: string;
+  enabled: boolean;
+  code?: string;
+  call_count?: number;
+  error_count?: number;
+  avg_ms?: number;
+  created_at?: string;
+}
+
+export interface ExperienceFix {
+  id: number;
+  error_signature: string;
+  tool_name?: string;
+  workspace_scope?: string;
+  root_cause?: string;
+  winning_fix: string;
+  success_count?: number;
+  last_seen_at?: string;
+}
+
+export interface ExperiencePlaybook {
+  id: number;
+  title: string;
+  trigger_pattern?: string;
+  workspace_scope?: string;
+  steps?: string[];
+  steps_json?: string;
+  summary?: string;
+  success_count?: number;
+  avg_duration_ms?: number;
+}
+
+export interface GraphNode {
+  id: number | string;
+  name: string;
+  kind: string;
+  description?: string;
+  weight?: number;
+}
+
+export interface GraphEdge {
+  id?: number | string;
+  source_id: number | string;
+  target_id: number | string;
+  source_name?: string;
+  target_name?: string;
+  relation: string;
+  evidence?: string;
+  weight?: number;
+}
+
+export interface GraphSnapshot {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  stats?: {
+    total_fixes?: number;
+    total_playbooks?: number;
+    total_nodes?: number;
+    total_edges?: number;
+  };
+}
+
+export interface CheckpointInfo {
+  id: string;
+  checkpoint_id?: string;
+  workspace_path?: string;
+  label?: string;
+  source?: string;
+  file_count?: number;
+  total_bytes?: number;
+  created_at?: string | number;
+}
+
+export interface CommandCenterOverview {
+  ok: boolean;
+  missions: MissionInfo[];
+  findings: MissionFinding[];
+  forged_tools: ForgedToolInfo[];
+  checkpoints: CheckpointInfo[];
+  experience_stats: {
+    total_fixes?: number;
+    total_playbooks?: number;
+    total_nodes?: number;
+    total_edges?: number;
+  };
+  recent_fixes: ExperienceFix[];
+  knowledge_status: KnowledgeStatus;
+  active_teams: TeamRunInfo[];
+  workflows: WorkflowDef[];
+  vitals: {
+    mood?: string;
+    trust_mode?: string;
+    workspace?: string;
+    cpu_percent?: number;
+    ram_percent?: number;
+  };
+}
+
+export interface CouncilResult {
+  consensus_md?: string;
+  agreement_score?: number;
+  key_agreements?: string[];
+  dissent_and_risks?: string[];
+  seat_outputs?: Array<Record<string, unknown>>;
+  html_report?: string;
 }

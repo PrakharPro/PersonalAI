@@ -9,10 +9,14 @@ import type {
   CanvasMode,
   CapabilitiesTab,
   ChatMessage,
+  CheckpointInfo,
   CompanionRuntimeState,
+  ForgedToolInfo,
   McpPreset,
   McpServerInfo,
   MergeQueueState,
+  MissionFinding,
+  MissionInfo,
   NavSection,
   PersonaSettingsState,
   ProjectRunInfo,
@@ -580,6 +584,18 @@ export interface WorkbenchStore {
   injectComposerRef: (ref: string) => void;
   updateActiveArtifactContent: (content: string) => void;
   handleV6Event: (msg: Record<string, unknown>) => void;
+
+  // v7 APEX state
+  councilMode: boolean;
+  setCouncilMode: (enabled: boolean) => void;
+  missions: MissionInfo[];
+  missionFindings: MissionFinding[];
+  refreshMissions: () => Promise<void>;
+  forgedTools: ForgedToolInfo[];
+  refreshForgedTools: () => Promise<void>;
+  checkpoints: CheckpointInfo[];
+  refreshCheckpoints: () => Promise<void>;
+  appendLocalMessages: (msgs: ChatMessage[], threadId?: string) => void;
 }
 
 function withSyncedActive<T extends WorkbenchStore>(next: T): T {
@@ -712,6 +728,11 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
     composerInjectedText: "",
     composerInjectedRef: "",
     composerDraftNonce: 0,
+    councilMode: false,
+    missions: [],
+    missionFindings: [],
+    forgedTools: [],
+    checkpoints: [],
     commandPaletteOpen: false,
     settingsModalOpen: false,
     settingsTab: "general",
@@ -2378,7 +2399,59 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
         void get().refreshTeams();
       } else if (topic.startsWith("workflow.")) {
         void get().refreshWorkflows();
+      } else if (topic.startsWith("mission.")) {
+        void get().refreshMissions();
+      } else if (topic.startsWith("forge.")) {
+        void get().refreshForgedTools();
+      } else if (topic.startsWith("checkpoint.")) {
+        void get().refreshCheckpoints();
       }
     },
+
+    setCouncilMode: (enabled) => set({ councilMode: enabled }),
+
+    refreshMissions: async () => {
+      try {
+        const res = await api.listMissions();
+        set({
+          missions: Array.isArray(res.missions) ? res.missions : [],
+          missionFindings: Array.isArray(res.findings) ? res.findings : [],
+        });
+      } catch {
+        // ignore
+      }
+    },
+
+    refreshForgedTools: async () => {
+      try {
+        const res = await api.listForgedTools();
+        set({ forgedTools: Array.isArray(res.tools) ? res.tools : [] });
+      } catch {
+        // ignore
+      }
+    },
+
+    refreshCheckpoints: async () => {
+      try {
+        const ws = get().runtime.active_workspace_path || "";
+        const res = await api.listCheckpoints(ws);
+        set({ checkpoints: Array.isArray(res.checkpoints) ? res.checkpoints : [] });
+      } catch {
+        // ignore
+      }
+    },
+
+    appendLocalMessages: (msgs, threadId) =>
+      set((s) => {
+        const tid = threadId || s.runtime.active_thread_id || "default";
+        const prev = s.messagesByThread[tid] || [];
+        return withSyncedActive({
+          ...s,
+          messagesByThread: {
+            ...s.messagesByThread,
+            [tid]: [...prev, ...msgs],
+          },
+        });
+      }),
   };
 });

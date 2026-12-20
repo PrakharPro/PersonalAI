@@ -1,11 +1,20 @@
 import type {
   AttachmentMeta,
   AutomationItem,
+  CheckpointInfo,
+  CommandCenterOverview,
+  CouncilResult,
+  ExperienceFix,
+  ExperiencePlaybook,
+  ForgedToolInfo,
+  GraphSnapshot,
   KnowledgeFolder,
   KnowledgeSearchHit,
   KnowledgeStatus,
   MemoryRecordItem,
   MergeQueueState,
+  MissionFinding,
+  MissionInfo,
   OpenLoopItem,
   ProjectRunInfo,
   RsiBacklogItem,
@@ -348,6 +357,105 @@ export const api = {
     req<{ ok: boolean; presets: VoicePresetInfo[]; presets_map?: Record<string, VoicePresetInfo> }>(
       "/api/voice/presets"
     ),
+
+  // v7 APEX Command Center, Missions, Tool Forge, Experience Graph, Council & Checkpoints
+  commandCenterOverview: () => req<CommandCenterOverview>("/api/command-center/overview"),
+
+  listMissions: () =>
+    req<{ ok: boolean; available?: boolean; missions: MissionInfo[]; findings: MissionFinding[] }>("/api/missions"),
+  createMission: (payload: {
+    name: string;
+    goal: string;
+    objective_criteria?: string;
+    workspace_path?: string;
+    cadence_s?: number;
+  }) =>
+    req<{ ok: boolean; mission: MissionInfo }>("/api/missions", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateMission: (id: number | string, patch: Partial<MissionInfo>) =>
+    req<{ ok: boolean; mission: MissionInfo }>(`/api/missions/${encodeURIComponent(String(id))}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  deleteMission: (id: number | string) =>
+    req<{ ok: boolean }>(`/api/missions/${encodeURIComponent(String(id))}`, { method: "DELETE" }),
+  runMissionNow: (id: number | string) =>
+    req<{ ok: boolean; result?: Record<string, unknown> }>(
+      `/api/missions/${encodeURIComponent(String(id))}/run`,
+      { method: "POST", body: JSON.stringify({}) }
+    ),
+  ackMissionFinding: (id: number | string) =>
+    req<{ ok: boolean }>(`/api/missions/findings/${encodeURIComponent(String(id))}/ack`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+
+  listForgedTools: () =>
+    req<{ ok: boolean; available?: boolean; tools: ForgedToolInfo[] }>("/api/forge/tools"),
+  getForgedTool: (name: string) =>
+    req<{ ok: boolean; tool: ForgedToolInfo }>(`/api/forge/tools/${encodeURIComponent(name)}`),
+  forgeTool: (payload: {
+    name: string;
+    description: string;
+    parameters?: Record<string, unknown>;
+    code: string;
+    test_code?: string;
+    tier?: string;
+  }) =>
+    req<{ ok: boolean; tool?: ForgedToolInfo; result?: Record<string, unknown>; error?: string }>(
+      "/api/forge/tools",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  testForgedTool: (name: string) =>
+    req<{ ok: boolean; result?: Record<string, unknown> }>(
+      `/api/forge/tools/${encodeURIComponent(name)}/test`,
+      { method: "POST", body: JSON.stringify({}) }
+    ),
+  toggleForgedTool: (name: string, enabled: boolean) =>
+    req<{ ok: boolean; enabled: boolean }>(`/api/forge/tools/${encodeURIComponent(name)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled }),
+    }),
+  deleteForgedTool: (name: string) =>
+    req<{ ok: boolean }>(`/api/forge/tools/${encodeURIComponent(name)}`, { method: "DELETE" }),
+
+  experienceGraph: () => req<{ ok: boolean } & GraphSnapshot>("/api/experience/graph"),
+  experiencePlaybooks: () => req<{ ok: boolean; playbooks: ExperiencePlaybook[] }>("/api/experience/playbooks"),
+  experienceFixes: () => req<{ ok: boolean; fixes: ExperienceFix[] }>("/api/experience/fixes"),
+  experienceSearch: (query: string, workspace = "") =>
+    req<{ ok: boolean; fixes: ExperienceFix[]; playbooks: ExperiencePlaybook[]; graph: GraphSnapshot }>(
+      "/api/experience/search",
+      { method: "POST", body: JSON.stringify({ query, ...(workspace ? { workspace } : {}) }) }
+    ),
+
+  councilDeliberate: (payload: { question: string; mode?: "consensus" | "adversarial" | "code_audit"; workspace?: string; thread_id?: string }) =>
+    req<{ ok: boolean; result: CouncilResult; artifact?: Record<string, unknown> | null }>(
+      "/api/council/deliberate",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  listCheckpoints: (workspace = "") =>
+    req<{ ok: boolean; available?: boolean; checkpoints: CheckpointInfo[] }>(
+      `/api/checkpoints${workspace ? `?workspace=${encodeURIComponent(workspace)}` : ""}`
+    ),
+  createCheckpoint: (payload: { workspace?: string; label?: string; source?: string }) =>
+    req<{ ok: boolean; checkpoint: CheckpointInfo }>("/api/checkpoints", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  diffCheckpoint: (id: string) =>
+    req<{ ok: boolean; added?: string[]; modified?: string[]; deleted?: string[]; unified_diff?: string }>(
+      `/api/checkpoints/${encodeURIComponent(id)}/diff`
+    ),
+  restoreCheckpoint: (id: string, create_safety_backup = true) =>
+    req<{ ok: boolean; result?: Record<string, unknown> }>(
+      `/api/checkpoints/${encodeURIComponent(id)}/restore`,
+      { method: "POST", body: JSON.stringify({ create_safety_backup }) }
+    ),
+  deleteCheckpoint: (id: string) =>
+    req<{ ok: boolean }>(`/api/checkpoints/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
   sendApproval: (approval_id: string, decision: "approve" | "deny", thread_id?: string) =>
     req<{ ok: boolean; decision?: string }>("/api/chat/approval", {

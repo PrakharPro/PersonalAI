@@ -319,12 +319,17 @@ async def run_backend(
     from core.tools.registry import ToolRegistry
     from core.automations import AutomationEngine, register_automation_tools
     from core.computer_use import ComputerUseAgent, register_computer_use_tools
+    from core.council import CouncilEngine, register_council_tools
     from core.indexer import KnowledgeIndexer
+    from core.learning import ExperienceEngine, register_learning_tools
+    from core.missions import MissionEngine, register_mission_tools
     from core.research import DeepResearchEngine, register_research_tools
     from core.scheduler import TaskScheduler, register_scheduler_tools
     from core.skills import SkillManager, register_skill_tools
+    from core.snapshots import CheckpointManager, register_snapshot_tools
     from core.subagents import SubagentManager, register_subagent_tools
     from core.team import TeamCoordinator, register_team_tools
+    from core.tool_forge import ToolForge, register_forge_tools
     from core.tools.doc_media_tools import register_doc_media_tools
     from core.tools.fs_tools import register_fs_tools
     from core.tools.gui_tools import register_gui_tools, start_gui_kill_hotkey, stop_gui_kill_hotkey
@@ -412,6 +417,38 @@ async def run_backend(
     computer_use_agent = ComputerUseAgent()
     setattr(state, "computer_use_agent", computer_use_agent)
     register_computer_use_tools(tool_registry, computer_use_agent)
+
+    # Kiri v7 APEX capability engines (Self-Learning Graph, Tool Forge, Checkpoints, Missions OS, Cognitive Council)
+    experience_engine = ExperienceEngine(db_path=PROJECT_ROOT / "data" / "experience_graph.db", bus=bus)
+    experience_engine.initialize()
+    setattr(state, "experience_engine", experience_engine)
+    register_learning_tools(tool_registry, experience_engine)
+
+    tool_forge = ToolForge(registry=tool_registry, forged_dir=PROJECT_ROOT / "skills" / "forged_tools", bus=bus)
+    forged_loaded = tool_forge.load_all()
+    if forged_loaded:
+        logger.info("Hot-loaded %d persisted forged tool(s)", len(forged_loaded))
+    setattr(state, "tool_forge", tool_forge)
+    register_forge_tools(tool_registry, tool_forge)
+
+    checkpoint_manager = CheckpointManager(store_dir=PROJECT_ROOT / "data" / "checkpoints", bus=bus)
+    setattr(state, "checkpoint_manager", checkpoint_manager)
+    register_snapshot_tools(tool_registry, checkpoint_manager)
+
+    mission_engine = MissionEngine(
+        db_path=PROJECT_ROOT / "data" / "missions.db",
+        bus=bus,
+        brain=brain,
+        registry=tool_registry,
+        state=state,
+    )
+    mission_engine.initialize()
+    setattr(state, "mission_engine", mission_engine)
+    register_mission_tools(tool_registry, mission_engine)
+
+    council_engine = CouncilEngine(brain=brain, bus=bus)
+    setattr(state, "council_engine", council_engine)
+    register_council_tools(tool_registry, council_engine)
 
     rsi_config = RSIConfig.from_mapping(rsi_cfg_raw, worker_cfg=worker_cfg)
     rsi_orchestrator: RSIOrchestrator | None = None
@@ -636,6 +673,7 @@ async def run_backend(
             await scheduler.start()
         if automation_engine is not None:
             await automation_engine.start()
+        await mission_engine.start()
         if autonomous_rsi_daemon is not None:
             await autonomous_rsi_daemon.start()
         start_gui_kill_hotkey(bus=bus)
@@ -689,6 +727,11 @@ async def run_backend(
                     workflow_engine=workflow_engine,
                     research_engine=research_engine,
                     computer_use_agent=computer_use_agent,
+                    experience_engine=experience_engine,
+                    tool_forge=tool_forge,
+                    checkpoint_manager=checkpoint_manager,
+                    mission_engine=mission_engine,
+                    council_engine=council_engine,
                     ws_url=f"ws://{ws_host_eff}:{bound_ws_port}",
                 )
                 workbench_server = WorkbenchServer(
@@ -826,6 +869,15 @@ async def run_backend(
             logger.warning("Failed closing KnowledgeIndexer on shutdown", exc_info=True)
         if automation_engine is not None:
             await automation_engine.stop()
+        await mission_engine.stop()
+        try:
+            await asyncio.to_thread(mission_engine.close)
+        except Exception:
+            logger.warning("Failed closing MissionEngine on shutdown", exc_info=True)
+        try:
+            await asyncio.to_thread(experience_engine.close)
+        except Exception:
+            logger.warning("Failed closing ExperienceEngine on shutdown", exc_info=True)
         if scheduler is not None:
             await scheduler.stop()
         try:

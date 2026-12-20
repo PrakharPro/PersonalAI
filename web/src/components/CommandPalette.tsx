@@ -8,9 +8,15 @@ import {
   FolderGit2,
   GitBranch,
   Globe,
+  Hammer,
+  History,
+  Home,
   MessageSquare,
+  Network,
+  Orbit,
   Palette,
   Plus,
+  Scale,
   Search,
   Settings,
   Shield,
@@ -55,6 +61,10 @@ export function CommandPalette() {
   const terminalOpen = useWorkbenchStore((s) => s.terminalOpen);
   const setVoiceOrbOpen = useWorkbenchStore((s) => s.setVoiceOrbOpen);
   const injectComposerPrompt = useWorkbenchStore((s) => s.injectComposerPrompt);
+  const setCapabilitiesTab = useWorkbenchStore((s) => s.setCapabilitiesTab);
+  const councilMode = useWorkbenchStore((s) => s.councilMode);
+  const setCouncilMode = useWorkbenchStore((s) => s.setCouncilMode);
+  const refreshCheckpoints = useWorkbenchStore((s) => s.refreshCheckpoints);
 
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
@@ -162,6 +172,72 @@ export function CommandPalette() {
           close();
           void api.knowledgeIndex({ workspace: runtime.active_workspace_path || undefined }).catch(() => {});
           setNav("memory");
+        },
+      },
+      {
+        id: "act:command-center",
+        group: "Actions",
+        label: "Open Command Center (APEX Cockpit)",
+        hint: "Ctrl+0",
+        icon: Home,
+        onSelect: () => {
+          close();
+          setNav("command");
+        },
+      },
+      {
+        id: "act:create-checkpoint",
+        group: "Actions",
+        label: "Create Workspace Checkpoint",
+        icon: History,
+        onSelect: () => {
+          close();
+          void api
+            .createCheckpoint({ workspace: runtime.active_workspace_path || undefined, label: "Palette snapshot" })
+            .then(() => refreshCheckpoints())
+            .catch(() => {});
+        },
+      },
+      {
+        id: "act:launch-mission",
+        group: "Actions",
+        label: "Launch Autonomous Mission",
+        icon: Orbit,
+        onSelect: () => {
+          close();
+          setNav("runs");
+        },
+      },
+      {
+        id: "act:open-forge",
+        group: "Actions",
+        label: "Open Tool Forge (Live Python Tools)",
+        icon: Hammer,
+        onSelect: () => {
+          close();
+          setCapabilitiesTab("forge");
+          setNav("capabilities");
+        },
+      },
+      {
+        id: "act:open-graph",
+        group: "Actions",
+        label: "Open Knowledge Graph & Learned Fixes",
+        icon: Network,
+        onSelect: () => {
+          close();
+          setNav("memory");
+        },
+      },
+      {
+        id: "act:toggle-council",
+        group: "Actions",
+        label: councilMode ? "Disable Council Mode" : "Toggle Council Mode (3-Seat Deliberation)",
+        icon: Scale,
+        onSelect: () => {
+          close();
+          setCouncilMode(!councilMode);
+          setNav("chat");
         },
       },
       {

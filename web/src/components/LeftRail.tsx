@@ -6,6 +6,7 @@ import {
   Download,
   FolderGit2,
   GitBranch,
+  Home,
   MessageSquare,
   MoreHorizontal,
   Pencil,
@@ -23,9 +24,10 @@ import type { NavSection, ThreadSummary } from "../types";
 import { WorkspaceExplorer } from "./WorkspaceExplorer";
 
 const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof MessageSquare; shortcut: string }> = [
+  { id: "command", label: "Home", icon: Home, shortcut: "Ctrl+0" },
   { id: "chat", label: "Chat", icon: MessageSquare, shortcut: "Ctrl+1" },
   { id: "runs", label: "Runs", icon: Cpu, shortcut: "Ctrl+2" },
-  { id: "capabilities", label: "Capabilities", icon: Workflow, shortcut: "Ctrl+3" },
+  { id: "capabilities", label: "Caps", icon: Workflow, shortcut: "Ctrl+3" },
   { id: "memory", label: "Memory", icon: Brain, shortcut: "Ctrl+4" },
 ];
 
@@ -153,7 +155,7 @@ export function LeftRail() {
           </button>
         </div>
 
-        <div className="grid grid-cols-4 gap-1">
+        <div className="grid grid-cols-5 gap-1">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = nav === item.id;
@@ -162,7 +164,8 @@ export function LeftRail() {
                 key={item.id}
                 type="button"
                 onClick={() => setNav(item.id)}
-                title={`${item.label} (${item.shortcut})`}
+                title={`${item.id === "capabilities" ? "Capabilities" : item.id === "command" ? "APEX Command Center" : item.label} (${item.shortcut})`}
+                aria-label={item.id === "capabilities" ? "Capabilities" : item.id === "command" ? "Command Center" : item.label}
                 aria-current={active ? "page" : undefined}
                 className={`relative flex flex-col items-center justify-center gap-1 py-2 rounded-lg text-[10.5px] font-medium transition ${
                   active

@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { countActiveRuns, useWorkbenchStore } from "../store";
+import { CheckpointsPopover } from "./CheckpointsPopover";
 import { GitSyncPopover } from "./GitSyncPopover";
 
 export function TopBar() {
@@ -285,6 +286,7 @@ export function TopBar() {
           </button>
         )}
 
+        <CheckpointsPopover />
         <GitSyncPopover />
 
         {/* Companion / DND quick popover */}

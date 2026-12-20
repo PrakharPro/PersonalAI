@@ -15,10 +15,11 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { KnowledgeGraphView } from "../components/KnowledgeGraphView";
 import { useWorkbenchStore } from "../store";
 import type { KnowledgeFolder, KnowledgeSearchHit, KnowledgeStatus, MemoryRecordItem, OpenLoopItem } from "../types";
 
-type MemoryTab = "facts" | "loops" | "diary" | "activity" | "knowledge";
+type MemoryTab = "facts" | "loops" | "diary" | "activity" | "knowledge" | "graph";
 
 const CATEGORIES = ["facts", "preferences", "goals", "projects", "decisions", "workflows", "habits", "entities"];
 
@@ -148,6 +149,7 @@ export function MemoryJournalView() {
 
   const tabs: Array<{ id: MemoryTab; label: string; count: number }> = [
     { id: "facts", label: "Facts & Preferences", count: memories.length },
+    { id: "graph", label: "Graph & Learning", count: 0 },
     { id: "knowledge", label: "Knowledge & Codebase RAG", count: Number(ragStatus.chunks ?? ragStatus.chunk_count ?? 0) },
     { id: "loops", label: "Open Loops", count: openLoops.length },
     { id: "diary", label: "Episodic Diary", count: diary.length },
@@ -384,6 +386,9 @@ export function MemoryJournalView() {
             )}
           </div>
         )}
+
+        {/* GRAPH & LEARNING */}
+        {tab === "graph" && <KnowledgeGraphView />}
 
         {/* KNOWLEDGE & CODEBASE RAG */}
         {tab === "knowledge" && (

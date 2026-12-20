@@ -236,6 +236,11 @@ class WorkbenchContext:
     workflow_engine: Any = None
     research_engine: Any = None
     computer_use_agent: Any = None
+    experience_engine: Any = None
+    tool_forge: Any = None
+    checkpoint_manager: Any = None
+    mission_engine: Any = None
+    council_engine: Any = None
     ws_url: str = "ws://127.0.0.1:8765"
     web_dist_dir: Path | None = None
     repo_root: Path | None = None
@@ -407,6 +412,141 @@ def _resolve_research_engine(wctx: WorkbenchContext) -> Any:
         return inst
     except Exception:
         logger.debug("DeepResearchEngine unavailable", exc_info=True)
+        return None
+
+
+def _v7_data_dir(wctx: WorkbenchContext) -> Path:
+    mem_db = getattr(wctx.memory, "db_path", None) if wctx.memory is not None else None
+    if mem_db is not None and str(mem_db) != ":memory:":
+        return Path(mem_db).resolve(strict=False).parent
+    return _get_repo_root(wctx) / "data"
+
+
+def _resolve_experience_engine(wctx: WorkbenchContext) -> Any:
+    if wctx.experience_engine is not None:
+        return wctx.experience_engine
+    if wctx.state is not None and getattr(wctx.state, "experience_engine", None) is not None:
+        return getattr(wctx.state, "experience_engine")
+    try:
+        from core.learning import ExperienceEngine
+
+        sig = inspect.signature(ExperienceEngine.__init__)
+        kwargs: dict[str, Any] = {}
+        if "db_path" in sig.parameters:
+            kwargs["db_path"] = _v7_data_dir(wctx) / "experience_graph.db"
+        if "bus" in sig.parameters:
+            kwargs["bus"] = wctx.bus
+        inst = ExperienceEngine(**kwargs)
+        if hasattr(inst, "initialize"):
+            inst.initialize()
+        wctx.experience_engine = inst
+        return inst
+    except Exception:
+        logger.debug("ExperienceEngine unavailable", exc_info=True)
+        return None
+
+
+def _resolve_tool_forge(wctx: WorkbenchContext) -> Any:
+    if wctx.tool_forge is not None:
+        return wctx.tool_forge
+    if wctx.state is not None and getattr(wctx.state, "tool_forge", None) is not None:
+        return getattr(wctx.state, "tool_forge")
+    try:
+        from core.tool_forge import ToolForge
+
+        sig = inspect.signature(ToolForge.__init__)
+        kwargs: dict[str, Any] = {}
+        if "registry" in sig.parameters:
+            kwargs["registry"] = wctx.tools
+        if "forged_dir" in sig.parameters:
+            kwargs["forged_dir"] = _v7_data_dir(wctx) / "forged_tools"
+        if "bus" in sig.parameters:
+            kwargs["bus"] = wctx.bus
+        inst = ToolForge(**kwargs)
+        if hasattr(inst, "load_all"):
+            inst.load_all()
+        wctx.tool_forge = inst
+        return inst
+    except Exception:
+        logger.debug("ToolForge unavailable", exc_info=True)
+        return None
+
+
+def _resolve_checkpoint_manager(wctx: WorkbenchContext) -> Any:
+    if wctx.checkpoint_manager is not None:
+        return wctx.checkpoint_manager
+    if wctx.state is not None and getattr(wctx.state, "checkpoint_manager", None) is not None:
+        return getattr(wctx.state, "checkpoint_manager")
+    try:
+        from core.snapshots import CheckpointManager
+
+        sig = inspect.signature(CheckpointManager.__init__)
+        kwargs: dict[str, Any] = {}
+        if "store_dir" in sig.parameters:
+            kwargs["store_dir"] = _v7_data_dir(wctx) / "checkpoints"
+        elif "base_dir" in sig.parameters:
+            kwargs["base_dir"] = _v7_data_dir(wctx) / "checkpoints"
+        elif "root_dir" in sig.parameters:
+            kwargs["root_dir"] = _v7_data_dir(wctx) / "checkpoints"
+        if "bus" in sig.parameters:
+            kwargs["bus"] = wctx.bus
+        inst = CheckpointManager(**kwargs)
+        wctx.checkpoint_manager = inst
+        return inst
+    except Exception:
+        logger.debug("CheckpointManager unavailable", exc_info=True)
+        return None
+
+
+def _resolve_mission_engine(wctx: WorkbenchContext) -> Any:
+    if wctx.mission_engine is not None:
+        return wctx.mission_engine
+    if wctx.state is not None and getattr(wctx.state, "mission_engine", None) is not None:
+        return getattr(wctx.state, "mission_engine")
+    try:
+        from core.missions import MissionEngine
+
+        sig = inspect.signature(MissionEngine.__init__)
+        kwargs: dict[str, Any] = {}
+        if "db_path" in sig.parameters:
+            kwargs["db_path"] = _v7_data_dir(wctx) / "missions.db"
+        if "bus" in sig.parameters:
+            kwargs["bus"] = wctx.bus
+        if "brain" in sig.parameters:
+            kwargs["brain"] = wctx.brain
+        if "tools" in sig.parameters:
+            kwargs["tools"] = wctx.tools
+        if "memory" in sig.parameters:
+            kwargs["memory"] = wctx.memory
+        inst = MissionEngine(**kwargs)
+        if hasattr(inst, "initialize"):
+            inst.initialize()
+        wctx.mission_engine = inst
+        return inst
+    except Exception:
+        logger.debug("MissionEngine unavailable", exc_info=True)
+        return None
+
+
+def _resolve_council_engine(wctx: WorkbenchContext) -> Any:
+    if wctx.council_engine is not None:
+        return wctx.council_engine
+    if wctx.state is not None and getattr(wctx.state, "council_engine", None) is not None:
+        return getattr(wctx.state, "council_engine")
+    try:
+        from core.council import CouncilEngine
+
+        sig = inspect.signature(CouncilEngine.__init__)
+        kwargs: dict[str, Any] = {}
+        if "brain" in sig.parameters:
+            kwargs["brain"] = wctx.brain
+        if "bus" in sig.parameters:
+            kwargs["bus"] = wctx.bus
+        inst = CouncilEngine(**kwargs)
+        wctx.council_engine = inst
+        return inst
+    except Exception:
+        logger.debug("CouncilEngine unavailable", exc_info=True)
         return None
 
 
@@ -3446,6 +3586,18 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             "workflow.run.finished",
             "research.progress",
             "computer_use.step",
+            "mission.run.started",
+            "mission.finding",
+            "mission.run.finished",
+            "forge.tool.updated",
+            "council.progress",
+            "council.finished",
+            "experience.updated",
+            "experience.fix.recorded",
+            "experience.playbook.recorded",
+            "experience.graph.updated",
+            "checkpoint.created",
+            "checkpoint.restored",
         )
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
         unsubs: list[Any] = []
@@ -3823,6 +3975,387 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             pass
         return JSONResponse({"ok": True, "presets": list(presets.values()), "presets_map": presets})
 
+    # --- v7 APEX Command Center, Missions, Tool Forge, Experience Graph, Council & Checkpoints ---
+    async def api_command_center_overview(_request: Request) -> JSONResponse:
+        me = _resolve_mission_engine(wctx)
+        tf = _resolve_tool_forge(wctx)
+        cm = _resolve_checkpoint_manager(wctx)
+        ee = _resolve_experience_engine(wctx)
+        idx = _resolve_indexer(wctx)
+        tc = _resolve_team_coordinator(wctx)
+        we = _resolve_workflow_engine(wctx)
+
+        missions = await asyncio.to_thread(me.list_missions) if (me and hasattr(me, "list_missions")) else []
+        findings = await asyncio.to_thread(me.list_findings, None, limit=20) if (me and hasattr(me, "list_findings")) else []
+        forged = await asyncio.to_thread(tf.list_tools) if (tf and hasattr(tf, "list_tools")) else []
+        ckpts = await asyncio.to_thread(cm.list_checkpoints, None, limit=15) if (cm and hasattr(cm, "list_checkpoints")) else []
+        graph_snap = await asyncio.to_thread(ee.get_graph_snapshot, limit_nodes=40) if (ee and hasattr(ee, "get_graph_snapshot")) else {}
+        recent_fixes = await asyncio.to_thread(ee.list_fixes, limit=8) if (ee and hasattr(ee, "list_fixes")) else []
+        rag_status = await asyncio.to_thread(idx.get_status) if (idx and hasattr(idx, "get_status")) else {"files": 0, "chunks": 0}
+        teams = tc.list_runs(limit=15) if (tc and hasattr(tc, "list_runs")) else []
+        workflows = we.list_workflows() if (we and hasattr(we, "list_workflows")) else []
+
+        active_teams = [t for t in _to_jsonable(teams) if str(t.get("status", "")).lower() in ("running", "queued")]
+        exp_stats = (
+            graph_snap.get("stats", {})
+            if isinstance(graph_snap, Mapping)
+            else {"total_fixes": 0, "total_playbooks": 0, "total_nodes": 0, "total_edges": 0}
+        )
+        st = wctx.state
+        vitals = {
+            "mood": str(getattr(st, "mood", "chill") or "chill") if st else "chill",
+            "trust_mode": str(getattr(st, "trust_mode", "full_auto") or "full_auto") if st else "full_auto",
+            "workspace": str(getattr(st, "active_workspace_path", "") or "") if st else "",
+            "cpu_percent": float(getattr(st, "cpu_percent", 0.0) or 0.0) if st else 0.0,
+            "ram_percent": float(getattr(st, "ram_percent", 0.0) or 0.0) if st else 0.0,
+        }
+        return JSONResponse(
+            {
+                "ok": True,
+                "missions": _to_jsonable(missions),
+                "findings": _to_jsonable(findings),
+                "forged_tools": _to_jsonable(forged),
+                "checkpoints": _to_jsonable(ckpts),
+                "experience_stats": _to_jsonable(exp_stats),
+                "recent_fixes": _to_jsonable(recent_fixes),
+                "knowledge_status": _to_jsonable(rag_status),
+                "active_teams": active_teams,
+                "workflows": _to_jsonable(workflows),
+                "vitals": vitals,
+            }
+        )
+
+    # --- Autonomous Missions ---
+    async def api_missions(request: Request) -> JSONResponse:
+        me = _resolve_mission_engine(wctx)
+        if me is None:
+            if request.method == "GET":
+                return JSONResponse({"ok": True, "available": False, "missions": [], "findings": []})
+            return JSONResponse({"ok": False, "error": "MissionEngine unavailable"}, status_code=503)
+        if request.method == "GET":
+            status_f = str(request.query_params.get("status") or "").strip() or None
+            missions = await asyncio.to_thread(me.list_missions, status=status_f)
+            findings = await asyncio.to_thread(me.list_findings, None, limit=40) if hasattr(me, "list_findings") else []
+            return JSONResponse({"ok": True, "available": True, "missions": _to_jsonable(missions), "findings": _to_jsonable(findings)})
+        body = await _json_body(request)
+        name = str(body.get("name") or "").strip()
+        goal = str(body.get("goal") or "").strip()
+        if not name or not goal:
+            return JSONResponse({"ok": False, "error": "Missing mission name or goal"}, status_code=400)
+        ws_raw = str(body.get("workspace_path") or body.get("workspace") or "").strip()
+        if not ws_raw and wctx.state is not None:
+            ws_raw = str(getattr(wctx.state, "active_workspace_path", "") or "")
+        created = await asyncio.to_thread(
+            me.create_mission,
+            name,
+            goal,
+            objective_criteria=str(body.get("objective_criteria") or ""),
+            workspace_path=ws_raw,
+            cadence_s=max(30, int(body.get("cadence_s") or 1800)),
+            status=str(body.get("status") or "active"),
+        )
+        return JSONResponse({"ok": True, "mission": _to_jsonable(created)})
+
+    async def api_mission_item(request: Request) -> JSONResponse:
+        me = _resolve_mission_engine(wctx)
+        if me is None:
+            return JSONResponse({"ok": False, "error": "MissionEngine unavailable"}, status_code=503)
+        raw_id = str(request.path_params.get("mission_id") or "").strip()
+        mid: Any = int(raw_id) if raw_id.isdigit() else raw_id
+        if request.method == "DELETE":
+            deleted = await asyncio.to_thread(me.delete_mission, mid)
+            return JSONResponse({"ok": bool(deleted), "id": mid})
+        body = await _json_body(request)
+        allowed = {k: v for k, v in body.items() if k in ("name", "goal", "objective_criteria", "workspace_path", "cadence_s", "status", "scratchpad_md")}
+        updated = await asyncio.to_thread(me.update_mission, mid, **allowed)
+        if updated is None:
+            return JSONResponse({"ok": False, "error": f"Mission not found: {mid}"}, status_code=404)
+        return JSONResponse({"ok": True, "mission": _to_jsonable(updated)})
+
+    async def api_mission_run_now(request: Request) -> JSONResponse:
+        me = _resolve_mission_engine(wctx)
+        if me is None:
+            return JSONResponse({"ok": False, "error": "MissionEngine unavailable"}, status_code=503)
+        raw_id = str(request.path_params.get("mission_id") or "").strip()
+        mid: Any = int(raw_id) if raw_id.isdigit() else raw_id
+        try:
+            res = me.run_mission_now(mid)
+            if inspect.isawaitable(res):
+                res = await res
+            return JSONResponse({"ok": True, "result": _to_jsonable(res)})
+        except KeyError:
+            return JSONResponse({"ok": False, "error": f"Mission not found: {mid}"}, status_code=404)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def api_mission_findings(request: Request) -> JSONResponse:
+        me = _resolve_mission_engine(wctx)
+        if me is None:
+            return JSONResponse({"ok": True, "findings": []})
+        raw_mid = str(request.query_params.get("mission_id") or "").strip()
+        mid: Any = int(raw_mid) if raw_mid.isdigit() else (raw_mid or None)
+        limit = max(1, min(100, int(request.query_params.get("limit") or 40)))
+        findings = await asyncio.to_thread(me.list_findings, mid, limit=limit)
+        return JSONResponse({"ok": True, "findings": _to_jsonable(findings)})
+
+    async def api_mission_finding_ack(request: Request) -> JSONResponse:
+        me = _resolve_mission_engine(wctx)
+        if me is None:
+            return JSONResponse({"ok": False, "error": "MissionEngine unavailable"}, status_code=503)
+        raw_fid = str(request.path_params.get("finding_id") or "").strip()
+        fid: Any = int(raw_fid) if raw_fid.isdigit() else raw_fid
+        acked = await asyncio.to_thread(me.acknowledge_finding, fid)
+        return JSONResponse({"ok": bool(acked), "id": fid})
+
+    # --- Runtime Tool Forge ---
+    async def api_forge_tools(request: Request) -> JSONResponse:
+        tf = _resolve_tool_forge(wctx)
+        if tf is None:
+            if request.method == "GET":
+                return JSONResponse({"ok": True, "available": False, "tools": []})
+            return JSONResponse({"ok": False, "error": "ToolForge unavailable"}, status_code=503)
+        if request.method == "GET":
+            tools = await asyncio.to_thread(tf.list_tools)
+            return JSONResponse({"ok": True, "available": True, "tools": _to_jsonable(tools)})
+        body = await _json_body(request)
+        name = str(body.get("name") or "").strip()
+        desc = str(body.get("description") or "").strip()
+        code = str(body.get("code") or "")
+        params = body.get("parameters") if isinstance(body.get("parameters"), Mapping) else {"type": "object", "properties": {}}
+        if not name or not code.strip():
+            return JSONResponse({"ok": False, "error": "Missing tool name or Python code"}, status_code=400)
+        try:
+            res = tf.forge_tool(
+                name,
+                desc or f"Forged tool {name}",
+                dict(params),
+                code,
+                test_code=str(body.get("test_code") or ""),
+                tier=str(body.get("tier") or "SAFE_WRITE"),
+                overwrite=bool(body.get("overwrite", True)),
+            )
+            if inspect.isawaitable(res):
+                res = await res
+            ok_val = bool(res.get("ok", True)) if isinstance(res, Mapping) else True
+            return JSONResponse({"ok": ok_val, "result": _to_jsonable(res), "tool": _to_jsonable(res)}, status_code=200 if ok_val else 400)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def api_forge_tool_item(request: Request) -> JSONResponse:
+        tf = _resolve_tool_forge(wctx)
+        if tf is None:
+            return JSONResponse({"ok": False, "error": "ToolForge unavailable"}, status_code=503)
+        name = str(request.path_params.get("name") or "").strip()
+        if request.method == "GET":
+            tool = await asyncio.to_thread(tf.get_tool, name)
+            if tool is None:
+                return JSONResponse({"ok": False, "error": f"Forged tool not found: {name}"}, status_code=404)
+            return JSONResponse({"ok": True, "tool": _to_jsonable(tool)})
+        if request.method == "DELETE":
+            deleted = await asyncio.to_thread(tf.delete_tool, name)
+            return JSONResponse({"ok": bool(deleted), "name": name})
+        body = await _json_body(request)
+        enabled = bool(body.get("enabled", True))
+        toggled = await asyncio.to_thread(tf.toggle_tool, name, enabled)
+        if toggled is None or toggled is False:
+            return JSONResponse({"ok": False, "error": f"Forged tool not found: {name}"}, status_code=404)
+        return JSONResponse({"ok": True, "name": name, "enabled": enabled, "tool": _to_jsonable(toggled)})
+
+    async def api_forge_tool_test(request: Request) -> JSONResponse:
+        tf = _resolve_tool_forge(wctx)
+        if tf is None:
+            return JSONResponse({"ok": False, "error": "ToolForge unavailable"}, status_code=503)
+        name = str(request.path_params.get("name") or "").strip()
+        res = tf.test_tool(name)
+        if inspect.isawaitable(res):
+            res = await res
+        ok_val = bool(res.get("ok", True)) if isinstance(res, Mapping) else bool(res)
+        return JSONResponse({"ok": ok_val, "name": name, "result": _to_jsonable(res)})
+
+    # --- Experience Graph & Playbooks ---
+    async def api_experience_graph(request: Request) -> JSONResponse:
+        ee = _resolve_experience_engine(wctx)
+        if ee is None:
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "available": False,
+                    "nodes": [],
+                    "edges": [],
+                    "stats": {"total_fixes": 0, "total_playbooks": 0, "total_nodes": 0, "total_edges": 0},
+                }
+            )
+        limit_nodes = max(10, min(150, int(request.query_params.get("limit") or 60)))
+        snap = await asyncio.to_thread(ee.get_graph_snapshot, limit_nodes=limit_nodes)
+        snap_d = _to_jsonable(snap) if isinstance(snap, Mapping) else {}
+        return JSONResponse({"ok": True, "available": True, **snap_d})
+
+    async def api_experience_playbooks(_request: Request) -> JSONResponse:
+        ee = _resolve_experience_engine(wctx)
+        if ee is None:
+            return JSONResponse({"ok": True, "playbooks": []})
+        items = await asyncio.to_thread(ee.list_playbooks, 40)
+        return JSONResponse({"ok": True, "playbooks": _to_jsonable(items)})
+
+    async def api_experience_fixes(_request: Request) -> JSONResponse:
+        ee = _resolve_experience_engine(wctx)
+        if ee is None:
+            return JSONResponse({"ok": True, "fixes": []})
+        items = await asyncio.to_thread(ee.list_fixes, 40)
+        return JSONResponse({"ok": True, "fixes": _to_jsonable(items)})
+
+    async def api_experience_search(request: Request) -> JSONResponse:
+        ee = _resolve_experience_engine(wctx)
+        if ee is None:
+            return JSONResponse({"ok": True, "fixes": [], "playbooks": [], "graph": {"nodes": [], "edges": []}})
+        body = await _json_body(request)
+        query = str(body.get("query") or "").strip()
+        ws = str(body.get("workspace") or "").strip() or None
+        limit = max(1, min(30, int(body.get("limit") or 8)))
+        res = await asyncio.to_thread(ee.query_experience, query, workspace_scope=ws, limit=limit)
+        res_d = _to_jsonable(res) if isinstance(res, Mapping) else {}
+        return JSONResponse({"ok": True, "query": query, **res_d})
+
+    # --- Multi-Model Cognitive Council ---
+    async def api_council_deliberate(request: Request) -> JSONResponse:
+        ce = _resolve_council_engine(wctx)
+        if ce is None:
+            return JSONResponse({"ok": False, "error": "CouncilEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        question = str(body.get("question") or body.get("prompt") or "").strip()
+        if not question:
+            return JSONResponse({"ok": False, "error": "Missing council question"}, status_code=400)
+        mode = str(body.get("mode") or "consensus").strip().lower()
+        if mode not in ("consensus", "adversarial", "code_audit"):
+            mode = "consensus"
+        seats = body.get("seats") if isinstance(body.get("seats"), list) else None
+        raw_ws = str(body.get("workspace") or "").strip() or None
+        ws_root = str(_resolve_workspace_root(wctx, raw_ws))
+        tid = str(body.get("thread_id") or (getattr(wctx.state, "active_thread_id", "default") if wctx.state else "default"))
+
+        published_artifact: dict[str, Any] = {}
+
+        async def _on_artifact(art: Mapping[str, Any]) -> None:
+            nonlocal published_artifact
+            published_artifact = dict(art)
+            if wctx.memory is not None and hasattr(wctx.memory, "add_thread_artifact"):
+                try:
+                    await asyncio.to_thread(
+                        wctx.memory.add_thread_artifact,
+                        tid,
+                        kind=str(art.get("kind") or "html"),
+                        title=str(art.get("title") or f"Council Matrix: {question[:42]}"),
+                        content=str(art.get("content") or ""),
+                        language=str(art.get("language") or "html"),
+                        file_path=str(art.get("file_path") or ""),
+                    )
+                except Exception:
+                    pass
+            if wctx.bus is not None and hasattr(wctx.bus, "publish"):
+                await wctx.bus.publish(
+                    Event(
+                        topic="chat.artifact",
+                        payload={"thread_id": tid, **dict(art)},
+                        source="web_server.council",
+                        priority=Priority.NORMAL,
+                    )
+                )
+
+        try:
+            sig = inspect.signature(ce.deliberate)
+            kw: dict[str, Any] = {}
+            if "mode" in sig.parameters:
+                kw["mode"] = mode
+            if "seats" in sig.parameters and seats is not None:
+                kw["seats"] = seats
+            if "workspace_path" in sig.parameters:
+                kw["workspace_path"] = ws_root
+            if "brain" in sig.parameters and wctx.brain is not None:
+                kw["brain"] = wctx.brain
+            if "bus" in sig.parameters and wctx.bus is not None:
+                kw["bus"] = wctx.bus
+            if "on_artifact" in sig.parameters:
+                kw["on_artifact"] = _on_artifact
+            res = ce.deliberate(question, **kw)
+            if inspect.isawaitable(res):
+                res = await res
+            res_json = _to_jsonable(res)
+            if not published_artifact and isinstance(res_json, Mapping) and res_json.get("html_report"):
+                published_artifact = {
+                    "kind": "html",
+                    "title": f"Council Decision Matrix: {question[:42]}",
+                    "language": "html",
+                    "file_path": "",
+                    "content": str(res_json.get("html_report") or ""),
+                }
+            return JSONResponse({"ok": True, "result": res_json, "artifact": published_artifact or None})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    # --- Workspace Time-Travel Checkpoints ---
+    async def api_checkpoints(request: Request) -> JSONResponse:
+        cm = _resolve_checkpoint_manager(wctx)
+        if cm is None:
+            if request.method == "GET":
+                return JSONResponse({"ok": True, "available": False, "checkpoints": []})
+            return JSONResponse({"ok": False, "error": "CheckpointManager unavailable"}, status_code=503)
+        if request.method == "GET":
+            raw_ws = str(request.query_params.get("workspace") or "").strip() or None
+            ws_f = str(_resolve_workspace_root(wctx, raw_ws)) if raw_ws else None
+            limit = max(1, min(100, int(request.query_params.get("limit") or 30)))
+            items = await asyncio.to_thread(cm.list_checkpoints, ws_f, limit=limit)
+            return JSONResponse({"ok": True, "available": True, "checkpoints": _to_jsonable(items)})
+        body = await _json_body(request)
+        raw_ws = str(body.get("workspace") or body.get("workspace_path") or "").strip() or None
+        ws_root = _resolve_workspace_root(wctx, raw_ws)
+        label = str(body.get("label") or "").strip()
+        files = body.get("files") if isinstance(body.get("files"), list) else None
+        source = str(body.get("source") or "manual")
+        created = await asyncio.to_thread(
+            cm.create_checkpoint,
+            str(ws_root),
+            label=label,
+            files=files,
+            source=source,
+        )
+        return JSONResponse({"ok": True, "checkpoint": _to_jsonable(created)})
+
+    async def api_checkpoint_diff(request: Request) -> JSONResponse:
+        cm = _resolve_checkpoint_manager(wctx)
+        if cm is None:
+            return JSONResponse({"ok": False, "error": "CheckpointManager unavailable"}, status_code=503)
+        ckpt_id = str(request.path_params.get("ckpt_id") or "").strip()
+        try:
+            res = await asyncio.to_thread(cm.diff_checkpoint, ckpt_id)
+            return JSONResponse({"ok": True, "checkpoint_id": ckpt_id, **_to_jsonable(res)})
+        except KeyError:
+            return JSONResponse({"ok": False, "error": f"Checkpoint not found: {ckpt_id}"}, status_code=404)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def api_checkpoint_restore(request: Request) -> JSONResponse:
+        cm = _resolve_checkpoint_manager(wctx)
+        if cm is None:
+            return JSONResponse({"ok": False, "error": "CheckpointManager unavailable"}, status_code=503)
+        ckpt_id = str(request.path_params.get("ckpt_id") or "").strip()
+        body = await _json_body(request)
+        backup = bool(body.get("create_safety_backup", True))
+        try:
+            res = await asyncio.to_thread(cm.restore_checkpoint, ckpt_id, create_safety_backup=backup)
+            return JSONResponse({"ok": True, "checkpoint_id": ckpt_id, "result": _to_jsonable(res)})
+        except KeyError:
+            return JSONResponse({"ok": False, "error": f"Checkpoint not found: {ckpt_id}"}, status_code=404)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def api_checkpoint_delete(request: Request) -> JSONResponse:
+        cm = _resolve_checkpoint_manager(wctx)
+        if cm is None:
+            return JSONResponse({"ok": False, "error": "CheckpointManager unavailable"}, status_code=503)
+        ckpt_id = str(request.path_params.get("ckpt_id") or "").strip()
+        deleted = await asyncio.to_thread(cm.delete_checkpoint, ckpt_id)
+        return JSONResponse({"ok": bool(deleted), "checkpoint_id": ckpt_id})
+
     async def spa_fallback(request: Request) -> Response:
         if request.url.path.startswith("/api/"):
             return JSONResponse({"ok": False, "error": "Not found"}, status_code=404)
@@ -3878,6 +4411,24 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/workflows/{wf_id}/run", api_workflow_run, methods=["POST"]),
         Route("/api/research/run", api_research_run, methods=["POST"]),
         Route("/api/voice/presets", api_voice_presets, methods=["GET"]),
+        Route("/api/command-center/overview", api_command_center_overview, methods=["GET"]),
+        Route("/api/missions", api_missions, methods=["GET", "POST"]),
+        Route("/api/missions/findings", api_mission_findings, methods=["GET"]),
+        Route("/api/missions/findings/{finding_id}/ack", api_mission_finding_ack, methods=["POST"]),
+        Route("/api/missions/{mission_id}", api_mission_item, methods=["PATCH", "DELETE"]),
+        Route("/api/missions/{mission_id}/run", api_mission_run_now, methods=["POST"]),
+        Route("/api/forge/tools", api_forge_tools, methods=["GET", "POST"]),
+        Route("/api/forge/tools/{name}", api_forge_tool_item, methods=["GET", "PATCH", "DELETE"]),
+        Route("/api/forge/tools/{name}/test", api_forge_tool_test, methods=["POST"]),
+        Route("/api/experience/graph", api_experience_graph, methods=["GET"]),
+        Route("/api/experience/playbooks", api_experience_playbooks, methods=["GET"]),
+        Route("/api/experience/fixes", api_experience_fixes, methods=["GET"]),
+        Route("/api/experience/search", api_experience_search, methods=["POST"]),
+        Route("/api/council/deliberate", api_council_deliberate, methods=["POST"]),
+        Route("/api/checkpoints", api_checkpoints, methods=["GET", "POST"]),
+        Route("/api/checkpoints/{ckpt_id}/diff", api_checkpoint_diff, methods=["GET"]),
+        Route("/api/checkpoints/{ckpt_id}/restore", api_checkpoint_restore, methods=["POST"]),
+        Route("/api/checkpoints/{ckpt_id}", api_checkpoint_delete, methods=["DELETE"]),
         Route("/api/chat/approval", api_chat_approval, methods=["POST"]),
         Route("/api/trust", api_trust, methods=["GET", "POST"]),
         Route("/api/dnd", api_dnd, methods=["GET", "POST"]),

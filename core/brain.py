@@ -3717,6 +3717,17 @@ class HybridBrain:
                 if changed_refs:
                     ctx = replace(ctx, context_refs=tuple(new_refs))
 
+        # Turn-0 Self-Learning Experience & Knowledge Graph injection when ExperienceEngine is attached
+        exp_engine = getattr(getattr(tool_ctx, "state", None), "experience_engine", None) if tool_ctx is not None else None
+        exp_ws_scope = str(getattr(ctx, "workspace_path", "") or (getattr(tool_ctx, "active_workspace_path", "") if tool_ctx is not None else "") or "global").strip() or "global"
+        if exp_engine is not None and not is_worker and hasattr(exp_engine, "get_turn_context_block"):
+            try:
+                exp_block = exp_engine.get_turn_context_block(user_text, workspace_scope=exp_ws_scope)
+                if exp_block:
+                    ctx = replace(ctx, context_refs=(*ctx.context_refs, exp_block))
+            except Exception:
+                pass
+
         messages = self.build_messages(user_text, context=ctx, mode=eff_mode, image_b64=image_b64, include_history=not is_worker)
         self.stats["requests"] += 1
         openai_tools = registry.get_openai_tools(scope=scope) if (allow_tools and registry is not None) else None  # type: ignore[arg-type]
@@ -3728,7 +3739,7 @@ class HybridBrain:
             isinstance(a, Mapping) and (str(a.get("kind") or "").lower() == "image" or str(a.get("mime") or "").lower().startswith("image/"))
             for a in (getattr(ctx, "attachments", ()) or ())
         )
-        return await self._run_tool_loop(
+        resp = await self._run_tool_loop(
             messages=messages,
             user_text=user_text,
             context=ctx,
@@ -3753,6 +3764,18 @@ class HybridBrain:
             on_reasoning_delta=on_reasoning_delta,
             on_meta=on_meta,
         )
+        # Post-turn zero-LLM experience distillation (learned fixes, procedural playbooks, entity graph)
+        if exp_engine is not None and getattr(resp, "tool_traces", ()) and hasattr(exp_engine, "distill_turn_experience"):
+            try:
+                exp_engine.distill_turn_experience(
+                    user_text,
+                    list(resp.tool_traces),
+                    str(resp.bubble or ""),
+                    workspace_scope=exp_ws_scope,
+                )
+            except Exception:
+                pass
+        return resp
 
     async def resume_after_approval(
         self,

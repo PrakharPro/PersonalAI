@@ -20,6 +20,7 @@ import {
   Mic,
   Paperclip,
   Radio,
+  Scale,
   Send,
   Shield,
   ShieldAlert,
@@ -136,6 +137,10 @@ export function Composer() {
   const composerDraftNonce = useWorkbenchStore((s) => s.composerDraftNonce);
   const composerInjectedText = useWorkbenchStore((s) => s.composerInjectedText);
   const composerInjectedRef = useWorkbenchStore((s) => s.composerInjectedRef);
+  const councilMode = useWorkbenchStore((s) => s.councilMode);
+  const setCouncilMode = useWorkbenchStore((s) => s.setCouncilMode);
+  const appendLocalMessages = useWorkbenchStore((s) => s.appendLocalMessages);
+  const [councilBusy, setCouncilBusy] = useState(false);
 
   const activeTid = runtime.active_thread_id || "default";
 
@@ -492,6 +497,58 @@ export function Composer() {
     setSuggestions([]);
     setUploadError(null);
 
+    if (councilMode && payload.text) {
+      setCouncilBusy(true);
+      const tsNow = new Date().toISOString();
+      appendLocalMessages(
+        [{ id: `local_council_u_${Date.now()}`, role: "user", content: `[Council] ${payload.text}`, created_at: tsNow }],
+        activeTid
+      );
+      try {
+        const res = await api.councilDeliberate({
+          question: payload.text,
+          mode: "consensus",
+          workspace: runtime.active_workspace_path || undefined,
+          thread_id: activeTid,
+        });
+        const r = res.result || {};
+        const score = typeof r.agreement_score === "number" ? ` (**Agreement: ${r.agreement_score}%**)` : "";
+        const md = r.consensus_md || "Council deliberation completed. Inspect the Decision Matrix in Canvas.";
+        appendLocalMessages(
+          [
+            {
+              id: `local_council_a_${Date.now()}`,
+              role: "assistant",
+              content: `### Cognitive Council Verdict${score}\n\n${md}`,
+              provider: "council",
+              model: "multi-seat",
+              created_at: new Date().toISOString(),
+            },
+          ],
+          activeTid
+        );
+        const htmlContent = String((res.artifact as Record<string, unknown> | null)?.content || r.html_report || "");
+        if (htmlContent) {
+          openArtifact(
+            {
+              id: `council:${Date.now()}`,
+              kind: "html",
+              title: String((res.artifact as Record<string, unknown> | null)?.title || `Council Matrix`),
+              language: "html",
+              file_path: "",
+              content: htmlContent,
+            },
+            "preview"
+          );
+        }
+      } catch (err) {
+        setUploadError(err instanceof Error ? err.message : "Council deliberation failed");
+      } finally {
+        setCouncilBusy(false);
+      }
+      return;
+    }
+
     if (isThreadBusy) {
       enqueuePrompt(payload);
     } else {
@@ -782,6 +839,22 @@ export function Composer() {
               >
                 <TrustIcon className="w-3 h-3" />
                 {trustMeta.label}
+              </button>
+
+              {/* Multi-Model Cognitive Council Toggle */}
+              <button
+                type="button"
+                onClick={() => setCouncilMode(!councilMode)}
+                aria-pressed={councilMode}
+                title="Toggle Multi-Model Cognitive Council (3-seat deliberation + Decision Matrix)"
+                className={`h-7 px-2 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1 transition ${
+                  councilMode
+                    ? "bg-[var(--accent-soft)] border-[var(--accent)] text-[var(--accent)] shadow-[0_0_12px_rgba(124,108,255,0.35)]"
+                    : "border-[var(--border-subtle)] bg-[var(--bg-panel)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <Scale className="w-3 h-3" />
+                {councilBusy ? "Council..." : "Council"}
               </button>
 
               {/* Grouped Model Switcher Popover */}

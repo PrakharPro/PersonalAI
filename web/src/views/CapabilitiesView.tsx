@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Download,
   GitBranch,
+  Hammer,
   Loader2,
   Pause,
   Play,
@@ -19,7 +20,7 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import { useWorkbenchStore } from "../store";
-import type { CapabilitiesTab, McpPreset, SkillItem, WorkflowDef, WorkflowNodeDef, WorkflowNodeKind, WorkflowRunInfo } from "../types";
+import type { CapabilitiesTab, ForgedToolInfo, McpPreset, SkillItem, WorkflowDef, WorkflowNodeDef, WorkflowNodeKind, WorkflowRunInfo } from "../types";
 
 const MCP_CATEGORIES = ["All", "Dev", "Browser", "Data", "Productivity"] as const;
 const NODE_KINDS: Array<{ id: WorkflowNodeKind; label: string }> = [
@@ -55,8 +56,23 @@ export function CapabilitiesView() {
   const workflows = useWorkbenchStore((s) => s.workflows);
   const workflowRuns = useWorkbenchStore((s) => s.workflowRuns);
   const refreshWorkflows = useWorkbenchStore((s) => s.refreshWorkflows);
+  const forgedTools = useWorkbenchStore((s) => s.forgedTools);
+  const refreshForgedTools = useWorkbenchStore((s) => s.refreshForgedTools);
   const activeWorkspace = useWorkbenchStore((s) => s.runtime.active_workspace_path);
   const activeThreadId = useWorkbenchStore((s) => s.runtime.active_thread_id);
+
+  // Forged Tools state
+  const [selectedForgeName, setSelectedForgeName] = useState<string | null>(null);
+  const [forgedDetail, setForgedDetail] = useState<ForgedToolInfo | null>(null);
+  const [forgeTestOut, setForgeTestOut] = useState<string | null>(null);
+  const [forgeModalOpen, setForgeModalOpen] = useState(false);
+  const [newToolName, setNewToolName] = useState("");
+  const [newToolDesc, setNewToolDesc] = useState("");
+  const [newToolCode, setNewToolCode] = useState(
+    "async def run(args: dict, ctx):\n    text = str(args.get('text', ''))\n    return {'ok': True, 'length': len(text), 'upper': text.upper()}\n"
+  );
+  const [forgingBusy, setForgingBusy] = useState(false);
+  const [forgeErr, setForgeErr] = useState<string | null>(null);
 
   // MCP App Store category filter
   const [mcpCategory, setMcpCategory] = useState<string>("All");
@@ -99,7 +115,51 @@ export function CapabilitiesView() {
     void refreshAutomationsAndSkills();
     void refreshMcp();
     void refreshWorkflows();
-  }, [refreshAutomationsAndSkills, refreshMcp, refreshWorkflows]);
+    void refreshForgedTools();
+  }, [refreshAutomationsAndSkills, refreshMcp, refreshWorkflows, refreshForgedTools]);
+
+  useEffect(() => {
+    if (tab !== "forge") return;
+    const target = selectedForgeName || forgedTools[0]?.name || null;
+    if (!target) {
+      setForgedDetail(null);
+      return;
+    }
+    if (!selectedForgeName) setSelectedForgeName(target);
+    void api
+      .getForgedTool(target)
+      .then((res) => setForgedDetail(res.tool))
+      .catch(() => {
+        const local = forgedTools.find((t) => t.name === target) || null;
+        setForgedDetail(local);
+      });
+  }, [tab, selectedForgeName, forgedTools]);
+
+  const submitForgeTool = async () => {
+    if (!newToolName.trim() || !newToolCode.trim() || forgingBusy) return;
+    setForgingBusy(true);
+    setForgeErr(null);
+    try {
+      const res = await api.forgeTool({
+        name: newToolName.trim(),
+        description: newToolDesc.trim() || `Forged tool ${newToolName.trim()}`,
+        code: newToolCode,
+      });
+      if (!res.ok) {
+        setForgeErr(res.error || "Tool forge verification failed");
+        return;
+      }
+      setForgeModalOpen(false);
+      setSelectedForgeName(newToolName.trim());
+      setNewToolName("");
+      setNewToolDesc("");
+      await refreshForgedTools();
+    } catch (e) {
+      setForgeErr(e instanceof Error ? e.message : "Forge failed");
+    } finally {
+      setForgingBusy(false);
+    }
+  };
 
   const loadWorkflowIntoBuilder = (wf: WorkflowDef | null) => {
     if (!wf) {
@@ -313,6 +373,7 @@ export function CapabilitiesView() {
     { id: "mcp", label: "MCP Servers", count: mcpServers.length, icon: Plug },
     { id: "automations", label: "Automations", count: automations.length, icon: Workflow },
     { id: "workflows", label: "Workflows", count: workflows.length, icon: GitBranch },
+    { id: "forge", label: "Forged Tools", count: forgedTools.length, icon: Hammer },
   ];
 
   const filteredMcpPresets =
@@ -917,6 +978,187 @@ export function CapabilitiesView() {
                 ))}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* FORGED TOOLS (LIVE HOT-LOADED PYTHON TOOLS) */}
+      {tab === "forge" && (
+        <div className="flex-1 flex min-h-0">
+          <div className="w-72 shrink-0 border-r border-[var(--border-subtle)] bg-[var(--bg-rail)] flex flex-col">
+            <div className="p-2.5 border-b border-[var(--border-subtle)]">
+              <button
+                type="button"
+                onClick={() => {
+                  setForgeErr(null);
+                  setForgeModalOpen(true);
+                }}
+                className="w-full h-8 rounded-lg bg-[var(--accent)] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 hover:opacity-90"
+              >
+                <Plus className="w-3.5 h-3.5" /> Forge Tool
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-2 space-y-1">
+              {forgedTools.map((ft) => (
+                <button
+                  key={ft.name}
+                  type="button"
+                  onClick={() => {
+                    setSelectedForgeName(ft.name);
+                    setForgeTestOut(null);
+                  }}
+                  className={`w-full p-2.5 rounded-lg text-left transition space-y-0.5 ${
+                    selectedForgeName === ft.name
+                      ? "bg-[var(--bg-panel)] ring-1 ring-[var(--border-strong)]"
+                      : "hover:bg-[var(--bg-hover)]"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-xs font-semibold text-[var(--text-primary)] truncate">{ft.name}</span>
+                    <span
+                      className={`w-2 h-2 rounded-full shrink-0 ${
+                        ft.enabled ? "bg-[var(--ok)]" : "bg-[var(--text-muted)]"
+                      }`}
+                    />
+                  </div>
+                  <div className="text-[10.5px] text-[var(--text-muted)] truncate">{ft.description}</div>
+                  <div className="text-[10px] font-mono text-[var(--text-muted)]">
+                    {ft.call_count ?? 0} calls • {ft.avg_ms ?? 0}ms avg
+                  </div>
+                </button>
+              ))}
+              {forgedTools.length === 0 && (
+                <div className="p-5 text-center text-[11px] text-[var(--text-muted)]">
+                  No forged tools yet. Click Forge Tool to hot-load a permanent Python tool live.
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+            {!forgedDetail ? (
+              <div className="h-full flex items-center justify-center text-[var(--text-muted)]">
+                Select or forge a live Python tool to inspect source code, run tests, or toggle activation.
+              </div>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[var(--border-subtle)]">
+                  <div>
+                    <h3 className="font-mono text-sm font-semibold text-[var(--text-primary)]">{forgedDetail.name}</h3>
+                    <p className="text-[var(--text-secondary)] mt-0.5">{forgedDetail.description}</p>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void api.testForgedTool(forgedDetail.name).then((r) => {
+                          setForgeTestOut(r.ok ? "Self-test passed!" : JSON.stringify(r.result || r));
+                        })
+                      }
+                      className="px-3 py-1.5 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] font-semibold inline-flex items-center gap-1"
+                    >
+                      <Play className="w-3.5 h-3.5" /> Test Tool
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void api.toggleForgedTool(forgedDetail.name, !forgedDetail.enabled).then(() => refreshForgedTools())
+                      }
+                      className="px-3 py-1.5 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] font-medium"
+                    >
+                      {forgedDetail.enabled ? "Disable" : "Enable"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void api.deleteForgedTool(forgedDetail.name).then(() => {
+                          setSelectedForgeName(null);
+                          setForgedDetail(null);
+                          return refreshForgedTools();
+                        })
+                      }
+                      className="p-1.5 rounded-lg text-[var(--danger)] hover:bg-[var(--danger)]/15"
+                      title="Delete forged tool"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {forgeTestOut && (
+                  <div className="px-3 py-2 rounded-lg bg-[var(--ok)]/15 text-[var(--ok)] font-mono text-[11px]">
+                    {forgeTestOut}
+                  </div>
+                )}
+
+                <pre className="p-4 rounded-xl bg-[var(--code-bg)] text-[var(--code-text)] border border-[var(--border-subtle)] font-mono text-[12px] leading-relaxed overflow-x-auto select-text">
+                  {forgedDetail.code || "# Source code loaded on demand"}
+                </pre>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Forge New Tool Modal */}
+      {forgeModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Forge New Python Tool"
+          onClick={() => setForgeModalOpen(false)}
+        >
+          <div className="w-full max-w-xl rounded-2xl glass-modal p-5 space-y-3 text-xs" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold inline-flex items-center gap-1.5">
+                <Hammer className="w-4 h-4 text-[var(--accent)]" />
+                Forge New Live Python Tool
+              </h3>
+              <button type="button" onClick={() => setForgeModalOpen(false)}>
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {forgeErr && (
+              <div className="px-3 py-2 rounded-lg bg-[var(--danger)]/15 text-[var(--danger)] font-mono text-[11px]">
+                {forgeErr}
+              </div>
+            )}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <input
+                value={newToolName}
+                onChange={(e) => setNewToolName(e.target.value)}
+                placeholder="snake_case_name (e.g. text_stats)"
+                className="px-3 py-2 rounded-lg bg-[var(--bg-base)] border border-[var(--border-subtle)] font-mono outline-none focus:border-[var(--accent)]"
+              />
+              <input
+                value={newToolDesc}
+                onChange={(e) => setNewToolDesc(e.target.value)}
+                placeholder="Short tool description"
+                className="px-3 py-2 rounded-lg bg-[var(--bg-base)] border border-[var(--border-subtle)] outline-none focus:border-[var(--accent)]"
+              />
+            </div>
+            <textarea
+              rows={8}
+              value={newToolCode}
+              onChange={(e) => setNewToolCode(e.target.value)}
+              spellCheck={false}
+              className="w-full p-3 rounded-lg bg-[var(--code-bg)] text-[var(--code-text)] border border-[var(--border-subtle)] font-mono text-[11.5px] outline-none focus:border-[var(--accent)]"
+            />
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setForgeModalOpen(false)} className="px-3 py-1.5 rounded-lg hover:bg-[var(--bg-hover)]">
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={forgingBusy || !newToolName.trim() || !newToolCode.trim()}
+                onClick={() => void submitForgeTool()}
+                className="px-4 py-1.5 rounded-lg bg-[var(--accent)] text-white font-semibold disabled:opacity-40 inline-flex items-center gap-1.5"
+              >
+                {forgingBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Test &amp; Hot-Load
+              </button>
+            </div>
           </div>
         </div>
       )}

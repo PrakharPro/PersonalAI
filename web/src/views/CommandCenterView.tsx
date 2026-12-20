@@ -1,0 +1,416 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  Activity,
+  Camera,
+  Check,
+  Database,
+  Globe,
+  Hammer,
+  History,
+  Loader2,
+  Network,
+  Orbit,
+  RefreshCw,
+  Scale,
+  Sparkles,
+  Users,
+  Wrench,
+} from "lucide-react";
+import { api } from "../api";
+import { useWorkbenchStore } from "../store";
+import type { CommandCenterOverview, MissionFinding } from "../types";
+
+export function CommandCenterView() {
+  const setNav = useWorkbenchStore((s) => s.setNav);
+  const setCapabilitiesTab = useWorkbenchStore((s) => s.setCapabilitiesTab);
+  const setCouncilMode = useWorkbenchStore((s) => s.setCouncilMode);
+  const injectComposerPrompt = useWorkbenchStore((s) => s.injectComposerPrompt);
+  const openArtifact = useWorkbenchStore((s) => s.openArtifact);
+  const refreshCheckpoints = useWorkbenchStore((s) => s.refreshCheckpoints);
+  const activeWorkspace = useWorkbenchStore((s) => s.runtime.active_workspace_path);
+
+  const [data, setData] = useState<CommandCenterOverview | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [snapBusy, setSnapBusy] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await api.commandCenterOverview();
+      setData(res);
+    } catch {
+      // ignore
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const activeMissions = (data?.missions || []).filter((m) => String(m.status).toLowerCase() === "active").length;
+  const forgedCount = (data?.forged_tools || []).length;
+  const fixesCount = Number(data?.experience_stats?.total_fixes ?? 0);
+  const nodesCount = Number(data?.experience_stats?.total_nodes ?? 0);
+  const ragChunks = Number(data?.knowledge_status?.chunks ?? data?.knowledge_status?.chunk_count ?? 0);
+  const ckptCount = (data?.checkpoints || []).length;
+  const findings = data?.findings || [];
+  const recentFixes = data?.recent_fixes || [];
+
+  const createQuickSnapshot = async () => {
+    setSnapBusy(true);
+    try {
+      await api.createCheckpoint({
+        workspace: activeWorkspace || undefined,
+        label: `Cockpit snapshot ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`,
+        source: "command_center",
+      });
+      await Promise.all([load(), refreshCheckpoints()]);
+      setToast("Workspace checkpoint saved.");
+      window.setTimeout(() => setToast(null), 2200);
+    } catch (e) {
+      setToast(e instanceof Error ? e.message : "Snapshot failed");
+    } finally {
+      setSnapBusy(false);
+    }
+  };
+
+  const ackFinding = async (f: MissionFinding) => {
+    await api.ackMissionFinding(f.id).catch(() => {});
+    await load();
+  };
+
+  const openFindingArtifact = (f: MissionFinding) => {
+    setNav("chat");
+    openArtifact(
+      {
+        id: `finding:${f.id}`,
+        kind: f.artifact_html ? "html" : "markdown",
+        title: f.title,
+        language: f.artifact_html ? "html" : "markdown",
+        file_path: "",
+        content: f.artifact_html || `# ${f.title}\n\n${f.summary}`,
+      },
+      "preview"
+    );
+  };
+
+  const kpis = [
+    {
+      label: "Active Missions",
+      value: activeMissions,
+      sub: `${(data?.missions || []).length} total`,
+      icon: Orbit,
+      accent: "text-[var(--accent)]",
+      onClick: () => setNav("runs"),
+    },
+    {
+      label: "Forged Tools",
+      value: forgedCount,
+      sub: "Hot-loaded live",
+      icon: Hammer,
+      accent: "text-[var(--accent-2)]",
+      onClick: () => {
+        setCapabilitiesTab("forge");
+        setNav("capabilities");
+      },
+    },
+    {
+      label: "Fixes & Graph",
+      value: `${fixesCount} / ${nodesCount}`,
+      sub: "Fixes • Entities",
+      icon: Network,
+      accent: "text-[var(--ok)]",
+      onClick: () => setNav("memory"),
+    },
+    {
+      label: "RAG Chunks",
+      value: ragChunks,
+      sub: `${Number(data?.knowledge_status?.files ?? data?.knowledge_status?.file_count ?? 0)} files`,
+      icon: Database,
+      accent: "text-[var(--warn)]",
+      onClick: () => setNav("memory"),
+    },
+    {
+      label: "Checkpoints",
+      value: ckptCount,
+      sub: "Time-travel ready",
+      icon: History,
+      accent: "text-[var(--accent)]",
+      onClick: () => void createQuickSnapshot(),
+    },
+  ];
+
+  const superpowers = [
+    {
+      title: "Deep Research",
+      desc: "Multi-query web research with cited interactive HTML report in Canvas.",
+      icon: Globe,
+      onClick: () => injectComposerPrompt("Run deep research on: "),
+    },
+    {
+      title: "Multi-Agent Team",
+      desc: "Orchestrate Architect, Coder, Reviewer & Tester specialists in parallel.",
+      icon: Users,
+      onClick: () => setNav("runs"),
+    },
+    {
+      title: "Multi-Model Council",
+      desc: "3-seat parallel deliberation, adversarial critique & Decision Matrix.",
+      icon: Scale,
+      onClick: () => {
+        setCouncilMode(true);
+        setNav("chat");
+      },
+    },
+    {
+      title: "New Autonomous Mission",
+      desc: "Persistent background goal with evolving scratchpad & findings feed.",
+      icon: Orbit,
+      onClick: () => setNav("runs"),
+    },
+    {
+      title: "Forge New Tool",
+      desc: "Write, self-test, and hot-load permanent Python tools live.",
+      icon: Wrench,
+      onClick: () => {
+        setCapabilitiesTab("forge");
+        setNav("capabilities");
+      },
+    },
+    {
+      title: "Snapshot Workspace",
+      desc: "Capture an instant content-addressed checkpoint for 1-click rollback.",
+      icon: Camera,
+      onClick: () => void createQuickSnapshot(),
+    },
+  ];
+
+  return (
+    <div className="flex-1 flex flex-col min-h-0 bg-[var(--bg-base)]">
+      {/* Header */}
+      <div className="px-6 py-3.5 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] flex items-center justify-between gap-3 shrink-0">
+        <div className="flex items-center gap-2.5">
+          <Sparkles className="w-4 h-4 text-[var(--accent)]" />
+          <h2 className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">
+            Kiri APEX Command Center
+          </h2>
+          <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-[var(--accent-soft)] text-[var(--accent)]">
+            LIVE COCKPIT
+          </span>
+        </div>
+        <div className="flex items-center gap-2">
+          {toast && (
+            <span className="px-2.5 py-1 rounded-lg bg-[var(--ok)]/15 text-[var(--ok)] text-[11px] font-medium">
+              {toast}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => void load()}
+            className="h-7 px-2.5 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] text-xs inline-flex items-center gap-1.5"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+            Refresh
+          </button>
+        </div>
+      </div>
+
+      <div className="flex-1 overflow-y-auto p-6 space-y-6">
+        {/* Live Intelligence KPI Strip */}
+        <section aria-label="Live Intelligence KPIs" className="grid grid-cols-2 md:grid-cols-5 gap-3">
+          {kpis.map((k) => {
+            const Icon = k.icon;
+            return (
+              <button
+                key={k.label}
+                type="button"
+                onClick={k.onClick}
+                className="p-4 rounded-2xl glass-card hover:border-[var(--accent)]/50 text-left transition space-y-2"
+              >
+                <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+                  <span>{k.label}</span>
+                  <Icon className={`w-4 h-4 ${k.accent}`} />
+                </div>
+                <div className="text-2xl font-bold font-mono tracking-tight text-[var(--text-primary)]">
+                  {k.value}
+                </div>
+                <div className="text-[10.5px] text-[var(--text-secondary)]">{k.sub}</div>
+              </button>
+            );
+          })}
+        </section>
+
+        {/* 6 Quick-Launch Superpower Cards */}
+        <section className="space-y-2.5">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+            Quick-Launch Superpowers
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {superpowers.map((sp) => {
+              const Icon = sp.icon;
+              return (
+                <button
+                  key={sp.title}
+                  type="button"
+                  disabled={sp.title === "Snapshot Workspace" && snapBusy}
+                  onClick={sp.onClick}
+                  className="p-4 rounded-2xl glass-card hover:border-[var(--accent)]/60 hover:bg-[var(--bg-hover)] text-left transition group space-y-1.5"
+                >
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)] group-hover:text-[var(--accent)] transition">
+                    {sp.title === "Snapshot Workspace" && snapBusy ? (
+                      <Loader2 className="w-4 h-4 animate-spin text-[var(--accent)]" />
+                    ) : (
+                      <Icon className="w-4 h-4 text-[var(--accent)] shrink-0" />
+                    )}
+                    {sp.title}
+                  </div>
+                  <div className="text-[11.5px] text-[var(--text-secondary)] leading-relaxed">{sp.desc}</div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Autonomous Findings & System Pulse Grid */}
+        <section className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+          {/* Left 2 cols: Live Autonomous Findings Feed */}
+          <div className="lg:col-span-2 p-4 rounded-2xl glass-card space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5">
+                <Orbit className="w-3.5 h-3.5 text-[var(--accent)]" />
+                Autonomous Mission Findings ({findings.length})
+              </div>
+              <button
+                type="button"
+                onClick={() => setNav("runs")}
+                className="text-[11px] text-[var(--accent)] hover:underline"
+              >
+                Manage Missions →
+              </button>
+            </div>
+
+            {findings.length === 0 ? (
+              <div className="py-10 text-center text-xs text-[var(--text-muted)]">
+                No autonomous findings yet. Launch a background Mission in Runs to continuously monitor repos, docs, or systems.
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {findings.slice(0, 8).map((f) => {
+                  const urg = String(f.urgency || "info").toLowerCase();
+                  const pillCls =
+                    urg === "actionable"
+                      ? "bg-[var(--danger)]/15 text-[var(--danger)]"
+                      : urg === "important"
+                      ? "bg-[var(--warn)]/15 text-[var(--warn)]"
+                      : "bg-[var(--accent-soft)] text-[var(--accent)]";
+                  return (
+                    <div
+                      key={String(f.id)}
+                      className="p-3 rounded-xl bg-[var(--bg-base)] border border-[var(--border-subtle)] flex items-start justify-between gap-3 text-xs"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono uppercase ${pillCls}`}>
+                            {urg}
+                          </span>
+                          <span className="font-semibold text-[var(--text-primary)]">{f.title}</span>
+                        </div>
+                        <p className="text-[11.5px] text-[var(--text-secondary)]">{f.summary}</p>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => openFindingArtifact(f)}
+                          className="px-2 py-1 rounded-md bg-[var(--bg-panel)] border border-[var(--border-subtle)] hover:border-[var(--accent)] text-[10.5px]"
+                        >
+                          Open
+                        </button>
+                        {!f.acknowledged && (
+                          <button
+                            type="button"
+                            onClick={() => void ackFinding(f)}
+                            title="Acknowledge finding"
+                            className="p-1 rounded-md text-[var(--ok)] hover:bg-[var(--ok)]/15"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Right col: System Vitals + Recent Learned Fixes */}
+          <div className="space-y-4">
+            <div className="p-4 rounded-2xl glass-card space-y-2.5 text-xs">
+              <div className="font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5">
+                <Activity className="w-3.5 h-3.5 text-[var(--ok)]" />
+                Workspace &amp; System Pulse
+              </div>
+              <div className="space-y-1.5 text-[11px] font-mono text-[var(--text-secondary)]">
+                <div className="flex justify-between">
+                  <span className="text-[var(--text-muted)]">Mode</span>
+                  <span>{data?.vitals?.trust_mode || "full_auto"}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[var(--text-muted)]">Active Teams</span>
+                  <span>{(data?.active_teams || []).length}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[var(--text-muted)]">Workflows</span>
+                  <span>{(data?.workflows || []).length}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-[var(--text-muted)] shrink-0">Workspace</span>
+                  <span className="truncate" title={data?.vitals?.workspace || activeWorkspace}>
+                    {(data?.vitals?.workspace || activeWorkspace || "default").split(/[\\/]/).filter(Boolean).pop()}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="p-4 rounded-2xl glass-card space-y-2.5 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-[var(--text-primary)]">Recent Learned Fixes</span>
+                <button
+                  type="button"
+                  onClick={() => setNav("memory")}
+                  className="text-[11px] text-[var(--accent)] hover:underline"
+                >
+                  Graph →
+                </button>
+              </div>
+              {recentFixes.length === 0 ? (
+                <div className="text-[11px] text-[var(--text-muted)]">
+                  Fixes distilled from tool fail→retry cycles will appear here automatically.
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {recentFixes.slice(0, 4).map((fix) => (
+                    <div
+                      key={fix.id}
+                      className="p-2.5 rounded-lg bg-[var(--bg-base)] border border-[var(--border-subtle)] space-y-0.5"
+                    >
+                      <div className="font-mono text-[10.5px] text-[var(--warn)] truncate">
+                        {fix.error_signature}
+                      </div>
+                      <div className="text-[11px] text-[var(--text-secondary)] line-clamp-2">
+                        {fix.winning_fix}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}
