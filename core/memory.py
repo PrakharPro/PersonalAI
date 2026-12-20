@@ -2464,6 +2464,7 @@ class MemoryStore:
                             used_vision     INTEGER NOT NULL DEFAULT 0,
                             tool_traces_json TEXT NOT NULL DEFAULT '[]',
                             attachments_json TEXT NOT NULL DEFAULT '[]',
+                            shade_meta_json TEXT NOT NULL DEFAULT '',
                             created_at      TEXT NOT NULL
                         )
                         """,
@@ -2521,6 +2522,12 @@ class MemoryStore:
                         conn.execute("ALTER TABLE chat_threads ADD COLUMN summary_md TEXT NOT NULL DEFAULT ''")
                     if "summarized_up_to_id" not in thr_cols:
                         conn.execute("ALTER TABLE chat_threads ADD COLUMN summarized_up_to_id INTEGER NOT NULL DEFAULT 0")
+                    tm_cols = {
+                        str(r["name"])
+                        for r in conn.execute("PRAGMA table_info(thread_messages)").fetchall()
+                    }
+                    if "shade_meta_json" not in tm_cols:
+                        conn.execute("ALTER TABLE thread_messages ADD COLUMN shade_meta_json TEXT NOT NULL DEFAULT ''")
 
                     tm_fts_existed = conn.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_messages_fts'"
@@ -7119,6 +7126,7 @@ class MemoryStore:
         used_vision: bool = False,
         tool_traces: Sequence[Mapping[str, Any]] | None = None,
         attachments: Sequence[Mapping[str, Any]] | None = None,
+        shade_meta: Mapping[str, Any] | None = None,
         created_at: str | None = None,
     ) -> dict[str, Any]:
         tid = str(thread_id or "default").strip() or "default"
@@ -7131,8 +7139,10 @@ class MemoryStore:
         )
         clean_traces = _sanitize_thread_tool_traces(tool_traces)
         clean_atts = _sanitize_thread_attachments(attachments)
+        clean_shade_meta = dict(shade_meta) if isinstance(shade_meta, Mapping) and shade_meta else None
         traces_json = json.dumps(clean_traces, ensure_ascii=False)
         att_json = json.dumps(clean_atts, ensure_ascii=False)
+        shade_meta_json = json.dumps(clean_shade_meta, ensure_ascii=False) if clean_shade_meta else ""
         with self._write_tx() as conn:
             conn.execute(
                 """
@@ -7146,8 +7156,8 @@ class MemoryStore:
                 """
                 INSERT INTO thread_messages (
                     thread_id, role, content, pose, mood, subvocal, source,
-                    provider, model, used_vision, tool_traces_json, attachments_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    provider, model, used_vision, tool_traces_json, attachments_json, shade_meta_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     tid,
@@ -7162,12 +7172,13 @@ class MemoryStore:
                     1 if used_vision else 0,
                     traces_json,
                     att_json,
+                    shade_meta_json,
                     now_iso,
                 ),
             )
             row_id = int(cur.lastrowid)
             conn.execute("UPDATE chat_threads SET updated_at = ? WHERE id = ?", (now_iso, tid))
-        return {
+        result: dict[str, Any] = {
             "id": row_id,
             "thread_id": tid,
             "role": clean_role,
@@ -7185,6 +7196,9 @@ class MemoryStore:
             "created_at": now_iso,
             "ts": now_iso,
         }
+        if clean_shade_meta is not None:
+            result["shade_meta"] = clean_shade_meta
+        return result
 
     def clear_thread_messages(self, thread_id: str) -> int:
         tid = str(thread_id or "default").strip() or "default"
@@ -7220,27 +7234,37 @@ class MemoryStore:
                 atts = json.loads(str(r["attachments_json"] or "[]"))
             except json.JSONDecodeError:
                 atts = []
+            raw_sm = str(r["shade_meta_json"] or "") if "shade_meta_json" in r.keys() else ""
+            shade_meta_parsed: dict[str, Any] | None = None
+            if raw_sm:
+                try:
+                    sm_obj = json.loads(raw_sm)
+                    if isinstance(sm_obj, dict) and sm_obj:
+                        shade_meta_parsed = sm_obj
+                except json.JSONDecodeError:
+                    shade_meta_parsed = None
             iso_ts = _normalize_iso_ts(r["created_at"], self._clock)
-            out.append(
-                {
-                    "id": int(r["id"]),
-                    "thread_id": str(r["thread_id"]),
-                    "role": str(r["role"]),
-                    "content": str(r["content"]),
-                    "text": str(r["content"]),
-                    "pose": str(r["pose"] or "") or None,
-                    "mood": str(r["mood"] or "") or None,
-                    "subvocal": str(r["subvocal"] or ""),
-                    "source": str(r["source"] or "chat"),
-                    "provider": str(r["provider"] or ""),
-                    "model": str(r["model"] or ""),
-                    "used_vision": bool(r["used_vision"]),
-                    "tool_traces": traces if isinstance(traces, list) else [],
-                    "attachments": atts if isinstance(atts, list) else [],
-                    "created_at": iso_ts,
-                    "ts": iso_ts,
-                }
-            )
+            msg_dict: dict[str, Any] = {
+                "id": int(r["id"]),
+                "thread_id": str(r["thread_id"]),
+                "role": str(r["role"]),
+                "content": str(r["content"]),
+                "text": str(r["content"]),
+                "pose": str(r["pose"] or "") or None,
+                "mood": str(r["mood"] or "") or None,
+                "subvocal": str(r["subvocal"] or ""),
+                "source": str(r["source"] or "chat"),
+                "provider": str(r["provider"] or ""),
+                "model": str(r["model"] or ""),
+                "used_vision": bool(r["used_vision"]),
+                "tool_traces": traces if isinstance(traces, list) else [],
+                "attachments": atts if isinstance(atts, list) else [],
+                "created_at": iso_ts,
+                "ts": iso_ts,
+            }
+            if shade_meta_parsed is not None:
+                msg_dict["shade_meta"] = shade_meta_parsed
+            out.append(msg_dict)
         return out
 
     def add_thread_artifact(

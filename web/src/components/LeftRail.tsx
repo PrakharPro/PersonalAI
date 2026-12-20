@@ -68,6 +68,7 @@ export function LeftRail() {
   const setMobileRailOpen = useWorkbenchStore((s) => s.setMobileRailOpen);
   const nav = useWorkbenchStore((s) => s.nav);
   const setNav = useWorkbenchStore((s) => s.setNav);
+  const unreadCelestiaCount = useWorkbenchStore((s) => s.unreadCelestiaCount);
   const threads = useWorkbenchStore((s) => s.threads);
   const activeTid = useWorkbenchStore((s) => s.runtime.active_thread_id);
   const streamingByThread = useWorkbenchStore((s) => s.streamingByThread);
@@ -179,6 +180,14 @@ export function LeftRail() {
                 <span className="truncate max-w-full px-0.5">{item.label}</span>
                 {item.id === "runs" && activeRunsCount > 0 && (
                   <span className="absolute top-1 right-1.5 w-2 h-2 rounded-full bg-[var(--ok)] animate-pulse" />
+                )}
+                {item.id === "celestia" && unreadCelestiaCount > 0 && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-0.5 right-1 min-w-[14px] h-[14px] px-1 rounded-full bg-amber-400 text-[#090a0f] text-[9px] font-bold flex items-center justify-center shadow"
+                  >
+                    {unreadCelestiaCount > 9 ? "9+" : unreadCelestiaCount}
+                  </span>
                 )}
               </button>
             );

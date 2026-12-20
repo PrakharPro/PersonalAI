@@ -24,6 +24,7 @@ DEFAULT_TELEMETRY_DB = PROJECT_ROOT / "data" / "telemetry.db"
 MODEL_PRICING_PER_1M: dict[str, tuple[float, float, float]] = {
     # Gemini
     "gemini-flash-lite": (0.10, 0.025, 0.40),
+    "gemini-2.5-flash-lite": (0.10, 0.025, 0.40),
     "gemini-2.5-flash": (0.15, 0.0375, 0.60),
     "gemini-4-helium": (0.30, 0.075, 1.20),
     "gemini-4-neon": (1.25, 0.31, 5.00),
@@ -37,6 +38,7 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float, float]] = {
     "claude-3-7-sonnet": (3.00, 0.30, 15.00),
     "claude-opus-4": (15.00, 1.50, 75.00),
     # OpenAI
+    "gpt-4.1-nano": (0.10, 0.025, 0.40),
     "gpt-4.1-mini": (0.40, 0.10, 1.60),
     "gpt-4.1": (2.00, 0.50, 8.00),
     "gpt-4o": (2.50, 1.25, 10.00),
@@ -98,7 +100,7 @@ def estimate_cost_usd(
         return 0.0
 
     rates: tuple[float, float, float] | None = None
-    for prefix, r in MODEL_PRICING_PER_1M.items():
+    for prefix, r in sorted(MODEL_PRICING_PER_1M.items(), key=lambda kv: len(kv[0]), reverse=True):
         if prefix in mod:
             rates = r
             break

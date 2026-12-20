@@ -576,6 +576,35 @@ async def run_backend(
     setattr(state, "ouroboros_engine", ouroboros_engine)
     register_ouroboros_tools(tool_registry, ouroboros_engine)
 
+    # v11 Token Optimizer, The Heavenly Principles & Five Living Shades, Conclave Chronicle
+    from core.shade_conclave import ShadeConclaveManager, register_shades_tools
+    from core.shades import HeavenlyPrinciples
+    from core.token_optimizer import TokenOptimizer, register_token_optimizer_tools
+
+    token_optimizer = TokenOptimizer(
+        state_path=PROJECT_ROOT / "data" / "token_optimizer.json",
+        event_bus=bus,
+        governor=compute_governor,
+    )
+    setattr(state, "token_optimizer", token_optimizer)
+    register_token_optimizer_tools(tool_registry, token_optimizer)
+
+    heavenly_principles = HeavenlyPrinciples(
+        state_path=PROJECT_ROOT / "data" / "heavenly_principles.json",
+        event_bus=bus,
+        token_optimizer=token_optimizer,
+    )
+    setattr(state, "heavenly_principles", heavenly_principles)
+
+    shade_conclave = ShadeConclaveManager(
+        heavenly_principles,
+        archive_path=PROJECT_ROOT / "data" / "shade_conclaves.jsonl",
+        event_bus=bus,
+        token_optimizer=token_optimizer,
+    )
+    setattr(state, "shade_conclave", shade_conclave)
+    register_shades_tools(tool_registry, heavenly_principles, shade_conclave)
+
     rsi_config = RSIConfig.from_mapping(rsi_cfg_raw, worker_cfg=worker_cfg)
     rsi_orchestrator: RSIOrchestrator | None = None
     rsi_deployer: RSIDeployer | None = None
@@ -835,7 +864,9 @@ async def run_backend(
                 bb_entry = loader.loaded_plugins.get("sense.browser_bridge")
                 bb_inst = getattr(bb_entry, "instance", bb_entry) if bb_entry is not None else None
                 ws_host_eff = str(ws_cfg.get("host", "127.0.0.1"))
-                wctx = WorkbenchContext(
+                import inspect as _wb_inspect
+
+                _wb_kwargs: dict[str, Any] = dict(
                     bus=bus,
                     state=state,
                     memory=memory_store,
@@ -873,8 +904,13 @@ async def run_backend(
                     ouroboros_engine=ouroboros_engine,
                     compute_governor=compute_governor,
                     capability_sentinel=capability_sentinel,
+                    token_optimizer=token_optimizer,
+                    heavenly_principles=heavenly_principles,
+                    shade_conclave=shade_conclave,
                     ws_url=f"ws://{ws_host_eff}:{bound_ws_port}",
                 )
+                _wb_sig_params = _wb_inspect.signature(WorkbenchContext).parameters
+                wctx = WorkbenchContext(**{k: v for k, v in _wb_kwargs.items() if k in _wb_sig_params})
                 workbench_server = WorkbenchServer(
                     wctx,
                     host=str(wb_cfg.get("host", "127.0.0.1")),

@@ -7,6 +7,7 @@ import {
   GitFork,
   Infinity as InfinityIcon,
   Loader2,
+  MessageSquare,
   Play,
   RefreshCw,
   RotateCcw,
@@ -17,8 +18,11 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { ConclaveChroniclePanel } from "../components/ConclaveChroniclePanel";
+import { EntityMedallion, resolveEntityVisual } from "../components/EntityVisuals";
 import { MarkdownRenderer } from "../components/MarkdownRenderer";
 import { OuroborosPanel } from "../components/OuroborosPanel";
+import { ShadesThronePanel } from "../components/ShadesThronePanel";
 import { useWorkbenchStore } from "../store";
 import type {
   ArenaRunResult,
@@ -37,6 +41,7 @@ export function CelestiaView() {
   const activeThreadId = useWorkbenchStore((s) => s.runtime.active_thread_id);
   const openArtifact = useWorkbenchStore((s) => s.openArtifact);
   const setNav = useWorkbenchStore((s) => s.setNav);
+  const openCelestiaTab = useWorkbenchStore((s) => s.openCelestiaTab);
   const injectComposerPrompt = useWorkbenchStore((s) => s.injectComposerPrompt);
 
   // 1. Tree of Thought state
@@ -266,12 +271,25 @@ export function CelestiaView() {
   }, [evolver]);
 
   const tabs: Array<{ id: CelestiaTab; label: string; icon: typeof Sparkles }> = [
+    { id: "throne", label: "Throne & Shades", icon: Crown },
+    { id: "conclaves", label: "Conclaves & Logs", icon: MessageSquare },
     { id: "tot", label: "Tree of Thought", icon: GitFork },
     { id: "foresight", label: "Neural Foresight", icon: Eye },
     { id: "evolver", label: "Evolution Lab", icon: Dna },
     { id: "arena", label: "Red/Blue Arena", icon: Swords },
     { id: "ouroboros", label: "Ouroboros", icon: InfinityIcon },
   ];
+
+  const RULING_SHADE_BY_TAB: Partial<Record<CelestiaTab, { entityId: string; summonAlias?: string; note: string }>> = {
+    tot: { entityId: "reason", summonAlias: "@logos ", note: "Tree-of-Thought reasoning domain" },
+    foresight: { entityId: "time", summonAlias: "@istaroth ", note: "Temporal foresight & trajectory domain" },
+    evolver: { entityId: "life", summonAlias: "@naberius ", note: "Prompt evolution & synthesis domain" },
+    arena: { entityId: "death", summonAlias: "@ronova ", note: "Adversarial stress-test & reliability domain" },
+    ouroboros: { entityId: "heavenly_principles", summonAlias: "/decree ", note: "Self-sustaining metabolism under Throne oversight" },
+  };
+
+  const rulingBanner = RULING_SHADE_BY_TAB[tab];
+  const rulingMeta = rulingBanner ? resolveEntityVisual(rulingBanner.entityId) : null;
 
   const openTreeReportInCanvas = () => {
     if (!activeTree) return;
@@ -325,6 +343,58 @@ export function CelestiaView() {
           })}
         </div>
       </div>
+
+      {/* 0. THRONE OF CELESTIA & FIVE SHADES */}
+      {tab === "throne" && (
+        <div className="flex-1 overflow-y-auto p-5">
+          <ShadesThronePanel />
+        </div>
+      )}
+
+      {/* 0b. CONCLAVES & CHRONICLE */}
+      {tab === "conclaves" && (
+        <div className="flex-1 overflow-y-auto p-5">
+          <ConclaveChroniclePanel />
+        </div>
+      )}
+
+      {/* Ruling Shade Medallion Banner for existing lab tabs */}
+      {rulingBanner && rulingMeta && (
+        <div className="px-5 pt-3 shrink-0">
+          <div
+            className="px-3.5 py-2 rounded-xl border bg-[#0b0c12]/90 flex flex-wrap items-center justify-between gap-2 text-xs"
+            style={{ borderColor: `${rulingMeta.accent}40` }}
+          >
+            <div className="flex items-center gap-2.5">
+              <EntityMedallion entityId={rulingBanner.entityId} size="sm" />
+              <div>
+                <span className="font-semibold" style={{ color: rulingMeta.accent }}>
+                  Governed by {rulingMeta.name}
+                </span>
+                <span className="text-[var(--text-muted)]"> • {rulingMeta.title} — {rulingBanner.note}</span>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {rulingBanner.summonAlias && (
+                <button
+                  type="button"
+                  onClick={() => injectComposerPrompt(rulingBanner.summonAlias!)}
+                  className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[11px]"
+                >
+                  Summon {rulingBanner.summonAlias.trim()}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => openCelestiaTab("throne", rulingBanner.entityId === "heavenly_principles" ? "" : rulingBanner.entityId)}
+                className="px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-amber-200 text-[11px]"
+              >
+                View on Throne
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* 5. OUROBOROS VITALITY COCKPIT */}
       {tab === "ouroboros" && <OuroborosPanel />}

@@ -326,9 +326,10 @@ async def test_v9_playwright_celestia_smoke(tmp_path: Path) -> None:
             await page.wait_for_selector('[aria-label="Celestia Neural Foresight Strip"]', timeout=5000)
             await page.wait_for_selector("text=Run targeted pytest & diff review", timeout=5000)
 
-            # 3. Celestia Cockpit (Ctrl+5) — all 4 subtabs
+            # 3. Celestia Cockpit (Ctrl+5) — all subtabs
             await page.keyboard.press("Control+5")
             await page.wait_for_selector("text=Celestia Neural Cockpit", timeout=5000)
+            await page.get_by_role("button", name="Tree of Thought").click()
             await page.wait_for_selector('svg[aria-label="Celestia Branching Reasoning Tree"]', timeout=5000)
 
             await page.get_by_role("button", name="Neural Foresight").click()

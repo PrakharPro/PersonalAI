@@ -1769,6 +1769,7 @@ class AvatarWsReaction:
         stream_id: str | None = None,
         attachments: Sequence[Mapping[str, Any]] | None = None,
         tool_traces: Sequence[Mapping[str, Any]] | None = None,
+        shade_meta: Mapping[str, Any] | None = None,
         persisted_in_thread: bool = False,
         mirror_default_thread: bool = True,
         msg_id: int | None = None,
@@ -1818,6 +1819,7 @@ class AvatarWsReaction:
                             used_vision=used_vision,
                             tool_traces=list(tool_traces) if tool_traces else None,
                             attachments=list(attachments) if attachments else None,
+                            shade_meta=dict(shade_meta) if isinstance(shade_meta, Mapping) and shade_meta else None,
                             created_at=eff_ts,
                         )
                         if isinstance(saved_t, dict) and saved_t.get("id") is not None and eff_msg_id is None:
@@ -1840,6 +1842,7 @@ class AvatarWsReaction:
                 stream_id=stream_id,
                 attachments=list(attachments) if attachments else None,
                 tool_traces=list(tool_traces) if tool_traces else None,
+                shade_meta=dict(shade_meta) if isinstance(shade_meta, Mapping) and shade_meta else None,
             )
             if eff_tid == "default":
                 hist_entry: dict[str, Any] = {
@@ -1861,6 +1864,8 @@ class AvatarWsReaction:
                     hist_entry["attachments"] = [dict(a) for a in attachments]
                 if tool_traces:
                     hist_entry["tool_traces"] = [dict(t) for t in tool_traces]
+                if isinstance(shade_meta, Mapping) and shade_meta:
+                    hist_entry["shade_meta"] = dict(shade_meta)
                 self._chat_history.append(hist_entry)
             await self._broadcast_chat(payload)
 
@@ -2003,6 +2008,8 @@ class AvatarWsReaction:
         attachments = [dict(a) for a in raw_atts if isinstance(a, Mapping)] if isinstance(raw_atts, Sequence) and not isinstance(raw_atts, (str, bytes)) else None
         raw_traces = p.get("tool_traces")
         tool_traces = [dict(t) for t in raw_traces if isinstance(t, Mapping)] if isinstance(raw_traces, Sequence) and not isinstance(raw_traces, (str, bytes)) else None
+        raw_sm = p.get("shade_meta")
+        shade_meta = dict(raw_sm) if isinstance(raw_sm, Mapping) and raw_sm else None
         raw_msg_id = p.get("msg_id")
         msg_id = int(raw_msg_id) if isinstance(raw_msg_id, int) and not isinstance(raw_msg_id, bool) else None
         raw_ts = p.get("ts")
@@ -2021,6 +2028,7 @@ class AvatarWsReaction:
             stream_id=(str(p["stream_id"]) if p.get("stream_id") else None),
             attachments=attachments,
             tool_traces=tool_traces,
+            shade_meta=shade_meta,
             persisted_in_thread=persisted_in_thread,
             mirror_default_thread=not persisted_in_thread,
             msg_id=msg_id,
@@ -2123,6 +2131,7 @@ class AvatarWsReaction:
                 stream_id=str(p.get("stream_id") or ""),
                 thread_id=str(p.get("thread_id") or "default"),
                 surface=str(p.get("surface") or "chat_window"),
+                shade_meta=(dict(p["shade_meta"]) if isinstance(p.get("shade_meta"), Mapping) and p.get("shade_meta") else None),
             )
         )
 
@@ -2180,6 +2189,7 @@ class AvatarWsReaction:
                 model=str(p.get("model") or ""),
                 subvocal=str(p.get("subvocal") or ""),
                 cancelled=bool(p.get("cancelled", False)),
+                shade_meta=(dict(p["shade_meta"]) if isinstance(p.get("shade_meta"), Mapping) and p.get("shade_meta") else None),
             )
         )
 

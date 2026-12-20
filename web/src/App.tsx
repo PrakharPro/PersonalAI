@@ -3,6 +3,7 @@ import { CanvasPane } from "./components/CanvasPane";
 import { ChatStage } from "./components/ChatStage";
 import { CommandPalette } from "./components/CommandPalette";
 import { Composer } from "./components/Composer";
+import { EntityMedallion } from "./components/EntityVisuals";
 import { LeftRail } from "./components/LeftRail";
 import { SettingsModal } from "./components/SettingsModal";
 import { TerminalDrawer } from "./components/TerminalDrawer";
@@ -38,6 +39,9 @@ export function App() {
   const closeSettingsModal = useWorkbenchStore((s) => s.closeSettingsModal);
   const toggleRail = useWorkbenchStore((s) => s.toggleRail);
   const setNav = useWorkbenchStore((s) => s.setNav);
+  const celestiaToasts = useWorkbenchStore((s) => s.celestiaToasts);
+  const dismissCelestiaToast = useWorkbenchStore((s) => s.dismissCelestiaToast);
+  const openCelestiaTab = useWorkbenchStore((s) => s.openCelestiaTab);
 
   useEffect(() => {
     void bootstrap();
@@ -207,6 +211,45 @@ export function App() {
       <CommandPalette />
       <SettingsModal />
       <VoiceOrbOverlay />
+
+      {celestiaToasts.length > 0 && (
+        <div
+          aria-live="polite"
+          className="fixed bottom-5 right-5 z-40 pointer-events-none flex flex-col gap-2 max-w-sm"
+        >
+          {celestiaToasts.map((toast) => (
+            <div
+              key={toast.id}
+              className="pointer-events-auto p-3 rounded-xl border border-amber-500/40 bg-[#0b0c12]/95 shadow-2xl backdrop-blur flex items-start gap-2.5 text-xs"
+            >
+              <EntityMedallion entityId={toast.entity_id || "heavenly_principles"} size="sm" />
+              <div className="min-w-0 flex-1">
+                <div className="font-semibold text-amber-300">{toast.title}</div>
+                <div className="text-[11px] text-[var(--text-secondary)] line-clamp-2 mt-0.5">{toast.body}</div>
+                <div className="flex items-center gap-2 mt-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      dismissCelestiaToast(toast.id);
+                      openCelestiaTab(toast.target_tab || "throne", toast.shade_id, toast.meeting_id);
+                    }}
+                    className="px-2.5 py-1 rounded-md bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 text-[10.5px] font-semibold"
+                  >
+                    {toast.action_label || "View Throne"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => dismissCelestiaToast(toast.id)}
+                    className="px-2 py-1 rounded-md text-[10.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

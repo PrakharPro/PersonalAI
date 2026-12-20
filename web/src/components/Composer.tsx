@@ -33,10 +33,25 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../api";
+import { EntitySigil } from "./EntityVisuals";
 import { useWorkbenchStore } from "../store";
 import type { AttachmentMeta, TrustMode } from "../types";
 
+const SHADE_MENTIONS = [
+  { alias: "@logos", entityId: "reason", label: "@logos — Logos", sub: "Shade of Reason (ToT, Council, Research)" },
+  { alias: "@asmoday", entityId: "space", label: "@asmoday — Asmoday", sub: "Shade of Space (FS, Git, Shell, Browser, GUI)" },
+  { alias: "@istaroth", entityId: "time", label: "@istaroth — Istaroth", sub: "Shade of Time (Memory, RAG, Checkpoints, Foresight)" },
+  { alias: "@naberius", entityId: "life", label: "@naberius — Naberius", sub: "Shade of Life (Tool Forge, Skills, Evolver, RSI)" },
+  { alias: "@ronova", entityId: "death", label: "@ronova — Ronova", sub: "Shade of Death (Arena, Immune, Sentinel, Governor)" },
+] as const;
+
+const SHADE_INLINE_RE = /^@(logos|asmoday|istaroth|naberius|ronova|reason|space|time|life|death)$/i;
+const SHADE_DIRECTIVE_SUBMIT_RE = /^(\/decree(?:\s|$)|@(?:logos|asmoday|istaroth|naberius|ronova|reason|space|time|life|death)\b)/i;
+
 const SLASH_COMMANDS = [
+  { cmd: "/decree", desc: "Convene all 5 Shades under The Heavenly Principles" },
+  { cmd: "/throne", desc: "Open Throne of Celestia & Five Shades" },
+  { cmd: "/conclave", desc: "Open Inter-Shade Conclaves & Logs" },
   { cmd: "/screen", desc: "Capture live screen screenshot" },
   { cmd: "/clear", desc: "Clear messages in current thread" },
   { cmd: "/runs", desc: "Open Runs & Execution Console" },
@@ -53,6 +68,7 @@ interface SuggestionItem {
   sub?: string;
   insert: string;
   icon: typeof FileCode2;
+  entityId?: string;
 }
 
 const TRUST_META: Record<TrustMode, { label: string; color: string; icon: typeof Shield }> = {
@@ -129,6 +145,7 @@ export function Composer() {
   const cancelChat = useWorkbenchStore((s) => s.cancelChat);
   const clearThread = useWorkbenchStore((s) => s.clearThread);
   const setNav = useWorkbenchStore((s) => s.setNav);
+  const openCelestiaTab = useWorkbenchStore((s) => s.openCelestiaTab);
   const setTrustMode = useWorkbenchStore((s) => s.setTrustMode);
   const cycleTrustMode = useWorkbenchStore((s) => s.cycleTrustMode);
   const setDndMode = useWorkbenchStore((s) => s.setDndMode);
@@ -331,6 +348,20 @@ export function Composer() {
         if (seq !== autocompleteSeqRef.current) return;
 
         const out: SuggestionItem[] = [];
+        if (!low.startsWith("file:")) {
+          for (const sh of SHADE_MENTIONS) {
+            if (sh.alias.slice(1).includes(low) || sh.label.toLowerCase().includes(low)) {
+              out.push({
+                group: "Five Shades",
+                label: sh.label,
+                sub: sh.sub,
+                insert: sh.alias,
+                icon: Sparkles,
+                entityId: sh.entityId,
+              });
+            }
+          }
+        }
         for (const f of fRes.files.slice(0, 10)) {
           out.push({
             group: "Files",
@@ -383,8 +414,16 @@ export function Composer() {
         return;
       }
 
-      // Bare `@`: show quick categorized menu (including v6 @codebase & @docs RAG context chips)
+      // Bare `@`: show quick categorized menu (including v11 Five Shades + v6 @codebase & @docs RAG context chips)
       const out: SuggestionItem[] = [
+        ...SHADE_MENTIONS.map((sh) => ({
+          group: "Five Shades",
+          label: sh.label,
+          sub: sh.sub,
+          insert: sh.alias,
+          icon: Sparkles,
+          entityId: sh.entityId,
+        })),
         { group: "Knowledge RAG", label: "@codebase", sub: "Semantic search indexed workspace codebase", insert: "@codebase", icon: Sparkles },
         { group: "Knowledge RAG", label: "@docs", sub: "Semantic search pinned local docs folders", insert: "@docs", icon: FileText },
         { group: "Context", label: "@file:", sub: "Search workspace files", insert: "@file:", icon: FileCode2 },
@@ -411,6 +450,12 @@ export function Composer() {
   const applySuggestion = (insert: string) => {
     if (insert.startsWith("/")) {
       setText(insert + " ");
+      setSuggestions([]);
+      textareaRef.current?.focus();
+      return;
+    }
+    if (SHADE_INLINE_RE.test(insert)) {
+      setText((prev) => prev.replace(/@[a-zA-Z0-9_.:/\\-]*$/, `${insert} `));
       setSuggestions([]);
       textareaRef.current?.focus();
       return;
@@ -478,6 +523,16 @@ export function Composer() {
       setText("");
       return;
     }
+    if (lower === "/throne") {
+      openCelestiaTab("throne");
+      setText("");
+      return;
+    }
+    if (lower === "/conclave" || lower === "/conclaves") {
+      openCelestiaTab("conclaves");
+      setText("");
+      return;
+    }
     if (lower === "/dnd") {
       await setDndMode(!runtime.dnd_mode);
       setText("");
@@ -500,7 +555,9 @@ export function Composer() {
     setSuggestions([]);
     setUploadError(null);
 
-    if (celestiaMode && payload.text) {
+    const isShadeDirective = SHADE_DIRECTIVE_SUBMIT_RE.test(payload.text);
+
+    if (celestiaMode && payload.text && !isShadeDirective) {
       setCelestiaBusy(true);
       appendLocalMessages(
         [{ id: `local_celestia_u_${Date.now()}`, role: "user", content: `[Celestia] ${payload.text}`, created_at: new Date().toISOString() }],
@@ -553,7 +610,7 @@ export function Composer() {
       return;
     }
 
-    if (councilMode && payload.text) {
+    if (councilMode && payload.text && !isShadeDirective) {
       setCouncilBusy(true);
       const tsNow = new Date().toISOString();
       appendLocalMessages(
@@ -732,7 +789,11 @@ export function Composer() {
                   }`}
                 >
                   <div className="flex items-center gap-2 min-w-0">
-                    <Icon className={`w-3.5 h-3.5 shrink-0 ${selected ? "text-[var(--accent)]" : "text-[var(--text-muted)]"}`} />
+                    {s.entityId ? (
+                      <EntitySigil entityId={s.entityId} size={14} className="shrink-0" />
+                    ) : (
+                      <Icon className={`w-3.5 h-3.5 shrink-0 ${selected ? "text-[var(--accent)]" : "text-[var(--text-muted)]"}`} />
+                    )}
                     <span className="font-mono font-medium truncate">{s.label}</span>
                     {s.sub && <span className="text-[11px] text-[var(--text-muted)] truncate">{s.sub}</span>}
                   </div>

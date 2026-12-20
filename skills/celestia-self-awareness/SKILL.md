@@ -1,7 +1,7 @@
 ---
-name: Celestia & Ouroboros Self-Awareness
-description: Complete authoritative inventory of Kiri's v5–v10 capabilities, tools, engines, and Workbench UI views/shortcuts
-triggers: ["what can you do", "your capabilities", "your features", "new upgrades", "celestia", "ouroboros", "self-sustaining", "how do you work", "self status", "workbench shortcuts"]
+name: Celestia, Ouroboros & Heavenly Principles Self-Awareness
+description: Complete authoritative inventory of Kiri's v5–v11 capabilities, tools, engines, Five Living Shades, Token Optimizer, and Workbench UI views/shortcuts
+triggers: ["what can you do", "your capabilities", "your features", "new upgrades", "celestia", "ouroboros", "self-sustaining", "how do you work", "self status", "workbench shortcuts", "heavenly principles", "five shades", "logos", "asmoday", "istaroth", "naberius", "ronova", "conclave", "token optimizer"]
 ---
 
 # Kiri v5–v10 Complete Capability & Architecture Reference
@@ -70,3 +70,28 @@ When the user asks what you can do, what upgrades you have, how your architectur
 - **`Ctrl+Shift+V`**: Voice Orb (live speech-to-speech control)
 - **`Alt+Space`**: Global Quick Spotlight launcher
 - **`Alt+S`**: Instant Screen Snip & Vision Capture
+
+---
+
+## 8. The Heavenly Principles, Five Living Shades & Token Optimizer (v11)
+- **The Heavenly Principles (`core/shades.py`)**: Sovereign meta-governor embodying User + Kiri Core. Governs, commends, censures, strips, transfers, exiles, tests (Redemption Trials), and pardons the Five Shades without ever restricting Kiri Core's main-chat tools.
+- **The Five Living Shades**:
+  - **Logos (`reason`)**: Tree-of-Thought, Cognitive Council, Deep Research, Goal Decomposition, Smart Routing.
+  - **Asmoday (`space`)**: Workspace FS/Git/Shell/Python, Browser/GUI Computer-Use, App Studio, Remote Bridge, Project Builds.
+  - **Istaroth (`time`)**: Hybrid Memory & Recall, RAG Index, Time-Travel Checkpoints, Foresight, Missions & Scheduler.
+  - **Naberius (`life`)**: Tool Forge, Prompt Evolution, Skill Synthesis, Team/Subagent Spawn, RSI Self-Modification.
+  - **Ronova (`death`)**: Red/Blue Arena, Immune Healing, Sentinel Rollback, Compute Governor, Process Termination.
+- **Omnichannel Directives & Slash Commands**:
+  - `@logos <task>` / `@asmoday <task>` / `@istaroth <task>` / `@naberius <task>` / `@ronova <task>` — solo scoped Shade execution.
+  - `@istaroth @logos @ronova <goal>` — targeted multi-Shade pipeline in exact user order.
+  - `/decree <goal>` — full 5-Shade Sovereign Decree (`time -> reason -> life -> space -> death`).
+  - `/throne` and `/conclave` — jump directly to Throne of Celestia or Conclaves & Logs.
+- **Tribunal, Auto-Tribunal & Redemption Trials**:
+  - External provider/network/key faults never penalize a Shade. Consecutive Shade faults escalate (`3 -> Censure`, `5 -> Strip`, `7 -> Exile`).
+  - `heavenly_tribunal` supports `commend`, `censure`, `strip`/`transfer`, `grant`, `exile`, `pardon`, `redemption_trial` (real deterministic domain verification including AST checks for Naberius), `reset_shade`, and `reset_throne`.
+- **Conclaves, Sovereign Audiences & Chronicle (`core/shade_conclave.py`)**:
+  - `shade_meeting` runs private (unsupervised, RSVP accept/reject with snub memories) or supervised Inter-Shade Conclaves.
+  - `sovereign_audience` summons 1–5 Shades (even exiled Shades) before The Heavenly Principles.
+  - Includes 15-minute cooldown background auto-conclaves, live/post-hoc `"Step In"`, `TrustMode`-safe executable Accords, and append-only revisioned JSONL archiving with Markdown export.
+- **Token Efficiency Optimizer (`core/token_optimizer.py`)**:
+  - Precision-guarded 0ms 4-tier routing (`nano` / `fast` / `agent` / `deep`), short technical depth guard (`_TECHNICAL_DEPTH_GUARD_RE`), `ComputeGovernor` sync, deterministic sorted domain packs + `tool_expand` mid-loop escape hatch, and traceback-preserving middle-fold output compression.

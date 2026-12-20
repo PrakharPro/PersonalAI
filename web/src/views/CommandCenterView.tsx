@@ -27,13 +27,15 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { EntityMedallion } from "../components/EntityVisuals";
 import { useWorkbenchStore } from "../store";
-import type { CommandCenterOverview, ForesightPrediction, MissionFinding, OuroborosOverview } from "../types";
+import type { CommandCenterOverview, ForesightPrediction, MissionFinding, OuroborosOverview, ShadesStatusResponse } from "../types";
 
 export function CommandCenterView() {
   const setNav = useWorkbenchStore((s) => s.setNav);
   const setCapabilitiesTab = useWorkbenchStore((s) => s.setCapabilitiesTab);
   const setCelestiaTab = useWorkbenchStore((s) => s.setCelestiaTab);
+  const openCelestiaTab = useWorkbenchStore((s) => s.openCelestiaTab);
   const setCouncilMode = useWorkbenchStore((s) => s.setCouncilMode);
   const openSettingsModal = useWorkbenchStore((s) => s.openSettingsModal);
   const injectComposerPrompt = useWorkbenchStore((s) => s.injectComposerPrompt);
@@ -44,6 +46,7 @@ export function CommandCenterView() {
   const [data, setData] = useState<CommandCenterOverview | null>(null);
   const [foresight, setForesight] = useState<ForesightPrediction[]>([]);
   const [vitality, setVitality] = useState<OuroborosOverview | null>(null);
+  const [shadesStatus, setShadesStatus] = useState<ShadesStatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [snapBusy, setSnapBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -51,14 +54,16 @@ export function CommandCenterView() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [res, fRes, vRes] = await Promise.all([
+      const [res, fRes, vRes, shRes] = await Promise.all([
         api.commandCenterOverview(),
         api.celestiaForesight(activeWorkspace, 3).catch(() => ({ predictions: [] })),
         api.ouroborosOverview().catch(() => null),
+        api.shadesStatus().catch(() => null),
       ]);
       setData(res);
       setForesight(fRes.predictions || []);
       setVitality(vRes);
+      setShadesStatus(shRes);
     } catch {
       // ignore
     } finally {
@@ -301,6 +306,60 @@ export function CommandCenterView() {
             );
           })}
         </section>
+
+        {/* Throne of Celestia — Five Shades Strip (v11) */}
+        {shadesStatus && (
+          <section
+            aria-label="Throne of Celestia Five Shades Strip"
+            className="p-4 rounded-2xl border border-amber-500/30 bg-[#0b0c12] flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="flex items-center gap-3">
+              <EntityMedallion entityId="heavenly_principles" size="md" mood="sovereign_pride" />
+              <div>
+                <div className="text-xs font-bold text-amber-300">Throne of Celestia — Five Shades</div>
+                <div className="text-[10.5px] text-[var(--text-muted)]">
+                  Auto-Tribunal {shadesStatus.auto_tribunal ? "ON" : "OFF"} • {shadesStatus.edicts?.length ?? 0} edicts
+                </div>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {["reason", "space", "time", "life", "death"].map((sid) => {
+                const sh = shadesStatus.shades?.[sid];
+                if (!sh) return null;
+                return (
+                  <button
+                    key={sid}
+                    type="button"
+                    onClick={() => openCelestiaTab("throne", sid)}
+                    className="px-2.5 py-1.5 rounded-xl bg-white/[0.03] hover:bg-white/[0.08] border border-white/10 inline-flex items-center gap-2 text-left transition"
+                  >
+                    <EntityMedallion entityId={sid} size="sm" status={sh.status} mood={sh.mood_state} />
+                    <div className="text-[10px] leading-tight">
+                      <div className="font-semibold" style={{ color: sh.accent }}>{sh.name}</div>
+                      <div className="text-[var(--text-muted)]">{sh.status} • {sh.merit_score}</div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => openCelestiaTab("throne")}
+                className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 text-[11px] font-medium"
+              >
+                Open Throne
+              </button>
+              <button
+                type="button"
+                onClick={() => openCelestiaTab("conclaves")}
+                className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[11px]"
+              >
+                Conclaves
+              </button>
+            </div>
+          </section>
+        )}
 
         {/* Self-Sustaining Vitality Strip (Ouroboros v10) */}
         <section

@@ -1619,6 +1619,7 @@ class BrainChatRule:
         stream_id: str | None = None,
         attachments: Sequence[Mapping[str, Any]] | None = None,
         tool_traces: Sequence[Mapping[str, Any]] | None = None,
+        shade_meta: Mapping[str, Any] | None = None,
         persisted_in_thread: bool = False,
         msg_id: int | None = None,
         ts: float | None = None,
@@ -1662,6 +1663,8 @@ class BrainChatRule:
                 reply_payload["attachments"] = [dict(a) for a in attachments]
             if tool_traces:
                 reply_payload["tool_traces"] = [dict(t) for t in tool_traces]
+            if isinstance(shade_meta, Mapping) and shade_meta:
+                reply_payload["shade_meta"] = dict(shade_meta)
             if msg_id is not None:
                 reply_payload["msg_id"] = int(msg_id)
             if ts is not None:
@@ -4186,21 +4189,29 @@ class BrainChatRule:
 
             def _persist_assistant_thread_msg() -> int | None:
                 aid: int | None = None
+                resp_sm = getattr(resp, "shade_meta", None)
+                clean_sm = dict(resp_sm) if isinstance(resp_sm, Mapping) and resp_sm else None
                 if hasattr(ctx.memory, "append_thread_message"):
-                    saved_a = ctx.memory.append_thread_message(
-                        eff_tid,
-                        role="assistant",
-                        content=str(final_bubble),
-                        pose=str(reply_pose),
-                        mood=str(reply_mood),
-                        subvocal=str(getattr(resp, "subvocal", "") or ""),
-                        source="chat_window",
-                        provider=str(resp.provider or ""),
-                        model=str(resp.model or ""),
-                        used_vision=bool(resp.used_vision),
-                        tool_traces=asst_traces or None,
-                        created_at=asst_ts,
-                    )
+                    atm_kw: dict[str, Any] = {
+                        "role": "assistant",
+                        "content": str(final_bubble),
+                        "pose": str(reply_pose),
+                        "mood": str(reply_mood),
+                        "subvocal": str(getattr(resp, "subvocal", "") or ""),
+                        "source": "chat_window",
+                        "provider": str(resp.provider or ""),
+                        "model": str(resp.model or ""),
+                        "used_vision": bool(resp.used_vision),
+                        "tool_traces": asst_traces or None,
+                        "created_at": asst_ts,
+                    }
+                    if clean_sm is not None:
+                        try:
+                            if "shade_meta" in inspect.signature(ctx.memory.append_thread_message).parameters:
+                                atm_kw["shade_meta"] = clean_sm
+                        except (TypeError, ValueError):
+                            pass
+                    saved_a = ctx.memory.append_thread_message(eff_tid, **atm_kw)
                     if isinstance(saved_a, dict) and saved_a.get("id") is not None:
                         aid = int(saved_a["id"])
                 elif eff_tid == "default" and hasattr(ctx.memory, "add_chat_message"):
@@ -4238,6 +4249,7 @@ class BrainChatRule:
             thread_id=eff_tid,
             stream_id=stream_id,
             tool_traces=asst_traces or None,
+            shade_meta=(dict(resp.shade_meta) if isinstance(getattr(resp, "shade_meta", None), Mapping) and getattr(resp, "shade_meta", None) else None),
             persisted_in_thread=persisted_asst,
             msg_id=asst_msg_id,
             ts=asst_ts,
@@ -4294,10 +4306,18 @@ class BrainChatRule:
                 if not stream_started[0]:
                     stream_started[0] = True
                     self._active_stream_ids[tid] = stream_id
+                    start_pl: dict[str, Any] = {"stream_id": stream_id, "thread_id": tid, "surface": eff_surface}
+                    p_sid = str(getattr(pending, "active_shade_id", "") or "").strip()
+                    hp_p = getattr(state, "heavenly_principles", None) if state is not None else None
+                    if p_sid and hp_p is not None and hasattr(hp_p, "build_shade_meta"):
+                        try:
+                            start_pl["shade_meta"] = hp_p.build_shade_meta(p_sid, mode="solo")
+                        except Exception:
+                            pass
                     self._ctx.bus.emit_nowait(
                         Event(
                             topic="chat.stream.start",
-                            payload={"stream_id": stream_id, "thread_id": tid, "surface": eff_surface},
+                            payload=start_pl,
                             source="brain_chat",
                             priority=Priority.HIGH,
                         )
@@ -4375,6 +4395,7 @@ class BrainChatRule:
                             "provider": str(resp.provider or ""),
                             "model": str(resp.model or ""),
                             "subvocal": str(resp.subvocal or ""),
+                            **({"shade_meta": dict(resp.shade_meta)} if isinstance(getattr(resp, "shade_meta", None), Mapping) and getattr(resp, "shade_meta", None) else {}),
                         },
                         source="brain_chat",
                         priority=Priority.HIGH,
@@ -5040,16 +5061,21 @@ class BrainChatRule:
 
                 speech_buf = SpeechStreamBuffer(on_sentence=_emit_sentence)
 
+            stream_shade_meta: dict[str, Any] | None = None
+
             def _on_stream_delta(delta: str) -> None:
                 if not delta or self._ctx is None or gen != self._generations.get(thread_id, 0):
                     return
                 if not stream_started[0]:
                     stream_started[0] = True
                     self._active_stream_ids[thread_id] = stream_id
+                    s_payload: dict[str, Any] = {"stream_id": stream_id, "thread_id": thread_id, "surface": eff_surface}
+                    if stream_shade_meta:
+                        s_payload["shade_meta"] = dict(stream_shade_meta)
                     self._ctx.bus.emit_nowait(
                         Event(
                             topic="chat.stream.start",
-                            payload={"stream_id": stream_id, "thread_id": thread_id, "surface": eff_surface},
+                            payload=s_payload,
                             source="brain_chat",
                             priority=Priority.HIGH,
                         )
@@ -5084,10 +5110,13 @@ class BrainChatRule:
                 if not stream_started[0]:
                     stream_started[0] = True
                     self._active_stream_ids[thread_id] = stream_id
+                    s_payload_t: dict[str, Any] = {"stream_id": stream_id, "thread_id": thread_id, "surface": eff_surface}
+                    if stream_shade_meta:
+                        s_payload_t["shade_meta"] = dict(stream_shade_meta)
                     self._ctx.bus.emit_nowait(
                         Event(
                             topic="chat.stream.start",
-                            payload={"stream_id": stream_id, "thread_id": thread_id, "surface": eff_surface},
+                            payload=s_payload_t,
                             source="brain_chat",
                             priority=Priority.HIGH,
                         )
@@ -5102,7 +5131,75 @@ class BrainChatRule:
                 )
 
             tools_registry = getattr(ctx, "tools", None)
-            if tools_registry is not None and hasattr(brain, "respond_with_tools"):
+            shade_directive = None
+            hp_engine = getattr(state, "heavenly_principles", None) if state is not None else None
+            if hp_engine is not None and trusted_user_turn:
+                try:
+                    from core.shades import parse_shade_directive
+
+                    shade_directive = parse_shade_directive(clean_text, context_refs=context_refs)
+                except Exception:
+                    shade_directive = None
+
+            if shade_directive is not None and hp_engine is not None:
+                from core.brain import BrainResponse as _BrainResp
+
+                tctx_sh = self._build_tool_context(ctx, thread_id=thread_id, workspace_path=workspace_path)
+                d_mode = str(shade_directive.get("mode") or "solo")
+                d_ids = list(shade_directive.get("shade_ids") or [])
+                d_task = str(shade_directive.get("task") or clean_text)
+                if d_mode == "solo" and d_ids:
+                    stream_shade_meta = hp_engine.build_shade_meta(d_ids[0], mode="solo")
+                    sh_res = await hp_engine.invoke_shade(
+                        d_ids[0],
+                        d_task,
+                        brain=brain,
+                        registry=tools_registry,
+                        tool_ctx=tctx_sh,
+                        context=brain_ctx,
+                        on_text_delta=_on_stream_delta if stream_mode else None,
+                        on_reasoning_delta=_on_stream_thinking if stream_mode else None,
+                        on_tool_start=(
+                            (lambda tname: self._emit_chat_status("thinking", f"Running {tname}...", thread_id=thread_id))
+                            if (eff_surface == "chat_window" or is_user_reply)
+                            else None
+                        ),
+                    )
+                elif d_mode == "multi_shade" and d_ids:
+                    stream_shade_meta = hp_engine.build_shade_meta(
+                        "heavenly_principles", tier="deep", mode="multi_shade", participating_shades=d_ids
+                    )
+                    sh_res = await hp_engine.issue_targeted_decree(
+                        d_ids,
+                        d_task,
+                        brain=brain,
+                        registry=tools_registry,
+                        tool_ctx=tctx_sh,
+                        context=brain_ctx,
+                    )
+                else:
+                    stream_shade_meta = hp_engine.build_shade_meta("heavenly_principles", tier="deep", mode="decree")
+                    sh_res = await hp_engine.issue_sovereign_decree(
+                        d_task,
+                        brain=brain,
+                        registry=tools_registry,
+                        tool_ctx=tctx_sh,
+                        context=brain_ctx,
+                    )
+                resp = _BrainResp(
+                    mood="copilot",
+                    delay_seconds=0.0,
+                    bubble=str(sh_res.get("reply") or ""),
+                    follow_up_mode="none",
+                    provider=str(sh_res.get("provider") or "heavenly_principles"),
+                    model=str(sh_res.get("model") or sh_res.get("tier") or "decree"),
+                    pending_approval=sh_res.get("pending_approval"),
+                    tool_calls_executed=int(sh_res.get("tool_calls") or 0),
+                    tool_traces=tuple(sh_res.get("tool_traces") or ()),
+                    cancelled=bool(sh_res.get("cancelled", False)),
+                    shade_meta=sh_res.get("shade_meta") or stream_shade_meta,
+                )
+            elif tools_registry is not None and hasattr(brain, "respond_with_tools"):
                 tctx = self._build_tool_context(ctx, thread_id=thread_id, workspace_path=workspace_path)
                 rwt_kw: dict[str, Any] = {
                     "context": brain_ctx,
@@ -5155,6 +5252,7 @@ class BrainChatRule:
                             "model": str(resp.model or ""),
                             "subvocal": str(resp.subvocal or ""),
                             "cancelled": was_cancelled,
+                            **({"shade_meta": dict(resp.shade_meta)} if isinstance(getattr(resp, "shade_meta", None), Mapping) and getattr(resp, "shade_meta", None) else ({"shade_meta": dict(stream_shade_meta)} if stream_shade_meta else {})),
                         },
                         source="brain_chat",
                         priority=Priority.HIGH,

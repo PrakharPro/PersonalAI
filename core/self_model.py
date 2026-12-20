@@ -11,6 +11,9 @@ _CTRL_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]+")
 _SLASH_SHORTCUTS: Final[tuple[str, ...]] = (
     "/projects",
     "/project cancel <run_id>",
+    "/decree <goal>",
+    "/throne",
+    "/conclave",
     "/rsi status",
     "/rsi diff <run_id>",
     "/merge rsi <run_id>",
@@ -90,7 +93,7 @@ def build_static_capability_manifest(
         "[CAPABILITIES]\n"
         f"- Agency ({tool_note}): IDE/FS/Git/Shell/Python, Canvas, Checkpoints, UIA Computer-Use, Browser, Remote{ws_label}{mcp_label}.\n"
         "- Cognition: Hybrid Memory, @codebase RAG, Recall, Experience Graph, Celestia ToT/Council/Arena, Research, Foresight, Prompt Evolver.\n"
-        "- Autonomy & Ouroboros: Teams, Workflows, Planner, Missions, App Studio, live Tool Forge, Projects/RSI, Immune Self-Heal, Compute Governor & Sentinel. Call `self_inspect` for live status."
+        "- Autonomy & Ouroboros: Teams, Workflows, Planner, Missions, App Studio, Tool Forge, Projects/RSI, Immune Self-Heal, Governor, Sentinel, Heavenly Principles & 5 Shades, Token Optimizer. Call `self_inspect` for live status."
     )
 
 
@@ -348,6 +351,18 @@ def build_capabilities_catalog(
             "installed": _has_any_tool("ouroboros_status", "immune_status", "governor_status", "sentinel_run"),
             "configured": _has_any_tool("ouroboros_status", "immune_status", "governor_status", "sentinel_run"),
             "summary": "Self-sustaining Immune System, 4-phase Ouroboros metabolism daemon, Compute Governor survival shield, and 6-probe Capability Sentinel (`ouroboros_*`, `immune_*`, `governor_*`, `sentinel_*`).",
+        },
+        "heavenly_principles_shades": {
+            "status": "ready" if _has_any_tool("shade_invoke", "sovereign_decree", "heavenly_tribunal", "shade_meeting") else "installed_unconfigured",
+            "installed": _has_any_tool("shade_invoke", "sovereign_decree", "heavenly_tribunal", "shade_meeting"),
+            "configured": _has_any_tool("shade_invoke", "sovereign_decree", "heavenly_tribunal", "shade_meeting"),
+            "summary": "The Heavenly Principles & Five Living Shades (Logos, Asmoday, Istaroth, Naberius, Ronova) with scoped authorities, Tribunal, Redemption Trials, Conclaves, Accords & `/decree` routing (`shade_invoke`, `sovereign_decree`, `heavenly_tribunal`, `shade_meeting`, `sovereign_audience`).",
+        },
+        "token_optimizer": {
+            "status": "ready" if _has_any_tool("tool_expand") else "installed_unconfigured",
+            "installed": _has_any_tool("tool_expand"),
+            "configured": True,
+            "summary": "Precision-guarded 0ms 4-tier complexity routing (`nano`/`fast`/`agent`/`deep`), cache-friendly domain packs with `tool_expand`, and traceback-preserving output folding.",
         },
     }
 

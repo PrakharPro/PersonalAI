@@ -78,6 +78,7 @@ export function CommandPalette() {
   const celestiaMode = useWorkbenchStore((s) => s.celestiaMode);
   const setCelestiaMode = useWorkbenchStore((s) => s.setCelestiaMode);
   const setCelestiaTab = useWorkbenchStore((s) => s.setCelestiaTab);
+  const openCelestiaTab = useWorkbenchStore((s) => s.openCelestiaTab);
   const refreshCheckpoints = useWorkbenchStore((s) => s.refreshCheckpoints);
 
   const [query, setQuery] = useState("");
@@ -552,6 +553,79 @@ export function CommandPalette() {
       }
     }
 
+    // v11 Heavenly Principles & Five Shades Commands
+    list.push(
+      {
+        id: "v11:throne",
+        group: "Celestia & Shades",
+        label: "Open Throne of Celestia & Five Shades",
+        hint: "/throne",
+        icon: Crown,
+        onSelect: () => {
+          close();
+          openCelestiaTab("throne");
+        },
+      },
+      {
+        id: "v11:conclaves",
+        group: "Celestia & Shades",
+        label: "Open Conclave & Meeting Logs",
+        hint: "/conclave",
+        icon: MessageSquare,
+        onSelect: () => {
+          close();
+          openCelestiaTab("conclaves");
+        },
+      },
+      {
+        id: "v11:call_conclave",
+        group: "Celestia & Shades",
+        label: "Call Inter-Shade Conclave",
+        hint: "Logos • Asmoday • Istaroth",
+        icon: Users,
+        onSelect: () => {
+          close();
+          void api.callShadeMeeting({ caller_id: "reason", invitee_ids: ["space", "time"], topic: "Review active workspace invariants" }).catch(() => {});
+          openCelestiaTab("conclaves");
+        },
+      },
+      {
+        id: "v11:audience",
+        group: "Celestia & Shades",
+        label: "Convene Heavenly Principles Audience",
+        hint: "Mandatory summons",
+        icon: Scale,
+        onSelect: () => {
+          close();
+          void api.conveneSovereignAudience({ target_shade_ids: ["reason", "death"], purpose: "counsel", agenda: "Readiness review before the Throne" }).catch(() => {});
+          openCelestiaTab("conclaves");
+        },
+      },
+      {
+        id: "v11:decree",
+        group: "Celestia & Shades",
+        label: "Issue 5-Shade Sovereign Decree",
+        hint: "/decree",
+        icon: Sparkles,
+        onSelect: () => {
+          close();
+          setNav("chat");
+          injectComposerPrompt("/decree ");
+        },
+      },
+      {
+        id: "v11:token_saver",
+        group: "Celestia & Shades",
+        label: "Toggle Cheapest-Model Token Saver",
+        hint: "nano/lite routing",
+        icon: Zap,
+        onSelect: () => {
+          close();
+          void api.tokenSavingsStatus().then((r) => api.updateTokenSavings({ enabled: !r.stats.enabled })).catch(() => {});
+        },
+      }
+    );
+
     // Recent unique workspaces
     const seenWs = new Set<string>();
     for (const t of threads) {
@@ -633,8 +707,10 @@ export function CommandPalette() {
     automations,
     canvasOpen,
     createThread,
+    injectComposerPrompt,
     models,
     msgHits,
+    openCelestiaTab,
     openSettingsModal,
     query,
     runtime.active_thread_id,

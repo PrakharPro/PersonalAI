@@ -943,6 +943,45 @@ def _inspect_vitality_section(ctx: ToolContext) -> dict[str, Any]:
             }
         _safe_call("ouroboros_engine", _ouro_snap)
 
+    hp = _get("heavenly_principles")
+    if hp is not None and hasattr(hp, "get_status"):
+        def _hp_snap() -> dict[str, Any]:
+            st = hp.get_status()
+            shades_summary = {
+                sid: {
+                    "name": sh.get("name"),
+                    "status": sh.get("status"),
+                    "mood_state": sh.get("mood_state"),
+                    "merit_score": sh.get("merit_score"),
+                    "stripped_authorities": sh.get("stripped_authorities"),
+                }
+                for sid, sh in (st.get("shades") or {}).items()
+                if isinstance(sh, Mapping)
+            }
+            return {
+                "auto_tribunal": st.get("auto_tribunal"),
+                "shades": shades_summary,
+                "recent_edicts": len(st.get("edicts") or ()),
+            }
+        _safe_call("heavenly_principles", _hp_snap)
+
+    conclave = _get("shade_conclave")
+    if conclave is not None and hasattr(conclave, "query_meetings"):
+        def _conclave_snap() -> dict[str, Any]:
+            q = conclave.query_meetings(limit=5)
+            return {
+                "stats": q.get("stats"),
+                "recent_meetings": [
+                    {"id": m.get("id"), "mode": m.get("mode"), "topic": m.get("topic"), "status": m.get("status")}
+                    for m in (q.get("meetings") or ())
+                ],
+            }
+        _safe_call("shade_conclave", _conclave_snap)
+
+    tok_opt = _get("token_optimizer")
+    if tok_opt is not None and hasattr(tok_opt, "get_stats"):
+        _safe_call("token_optimizer", lambda: tok_opt.get_stats())
+
     gov = _get("compute_governor")
     if gov is not None and hasattr(gov, "get_status"):
         def _gov_snap() -> dict[str, Any]:

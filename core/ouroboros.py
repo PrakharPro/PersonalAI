@@ -458,6 +458,33 @@ class OuroborosEngine:
             self._cycles = self._cycles[-self._max_cycles :]
             self._persist()
             self._emit("ouroboros.cycle.finished", cycle_record, priority=Priority.HIGH)
+
+            # v11 Heavenly Principles homeostasis drift & event-triggered auto-conclave (non-fatal)
+            hp_eng = self._resolve(None, "heavenly_principles")
+            if hp_eng is not None and hasattr(hp_eng, "apply_ouroboros_homeostasis"):
+                try:
+                    hp_eng.apply_ouroboros_homeostasis()
+                except Exception:
+                    logger.debug("Ouroboros Shade homeostasis skipped", exc_info=True)
+            conclave_eng = self._resolve(None, "shade_conclave")
+            if (
+                conclave_eng is not None
+                and hasattr(conclave_eng, "maybe_trigger_auto_conclave")
+                and (regression_detected or rolled_back_domains or skills_synthesized or issues_healed > 0)
+            ):
+                try:
+                    ev_summary = (
+                        f"Cycle {cycle_id}: healed={issues_healed}, skills={len(skills_synthesized)}, "
+                        f"regression={regression_detected}, score={sentinel_score}"
+                    )
+                    await conclave_eng.maybe_trigger_auto_conclave(
+                        "ouroboros_cycle",
+                        ev_summary,
+                        caller_id="time",
+                        invitee_ids=("reason", "death" if (regression_detected or issues_healed > 0) else "life"),
+                    )
+                except Exception:
+                    logger.debug("Ouroboros auto-conclave skipped", exc_info=True)
             return cycle_record
         finally:
             self._running_cycle = False

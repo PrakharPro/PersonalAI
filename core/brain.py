@@ -75,6 +75,7 @@ STATIC_SYSTEM_PROMPT: Final[str] = (
     "- Autonomy, Teams, Workflows, Apps & Forge: subagent_spawn / subagent_fanout (isolate_worktree=true for parallel code edits), team_run / team_inspect (multi-agent role teams), goal_plan_create / goal_plan_manage (hierarchical DAG planner), workflow_manage (visual DAG workflows), mission_manage (autonomous Missions OS), project_run / rsi_run (parallel git-worktree repo builds & self-upgrades), app_studio_publish / app_studio_manage (persistent generative Mini-Apps), forge_tool / forge_manage (invent, test & hot-load permanent Python tools live!).\n"
     "- Desktop, Browser & Remote: screen_capture, gui_inspect / gui_act (Set-of-Mark UIA + SendInput), desktop_agent_run (closed-loop Computer-Use), browser_* (live Edge/Chrome bridge or Playwright), remote_notify / remote_status (Mobile /mobile PWA, Telegram, Discord).\n"
     "- Self-Sustaining Ouroboros: ouroboros_status / ouroboros_run_cycle (4-phase metabolism daemon), immune_status / immune_heal_now (self-healing Immune System), governor_status / governor_configure (Compute Governor budget/rate-limit/offline survival shield), sentinel_run / sentinel_history (6-probe Capability Sentinel), routing_analytics, and self_inspect (sections: all, capabilities, vitality, celestia, state, tools, rsi, projects, etc.) for live stats across every subsystem.\n"
+    "- Sovereign Pantheon & Token Efficiency: Heavenly Principles governs Five Shades (Logos/reason, Asmoday/space, Istaroth/time, Naberius/life, Ronova/death) via shade_invoke, sovereign_decree, heavenly_tribunal, shade_meeting, and sovereign_audience; TokenOptimizer adds precision-guarded nano routing, cache-friendly packs (tool_expand), and traceback-preserving output folding.\n"
     "- Be strictly truthful about tool outputs, errors, and live state. Read current state with tools before claiming branch names, diffs, run statuses, or file contents."
 )
 
@@ -123,6 +124,7 @@ _EXPLICIT_TOOL_NAME_RE = re.compile(
     r"team_run|team_inspect|goal_plan_create|goal_plan_manage|workflow_manage|mission_manage|checkpoint_manage|"
     r"app_studio_publish|app_studio_manage|forge_tool|forge_manage|gui_inspect|gui_act|desktop_agent_run|remote_notify|remote_status|"
     r"ouroboros_status|ouroboros_run_cycle|immune_status|immune_heal_now|governor_status|governor_configure|sentinel_run|sentinel_history|routing_analytics|"
+    r"shade_invoke|sovereign_decree|heavenly_tribunal|shade_meeting|sovereign_audience|tool_expand|"
     r"project_run|project_inspect|project_create|project_run_task|"
     r"rsi_run|rsi_inspect|rsi_start_upgrade|rsi_list_runs|rsi_read_diff|rsi_merge_run|"
     r"browser_navigate|browser_\w+|mcp[_\w:-]+"
@@ -136,6 +138,7 @@ _TOOL_ACTION_TARGET_RE = re.compile(
     r"jobs?|memories|memory|events?|screen|screenshot|window|rsi|upgrade|plugins?|mcp|tools?|"
     r"projects?|capabilities|features|senses|url|webpage|website|page|"
     r"missions?|council|celestia|ouroboros|immune|sentinel|governor|foresight|evolver|forge|checkpoints?|recall|clipboard|"
+    r"shades?|tribunal|conclaves?|audiences?|decrees?|logos|asmoday|istaroth|naberius|ronova|token\s*optimizer|"
     r"miniapps?|workflows?|teams?|arena|research|analytics|telemetry|rag|codebase|graph|playbooks?|vitality)\b",
     flags=re.IGNORECASE,
 )
@@ -624,6 +627,7 @@ class BrainContext:
     triggered_skills: tuple[dict[str, Any], ...] = ()
     context_refs: tuple[str, ...] = ()
     cancel_event: asyncio.Event | None = None
+    active_shade_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -663,6 +667,7 @@ class BrainResponse:
     hesitation_ms: int = 0
     tool_traces: tuple[dict[str, Any], ...] = ()
     cancelled: bool = False
+    shade_meta: dict[str, Any] | None = None
 
 
 class _TurnCancelledError(BaseException):
@@ -3023,7 +3028,15 @@ class HybridBrain:
         on_meta: Callable[[dict[str, Any]], None] | None = None,
         initial_tool_traces: Sequence[Mapping[str, Any]] = (),
         pending_remaining_calls: Sequence[Mapping[str, Any]] = (),
+        model_tier: str = "agent",
+        token_optimizer: Any = None,
+        opt_metrics: dict[str, int] | None = None,
     ) -> BrainResponse:
+        eff_model_tier = str(model_tier or "agent").strip().lower()
+        if eff_model_tier not in ("nano", "fast", "agent", "deep"):
+            eff_model_tier = "agent"
+        is_shade_scoped = bool(getattr(registry, "is_shade_scoped", False))
+        chars_compressed_total = 0
         custom_p = _extract_custom_personalities(getattr(context, "persona_settings", None))
         eff_mod = _apply_personality_modulation(context.affect_modulation, context.personality, base_temp=self.config.banter_temperature, custom_personalities=custom_p)
         privacy_active = bool(self._privacy_mode or context.privacy_mode)
@@ -3057,7 +3070,7 @@ class HybridBrain:
         self._ensure_thread_history(eff_tid)
         cancel_ev = getattr(context, "cancel_event", None)
         step_provider = self.config.primary_provider
-        step_model = self._model_for_provider(step_provider, tier="agent", persona_settings=getattr(context, "persona_settings", None))
+        step_model = self._model_for_provider(step_provider, tier=eff_model_tier, persona_settings=getattr(context, "persona_settings", None))
 
         if privacy_active or not has_cloud_key:
             step0_intent = bool(allow_tools and openai_tools and not is_worker and is_user_reply and _looks_like_tool_request(user_text))
@@ -3105,7 +3118,7 @@ class HybridBrain:
             *,
             step_idx: int,
         ) -> tuple[BrainResponse | None, list[dict[str, Any]], list[tuple[str, str]], list[str]]:
-            nonlocal calls_used, tools_executed, used_vision, used_dev_tools, current_effort
+            nonlocal calls_used, tools_executed, used_vision, used_dev_tools, current_effort, eff_tools, chars_compressed_total
             assert registry is not None and tool_ctx is not None
             trace_cb = getattr(tool_ctx, "on_tool_event", None)
             step_results: list[dict[str, Any]] = []
@@ -3204,10 +3217,19 @@ class HybridBrain:
                         if result.image_b64:
                             used_vision = True
                             pending_imgs.append((b_name, result.image_b64))
-                        tmsg = {"role": "tool", "tool_call_id": b_id, "content": result.output}
+                        out_content = result.output
+                        if token_optimizer is not None and not is_shade_scoped and hasattr(token_optimizer, "compress_tool_output"):
+                            out_content, saved_c = token_optimizer.compress_tool_output(out_content, tool_name=b_name)
+                            chars_compressed_total += saved_c
+                            if opt_metrics is not None:
+                                opt_metrics["chars_compressed"] = chars_compressed_total
+                        tmsg = {"role": "tool", "tool_call_id": b_id, "content": out_content}
                         messages.append(tmsg)
                         step_results.append(tmsg)
                         step_trajectory.append({"role": "tool", "tool_call_id": b_id, "content": _compact_tool_output_for_history(result.output)})
+                        if token_optimizer is not None and not is_shade_scoped and spec_b is not None and eff_tools is not None:
+                            if not any((t.get("function") or {}).get("name") == b_name for t in eff_tools if isinstance(t, dict)):
+                                eff_tools = sorted([*eff_tools, spec_b.to_openai_tool()], key=lambda t: str((t.get("function") or {}).get("name") or ""))
                     continue
 
                 # Sequential single tool execution (handles malformed JSON, budget, APPROVAL_REQUIRED chaining)
@@ -3236,6 +3258,40 @@ class HybridBrain:
                     tmsg = {"role": "tool", "tool_call_id": tc_id, "content": json.dumps({"ok": False, "error": "Tool arguments must be a JSON object."})}
                     messages.append(tmsg)
                     step_results.append(tmsg)
+                    idx += 1
+                    continue
+
+                if tool_name == "tool_expand" and token_optimizer is not None and not is_shade_scoped and hasattr(token_optimizer, "expand_pack_tools"):
+                    pack_arg = str(parsed_args.get("pack") or "all").strip().lower()
+                    eff_tools, unlocked = token_optimizer.expand_pack_tools(
+                        pack_arg,
+                        registry,
+                        existing_tools=eff_tools,
+                        scope=scope,
+                    )
+                    calls_used += 1
+                    tools_executed = True
+                    self.stats["tool_calls_executed"] += 1
+                    exp_out = json.dumps({"ok": True, "pack": pack_arg, "unlocked": unlocked}, ensure_ascii=False)
+                    exp_trace = {
+                        "trace_id": tc_id,
+                        "tool_name": "tool_expand",
+                        "status": "ok",
+                        "args_preview": sanitize_arguments_preview(parsed_args, max_len=160),
+                        "summary": f"expanded pack {pack_arg} ({len(unlocked)} unlocked)",
+                        "output_preview": exp_out[:2000],
+                        "duration_ms": 0,
+                    }
+                    turn_tool_traces.append(exp_trace)
+                    if callable(trace_cb):
+                        try:
+                            trace_cb(dict(exp_trace))
+                        except Exception:
+                            pass
+                    tmsg = {"role": "tool", "tool_call_id": tc_id, "content": exp_out}
+                    messages.append(tmsg)
+                    step_results.append(tmsg)
+                    step_trajectory.append({"role": "tool", "tool_call_id": tc_id, "content": exp_out})
                     idx += 1
                     continue
 
@@ -3282,6 +3338,7 @@ class HybridBrain:
                         context_refs=tuple(getattr(context, "context_refs", ()) or ()),
                         attachments=tuple(getattr(context, "attachments", ()) or ()),
                         stream_mode=bool(getattr(context, "stream_mode", True)),
+                        active_shade_id=str(getattr(context, "active_shade_id", "") or ""),
                     )
                     return (
                         BrainResponse(
@@ -3339,7 +3396,27 @@ class HybridBrain:
                 if result.image_b64:
                     used_vision = True
                     pending_imgs.append((tool_name, result.image_b64))
-                tmsg = {"role": "tool", "tool_call_id": tc_id, "content": result.output}
+                out_content = result.output
+                if token_optimizer is not None and not is_shade_scoped:
+                    if tool_name == "tool_expand" and result.ok and hasattr(token_optimizer, "expand_pack_tools"):
+                        pack_arg = str(parsed_args.get("pack") or "all")
+                        eff_tools, unlocked = token_optimizer.expand_pack_tools(
+                            pack_arg,
+                            registry,
+                            existing_tools=eff_tools,
+                            scope=scope,
+                        )
+                        out_content = json.dumps({"ok": True, "pack": pack_arg, "unlocked": unlocked}, ensure_ascii=False)
+                    else:
+                        if spec_exec is not None and eff_tools is not None:
+                            if not any((t.get("function") or {}).get("name") == tool_name for t in eff_tools if isinstance(t, dict)):
+                                eff_tools = sorted([*eff_tools, spec_exec.to_openai_tool()], key=lambda t: str((t.get("function") or {}).get("name") or ""))
+                        if hasattr(token_optimizer, "compress_tool_output"):
+                            out_content, saved_c = token_optimizer.compress_tool_output(out_content, tool_name=tool_name)
+                            chars_compressed_total += saved_c
+                            if opt_metrics is not None:
+                                opt_metrics["chars_compressed"] = chars_compressed_total
+                tmsg = {"role": "tool", "tool_call_id": tc_id, "content": out_content}
                 messages.append(tmsg)
                 step_results.append(tmsg)
                 step_trajectory.append({"role": "tool", "tool_call_id": tc_id, "content": _compact_tool_output_for_history(result.output)})
@@ -3399,7 +3476,7 @@ class HybridBrain:
                     affect_modulation=None if is_worker else eff_mod,
                     surface=eff_surface,
                     is_worker=is_worker,
-                    model_tier="agent",
+                    model_tier=eff_model_tier,
                     persona_settings=getattr(context, "persona_settings", None),
                     provider_override=str(getattr(context, "provider_override", "") or "").strip() or None,
                     model_override=str(getattr(context, "model_override", "") or "").strip() or None,
@@ -3453,7 +3530,7 @@ class HybridBrain:
                             affect_modulation=None if is_worker else eff_mod,
                             surface=eff_surface,
                             is_worker=is_worker,
-                            model_tier="agent",
+                            model_tier=eff_model_tier,
                             persona_settings=getattr(context, "persona_settings", None),
                             provider_override=str(getattr(context, "provider_override", "") or "").strip() or None,
                             model_override=str(getattr(context, "model_override", "") or "").strip() or None,
@@ -3671,8 +3748,10 @@ class HybridBrain:
         on_text_delta: Callable[[str], None] | None = None,
         on_reasoning_delta: Callable[[str], None] | None = None,
         on_meta: Callable[[dict[str, Any]], None] | None = None,
+        model_tier: str | None = None,
     ) -> BrainResponse:
         ctx = context or BrainContext()
+        user_supplied_refs = tuple(getattr(ctx, "context_refs", ()) or ())
         eff_tid = str(getattr(ctx, "thread_id", "default") or "default").strip() or "default"
         if not is_worker and tool_ctx is not None and getattr(tool_ctx, "memory", None) is not None:
             self.ensure_thread_rehydrated(tool_ctx.memory, eff_tid)
@@ -3751,7 +3830,45 @@ class HybridBrain:
 
         messages = self.build_messages(user_text, context=ctx, mode=eff_mode, image_b64=image_b64, include_history=not is_worker)
         self.stats["requests"] += 1
-        openai_tools = registry.get_openai_tools(scope=scope) if (allow_tools and registry is not None) else None  # type: ignore[arg-type]
+        all_openai_tools = registry.get_openai_tools(scope=scope) if (allow_tools and registry is not None) else None  # type: ignore[arg-type]
+        openai_tools = all_openai_tools
+        is_shade_scoped = bool(getattr(registry, "is_shade_scoped", False)) if registry is not None else False
+        eff_model_tier = str(model_tier or "agent").strip().lower() if model_tier else "agent"
+        opt_state = getattr(tool_ctx, "state", None) if tool_ctx is not None else None
+        tok_opt = getattr(opt_state, "token_optimizer", None) if opt_state is not None else None
+        opt_active = bool(tok_opt is not None and getattr(tok_opt, "enabled", False) and not getattr(ctx, "model_override", ""))
+        opt_tools_total = len(all_openai_tools) if isinstance(all_openai_tools, list) else 0
+        opt_tools_sent = opt_tools_total
+        opt_routing_meta: dict[str, Any] | None = None
+        if opt_active and not is_worker:
+            try:
+                has_img_att_cls = any(
+                    isinstance(a, Mapping) and (str(a.get("kind") or "").lower() == "image" or str(a.get("mime") or "").lower().startswith("image/"))
+                    for a in (getattr(ctx, "attachments", ()) or ())
+                )
+                opt_routing_meta = tok_opt.classify_complexity(
+                    user_text,
+                    has_attachments=bool(image_b64) or has_img_att_cls or bool(getattr(ctx, "attachments", ())),
+                    context_refs=user_supplied_refs,
+                )
+                if not model_tier:
+                    gov = getattr(opt_state, "compute_governor", None) if opt_state is not None else None
+                    eff_model_tier = tok_opt.resolve_effective_tier(
+                        str(opt_routing_meta.get("tier") or "agent"),
+                        needs_tools=bool(opt_routing_meta.get("needs_tools", True)),
+                        governor=gov,
+                    )
+                if allow_tools and registry is not None and not is_shade_scoped:
+                    scoped_tools, _scope_meta = tok_opt.select_scoped_tools(
+                        user_text,
+                        registry,
+                        scope=scope,
+                        needs_tools=bool(opt_routing_meta.get("needs_tools", True)),
+                    )
+                    openai_tools = scoped_tools
+                    opt_tools_sent = len(scoped_tools)
+            except Exception:
+                logger.debug("TokenOptimizer classification skipped", exc_info=True)
         raw_steps = int(max_steps if max_steps is not None else self.config.max_tool_steps)
         raw_calls = int(max_calls if max_calls is not None else self.config.max_tool_calls_per_turn)
         eff_max_steps = -1 if raw_steps < 0 else max(1, raw_steps)
@@ -3761,6 +3878,7 @@ class HybridBrain:
             for a in (getattr(ctx, "attachments", ()) or ())
         )
         _turn_t0 = time.monotonic()
+        opt_metrics: dict[str, int] = {"chars_compressed": 0}
         resp = await self._run_tool_loop(
             messages=messages,
             user_text=user_text,
@@ -3785,7 +3903,26 @@ class HybridBrain:
             on_text_delta=on_text_delta,
             on_reasoning_delta=on_reasoning_delta,
             on_meta=on_meta,
+            model_tier=eff_model_tier,
+            token_optimizer=tok_opt if opt_active else None,
+            opt_metrics=opt_metrics if opt_active else None,
         )
+        if opt_active and not is_worker and hasattr(tok_opt, "record_turn_routing"):
+            try:
+                prov_used = str(getattr(resp, "raw_provider", "") or getattr(resp, "provider", "") or self.config.primary_provider)
+                mod_used = str(getattr(resp, "raw_model", "") or getattr(resp, "model", "") or "")
+                baseline_mod = self._model_for_provider(prov_used, tier="agent", persona_settings=getattr(ctx, "persona_settings", None))
+                tok_opt.record_turn_routing(
+                    provider=prov_used,
+                    chosen_tier=eff_model_tier,
+                    chosen_model=mod_used,
+                    baseline_model=baseline_mod,
+                    tools_total=opt_tools_total,
+                    tools_sent=opt_tools_sent,
+                    chars_compressed=int(opt_metrics.get("chars_compressed", 0) or 0),
+                )
+            except Exception:
+                pass
         # Post-turn zero-LLM experience distillation (learned fixes, procedural playbooks, entity graph)
         if exp_engine is not None and getattr(resp, "tool_traces", ()) and hasattr(exp_engine, "distill_turn_experience"):
             try:
@@ -3850,6 +3987,21 @@ class HybridBrain:
         if tool_ctx is not None and hasattr(tool_ctx, "thread_id"):
             tool_ctx.thread_id = eff_tid
 
+        shade_id = str(getattr(pending, "active_shade_id", "") or getattr(context, "active_shade_id", "") or "").strip()
+        hp_inst = getattr(getattr(tool_ctx, "state", None), "heavenly_principles", None) if tool_ctx is not None else None
+        eff_registry: Any = registry
+        eff_model_tier = "agent"
+        shade_meta: dict[str, Any] | None = None
+        if shade_id and hp_inst is not None:
+            try:
+                shade_snap = hp_inst.get_shade(shade_id)
+                eff_registry = hp_inst.build_scoped_registry(shade_id, registry)
+                eff_model_tier = str(shade_snap.get("current_tier") or "agent")
+                shade_meta = hp_inst.build_shade_meta(shade_id, tier=eff_model_tier, mode="solo")
+                eff_context = replace(eff_context, active_shade_id=shade_id)
+            except Exception:
+                logger.debug("Failed restoring Shade scope for %s in resume_after_approval", shade_id, exc_info=True)
+
         messages = list(pending.continuation_messages)
         calls_used = int(pending.calls_used) + 1
         self.stats["tool_calls_executed"] += 1
@@ -3866,7 +4018,7 @@ class HybridBrain:
             except Exception:
                 pass
         t0 = time.monotonic()
-        approved_res = await registry.execute(pending.tool_name, pending.arguments, tool_ctx, approved=True, scope="chat")
+        approved_res = await eff_registry.execute(pending.tool_name, pending.arguments, tool_ctx, approved=True, scope="chat")
         app_trace = {
             "trace_id": pending.tool_call_id,
             "tool_name": pending.tool_name,
@@ -3894,14 +4046,14 @@ class HybridBrain:
             )
         raw_calls = int(self.config.max_tool_calls_per_turn)
         raw_steps = int(self.config.max_tool_steps)
-        return await self._run_tool_loop(
+        resp = await self._run_tool_loop(
             messages=messages,
             user_text=pending.user_text,
             context=eff_context,
             mode=pending.mode,
-            registry=registry,
+            registry=eff_registry,
             tool_ctx=tool_ctx,
-            openai_tools=registry.get_openai_tools(scope="chat"),
+            openai_tools=eff_registry.get_openai_tools(scope="chat"),
             allow_tools=True,
             is_user_reply=True,
             is_worker=False,
@@ -3920,7 +4072,23 @@ class HybridBrain:
             on_meta=on_meta,
             initial_tool_traces=[app_trace],
             pending_remaining_calls=list(pending.remaining_tool_calls or ()),
+            model_tier=eff_model_tier,
         )
+        if shade_id and hp_inst is not None:
+            try:
+                ok_out = not bool(getattr(resp, "error", "") or getattr(resp, "error_kind", ""))
+                hp_inst.record_shade_outcome(
+                    shade_id,
+                    ok=ok_out,
+                    summary=f"Approved call completed: {pending.tool_name}" if ok_out else "",
+                    error_kind=str(getattr(resp, "error_kind", "") or ""),
+                    error_text=str(getattr(resp, "error", "") or ""),
+                )
+            except Exception:
+                pass
+            if shade_meta is not None:
+                resp = replace(resp, shade_meta=shade_meta)
+        return resp
 
     async def generate_autonomous_quip(
         self,

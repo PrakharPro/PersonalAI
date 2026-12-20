@@ -1,7 +1,7 @@
 export type TrustMode = "plan" | "supervised" | "full_auto";
 export type ThemeId = "obsidian" | "midnight" | "daylight";
 export type NavSection = "command" | "chat" | "runs" | "capabilities" | "memory" | "celestia";
-export type CelestiaTab = "tot" | "foresight" | "evolver" | "arena" | "ouroboros";
+export type CelestiaTab = "throne" | "conclaves" | "tot" | "foresight" | "evolver" | "arena" | "ouroboros";
 export type CapabilitiesTab = "skills" | "mcp" | "automations" | "workflows" | "forge" | "apps";
 export type SettingsTab = "general" | "providers" | "voice" | "companion" | "remote";
 export type CanvasMode = "preview" | "code" | "edit" | "diff";
@@ -96,6 +96,7 @@ export interface ChatMessage {
   cancelled?: boolean;
   tool_traces?: ToolTrace[];
   attachments?: AttachmentMeta[];
+  shade_meta?: ShadeMessageMeta;
   status?: "sending" | "sent" | "error";
   error?: string;
   created_at?: string;
@@ -319,6 +320,7 @@ export interface StreamingTurn {
   streamId: string;
   text: string;
   thinking: string;
+  shade_meta?: ShadeMessageMeta;
 }
 
 export interface QueuedPrompt {
@@ -927,4 +929,209 @@ export interface OuroborosOverview {
     trend?: Array<{ run_id?: string; score: number; passed?: number; total?: number; ts?: string }>;
     runs?: Array<Record<string, unknown>>;
   };
+}
+
+// v11 THE HEAVENLY PRINCIPLES, Five Living Shades, Conclave Chronicle & Token Optimizer
+export interface ShadeMessageMeta {
+  entity_id: string;
+  shade_id: string;
+  name: string;
+  title: string;
+  accent: string;
+  medallion_url: string;
+  sigil_id?: string;
+  mood_state: string;
+  status?: string;
+  tier: string;
+  mode?: "solo" | "multi_shade" | "decree";
+  is_decree?: boolean;
+  participating_shades?: string[];
+}
+
+export interface ShadeMemory {
+  id: string;
+  ts: string;
+  kind: "triumph" | "grievance" | "rivalry" | "redemption" | "edict" | string;
+  weight: number;
+  pinned?: boolean;
+  count?: number;
+  actors?: string[];
+  summary: string;
+}
+
+export interface ShadeInfo {
+  id: string;
+  alias: string;
+  name: string;
+  title: string;
+  accent: string;
+  medallion_url: string;
+  sigil_id: string;
+  motto: string;
+  voice_prompt: string;
+  cognitive_bias: string;
+  default_tier: string;
+  current_tier: string;
+  status: "active" | "censured" | "stripped" | "exiled" | string;
+  mood_state: string;
+  autonomy_paused: boolean;
+  merit_score: number;
+  pride: number;
+  resentment: number;
+  loyalty: number;
+  error_streak: number;
+  redemption_turns_left: number;
+  authorities: string[];
+  default_authorities: string[];
+  effective_authorities?: string[];
+  stripped_authorities: Record<string, string>;
+  granted_authorities: string[];
+  bonds: Record<string, number>;
+  memories: ShadeMemory[];
+  stats: Record<string, number>;
+}
+
+export interface TribunalEdict {
+  id: string;
+  ts: string;
+  action: string;
+  shade_id: string | null;
+  authority?: string | null;
+  transfer_to?: string | null;
+  reason?: string;
+  proclamation: string;
+}
+
+export interface TokenSavingsStats {
+  enabled: boolean;
+  prefer_cheapest_for_easy: boolean;
+  dynamic_schema_pruning: boolean;
+  tool_output_compression: boolean;
+  turns_routed: number;
+  tools_pruned_total: number;
+  tokens_saved_routing: number;
+  tokens_saved_schemas: number;
+  tokens_saved_compression: number;
+  total_tokens_saved: number;
+  est_usd_saved: number;
+  tier_distribution: Record<string, number>;
+  available_packs?: string[];
+}
+
+export interface ShadesStatusResponse {
+  ok: boolean;
+  sovereign: string;
+  medallion_url: string;
+  auto_tribunal: boolean;
+  shades: Record<string, ShadeInfo>;
+  edicts: TribunalEdict[];
+  token_optimizer?: TokenSavingsStats | null;
+}
+
+export interface MeetingRsvp {
+  decision: "accepted" | "rejected" | "mandatory" | "blocked_exile" | string;
+  reply: string;
+  score: number;
+  ts?: string;
+}
+
+export interface MeetingTurn {
+  round: number;
+  ts: string;
+  speaker_id: string;
+  mood_state: string;
+  tier: string;
+  model?: string;
+  tokens_in?: number;
+  tokens_out?: number;
+  text: string;
+}
+
+export interface MeetingIntervention {
+  ts: string;
+  actor: string;
+  action: string;
+  target_shade_id?: string | null;
+  authority?: string | null;
+  transfer_to?: string | null;
+  statement?: string;
+  edict_text?: string;
+}
+
+export interface MeetingAccord {
+  id: string;
+  summary: string;
+  proposed_actions: string[];
+  dispatch: {
+    kind: string;
+    shade_id?: string;
+    task?: string;
+  };
+  approved: boolean;
+  approved_ts?: string | null;
+  execution_result?: { ok: boolean; summary: string } | null;
+}
+
+export interface MeetingRecord {
+  id: string;
+  revision: number;
+  ts_start: string;
+  ts_end: string;
+  duration_ms: number;
+  mode: "unsupervised_conclave" | "supervised_conclave" | "sovereign_audience" | string;
+  trigger: string;
+  caller_id: string;
+  invitee_ids: string[];
+  attendees: string[];
+  supervised: boolean;
+  purpose: string;
+  topic: string;
+  status: string;
+  rsvps: Record<string, MeetingRsvp>;
+  transcript: MeetingTurn[];
+  interventions: MeetingIntervention[];
+  bond_deltas: Array<{ from_id: string; to_id: string; delta: number; reason: string }>;
+  psyche_deltas?: Record<string, Record<string, number>>;
+  accord?: MeetingAccord | null;
+  token_usage?: { model?: string; tier?: string; total_tokens?: number; est_usd?: number };
+}
+
+export interface ChronicleEvent {
+  id: string;
+  ts: string;
+  kind: "edict" | "meeting" | "intervention" | string;
+  shade_id?: string | null;
+  title: string;
+  summary: string;
+  meta?: Record<string, unknown>;
+}
+
+export interface CelestiaToast {
+  id: string;
+  title: string;
+  body: string;
+  accent?: string;
+  entity_id?: string;
+  action_label?: string;
+  target_tab?: CelestiaTab;
+  meeting_id?: string;
+  shade_id?: string;
+}
+
+export interface ActiveDecreeState {
+  decree_id: string;
+  goal: string;
+  pipeline: string[];
+  stages: Array<{
+    stage_index: number;
+    shade_id: string;
+    actor: string;
+    name?: string;
+    mood_state: string;
+    exiled_takeover: boolean;
+    text: string;
+    tool_calls: number;
+  }>;
+  verdict?: string;
+  running: boolean;
 }

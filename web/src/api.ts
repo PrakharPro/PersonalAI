@@ -4,6 +4,7 @@ import type {
   AutomationItem,
   CelestiaTreeRun,
   CheckpointInfo,
+  ChronicleEvent,
   CommandCenterOverview,
   CouncilResult,
   EvolverStatus,
@@ -17,6 +18,7 @@ import type {
   KnowledgeFolder,
   KnowledgeSearchHit,
   KnowledgeStatus,
+  MeetingRecord,
   MemoryRecordItem,
   MergeQueueState,
   MiniAppInfo,
@@ -31,6 +33,8 @@ import type {
   RsiBacklogItem,
   RsiCampaignInfo,
   RsiRunInfo,
+  ShadeMessageMeta,
+  ShadesStatusResponse,
   ShellJobInfo,
   SkillItem,
   SubagentInfo,
@@ -39,6 +43,7 @@ import type {
   TelemetryAnalytics,
   ThreadSearchHit,
   ThreadSummary,
+  TokenSavingsStats,
   TrustMode,
   VoicePresetInfo,
   WorkerJobInfo,
@@ -811,4 +816,153 @@ export const api = {
     }
     return data;
   },
+
+  // v11 THE HEAVENLY PRINCIPLES, Five Living Shades, Conclave Chronicle & Token Optimizer
+  shadesStatus: () => req<ShadesStatusResponse>("/api/shades/status"),
+  invokeShade: (shadeId: string, body: { task: string; workspace_path?: string; thread_id?: string }) =>
+    req<{
+      ok: boolean;
+      shade_id: string;
+      name: string;
+      mood_state: string;
+      status: string;
+      tier: string;
+      reply: string;
+      blocked_exile?: boolean;
+      tool_calls: number;
+      shade_meta?: ShadeMessageMeta;
+      status_snapshot?: Record<string, unknown>;
+    }>(`/api/shades/${encodeURIComponent(shadeId)}/invoke`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  issueDecree: (body: { goal: string; shade_ids?: string[]; workspace_path?: string; thread_id?: string }) =>
+    req<{
+      ok: boolean;
+      decree_id: string;
+      mode: string;
+      goal: string;
+      participating_shades: string[];
+      exiled_takeovers: string[];
+      stages: Array<Record<string, unknown>>;
+      verdict: string;
+      reply?: string;
+      shade_meta?: ShadeMessageMeta;
+    }>("/api/shades/decree", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  shadeTribunal: (body: {
+    action: string;
+    shade_id?: string;
+    authority?: string;
+    transfer_to?: string;
+    reason?: string;
+    custom_challenge?: string;
+    reclaim_transferred?: boolean;
+    enabled?: boolean;
+  }) =>
+    req<{
+      ok: boolean;
+      action: string;
+      edict?: Record<string, unknown>;
+      trial_result?: Record<string, unknown>;
+      status: ShadesStatusResponse;
+    }>("/api/shades/tribunal", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  listShadeMeetings: (params?: {
+    mode?: string;
+    shade_id?: string;
+    supervised?: boolean;
+    has_rejections?: boolean;
+    has_interventions?: boolean;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.mode) qs.set("mode", params.mode);
+    if (params?.shade_id) qs.set("shade_id", params.shade_id);
+    if (params?.supervised !== undefined) qs.set("supervised", params.supervised ? "1" : "0");
+    if (params?.has_rejections) qs.set("has_rejections", "1");
+    if (params?.has_interventions) qs.set("has_interventions", "1");
+    if (params?.search) qs.set("search", params.search);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    if (params?.offset) qs.set("offset", String(params.offset));
+    const q = qs.toString();
+    return req<{ ok: boolean; meetings: MeetingRecord[]; total: number; stats: Record<string, number> }>(
+      `/api/shades/meetings${q ? `?${q}` : ""}`
+    );
+  },
+  getShadeMeeting: (meetingId: string) =>
+    req<{ ok: boolean; meeting: MeetingRecord }>(`/api/shades/meetings/${encodeURIComponent(meetingId)}`),
+  exportShadeMeeting: (meetingId: string) =>
+    req<{ ok: boolean; meeting_id: string; filename: string; markdown: string }>(
+      `/api/shades/meetings/${encodeURIComponent(meetingId)}/export`
+    ),
+  shadeChronicle: (params?: { limit?: number; kind?: string; shade_id?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.limit) qs.set("limit", String(params.limit));
+    if (params?.kind) qs.set("kind", params.kind);
+    if (params?.shade_id) qs.set("shade_id", params.shade_id);
+    const q = qs.toString();
+    return req<{ ok: boolean; events: ChronicleEvent[] }>(`/api/shades/chronicle${q ? `?${q}` : ""}`);
+  },
+  callShadeMeeting: (body: {
+    caller_id: string;
+    invitee_ids: string[];
+    topic: string;
+    supervised?: boolean;
+    max_rounds?: number;
+  }) =>
+    req<{ ok: boolean; meeting: MeetingRecord }>("/api/shades/meetings/call", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  conveneSovereignAudience: (body: {
+    target_shade_ids: string[];
+    purpose?: string;
+    agenda: string;
+    reward_or_discipline?: Record<string, unknown>;
+  }) =>
+    req<{ ok: boolean; meeting: MeetingRecord }>("/api/shades/meetings/audience", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  interveneShadeMeeting: (
+    meetingId: string,
+    body: {
+      action: string;
+      target_shade_id?: string;
+      authority?: string;
+      transfer_to?: string;
+      statement?: string;
+      reason?: string;
+    }
+  ) =>
+    req<{
+      ok: boolean;
+      meeting: MeetingRecord;
+      intervention: Record<string, unknown>;
+      reaction_turn?: Record<string, unknown>;
+      accord_result?: Record<string, unknown>;
+      blocked_plan_mode?: boolean;
+      error?: string;
+    }>(`/api/shades/meetings/${encodeURIComponent(meetingId)}/intervene`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  tokenSavingsStatus: () => req<{ ok: boolean; stats: TokenSavingsStats }>("/api/telemetry/token-savings"),
+  updateTokenSavings: (patch: {
+    enabled?: boolean;
+    prefer_cheapest_for_easy?: boolean;
+    dynamic_schema_pruning?: boolean;
+    tool_output_compression?: boolean;
+  }) =>
+    req<{ ok: boolean; stats: TokenSavingsStats }>("/api/telemetry/token-savings", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
 };

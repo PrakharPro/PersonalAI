@@ -135,6 +135,7 @@ class PendingApproval:
     context_refs: tuple[str, ...] = ()
     attachments: tuple[dict[str, Any], ...] = ()
     stream_mode: bool = True
+    active_shade_id: str = ""
 
     def is_expired(self, now: float | None = None) -> bool:
         cur = time.monotonic() if now is None else float(now)

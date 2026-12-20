@@ -624,6 +624,7 @@ def msg_chat_message(
     stream_id: str | None = None,
     attachments: Sequence[Mapping[str, Any]] | None = None,
     tool_traces: Sequence[Mapping[str, Any]] | None = None,
+    shade_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "type": "chat_message",
@@ -650,6 +651,8 @@ def msg_chat_message(
         norm_traces = [dict(t) for t in tool_traces if isinstance(t, Mapping)]
         if norm_traces:
             payload["tool_traces"] = norm_traces
+    if isinstance(shade_meta, Mapping) and shade_meta:
+        payload["shade_meta"] = dict(shade_meta)
     return payload
 
 
@@ -1166,14 +1169,18 @@ def msg_chat_stream_start(
     thread_id: str = "default",
     surface: str = "chat_window",
     ts: float | None = None,
+    shade_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "type": "chat_stream_start",
         "stream_id": str(stream_id),
         "thread_id": str(thread_id or "default"),
         "surface": str(surface or "chat_window"),
         "ts": time.time() if ts is None else ts,
     }
+    if isinstance(shade_meta, Mapping) and shade_meta:
+        payload["shade_meta"] = dict(shade_meta)
+    return payload
 
 
 def msg_chat_stream_delta(
@@ -1206,6 +1213,7 @@ def msg_chat_stream_end(
     subvocal: str = "",
     ts: float | None = None,
     cancelled: bool = False,
+    shade_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "type": "chat_stream_end",
@@ -1221,6 +1229,8 @@ def msg_chat_stream_end(
     }
     if cancelled:
         payload["cancelled"] = True
+    if isinstance(shade_meta, Mapping) and shade_meta:
+        payload["shade_meta"] = dict(shade_meta)
     return payload
 
 

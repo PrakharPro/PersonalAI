@@ -29,9 +29,61 @@ import {
   isWorkerJobActive,
   useWorkbenchStore,
 } from "../store";
-import type { ApprovalRequestPayload, AttachmentMeta, ChatMessage } from "../types";
+import type { ApprovalRequestPayload, AttachmentMeta, ChatMessage, ShadeMessageMeta } from "../types";
 import { ApprovalCard } from "./ApprovalCard";
+import { EntityMedallion } from "./EntityVisuals";
 import { ExecutionTimeline, TodoProgressCard } from "./ExecutionTimeline";
+
+function SpeakerHeader({ shadeMeta }: { shadeMeta?: ShadeMessageMeta }) {
+  if (!shadeMeta) {
+    return (
+      <div className="flex items-center gap-1.5 mb-1.5 text-[11px] text-[var(--text-secondary)]">
+        <EntityMedallion entityId="kiri" size="xs" />
+        <span className="font-medium text-[var(--text-primary)]/90">Kiri</span>
+      </div>
+    );
+  }
+  const participants = Array.isArray(shadeMeta.participating_shades) ? shadeMeta.participating_shades : [];
+  const showGroup = (shadeMeta.mode === "decree" || shadeMeta.mode === "multi_shade" || shadeMeta.is_decree) && participants.length > 0;
+  return (
+    <div
+      className="flex flex-wrap items-center gap-2.5 px-3 py-2 mb-2 rounded-xl border bg-[#0b0c12]/90"
+      style={{ borderColor: `${shadeMeta.accent || "#eab308"}45` }}
+    >
+      <EntityMedallion
+        entityId={shadeMeta.entity_id || shadeMeta.shade_id}
+        size="md"
+        status={shadeMeta.status}
+        mood={shadeMeta.mood_state}
+      />
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-bold" style={{ color: shadeMeta.accent || "#eab308" }}>
+            {shadeMeta.name}
+          </span>
+          <span className="text-[10.5px] text-[var(--text-muted)]">{shadeMeta.title}</span>
+          {shadeMeta.mood_state && (
+            <span className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-[9.5px] text-[var(--text-secondary)]">
+              {shadeMeta.mood_state}
+            </span>
+          )}
+          {shadeMeta.tier && (
+            <span className="px-1.5 py-0.5 rounded bg-white/5 text-[9.5px] uppercase font-mono text-[var(--text-muted)]">
+              {shadeMeta.tier}
+            </span>
+          )}
+        </div>
+      </div>
+      {showGroup && (
+        <div className="flex items-center -space-x-1">
+          {participants.map((sid) => (
+            <EntityMedallion key={sid} entityId={sid} size="xs" />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
 import { InlineRunCard, type InlineRunItem } from "./InlineRunCard";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 
@@ -133,9 +185,13 @@ function AttachmentStrip({
 
 // Isolated streaming turn subscriber so token bursts never re-render static history rows
 function StreamingTurnView() {
+  const activeTid = useWorkbenchStore((s) => s.runtime.active_thread_id || "default");
   const streamingId = useWorkbenchStore((s) => s.streamingId);
   const streamingText = useWorkbenchStore((s) => s.streamingText);
   const streamingThinking = useWorkbenchStore((s) => s.streamingThinking);
+  const streamingShadeMeta = useWorkbenchStore(
+    (s) => s.streamingByThread[activeTid]?.shade_meta ?? s.pendingShadeMetaByThread[activeTid] ?? undefined
+  );
   const statusText = useWorkbenchStore((s) => s.statusText);
   const liveTraces = useWorkbenchStore((s) => s.liveTraces);
   const activeTodos = useWorkbenchStore((s) => s.activeTodos);
@@ -149,6 +205,7 @@ function StreamingTurnView() {
 
       {isActive && (
         <div className="py-1 select-text">
+          <SpeakerHeader shadeMeta={streamingShadeMeta} />
           <ExecutionTimeline
             traces={liveTraces}
             thinking={streamingThinking}
@@ -642,6 +699,7 @@ export function ChatStage() {
                   ) : (
                     /* Editorial Full-Width Assistant Prose (zero box clutter) */
                     <div className="w-full py-1 space-y-1">
+                      <SpeakerHeader shadeMeta={m.shade_meta} />
                       <ExecutionTimeline
                         traces={m.tool_traces}
                         thinking={reasoning}

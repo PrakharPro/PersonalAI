@@ -254,6 +254,9 @@ class WorkbenchContext:
     ouroboros_engine: Any = None
     compute_governor: Any = None
     capability_sentinel: Any = None
+    token_optimizer: Any = None
+    heavenly_principles: Any = None
+    shade_conclave: Any = None
     ws_url: str = "ws://127.0.0.1:8765"
     web_dist_dir: Path | None = None
     repo_root: Path | None = None
@@ -433,6 +436,105 @@ def _v7_data_dir(wctx: WorkbenchContext) -> Path:
     if mem_db is not None and str(mem_db) != ":memory:":
         return Path(mem_db).resolve(strict=False).parent
     return _get_repo_root(wctx) / "data"
+
+
+_V11_TEMP_DIRS: dict[int, Path] = {}
+
+
+def _v11_data_dir(wctx: WorkbenchContext) -> Path:
+    mem_db = getattr(wctx.memory, "db_path", None) if wctx.memory is not None else None
+    if mem_db is not None and str(mem_db) != ":memory:":
+        return Path(mem_db).resolve(strict=False).parent
+    if wctx.repo_root is not None:
+        return Path(wctx.repo_root).resolve(strict=False) / "data"
+    wid = id(wctx)
+    if wid not in _V11_TEMP_DIRS:
+        import tempfile
+
+        _V11_TEMP_DIRS[wid] = Path(tempfile.mkdtemp(prefix="kiri_v11_"))
+    return _V11_TEMP_DIRS[wid]
+
+
+def _get_token_optimizer(wctx: WorkbenchContext) -> Any:
+    if wctx.token_optimizer is not None:
+        return wctx.token_optimizer
+    if wctx.state is not None and getattr(wctx.state, "token_optimizer", None) is not None:
+        return getattr(wctx.state, "token_optimizer")
+    try:
+        from core.token_optimizer import TokenOptimizer
+
+        gov = _resolve_compute_governor(wctx)
+        inst = TokenOptimizer(
+            state_path=_v11_data_dir(wctx) / "token_optimizer.json",
+            event_bus=wctx.bus,
+            governor=gov,
+        )
+        wctx.token_optimizer = inst
+        if wctx.state is not None:
+            try:
+                setattr(wctx.state, "token_optimizer", inst)
+            except Exception:
+                pass
+        return inst
+    except Exception:
+        logger.debug("TokenOptimizer unavailable", exc_info=True)
+        return None
+
+
+def _get_heavenly_principles(wctx: WorkbenchContext) -> Any:
+    if wctx.heavenly_principles is not None:
+        return wctx.heavenly_principles
+    if wctx.state is not None and getattr(wctx.state, "heavenly_principles", None) is not None:
+        return getattr(wctx.state, "heavenly_principles")
+    try:
+        from core.shades import HeavenlyPrinciples
+
+        opt = _get_token_optimizer(wctx)
+        inst = HeavenlyPrinciples(
+            state_path=_v11_data_dir(wctx) / "heavenly_principles.json",
+            event_bus=wctx.bus,
+            token_optimizer=opt,
+        )
+        wctx.heavenly_principles = inst
+        if wctx.state is not None:
+            try:
+                setattr(wctx.state, "heavenly_principles", inst)
+            except Exception:
+                pass
+        return inst
+    except Exception:
+        logger.debug("HeavenlyPrinciples unavailable", exc_info=True)
+        return None
+
+
+def _get_shade_conclave(wctx: WorkbenchContext) -> Any:
+    if wctx.shade_conclave is not None:
+        return wctx.shade_conclave
+    if wctx.state is not None and getattr(wctx.state, "shade_conclave", None) is not None:
+        return getattr(wctx.state, "shade_conclave")
+    hp = _get_heavenly_principles(wctx)
+    if hp is None:
+        return None
+    try:
+        from core.shade_conclave import ShadeConclaveManager
+
+        opt = _get_token_optimizer(wctx)
+        inst = ShadeConclaveManager(
+            hp,
+            archive_path=_v11_data_dir(wctx) / "shade_conclaves.jsonl",
+            event_bus=wctx.bus,
+            token_optimizer=opt,
+        )
+        wctx.shade_conclave = inst
+        if wctx.state is not None:
+            try:
+                setattr(wctx.state, "shade_conclave", inst)
+            except Exception:
+                pass
+        return inst
+    except Exception:
+        logger.debug("ShadeConclaveManager unavailable", exc_info=True)
+        return None
 
 
 def _resolve_experience_engine(wctx: WorkbenchContext) -> Any:
@@ -2076,22 +2178,25 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             if hasattr(mem, "clear_thread_messages"):
                 mem.clear_thread_messages(tid)
             if hasattr(mem, "append_thread_message"):
+                _supports_sm = "shade_meta" in inspect.signature(mem.append_thread_message).parameters
                 for m in kept:
-                    mem.append_thread_message(
-                        tid,
-                        role=str(m.get("role") or "user"),
-                        content=str(m.get("content") or m.get("text") or ""),
-                        pose=str(m.get("pose") or ""),
-                        mood=str(m.get("mood") or ""),
-                        subvocal=str(m.get("subvocal") or ""),
-                        source=str(m.get("source") or "chat"),
-                        provider=str(m.get("provider") or ""),
-                        model=str(m.get("model") or ""),
-                        used_vision=bool(m.get("used_vision")),
-                        tool_traces=m.get("tool_traces") if isinstance(m.get("tool_traces"), list) else None,
-                        attachments=m.get("attachments") if isinstance(m.get("attachments"), list) else None,
-                        created_at=str(m.get("created_at") or "") or None,
-                    )
+                    t_kw: dict[str, Any] = {
+                        "role": str(m.get("role") or "user"),
+                        "content": str(m.get("content") or m.get("text") or ""),
+                        "pose": str(m.get("pose") or ""),
+                        "mood": str(m.get("mood") or ""),
+                        "subvocal": str(m.get("subvocal") or ""),
+                        "source": str(m.get("source") or "chat"),
+                        "provider": str(m.get("provider") or ""),
+                        "model": str(m.get("model") or ""),
+                        "used_vision": bool(m.get("used_vision")),
+                        "tool_traces": m.get("tool_traces") if isinstance(m.get("tool_traces"), list) else None,
+                        "attachments": m.get("attachments") if isinstance(m.get("attachments"), list) else None,
+                        "created_at": str(m.get("created_at") or "") or None,
+                    }
+                    if _supports_sm and isinstance(m.get("shade_meta"), dict):
+                        t_kw["shade_meta"] = m.get("shade_meta")
+                    mem.append_thread_message(tid, **t_kw)
             return mem.list_thread_messages(tid, limit=1000)
 
         kept_msgs = await asyncio.to_thread(_truncate_sync)
@@ -2130,24 +2235,25 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 src_msgs = src_msgs[:raw_upto]
             copied: list[dict[str, Any]] = []
             if hasattr(mem, "append_thread_message"):
+                _supports_sm_b = "shade_meta" in inspect.signature(mem.append_thread_message).parameters
                 for m in src_msgs:
-                    copied.append(
-                        mem.append_thread_message(
-                            new_tid,
-                            role=str(m.get("role") or "user"),
-                            content=str(m.get("content") or m.get("text") or ""),
-                            pose=str(m.get("pose") or ""),
-                            mood=str(m.get("mood") or ""),
-                            subvocal=str(m.get("subvocal") or ""),
-                            source=str(m.get("source") or "chat"),
-                            provider=str(m.get("provider") or ""),
-                            model=str(m.get("model") or ""),
-                            used_vision=bool(m.get("used_vision")),
-                            tool_traces=m.get("tool_traces") if isinstance(m.get("tool_traces"), list) else None,
-                            attachments=m.get("attachments") if isinstance(m.get("attachments"), list) else None,
-                            created_at=str(m.get("created_at") or "") or None,
-                        )
-                    )
+                    b_kw: dict[str, Any] = {
+                        "role": str(m.get("role") or "user"),
+                        "content": str(m.get("content") or m.get("text") or ""),
+                        "pose": str(m.get("pose") or ""),
+                        "mood": str(m.get("mood") or ""),
+                        "subvocal": str(m.get("subvocal") or ""),
+                        "source": str(m.get("source") or "chat"),
+                        "provider": str(m.get("provider") or ""),
+                        "model": str(m.get("model") or ""),
+                        "used_vision": bool(m.get("used_vision")),
+                        "tool_traces": m.get("tool_traces") if isinstance(m.get("tool_traces"), list) else None,
+                        "attachments": m.get("attachments") if isinstance(m.get("attachments"), list) else None,
+                        "created_at": str(m.get("created_at") or "") or None,
+                    }
+                    if _supports_sm_b and isinstance(m.get("shade_meta"), dict):
+                        b_kw["shade_meta"] = m.get("shade_meta")
+                    copied.append(mem.append_thread_message(new_tid, **b_kw))
             return new_thread, copied
 
         new_thread, copied_msgs = await asyncio.to_thread(_branch_sync)
@@ -4074,6 +4180,10 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             "ouroboros.cycle.finished",
             "governor.mode.changed",
             "sentinel.run.finished",
+            "celestia.shade.*",
+            "celestia.edict.*",
+            "celestia.meeting.*",
+            "token_optimizer.*",
         )
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
         unsubs: list[Any] = []
@@ -5505,6 +5615,279 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             }
         )
 
+    # --- v11 The Heavenly Principles, Five Living Shades, Conclave Chronicle & Token Optimizer ---
+    def _build_v11_tool_ctx(thread_id: str = "default", workspace_path: str = "") -> Any:
+        from core.tools.registry import ToolContext
+
+        eff_trust = normalize_trust_mode(getattr(wctx.state, "trust_mode", "full_auto") if wctx.state is not None else "full_auto")
+        return ToolContext(
+            bus=wctx.bus,
+            state=wctx.state,
+            memory=wctx.memory,
+            brain=wctx.brain,
+            global_config=wctx.config or {},
+            registry=wctx.tools,
+            trust_mode=eff_trust,
+            active_workspace_path=workspace_path,
+            thread_id=thread_id,
+        )
+
+    async def api_shades_status(_request: Request) -> JSONResponse:
+        hp = _get_heavenly_principles(wctx)
+        if hp is None:
+            return JSONResponse({"ok": False, "error": "HeavenlyPrinciples unavailable"}, status_code=503)
+        st = hp.get_status()
+        opt = _get_token_optimizer(wctx)
+        st["token_optimizer"] = opt.get_stats() if opt is not None else None
+        return JSONResponse(_to_jsonable(st))
+
+    async def api_shades_invoke(request: Request) -> JSONResponse:
+        hp = _get_heavenly_principles(wctx)
+        if hp is None:
+            return JSONResponse({"ok": False, "error": "HeavenlyPrinciples unavailable"}, status_code=503)
+        shade_id = str(request.path_params.get("shade_id") or "").strip()
+        body = await _json_body(request)
+        task = str(body.get("task") or "").strip()
+        if not task:
+            return JSONResponse({"ok": False, "error": "task is required"}, status_code=400)
+        ws = str(body.get("workspace_path") or "").strip()
+        tid = str(body.get("thread_id") or "default").strip() or "default"
+        try:
+            tctx = _build_v11_tool_ctx(thread_id=tid, workspace_path=ws)
+            res = await hp.invoke_shade(
+                shade_id,
+                task,
+                brain=wctx.brain,
+                registry=wctx.tools,
+                tool_ctx=tctx,
+                sovereign_authorized=True,
+            )
+            return JSONResponse(_to_jsonable(res))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def api_shades_decree(request: Request) -> JSONResponse:
+        hp = _get_heavenly_principles(wctx)
+        if hp is None:
+            return JSONResponse({"ok": False, "error": "HeavenlyPrinciples unavailable"}, status_code=503)
+        body = await _json_body(request)
+        goal = str(body.get("goal") or "").strip()
+        if not goal:
+            return JSONResponse({"ok": False, "error": "goal is required"}, status_code=400)
+        raw_sids = body.get("shade_ids")
+        ws = str(body.get("workspace_path") or "").strip()
+        tid = str(body.get("thread_id") or "default").strip() or "default"
+        tctx = _build_v11_tool_ctx(thread_id=tid, workspace_path=ws)
+        if isinstance(raw_sids, list) and raw_sids:
+            res = await hp.issue_targeted_decree(
+                [str(s) for s in raw_sids],
+                goal,
+                brain=wctx.brain,
+                registry=wctx.tools,
+                tool_ctx=tctx,
+                sovereign_authorized=True,
+            )
+        else:
+            res = await hp.issue_sovereign_decree(
+                goal,
+                brain=wctx.brain,
+                registry=wctx.tools,
+                tool_ctx=tctx,
+                sovereign_authorized=True,
+            )
+        return JSONResponse(_to_jsonable(res))
+
+    async def api_shades_tribunal(request: Request) -> JSONResponse:
+        hp = _get_heavenly_principles(wctx)
+        if hp is None:
+            return JSONResponse({"ok": False, "error": "HeavenlyPrinciples unavailable"}, status_code=503)
+        body = await _json_body(request)
+        action = str(body.get("action") or "").strip().lower()
+        shade_id = str(body.get("shade_id") or "").strip()
+        authority = str(body.get("authority") or "").strip()
+        transfer_to = str(body.get("transfer_to") or "").strip() or None
+        reason = str(body.get("reason") or "")
+        try:
+            edict = None
+            trial_result = None
+            if action == "commend":
+                r = hp.commend_shade(shade_id, reason=reason)
+                edict = r.get("edict")
+            elif action == "censure":
+                r = hp.censure_shade(shade_id, reason=reason)
+                edict = r.get("edict")
+            elif action in ("strip", "transfer"):
+                r = hp.strip_authority(shade_id, authority, transfer_to=transfer_to, reason=reason)
+                edict = r.get("edict")
+            elif action == "grant":
+                r = hp.grant_authority(shade_id, authority, reason=reason)
+                edict = r.get("edict")
+            elif action == "exile":
+                r = hp.exile_shade(shade_id, reason=reason)
+                edict = r.get("edict")
+            elif action == "pardon":
+                r = hp.pardon_shade(shade_id, reason=reason)
+                edict = r.get("edict")
+            elif action == "redemption_trial":
+                trial_result = await hp.run_redemption_trial(
+                    shade_id,
+                    custom_challenge=body.get("custom_challenge"),
+                    reclaim_transferred=bool(body.get("reclaim_transferred", True)),
+                    brain=wctx.brain,
+                )
+                edict = trial_result.get("edict")
+            elif action == "reset_shade":
+                hp.reset_shade(shade_id)
+            elif action == "reset_throne":
+                hp.reset_throne()
+            elif action == "toggle_auto":
+                hp.set_auto_tribunal(bool(body.get("enabled", True)))
+            else:
+                return JSONResponse({"ok": False, "error": f"Unknown tribunal action: {action}"}, status_code=400)
+            out: dict[str, Any] = {"ok": True, "action": action, "status": hp.get_status()}
+            if edict is not None:
+                out["edict"] = edict
+            if trial_result is not None:
+                out["trial_result"] = trial_result
+            return JSONResponse(_to_jsonable(out))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def api_shades_meetings_list(request: Request) -> JSONResponse:
+        conclave = _get_shade_conclave(wctx)
+        if conclave is None:
+            return JSONResponse({"ok": False, "error": "ShadeConclaveManager unavailable"}, status_code=503)
+        qp = request.query_params
+        sup_raw = qp.get("supervised")
+        sup = True if sup_raw in ("1", "true", "yes") else (False if sup_raw in ("0", "false", "no") else None)
+        hr = True if qp.get("has_rejections") in ("1", "true", "yes") else None
+        hi = True if qp.get("has_interventions") in ("1", "true", "yes") else None
+        res = conclave.query_meetings(
+            mode=(qp.get("mode") or None),
+            shade_id=(qp.get("shade_id") or None),
+            supervised=sup,
+            has_rejections=hr,
+            has_interventions=hi,
+            search=str(qp.get("search") or ""),
+            limit=int(qp.get("limit") or 50),
+            offset=int(qp.get("offset") or 0),
+        )
+        return JSONResponse(_to_jsonable(res))
+
+    async def api_shades_meetings_call(request: Request) -> JSONResponse:
+        conclave = _get_shade_conclave(wctx)
+        if conclave is None:
+            return JSONResponse({"ok": False, "error": "ShadeConclaveManager unavailable"}, status_code=503)
+        body = await _json_body(request)
+        try:
+            mtg = await conclave.call_meeting(
+                str(body.get("caller_id") or "reason"),
+                body.get("invitee_ids") or ["space", "time"],
+                str(body.get("topic") or "Architecture alignment"),
+                supervised=bool(body.get("supervised", False)),
+                max_rounds=int(body.get("max_rounds") or 3),
+                brain=wctx.brain,
+            )
+            return JSONResponse({"ok": True, "meeting": _to_jsonable(mtg)})
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def api_shades_meetings_audience(request: Request) -> JSONResponse:
+        conclave = _get_shade_conclave(wctx)
+        if conclave is None:
+            return JSONResponse({"ok": False, "error": "ShadeConclaveManager unavailable"}, status_code=503)
+        body = await _json_body(request)
+        try:
+            mtg = await conclave.convene_sovereign_audience(
+                body.get("target_shade_ids") or ["reason"],
+                purpose=str(body.get("purpose") or "counsel"),
+                agenda=str(body.get("agenda") or "Sovereign review"),
+                reward_or_discipline=body.get("reward_or_discipline"),
+                brain=wctx.brain,
+            )
+            return JSONResponse({"ok": True, "meeting": _to_jsonable(mtg)})
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def api_shades_meeting_get(request: Request) -> JSONResponse:
+        conclave = _get_shade_conclave(wctx)
+        if conclave is None:
+            return JSONResponse({"ok": False, "error": "ShadeConclaveManager unavailable"}, status_code=503)
+        mid = str(request.path_params.get("meeting_id") or "").strip()
+        mtg = conclave.get_meeting(mid)
+        if mtg is None:
+            return JSONResponse({"ok": False, "error": f"Meeting '{mid}' not found"}, status_code=404)
+        return JSONResponse({"ok": True, "meeting": _to_jsonable(mtg)})
+
+    async def api_shades_meeting_export(request: Request) -> Any:
+        from starlette.responses import PlainTextResponse
+
+        conclave = _get_shade_conclave(wctx)
+        if conclave is None:
+            return JSONResponse({"ok": False, "error": "ShadeConclaveManager unavailable"}, status_code=503)
+        mid = str(request.path_params.get("meeting_id") or "").strip()
+        try:
+            md = conclave.export_meeting_markdown(mid)
+        except KeyError:
+            return JSONResponse({"ok": False, "error": f"Meeting '{mid}' not found"}, status_code=404)
+        if request.query_params.get("raw") == "1":
+            return PlainTextResponse(md, media_type="text/markdown")
+        return JSONResponse({"ok": True, "meeting_id": mid, "filename": f"{mid}.md", "markdown": md})
+
+    async def api_shades_meeting_intervene(request: Request) -> JSONResponse:
+        conclave = _get_shade_conclave(wctx)
+        if conclave is None:
+            return JSONResponse({"ok": False, "error": "ShadeConclaveManager unavailable"}, status_code=503)
+        mid = str(request.path_params.get("meeting_id") or "").strip()
+        body = await _json_body(request)
+        tctx = _build_v11_tool_ctx()
+        res = await conclave.intervene_in_meeting(
+            mid,
+            action=str(body.get("action") or "statement"),
+            target_shade_id=(str(body["target_shade_id"]) if body.get("target_shade_id") else None),
+            authority=(str(body["authority"]) if body.get("authority") else None),
+            transfer_to=(str(body["transfer_to"]) if body.get("transfer_to") else None),
+            statement=str(body.get("statement") or ""),
+            reason=str(body.get("reason") or ""),
+            brain=wctx.brain,
+            registry=wctx.tools,
+            tool_ctx=tctx,
+        )
+        if res.get("not_found"):
+            return JSONResponse(_to_jsonable(res), status_code=404)
+        return JSONResponse(_to_jsonable(res))
+
+    async def api_shades_chronicle(request: Request) -> JSONResponse:
+        conclave = _get_shade_conclave(wctx)
+        if conclave is None:
+            return JSONResponse({"ok": False, "error": "ShadeConclaveManager unavailable"}, status_code=503)
+        qp = request.query_params
+        events = conclave.get_event_chronicle(
+            limit=int(qp.get("limit") or 100),
+            kind=(qp.get("kind") or None),
+            shade_id=(qp.get("shade_id") or None),
+        )
+        return JSONResponse({"ok": True, "events": _to_jsonable(events)})
+
+    async def api_token_savings_get(_request: Request) -> JSONResponse:
+        opt = _get_token_optimizer(wctx)
+        if opt is None:
+            return JSONResponse({"ok": False, "error": "TokenOptimizer unavailable"}, status_code=503)
+        return JSONResponse({"ok": True, "stats": _to_jsonable(opt.get_stats())})
+
+    async def api_token_savings_patch(request: Request) -> JSONResponse:
+        opt = _get_token_optimizer(wctx)
+        if opt is None:
+            return JSONResponse({"ok": False, "error": "TokenOptimizer unavailable"}, status_code=503)
+        body = await _json_body(request)
+        stats = opt.configure(
+            enabled=body.get("enabled") if "enabled" in body else None,
+            prefer_cheapest_for_easy=body.get("prefer_cheapest_for_easy") if "prefer_cheapest_for_easy" in body else None,
+            dynamic_schema_pruning=body.get("dynamic_schema_pruning") if "dynamic_schema_pruning" in body else None,
+            tool_output_compression=body.get("tool_output_compression") if "tool_output_compression" in body else None,
+        )
+        return JSONResponse({"ok": True, "stats": _to_jsonable(stats)})
+
     routes: list[Any] = [
         Route("/api/health", api_health, methods=["GET"]),
         Route("/api/bootstrap", api_bootstrap, methods=["GET"]),
@@ -5599,6 +5982,19 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/governor/config", api_governor_config, methods=["PATCH"]),
         Route("/api/sentinel/run", api_sentinel_run, methods=["POST"]),
         Route("/api/sentinel/history", api_sentinel_history, methods=["GET"]),
+        Route("/api/shades/status", api_shades_status, methods=["GET"]),
+        Route("/api/shades/decree", api_shades_decree, methods=["POST"]),
+        Route("/api/shades/tribunal", api_shades_tribunal, methods=["POST"]),
+        Route("/api/shades/chronicle", api_shades_chronicle, methods=["GET"]),
+        Route("/api/shades/meetings", api_shades_meetings_list, methods=["GET"]),
+        Route("/api/shades/meetings/call", api_shades_meetings_call, methods=["POST"]),
+        Route("/api/shades/meetings/audience", api_shades_meetings_audience, methods=["POST"]),
+        Route("/api/shades/meetings/{meeting_id}", api_shades_meeting_get, methods=["GET"]),
+        Route("/api/shades/meetings/{meeting_id}/export", api_shades_meeting_export, methods=["GET"]),
+        Route("/api/shades/meetings/{meeting_id}/intervene", api_shades_meeting_intervene, methods=["POST"]),
+        Route("/api/shades/{shade_id}/invoke", api_shades_invoke, methods=["POST"]),
+        Route("/api/telemetry/token-savings", api_token_savings_get, methods=["GET"]),
+        Route("/api/telemetry/token-savings", api_token_savings_patch, methods=["PATCH"]),
         Route("/mobile", mobile_pwa, methods=["GET"]),
         Route("/api/chat/approval", api_chat_approval, methods=["POST"]),
         Route("/api/trust", api_trust, methods=["GET", "POST"]),
@@ -5643,6 +6039,15 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
     assets_dir = dist_dir / "assets"
     if assets_dir.is_dir():
         routes.append(Mount("/assets", app=StaticFiles(directory=str(assets_dir)), name="assets"))
+    _pkg_entities = Path(__file__).resolve().parent.parent / "web" / "public" / "entities"
+    _repo_entities = _get_repo_root(wctx) / "web" / "public" / "entities"
+    _dist_entities = dist_dir / "entities"
+    entities_dir = next(
+        (d for d in (_dist_entities, _repo_entities, _pkg_entities) if d.is_dir()),
+        None,
+    )
+    if entities_dir is not None:
+        routes.append(Mount("/entities", app=StaticFiles(directory=str(entities_dir)), name="entities"))
     routes.append(Route("/{path:path}", spa_fallback, methods=["GET"]))
 
     app = Starlette(routes=routes)

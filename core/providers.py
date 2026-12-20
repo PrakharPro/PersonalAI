@@ -32,6 +32,7 @@ class ProviderSpec:
     default_base_url: str
     default_api_key_env: str
     models: tuple[str, ...]
+    nano_model: str = ""
     fast_model: str = ""
     agent_model: str = ""
     deep_model: str = ""
@@ -48,9 +49,11 @@ MODEL_LABELS: Final[dict[str, str]] = {
     "claude-3-5-haiku-latest": "Claude 3.5 Haiku (Quick)",
     "claude-sonnet-4-20250514": "Claude Sonnet 4",
     "claude-opus-4-20250514": "Claude Opus 4 (Deep)",
+    "gpt-4.1-nano": "GPT-4.1 Nano (Ultra-Fast)",
     "gpt-4.1-mini": "GPT-4.1 Mini (Quick)",
     "gpt-4.1": "GPT-4.1",
     "o4-mini": "o4-mini (Deep Reasoning)",
+    "google/gemini-2.5-flash-lite": "Gemini 2.5 Flash-Lite (OpenRouter)",
     "google/gemini-2.5-flash": "Gemini 2.5 Flash (OpenRouter)",
     "anthropic/claude-sonnet-4": "Claude Sonnet 4 (OpenRouter)",
     "anthropic/claude-opus-4": "Claude Opus 4 (OpenRouter)",
@@ -65,6 +68,7 @@ PROVIDER_SPECS: Final[dict[str, ProviderSpec]] = {
         default_base_url="https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
         default_api_key_env="GEMINI_API_KEY",
         models=("gemini-flash-lite-latest", "gemini-4-helium", "gemini-4-neon", "gemini-4-carbon"),
+        nano_model="gemini-flash-lite-latest",
         fast_model="gemini-flash-lite-latest",
         agent_model="gemini-4-helium",
         deep_model="gemini-4-neon",
@@ -75,6 +79,7 @@ PROVIDER_SPECS: Final[dict[str, ProviderSpec]] = {
         default_base_url="https://api.deepseek.com/v1/chat/completions",
         default_api_key_env="DEEPSEEK_API_KEY",
         models=("deepseek-chat", "deepseek-reasoner"),
+        nano_model="deepseek-chat",
         fast_model="deepseek-chat",
         agent_model="deepseek-chat",
         deep_model="deepseek-reasoner",
@@ -85,6 +90,7 @@ PROVIDER_SPECS: Final[dict[str, ProviderSpec]] = {
         default_base_url="https://api.anthropic.com/v1/messages",
         default_api_key_env="ANTHROPIC_API_KEY",
         models=("claude-3-5-haiku-latest", "claude-sonnet-4-20250514", "claude-opus-4-20250514"),
+        nano_model="claude-3-5-haiku-latest",
         fast_model="claude-3-5-haiku-latest",
         agent_model="claude-sonnet-4-20250514",
         deep_model="claude-opus-4-20250514",
@@ -95,7 +101,8 @@ PROVIDER_SPECS: Final[dict[str, ProviderSpec]] = {
         label="OpenAI",
         default_base_url="https://api.openai.com/v1/chat/completions",
         default_api_key_env="OPENAI_API_KEY",
-        models=("gpt-4.1-mini", "gpt-4.1", "o4-mini"),
+        models=("gpt-4.1-nano", "gpt-4.1-mini", "gpt-4.1", "o4-mini"),
+        nano_model="gpt-4.1-nano",
         fast_model="gpt-4.1-mini",
         agent_model="gpt-4.1",
         deep_model="o4-mini",
@@ -106,12 +113,14 @@ PROVIDER_SPECS: Final[dict[str, ProviderSpec]] = {
         default_base_url="https://openrouter.ai/api/v1/chat/completions",
         default_api_key_env="OPENROUTER_API_KEY",
         models=(
+            "google/gemini-2.5-flash-lite",
             "google/gemini-2.5-flash",
             "anthropic/claude-sonnet-4",
             "anthropic/claude-opus-4",
             "openai/gpt-4.1",
             "deepseek/deepseek-chat-v3-0324",
         ),
+        nano_model="google/gemini-2.5-flash-lite",
         fast_model="google/gemini-2.5-flash",
         agent_model="anthropic/claude-sonnet-4",
         deep_model="anthropic/claude-opus-4",
@@ -122,6 +131,7 @@ PROVIDER_SPECS: Final[dict[str, ProviderSpec]] = {
         default_base_url="",
         default_api_key_env="CUSTOM_LLM_API_KEY",
         models=(),
+        nano_model="",
     ),
     "ollama": ProviderSpec(
         id="ollama",
@@ -129,6 +139,7 @@ PROVIDER_SPECS: Final[dict[str, ProviderSpec]] = {
         default_base_url="http://127.0.0.1:11434",
         default_api_key_env="",
         models=("phi4-mini",),
+        nano_model="phi4-mini",
         fast_model="phi4-mini",
         agent_model="phi4-mini",
         deep_model="phi4-mini",
@@ -184,10 +195,10 @@ def resolve_provider_tier_model(
         return normalize_model_name(prov, str(model_override).strip())
 
     clean_tier = str(tier or "fast").strip().lower()
-    eff_tier = clean_tier if clean_tier in ("fast", "agent", "deep") else "fast"
+    eff_tier = clean_tier if clean_tier in ("nano", "fast", "agent", "deep") else "fast"
     spec = PROVIDER_SPECS.get(prov)
 
-    if persona_settings is not None and eff_tier != "deep":
+    if persona_settings is not None and eff_tier not in ("nano", "deep"):
         override = (
             str(getattr(persona_settings, "agent_model", "") or "").strip()
             if eff_tier == "agent"
@@ -205,6 +216,16 @@ def resolve_provider_tier_model(
                 return normalize_model_name(prov, override)
 
     if brain_config is not None:
+        if eff_tier == "nano":
+            if prov == "custom":
+                return str(getattr(brain_config, "custom_nano_model", "") or getattr(brain_config, "custom_model", "") or "default").strip()
+            if prov == "ollama":
+                return str(getattr(brain_config, "ollama_model", "") or "phi4-mini").strip() or "phi4-mini"
+            explicit_nano = str(getattr(brain_config, f"{prov}_nano_model", "") or "").strip()
+            if explicit_nano:
+                return normalize_model_name(prov, explicit_nano)
+            if spec is not None and spec.nano_model:
+                return normalize_model_name(prov, spec.nano_model)
         if prov == "gemini":
             if eff_tier == "deep":
                 return str(getattr(brain_config, "gemini_deep_model", "") or spec.deep_model)
@@ -239,6 +260,8 @@ def resolve_provider_tier_model(
             return str(getattr(brain_config, "ollama_model", "") or "phi4-mini").strip() or "phi4-mini"
 
     if spec is not None:
+        if eff_tier == "nano" and spec.nano_model:
+            return spec.nano_model
         if eff_tier == "deep" and spec.deep_model:
             return spec.deep_model
         if eff_tier == "agent" and spec.agent_model:
@@ -265,7 +288,7 @@ def list_provider_catalog(brain_config: Any, persona_settings: Any = None) -> li
                     "base_url": base_url,
                     "configured": True,
                     "models": [ol_model],
-                    "tiers": {"fast": ol_model, "agent": ol_model, "deep": ol_model},
+                    "tiers": {"nano": ol_model, "fast": ol_model, "agent": ol_model, "deep": ol_model},
                     "model_options": [{"id": ol_model, "label": ol_model, "tier": "local"}],
                 }
             )
@@ -283,7 +306,7 @@ def list_provider_catalog(brain_config: Any, persona_settings: Any = None) -> li
                     "base_url": base_url,
                     "configured": bool(base_url),
                     "models": [c_model] if c_model else [],
-                    "tiers": {"fast": eff_c, "agent": eff_c, "deep": eff_c},
+                    "tiers": {"nano": eff_c, "fast": eff_c, "agent": eff_c, "deep": eff_c},
                     "model_options": [{"id": c_model, "label": c_model, "tier": "agent"}] if c_model else [],
                 }
             )
@@ -292,6 +315,7 @@ def list_provider_catalog(brain_config: Any, persona_settings: Any = None) -> li
         key = _resolve_provider_key(pid, brain_config)
         models = list(spec.models)
         tiers = {
+            "nano": resolve_provider_tier_model(pid, tier="nano", brain_config=brain_config, persona_settings=persona_settings),
             "fast": resolve_provider_tier_model(pid, tier="fast", brain_config=brain_config, persona_settings=persona_settings),
             "agent": resolve_provider_tier_model(pid, tier="agent", brain_config=brain_config, persona_settings=persona_settings),
             "deep": resolve_provider_tier_model(pid, tier="deep", brain_config=brain_config, persona_settings=persona_settings),

@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { api, type CancelRunResponse } from "./api";
 import type {
+  ActiveDecreeState,
   ActivityStatus,
   AgentTodoItem,
   ApprovalRequestPayload,
@@ -9,6 +10,7 @@ import type {
   CanvasMode,
   CapabilitiesTab,
   CelestiaTab,
+  CelestiaToast,
   ChatMessage,
   CheckpointInfo,
   CompanionRuntimeState,
@@ -16,6 +18,7 @@ import type {
   GoalPlan,
   McpPreset,
   McpServerInfo,
+  MeetingTurn,
   MergeQueueState,
   MiniAppInfo,
   MissionFinding,
@@ -30,6 +33,7 @@ import type {
   RsiRunInfo,
   RunTimelineAnchor,
   SettingsTab,
+  ShadeMessageMeta,
   ShellJobInfo,
   SkillItem,
   StreamingTurn,
@@ -169,6 +173,10 @@ function normalizeMessage(raw: unknown, fallbackThreadId = "default"): ChatMessa
     cancelled: Boolean(m.cancelled),
     tool_traces: Array.isArray(m.tool_traces) ? (m.tool_traces as ToolTrace[]) : undefined,
     attachments: Array.isArray(m.attachments) ? (m.attachments as AttachmentMeta[]) : undefined,
+    shade_meta:
+      m.shade_meta && typeof m.shade_meta === "object" && !Array.isArray(m.shade_meta)
+        ? (m.shade_meta as ShadeMessageMeta)
+        : undefined,
     created_at: createdAt,
     ts: (m.ts as string | number | undefined) ?? undefined,
   };
@@ -222,6 +230,7 @@ function mergeMessage(base: ChatMessage, incoming: ChatMessage): ChatMessage {
       base.created_at,
     tool_traces: incTraces.length >= baseTraces.length ? incTraces : baseTraces,
     attachments: incAtts.length >= baseAtts.length ? incAtts : baseAtts,
+    shade_meta: incoming.shade_meta ?? base.shade_meta,
     status: incoming.status || base.status,
     error: incoming.error || base.error,
   };
@@ -611,6 +620,20 @@ export interface WorkbenchStore {
   setCelestiaMode: (enabled: boolean) => void;
   celestiaTab: CelestiaTab;
   setCelestiaTab: (t: CelestiaTab) => void;
+
+  // v11 Heavenly Principles, Shades, Conclave & Token Optimizer state
+  celestiaShadeFilter: string;
+  selectedMeetingId: string;
+  unreadCelestiaCount: number;
+  celestiaToasts: CelestiaToast[];
+  pendingShadeMetaByThread: Record<string, ShadeMessageMeta | null>;
+  activeDecree: ActiveDecreeState | null;
+  liveMeetingTranscript: Record<string, MeetingTurn[]>;
+  openCelestiaTab: (tab: CelestiaTab, shadeFilter?: string, meetingId?: string) => void;
+  setCelestiaShadeFilter: (shadeId: string) => void;
+  setSelectedMeetingId: (meetingId: string) => void;
+  dismissCelestiaToast: (id: string) => void;
+  clearUnreadCelestia: () => void;
 }
 
 function withSyncedActive<T extends WorkbenchStore>(next: T): T {
@@ -661,6 +684,7 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
         const cur = nextMap[tid];
         nextMap[tid] = cur
           ? {
+              ...cur,
               streamId: cur.streamId || buf.streamId,
               text: cur.text + buf.textDelta,
               thinking: cur.thinking + buf.thinkingDelta,
@@ -751,7 +775,14 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
     miniApps: [],
     goalPlans: [],
     celestiaMode: false,
-    celestiaTab: "tot",
+    celestiaTab: "throne",
+    celestiaShadeFilter: "",
+    selectedMeetingId: "",
+    unreadCelestiaCount: 0,
+    celestiaToasts: [],
+    pendingShadeMetaByThread: {},
+    activeDecree: null,
+    liveMeetingTranscript: {},
     commandPaletteOpen: false,
     settingsModalOpen: false,
     settingsTab: "general",
@@ -1008,6 +1039,7 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
         nav,
         capabilitiesTab: subTab || s.capabilitiesTab,
         mobileRailOpen: false,
+        unreadCelestiaCount: nav === "celestia" ? 0 : s.unreadCelestiaCount,
       }));
       if (nav === "runs") {
         void get().refreshRuns();
@@ -1408,6 +1440,56 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
       if (!effectiveText && attachments.length === 0) return;
 
       const localId = `local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const trimmedPrompt = effectiveText.trim();
+      let optimisticShadeMeta: ShadeMessageMeta | null = null;
+      if (/^\/decree(?:\s|$)/i.test(trimmedPrompt)) {
+        optimisticShadeMeta = {
+          entity_id: "heavenly_principles",
+          shade_id: "heavenly_principles",
+          name: "The Heavenly Principles",
+          title: "Sovereign Meta-Governor",
+          accent: "#eab308",
+          medallion_url: "/entities/heavenly_principles.png",
+          sigil_id: "solar_crown",
+          mood_state: "sovereign_pride",
+          status: "active",
+          tier: "deep",
+          mode: "decree",
+          is_decree: true,
+        };
+      } else {
+        const lm = /^@(logos|asmoday|istaroth|naberius|ronova|reason|space|time|life|death)\b/i.exec(trimmedPrompt);
+        if (lm) {
+          const aliasMap: Record<string, { id: string; name: string; title: string; accent: string; img: string; sigil: string }> = {
+            logos: { id: "reason", name: "Logos", title: "Shade of Reason", accent: "#60a5fa", img: "/entities/logos.png", sigil: "tesseract_prism" },
+            reason: { id: "reason", name: "Logos", title: "Shade of Reason", accent: "#60a5fa", img: "/entities/logos.png", sigil: "tesseract_prism" },
+            asmoday: { id: "space", name: "Asmoday", title: "Shade of Space", accent: "#f97316", img: "/entities/asmoday.png", sigil: "rift_cubes" },
+            space: { id: "space", name: "Asmoday", title: "Shade of Space", accent: "#f97316", img: "/entities/asmoday.png", sigil: "rift_cubes" },
+            istaroth: { id: "time", name: "Istaroth", title: "Shade of Time", accent: "#a78bfa", img: "/entities/istaroth.png", sigil: "astrolabe_dial" },
+            time: { id: "time", name: "Istaroth", title: "Shade of Time", accent: "#a78bfa", img: "/entities/istaroth.png", sigil: "astrolabe_dial" },
+            naberius: { id: "life", name: "Naberius", title: "Shade of Life", accent: "#34d399", img: "/entities/naberius.png", sigil: "alchemical_chalice" },
+            life: { id: "life", name: "Naberius", title: "Shade of Life", accent: "#34d399", img: "/entities/naberius.png", sigil: "alchemical_chalice" },
+            ronova: { id: "death", name: "Ronova", title: "Shade of Death", accent: "#f43f5e", img: "/entities/ronova.png", sigil: "eclipse_eye" },
+            death: { id: "death", name: "Ronova", title: "Shade of Death", accent: "#f43f5e", img: "/entities/ronova.png", sigil: "eclipse_eye" },
+          };
+          const meta = aliasMap[lm[1].toLowerCase()];
+          if (meta) {
+            optimisticShadeMeta = {
+              entity_id: meta.id,
+              shade_id: meta.id,
+              name: meta.name,
+              title: meta.title,
+              accent: meta.accent,
+              medallion_url: meta.img,
+              sigil_id: meta.sigil,
+              mood_state: "focused",
+              status: "active",
+              tier: "agent",
+              mode: "solo",
+            };
+          }
+        }
+      }
       const userMsg: ChatMessage = {
         id: localId,
         thread_id: tid,
@@ -1426,6 +1508,7 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
           },
           liveTracesByThread: { ...prev.liveTracesByThread, [tid]: [] },
           statusByThread: { ...prev.statusByThread, [tid]: "Thinking..." },
+          pendingShadeMetaByThread: { ...prev.pendingShadeMetaByThread, [tid]: optimisticShadeMeta },
         })
       );
       try {
@@ -1678,12 +1761,21 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
       } else if (t === "chat_stream_start") {
         delete pendingStreamBuffers[msgTid];
         const streamId = String(msg.stream_id || `stream_${Date.now()}`);
+        const incSm =
+          msg.shade_meta && typeof msg.shade_meta === "object" && !Array.isArray(msg.shade_meta)
+            ? (msg.shade_meta as ShadeMessageMeta)
+            : undefined;
         set((s) =>
           withSyncedActive({
             ...s,
             streamingByThread: {
               ...s.streamingByThread,
-              [msgTid]: { streamId, text: "", thinking: "" },
+              [msgTid]: {
+                streamId,
+                text: "",
+                thinking: "",
+                shade_meta: incSm ?? s.pendingShadeMetaByThread[msgTid] ?? undefined,
+              },
             },
             statusByThread: { ...s.statusByThread, [msgTid]: "" },
           })
@@ -1742,11 +1834,19 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
               thinking: finalThinking || undefined,
               cancelled: wasCancelled,
               tool_traces: traces,
+              shade_meta:
+                (msg.shade_meta && typeof msg.shade_meta === "object" && !Array.isArray(msg.shade_meta)
+                  ? (msg.shade_meta as ShadeMessageMeta)
+                  : undefined) ?? cur?.shade_meta ?? s.pendingShadeMetaByThread[msgTid] ?? undefined,
               created_at: new Date().toISOString(),
             };
             if (existingIdx >= 0) {
               nextMsgs = [...existingMsgs];
-              nextMsgs[existingIdx] = { ...nextMsgs[existingIdx], ...built };
+              nextMsgs[existingIdx] = {
+                ...nextMsgs[existingIdx],
+                ...built,
+                shade_meta: built.shade_meta ?? nextMsgs[existingIdx].shade_meta,
+              };
             } else {
               nextMsgs = [...existingMsgs, built];
             }
@@ -1759,6 +1859,7 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
             liveTracesByThread: { ...s.liveTracesByThread, [msgTid]: [] },
             todosByThread: { ...s.todosByThread, [msgTid]: [] },
             messagesByThread: { ...s.messagesByThread, [msgTid]: nextMsgs },
+            pendingShadeMetaByThread: { ...s.pendingShadeMetaByThread, [msgTid]: null },
           });
         });
 
@@ -2428,12 +2529,129 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
         void get().refreshMiniApps();
       } else if (topic.startsWith("planner.")) {
         void get().refreshGoalPlans();
+      } else if (topic === "celestia.shade.decree_started") {
+        set({
+          activeDecree: {
+            decree_id: String(payload.decree_id || ""),
+            goal: String(payload.goal || ""),
+            pipeline: Array.isArray(payload.pipeline) ? (payload.pipeline as string[]) : [],
+            stages: [],
+            running: true,
+          },
+        });
+      } else if (topic === "celestia.shade.decree_stage") {
+        set((s) => {
+          const cur = s.activeDecree;
+          if (!cur || cur.decree_id !== String(payload.decree_id || "")) return s;
+          const stage = {
+            stage_index: Number(payload.stage_index ?? cur.stages.length),
+            shade_id: String(payload.shade_id || ""),
+            actor: String(payload.actor || ""),
+            name: String(payload.name || ""),
+            mood_state: String(payload.mood_state || "focused"),
+            exiled_takeover: Boolean(payload.exiled_takeover),
+            text: String(payload.text || ""),
+            tool_calls: Number(payload.tool_calls || 0),
+          };
+          return { activeDecree: { ...cur, stages: [...cur.stages, stage] } };
+        });
+      } else if (topic === "celestia.shade.decree_complete") {
+        set((s) => {
+          const cur = s.activeDecree;
+          return {
+            activeDecree: {
+              decree_id: String(payload.decree_id || cur?.decree_id || ""),
+              goal: String(payload.goal || cur?.goal || ""),
+              pipeline: Array.isArray(payload.participating_shades)
+                ? (payload.participating_shades as string[])
+                : cur?.pipeline || [],
+              stages: Array.isArray(payload.stages)
+                ? (payload.stages as ActiveDecreeState["stages"])
+                : cur?.stages || [],
+              verdict: String(payload.verdict || ""),
+              running: false,
+            },
+          };
+        });
+      } else if (topic === "celestia.edict.issued") {
+        const edict = (payload.edict || {}) as Record<string, unknown>;
+        const tid = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+        set((s) => ({
+          unreadCelestiaCount: s.nav === "celestia" ? 0 : s.unreadCelestiaCount + 1,
+          celestiaToasts: [
+            ...s.celestiaToasts.slice(-2),
+            {
+              id: tid,
+              title: "Heavenly Edict Issued",
+              body: String(edict.proclamation || "Tribunal action recorded.").slice(0, 140),
+              accent: "#eab308",
+              entity_id: String(edict.shade_id || "heavenly_principles"),
+              action_label: "View Throne",
+              target_tab: "throne",
+              shade_id: edict.shade_id ? String(edict.shade_id) : undefined,
+            },
+          ],
+        }));
+        window.setTimeout(() => get().dismissCelestiaToast(tid), 6000);
+      } else if (topic === "celestia.meeting.turn") {
+        const mid = String(payload.meeting_id || "");
+        if (mid) {
+          const turn: MeetingTurn = {
+            round: Number(payload.round || 1),
+            ts: new Date().toISOString(),
+            speaker_id: String(payload.speaker_id || "reason"),
+            mood_state: String(payload.mood_state || "focused"),
+            tier: String(payload.tier || "nano"),
+            text: String(payload.text || ""),
+          };
+          set((s) => ({
+            liveMeetingTranscript: {
+              ...s.liveMeetingTranscript,
+              [mid]: [...(s.liveMeetingTranscript[mid] || []), turn],
+            },
+          }));
+        }
+      } else if (topic === "celestia.meeting.closed") {
+        const mid = String(payload.meeting_id || "");
+        const hasAccord = Boolean(payload.accord);
+        const tid = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+        set((s) => ({
+          unreadCelestiaCount: s.nav === "celestia" ? 0 : s.unreadCelestiaCount + 1,
+          celestiaToasts: [
+            ...s.celestiaToasts.slice(-2),
+            {
+              id: tid,
+              title: hasAccord ? "Conclave Accord Ready" : "Shade Conclave Closed",
+              body: String(payload.topic || `Meeting ${mid} recorded.`).slice(0, 120),
+              accent: "#eab308",
+              entity_id: "heavenly_principles",
+              action_label: hasAccord ? "Step In" : "Open Conclave",
+              target_tab: "conclaves",
+              meeting_id: mid,
+            },
+          ],
+        }));
+        window.setTimeout(() => get().dismissCelestiaToast(tid), 6000);
       }
     },
 
     setCouncilMode: (enabled) => set({ councilMode: enabled, ...(enabled ? { celestiaMode: false } : {}) }),
     setCelestiaMode: (enabled) => set({ celestiaMode: enabled, ...(enabled ? { councilMode: false } : {}) }),
     setCelestiaTab: (t) => set({ celestiaTab: t }),
+    openCelestiaTab: (tab, shadeFilter, meetingId) =>
+      set((s) => ({
+        nav: "celestia",
+        celestiaTab: tab,
+        celestiaShadeFilter: shadeFilter !== undefined ? shadeFilter : s.celestiaShadeFilter,
+        selectedMeetingId: meetingId !== undefined ? meetingId : s.selectedMeetingId,
+        unreadCelestiaCount: 0,
+        mobileRailOpen: false,
+      })),
+    setCelestiaShadeFilter: (shadeId) => set({ celestiaShadeFilter: shadeId }),
+    setSelectedMeetingId: (meetingId) => set({ selectedMeetingId: meetingId }),
+    dismissCelestiaToast: (id) =>
+      set((s) => ({ celestiaToasts: s.celestiaToasts.filter((t) => t.id !== id) })),
+    clearUnreadCelestia: () => set({ unreadCelestiaCount: 0 }),
 
     refreshMissions: async () => {
       try {
