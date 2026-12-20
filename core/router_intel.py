@@ -30,6 +30,8 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float, float]] = {
     "gemini-4-neon": (1.25, 0.31, 5.00),
     "gemini-2.5-pro": (1.25, 0.31, 10.00),
     # DeepSeek
+    "deepseek-flash": (0.27, 0.07, 1.10),
+    "deepseek-v4-pro": (0.55, 0.14, 2.19),
     "deepseek-chat": (0.27, 0.07, 1.10),
     "deepseek-reasoner": (0.55, 0.14, 2.19),
     # Anthropic
@@ -345,7 +347,7 @@ class RoutingTelemetryEngine:
 
         if not candidates:
             seen_provs = list(dict.fromkeys([*kind_stats.keys(), *overall_stats.keys()]))
-            candidates = seen_provs or ["gemini", "deepseek", "anthropic", "openai"]
+            candidates = seen_provs or ["deepseek", "anthropic", "openai", "gemini"]
 
         # Score each candidate: strongly reward reliability (success_rate), reward speed, gently prefer lower cost
         scored: list[tuple[float, str, dict[str, Any]]] = []

@@ -95,6 +95,7 @@ _GEMINI_MIN_THINKING_TOKENS: Final[dict[str, int]] = {
     "low": 768,
     "medium": 2048,
     "high": 4096,
+    "max": 8192,
 }
 _JSON_REASONING_MIN_MAX_TOKENS: Final[int] = 4096
 _UNLIMITED_TOKEN_STRINGS: Final[frozenset[str]] = frozenset(
@@ -311,8 +312,8 @@ class BrainConfig:
     """Configuration for HybridBrain loaded from [brain] in plugins.toml."""
 
     enabled: bool = True
-    primary_provider: str = "gemini"
-    backup_provider: str = "deepseek"
+    primary_provider: str = "deepseek"
+    backup_provider: str = ""
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
     gemini_model: str = "gemini-flash-lite-latest"
     gemini_fast_model: str = "gemini-flash-lite-latest"
@@ -329,9 +330,12 @@ class BrainConfig:
     gemini_hard_cooldown_s: float = 300.0
     gemini_vision_detail: str = "auto"
     deepseek_base_url: str = "https://api.deepseek.com/v1/chat/completions"
-    deepseek_model: str = "deepseek-chat"
-    deepseek_agent_model: str = "deepseek-chat"
-    deepseek_deep_model: str = "deepseek-reasoner"
+    deepseek_nano_model: str = "deepseek-flash"
+    deepseek_model: str = "deepseek-flash"
+    deepseek_fast_model: str = "deepseek-flash"
+    deepseek_agent_model: str = "deepseek-flash"
+    deepseek_deep_model: str = "deepseek-flash"
+    deepseek_deep_reasoning_effort: str = "high"
     api_key_env: str = "DEEPSEEK_API_KEY"
     openrouter_base_url: str = "https://openrouter.ai/api/v1/chat/completions"
     openrouter_model: str = "anthropic/claude-sonnet-4"
@@ -407,8 +411,8 @@ class BrainConfig:
         agent = dict(agent_cfg or {})
         raw_policy = str(raw.get("local_fallback_policy", "emergency_only")).strip().lower()
         policy = raw_policy if raw_policy in ("emergency_only", "always", "never") else "emergency_only"
-        raw_primary = str(raw.get("primary_provider", "gemini")).strip().lower()
-        primary = raw_primary if raw_primary in _CLOUD_PROVIDERS else "gemini"
+        raw_primary = str(raw.get("primary_provider", "deepseek")).strip().lower()
+        primary = raw_primary if raw_primary in _CLOUD_PROVIDERS else "deepseek"
         raw_backup = str(raw.get("backup_provider", "")).strip().lower()
         backup = raw_backup if (raw_backup in _CLOUD_PROVIDERS and raw_backup != primary) else ""
 
@@ -443,9 +447,20 @@ class BrainConfig:
             gemini_vision_detail=vis_detail,
             deepseek_base_url=str(raw.get("deepseek_base_url", PROVIDER_SPECS["deepseek"].default_base_url)).strip()
             or PROVIDER_SPECS["deepseek"].default_base_url,
-            deepseek_model=normalize_model_name("deepseek", str(raw.get("deepseek_model", "deepseek-chat")).strip() or "deepseek-chat"),
-            deepseek_agent_model=normalize_model_name("deepseek", str(raw.get("deepseek_agent_model", "deepseek-chat")).strip() or "deepseek-chat"),
-            deepseek_deep_model=normalize_model_name("deepseek", str(raw.get("deepseek_deep_model", "deepseek-reasoner")).strip() or "deepseek-reasoner"),
+            deepseek_nano_model=normalize_model_name("deepseek", str(raw.get("deepseek_nano_model", "deepseek-flash")).strip() or "deepseek-flash"),
+            deepseek_model=normalize_model_name("deepseek", str(raw.get("deepseek_model", "deepseek-flash")).strip() or "deepseek-flash"),
+            deepseek_fast_model=normalize_model_name(
+                "deepseek",
+                str(raw.get("deepseek_fast_model", raw.get("deepseek_model", "deepseek-flash"))).strip() or "deepseek-flash",
+            ),
+            deepseek_agent_model=normalize_model_name("deepseek", str(raw.get("deepseek_agent_model", "deepseek-flash")).strip() or "deepseek-flash"),
+            deepseek_deep_model=normalize_model_name("deepseek", str(raw.get("deepseek_deep_model", "deepseek-flash")).strip() or "deepseek-flash"),
+            deepseek_deep_reasoning_effort=(
+                raw_ds_deep_eff
+                if (raw_ds_deep_eff := str(raw.get("deepseek_deep_reasoning_effort", "high")).strip().lower())
+                in ("none", "low", "medium", "high", "max")
+                else "high"
+            ),
             api_key_env=str(raw.get("api_key_env", "DEEPSEEK_API_KEY")).strip() or "DEEPSEEK_API_KEY",
             openrouter_base_url=str(raw.get("openrouter_base_url", PROVIDER_SPECS["openrouter"].default_base_url)).strip()
             or PROVIDER_SPECS["openrouter"].default_base_url,
@@ -2206,6 +2221,10 @@ class HybridBrain:
 
     def _map_effort_for_provider(self, effort: str, *, provider: str, mode: str = "banter") -> str:
         eff = str(effort or "none").strip().lower()
+        if provider == "deepseek":
+            if eff == "minimal":
+                return "low"
+            return eff if eff in ("none", "low", "medium", "high", "max") else "none"
         if provider != "gemini":
             return eff if eff in ("none", "low", "medium", "high") else "none"
         if eff in ("none", "minimal", "low"):
@@ -2353,7 +2372,7 @@ class HybridBrain:
         else:
             base_cap = int(self.config.tutor_max_tokens if is_tutor else self.config.banter_max_tokens)
             max_tokens = None if base_cap <= 0 else max(16, int(min_max_tokens), base_cap)
-        if max_tokens is not None and is_gemini:
+        if max_tokens is not None and provider in ("gemini", "deepseek"):
             min_floor = _GEMINI_MIN_THINKING_TOKENS.get(effort, 0)
             if min_floor > 0:
                 max_tokens = max(min_floor, max_tokens)
@@ -2558,6 +2577,9 @@ class HybridBrain:
             elif provider == "gemini" and has_backup and mode == "banter" and not is_worker and self.config.gemini_banter_timeout_s > 0.0:
                 per_provider_timeout = min(eff_total_timeout, float(self.config.gemini_banter_timeout_s))
             try:
+                eff_call_effort = effort_override
+                if eff_call_effort is None and provider == "deepseek" and eff_tier == "deep" and mode == "tutor":
+                    eff_call_effort = self.config.deepseek_deep_reasoning_effort
                 content, tool_calls, reasoning_content, p_tok, c_tok, hit_tok = await self._call_provider_full(
                     messages,
                     provider=provider,
@@ -2565,7 +2587,7 @@ class HybridBrain:
                     api_key=api_key,
                     min_max_tokens=min_max_tokens,
                     timeout_override_s=per_provider_timeout,
-                    effort_override=effort_override,
+                    effort_override=eff_call_effort,
                     max_tokens_override=max_tokens_override,
                     tools=tools,
                     tool_choice=tool_choice,
@@ -2746,8 +2768,9 @@ class HybridBrain:
         clean = " ".join(_UNPROMPTED_CTRL_RE.sub(" ", self._scrub_secret(str(text or ""))).split())
         return clean[: max(1, int(max_len))]
 
-    def _classify_cloud_error(self, exc: Exception, *, provider: str = "gemini") -> tuple[str, str]:
-        label = provider.capitalize()
+    def _classify_cloud_error(self, exc: Exception, *, provider: str = "") -> tuple[str, str]:
+        eff_prov = str(provider or self.config.primary_provider or "deepseek").strip().lower()
+        label = eff_prov.capitalize()
         if isinstance(exc, httpx.HTTPStatusError):
             code = exc.response.status_code if exc.response is not None else 0
             body_raw = ""
@@ -4055,8 +4078,8 @@ class HybridBrain:
                 if not p_sys and hasattr(hp_inst, "compile_entity_system_prompt"):
                     p_sys = hp_inst.compile_entity_system_prompt(shade_id)
                 if shade_id == "heavenly_principles":
-                    eff_model_tier = "deep"
-                    shade_meta = hp_inst.build_shade_meta("heavenly_principles", tier="deep", mode="sovereign_solo")
+                    eff_model_tier = "agent"
+                    shade_meta = hp_inst.build_shade_meta("heavenly_principles", tier="agent", mode="sovereign_solo")
                     eff_registry = hp_inst.build_sovereign_registry(registry) if hasattr(hp_inst, "build_sovereign_registry") else registry
                     eff_context = replace(
                         eff_context,
@@ -4270,33 +4293,40 @@ class HybridBrain:
         if not wav_b64 or self._privacy_mode:
             return ""
         api_key = self._resolve_provider_api_key("gemini")
-        if not api_key:
-            return ""
-        payload: dict[str, Any] = {
-            "model": self.config.gemini_fast_model or self.config.gemini_model,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "Transcribe the user's speech accurately. Return ONLY the plain transcript text. If silence or noise, return empty string."},
-                        {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}},
-                    ],
-                }
-            ],
-            "temperature": 0.0,
-        }
+        if api_key:
+            payload: dict[str, Any] = {
+                "model": self.config.gemini_fast_model or self.config.gemini_model,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Transcribe the user's speech accurately. Return ONLY the plain transcript text. If silence or noise, return empty string."},
+                            {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}},
+                        ],
+                    }
+                ],
+                "temperature": 0.0,
+            }
+            try:
+                resp = await self._get_client().post(
+                    self.config.gemini_base_url,
+                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                    json=payload,
+                    timeout=20.0,
+                )
+                resp.raise_for_status()
+                choices = resp.json().get("choices") or []
+                if choices and isinstance(choices[0], Mapping):
+                    txt = str((choices[0].get("message") or {}).get("content") or "").strip()
+                    return "" if txt.lower() in ("[silence]", "(silence)", "[no speech]", "(no speech)", "silence", "none") else txt
+            except Exception as exc:
+                logger.warning("Audio transcription failed: %s", self._scrub_secret(str(exc)))
         try:
-            resp = await self._get_client().post(
-                self.config.gemini_base_url,
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json=payload,
-                timeout=20.0,
-            )
-            resp.raise_for_status()
-            choices = resp.json().get("choices") or []
-            if choices and isinstance(choices[0], Mapping):
-                txt = str((choices[0].get("message") or {}).get("content") or "").strip()
-                return "" if txt.lower() in ("[silence]", "(silence)", "[no speech]", "(no speech)", "silence", "none") else txt
+            import base64
+            from core.voice import transcribe_wav_offline
+
+            wav_bytes = base64.b64decode(wav_b64)
+            return await asyncio.to_thread(transcribe_wav_offline, wav_bytes)
         except Exception as exc:
-            logger.warning("Audio transcription failed: %s", self._scrub_secret(str(exc)))
-        return ""
+            logger.debug("Offline audio transcription fallback failed: %s", exc)
+            return ""

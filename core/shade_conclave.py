@@ -313,7 +313,8 @@ class ShadeConclaveManager:
             if is_hp
             else self._hp.get_shade(speaker_id)
         )
-        tier = "deep" if is_hp else "nano"
+        tier = "agent" if is_hp else "nano"
+        provider_label = "offline"
         model_label = "offline-nano"
         tok_in = 140
         tok_out = 36
@@ -324,6 +325,7 @@ class ShadeConclaveManager:
             raw_txt = str(await raw if inspect.isawaitable(raw) else raw).strip()
             text, stance = strip_shade_stance_tag(raw_txt, default_stance=stance)
             tok_out = max(12, len(text) // 4)
+            provider_label = "runner"
             model_label = "runner-nano"
         elif brain is not None and self._hp._has_live_cloud_key(brain):
             from core.brain import BrainContext
@@ -398,6 +400,7 @@ class ShadeConclaveManager:
                     text, stance = strip_shade_stance_tag(raw_out, default_stance=stance)
                     tok_in = int(getattr(resp, "prompt_tokens", 160) or 160)
                     tok_out = int(getattr(resp, "completion_tokens", 48) or 48)
+                    provider_label = str(getattr(resp, "provider", "") or "deepseek").strip().lower() or "deepseek"
                     model_label = str(getattr(resp, "model", tier) or tier)
             except Exception:
                 text = (
@@ -435,6 +438,7 @@ class ShadeConclaveManager:
             "mood_state": s["mood_state"],
             "stance": stance,
             "tier": tier,
+            "provider": provider_label,
             "model": model_label,
             "tokens_in": tok_in,
             "tokens_out": tok_out,
@@ -474,7 +478,7 @@ class ShadeConclaveManager:
                 isolate_from_kiri_persona=True,
                 speaker_label="The Heavenly Principles",
             )
-            resp = await brain.respond(prompt, context=bctx, mode="banter", is_user_reply=False, include_history=False)
+            resp = await brain.respond(prompt, context=bctx, mode="tutor", is_user_reply=False, include_history=False)
             parsed = _parse_json_object(str(getattr(resp, "bubble", "") or ""))
             if isinstance(parsed, Mapping) and str(parsed.get("summary") or "").strip():
                 cand_lead = self._hp.resolve_shade_alias(str(parsed.get("lead_shade") or ""))
@@ -561,6 +565,10 @@ class ShadeConclaveManager:
         runner: Any = None,
     ) -> dict[str, Any]:
         c_id = self._resolve_entity(caller_id)
+        if c_id in SHADE_IDS:
+            c_shade = self._hp.get_shade(c_id)
+            if c_shade.get("status") == "exiled" or c_shade.get("autonomy_paused"):
+                raise ValueError(f"EXILED_CALLER_DENIED: {c_shade.get('name', c_id)} is exiled and cannot call a meeting.")
         eff_supervised = bool(supervised or c_id == "heavenly_principles")
         clean_topic = str(topic or "Celestia status review").strip()
         meeting_id = f"mtg_{uuid.uuid4().hex[:8]}"
@@ -687,7 +695,11 @@ class ShadeConclaveManager:
                 speakers = list(record["attendees"])
                 total_in = 0
                 total_out = 0
-                last_model = "nano"
+                last_provider = (
+                    str(getattr(getattr(brain, "config", None), "primary_provider", "") or "deepseek").strip().lower()
+                    or "deepseek"
+                )
+                last_model = "deepseek-flash"
                 last_intervention_note = ""
 
                 for rnd in range(1, eff_rounds + 1):
@@ -722,7 +734,9 @@ class ShadeConclaveManager:
                         record["transcript"].append(turn)
                         total_in += int(turn.get("tokens_in") or 0)
                         total_out += int(turn.get("tokens_out") or 0)
-                        last_model = str(turn.get("model") or "nano")
+                        if turn.get("provider") not in (None, "", "offline", "runner"):
+                            last_provider = str(turn["provider"]).strip().lower()
+                        last_model = str(turn.get("model") or "deepseek-flash")
                         self._emit(
                             "celestia.meeting.turn",
                             {
@@ -753,12 +767,13 @@ class ShadeConclaveManager:
 
                 total_tokens = total_in + total_out
                 record["token_usage"] = {
+                    "provider": last_provider,
                     "model": last_model,
                     "tier": "nano",
                     "tokens_in": total_in,
                     "tokens_out": total_out,
                     "total_tokens": total_tokens,
-                    "est_usd": estimate_cost_usd("gemini", "gemini-flash-lite-latest", input_tokens=total_in, output_tokens=total_out),
+                    "est_usd": estimate_cost_usd(last_provider, last_model, input_tokens=total_in, output_tokens=total_out),
                 }
                 record["status"] = "completed"
                 record["accord"] = await self._build_accord_async(
@@ -1352,8 +1367,16 @@ def register_shades_tools(
         topic = str(args.get("topic") or "Architecture alignment").strip()
         supervised = bool(args.get("supervised", False))
         rounds = int(args.get("max_rounds") or 3)
-        mtg = await conclave.call_meeting(caller, invitees, topic, supervised=supervised, max_rounds=rounds, brain=ctx.brain)
-        return ToolResult(ok=True, output=json.dumps(mtg, ensure_ascii=False, default=str), summary=f"meeting {mtg['id']} ({mtg['status']})")
+        try:
+            mtg = await conclave.call_meeting(caller, invitees, topic, supervised=supervised, max_rounds=rounds, brain=ctx.brain)
+            return ToolResult(ok=True, output=json.dumps(mtg, ensure_ascii=False, default=str), summary=f"meeting {mtg['id']} ({mtg['status']})")
+        except ValueError as exc:
+            return ToolResult(
+                ok=False,
+                denied=True,
+                output=json.dumps({"ok": False, "error": str(exc)}),
+                summary=f"meeting denied: {exc}",
+            )
 
     async def _handle_audience(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         targets = args.get("target_shade_ids") or ["reason"]

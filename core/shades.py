@@ -28,6 +28,7 @@ DEFAULT_SHADES_STATE_PATH = PROJECT_ROOT / "data" / "heavenly_principles.json"
 SHADE_IDS: Final[tuple[str, ...]] = ("reason", "space", "time", "life", "death")
 DECREE_PIPELINE: Final[tuple[str, ...]] = ("time", "reason", "life", "space", "death")
 TIER_ORDER: Final[tuple[str, ...]] = ("nano", "fast", "agent", "deep")
+SOVEREIGN_MODEL_TIER: Final[str] = "agent"
 MAX_MEMORIES_PER_SHADE: Final[int] = 25
 MAX_PERSONA_CHARS: Final[int] = 480
 MAX_EDICTS: Final[int] = 200
@@ -147,6 +148,11 @@ SOVEREIGN_ALLOWED_TOOLS: Final[frozenset[str]] = frozenset(
         "routing_analytics",
     }
 )
+
+THRONE_ONLY_TOOLS: Final[frozenset[str]] = frozenset(
+    {"heavenly_tribunal", "sovereign_audience", "sovereign_decree", "shade_invoke"}
+)
+SHADE_UNIVERSAL_TOOLS: Final[frozenset[str]] = frozenset({"self_inspect", "shade_meeting"})
 
 MAX_CHAMBER_TURNS: Final[int] = 40
 MAX_SOVEREIGN_MEMORIES: Final[int] = 25
@@ -756,7 +762,11 @@ class ScopedToolRegistry:
                 output=json.dumps({"ok": False, "error": msg, "authority": revoked_auth, "holder": holder}),
                 summary=f"authority revoked: {clean}",
             )
-        return await self._base.execute(clean, args, ctx, approved=approved, scope=scope)  # type: ignore[arg-type]
+        eff_args = dict(args or {})
+        if clean == "shade_meeting":
+            eff_args["caller_id"] = self.shade_id
+            eff_args["supervised"] = False
+        return await self._base.execute(clean, eff_args, ctx, approved=approved, scope=scope)  # type: ignore[arg-type]
 
 
 class SovereignToolRegistry:
@@ -1370,7 +1380,7 @@ class HeavenlyPrinciples:
                 "sigil_id": vis["sigil_id"],
                 "mood_state": "sovereign_pride",
                 "status": "active",
-                "tier": str(tier or "deep"),
+                "tier": str(tier or SOVEREIGN_MODEL_TIER),
                 "mode": mode,
                 "is_decree": mode == "decree",
                 "participating_shades": list(participating_shades or DECREE_PIPELINE),
@@ -1460,9 +1470,9 @@ class HeavenlyPrinciples:
         allowed: list[str] = []
         base_tools = getattr(registry, "_tools", {}) or {}
         for tname, spec in base_tools.items():
-            if tname == "tool_expand":
+            if tname == "tool_expand" or tname in THRONE_ONLY_TOOLS:
                 continue
-            if tname == "self_inspect":
+            if tname in SHADE_UNIVERSAL_TOOLS:
                 allowed.append(tname)
                 continue
             owning = set(resolve_tool_authorities(tname, spec))
@@ -1730,6 +1740,11 @@ class HeavenlyPrinciples:
                 "[YOUR AUTHORITIES]",
                 f"- Active (may wield): {', '.join(eff_auths) if eff_auths else 'NONE (all sealed)'}",
                 f"- Stripped (forbidden): {', '.join(stripped_lines) if stripped_lines else 'None'}",
+                (
+                    f"- Conclave Access: BARRED (exiled Shades cannot call meetings or enter private chambers)."
+                    if s["status"] == "exiled"
+                    else f"- Conclave Access: You may summon peers to an Inter-Shade Conclave on your own initiative via `shade_meeting` (peers RSVP freely based on bonds and relevance)."
+                ),
                 "",
                 "[SIBLING SHADE RELATIONSHIPS]",
                 *bond_lines,
@@ -2328,7 +2343,7 @@ class HeavenlyPrinciples:
     ) -> dict[str, Any]:
         """Converse directly with The Heavenly Principles — autonomous AI Supreme Ruler of Celestia."""
         clean_task = str(task or "Greetings, Sovereign.").strip()
-        shade_meta = self.build_shade_meta("heavenly_principles", tier="deep", mode="sovereign_solo")
+        shade_meta = self.build_shade_meta("heavenly_principles", tier=SOVEREIGN_MODEL_TIER, mode="sovereign_solo")
         shade_meta["stance"] = "sovereign"
         sys_prompt = self.compile_entity_system_prompt("heavenly_principles", task=clean_task, requester="user")
         sov_reg = self.build_sovereign_registry(registry) if registry is not None else None
@@ -2340,7 +2355,7 @@ class HeavenlyPrinciples:
         tool_traces: tuple[dict[str, Any], ...] = ()
         pending_approval: Any = None
         provider_used = "local_fallback"
-        model_used = "deep"
+        model_used = SOVEREIGN_MODEL_TIER
         cancelled = False
 
         if runner is not None:
@@ -2363,6 +2378,8 @@ class HeavenlyPrinciples:
                 isolate_from_kiri_persona=True,
                 speaker_label="The Heavenly Principles",
                 surface=str(getattr(base_ctx, "surface", "chat_window") or "chat_window"),
+                persona_settings=None,
+                model_override="",
             )
             if include_history and hasattr(brain, "respond_with_tools"):
                 rwt_kw: dict[str, Any] = {
@@ -2380,7 +2397,7 @@ class HeavenlyPrinciples:
                 }
                 try:
                     if "model_tier" in inspect.signature(brain.respond_with_tools).parameters:
-                        rwt_kw["model_tier"] = "deep"
+                        rwt_kw["model_tier"] = SOVEREIGN_MODEL_TIER
                 except (TypeError, ValueError):
                     pass
                 resp = await brain.respond_with_tools(clean_task, **rwt_kw)
@@ -2393,7 +2410,7 @@ class HeavenlyPrinciples:
             tool_traces = tuple(getattr(resp, "tool_traces", ()) or ())
             pending_approval = getattr(resp, "pending_approval", None)
             provider_used = str(getattr(resp, "provider", "") or "local_fallback")
-            model_used = str(getattr(resp, "model", "") or "deep")
+            model_used = str(getattr(resp, "model", "") or SOVEREIGN_MODEL_TIER)
             cancelled = bool(getattr(resp, "cancelled", False))
             if provider_used == "local_fallback" and not reply_text:
                 reply_text = self.offline_sovereign_reply(clean_task)
@@ -2424,7 +2441,7 @@ class HeavenlyPrinciples:
                 "status": "active",
                 "mood_state": "sovereign_pride",
                 "stance": "sovereign",
-                "tier": "deep",
+                "tier": SOVEREIGN_MODEL_TIER,
                 "ok": True,
                 "tool_calls": tool_calls_count,
                 "summary": reply_text[:200],
@@ -2439,7 +2456,7 @@ class HeavenlyPrinciples:
             "mood_state": "sovereign_pride",
             "status": "active",
             "stance": "sovereign",
-            "tier": "deep",
+            "tier": SOVEREIGN_MODEL_TIER,
             "provider": provider_used,
             "model": model_used,
             "reply": reply_text,
@@ -2770,7 +2787,7 @@ class HeavenlyPrinciples:
         thread_id = str(getattr(context, "thread_id", "") or getattr(tool_ctx, "thread_id", "") or "default")
         shade_meta = self.build_shade_meta(
             "heavenly_principles",
-            tier="deep",
+            tier=SOVEREIGN_MODEL_TIER,
             mode="decree" if decree_mode == "decree" else "multi_shade",
             participating_shades=pipeline,
         )
@@ -2978,7 +2995,7 @@ class HeavenlyPrinciples:
 
         shade_meta = self.build_shade_meta(
             "heavenly_principles",
-            tier="deep",
+            tier=SOVEREIGN_MODEL_TIER,
             mode="council",
             participating_shades=selected,
         )
@@ -3117,8 +3134,8 @@ class HeavenlyPrinciples:
                             "speaker_id": "heavenly_principles",
                             "mood_state": "sovereign_pride",
                             "stance": "sovereign",
-                            "tier": "deep",
-                            "model": str(ruling_res.get("model") or "deep"),
+                            "tier": SOVEREIGN_MODEL_TIER,
+                            "model": str(ruling_res.get("model") or SOVEREIGN_MODEL_TIER),
                             "tokens_in": 0,
                             "tokens_out": 0,
                             "text": ruling_text,

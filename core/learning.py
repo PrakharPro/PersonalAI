@@ -48,6 +48,7 @@ _KNOWN_SERVICES: dict[str, str] = {
     "powershell": "tool",
     "github": "service",
     "openai": "service",
+    "deepseek": "service",
     "gemini": "service",
     "anthropic": "service",
     "ollama": "service",

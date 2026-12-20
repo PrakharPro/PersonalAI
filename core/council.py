@@ -340,7 +340,14 @@ class CouncilEngine:
         configured_providers: list[str] = []
         if brain is not None and hasattr(brain, "_ordered_cloud_providers"):
             try:
-                configured_providers = list(brain._ordered_cloud_providers())
+                raw_provs = list(brain._ordered_cloud_providers())
+                configured_providers = [
+                    str(item[0]).strip().lower()
+                    if isinstance(item, (tuple, list)) and item
+                    else str(item).strip().lower()
+                    for item in raw_provs
+                    if (item[0] if isinstance(item, (tuple, list)) and item else item)
+                ]
             except Exception:
                 configured_providers = []
 

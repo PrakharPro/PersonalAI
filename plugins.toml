@@ -113,9 +113,12 @@ gemini_cooldown_s = 45.0
 gemini_hard_cooldown_s = 300.0
 gemini_vision_detail = "auto"
 deepseek_base_url = "https://api.deepseek.com/v1/chat/completions"
-deepseek_model = "deepseek-chat"
-deepseek_agent_model = "deepseek-chat"
-deepseek_deep_model = "deepseek-reasoner"
+deepseek_nano_model = "deepseek-flash"
+deepseek_model = "deepseek-flash"
+deepseek_fast_model = "deepseek-flash"
+deepseek_agent_model = "deepseek-flash"
+deepseek_deep_model = "deepseek-flash"
+deepseek_deep_reasoning_effort = "high"
 api_key_env = "DEEPSEEK_API_KEY"
 openrouter_base_url = "https://openrouter.ai/api/v1/chat/completions"
 openrouter_model = "anthropic/claude-3.7-sonnet"
@@ -164,6 +167,8 @@ local_emergency_timeout_s = 10.0
 local_emergency_max_tokens = -1
 allow_local_in_privacy_mode = false
 deepseek_retry_429_attempts = 2
+provider_cooldown_s = 45.0
+provider_hard_cooldown_s = 300.0
 
 [agent]
 max_tool_steps = -1

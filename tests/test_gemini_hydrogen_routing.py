@@ -48,8 +48,8 @@ def test_plugins_toml_gemini_hydrogen_wiring_and_secret_hygiene(
 
     cfg = tomllib.loads(toml_text)
     brain_toml = cfg["brain"]
-    assert brain_toml["primary_provider"] == "gemini"
-    assert brain_toml["backup_provider"] == "deepseek"
+    assert brain_toml["primary_provider"] == "deepseek"
+    assert brain_toml["backup_provider"] == ""
     assert brain_toml["gemini_model"] == "gemini-flash-lite-latest"
     assert brain_toml["gemini_api_key_env"] == "GEMINI_API_KEY"
     assert brain_toml["gemini_banter_reasoning_effort"] == "minimal"
@@ -57,11 +57,15 @@ def test_plugins_toml_gemini_hydrogen_wiring_and_secret_hygiene(
     assert brain_toml["gemini_debug_reasoning_effort"] == "medium"
     assert brain_toml["gemini_banter_timeout_s"] == 15.0
     assert brain_toml["api_key_env"] == "DEEPSEEK_API_KEY"
-    assert brain_toml["deepseek_model"] in ("deepseek-chat", "deepseek-flash")
+    assert brain_toml["deepseek_model"] == "deepseek-flash"
+    assert brain_toml["deepseek_agent_model"] == "deepseek-flash"
+    assert brain_toml["deepseek_deep_model"] == "deepseek-flash"
 
     parsed = BrainConfig.from_mapping(brain_toml, agent_cfg=cfg.get("agent"))
-    assert parsed.primary_provider == "gemini"
-    assert parsed.backup_provider == "deepseek"
+    assert parsed.primary_provider == "deepseek"
+    assert parsed.backup_provider == ""
+    assert parsed.deepseek_model == "deepseek-flash"
+    assert parsed.deepseek_deep_model == "deepseek-flash"
     assert parsed.gemini_model == "gemini-flash-lite-latest"
     assert parsed.gemini_banter_reasoning_effort == "minimal"
     assert parsed.gemini_banter_timeout_s == 15.0
@@ -264,7 +268,7 @@ async def test_hydrogen_thought_signature_preserved_and_mid_loop_failover_to_dee
             tool_ctx=ToolContext(brain=brain),
         )
         assert r_failover.provider == "deepseek"
-        assert r_failover.model == "deepseek-chat"
+        assert r_failover.model == "deepseek-flash"
         assert r_failover.bubble == "deepseek took over"
         assert brain.stats["provider_failovers"] == 1
         ds_url, ds_body = seen_reqs[-1]

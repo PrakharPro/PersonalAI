@@ -332,7 +332,7 @@ class TeamCoordinator:
         try:
             from core.providers import resolve_provider_tier_model
 
-            primary = str(getattr(brain.config, "primary_provider", "gemini") or "gemini").strip().lower()
+            primary = str(getattr(brain.config, "primary_provider", "deepseek") or "deepseek").strip().lower()
             tier_map = {"fast": "fast", "agent": "agent", "deep": "deep"}
             return resolve_provider_tier_model(
                 primary,

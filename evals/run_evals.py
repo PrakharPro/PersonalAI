@@ -3596,7 +3596,7 @@ async def run_live_evals(*, allow_peak: bool = False) -> list[CaseResult]:
     brain = HybridBrain(brain_cfg, agent_config=agent_cfg)
     if not brain._resolve_api_key():
         await brain.close()
-        raise RuntimeError("No cloud LLM API key (GEMINI_API_KEY / DEEPSEEK_API_KEY) is set; cannot run --mode live.")
+        raise RuntimeError("No cloud LLM API key (DEEPSEEK_API_KEY) is set; cannot run --mode live.")
 
     reg = _build_full_registry(cfg)
     results: list[CaseResult] = []

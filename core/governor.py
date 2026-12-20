@@ -179,7 +179,7 @@ class ComputeGovernor:
         spend = max(0.0, float(daily_spend_usd or 0.0))
         budget_pct = round((spend / budget) * 100.0, 1) if budget > 0 else 0.0
 
-        raw_provs = [str(p).strip().lower() for p in (available_providers or ("gemini", "deepseek", "ollama")) if str(p).strip()]
+        raw_provs = [str(p).strip().lower() for p in (available_providers or ("deepseek", "ollama")) if str(p).strip()]
         has_ollama = "ollama" in raw_provs or "local" in raw_provs
         cloud_provs = [p for p in raw_provs if p not in ("ollama", "local") and self.is_provider_available(p)]
 

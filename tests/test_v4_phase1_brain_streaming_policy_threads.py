@@ -20,11 +20,12 @@ from core.tools.shell_tools import register_shell_tools
 
 
 def test_deepseek_model_normalization_and_provider_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert normalize_model_name("deepseek", "deepseek-flash") == "deepseek-chat"
-    assert normalize_model_name("deepseek", "deepseek-reasoner") == "deepseek-reasoner"
+    assert normalize_model_name("deepseek", "deepseek-flash") == "deepseek-flash"
+    assert normalize_model_name("deepseek", "deepseek-chat") == "deepseek-flash"
+    assert normalize_model_name("deepseek", "deepseek-reasoner") == "deepseek-flash"
 
     cfg = BrainConfig.from_mapping({"deepseek_model": "deepseek-flash"})
-    assert cfg.deepseek_model == "deepseek-chat"
+    assert cfg.deepseek_model == "deepseek-flash"
 
     monkeypatch.setenv("GEMINI_API_KEY", "test-gem")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "test-ds")

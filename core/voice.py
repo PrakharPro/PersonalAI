@@ -137,6 +137,52 @@ def transcribe_local_whisper(wav_bytes: bytes, *, model_size: str = "base") -> s
         return None
 
 
+def transcribe_wav_offline(wav_bytes: bytes, *, model_size: str = "base") -> str:
+    """Transcribe WAV audio offline via faster-whisper, falling back on Windows to SAPI SpeechRecognitionEngine."""
+    if not wav_bytes:
+        return ""
+    whisper_txt = transcribe_local_whisper(wav_bytes, model_size=model_size)
+    if whisper_txt:
+        return whisper_txt
+    if sys.platform != "win32":
+        return ""
+
+    import subprocess
+
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+            tf.write(wav_bytes)
+            tmp_path = tf.name
+        escaped_path = tmp_path.replace("'", "''")
+        ps_cmd = (
+            "Add-Type -AssemblyName System.Speech; "
+            "$r = New-Object System.Speech.Recognition.SpeechRecognitionEngine; "
+            "$r.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar)); "
+            f"$r.SetInputToWaveFile('{escaped_path}'); "
+            "$res = $r.Recognize(); "
+            "if ($res) { Write-Output $res.Text }; "
+            "$r.Dispose()"
+        )
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=12,
+            check=False,
+        )
+        return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+    except Exception as exc:
+        logger.debug("Offline Windows SAPI transcription unavailable/failed: %s", exc)
+        return ""
+    finally:
+        if tmp_path:
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
 # Per-personality voice style profiles (Edge-TTS neural voice + SAPI XML rate/pitch offsets)
 PERSONALITY_VOICE_STYLES: Final[dict[str, dict[str, Any]]] = {
     "normal": {"edge_voice": "en-US-AriaNeural", "rate": 0, "pitch": 0},

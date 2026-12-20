@@ -747,3 +747,245 @@ async def test_conclave_isolated_history_user_address_hp_arbitrate_and_council_h
     assert "<h2>Consensus Recommendation</h2>\n    <pre>" not in html_out
 
 
+@pytest.mark.asyncio
+async def test_shade_meeting_universal_access_and_exile_enforcement(tmp_path: Path) -> None:
+    from core.tools import ToolRegistry, ToolContext
+    hp = HeavenlyPrinciples(state_path=tmp_path / "hp.json")
+    conclave = ShadeConclaveManager(hp, archive_path=tmp_path / "conclaves.jsonl")
+    reg = ToolRegistry()
+    register_shades_tools(reg, hp, conclave)
+
+    # a) Active/censured/stripped shades get shade_meeting, never throne-only tools
+    for sid in SHADE_IDS:
+        allowed = hp.get_allowed_tools_for_shade(sid, reg)
+        assert "shade_meeting" in allowed
+        for t_only in ["heavenly_tribunal", "sovereign_audience", "sovereign_decree", "shade_invoke"]:
+            assert t_only not in allowed
+
+    # Logos (even with smart_routing tools) never gets throne-only tools
+    logos_scoped = hp.build_scoped_registry("reason", reg)
+    logos_tools = logos_scoped.list_specs()
+    tool_names = {sp.name for sp in logos_tools}
+    assert "shade_meeting" in tool_names
+    for t_only in ["heavenly_tribunal", "sovereign_audience", "sovereign_decree", "shade_invoke"]:
+        assert t_only not in tool_names
+
+    # b) ScopedToolRegistry pins caller_id and forces supervised=False
+    class MockBaseRegistry:
+        def __init__(self):
+            self.executed_args = None
+            self._tools = {
+                "shade_meeting": SimpleNamespace(
+                    name="shade_meeting",
+                    source="heavenly_principles",
+                    mutating=False,
+                )
+            }
+        async def execute(self, name, args, ctx, **kwargs):
+            if name == "shade_meeting":
+                self.executed_args = args
+                return SimpleNamespace(ok=True, output='{"id":"mtg_test"}', denied=False)
+            return SimpleNamespace(ok=True)
+        async def log_denial(self, *args, **kwargs):
+            pass
+        def get(self, name):
+            return SimpleNamespace(name=name, source="core")
+
+    mock_base = MockBaseRegistry()
+    scoped = ScopedToolRegistry(hp, "reason", mock_base)  # type: ignore
+    ctx = ToolContext()
+    await scoped.execute("shade_meeting", {"caller_id": "heavenly_principles", "supervised": True, "topic": "Test"}, ctx)
+    assert mock_base.executed_args["caller_id"] == "reason"
+    assert mock_base.executed_args["supervised"] is False
+
+    # c) Exiled shade has no tools, denied via ScopedToolRegistry, raises ValueError in call_meeting, returns ok=False, denied=True from _handle_meeting
+    hp.exile_shade("life", reason="Testing exile enforcement")
+    exiled_allowed = hp.get_allowed_tools_for_shade("life", reg)
+    assert exiled_allowed == []
+
+    exiled_scoped = hp.build_scoped_registry("life", reg)
+    denied_res = await exiled_scoped.execute("shade_meeting", {"topic": "Exiled call"}, ctx)
+    assert denied_res.denied is True
+
+    with pytest.raises(ValueError, match="EXILED_CALLER_DENIED"):
+        await conclave.call_meeting("life", ["time"], "Exiled meeting")
+
+    meeting_spec = reg.get("shade_meeting")
+    assert meeting_spec is not None
+    handler_res = await meeting_spec.handler({"caller_id": "life", "invitee_ids": ["time"], "topic": "Fail"}, ctx)
+    assert handler_res.ok is False
+    assert handler_res.denied is True
+    err_data = json.loads(handler_res.output)
+    assert "EXILED_CALLER_DENIED" in err_data["error"]
+
+@pytest.mark.asyncio
+async def test_heavenly_principles_uses_helium_agent_tier_not_neon(tmp_path: Path) -> None:
+    from core.shades import SOVEREIGN_MODEL_TIER
+    assert SOVEREIGN_MODEL_TIER == "agent"
+    assert resolve_provider_tier_model("gemini", tier=SOVEREIGN_MODEL_TIER) == "gemini-4-helium"
+
+    hp = HeavenlyPrinciples(state_path=tmp_path / "hp_hp.json")
+    meta = hp.build_shade_meta("heavenly_principles")
+    assert meta["tier"] == "agent"
+
+    class MockBrain:
+        def _ordered_cloud_providers(self):
+            return ["gemini"]
+        async def respond_with_tools(self, task, model_tier="agent", **kwargs):
+            self.last_model_tier = model_tier
+            self.last_kwargs = kwargs
+            return SimpleNamespace(
+                bubble="Sovereign decree executed.",
+                tool_calls_executed=0,
+                tool_traces=(),
+                pending_approval=None,
+                provider="gemini",
+                model="gemini-4-helium",
+                cancelled=False,
+            )
+
+    mb = MockBrain()
+    res = await hp.invoke_sovereign("Test sovereign command", brain=mb)
+    assert res["tier"] == "agent"
+    assert res["shade_meta"]["tier"] == "agent"
+    assert mb.last_model_tier == "agent"
+    eff_ctx = mb.last_kwargs["context"]
+    assert eff_ctx.persona_settings is None
+    assert eff_ctx.model_override == ""
+
+    conclave = ShadeConclaveManager(hp)
+    class MockConclaveBrain:
+        def _ordered_cloud_providers(self):
+            return ["gemini"]
+        async def respond(self, prompt, context=None, mode="tutor", **kwargs):
+            self.last_mode = mode
+            self.last_context = context
+            return SimpleNamespace(bubble='{"summary": "decision", "lead_shade": "reason", "proposed_actions": ["step 1"]}')
+
+    mcb = MockConclaveBrain()
+    accord = await conclave._build_accord_async("mtg_1", "Test topic", ["reason", "space"], "tutor", transcript=[{"speaker_id": "reason", "stance": "accept", "text": "proceed"}], brain=mcb)
+    assert mcb.last_mode == "tutor"
+
+
+def test_deepseek_flash_all_tiers_and_effort_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    import httpx
+    from core.brain import BrainConfig, HybridBrain
+    from core.providers import normalize_model_name
+
+    for legacy in ("deepseek-flash", "deepseek-chat", "deepseek-reasoner"):
+        assert normalize_model_name("deepseek", legacy) == "deepseek-flash"
+
+    cfg = BrainConfig.from_mapping(
+        {
+            "primary_provider": "deepseek",
+            "deepseek_model": "deepseek-chat",
+            "deepseek_deep_model": "deepseek-reasoner",
+            "deepseek_deep_reasoning_effort": "max",
+            "api_key_env": "TEST_DS_V41_KEY",
+        }
+    )
+    assert cfg.primary_provider == "deepseek"
+    assert cfg.backup_provider == ""
+    assert cfg.deepseek_deep_reasoning_effort == "max"
+    for tier in ("nano", "fast", "agent", "deep"):
+        assert resolve_provider_tier_model("deepseek", tier=tier, brain_config=cfg) == "deepseek-flash"
+
+    monkeypatch.setenv("TEST_DS_V41_KEY", "sk-test-ds-v41-key-123456")
+    seen_payloads: list[dict[str, Any]] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        seen_payloads.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]},
+        )
+
+    async def _run() -> None:
+        brain = HybridBrain(cfg, transport=httpx.MockTransport(_handler))
+        try:
+            assert brain._map_effort_for_provider("max", provider="deepseek") == "max"
+            assert brain._map_effort_for_provider("minimal", provider="deepseek") == "low"
+
+            # Bounded max_tokens + effort="high" gets thinking-token headroom floor
+            await brain._call_cloud_full(
+                [{"role": "user", "content": "hi"}],
+                mode="tutor",
+                model_tier="deep",
+                max_tokens_override=450,
+            )
+            assert seen_payloads[-1]["model"] == "deepseek-flash"
+            assert seen_payloads[-1]["reasoning_effort"] == "max"
+            assert seen_payloads[-1]["max_tokens"] >= 8192
+
+            await brain._call_cloud_full(
+                [{"role": "user", "content": "hi"}],
+                mode="banter",
+                model_tier="agent",
+                effort_override="high",
+                max_tokens_override=450,
+            )
+            assert seen_payloads[-1]["reasoning_effort"] == "high"
+            assert seen_payloads[-1]["max_tokens"] >= 4096
+        finally:
+            await brain.close()
+
+    asyncio.run(_run())
+
+
+def test_council_unpacks_provider_tuples_without_secret_leak() -> None:
+    from core.brain import BrainConfig
+    from core.council import CouncilEngine
+
+    secret = "sk-super-secret-council-key-999"
+
+    class _FakeBrain:
+        config = BrainConfig(primary_provider="deepseek")
+
+        def _ordered_cloud_providers(self) -> list[tuple[str, str]]:
+            return [("deepseek", secret)]
+
+    council = CouncilEngine()
+    seats = council._resolve_seats(_FakeBrain(), None)
+    assert len(seats) >= 3
+    for s in seats:
+        assert s.provider == "deepseek"
+        assert s.model == "deepseek-flash"
+        assert secret not in str(s.to_dict())
+
+
+@pytest.mark.asyncio
+async def test_shade_conclave_uses_deepseek_cost_telemetry(tmp_path: Path) -> None:
+    hp = HeavenlyPrinciples(state_path=tmp_path / "hp_ds_cost.json")
+    conclave = ShadeConclaveManager(hp)
+
+    class _FakeBrain:
+        config = SimpleNamespace(primary_provider="deepseek")
+
+        def _ordered_cloud_providers(self):
+            return [("deepseek", "sk-test")]
+
+        async def respond(self, prompt, context=None, mode="banter", **kwargs):
+            return SimpleNamespace(
+                provider="deepseek",
+                model="deepseek-flash",
+                bubble='<shade-stance stance="accept"/>Aligned with DeepSeek Flash.',
+                prompt_tokens=1_000_000,
+                completion_tokens=0,
+            )
+
+    mtg = await conclave.call_meeting(
+        "reason",
+        ["time"],
+        "Verify DeepSeek telemetry",
+        supervised=True,
+        max_rounds=1,
+        brain=_FakeBrain(),
+    )
+    usage = mtg["token_usage"]
+    assert usage["provider"] == "deepseek"
+    assert usage["model"] == "deepseek-flash"
+    # 2M input tokens * $0.27 / 1M (deepseek-flash rate, not gemini-flash-lite $0.10/1M)
+    expected = estimate_cost_usd("deepseek", "deepseek-flash", input_tokens=usage["tokens_in"], output_tokens=usage["tokens_out"])
+    assert usage["est_usd"] == pytest.approx(expected)
+    assert usage["est_usd"] > estimate_cost_usd("gemini", "gemini-flash-lite-latest", input_tokens=usage["tokens_in"], output_tokens=usage["tokens_out"])

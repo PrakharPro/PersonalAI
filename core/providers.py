@@ -13,8 +13,8 @@ import httpx
 logger = logging.getLogger(__name__)
 
 ALL_CLOUD_PROVIDERS: Final[tuple[str, ...]] = (
-    "gemini",
     "deepseek",
+    "gemini",
     "anthropic",
     "openai",
     "openrouter",
@@ -44,6 +44,8 @@ MODEL_LABELS: Final[dict[str, str]] = {
     "gemini-4-helium": "Gemini 4 Helium",
     "gemini-4-neon": "Gemini 4 Neon",
     "gemini-4-carbon": "Gemini 4 Carbon",
+    "deepseek-flash": "DeepSeek V4.1 Flash",
+    "deepseek-v4-pro": "DeepSeek V4 Pro",
     "deepseek-chat": "DeepSeek Chat (V3)",
     "deepseek-reasoner": "DeepSeek Reasoner (R1)",
     "claude-3-5-haiku-latest": "Claude 3.5 Haiku (Quick)",
@@ -78,11 +80,11 @@ PROVIDER_SPECS: Final[dict[str, ProviderSpec]] = {
         label="DeepSeek",
         default_base_url="https://api.deepseek.com/v1/chat/completions",
         default_api_key_env="DEEPSEEK_API_KEY",
-        models=("deepseek-chat", "deepseek-reasoner"),
-        nano_model="deepseek-chat",
-        fast_model="deepseek-chat",
-        agent_model="deepseek-chat",
-        deep_model="deepseek-reasoner",
+        models=("deepseek-flash",),
+        nano_model="deepseek-flash",
+        fast_model="deepseek-flash",
+        agent_model="deepseek-flash",
+        deep_model="deepseek-flash",
     ),
     "anthropic": ProviderSpec(
         id="anthropic",
@@ -149,11 +151,11 @@ PROVIDER_SPECS: Final[dict[str, ProviderSpec]] = {
 
 
 def normalize_model_name(provider: str, model: str) -> str:
-    """Normalize provider model names, fixing legacy invalid aliases."""
+    """Normalize provider model names, upgrading legacy DeepSeek V3/R1 aliases to deepseek-flash."""
     prov = str(provider or "").strip().lower()
     m = str(model or "").strip()
-    if prov == "deepseek" and m.lower() == "deepseek-flash":
-        return "deepseek-chat"
+    if prov == "deepseek" and m.lower() in ("deepseek-flash", "deepseek-chat", "deepseek-reasoner"):
+        return "deepseek-flash"
     return m
 
 
@@ -190,7 +192,7 @@ def resolve_provider_tier_model(
     model_override: str | None = None,
 ) -> str:
     """Resolve optimal `fast`, `agent`, or `deep` model for any cloud provider."""
-    prov = str(provider or "gemini").strip().lower()
+    prov = str(provider or "deepseek").strip().lower()
     if model_override and str(model_override).strip():
         return normalize_model_name(prov, str(model_override).strip())
 
@@ -237,7 +239,10 @@ def resolve_provider_tier_model(
                 return normalize_model_name("deepseek", str(getattr(brain_config, "deepseek_deep_model", "") or spec.deep_model))
             if eff_tier == "agent":
                 return normalize_model_name("deepseek", str(getattr(brain_config, "deepseek_agent_model", "") or spec.agent_model))
-            return normalize_model_name("deepseek", str(getattr(brain_config, "deepseek_model", "") or spec.fast_model))
+            return normalize_model_name(
+                "deepseek",
+                str(getattr(brain_config, "deepseek_fast_model", "") or getattr(brain_config, "deepseek_model", "") or spec.fast_model),
+            )
         if prov in ("anthropic", "openai", "openrouter"):
             tier_attr = f"{prov}_{eff_tier}_model"
             explicit_tier_val = str(getattr(brain_config, tier_attr, "") or "").strip()
@@ -270,7 +275,7 @@ def resolve_provider_tier_model(
             return spec.fast_model
         if spec.models:
             return spec.models[0]
-    return "deepseek-chat"
+    return "deepseek-flash"
 
 
 def list_provider_catalog(brain_config: Any, persona_settings: Any = None) -> list[dict[str, Any]]:
@@ -1005,7 +1010,7 @@ async def stream_provider_completion(
     on_retry: Callable[[], None] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Unified resilient completion/streaming transport for OpenAI-compatible and Anthropic providers."""
-    prov = str(provider or "gemini").strip().lower()
+    prov = str(provider or "deepseek").strip().lower()
     if prov == "anthropic":
         async for ev in stream_anthropic(
             client,
