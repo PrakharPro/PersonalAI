@@ -1,0 +1,650 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import re
+import sqlite3
+import threading
+import time
+from typing import Any
+import uuid
+
+from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
+
+logger = logging.getLogger("kiri.immune")
+
+DEFAULT_LEDGER_PATH = Path("data/immune_ledger.json")
+DEFAULT_DATA_DIR = Path("data")
+DEFAULT_WAL_THRESHOLD_BYTES = 16 * 1024 * 1024  # 16 MiB
+DEFAULT_STALE_TMP_AGE_S = 3600.0  # 1 hour
+MAX_INCIDENTS = 100
+
+_NORM_WS_RE = re.compile(r"\s+")
+_NORM_HEX_RE = re.compile(r"\b0x[0-9a-fA-F]{4,}\b")
+_NORM_LINE_RE = re.compile(r"\bline\s+\d+\b", re.IGNORECASE)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _normalize_error_signature(raw: str) -> str:
+    txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    picked = lines[-1] if lines else txt
+    picked = _NORM_HEX_RE.sub("0xADDR", picked)
+    picked = _NORM_LINE_RE.sub("line N", picked)
+    picked = _NORM_WS_RE.sub(" ", picked)
+    return picked[:220]
+
+
+def _is_expired_cooldown(expiry: Any, *, now_mono: float, now_wall: float) -> bool:
+    try:
+        val = float(expiry)
+    except (TypeError, ValueError):
+        return True
+    if not math.isfinite(val):
+        return True
+    # Distinguish wall-clock epoch seconds (~1.7e9) from monotonic uptime seconds
+    if val > 1_000_000_000.0:
+        return val <= now_wall
+    return val <= now_mono
+
+
+class ImmuneSystem:
+    """Autonomous self-healing immune system monitoring SQLite DBs, forged tools, cooldowns, faults, and temp hygiene."""
+
+    def __init__(
+        self,
+        ledger_path: Path | str = DEFAULT_LEDGER_PATH,
+        *,
+        data_dir: Path | str = DEFAULT_DATA_DIR,
+        wal_threshold_bytes: int = DEFAULT_WAL_THRESHOLD_BYTES,
+        stale_tmp_age_s: float = DEFAULT_STALE_TMP_AGE_S,
+        interval_s: float = 300.0,
+        tool_forge: Any = None,
+        brain: Any = None,
+        mission_engine: Any = None,
+        experience_engine: Any = None,
+        bus: Any = None,
+    ) -> None:
+        self.ledger_path = Path(ledger_path)
+        self.data_dir = Path(data_dir)
+        self.wal_threshold_bytes = max(1, int(wal_threshold_bytes))
+        self.stale_tmp_age_s = max(0.0, float(stale_tmp_age_s))
+        self.interval_s = max(5.0, float(interval_s))
+        self._tool_forge = tool_forge
+        self._brain = brain
+        self._mission_engine = mission_engine
+        self._experience_engine = experience_engine
+        self._bus: Any = None
+        self._attached_bus_id: int | None = None
+        self._lock = threading.RLock()
+        self._task: asyncio.Task[None] | None = None
+        self._stop_event: asyncio.Event | None = None
+
+        self._health_score: int = 100
+        self._status: str = "healthy"
+        self._last_check: dict[str, Any] | None = None
+        self._total_healed: int = 0
+        self._incidents: list[dict[str, Any]] = []
+        self._error_clusters: dict[str, dict[str, Any]] = {}
+
+        self._load_ledger()
+        if bus is not None:
+            self.attach_bus(bus)
+
+    def _load_ledger(self) -> None:
+        with self._lock:
+            if not self.ledger_path.exists():
+                return
+            try:
+                raw = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    return
+                self._health_score = int(raw.get("health_score", 100))
+                self._status = str(raw.get("status", "healthy"))
+                self._last_check = raw.get("last_check") if isinstance(raw.get("last_check"), dict) else None
+                self._total_healed = int(raw.get("total_healed", 0))
+                inc = raw.get("healed_incidents")
+                if isinstance(inc, list):
+                    self._incidents = [i for i in inc if isinstance(i, dict)][-MAX_INCIDENTS:]
+                clusters = raw.get("error_clusters")
+                if isinstance(clusters, dict):
+                    self._error_clusters = {
+                        str(k): dict(v) for k, v in clusters.items() if isinstance(v, dict)
+                    }
+                elif isinstance(clusters, list):
+                    self._error_clusters = {
+                        str(c.get("signature", "")): dict(c)
+                        for c in clusters
+                        if isinstance(c, dict) and c.get("signature")
+                    }
+            except Exception as exc:
+                logger.debug("Failed to load immune ledger %s: %s", self.ledger_path, exc)
+
+    def _save_ledger(self) -> None:
+        with self._lock:
+            self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "health_score": self._health_score,
+                "status": self._status,
+                "last_check": self._last_check,
+                "total_healed": self._total_healed,
+                "healed_incidents": self._incidents[-MAX_INCIDENTS:],
+                "error_clusters": self._error_clusters,
+                "updated_at": _utc_now_iso(),
+            }
+            swap_path = self.ledger_path.with_suffix(".json.swap")
+            swap_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(swap_path, self.ledger_path)
+
+    def _emit_event(self, topic: str, payload: dict[str, Any], *, bus: Any = None) -> None:
+        target = bus if bus is not None else self._bus
+        if target is None:
+            return
+        try:
+            from core.bus import Event, Priority
+
+            target.emit_nowait(
+                Event(topic=topic, payload=payload, source="immune", priority=Priority.LOW)
+            )
+        except Exception:
+            pass
+
+    def _append_incident(self, kind: str, summary: str, *, details: dict[str, Any] | None = None, healed: bool = True) -> dict[str, Any]:
+        inc = {
+            "id": f"inc_{uuid.uuid4().hex[:10]}",
+            "kind": kind,
+            "summary": summary,
+            "healed": bool(healed),
+            "details": dict(details or {}),
+            "timestamp": _utc_now_iso(),
+        }
+        with self._lock:
+            self._incidents.append(inc)
+            if len(self._incidents) > MAX_INCIDENTS:
+                self._incidents = self._incidents[-MAX_INCIDENTS:]
+            if healed:
+                self._total_healed += 1
+        return inc
+
+    def attach_bus(self, bus: Any) -> None:
+        """Subscribe to runtime fault topics and cluster recurring error signatures."""
+        if bus is None:
+            return
+        bid = id(bus)
+        if self._attached_bus_id == bid:
+            return
+        self._bus = bus
+        self._attached_bus_id = bid
+
+        def _on_fault(ev: Any) -> None:
+            try:
+                topic = str(getattr(ev, "topic", "") or "")
+                payload = getattr(ev, "payload", None)
+                if not isinstance(payload, dict):
+                    return
+                if topic == "mission.run.finished":
+                    if payload.get("ok") is True and not payload.get("error"):
+                        return
+                    if str(payload.get("status") or "").lower() in ("completed", "ok", "success") and not payload.get("error"):
+                        return
+                raw_err = (
+                    payload.get("error")
+                    or payload.get("message")
+                    or payload.get("exception")
+                    or payload.get("reason")
+                    or ""
+                )
+                sig = _normalize_error_signature(str(raw_err))
+                if not sig:
+                    return
+                self._record_fault_occurrence(sig, topic=topic, sample=payload)
+            except Exception as exc:
+                logger.debug("Immune fault handler error: %s", exc)
+
+        try:
+            bus.subscribe("tool.failed", _on_fault)
+            bus.subscribe("worker.job.failed", _on_fault)
+            bus.subscribe("mission.run.finished", _on_fault)
+            bus.subscribe("*.error", _on_fault)
+        except Exception as exc:
+            logger.debug("Failed to subscribe ImmuneSystem to bus: %s", exc)
+
+    def _record_fault_occurrence(self, sig: str, *, topic: str, sample: dict[str, Any]) -> None:
+        now = _utc_now_iso()
+        escalated_now = False
+        with self._lock:
+            entry = self._error_clusters.get(sig)
+            if entry is None:
+                entry = {
+                    "signature": sig,
+                    "topic": topic,
+                    "count": 1,
+                    "first_seen": now,
+                    "last_seen": now,
+                    "escalated": False,
+                }
+                self._error_clusters[sig] = entry
+            else:
+                entry["count"] = int(entry.get("count", 0)) + 1
+                entry["last_seen"] = now
+                entry["topic"] = topic
+
+            if int(entry["count"]) >= 3 and not entry.get("escalated"):
+                entry["escalated"] = True
+                escalated_now = True
+                self._append_incident(
+                    "fault_cluster_detected",
+                    f"Recurring fault cluster ({entry['count']}x on {topic}): {sig}",
+                    details={"signature": sig, "topic": topic, "count": entry["count"]},
+                    healed=False,
+                )
+            self._save_ledger()
+
+        if escalated_now:
+            self._escalate_cluster(sig, topic=topic, sample=sample)
+
+    def _escalate_cluster(self, sig: str, *, topic: str, sample: dict[str, Any]) -> None:
+        # Optionally feed diagnostic knowledge into ExperienceEngine & MissionEngine
+        if self._experience_engine is not None:
+            try:
+                self._experience_engine.upsert_entity(
+                    sig[:100],
+                    kind="concept",
+                    description=f"Recurring runtime fault on {topic}",
+                )
+            except Exception:
+                pass
+        if self._mission_engine is not None:
+            try:
+                add_finding = getattr(self._mission_engine, "add_finding", None)
+                list_missions = getattr(self._mission_engine, "list_missions", None)
+                if callable(add_finding) and callable(list_missions):
+                    missions = list_missions() or []
+                    if missions:
+                        mid = missions[0].get("id")
+                        if mid is not None:
+                            add_finding(
+                                mid,
+                                urgency="actionable",
+                                title=f"Recurring fault cluster: {sig[:72]}",
+                                summary=f"Detected 3+ occurrences on '{topic}': {sig}",
+                            )
+            except Exception:
+                pass
+        self._emit_event(
+            "immune.fault_cluster",
+            {"signature": sig, "topic": topic, "sample_keys": list(sample.keys())[:8]},
+        )
+
+    def _discover_dbs(self, data_dir: Path, db_paths: list[Path | str] | None) -> list[Path]:
+        if db_paths is not None:
+            return [Path(p) for p in db_paths if Path(p).exists()]
+        if not data_dir.exists() or not data_dir.is_dir():
+            return []
+        return sorted(p for p in data_dir.glob("*.db") if p.is_file())
+
+    def _find_stale_tmps(self, data_dir: Path) -> list[Path]:
+        if not data_dir.exists() or not data_dir.is_dir():
+            return []
+        now = time.time()
+        stale: list[Path] = []
+        for p in data_dir.rglob("*.tmp"):
+            if not p.is_file():
+                continue
+            if p.name.startswith(".env"):
+                continue
+            try:
+                age_s = now - p.stat().st_mtime
+                if age_s >= self.stale_tmp_age_s:
+                    stale.append(p)
+            except OSError:
+                continue
+        return stale
+
+    def _inspect_dbs(self, dbs: list[Path]) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        for dbp in dbs:
+            wal_path = Path(f"{dbp}-wal")
+            wal_bytes = 0
+            try:
+                if wal_path.exists():
+                    wal_bytes = int(wal_path.stat().st_size)
+            except OSError:
+                wal_bytes = 0
+            ok = True
+            detail = "ok"
+            try:
+                conn = sqlite3.connect(str(dbp), timeout=2.0)
+                try:
+                    row = conn.execute("PRAGMA quick_check").fetchone()
+                    val = str(row[0]).strip().lower() if row else "failed"
+                    ok = val == "ok"
+                    detail = val
+                finally:
+                    conn.close()
+            except Exception as exc:
+                ok = False
+                detail = str(exc)
+            results.append(
+                {
+                    "path": str(dbp),
+                    "name": dbp.name,
+                    "ok": ok,
+                    "detail": detail,
+                    "wal_bytes": wal_bytes,
+                    "wal_bloated": wal_bytes > self.wal_threshold_bytes,
+                }
+            )
+        return results
+
+    def _inspect_forged_tools(self, tool_forge: Any) -> list[dict[str, Any]]:
+        if tool_forge is None:
+            return []
+        checks: list[dict[str, Any]] = []
+        try:
+            tools = list(tool_forge.list_tools() or [])
+        except Exception:
+            return []
+        for t in tools:
+            if not isinstance(t, dict) or not t.get("enabled", True):
+                continue
+            name = str(t.get("name") or t.get("slug") or "").strip()
+            if not name:
+                continue
+            try:
+                res = tool_forge.test_tool(name)
+                ok = bool(res.get("ok")) if isinstance(res, dict) else bool(res)
+                err = str(res.get("error") or "") if isinstance(res, dict) else ""
+            except Exception as exc:
+                ok = False
+                err = str(exc)
+            checks.append({"name": name, "ok": ok, "error": err[:240]})
+        return checks
+
+    def _inspect_cooldowns(self, brain: Any) -> list[str]:
+        if brain is None:
+            return []
+        cooldowns = getattr(brain, "_provider_cooldowns", None)
+        if not isinstance(cooldowns, dict) or not cooldowns:
+            return []
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        return [
+            str(prov)
+            for prov, exp in list(cooldowns.items())
+            if _is_expired_cooldown(exp, now_mono=now_mono, now_wall=now_wall)
+        ]
+
+    def check_health(
+        self,
+        *,
+        data_dir: Path | str | None = None,
+        db_paths: list[Path | str] | None = None,
+        tool_forge: Any = None,
+        brain: Any = None,
+        bus: Any = None,
+    ) -> dict[str, Any]:
+        """Run non-destructive health diagnostics across DBs, forged tools, cooldowns, fault clusters, and temp files."""
+        eff_dir = Path(data_dir) if data_dir is not None else self.data_dir
+        eff_forge = tool_forge if tool_forge is not None else self._tool_forge
+        eff_brain = brain if brain is not None else self._brain
+
+        dbs = self._discover_dbs(eff_dir, db_paths)
+        db_checks = self._inspect_dbs(dbs)
+        forged_checks = self._inspect_forged_tools(eff_forge)
+        expired_cooldowns = self._inspect_cooldowns(eff_brain)
+        stale_tmps = self._find_stale_tmps(eff_dir)
+
+        with self._lock:
+            clusters = sorted(
+                self._error_clusters.values(),
+                key=lambda c: (int(c.get("count", 0)), str(c.get("last_seen", ""))),
+                reverse=True,
+            )
+
+        score = 100
+        for d in db_checks:
+            if not d["ok"]:
+                score -= 25
+            if d["wal_bloated"]:
+                score -= 8
+        for f in forged_checks:
+            if not f["ok"]:
+                score -= 15
+        escalated_count = sum(1 for c in clusters if int(c.get("count", 0)) >= 3)
+        score -= min(30, escalated_count * 10)
+        score -= min(12, len(stale_tmps) * 3)
+        score = max(0, min(100, score))
+
+        status = "healthy" if score >= 85 else ("degraded" if score >= 55 else "recovering")
+        checked_at = _utc_now_iso()
+        report = {
+            "health_score": score,
+            "status": status,
+            "db_checks": db_checks,
+            "forged_checks": forged_checks,
+            "expired_cooldowns": expired_cooldowns,
+            "error_clusters": clusters[:20],
+            "stale_temps": len(stale_tmps),
+            "checked_at": checked_at,
+        }
+        with self._lock:
+            self._health_score = score
+            self._status = status
+            self._last_check = report
+        self._emit_event("immune.heartbeat", report, bus=bus)
+        return report
+
+    def auto_heal(
+        self,
+        *,
+        data_dir: Path | str | None = None,
+        db_paths: list[Path | str] | None = None,
+        tool_forge: Any = None,
+        brain: Any = None,
+        bus: Any = None,
+    ) -> dict[str, Any]:
+        """Execute safe autonomous self-repair reflexes and persist healed incidents to ledger."""
+        eff_dir = Path(data_dir) if data_dir is not None else self.data_dir
+        eff_forge = tool_forge if tool_forge is not None else self._tool_forge
+        eff_brain = brain if brain is not None else self._brain
+        actions: list[dict[str, Any]] = []
+
+        # 1. SQLite WAL truncation for bloated WAL files
+        dbs = self._discover_dbs(eff_dir, db_paths)
+        for dbp in dbs:
+            wal_path = Path(f"{dbp}-wal")
+            try:
+                wal_bytes = int(wal_path.stat().st_size) if wal_path.exists() else 0
+            except OSError:
+                wal_bytes = 0
+            if wal_bytes > self.wal_threshold_bytes:
+                try:
+                    conn = sqlite3.connect(str(dbp), timeout=3.0)
+                    try:
+                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    finally:
+                        conn.close()
+                    after_bytes = int(wal_path.stat().st_size) if wal_path.exists() else 0
+                    inc = self._append_incident(
+                        "wal_checkpoint",
+                        f"Checkpointed bloated WAL on {dbp.name} ({wal_bytes} -> {after_bytes} bytes)",
+                        details={"db": str(dbp), "before_bytes": wal_bytes, "after_bytes": after_bytes},
+                    )
+                    actions.append(inc)
+                except Exception as exc:
+                    logger.warning("WAL checkpoint failed for %s: %s", dbp, exc)
+
+        # 2. Quarantine failing enabled forged tools
+        if eff_forge is not None:
+            for chk in self._inspect_forged_tools(eff_forge):
+                if not chk["ok"]:
+                    tname = chk["name"]
+                    try:
+                        eff_forge.toggle_tool(tname, False)
+                        inc = self._append_incident(
+                            "forged_tool_quarantine",
+                            f"Quarantined broken forged tool '{tname}' ({chk['error'] or 'test failed'})",
+                            details={"tool": tname, "error": chk["error"]},
+                        )
+                        actions.append(inc)
+                    except Exception as exc:
+                        logger.warning("Failed to quarantine forged tool %s: %s", tname, exc)
+
+        # 3. Clear expired/stale provider circuit-breaker cooldowns
+        if eff_brain is not None:
+            cooldowns = getattr(eff_brain, "_provider_cooldowns", None)
+            if isinstance(cooldowns, dict) and cooldowns:
+                expired = self._inspect_cooldowns(eff_brain)
+                cleared: list[str] = []
+                for prov in expired:
+                    if prov in cooldowns:
+                        cooldowns.pop(prov, None)
+                        cleared.append(prov)
+                if cleared:
+                    inc = self._append_incident(
+                        "cooldown_cleared",
+                        f"Cleared expired provider cooldown(s): {', '.join(cleared)}",
+                        details={"providers": cleared},
+                    )
+                    actions.append(inc)
+
+        # 4. Clean up stale orphaned *.tmp files older than stale_tmp_age_s
+        stale_tmps = self._find_stale_tmps(eff_dir)
+        removed_tmps: list[str] = []
+        for tmpf in stale_tmps:
+            try:
+                tmpf.unlink()
+                removed_tmps.append(tmpf.name)
+            except OSError:
+                continue
+        if removed_tmps:
+            inc = self._append_incident(
+                "stale_tmp_cleanup",
+                f"Removed {len(removed_tmps)} stale .tmp file(s) from {eff_dir}",
+                details={"files": removed_tmps[:25]},
+            )
+            actions.append(inc)
+
+        health_after = self.check_health(
+            data_dir=eff_dir,
+            db_paths=db_paths,
+            tool_forge=eff_forge,
+            brain=eff_brain,
+            bus=bus,
+        )
+        self._save_ledger()
+
+        result = {
+            "healed_count": len(actions),
+            "actions": actions,
+            "health_after": health_after,
+        }
+        self._emit_event("immune.healed", result, bus=bus)
+        return result
+
+    def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            clusters = sorted(
+                self._error_clusters.values(),
+                key=lambda c: (int(c.get("count", 0)), str(c.get("last_seen", ""))),
+                reverse=True,
+            )
+            return {
+                "health_score": self._health_score,
+                "status": self._status,
+                "last_check": self._last_check,
+                "total_healed": self._total_healed,
+                "recent_incidents": list(reversed(self._incidents[-25:])),
+                "error_clusters": clusters[:20],
+                "running": bool(self._task is not None and not self._task.done()),
+            }
+
+    async def start(self) -> None:
+        """Start periodic background health heartbeat loop."""
+        if self._task is not None and not self._task.done():
+            return
+        self._stop_event = asyncio.Event()
+
+        async def _loop() -> None:
+            assert self._stop_event is not None
+            while not self._stop_event.is_set():
+                try:
+                    report = await asyncio.to_thread(self.check_health)
+                    if int(report.get("health_score", 100)) < 85:
+                        await asyncio.to_thread(self.auto_heal)
+                except asyncio.CancelledError:
+                    break
+                except Exception as exc:
+                    logger.debug("Immune background loop error: %s", exc)
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=self.interval_s)
+                except asyncio.TimeoutError:
+                    continue
+
+        self._task = asyncio.create_task(_loop(), name="kiri-immune-heartbeat")
+
+    async def stop(self) -> None:
+        if self._stop_event is not None:
+            self._stop_event.set()
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+
+
+def register_immune_tools(registry: ToolRegistry, immune: ImmuneSystem) -> None:
+    """Register `immune_status` and `immune_heal_now` on `registry`."""
+
+    async def _handle_immune_status(_args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        report = await asyncio.to_thread(immune.check_health, bus=getattr(ctx, "bus", None))
+        status = immune.get_status()
+        return ToolResult(
+            ok=True,
+            output=json.dumps({"ok": True, **status, "check": report}, ensure_ascii=False),
+        )
+
+    async def _handle_immune_heal_now(_args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        result = await asyncio.to_thread(immune.auto_heal, bus=getattr(ctx, "bus", None))
+        return ToolResult(ok=True, output=json.dumps({"ok": True, **result}, ensure_ascii=False))
+
+    registry.register(
+        ToolSpec(
+            name="immune_status",
+            description=(
+                "Inspect Kiri's autonomous immune system health score, SQLite DB integrity, forged tool health, "
+                "recurring fault clusters, and recent self-healed incidents."
+            ),
+            parameters={"type": "object", "properties": {}},
+            handler=_handle_immune_status,
+            tier=ToolTier.READ_ONLY,
+            worker_allowed=True,
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="immune_heal_now",
+            description=(
+                "Trigger Kiri's autonomous self-healing reflexes immediately: checkpoint bloated SQLite WALs, "
+                "quarantine broken forged tools, clear expired provider cooldowns, and prune stale temp files."
+            ),
+            parameters={"type": "object", "properties": {}},
+            handler=_handle_immune_heal_now,
+            tier=ToolTier.SAFE_WRITE,
+            worker_allowed=True,
+        )
+    )

@@ -14,8 +14,10 @@ import {
   GitBranch,
   Globe,
   Hammer,
+  HeartPulse,
   History,
   Home,
+  Infinity as InfinityIcon,
   LayoutGrid,
   ListChecks,
   MessageSquare,
@@ -290,6 +292,53 @@ export function CommandPalette() {
         onSelect: () => {
           close();
           openSettingsModal("remote");
+        },
+      },
+      {
+        id: "act:ouroboros-vitality",
+        group: "Actions",
+        label: "Open Ouroboros Vitality Cockpit",
+        icon: InfinityIcon,
+        onSelect: () => {
+          close();
+          setCelestiaTab("ouroboros");
+          setNav("celestia");
+        },
+      },
+      {
+        id: "act:ouroboros-cycle",
+        group: "Actions",
+        label: "Run Ouroboros Metabolism Cycle",
+        icon: Sparkles,
+        onSelect: () => {
+          close();
+          void api.ouroborosRunCycle({ trigger: "manual" }).catch(() => {});
+          setCelestiaTab("ouroboros");
+          setNav("celestia");
+        },
+      },
+      {
+        id: "act:immune-heal",
+        group: "Actions",
+        label: "Run Immune Auto-Heal",
+        icon: HeartPulse,
+        onSelect: () => {
+          close();
+          void api.immuneHealNow().catch(() => {});
+          setCelestiaTab("ouroboros");
+          setNav("celestia");
+        },
+      },
+      {
+        id: "act:sentinel-run",
+        group: "Actions",
+        label: "Run Capability Sentinel Benchmark",
+        icon: Shield,
+        onSelect: () => {
+          close();
+          void api.sentinelRun().catch(() => {});
+          setCelestiaTab("ouroboros");
+          setNav("celestia");
         },
       },
       {

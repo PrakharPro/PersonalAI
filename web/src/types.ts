@@ -1,7 +1,7 @@
 export type TrustMode = "plan" | "supervised" | "full_auto";
 export type ThemeId = "obsidian" | "midnight" | "daylight";
 export type NavSection = "command" | "chat" | "runs" | "capabilities" | "memory" | "celestia";
-export type CelestiaTab = "tot" | "foresight" | "evolver" | "arena";
+export type CelestiaTab = "tot" | "foresight" | "evolver" | "arena" | "ouroboros";
 export type CapabilitiesTab = "skills" | "mcp" | "automations" | "workflows" | "forge" | "apps";
 export type SettingsTab = "general" | "providers" | "voice" | "companion" | "remote";
 export type CanvasMode = "preview" | "code" | "edit" | "diff";
@@ -877,4 +877,54 @@ export interface EvolverStatus {
   lineage_by_domain: Record<string, PromptGenome[]>;
   recent_runs: Array<Record<string, unknown>>;
   total_generations: number;
+}
+
+export interface OuroborosOverview {
+  ok?: boolean;
+  ouroboros: {
+    enabled?: boolean;
+    running?: boolean;
+    cadence_s?: number;
+    total_cycles?: number;
+    last_cycle?: Record<string, unknown> | null;
+    recent_cycles?: Array<Record<string, unknown>>;
+    cumulative?: {
+      facts_linked?: number;
+      domains_evolved?: number;
+      skills_synthesized?: number;
+      issues_healed?: number;
+    };
+  };
+  immune: {
+    health_score?: number;
+    status?: string;
+    last_check?: Record<string, unknown> | null;
+    total_healed?: number;
+    recent_incidents?: Array<Record<string, unknown>>;
+    error_clusters?: Array<Record<string, unknown>>;
+  };
+  governor: {
+    mode?: "apex" | "balanced" | "eco" | "survival_offline" | string;
+    daily_budget_usd?: number;
+    daily_spend_usd?: number;
+    cache_hits?: number;
+    cache_misses?: number;
+    est_usd_saved?: number;
+    survival_active?: boolean;
+    provider_limits?: Record<string, unknown>;
+  };
+  sentinel: {
+    latest?: {
+      run_id?: string;
+      score?: number;
+      delta_score?: number;
+      regression_detected?: boolean;
+      passed?: number;
+      total?: number;
+      probes?: Array<{ name: string; ok: boolean; detail?: string; duration_ms?: number }>;
+      ts?: string;
+    } | null;
+    trend?: Array<{ run_id?: string; score: number; passed?: number; total?: number; ts?: string }>;
+    runs?: Array<Record<string, unknown>>;
+  };
 }

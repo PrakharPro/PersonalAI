@@ -10,7 +10,9 @@ import {
   Eye,
   Globe,
   Hammer,
+  HeartPulse,
   History,
+  Infinity as InfinityIcon,
   LayoutGrid,
   Loader2,
   Network,
@@ -26,11 +28,12 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import { useWorkbenchStore } from "../store";
-import type { CommandCenterOverview, ForesightPrediction, MissionFinding } from "../types";
+import type { CommandCenterOverview, ForesightPrediction, MissionFinding, OuroborosOverview } from "../types";
 
 export function CommandCenterView() {
   const setNav = useWorkbenchStore((s) => s.setNav);
   const setCapabilitiesTab = useWorkbenchStore((s) => s.setCapabilitiesTab);
+  const setCelestiaTab = useWorkbenchStore((s) => s.setCelestiaTab);
   const setCouncilMode = useWorkbenchStore((s) => s.setCouncilMode);
   const openSettingsModal = useWorkbenchStore((s) => s.openSettingsModal);
   const injectComposerPrompt = useWorkbenchStore((s) => s.injectComposerPrompt);
@@ -40,6 +43,7 @@ export function CommandCenterView() {
 
   const [data, setData] = useState<CommandCenterOverview | null>(null);
   const [foresight, setForesight] = useState<ForesightPrediction[]>([]);
+  const [vitality, setVitality] = useState<OuroborosOverview | null>(null);
   const [loading, setLoading] = useState(true);
   const [snapBusy, setSnapBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -47,12 +51,14 @@ export function CommandCenterView() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [res, fRes] = await Promise.all([
+      const [res, fRes, vRes] = await Promise.all([
         api.commandCenterOverview(),
         api.celestiaForesight(activeWorkspace, 3).catch(() => ({ predictions: [] })),
+        api.ouroborosOverview().catch(() => null),
       ]);
       setData(res);
       setForesight(fRes.predictions || []);
+      setVitality(vRes);
     } catch {
       // ignore
     } finally {
@@ -294,6 +300,50 @@ export function CommandCenterView() {
               </button>
             );
           })}
+        </section>
+
+        {/* Self-Sustaining Vitality Strip (Ouroboros v10) */}
+        <section
+          aria-label="Self-Sustaining Vitality Strip"
+          className="px-4 py-3 rounded-2xl glass-card border-emerald-400/25 flex flex-wrap items-center justify-between gap-3 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-4">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-300">
+              <HeartPulse className="w-4 h-4" />
+              Health {Math.round(Number(vitality?.immune?.health_score ?? 100))}/100
+            </span>
+            <span className="font-mono text-[11px] text-[var(--text-secondary)]">
+              Governor: <strong className="capitalize text-[var(--text-primary)]">{String(vitality?.governor?.mode || "balanced").replace("_", " ")}</strong>
+            </span>
+            <span className="font-mono text-[11px] text-[var(--text-muted)]">
+              Cycles: {vitality?.ouroboros?.total_cycles ?? 0} • Sentinel IQ: {Math.round(Number(vitality?.sentinel?.latest?.score ?? 100))}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                void api.immuneHealNow().then(() => {
+                  setToast("Immune auto-heal complete.");
+                  return load();
+                })
+              }
+              className="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-400/30 font-semibold text-[11px]"
+            >
+              Heal
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCelestiaTab("ouroboros");
+                setNav("celestia");
+              }}
+              className="px-2.5 py-1 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] font-semibold text-[11px] inline-flex items-center gap-1"
+            >
+              <InfinityIcon className="w-3 h-3" />
+              Open Ouroboros
+            </button>
+          </div>
         </section>
 
         {/* Celestia Neural Foresight Strip + Cockpit Banner */}

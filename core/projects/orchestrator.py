@@ -273,12 +273,25 @@ class ProjectOrchestrator:
         branch_name = f"kiri/task-{run_id}"
         wt_parent = (self.data_dir / "project_worktrees" / f"project_{project_id}").resolve()
         wt_parent.mkdir(parents=True, exist_ok=True)
+        git_dir = project_dir / ".git"
+        if git_dir.is_dir():
+            (git_dir / "worktrees").mkdir(parents=True, exist_ok=True)
         wt_path = (wt_parent / f"run_{run_id}").resolve()
         if wt_path.exists():
             run_git_sync(project_dir, ["worktree", "remove", "--force", str(wt_path)])
             if wt_path.exists():
                 shutil.rmtree(wt_path, ignore_errors=True)
         proc = run_git_sync(project_dir, ["worktree", "add", "-b", branch_name, str(wt_path), base_sha], timeout_s=45.0)
+        for _attempt in range(5):
+            if proc.returncode == 0:
+                break
+            err_txt = (proc.stderr or proc.stdout).strip().lower()
+            if not any(tok in err_txt for tok in ("could not create leading directories", "file exists", "unable to create", "index.lock", "already exists")):
+                break
+            if wt_path.exists():
+                shutil.rmtree(wt_path, ignore_errors=True)
+            time.sleep(0.10 * (_attempt + 1))
+            proc = run_git_sync(project_dir, ["worktree", "add", "-B", branch_name, str(wt_path), base_sha], timeout_s=45.0)
         if proc.returncode != 0:
             raise RuntimeError(f"git worktree add failed in {project_dir}: {(proc.stderr or proc.stdout).strip()}")
         return wt_path, branch_name, base_sha

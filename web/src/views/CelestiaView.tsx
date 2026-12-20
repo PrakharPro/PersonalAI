@@ -5,6 +5,7 @@ import {
   Dna,
   Eye,
   GitFork,
+  Infinity as InfinityIcon,
   Loader2,
   Play,
   RefreshCw,
@@ -17,6 +18,7 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import { MarkdownRenderer } from "../components/MarkdownRenderer";
+import { OuroborosPanel } from "../components/OuroborosPanel";
 import { useWorkbenchStore } from "../store";
 import type {
   ArenaRunResult,
@@ -268,6 +270,7 @@ export function CelestiaView() {
     { id: "foresight", label: "Neural Foresight", icon: Eye },
     { id: "evolver", label: "Evolution Lab", icon: Dna },
     { id: "arena", label: "Red/Blue Arena", icon: Swords },
+    { id: "ouroboros", label: "Ouroboros", icon: InfinityIcon },
   ];
 
   const openTreeReportInCanvas = () => {
@@ -322,6 +325,9 @@ export function CelestiaView() {
           })}
         </div>
       </div>
+
+      {/* 5. OUROBOROS VITALITY COCKPIT */}
+      {tab === "ouroboros" && <OuroborosPanel />}
 
       {/* 1. TREE OF THOUGHT */}
       {tab === "tot" && (

@@ -250,6 +250,10 @@ class WorkbenchContext:
     simulation_arena: Any = None
     foresight_engine: Any = None
     prompt_evolver: Any = None
+    immune_system: Any = None
+    ouroboros_engine: Any = None
+    compute_governor: Any = None
+    capability_sentinel: Any = None
     ws_url: str = "ws://127.0.0.1:8765"
     web_dist_dir: Path | None = None
     repo_root: Path | None = None
@@ -772,6 +776,116 @@ def _resolve_prompt_evolver(wctx: WorkbenchContext) -> Any:
         return inst
     except Exception:
         logger.debug("PromptEvolverEngine unavailable", exc_info=True)
+        return None
+
+
+def _resolve_immune_system(wctx: WorkbenchContext) -> Any:
+    if wctx.immune_system is not None:
+        return wctx.immune_system
+    if wctx.state is not None and getattr(wctx.state, "immune_system", None) is not None:
+        return getattr(wctx.state, "immune_system")
+    try:
+        from core.immune_system import ImmuneSystem
+
+        sig = inspect.signature(ImmuneSystem.__init__)
+        kwargs: dict[str, Any] = {}
+        if "ledger_path" in sig.parameters:
+            kwargs["ledger_path"] = _v7_data_dir(wctx) / "immune_ledger.json"
+        if "data_dir" in sig.parameters:
+            kwargs["data_dir"] = _v7_data_dir(wctx)
+        if "bus" in sig.parameters:
+            kwargs["bus"] = wctx.bus
+        if "tool_forge" in sig.parameters:
+            kwargs["tool_forge"] = wctx.tool_forge
+        if "brain" in sig.parameters:
+            kwargs["brain"] = wctx.brain
+        inst = ImmuneSystem(**kwargs)
+        wctx.immune_system = inst
+        return inst
+    except Exception:
+        logger.debug("ImmuneSystem unavailable", exc_info=True)
+        return None
+
+
+def _resolve_compute_governor(wctx: WorkbenchContext) -> Any:
+    if wctx.compute_governor is not None:
+        return wctx.compute_governor
+    if wctx.state is not None and getattr(wctx.state, "compute_governor", None) is not None:
+        return getattr(wctx.state, "compute_governor")
+    try:
+        from core.governor import ComputeGovernor
+
+        sig = inspect.signature(ComputeGovernor.__init__)
+        kwargs: dict[str, Any] = {}
+        if "state_path" in sig.parameters:
+            kwargs["state_path"] = _v7_data_dir(wctx) / "governor_state.json"
+        if "bus" in sig.parameters:
+            kwargs["bus"] = wctx.bus
+        inst = ComputeGovernor(**kwargs)
+        wctx.compute_governor = inst
+        return inst
+    except Exception:
+        logger.debug("ComputeGovernor unavailable", exc_info=True)
+        return None
+
+
+def _resolve_capability_sentinel(wctx: WorkbenchContext) -> Any:
+    if wctx.capability_sentinel is not None:
+        return wctx.capability_sentinel
+    if wctx.state is not None and getattr(wctx.state, "capability_sentinel", None) is not None:
+        return getattr(wctx.state, "capability_sentinel")
+    try:
+        from core.sentinel import CapabilitySentinel
+
+        sig = inspect.signature(CapabilitySentinel.__init__)
+        kwargs: dict[str, Any] = {}
+        if "history_path" in sig.parameters:
+            kwargs["history_path"] = _v7_data_dir(wctx) / "sentinel_history.json"
+        if "bus" in sig.parameters:
+            kwargs["bus"] = wctx.bus
+        inst = CapabilitySentinel(**kwargs)
+        wctx.capability_sentinel = inst
+        return inst
+    except Exception:
+        logger.debug("CapabilitySentinel unavailable", exc_info=True)
+        return None
+
+
+def _resolve_ouroboros_engine(wctx: WorkbenchContext) -> Any:
+    if wctx.ouroboros_engine is not None:
+        return wctx.ouroboros_engine
+    if wctx.state is not None and getattr(wctx.state, "ouroboros_engine", None) is not None:
+        return getattr(wctx.state, "ouroboros_engine")
+    try:
+        from core.ouroboros import OuroborosEngine
+
+        sig = inspect.signature(OuroborosEngine.__init__)
+        kwargs: dict[str, Any] = {}
+        if "cycles_path" in sig.parameters:
+            kwargs["cycles_path"] = _v7_data_dir(wctx) / "ouroboros_cycles.json"
+        if "bus" in sig.parameters:
+            kwargs["bus"] = wctx.bus
+        if "recall_engine" in sig.parameters:
+            kwargs["recall_engine"] = _resolve_recall_engine(wctx)
+        if "experience_engine" in sig.parameters:
+            kwargs["experience_engine"] = _resolve_experience_engine(wctx)
+        if "indexer" in sig.parameters:
+            kwargs["indexer"] = _resolve_indexer(wctx)
+        if "prompt_evolver" in sig.parameters:
+            kwargs["prompt_evolver"] = _resolve_prompt_evolver(wctx)
+        if "telemetry_engine" in sig.parameters:
+            kwargs["telemetry_engine"] = _resolve_telemetry_engine(wctx)
+        if "skill_manager" in sig.parameters:
+            kwargs["skill_manager"] = wctx.skill_manager
+        if "immune_system" in sig.parameters:
+            kwargs["immune_system"] = _resolve_immune_system(wctx)
+        if "sentinel" in sig.parameters:
+            kwargs["sentinel"] = _resolve_capability_sentinel(wctx)
+        inst = OuroborosEngine(**kwargs)
+        wctx.ouroboros_engine = inst
+        return inst
+    except Exception:
+        logger.debug("OuroborosEngine unavailable", exc_info=True)
         return None
 
 
@@ -3954,6 +4068,12 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             "arena.finished",
             "foresight.predictions.updated",
             "evolver.domain.evolved",
+            "immune.heartbeat",
+            "immune.healed",
+            "ouroboros.cycle.progress",
+            "ouroboros.cycle.finished",
+            "governor.mode.changed",
+            "sentinel.run.finished",
         )
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
         unsubs: list[Any] = []
@@ -5218,6 +5338,156 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
+    # --- v10 OUROBOROS: Self-Sustaining Metabolism, Immune System, Compute Governor & Capability Sentinel ---
+    async def api_ouroboros_overview(_request: Request) -> JSONResponse:
+        ob = _resolve_ouroboros_engine(wctx)
+        im = _resolve_immune_system(wctx)
+        gov = _resolve_compute_governor(wctx)
+        sen = _resolve_capability_sentinel(wctx)
+        tel = _resolve_telemetry_engine(wctx)
+
+        ob_st = ob.get_status() if (ob and hasattr(ob, "get_status")) else {"enabled": True, "running": False, "total_cycles": 0, "recent_cycles": [], "cumulative": {}}
+        im_st = im.get_status() if (im and hasattr(im, "get_status")) else {"health_score": 100, "status": "healthy", "total_healed": 0, "recent_incidents": [], "error_clusters": []}
+        if gov and hasattr(gov, "get_status"):
+            gsig = inspect.signature(gov.get_status)
+            gov_st = gov.get_status(telemetry_engine=tel) if "telemetry_engine" in gsig.parameters else gov.get_status()
+        else:
+            gov_st = {"mode": "balanced", "daily_budget_usd": 5.0, "daily_spend_usd": 0.0, "cache_hits": 0, "est_usd_saved": 0.0, "survival_active": False}
+        sen_st = sen.get_history(limit=25) if (sen and hasattr(sen, "get_history")) else {"latest": None, "trend": [], "runs": []}
+
+        return JSONResponse(
+            {
+                "ok": True,
+                "ouroboros": _to_jsonable(ob_st),
+                "immune": _to_jsonable(im_st),
+                "governor": _to_jsonable(gov_st),
+                "sentinel": _to_jsonable(sen_st),
+            }
+        )
+
+    async def api_ouroboros_cycle(request: Request) -> JSONResponse:
+        ob = _resolve_ouroboros_engine(wctx)
+        if ob is None:
+            return JSONResponse({"ok": False, "error": "OuroborosEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        trigger = str(body.get("trigger") or "manual").strip()
+        raw_ws = str(body.get("workspace_path") or body.get("workspace") or "").strip() or None
+        ws_root = str(_resolve_workspace_root(wctx, raw_ws))
+        try:
+            res = ob.run_cycle(trigger=trigger, workspace_path=ws_root)
+            if inspect.isawaitable(res):
+                res = await res
+            st = ob.get_status() if hasattr(ob, "get_status") else {}
+            return JSONResponse({"ok": True, "cycle": _to_jsonable(res), "status": _to_jsonable(st)})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def api_ouroboros_config(request: Request) -> JSONResponse:
+        ob = _resolve_ouroboros_engine(wctx)
+        if ob is None:
+            return JSONResponse({"ok": False, "error": "OuroborosEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        kw: dict[str, Any] = {}
+        if "enabled" in body:
+            kw["enabled"] = bool(body["enabled"])
+        if "cadence_s" in body and body["cadence_s"] is not None:
+            kw["cadence_s"] = max(60.0, float(body["cadence_s"]))
+        res = ob.configure(**kw) if hasattr(ob, "configure") else {}
+        return JSONResponse({"ok": True, "status": _to_jsonable(res)})
+
+    async def api_immune_status(_request: Request) -> JSONResponse:
+        im = _resolve_immune_system(wctx)
+        if im is None:
+            return JSONResponse({"ok": True, "available": False, "status": {"health_score": 100, "status": "healthy"}})
+        st = await asyncio.to_thread(im.get_status) if hasattr(im, "get_status") else {}
+        return JSONResponse({"ok": True, "available": True, "status": _to_jsonable(st)})
+
+    async def api_immune_heal(_request: Request) -> JSONResponse:
+        im = _resolve_immune_system(wctx)
+        if im is None:
+            return JSONResponse({"ok": False, "error": "ImmuneSystem unavailable"}, status_code=503)
+        try:
+            sig = inspect.signature(im.auto_heal)
+            kw: dict[str, Any] = {}
+            if "data_dir" in sig.parameters:
+                kw["data_dir"] = _v7_data_dir(wctx)
+            if "tool_forge" in sig.parameters:
+                kw["tool_forge"] = _resolve_tool_forge(wctx)
+            if "brain" in sig.parameters:
+                kw["brain"] = wctx.brain
+            res = im.auto_heal(**kw)
+            if inspect.isawaitable(res):
+                res = await res
+            st = im.get_status() if hasattr(im, "get_status") else {}
+            return JSONResponse({"ok": True, "result": _to_jsonable(res), "status": _to_jsonable(st)})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def api_governor_status(_request: Request) -> JSONResponse:
+        gov = _resolve_compute_governor(wctx)
+        if gov is None:
+            return JSONResponse({"ok": True, "available": False, "status": {"mode": "balanced", "daily_budget_usd": 5.0}})
+        tel = _resolve_telemetry_engine(wctx)
+        sig = inspect.signature(gov.get_status)
+        st = gov.get_status(telemetry_engine=tel) if "telemetry_engine" in sig.parameters else gov.get_status()
+        return JSONResponse({"ok": True, "available": True, "status": _to_jsonable(st)})
+
+    async def api_governor_config(request: Request) -> JSONResponse:
+        gov = _resolve_compute_governor(wctx)
+        if gov is None:
+            return JSONResponse({"ok": False, "error": "ComputeGovernor unavailable"}, status_code=503)
+        body = await _json_body(request)
+        kw: dict[str, Any] = {}
+        if "mode" in body and body["mode"]:
+            kw["mode"] = str(body["mode"]).strip().lower()
+        if "daily_budget_usd" in body and body["daily_budget_usd"] is not None:
+            kw["daily_budget_usd"] = max(0.0, float(body["daily_budget_usd"]))
+        try:
+            res = gov.configure(**kw)
+            return JSONResponse({"ok": True, "status": _to_jsonable(res)})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def api_sentinel_run(_request: Request) -> JSONResponse:
+        sen = _resolve_capability_sentinel(wctx)
+        if sen is None:
+            return JSONResponse({"ok": False, "error": "CapabilitySentinel unavailable"}, status_code=503)
+        try:
+            sig = inspect.signature(sen.run_suite)
+            kw: dict[str, Any] = {}
+            if "memory_store" in sig.parameters:
+                kw["memory_store"] = wctx.memory
+            if "indexer" in sig.parameters:
+                kw["indexer"] = _resolve_indexer(wctx)
+            if "experience_engine" in sig.parameters:
+                kw["experience_engine"] = _resolve_experience_engine(wctx)
+            if "foresight_engine" in sig.parameters:
+                kw["foresight_engine"] = _resolve_foresight_engine(wctx)
+            if "prompt_evolver" in sig.parameters:
+                kw["prompt_evolver"] = _resolve_prompt_evolver(wctx)
+            if "tool_registry" in sig.parameters:
+                kw["tool_registry"] = wctx.tools
+            if "immune_system" in sig.parameters:
+                kw["immune_system"] = _resolve_immune_system(wctx)
+            if "bus" in sig.parameters:
+                kw["bus"] = wctx.bus
+            res = sen.run_suite(**kw)
+            if inspect.isawaitable(res):
+                res = await res
+            hist = sen.get_history(limit=25) if hasattr(sen, "get_history") else {}
+            return JSONResponse({"ok": True, "run": _to_jsonable(res), "history": _to_jsonable(hist)})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def api_sentinel_history(request: Request) -> JSONResponse:
+        sen = _resolve_capability_sentinel(wctx)
+        if sen is None:
+            return JSONResponse({"ok": True, "available": False, "latest": None, "trend": [], "runs": []})
+        limit = max(1, min(50, int(request.query_params.get("limit") or 25)))
+        hist = sen.get_history(limit=limit)
+        hist_d = _to_jsonable(hist) if isinstance(hist, Mapping) else {}
+        return JSONResponse({"ok": True, "available": True, **hist_d})
+
     async def mobile_pwa(_request: Request) -> HTMLResponse:
         return HTMLResponse(_MOBILE_REMOTE_PWA_HTML)
 
@@ -5320,6 +5590,15 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/celestia/evolver/status", api_celestia_evolver_status, methods=["GET"]),
         Route("/api/celestia/evolver/evolve", api_celestia_evolver_evolve, methods=["POST"]),
         Route("/api/celestia/evolver/rollback", api_celestia_evolver_rollback, methods=["POST"]),
+        Route("/api/ouroboros/overview", api_ouroboros_overview, methods=["GET"]),
+        Route("/api/ouroboros/cycle", api_ouroboros_cycle, methods=["POST"]),
+        Route("/api/ouroboros/config", api_ouroboros_config, methods=["PATCH"]),
+        Route("/api/immune/status", api_immune_status, methods=["GET"]),
+        Route("/api/immune/heal", api_immune_heal, methods=["POST"]),
+        Route("/api/governor/status", api_governor_status, methods=["GET"]),
+        Route("/api/governor/config", api_governor_config, methods=["PATCH"]),
+        Route("/api/sentinel/run", api_sentinel_run, methods=["POST"]),
+        Route("/api/sentinel/history", api_sentinel_history, methods=["GET"]),
         Route("/mobile", mobile_pwa, methods=["GET"]),
         Route("/api/chat/approval", api_chat_approval, methods=["POST"]),
         Route("/api/trust", api_trust, methods=["GET", "POST"]),

@@ -323,10 +323,13 @@ async def run_backend(
     from core.computer_use import ComputerUseAgent, register_computer_use_tools
     from core.council import CouncilEngine, register_council_tools
     from core.foresight import ForesightEngine, register_foresight_tools
+    from core.governor import ComputeGovernor, register_governor_tools
+    from core.immune_system import ImmuneSystem, register_immune_tools
     from core.indexer import KnowledgeIndexer
     from core.learning import ExperienceEngine, register_learning_tools
     from core.miniapps import AppStudioEngine, register_miniapp_tools
     from core.missions import MissionEngine, register_mission_tools
+    from core.ouroboros import OuroborosEngine, register_ouroboros_tools
     from core.planner import GoalPlannerEngine, register_planner_tools
     from core.prompt_evolver import PromptEvolverEngine, register_evolver_tools
     from core.recall import TemporalRecallEngine, register_recall_tools
@@ -334,6 +337,7 @@ async def run_backend(
     from core.research import DeepResearchEngine, register_research_tools
     from core.router_intel import RoutingTelemetryEngine, register_telemetry_tools
     from core.scheduler import TaskScheduler, register_scheduler_tools
+    from core.sentinel import CapabilitySentinel, register_sentinel_tools
     from core.skills import SkillManager, register_skill_tools
     from core.snapshots import CheckpointManager, register_snapshot_tools
     from core.subagents import SubagentManager, register_subagent_tools
@@ -523,6 +527,54 @@ async def run_backend(
     prompt_evolver.initialize()
     setattr(state, "prompt_evolver", prompt_evolver)
     register_evolver_tools(tool_registry, prompt_evolver)
+
+    # Kiri v10 OUROBOROS engines (Immune System, Compute Governor, Capability Sentinel, Closed-Loop Metabolism Daemon)
+    immune_system = ImmuneSystem(
+        ledger_path=PROJECT_ROOT / "data" / "immune_ledger.json",
+        data_dir=PROJECT_ROOT / "data",
+        tool_forge=tool_forge,
+        brain=brain,
+        experience_engine=experience_engine,
+        mission_engine=mission_engine,
+        bus=bus,
+    )
+    immune_system.attach_bus(bus)
+    setattr(state, "immune_system", immune_system)
+    register_immune_tools(tool_registry, immune_system)
+
+    compute_governor = ComputeGovernor(
+        state_path=PROJECT_ROOT / "data" / "governor_state.json",
+        bus=bus,
+    )
+    setattr(state, "compute_governor", compute_governor)
+    register_governor_tools(tool_registry, compute_governor)
+
+    capability_sentinel = CapabilitySentinel(
+        history_path=PROJECT_ROOT / "data" / "sentinel_history.json",
+        bus=bus,
+    )
+    setattr(state, "capability_sentinel", capability_sentinel)
+    register_sentinel_tools(tool_registry, capability_sentinel)
+
+    ouroboros_engine = OuroborosEngine(
+        cycles_path=PROJECT_ROOT / "data" / "ouroboros_cycles.json",
+        bus=bus,
+        state=state,
+        brain=brain,
+        recall_engine=recall_engine,
+        experience_engine=experience_engine,
+        indexer=knowledge_indexer,
+        prompt_evolver=prompt_evolver,
+        telemetry_engine=telemetry_engine,
+        skill_manager=skill_manager,
+        immune_system=immune_system,
+        sentinel=capability_sentinel,
+        memory_store=memory_store,
+        tool_registry=tool_registry,
+        foresight_engine=foresight_engine,
+    )
+    setattr(state, "ouroboros_engine", ouroboros_engine)
+    register_ouroboros_tools(tool_registry, ouroboros_engine)
 
     rsi_config = RSIConfig.from_mapping(rsi_cfg_raw, worker_cfg=worker_cfg)
     rsi_orchestrator: RSIOrchestrator | None = None
@@ -748,6 +800,8 @@ async def run_backend(
         if automation_engine is not None:
             await automation_engine.start()
         await mission_engine.start()
+        await immune_system.start()
+        await ouroboros_engine.start()
         if autonomous_rsi_daemon is not None:
             await autonomous_rsi_daemon.start()
         start_gui_kill_hotkey(bus=bus)
@@ -815,6 +869,10 @@ async def run_backend(
                     simulation_arena=simulation_arena,
                     foresight_engine=foresight_engine,
                     prompt_evolver=prompt_evolver,
+                    immune_system=immune_system,
+                    ouroboros_engine=ouroboros_engine,
+                    compute_governor=compute_governor,
+                    capability_sentinel=capability_sentinel,
                     ws_url=f"ws://{ws_host_eff}:{bound_ws_port}",
                 )
                 workbench_server = WorkbenchServer(
@@ -952,6 +1010,8 @@ async def run_backend(
             logger.warning("Failed closing KnowledgeIndexer on shutdown", exc_info=True)
         if automation_engine is not None:
             await automation_engine.stop()
+        await ouroboros_engine.stop()
+        await immune_system.stop()
         await mission_engine.stop()
         await remote_bridge.stop()
         try:

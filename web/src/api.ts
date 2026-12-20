@@ -23,6 +23,7 @@ import type {
   MissionFinding,
   MissionInfo,
   OpenLoopItem,
+  OuroborosOverview,
   ProjectRunInfo,
   RecallSnapshot,
   RecallSummary,
@@ -582,6 +583,40 @@ export const api = {
     req<{ ok: boolean; rollback?: Record<string, unknown>; status?: EvolverStatus }>(
       "/api/celestia/evolver/rollback",
       { method: "POST", body: JSON.stringify({ domain, ...(target_genome_id ? { target_genome_id } : {}) }) }
+    ),
+
+  // v10 OUROBOROS: Self-Sustaining Metabolism, Immune System, Compute Governor & Capability Sentinel
+  ouroborosOverview: () => req<OuroborosOverview>("/api/ouroboros/overview"),
+  ouroborosRunCycle: (payload: { trigger?: string; workspace_path?: string } = {}) =>
+    req<{ ok: boolean; cycle?: Record<string, unknown>; status?: Record<string, unknown> }>(
+      "/api/ouroboros/cycle",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  ouroborosConfig: (payload: { enabled?: boolean; cadence_s?: number }) =>
+    req<{ ok: boolean; status?: Record<string, unknown> }>("/api/ouroboros/config", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  immuneStatus: () => req<{ ok: boolean; status?: Record<string, unknown> }>("/api/immune/status"),
+  immuneHealNow: () =>
+    req<{ ok: boolean; result?: Record<string, unknown>; status?: Record<string, unknown> }>("/api/immune/heal", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  governorStatus: () => req<{ ok: boolean; status?: Record<string, unknown> }>("/api/governor/status"),
+  governorConfig: (payload: { mode?: string; daily_budget_usd?: number }) =>
+    req<{ ok: boolean; status?: Record<string, unknown> }>("/api/governor/config", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  sentinelRun: () =>
+    req<{ ok: boolean; run?: Record<string, unknown>; history?: Record<string, unknown> }>("/api/sentinel/run", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  sentinelHistory: (limit = 25) =>
+    req<{ ok: boolean; latest?: Record<string, unknown> | null; trend?: Array<Record<string, unknown>>; runs?: Array<Record<string, unknown>> }>(
+      `/api/sentinel/history?limit=${limit}`
     ),
 
   sendApproval: (approval_id: string, decision: "approve" | "deny", thread_id?: string) =>
