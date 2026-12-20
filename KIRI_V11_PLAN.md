@@ -260,6 +260,52 @@ When the user (or Kiri) triggers `issue_sovereign_decree(goal)`:
 
 ---
 
+## 4B. Inter-Shade Meetings, Invitations (Accept/Reject) & Sovereign Audiences (`core/shade_conclave.py`)
+
+Shades do not only speak when individually ordered — they can **initiate 1-on-1 talks or multi-Shade conclaves among themselves**, accept or reject each other's invitations based on live personality/rivalry state, meet **with or without Heavenly Principles supervision**, and be summoned into direct **Heavenly Principles Sovereign Audiences** for dialogue, commendation/rewards, or live disciplinary hearings.
+
+### 4B.1 Three Chamber Modes
+1. **Private / Unsupervised Shade Conclave (`caller="reason"|"space"|"time"|"life"|"death"`, `supervised=False`)**
+   - Any non-exiled Shade can invite 1 to 4 other Shades to discuss a problem, review a creation, challenge a decision, or coordinate a plan.
+   - **Gloves-Off Candid Register:** Without the Heavenly Principles presiding, Shades speak freely — blunt technical clashes, sharp rivalry banter, side-alliances (`Istaroth + Logos` comparing receipts; `Naberius + Asmoday` sketching a new forge/build plan), or candid grumbling about a recent censure or stripped authority (**never** disobeying the User, strictly character-driven friction).
+   - **Sovereign Intervention ("Step In"):** Even on an unsupervised meeting, the User / Heavenly Principles can inspect the transcript or click **"Step In"** mid-conclave to silence the room, commend an insight, or punish a Shade on the spot.
+2. **Supervised Shade Conclave (`caller=<shade_id>`, `supervised=True`)**
+   - The Heavenly Principles presides silently over the chamber.
+   - Attendance by invited non-exiled Shades is **mandatory** (cannot refuse under the Throne's gaze, though rivals enter with clipped, coolly formal remarks).
+   - Shades keep discourse disciplined and structured; the Heavenly Principles can interject at any round to **Reward**, **Censure**, **Strip/Transfer Authority**, or **Approve an Accord**.
+3. **Heavenly Principles Sovereign Audience (`caller="heavenly_principles"`, `supervised=True`)**
+   - The Heavenly Principles summons **one Shade** (private 1-on-1 Audience) or **multiple/all 5 Shades** (Full Throne Convocation).
+   - **Compulsory Attendance:** No Shade can reject a Sovereign Audience — even an **Exiled Shade** can be brought before the Throne to petition, answer for failures, or undergo a live **Redemption Trial**.
+   - **Audience Purposes:**
+     - `commend` (**Reward Audience**): Praise wins, award `+merit`/`+pride`/`+loyalty`, optionally **grant/restore an authority**, and receive the Shade's in-character reaction.
+     - `discipline` (**Disciplinary Hearing**): Confront one or more Shades over errors, sloppiness, or rivalry sabotage; hear their in-character defense shaped by current `pride`/`resentment`; apply live **Censure**, **Strip (+ optional Transfer)**, or **Exile** inside the transcript.
+     - `mediate` (**Rivalry Tribunal**): Summon two clashing Shades (e.g., Naberius & Ronova) to argue their case before the Throne and issue a binding ruling.
+     - `counsel` (**Strategic Briefing**): Informal direct Q&A or planning session with chosen Shades.
+
+### 4B.2 Personality-Driven Invitation & RSVP Logic (`evaluate_meeting_invite()`)
+When Shade A invites Shade B to an **unsupervised** meeting (`supervised=False`):
+- Computes an acceptance score from live state:
+  - Base score from `bonds[B][A]` (`-100..+100`)
+  - Modifiers: `-35` if `A` currently holds one of `B`'s stripped authorities; `-20` if `B.resentment >= 60`; `+25` if the topic directly touches one of `B`'s active authorities or urgent errors; `+15` for urgent safety/rollback keywords (`"broken"`, `"crash"`, `"regression"`, `"rollback"`).
+  - **Exiled invitee:** Automatically blocked from unsupervised meetings (`rsvp="blocked_exile"` — *"Exiled Shades may only speak when summoned by the Heavenly Principles."*).
+- Outcome per invitee:
+  - **`accepted`** -> Shade enters the chamber with a brief in-character opening line.
+  - **`rejected`** -> Shade declines with a crisp in-character refusal line (e.g., Asmoday to Logos: *"Skip the philosophy circle, Logos. Ping me when there's a failing diff."*; Naberius to Ronova after losing `tool_forge`: *"Take notes from the reaper wearing my forge? Pass."*) and `bonds[A][B]` drops `-5` while recording a `rivalry` snub memory!
+- When `supervised=True` or `caller="heavenly_principles"`: RSVP is `mandatory` (cannot decline; rival still displays its `mood_state` when speaking).
+
+### 4B.3 Post-Meeting Consequences & Token-Cheap Execution
+- **Persistent State Ripple:**
+  - Constructive conclaves raise mutual `bonds[a][b]` (`+5` to `+12`) and record a compact `triumph` or `rivalry` memory in every attendee's Pride & Grievance Ledger.
+  - Heated clashes lower `bonds[a][b]` (`-6` to `-14`) and can generate a structured **Conclave Accord** (`proposed_actions: list[str]`) surfaced to the Sovereign for 1-click approval.
+  - Commendations/Disciplines issued during a Sovereign Audience immediately update `merit`, `pride`, `resentment`, `loyalty`, `authorities`, `status`, and the **Tribunal Edict Log**.
+- **Strict Token Budget (Ultra-Cheap by Default):**
+  - Dialogue rounds default to the **`nano` / `fast` tier** with **`tools=[]` (0 tool schemas)**!
+  - Each speaking turn is capped at **1–3 crisp sentences (≤ 80 output tokens)** and `max_rounds` defaults to `3` (configurable `1..6`).
+  - Result: an entire dramatic 3-round Shade meeting costs **< 1,200 total tokens on `nano`** (~$0.0001), keeping personality rich while staying fiercely token-efficient!
+- **Persisted History (`data/shade_conclaves.json`):** Stores the latest 50 conclaves & Sovereign Audiences (`id`, `ts`, `mode`, `caller_id`, `invitee_ids`, `supervised`, `topic`, `purpose`, `rsvps`, `transcript`, `interventions`, `bond_deltas`, `accord`, `status`).
+
+---
+
 ## 5. Token Efficiency Optimizer Specification (`core/token_optimizer.py` + `core/providers.py`)
 
 ### 5.1 Provider `nano_model` Tier (`core/providers.py`)
@@ -316,7 +362,7 @@ Add `nano_model: str` to `ProviderSpec` and expose `resolve_provider_tier_model(
 ## 6. Track A — Backend Core, Self-Awareness & Tests
 
 **Disjoint Owned Files:**
-- **CREATE:** `core/token_optimizer.py`, `core/shades.py`, `tests/test_v11_shades_and_tokens.py`
+- **CREATE:** `core/token_optimizer.py`, `core/shades.py`, `core/shade_conclave.py`, `tests/test_v11_shades_and_tokens.py`
 - **MODIFY:** `core/providers.py`, `core/brain.py`, `core/self_model.py`, `core/tools/builtins.py`, `skills/celestia-self-awareness/SKILL.md`, `main.py`
 
 ### Implementation Checklist (Track A)
@@ -325,13 +371,19 @@ Add `nano_model: str` to `ProviderSpec` and expose `resolve_provider_tier_model(
 3. **`core/shades.py`**: Implement `HeavenlyPrinciples` with:
    - Full 5-Shade definitions (`reason`, `space`, `time`, `life`, `death`) including Layer 1–6 personality fields (`motto`, `voice_prompt`, `cadence`, `cognitive_bias`, `psyche`, `bonds`, `memories`, `authorities`, `stripped_authorities`, `transferred_authorities`).
    - `compile_shade_persona_block(shade_id, *, active_rival=None) -> str` (strictly ≤ 120 tokens).
-   - Sovereign Tribunal actions: `censure_shade`, `strip_authority` (with optional `transfer_to` + rival friction!), `grant_authority`, `exile_shade`, `pardon_shade`, `run_redemption_trial`, `record_shade_outcome` (Auto-Tribunal at `error_streak >= 3`), `set_auto_tribunal`.
+   - Sovereign Tribunal actions: `censure_shade`, `strip_authority` (with optional `transfer_to` + rival friction!), `grant_authority`, `exile_shade`, `pardon_shade`, `run_redemption_trial`, `commend_shade` (`+merit`/`+pride`/`+loyalty` + triumph memory), `record_shade_outcome` (Auto-Tribunal at `error_streak >= 3`), `set_auto_tribunal`.
    - Live tool gating: `get_allowed_tools_for_shade(shade_id, registry)` + `invoke_shade(...)` + `issue_sovereign_decree(...)`.
-   - `register_shades_tools(registry, hp)` exposing `shade_invoke`, `sovereign_decree`, `heavenly_tribunal`.
-4. **`core/brain.py`**:
+4. **`core/shade_conclave.py`** (`ShadeConclaveManager` — persisted in `data/shade_conclaves.json`):
+   - `evaluate_meeting_invite(caller_id, invitee_id, topic, *, supervised=False)` -> returns `{decision: "accepted"|"rejected"|"mandatory"|"blocked_exile", reply: str, score: int}`.
+   - `call_meeting(caller_id, invitee_ids, topic, *, supervised=False, max_rounds=3, runner=None)` -> runs RSVP phase, multi-round `nano`/`fast` 0-tool dialogue, updates `bonds` & memories, emits `celestia.meeting.*` events, and stores transcript + accord.
+   - `convene_sovereign_audience(target_shade_ids, *, purpose="counsel"|"commend"|"discipline"|"mediate", agenda="", reward_or_discipline=None, runner=None)` -> compulsory Heavenly Principles audience supporting live rewards (`commend`/`grant`/`pardon`) or discipline (`censure`/`strip`/`transfer`/`exile`/`redemption_trial`) right inside the meeting!
+   - `intervene_in_meeting(meeting_id, *, action, target_shade_id=None, authority=None, transfer_to=None, statement="", reason="")` -> lets the Heavenly Principles step into any supervised/unsupervised meeting to reward, discipline, or approve its accord.
+   - `list_meetings(limit=20)` & `get_meeting(meeting_id)`.
+   - Export `register_shades_tools(registry, hp, conclave)` exposing `shade_invoke`, `sovereign_decree`, `heavenly_tribunal`, `shade_meeting`, and `sovereign_audience`.
+5. **`core/brain.py`**:
    - Wire `TokenOptimizer` safely (active ONLY when `model_override` is unset AND `state.token_optimizer` is attached & enabled).
-   - Keep `STATIC_SYSTEM_PROMPT` byte-invariant while adding The Heavenly Principles, the 5 Shades (`Logos`, `Asmoday`, `Istaroth`, `Naberius`, `Ronova`), and Token Efficiency awareness.
-   - Add `shade_invoke`, `sovereign_decree`, `heavenly_tribunal` to `_EXPLICIT_TOOL_NAME_RE`.
+   - Keep `STATIC_SYSTEM_PROMPT` byte-invariant while adding The Heavenly Principles, the 5 Shades (`Logos`, `Asmoday`, `Istaroth`, `Naberius`, `Ronova`), Conclaves/Audiences, and Token Efficiency awareness.
+   - Add `shade_invoke`, `sovereign_decree`, `heavenly_tribunal`, `shade_meeting`, `sovereign_audience` to `_EXPLICIT_TOOL_NAME_RE`.
 5. **`core/self_model.py`, `core/tools/builtins.py`, `skills/celestia-self-awareness/SKILL.md`, `main.py`**:
    - Keep `build_static_capability_manifest()` `< 700` chars; register `heavenly_principles_and_shades` & `token_optimizer` in `build_capabilities_catalog()`.
    - Expose live Shade standing, stripped authorities, top grievance memories, and Token Saver totals inside `self_inspect` (`vitality` / `celestia`).
@@ -344,6 +396,7 @@ Add `nano_model: str` to `ProviderSpec` and expose `resolve_provider_tier_model(
    - Test `exile_shade` blocks invocation until `pardon_shade` or passing `run_redemption_trial`.
    - Test Auto-Tribunal automatically punishes after 3 errors.
    - Test 5-Shade `issue_sovereign_decree` order + exiled Shade takeover by Heavenly Principles.
+   - Test **Shade Conclaves & Sovereign Audiences**: unsupervised invite accepted by ally vs. rejected by resentful rival (recording refusal line + snub memory); supervised invite forcing rival attendance; exiled Shade blocked from private meetings yet summonable by Heavenly Principles; `convene_sovereign_audience` applying live `commend` (reward) and `discipline` (censure/strip) inside the meeting transcript; `intervene_in_meeting` crashing an unsupervised conclave cleanly; and `nano`/0-tool token budget enforcement.
    - Test `TokenOptimizer` routing (`trivial`->`nano`+0 tools, `easy`->`fast`, `standard`->`agent`, `hard`->`deep`), Shade-scoped pruning, and traceback-preserving middle-fold compression.
 
 ---
@@ -355,13 +408,17 @@ Add `nano_model: str` to `ProviderSpec` and expose `resolve_provider_tier_model(
 - **CREATE:** `web/src/components/ShadesThronePanel.tsx`, `tests/test_v11_shades_workbench.py`
 
 ### 7.1 Backend Gateway (`core/web_server.py`)
-- Attach `heavenly_principles` and `token_optimizer` on `WorkbenchContext` with lazy fallbacks.
-- Forward `celestia.shade.*`, `celestia.edict.*`, and `token_optimizer.*` over `/ws/events`.
+- Attach `heavenly_principles`, `shade_conclave`, and `token_optimizer` on `WorkbenchContext` with lazy fallbacks.
+- Forward `celestia.shade.*`, `celestia.edict.*`, `celestia.meeting.*`, and `token_optimizer.*` over `/ws/events`.
 - REST Endpoints:
   - `GET /api/shades/status`
   - `POST /api/shades/{shade_id}/invoke` (`{task}`)
   - `POST /api/shades/decree` (`{goal}`)
-  - `POST /api/shades/tribunal` (`{action: "censure"|"strip"|"grant"|"transfer"|"exile"|"pardon"|"redemption_trial"|"toggle_auto", shade_id?, authority?, transfer_to?, reason?, enabled?}`)
+  - `POST /api/shades/tribunal` (`{action: "commend"|"censure"|"strip"|"grant"|"transfer"|"exile"|"pardon"|"redemption_trial"|"toggle_auto", shade_id?, authority?, transfer_to?, reason?, enabled?}`)
+  - `GET /api/shades/meetings` (recent Shade conclaves & Sovereign Audiences)
+  - `POST /api/shades/meetings/call` (`{caller_id, invitee_ids, topic, supervised, max_rounds?}`)
+  - `POST /api/shades/meetings/audience` (`{target_shade_ids, purpose, agenda, reward_or_discipline?}`)
+  - `POST /api/shades/meetings/{meeting_id}/intervene` (`{action, target_shade_id?, authority?, transfer_to?, statement?, reason?}`)
   - `GET /api/telemetry/token-savings` & `PATCH /api/telemetry/token-savings`
 
 ### 7.2 Obsidian-Gold Throne of Celestia UI (`web/src/components/ShadesThronePanel.tsx`)
@@ -374,18 +431,22 @@ Wired as the **1st default tab `Throne & Shades`** inside `CelestiaView.tsx`:
    - **Psyche Micro-Gauges:** Merit bar (`0–100`) + compact Pride / Resentment / Loyalty indicators + top rival affinity badge!
    - **1-Click Interactive Authority Chips:** Active chips glow in Shade accent color (click to **Strip** — with optional quick **Transfer to Rival** selector!); stripped chips show crossed-out/muted with current holder tag (click to **Restore/Grant**).
    - **Expandable Pride & Grievance Ledger:** Shows latest memory quote inline + button to inspect full memory log & rival bonds.
-   - **Per-Shade Tribunal Bar:** `Order` (inline quick task box returning in-character reply!), `Censure`, `Exile` / `Pardon`, and `Redemption Trial` (when stripped/exiled).
-3. **Live Sovereign Decree Transcript:** Shows each Shade's color-coded response in sequence (`Istaroth -> Logos -> Naberius -> Asmoday -> Ronova`) + Heavenly Principles takeover/verdict.
-4. **Tribunal Edict Log:** Chronological audit trail of every censure, strip, transfer, exile, trial, and pardon.
+   - **Per-Shade Tribunal Bar:** `Order` (inline quick task box returning in-character reply!), `Audience` (1-on-1 Heavenly Principles meeting to Reward/Commend or Discipline!), `Censure`, `Exile` / `Pardon`, and `Redemption Trial` (when stripped/exiled).
+3. **Conclave & Audience Chamber Panel:**
+   - **Meeting Launcher:** Select Caller (`The Heavenly Principles` OR any of the 5 Shades), check Invitees, toggle **Supervised vs. Unsupervised (Private)** (or select Audience Purpose: `Commend/Reward`, `Discipline`, `Mediate`, `Counsel`), enter Topic/Agenda, and launch!
+   - **Live RSVP Strip:** Instant `ACCEPTED`, `REJECTED` (hover/inline refusal quote!), or `MANDATORY` chips for every invitee.
+   - **Color-Coded Conclave Transcript:** Live dialogue feed with a subtle *"UNSUPERVISED — PRIVATE CHANNEL"* pill on private meetings + a dramatic **"Step In as Heavenly Principles"** action bar to reward, commend, censure, strip authority, or approve the meeting's Accord right inside the transcript!
+4. **Live Sovereign Decree Transcript:** Shows each Shade's color-coded response in sequence (`Istaroth -> Logos -> Naberius -> Asmoday -> Ronova`) + Heavenly Principles takeover/verdict.
+5. **Tribunal Edict Log:** Chronological audit trail of every commendation, censure, strip, transfer, exile, trial, pardon, and meeting intervention.
 
 ### 7.3 Telemetry, Command Center & Command Palette Upgrades
 - **`TelemetryDashboard.tsx`**: **Token Efficiency & Cheap-Model Routing Card** showing Tokens Saved breakdown (routing / schema pruning / output compression), Est. USD Saved, tier breakdown (`nano`/`fast`/`agent`/`deep`), and 3 live toggle switches (`Prefer Cheapest Model for Easy Tasks`, `Dynamic Schema Pruning`, `Tool Output Compression`).
 - **`CommandCenterView.tsx`**: Compact **Five Shades Throne Summary** strip showing all 5 Shades' live standing + active authorities count + quick jump to Throne.
-- **`CommandPalette.tsx`**: Actions `Open Throne of Celestia & Five Shades`, `Issue 5-Shade Sovereign Decree`, `Toggle Cheapest-Model Token Saver`.
+- **`CommandPalette.tsx`**: Actions `Open Throne of Celestia & Five Shades`, `Call Inter-Shade Conclave`, `Convene Heavenly Principles Audience`, `Issue 5-Shade Sovereign Decree`, `Toggle Cheapest-Model Token Saver`.
 
 ### 7.4 E2E & API Verification (`tests/test_v11_shades_workbench.py`)
-- Test all v11 REST endpoints including `strip` + `transfer` rival memory propagation, `exile` -> `redemption_trial` / `pardon`, and `PATCH /api/telemetry/token-savings`.
-- Headless Edge Playwright E2E verifying all 5 Shades render, clicking an Authority chip strips it live, Tribunal Edict Log updates, and Token Saver toggles cleanly — **0 console errors, 0 page errors, 0 HTTP 5xx**.
+- Test all v11 REST endpoints including `strip` + `transfer` rival memory propagation, `exile` -> `redemption_trial` / `pardon`, Shade-to-Shade `/api/shades/meetings/call` (both supervised & unsupervised accept/reject), `/api/shades/meetings/audience` (reward & discipline), `/intervene`, and `PATCH /api/telemetry/token-savings`.
+- Headless Edge Playwright E2E verifying all 5 Shades render, clicking an Authority chip strips it live, launching a Conclave shows RSVP badges + transcript + Step-In controls, Tribunal Edict Log updates, and Token Saver toggles cleanly — **0 console errors, 0 page errors, 0 HTTP 5xx**.
 
 ---
 
