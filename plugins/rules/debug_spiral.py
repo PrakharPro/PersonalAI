@@ -3,7 +3,6 @@ from __future__ import annotations
 import fnmatch
 import time
 from collections.abc import Callable, Iterable
-from typing import Any
 
 from core.bus import Event, Priority
 from core.gate import ReactionIntent
@@ -78,17 +77,18 @@ def count_dev_browser_alternations(
     "debug_spiral",
     subscribes=("sense.window.changed", "sense.fullscreen.entered"),
     priority=Priority.NORMAL,
-    description="Detects rapid IDE/terminal <-> browser/docs thrashing and offers screen help",
+    description="High-threshold proactive copilot detector offering 1-click diff/test/tab assistance",
 )
 class DebugSpiralRule:
-    """Watches window ring buffer for >= 8 dev/browser flips within 120s."""
+    """High-signal IDE <-> browser thrashing detector (non-intrusive by default)."""
 
     def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
         self._ctx: PluginContext | None = None
         self._window_s: float = 120.0
-        self._min_alternations: int = 8
-        self._cooldown_s: float = 1800.0
+        self._min_alternations: int = 14
+        self._cooldown_s: float = 3600.0
+        self._proactive_bubbles: bool = False
         self._dev_processes: tuple[str, ...] = DEFAULT_DEV_PROCESSES
         self._browser_processes: tuple[str, ...] = DEFAULT_BROWSER_PROCESSES
 
@@ -96,8 +96,9 @@ class DebugSpiralRule:
         self._ctx = ctx
         cfg = ctx.config
         self._window_s = max(5.0, float(cfg.get("window_s", 120.0)))
-        self._min_alternations = max(2, int(cfg.get("min_alternations", 8)))
-        self._cooldown_s = max(0.0, float(cfg.get("cooldown_s", 1800.0)))
+        self._min_alternations = max(4, int(cfg.get("min_alternations", 14)))
+        self._cooldown_s = max(0.0, float(cfg.get("cooldown_s", 3600.0)))
+        self._proactive_bubbles = bool(cfg.get("proactive_bubbles", False))
         raw_dev = cfg.get("dev_processes", DEFAULT_DEV_PROCESSES)
         self._dev_processes = tuple(str(p).strip().lower() for p in raw_dev if str(p).strip())
         raw_br = cfg.get("browser_processes", DEFAULT_BROWSER_PROCESSES)
@@ -116,7 +117,7 @@ class DebugSpiralRule:
         if self._ctx is None or event.topic != "sense.window.changed":
             return
         state = self._state()
-        if state is None or state.fullscreen_active:
+        if state is None or state.fullscreen_active or getattr(state, "dnd_mode", False):
             return
         if state.has_fact("debug_spiral.cooldown"):
             return
@@ -135,43 +136,42 @@ class DebugSpiralRule:
         if self._cooldown_s > 0.0:
             state.set_fact("debug_spiral.cooldown", True, ttl_s=self._cooldown_s)
 
+        actions = (
+            {"id": "inspect_diff", "label": "Inspect Diff", "prompt": "Check my git status and diff and help diagnose what's stuck."},
+            {"id": "run_tests", "label": "Run Tests", "prompt": "Run the project test suite and summarize any failures."},
+            {"id": "read_tab", "label": "Read Active Tab", "prompt": "Read my active browser tab and correlate it with my workspace."},
+        )
+        state.set_fact("copilot.suggested_actions", list(actions), ttl_s=600.0)
+
         self._ctx.bus.emit_nowait(
             Event(
                 topic="sense.work.debug_spiral",
-                payload={"alternations": alternations, "window_s": self._window_s},
-                source="debug_spiral",
-                priority=Priority.HIGH,
-            )
-        )
-
-        pose = "grounded" if (state.snark_locked or state.frustration_active) else "copilot"
-        self._ctx.bus.emit_nowait(
-            Event(
-                topic="avatar.pose.set",
-                payload={"pose": pose, "reason": "debug_spiral"},
+                payload={"alternations": alternations, "window_s": self._window_s, "actions": list(actions)},
                 source="debug_spiral",
                 priority=Priority.NORMAL,
             )
         )
+
+        if not self._proactive_bubbles:
+            return
+
+        pose = "grounded" if state.snark_locked else "copilot"
         intent = ReactionIntent(
             rule_id="debug_spiral",
             category="debug_spiral_help",
             pose=pose,
             mood=pose,
-            priority=Priority.NORMAL,
+            priority=Priority.LOW,
             context={"alternations": alternations},
             require_breakpoint=True,
             allow_silent_glance=False,
-            actions=(
-                {"id": "inspect_diff", "label": "Inspect Diff", "prompt": "Check my git status and diff and help diagnose what's stuck."},
-                {"id": "run_tests", "label": "Run Tests", "prompt": "Run the project test suite and summarize any failures."},
-            ),
+            actions=actions,
         )
         self._ctx.bus.emit_nowait(
             Event(
                 topic="reaction.intent",
                 payload=intent.to_payload(),
                 source="debug_spiral",
-                priority=Priority.NORMAL,
+                priority=Priority.LOW,
             )
         )

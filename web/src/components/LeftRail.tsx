@@ -1,342 +1,441 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Brain,
   Check,
   Cpu,
+  Download,
   FolderGit2,
+  GitBranch,
   MessageSquare,
+  MoreHorizontal,
   Pencil,
   Pin,
   PinOff,
-  Plug,
   Plus,
   Search,
-  Sliders,
+  Settings,
   Trash2,
   Workflow,
   X,
 } from "lucide-react";
-import { useWorkbenchStore } from "../store";
-import type { NavSection } from "../types";
+import { countActiveRuns, useWorkbenchStore } from "../store";
+import type { NavSection, ThreadSummary } from "../types";
 
-const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof MessageSquare }> = [
-  { id: "chat", label: "Chat", icon: MessageSquare },
-  { id: "runs", label: "Runs & Dev", icon: Cpu },
-  { id: "automations", label: "Automations & Skills", icon: Workflow },
-  { id: "memory", label: "Memory & Journal", icon: Brain },
-  { id: "mcp", label: "MCP Hub", icon: Plug },
-  { id: "studio", label: "Studio", icon: Sliders },
+const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof MessageSquare; shortcut: string }> = [
+  { id: "chat", label: "Chat", icon: MessageSquare, shortcut: "Ctrl+1" },
+  { id: "runs", label: "Runs", icon: Cpu, shortcut: "Ctrl+2" },
+  { id: "capabilities", label: "Capabilities", icon: Workflow, shortcut: "Ctrl+3" },
+  { id: "memory", label: "Memory", icon: Brain, shortcut: "Ctrl+4" },
 ];
 
-export function LeftRail() {
-  const {
-    railCollapsed,
-    mobileRailOpen,
-    setMobileRailOpen,
-    nav,
-    setNav,
-    threads,
-    runtime,
-    streamingByThread,
-    statusByThread,
-    approvalsByThread,
-    selectThread,
-    createThread,
-    renameThread,
-    togglePinThread,
-    setThreadWorkspace,
-    deleteThread,
-  } = useWorkbenchStore();
+function groupThreadsByDate(threads: ThreadSummary[]): Array<{ label: string; items: ThreadSummary[] }> {
+  const pinned: ThreadSummary[] = [];
+  const today: ThreadSummary[] = [];
+  const yesterday: ThreadSummary[] = [];
+  const older: ThreadSummary[] = [];
 
-  const [query, setQuery] = useState("");
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfYesterday = startOfToday - 86_400_000;
+
+  for (const t of threads) {
+    if (t.pinned) {
+      pinned.push(t);
+      continue;
+    }
+    const ms = Date.parse(t.updated_at || t.created_at || "");
+    if (!Number.isNaN(ms) && ms >= startOfToday) today.push(t);
+    else if (!Number.isNaN(ms) && ms >= startOfYesterday) yesterday.push(t);
+    else older.push(t);
+  }
+
+  return [
+    { label: "Pinned", items: pinned },
+    { label: "Today", items: today },
+    { label: "Yesterday", items: yesterday },
+    { label: "Older", items: older },
+  ].filter((g) => g.items.length > 0);
+}
+
+export function LeftRail() {
+  const railCollapsed = useWorkbenchStore((s) => s.railCollapsed);
+  const mobileRailOpen = useWorkbenchStore((s) => s.mobileRailOpen);
+  const setMobileRailOpen = useWorkbenchStore((s) => s.setMobileRailOpen);
+  const nav = useWorkbenchStore((s) => s.nav);
+  const setNav = useWorkbenchStore((s) => s.setNav);
+  const threads = useWorkbenchStore((s) => s.threads);
+  const activeTid = useWorkbenchStore((s) => s.runtime.active_thread_id);
+  const streamingByThread = useWorkbenchStore((s) => s.streamingByThread);
+  const statusByThread = useWorkbenchStore((s) => s.statusByThread);
+  const approvalsByThread = useWorkbenchStore((s) => s.approvalsByThread);
+  const subagents = useWorkbenchStore((s) => s.subagents);
+  const projectRuns = useWorkbenchStore((s) => s.projectRuns);
+  const shellJobs = useWorkbenchStore((s) => s.shellJobs);
+  const workerJobs = useWorkbenchStore((s) => s.workerJobs);
+  const rsiRuns = useWorkbenchStore((s) => s.rsiRuns);
+
+  const selectThread = useWorkbenchStore((s) => s.selectThread);
+  const createThread = useWorkbenchStore((s) => s.createThread);
+  const renameThread = useWorkbenchStore((s) => s.renameThread);
+  const togglePinThread = useWorkbenchStore((s) => s.togglePinThread);
+  const setThreadWorkspace = useWorkbenchStore((s) => s.setThreadWorkspace);
+  const deleteThread = useWorkbenchStore((s) => s.deleteThread);
+  const branchThreadFrom = useWorkbenchStore((s) => s.branchThreadFrom);
+  const messagesByThread = useWorkbenchStore((s) => s.messagesByThread);
+  const setCommandPaletteOpen = useWorkbenchStore((s) => s.setCommandPaletteOpen);
+  const openSettingsModal = useWorkbenchStore((s) => s.openSettingsModal);
+
+  const [menuId, setMenuId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState("");
   const [wsEditingId, setWsEditingId] = useState<string | null>(null);
   const [draftWs, setDraftWs] = useState("");
-  const searchRef = useRef<HTMLInputElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    const onFocusSearch = () => {
-      if (window.innerWidth < 768) {
-        setMobileRailOpen(true);
-      }
-      window.setTimeout(() => searchRef.current?.focus(), 20);
-    };
-    window.addEventListener("kiri:focus-thread-search", onFocusSearch);
-    return () => window.removeEventListener("kiri:focus-thread-search", onFocusSearch);
-  }, [setMobileRailOpen]);
-
-  const filtered = threads.filter((t) => {
-    const q = query.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      t.title.toLowerCase().includes(q) ||
-      (t.workspace_path || "").toLowerCase().includes(q)
-    );
+  const activeRunsCount = countActiveRuns({
+    subagents,
+    projectRuns,
+    shellJobs,
+    workerJobs,
+    rsiRuns,
   });
 
-  const startRename = (id: string, currentTitle: string) => {
-    setEditingId(id);
-    setDraftTitle(currentTitle);
-    setWsEditingId(null);
-  };
+  useEffect(() => {
+    if (!menuId) return;
+    const onOutside = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuId(null);
+        setConfirmDeleteId(null);
+      }
+    };
+    window.addEventListener("mousedown", onOutside);
+    return () => window.removeEventListener("mousedown", onOutside);
+  }, [menuId]);
 
-  const commitRename = async (id: string) => {
-    const clean = draftTitle.trim();
-    setEditingId(null);
-    if (clean) {
-      await renameThread(id, clean);
-    }
-  };
+  const groups = useMemo(() => groupThreadsByDate(threads), [threads]);
 
-  const startWorkspaceEdit = (id: string, currentWs: string) => {
-    setWsEditingId(id);
-    setDraftWs(currentWs || "");
-    setEditingId(null);
-  };
-
-  const commitWorkspace = async (id: string) => {
-    setWsEditingId(null);
-    await setThreadWorkspace(id, draftWs);
+  const exportThreadMarkdown = (t: ThreadSummary) => {
+    const msgs = messagesByThread[t.id] || [];
+    const md = [
+      `# ${t.title}`,
+      t.workspace_path ? `\nWorkspace: \`${t.workspace_path}\`\n` : "",
+      ...msgs.map((m) => `### ${m.role === "user" ? "User" : "Kiri"}\n\n${m.content || m.text || ""}\n`),
+    ].join("\n---\n\n");
+    const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${t.title.replace(/[^a-z0-9-_]+/gi, "_").toLowerCase() || "chat"}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   const railBody = (
     <aside
       aria-label="Navigation and Threads"
-      className="w-68 md:w-64 shrink-0 border-r border-[var(--border-subtle)] bg-[var(--bg-elevated)] flex flex-col h-full"
+      className="w-64 shrink-0 border-r border-[var(--border-subtle)] bg-[var(--bg-rail)] flex flex-col h-full select-none"
     >
-      <div className="p-2.5 space-y-1 border-b border-[var(--border-subtle)]">
-        <div className="flex items-center justify-between md:hidden pb-1 mb-1 border-b border-[var(--border-subtle)]">
-          <span className="text-xs font-semibold text-[var(--text-secondary)] px-1">Kiri Navigation</span>
+      {/* Top 4 Core Destinations */}
+      <div className="p-2 space-y-1 border-b border-[var(--border-subtle)]">
+        <div className="flex items-center justify-between md:hidden px-1 pb-1">
+          <span className="text-xs font-semibold text-[var(--text-secondary)]">Kiri</span>
           <button
             type="button"
-            onClick={() => setMobileRailOpen(false)}
             aria-label="Close navigation drawer"
-            className="p-1 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
+            onClick={() => setMobileRailOpen(false)}
+            className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
-        {NAV_ITEMS.map((item) => {
-          const Icon = item.icon;
-          const active = nav === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setNav(item.id)}
-              aria-current={active ? "page" : undefined}
-              className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium transition ${
-                active
-                  ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              <Icon className="w-4 h-4 shrink-0" />
-              <span>{item.label}</span>
-            </button>
-          );
-        })}
+
+        <div className="grid grid-cols-4 gap-1">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = nav === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setNav(item.id)}
+                title={`${item.label} (${item.shortcut})`}
+                aria-current={active ? "page" : undefined}
+                className={`relative flex flex-col items-center justify-center gap-1 py-2 rounded-lg text-[10.5px] font-medium transition ${
+                  active
+                    ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <Icon className="w-4 h-4" />
+                <span className="truncate max-w-full px-0.5">{item.label}</span>
+                {item.id === "runs" && activeRunsCount > 0 && (
+                  <span className="absolute top-1 right-1.5 w-2 h-2 rounded-full bg-[var(--ok)] animate-pulse" />
+                )}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
-      <div className="p-2.5 flex items-center gap-1.5">
-        <div className="flex-1 flex items-center gap-1.5 px-2 py-1.5 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)]">
-          <Search className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
-          <input
-            ref={searchRef}
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search threads... (Ctrl+K)"
-            aria-label="Search threads"
-            className="bg-transparent text-xs outline-none w-full text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
-          />
-          {query && (
-            <button
-              type="button"
-              onClick={() => setQuery("")}
-              aria-label="Clear thread search"
-              className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-            >
-              <X className="w-3 h-3" />
-            </button>
-          )}
-        </div>
+      {/* Command Palette Trigger + New Thread */}
+      <div className="p-2 flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => setCommandPaletteOpen(true)}
+          className="flex-1 h-8 px-2.5 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] flex items-center justify-between gap-2 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] transition"
+        >
+          <span className="inline-flex items-center gap-1.5 truncate">
+            <Search className="w-3.5 h-3.5 shrink-0" />
+            Search...
+          </span>
+          <kbd className="text-[10px] font-mono px-1 rounded bg-[var(--bg-base)] border border-[var(--border-subtle)]">
+            Ctrl+K
+          </kbd>
+        </button>
         <button
           type="button"
           onClick={() => void createThread("New Chat")}
           title="New Thread (Ctrl+N)"
           aria-label="New Thread"
-          className="p-1.5 rounded-lg bg-[var(--accent)] text-white hover:opacity-90 transition shrink-0"
+          className="h-8 w-8 rounded-lg bg-[var(--accent)] text-white hover:opacity-90 flex items-center justify-center shrink-0 transition"
         >
           <Plus className="w-4 h-4" />
         </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-2 pb-3 space-y-1" role="list" aria-label="Chat threads">
-        {filtered.map((t) => {
-          const active = nav === "chat" && runtime.active_thread_id === t.id;
-          const isStreaming = Boolean(streamingByThread[t.id] || statusByThread[t.id]);
-          const hasApproval = Boolean(approvalsByThread[t.id]);
-          const isRenaming = editingId === t.id;
-          const isEditingWs = wsEditingId === t.id;
+      {/* Temporal Thread Groups */}
+      <div className="flex-1 overflow-y-auto px-2 pb-2 space-y-3" role="list" aria-label="Chat threads">
+        {groups.map((group) => (
+          <div key={group.label} className="space-y-0.5">
+            <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+              {group.label}
+            </div>
+            {group.items.map((t) => {
+              const active = nav === "chat" && activeTid === t.id;
+              const isStreaming = Boolean(streamingByThread[t.id] || statusByThread[t.id]);
+              const hasApproval = Boolean(approvalsByThread[t.id]);
+              const isRenaming = editingId === t.id;
+              const isEditingWs = wsEditingId === t.id;
+              const menuOpen = menuId === t.id;
 
-          return (
-            <div
-              key={t.id}
-              role="listitem"
-              data-thread-id={t.id}
-              className={`group rounded-lg text-xs transition border ${
-                active
-                  ? "bg-[var(--bg-panel)] border-[var(--border-strong)] text-[var(--text-primary)]"
-                  : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-              }`}
-            >
-              {isRenaming ? (
-                <div className="flex items-center gap-1 p-1.5">
-                  <input
-                    autoFocus
-                    value={draftTitle}
-                    onChange={(e) => setDraftTitle(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        void commitRename(t.id);
-                      } else if (e.key === "Escape") {
-                        setEditingId(null);
-                      }
-                    }}
-                    aria-label="Rename thread"
-                    className="flex-1 min-w-0 px-1.5 py-1 rounded bg-[var(--bg-base)] border border-[var(--accent)] text-xs text-[var(--text-primary)] outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void commitRename(t.id)}
-                    aria-label="Save thread title"
-                    className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--ok)]"
-                  >
-                    <Check className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setEditingId(null)}
-                    aria-label="Cancel rename"
-                    className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-muted)]"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ) : (
-                <div className="flex items-center justify-between gap-1 px-2 py-1.5">
-                  <button
-                    type="button"
-                    onClick={() => void selectThread(t.id)}
-                    aria-current={active ? "true" : undefined}
-                    className="flex-1 min-w-0 text-left flex items-start gap-2 py-0.5 rounded focus-visible:outline-none"
-                  >
-                    <span className="mt-1.5 shrink-0 flex items-center justify-center w-2 h-2">
-                      {hasApproval ? (
-                        <span
-                          className="w-2 h-2 rounded-full bg-[var(--warn)] animate-pulse"
-                          title="Approval pending"
-                        />
-                      ) : isStreaming ? (
-                        <span
-                          className="w-2 h-2 rounded-full bg-[var(--accent)] animate-pulse"
-                          title="Streaming response"
-                        />
-                      ) : t.pinned ? (
-                        <Pin className="w-2.5 h-2.5 text-[var(--accent)]" />
-                      ) : (
-                        <span className="w-1.5 h-1.5 rounded-full bg-[var(--border-strong)]" />
-                      )}
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate font-medium">{t.title}</div>
-                      {t.workspace_path && (
-                        <div className="truncate text-[10px] text-[var(--text-muted)] flex items-center gap-1 mt-0.5">
-                          <FolderGit2 className="w-2.5 h-2.5 shrink-0" />
-                          <span className="truncate">{t.workspace_path}</span>
-                        </div>
-                      )}
-                    </div>
-                  </button>
-
-                  <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => void togglePinThread(t.id)}
-                      className={`p-1 rounded hover:bg-[var(--bg-hover)] ${
-                        t.pinned ? "text-[var(--accent)]" : "text-[var(--text-muted)]"
-                      }`}
-                      title={t.pinned ? "Unpin Thread" : "Pin Thread"}
-                      aria-label={t.pinned ? `Unpin ${t.title}` : `Pin ${t.title}`}
-                    >
-                      {t.pinned ? <PinOff className="w-3 h-3" /> : <Pin className="w-3 h-3" />}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => startRename(t.id, t.title)}
-                      className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                      title="Rename Thread"
-                      aria-label={`Rename ${t.title}`}
-                    >
-                      <Pencil className="w-3 h-3" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => startWorkspaceEdit(t.id, t.workspace_path)}
-                      className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                      title="Bind Workspace Folder"
-                      aria-label={`Set workspace for ${t.title}`}
-                    >
-                      <FolderGit2 className="w-3 h-3" />
-                    </button>
-                    {t.id !== "default" && (
+              return (
+                <div
+                  key={t.id}
+                  role="listitem"
+                  data-thread-id={t.id}
+                  className={`group relative rounded-lg text-xs transition ${
+                    active
+                      ? "bg-[var(--bg-panel)] text-[var(--text-primary)] shadow-sm ring-1 ring-[var(--border-strong)]"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {isRenaming ? (
+                    <div className="flex items-center gap-1 p-1.5">
+                      <input
+                        autoFocus
+                        value={draftTitle}
+                        onChange={(e) => setDraftTitle(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            setEditingId(null);
+                            if (draftTitle.trim()) void renameThread(t.id, draftTitle.trim());
+                          } else if (e.key === "Escape") {
+                            setEditingId(null);
+                          }
+                        }}
+                        className="flex-1 min-w-0 px-1.5 py-1 rounded bg-[var(--bg-base)] border border-[var(--accent)] text-xs outline-none"
+                      />
                       <button
                         type="button"
-                        onClick={() => void deleteThread(t.id)}
-                        className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--danger)]"
-                        title="Delete Thread"
-                        aria-label={`Delete ${t.title}`}
+                        onClick={() => {
+                          setEditingId(null);
+                          if (draftTitle.trim()) void renameThread(t.id, draftTitle.trim());
+                        }}
+                        className="p-1 text-[var(--ok)]"
                       >
-                        <Trash2 className="w-3 h-3" />
+                        <Check className="w-3.5 h-3.5" />
                       </button>
-                    )}
-                  </div>
-                </div>
-              )}
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-1 px-2 py-1.5">
+                      <button
+                        type="button"
+                        aria-current={active ? "true" : undefined}
+                        onClick={() => void selectThread(t.id)}
+                        className="flex-1 min-w-0 text-left flex items-start gap-2"
+                      >
+                        <span className="mt-1.5 w-2 h-2 shrink-0 flex items-center justify-center">
+                          {hasApproval ? (
+                            <span className="w-2 h-2 rounded-full bg-[var(--warn)] animate-pulse" />
+                          ) : isStreaming ? (
+                            <span className="w-2 h-2 rounded-full bg-[var(--accent)] animate-pulse" />
+                          ) : t.pinned ? (
+                            <Pin className="w-2.5 h-2.5 text-[var(--accent)]" />
+                          ) : (
+                            <span className={`w-1.5 h-1.5 rounded-full ${active ? "bg-[var(--accent)]" : "bg-[var(--border-strong)]"}`} />
+                          )}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate font-medium">{t.title}</div>
+                          {t.workspace_path && (
+                            <div className="truncate text-[10px] text-[var(--text-muted)] font-mono flex items-center gap-1 mt-0.5">
+                              <FolderGit2 className="w-2.5 h-2.5 shrink-0" />
+                              <span className="truncate">{t.workspace_path.split(/[\\/]/).pop()}</span>
+                            </div>
+                          )}
+                        </div>
+                      </button>
 
-              {isEditingWs && (
-                <div className="flex items-center gap-1 px-2 pb-2">
-                  <input
-                    autoFocus
-                    value={draftWs}
-                    onChange={(e) => setDraftWs(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        void commitWorkspace(t.id);
-                      } else if (e.key === "Escape") {
-                        setWsEditingId(null);
-                      }
-                    }}
-                    placeholder="C:\path\to\workspace"
-                    aria-label="Thread workspace path"
-                    className="flex-1 min-w-0 px-1.5 py-1 rounded bg-[var(--bg-base)] border border-[var(--accent)] text-[11px] font-mono text-[var(--text-primary)] outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void commitWorkspace(t.id)}
-                    aria-label="Save workspace path"
-                    className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--ok)]"
-                  >
-                    <Check className="w-3 h-3" />
-                  </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setConfirmDeleteId(null);
+                          setMenuId(menuOpen ? null : t.id);
+                        }}
+                        aria-label={`Thread actions for ${t.title}`}
+                        className={`p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-muted)] hover:text-[var(--text-primary)] transition shrink-0 ${
+                          menuOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+                        }`}
+                      >
+                        <MoreHorizontal className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  {menuOpen && (
+                    <div
+                      ref={menuRef}
+                      className="absolute right-1 top-full mt-1 w-44 rounded-xl glass-panel p-1 z-40 text-[11.5px] space-y-0.5"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMenuId(null);
+                          void togglePinThread(t.id);
+                        }}
+                        className="w-full px-2 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] flex items-center gap-2 text-left"
+                      >
+                        {t.pinned ? <PinOff className="w-3.5 h-3.5" /> : <Pin className="w-3.5 h-3.5" />}
+                        {t.pinned ? "Unpin" : "Pin"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMenuId(null);
+                          setEditingId(t.id);
+                          setDraftTitle(t.title);
+                        }}
+                        className="w-full px-2 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] flex items-center gap-2 text-left"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                        Rename
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMenuId(null);
+                          setWsEditingId(t.id);
+                          setDraftWs(t.workspace_path || "");
+                        }}
+                        className="w-full px-2 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] flex items-center gap-2 text-left"
+                      >
+                        <FolderGit2 className="w-3.5 h-3.5" />
+                        Bind Workspace
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMenuId(null);
+                          void selectThread(t.id).then(() => branchThreadFrom());
+                        }}
+                        className="w-full px-2 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] flex items-center gap-2 text-left"
+                      >
+                        <GitBranch className="w-3.5 h-3.5" />
+                        Duplicate / Branch
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMenuId(null);
+                          exportThreadMarkdown(t);
+                        }}
+                        className="w-full px-2 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] flex items-center gap-2 text-left"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        Export Markdown
+                      </button>
+                      {t.id !== "default" && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (confirmDeleteId === t.id) {
+                              setMenuId(null);
+                              setConfirmDeleteId(null);
+                              void deleteThread(t.id);
+                            } else {
+                              setConfirmDeleteId(t.id);
+                            }
+                          }}
+                          className="w-full px-2 py-1.5 rounded-lg hover:bg-[var(--danger)]/15 text-[var(--danger)] flex items-center gap-2 text-left font-medium"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          {confirmDeleteId === t.id ? "Click to Confirm" : "Delete"}
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {isEditingWs && (
+                    <div className="flex items-center gap-1 px-2 pb-2">
+                      <input
+                        autoFocus
+                        value={draftWs}
+                        onChange={(e) => setDraftWs(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            setWsEditingId(null);
+                            void setThreadWorkspace(t.id, draftWs);
+                          } else if (e.key === "Escape") {
+                            setWsEditingId(null);
+                          }
+                        }}
+                        placeholder="C:\path\to\repo"
+                        className="flex-1 min-w-0 px-1.5 py-1 rounded bg-[var(--bg-base)] border border-[var(--accent)] text-[10.5px] font-mono outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setWsEditingId(null);
+                          void setThreadWorkspace(t.id, draftWs);
+                        }}
+                        className="p-1 text-[var(--ok)]"
+                      >
+                        <Check className="w-3 h-3" />
+                      </button>
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-          );
-        })}
+              );
+            })}
+          </div>
+        ))}
+      </div>
+
+      {/* Footer Settings Button */}
+      <div className="p-2 border-t border-[var(--border-subtle)]">
+        <button
+          type="button"
+          onClick={() => openSettingsModal("general")}
+          className="w-full px-2.5 py-2 rounded-lg text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] flex items-center justify-between transition"
+        >
+          <span className="inline-flex items-center gap-2 font-medium">
+            <Settings className="w-3.5 h-3.5" />
+            Settings &amp; Studio
+          </span>
+          <kbd className="text-[10px] font-mono text-[var(--text-muted)]">Ctrl+,</kbd>
+        </button>
       </div>
     </aside>
   );

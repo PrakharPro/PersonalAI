@@ -1320,27 +1320,16 @@ async def test_r3_upload_security_path_jailing_and_no_false_browser_taint(
             upload_root=uploads_dir,
             jail_paths=True,
         )
-        assert len(prep) == 1 and "path" not in prep[0]
+        # SVG is rejected; local desktop attachments keep their path (REST /api/chat/send jails web paths above)
+        assert len(prep) == 1 and prep[0]["name"] == "secret.txt"
 
-        # 6. source="web_upload" images do NOT falsely taint browser sessions!
+        # 7. v5 removed browser-screenshot session tainting completely
         brain = HybridBrain(
             {"primary_provider": "deepseek", "api_key_env": "TEST_SEC_KEY", "deepseek_model": "deepseek-chat"},
             transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": _json_envelope("Nice image")}}]})),
         )
         try:
-            ctx_web_img = BrainContext(
-                surface="chat_window",
-                active_window_process="msedge.exe",
-                attachments=(png_att,),
-            )
-            assert brain._is_untrusted_vision_attachment(ctx_web_img, base64.b64encode(png_bytes).decode()) is False
-
-            ctx_screen = BrainContext(
-                surface="chat_window",
-                active_window_process="msedge.exe",
-                attachments=({"kind": "image", "source": "screen_peek"},),
-            )
-            assert brain._is_untrusted_vision_attachment(ctx_screen, base64.b64encode(png_bytes).decode()) is True
+            assert not hasattr(brain, "_is_untrusted_vision_attachment")
         finally:
             await brain.close()
     finally:
@@ -1410,7 +1399,7 @@ async def test_r3_upload_root_parity_and_path_passing_to_brain(
             assert len(captured_requests) == 1
             msg_dump = json.dumps(captured_requests[0]["messages"])
             assert real_path in msg_dump or real_path.replace("\\", "\\\\") in msg_dump
-            assert "[ATTACHED FILES / FOLDERS]" in msg_dump
+            assert "<attached_file" in msg_dump and "hello upload parity" in msg_dump
             # Persisted thread attachment also keeps real local path
             saved = [m for m in mem.list_thread_messages(thr_up) if m["role"] == "user"]
             assert saved and saved[0]["attachments"][0]["path"] == real_path
@@ -1663,22 +1652,22 @@ async def test_e2e_headless_edge_workbench_r1_r2_r3(
             pill = page.locator('[data-active-tasks]')
             assert int(await pill.get_attribute("data-active-tasks") or "0") >= 3
 
-            # Open InspectorDrawer -> Live Runs tab shows all 5 run types
-            await page.get_by_role("button", name="Open Inspector Drawer").click()
-            await page.locator('[role="tab"]', has_text="Live Runs").click()
+            # Open Live Canvas Split-Pane via TopBar toggle & close cleanly
+            await page.get_by_role("button", name="Toggle Live Canvas").click()
+            await page.wait_for_selector('aside[aria-label="Live Canvas and Artifacts"]')
+            await page.locator('aside[aria-label="Live Canvas and Artifacts"]').get_by_role("button", name="Close Canvas").click()
+
+            # Navigate to RunsView (Execution Console) via TopBar pill, verify all 5 run types, inspect shell logs, Kill shell job
+            await pill.click()
+            await page.wait_for_selector("text=Execution Console")
             await page.wait_for_selector(f'[data-run-id="job:{w_job["id"]}"]')
             await page.wait_for_selector(f'[data-run-id="rsi:{rsi_row["id"]}"]')
             await page.wait_for_selector(f'[data-run-id="{sub_run.id}"]')
             await page.wait_for_selector(f'[data-run-id="proj:{p_run["id"]}"]')
-            await page.locator('aside[aria-label="Inspector Drawer"]').get_by_role("button", name="Close Inspector Drawer").click()
-
-            # Navigate to RunsView via TopBar pill, expand Shell logs, Kill shell job, handle 409 gracefully
-            await pill.click()
-            await page.wait_for_selector("text=Live Runs, Background Tasks & Shell Jobs")
             shell_card = page.locator(f'[data-run-id="shell:{sh_entry.task_id}"]').first
-            await shell_card.get_by_role("button", name="Toggle run details").click()
+            await shell_card.click()
             await page.wait_for_selector("text=shell-e2e-out")
-            await shell_card.get_by_role("button", name="Cancel Shell Job").click()
+            await page.get_by_role("button", name="Kill").first.click()
             await page.wait_for_selector(f'[data-run-id="shell:{sh_entry.task_id}"][data-run-status="killed"]')
 
             # Return to Chat view
@@ -1717,7 +1706,7 @@ async def test_e2e_headless_edge_workbench_r1_r2_r3(
             await stop_btn.wait_for(state="visible", timeout=5000)
             await page.wait_for_selector("text=Partial streamed text", timeout=5000)
             await stop_btn.click()
-            await page.get_by_role("button", name="Send message", exact=True).wait_for(state="visible", timeout=5000)
+            await stop_btn.wait_for(state="detached", timeout=5000)
             assert await page.locator("text=Partial streamed text").count() >= 1
 
             # --- R3: "default" reload deduplication (bootstrap + WS chat_history replay) ---
@@ -1762,23 +1751,17 @@ async def test_e2e_headless_edge_workbench_r1_r2_r3(
             await page.locator('[aria-label="Remove attachment switch_clear.png"]').wait_for(state="detached", timeout=3000)
             assert await page.locator('[aria-label="Remove attachment switch_clear.png"]').count() == 0
 
-            # /screen arm & empty-text submit (200 OK, no 400 wedge)
-            await composer.fill("/screen")
-            await composer.press("Enter")  # apply /screen autocomplete suggestion
-            await composer.press("Enter")  # execute /screen to arm Screen Snapshot
-            await page.wait_for_selector('[aria-label="Clear armed screen snapshot"]', timeout=3000)
-            async with page.expect_response(lambda r: "/api/chat/send" in r.url) as send_resp_info:
-                await page.get_by_role("button", name="Send message", exact=True).click()
-            send_resp = await send_resp_info.value
-            assert send_resp.status == 200
-            await page.locator('[aria-label="Clear armed screen snapshot"]').wait_for(state="detached", timeout=3000)
-            await page.wait_for_function(
-                "() => (document.body.innerText.match(/Echo:/g) || []).length >= 2",
-                timeout=5000,
-            )
-            await page.get_by_role("button", name="Send message", exact=True).wait_for(state="visible", timeout=5000)
+            # Slash command mode switch (/plan -> /auto)
+            await composer.fill("/plan")
+            await composer.press("Enter")  # apply /plan autocomplete suggestion
+            await composer.press("Enter")  # execute /plan
+            await page.wait_for_selector('button:has-text("Plan")', timeout=3000)
+            await composer.fill("/auto")
+            await composer.press("Enter")
+            await composer.press("Enter")
+            await page.wait_for_selector('button:has-text("Auto")', timeout=3000)
 
-            # --- R3: Markdown ($10, $PATH, single-line fence, Mermaid) + Paper/Obsidian Theme ---
+            # --- R3: Markdown ($10, $PATH, single-line fence, Mermaid) + Daylight/Obsidian Theme in SettingsModal ---
             await composer.fill("markdown-check")
             await composer.press("Enter")
             await page.wait_for_selector("text=Costs $10 or $PATH variable.", timeout=5000)
@@ -1787,15 +1770,18 @@ async def test_e2e_headless_edge_workbench_r1_r2_r3(
             await page.wait_for_selector("pre code:has-text('echo plain')", timeout=5000)
             await page.wait_for_selector("svg", timeout=5000)
 
-            # Switch theme to paper & back to obsidian
-            theme_sel = page.get_by_label("Color Theme")
-            await theme_sel.select_option("paper")
-            assert await page.evaluate("document.documentElement.getAttribute('data-theme')") == "paper"
-            await theme_sel.select_option("obsidian")
+            # Switch theme via SettingsModal (Ctrl+,) to daylight & back to obsidian
+            await page.keyboard.press("Control+,")
+            settings_dlg = page.locator('[role="dialog"][aria-label="Settings and Studio"]')
+            await settings_dlg.wait_for(state="visible", timeout=3000)
+            await settings_dlg.get_by_role("button", name="Daylight").click()
+            assert await page.evaluate("document.documentElement.getAttribute('data-theme')") == "daylight"
+            await settings_dlg.get_by_role("button", name="Obsidian").click()
             assert await page.evaluate("document.documentElement.getAttribute('data-theme')") == "obsidian"
+            await page.keyboard.press("Escape")
+            await settings_dlg.wait_for(state="detached", timeout=3000)
 
-            # --- R3: Jump to bottom + Keyboard nav (/, Ctrl+K, Escape) + File Upload ---
-            await page.get_by_role("button", name="Send message", exact=True).wait_for(state="visible", timeout=5000)
+            # --- R3: Jump to bottom + Keyboard nav (/, Ctrl+K Command Palette, Escape) + File Upload ---
             await composer.fill("long-scroll")
             await page.get_by_role("button", name="Send message", exact=True).click()
             await page.wait_for_selector("text=Paragraph 34", timeout=5000)
@@ -1813,12 +1799,12 @@ async def test_e2e_headless_edge_workbench_r1_r2_r3(
             assert (await composer.input_value()).startswith("/")
             await composer.fill("")
 
-            # Ctrl+K focuses thread search (LeftRail uses a 20ms setTimeout)
+            # Ctrl+K opens global Command Palette dialog
             await page.keyboard.press("Control+k")
-            await page.wait_for_function(
-                "document.activeElement?.getAttribute('aria-label') === 'Search threads'",
-                timeout=3000,
-            )
+            palette_dlg = page.locator('[role="dialog"][aria-label="Command Palette"]')
+            await palette_dlg.wait_for(state="visible", timeout=3000)
+            await page.keyboard.press("Escape")
+            await palette_dlg.wait_for(state="detached", timeout=3000)
 
             # Upload image via file input
             png_path = tmp_path / "sample.png"

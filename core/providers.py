@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 import json
 import logging
 import os
-from collections.abc import AsyncIterator, Mapping, Sequence
-from dataclasses import dataclass
 from typing import Any, Final
 
 import httpx
@@ -14,12 +15,14 @@ logger = logging.getLogger(__name__)
 ALL_CLOUD_PROVIDERS: Final[tuple[str, ...]] = (
     "gemini",
     "deepseek",
-    "openrouter",
-    "openai",
     "anthropic",
+    "openai",
+    "openrouter",
     "custom",
 )
 CLOUD_PROVIDERS: Final[tuple[str, ...]] = ALL_CLOUD_PROVIDERS
+
+_RETRYABLE_STATUS_CODES: Final[frozenset[int]] = frozenset({429, 500, 502, 503, 504, 529})
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +32,9 @@ class ProviderSpec:
     default_base_url: str
     default_api_key_env: str
     models: tuple[str, ...]
+    fast_model: str = ""
+    agent_model: str = ""
+    deep_model: str = ""
     protocol: str = "openai_compat"  # "openai_compat" | "anthropic" | "ollama"
 
 
@@ -37,8 +43,19 @@ MODEL_LABELS: Final[dict[str, str]] = {
     "gemini-4-helium": "Gemini 4 Helium",
     "gemini-4-neon": "Gemini 4 Neon",
     "gemini-4-carbon": "Gemini 4 Carbon",
-    "deepseek-chat": "DeepSeek Chat",
-    "deepseek-reasoner": "DeepSeek Reasoner",
+    "deepseek-chat": "DeepSeek Chat (V3)",
+    "deepseek-reasoner": "DeepSeek Reasoner (R1)",
+    "claude-3-5-haiku-latest": "Claude 3.5 Haiku (Quick)",
+    "claude-sonnet-4-20250514": "Claude Sonnet 4",
+    "claude-opus-4-20250514": "Claude Opus 4 (Deep)",
+    "gpt-4.1-mini": "GPT-4.1 Mini (Quick)",
+    "gpt-4.1": "GPT-4.1",
+    "o4-mini": "o4-mini (Deep Reasoning)",
+    "google/gemini-2.5-flash": "Gemini 2.5 Flash (OpenRouter)",
+    "anthropic/claude-sonnet-4": "Claude Sonnet 4 (OpenRouter)",
+    "anthropic/claude-opus-4": "Claude Opus 4 (OpenRouter)",
+    "openai/gpt-4.1": "GPT-4.1 (OpenRouter)",
+    "deepseek/deepseek-chat-v3-0324": "DeepSeek V3 (OpenRouter)",
 }
 
 PROVIDER_SPECS: Final[dict[str, ProviderSpec]] = {
@@ -48,6 +65,9 @@ PROVIDER_SPECS: Final[dict[str, ProviderSpec]] = {
         default_base_url="https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
         default_api_key_env="GEMINI_API_KEY",
         models=("gemini-flash-lite-latest", "gemini-4-helium", "gemini-4-neon", "gemini-4-carbon"),
+        fast_model="gemini-flash-lite-latest",
+        agent_model="gemini-4-helium",
+        deep_model="gemini-4-neon",
     ),
     "deepseek": ProviderSpec(
         id="deepseek",
@@ -55,24 +75,9 @@ PROVIDER_SPECS: Final[dict[str, ProviderSpec]] = {
         default_base_url="https://api.deepseek.com/v1/chat/completions",
         default_api_key_env="DEEPSEEK_API_KEY",
         models=("deepseek-chat", "deepseek-reasoner"),
-    ),
-    "openrouter": ProviderSpec(
-        id="openrouter",
-        label="OpenRouter",
-        default_base_url="https://openrouter.ai/api/v1/chat/completions",
-        default_api_key_env="OPENROUTER_API_KEY",
-        models=(
-            "anthropic/claude-sonnet-4",
-            "openai/gpt-4.1",
-            "deepseek/deepseek-chat-v3-0324",
-        ),
-    ),
-    "openai": ProviderSpec(
-        id="openai",
-        label="OpenAI",
-        default_base_url="https://api.openai.com/v1/chat/completions",
-        default_api_key_env="OPENAI_API_KEY",
-        models=("gpt-4.1-mini", "gpt-4.1", "o4-mini"),
+        fast_model="deepseek-chat",
+        agent_model="deepseek-chat",
+        deep_model="deepseek-reasoner",
     ),
     "anthropic": ProviderSpec(
         id="anthropic",
@@ -80,7 +85,36 @@ PROVIDER_SPECS: Final[dict[str, ProviderSpec]] = {
         default_base_url="https://api.anthropic.com/v1/messages",
         default_api_key_env="ANTHROPIC_API_KEY",
         models=("claude-3-5-haiku-latest", "claude-sonnet-4-20250514", "claude-opus-4-20250514"),
+        fast_model="claude-3-5-haiku-latest",
+        agent_model="claude-sonnet-4-20250514",
+        deep_model="claude-opus-4-20250514",
         protocol="anthropic",
+    ),
+    "openai": ProviderSpec(
+        id="openai",
+        label="OpenAI",
+        default_base_url="https://api.openai.com/v1/chat/completions",
+        default_api_key_env="OPENAI_API_KEY",
+        models=("gpt-4.1-mini", "gpt-4.1", "o4-mini"),
+        fast_model="gpt-4.1-mini",
+        agent_model="gpt-4.1",
+        deep_model="o4-mini",
+    ),
+    "openrouter": ProviderSpec(
+        id="openrouter",
+        label="OpenRouter",
+        default_base_url="https://openrouter.ai/api/v1/chat/completions",
+        default_api_key_env="OPENROUTER_API_KEY",
+        models=(
+            "google/gemini-2.5-flash",
+            "anthropic/claude-sonnet-4",
+            "anthropic/claude-opus-4",
+            "openai/gpt-4.1",
+            "deepseek/deepseek-chat-v3-0324",
+        ),
+        fast_model="google/gemini-2.5-flash",
+        agent_model="anthropic/claude-sonnet-4",
+        deep_model="anthropic/claude-opus-4",
     ),
     "custom": ProviderSpec(
         id="custom",
@@ -95,13 +129,16 @@ PROVIDER_SPECS: Final[dict[str, ProviderSpec]] = {
         default_base_url="http://127.0.0.1:11434",
         default_api_key_env="",
         models=("phi4-mini",),
+        fast_model="phi4-mini",
+        agent_model="phi4-mini",
+        deep_model="phi4-mini",
         protocol="ollama",
     ),
 }
 
 
 def normalize_model_name(provider: str, model: str) -> str:
-    """Normalize provider model names, fixing legacy invalid aliases such as 'deepseek-flash'."""
+    """Normalize provider model names, fixing legacy invalid aliases."""
     prov = str(provider or "").strip().lower()
     m = str(model or "").strip()
     if prov == "deepseek" and m.lower() == "deepseek-flash":
@@ -128,13 +165,93 @@ def _resolve_provider_key(provider: str, brain_config: Any) -> str:
         return os.environ.get(env_name, "").strip()
     if prov == "custom":
         env_name = str(getattr(brain_config, "custom_api_key_env", "CUSTOM_LLM_API_KEY") or "CUSTOM_LLM_API_KEY")
-        return os.environ.get(env_name, "").strip()
+        base_url = str(getattr(brain_config, "custom_base_url", "") or "").strip()
+        return os.environ.get(env_name, "").strip() or ("custom-local" if base_url else "")
     return ""
 
 
+def resolve_provider_tier_model(
+    provider: str,
+    *,
+    tier: str = "fast",
+    brain_config: Any = None,
+    persona_settings: Any = None,
+    model_override: str | None = None,
+) -> str:
+    """Resolve optimal `fast`, `agent`, or `deep` model for any cloud provider."""
+    prov = str(provider or "gemini").strip().lower()
+    if model_override and str(model_override).strip():
+        return normalize_model_name(prov, str(model_override).strip())
+
+    clean_tier = str(tier or "fast").strip().lower()
+    eff_tier = clean_tier if clean_tier in ("fast", "agent", "deep") else "fast"
+    spec = PROVIDER_SPECS.get(prov)
+
+    if persona_settings is not None and eff_tier != "deep":
+        override = (
+            str(getattr(persona_settings, "agent_model", "") or "").strip()
+            if eff_tier == "agent"
+            else str(getattr(persona_settings, "fast_model", "") or "").strip()
+        )
+        if override:
+            ov_low = override.lower()
+            cross_mismatch = (
+                (prov == "gemini" and ("deepseek" in ov_low or "claude" in ov_low or "gpt-" in ov_low))
+                or (prov == "deepseek" and ("gemini" in ov_low or "claude" in ov_low or "gpt-" in ov_low))
+                or (prov == "anthropic" and ("gemini" in ov_low or "deepseek" in ov_low or "gpt-" in ov_low))
+                or (prov == "openai" and ("gemini" in ov_low or "deepseek" in ov_low or "claude" in ov_low))
+            )
+            if not cross_mismatch:
+                return normalize_model_name(prov, override)
+
+    if brain_config is not None:
+        if prov == "gemini":
+            if eff_tier == "deep":
+                return str(getattr(brain_config, "gemini_deep_model", "") or spec.deep_model)
+            if eff_tier == "agent":
+                return str(getattr(brain_config, "gemini_agent_model", "") or spec.agent_model)
+            return str(getattr(brain_config, "gemini_fast_model", "") or getattr(brain_config, "gemini_model", "") or spec.fast_model)
+        if prov == "deepseek":
+            if eff_tier == "deep":
+                return normalize_model_name("deepseek", str(getattr(brain_config, "deepseek_deep_model", "") or spec.deep_model))
+            if eff_tier == "agent":
+                return normalize_model_name("deepseek", str(getattr(brain_config, "deepseek_agent_model", "") or spec.agent_model))
+            return normalize_model_name("deepseek", str(getattr(brain_config, "deepseek_model", "") or spec.fast_model))
+        if prov in ("anthropic", "openai", "openrouter"):
+            tier_attr = f"{prov}_{eff_tier}_model"
+            explicit_tier_val = str(getattr(brain_config, tier_attr, "") or "").strip()
+            if explicit_tier_val:
+                return explicit_tier_val
+            base_cfg_model = str(getattr(brain_config, f"{prov}_model", "") or "").strip()
+            if eff_tier == "agent" and base_cfg_model:
+                return base_cfg_model
+            if spec is not None:
+                if eff_tier == "deep" and spec.deep_model:
+                    return spec.deep_model
+                if eff_tier == "fast" and spec.fast_model:
+                    return spec.fast_model
+                if base_cfg_model:
+                    return base_cfg_model
+                return spec.agent_model or (spec.models[0] if spec.models else "")
+        if prov == "custom":
+            return str(getattr(brain_config, "custom_model", "") or "").strip() or "default"
+        if prov == "ollama":
+            return str(getattr(brain_config, "ollama_model", "") or "phi4-mini").strip() or "phi4-mini"
+
+    if spec is not None:
+        if eff_tier == "deep" and spec.deep_model:
+            return spec.deep_model
+        if eff_tier == "agent" and spec.agent_model:
+            return spec.agent_model
+        if spec.fast_model:
+            return spec.fast_model
+        if spec.models:
+            return spec.models[0]
+    return "deepseek-chat"
+
+
 def list_provider_catalog(brain_config: Any, persona_settings: Any = None) -> list[dict[str, Any]]:
-    """Return provider metadata, key-presence booleans (never secrets), and model lists for the UI."""
-    del persona_settings
+    """Return provider metadata, key-presence booleans (never secrets), 3-tier mappings, and model lists for the UI."""
     out: list[dict[str, Any]] = []
     for pid, spec in PROVIDER_SPECS.items():
         if pid == "ollama":
@@ -148,6 +265,8 @@ def list_provider_catalog(brain_config: Any, persona_settings: Any = None) -> li
                     "base_url": base_url,
                     "configured": True,
                     "models": [ol_model],
+                    "tiers": {"fast": ol_model, "agent": ol_model, "deep": ol_model},
+                    "model_options": [{"id": ol_model, "label": ol_model, "tier": "local"}],
                 }
             )
             continue
@@ -155,6 +274,7 @@ def list_provider_catalog(brain_config: Any, persona_settings: Any = None) -> li
         if pid == "custom":
             base_url = str(getattr(brain_config, "custom_base_url", "") or "").strip()
             c_model = str(getattr(brain_config, "custom_model", "") or "").strip()
+            eff_c = c_model or "default"
             out.append(
                 {
                     "id": pid,
@@ -163,38 +283,42 @@ def list_provider_catalog(brain_config: Any, persona_settings: Any = None) -> li
                     "base_url": base_url,
                     "configured": bool(base_url),
                     "models": [c_model] if c_model else [],
+                    "tiers": {"fast": eff_c, "agent": eff_c, "deep": eff_c},
+                    "model_options": [{"id": c_model, "label": c_model, "tier": "agent"}] if c_model else [],
                 }
             )
             continue
 
         key = _resolve_provider_key(pid, brain_config)
         models = list(spec.models)
-        if pid == "gemini":
-            for attr in ("gemini_fast_model", "gemini_agent_model", "gemini_deep_model"):
-                val = str(getattr(brain_config, attr, "") or "").strip()
-                if val in ("gemini-2.5-flash", "gemini-2.5-pro", "gemini-4-hydrogen"):
-                    continue
-                if val and val not in models:
-                    models.append(val)
-        elif pid == "deepseek":
-            for attr in ("deepseek_model", "deepseek_agent_model", "deepseek_deep_model"):
-                val = normalize_model_name("deepseek", str(getattr(brain_config, attr, "") or ""))
-                if val and val not in models:
-                    models.append(val)
-        else:
-            cfg_m = str(getattr(brain_config, f"{pid}_model", "") or "").strip()
-            if cfg_m and cfg_m not in models:
-                models.insert(0, cfg_m)
+        tiers = {
+            "fast": resolve_provider_tier_model(pid, tier="fast", brain_config=brain_config, persona_settings=persona_settings),
+            "agent": resolve_provider_tier_model(pid, tier="agent", brain_config=brain_config, persona_settings=persona_settings),
+            "deep": resolve_provider_tier_model(pid, tier="deep", brain_config=brain_config, persona_settings=persona_settings),
+        }
+        for tm in tiers.values():
+            if tm and tm not in ("gemini-2.5-flash", "gemini-2.5-pro", "gemini-4-hydrogen") and tm not in models:
+                models.append(tm)
+        cfg_m = str(getattr(brain_config, f"{pid}_model", "") or "").strip()
+        if cfg_m and cfg_m not in ("gemini-2.5-flash", "gemini-2.5-pro", "gemini-4-hydrogen") and cfg_m not in models:
+            models.insert(0, normalize_model_name(pid, cfg_m))
 
         base_url = str(getattr(brain_config, f"{pid}_base_url", spec.default_base_url) or spec.default_base_url)
-        model_options = [
-            {
-                "id": m,
-                "label": MODEL_LABELS.get(m, m),
-                "tier": "quick" if "flash-lite" in m else "latest",
-            }
-            for m in models
-        ]
+        model_options = []
+        for m in models:
+            if m == tiers["fast"]:
+                m_tier = "quick"
+            elif m == tiers["deep"]:
+                m_tier = "deep"
+            else:
+                m_tier = "latest"
+            model_options.append(
+                {
+                    "id": m,
+                    "label": MODEL_LABELS.get(m, m),
+                    "tier": m_tier,
+                }
+            )
         out.append(
             {
                 "id": pid,
@@ -203,10 +327,23 @@ def list_provider_catalog(brain_config: Any, persona_settings: Any = None) -> li
                 "base_url": base_url,
                 "configured": bool(key),
                 "models": models,
+                "tiers": tiers,
                 "model_options": model_options,
             }
         )
     return out
+
+
+def _compute_retry_delay(resp: httpx.Response | None, attempt: int, backoff_base_s: float) -> float:
+    delay = max(0.01, float(backoff_base_s)) * (2**attempt)
+    if resp is not None:
+        retry_after = resp.headers.get("Retry-After")
+        if retry_after:
+            try:
+                delay = max(0.01, min(10.0, float(retry_after)))
+            except ValueError:
+                pass
+    return min(10.0, delay)
 
 
 def _convert_openai_messages_to_anthropic(
@@ -281,17 +418,33 @@ def _convert_openai_messages_to_anthropic(
                 ptype = part.get("type")
                 if ptype == "text":
                     u_blocks.append({"type": "text", "text": str(part.get("text", ""))})
-                elif ptype == "image_url":
-                    url = str((part.get("image_url") or {}).get("url") or "")
+                elif ptype == "document":
+                    src = part.get("source")
+                    if isinstance(src, Mapping):
+                        u_blocks.append({"type": "document", "source": dict(src)})
+                elif ptype in ("image_url", "file"):
+                    url = str(
+                        (part.get("image_url") or {}).get("url")
+                        or (part.get("file") or {}).get("file_data")
+                        or ""
+                    )
                     if url.startswith("data:") and ";base64," in url:
                         header, b64_data = url.split(";base64,", 1)
-                        media_type = header[5:] or "image/jpeg"
-                        u_blocks.append(
-                            {
-                                "type": "image",
-                                "source": {"type": "base64", "media_type": media_type, "data": b64_data},
-                            }
-                        )
+                        media_type = header[5:].strip().lower() or "image/jpeg"
+                        if media_type == "application/pdf":
+                            u_blocks.append(
+                                {
+                                    "type": "document",
+                                    "source": {"type": "base64", "media_type": "application/pdf", "data": b64_data},
+                                }
+                            )
+                        elif media_type.startswith("image/"):
+                            u_blocks.append(
+                                {
+                                    "type": "image",
+                                    "source": {"type": "base64", "media_type": media_type, "data": b64_data},
+                                }
+                            )
             out_msgs.append({"role": "user", "content": u_blocks or [{"type": "text", "text": ""}]})
         else:
             out_msgs.append({"role": "user", "content": str(content or "")})
@@ -299,7 +452,11 @@ def _convert_openai_messages_to_anthropic(
     return "\n\n".join(sys_parts), out_msgs
 
 
-def _convert_openai_tools_to_anthropic(tools: Sequence[Mapping[str, Any]] | None) -> list[dict[str, Any]]:
+def _convert_openai_tools_to_anthropic(
+    tools: Sequence[Mapping[str, Any]] | None,
+    *,
+    enable_cache_control: bool = True,
+) -> list[dict[str, Any]]:
     if not tools:
         return []
     out: list[dict[str, Any]] = []
@@ -314,16 +471,38 @@ def _convert_openai_tools_to_anthropic(tools: Sequence[Mapping[str, Any]] | None
                 "input_schema": dict(fn.get("parameters") or {"type": "object", "properties": {}}),
             }
         )
+    if out and enable_cache_control:
+        out[-1]["cache_control"] = {"type": "ephemeral"}
     return out
 
 
+def _anthropic_supports_thinking(model: str) -> bool:
+    low = str(model or "").strip().lower()
+    return any(tok in low for tok in ("claude-3-7", "claude-sonnet-4", "claude-opus-4", "claude-4"))
+
+
+def _safe_int(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _extract_non_stream_openai(data: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(data, Mapping):
+        raise ValueError("Malformed non-object JSON payload from provider")
     choices = data.get("choices") or []
     first = choices[0] if choices and isinstance(choices[0], Mapping) else {}
     msg = first.get("message") if isinstance(first.get("message"), Mapping) else {}
     raw_content = msg.get("content")
     if isinstance(raw_content, list):
-        content = "\n".join(str(p.get("text", "")) for p in raw_content if isinstance(p, Mapping) and p.get("type") == "text")
+        content = "\n".join(
+            str(p.get("text", ""))
+            for p in raw_content
+            if isinstance(p, Mapping) and p.get("type") == "text"
+        )
     else:
         content = str(raw_content or "")
     tool_calls: list[dict[str, Any]] = []
@@ -342,8 +521,8 @@ def _extract_non_stream_openai(data: Mapping[str, Any]) -> dict[str, Any]:
             entry["extra_content"] = dict(tc["extra_content"])
         tool_calls.append(entry)
     usage = data.get("usage") if isinstance(data.get("usage"), Mapping) else {}
-    p_tok = int(usage.get("prompt_tokens", 0) or 0)
-    c_tok = int(usage.get("completion_tokens", 0) or 0)
+    p_tok = _safe_int(usage.get("prompt_tokens", 0))
+    c_tok = _safe_int(usage.get("completion_tokens", 0))
     hit = usage.get("prompt_cache_hit_tokens")
     if hit is None and isinstance(usage.get("prompt_tokens_details"), Mapping):
         hit = usage["prompt_tokens_details"].get("cached_tokens", 0)
@@ -353,7 +532,7 @@ def _extract_non_stream_openai(data: Mapping[str, Any]) -> dict[str, Any]:
         "tool_calls": tool_calls,
         "reasoning_content": str(msg["reasoning_content"]) if msg.get("reasoning_content") is not None else None,
         "finish_reason": str(first.get("finish_reason") or "stop"),
-        "usage": (p_tok, c_tok, int(hit or 0)),
+        "usage": (p_tok, c_tok, _safe_int(hit)),
     }
 
 
@@ -364,119 +543,203 @@ async def stream_openai_compat(
     headers: Mapping[str, str],
     payload: Mapping[str, Any],
     timeout_s: float,
+    provider: str = "openai",
+    stream: bool = True,
+    max_retries: int = 2,
+    backoff_base_s: float = 0.4,
+    sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    on_attempt: Callable[[], None] | None = None,
+    on_retry: Callable[[], None] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
-    """Stream SSE chunks from an OpenAI-compatible chat/completions endpoint (with JSON fallback)."""
+    """Stream SSE chunks (or execute non-stream POST) against an OpenAI-compatible endpoint with 429/5xx backoff."""
     req_payload = dict(payload)
-    req_payload["stream"] = True
+    prov_low = str(provider or "").strip().lower()
+    if stream:
+        req_payload["stream"] = True
+        if prov_low in ("openai", "openrouter", "deepseek") and "stream_options" not in req_payload:
+            req_payload["stream_options"] = {"include_usage": True}
 
-    async with client.stream(
-        "POST",
-        base_url,
-        headers=dict(headers),
-        json=req_payload,
-        timeout=timeout_s,
-    ) as resp:
-        resp.raise_for_status()
-        ctype = str(resp.headers.get("content-type", "")).lower()
-        if "text/event-stream" not in ctype:
-            raw_bytes = await resp.aread()
-            data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    eff_retries = max(0, int(max_retries))
+    attempt = 0
+    while True:
+        if callable(on_attempt):
+            on_attempt()
+        if not stream:
+            try:
+                resp = await client.post(
+                    base_url,
+                    headers=dict(headers),
+                    json=req_payload,
+                    timeout=timeout_s,
+                )
+            except (httpx.TimeoutException, httpx.TransportError):
+                if attempt < eff_retries:
+                    delay = _compute_retry_delay(None, attempt, backoff_base_s)
+                    attempt += 1
+                    if callable(on_retry):
+                        on_retry()
+                    await sleep_fn(delay)
+                    continue
+                raise
+
+            if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < eff_retries:
+                delay = _compute_retry_delay(resp, attempt, backoff_base_s)
+                attempt += 1
+                if callable(on_retry):
+                    on_retry()
+                await sleep_fn(delay)
+                continue
+            resp.raise_for_status()
+            data = resp.json()
             done_evt = _extract_non_stream_openai(data)
+            if done_evt.get("reasoning_content"):
+                yield {"type": "reasoning_delta", "delta": str(done_evt["reasoning_content"])}
             if done_evt["content"]:
                 yield {"type": "text_delta", "delta": done_evt["content"]}
             yield done_evt
             return
 
-        content_parts: list[str] = []
-        reasoning_parts: list[str] = []
-        tc_acc: dict[int, dict[str, Any]] = {}
-        finish_reason = "stop"
-        usage_tuple = (0, 0, 0)
-
-        async for raw_line in resp.aiter_lines():
-            line = raw_line.strip()
-            if not line or line.startswith(":"):
-                continue
-            if line.startswith("data:"):
-                data_str = line[5:].strip()
-            else:
-                continue
-            if data_str == "[DONE]":
-                break
-            try:
-                chunk = json.loads(data_str)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(chunk, Mapping):
-                continue
-
-            usage = chunk.get("usage")
-            if isinstance(usage, Mapping):
-                p_tok = int(usage.get("prompt_tokens", 0) or 0)
-                c_tok = int(usage.get("completion_tokens", 0) or 0)
-                hit = usage.get("prompt_cache_hit_tokens")
-                if hit is None and isinstance(usage.get("prompt_tokens_details"), Mapping):
-                    hit = usage["prompt_tokens_details"].get("cached_tokens", 0)
-                usage_tuple = (p_tok, c_tok, int(hit or 0))
-
-            choices = chunk.get("choices")
-            if not isinstance(choices, list) or not choices:
-                continue
-            c0 = choices[0]
-            if not isinstance(c0, Mapping):
-                continue
-            if c0.get("finish_reason"):
-                finish_reason = str(c0["finish_reason"])
-            delta = c0.get("delta")
-            if not isinstance(delta, Mapping):
-                continue
-
-            r_chunk = delta.get("reasoning_content")
-            if isinstance(r_chunk, str) and r_chunk:
-                reasoning_parts.append(r_chunk)
-                yield {"type": "reasoning_delta", "delta": r_chunk}
-
-            t_chunk = delta.get("content")
-            if isinstance(t_chunk, str) and t_chunk:
-                content_parts.append(t_chunk)
-                yield {"type": "text_delta", "delta": t_chunk}
-
-            raw_tcs = delta.get("tool_calls")
-            if isinstance(raw_tcs, list):
-                for item in raw_tcs:
-                    if not isinstance(item, Mapping):
+        try:
+            async with client.stream(
+                "POST",
+                base_url,
+                headers=dict(headers),
+                json=req_payload,
+                timeout=timeout_s,
+            ) as resp:
+                if resp.status_code == 400 and "stream_options" in req_payload:
+                    err_bytes = await resp.aread()
+                    err_txt = err_bytes.decode("utf-8", errors="replace").lower()
+                    if "stream_options" in err_txt:
+                        req_payload.pop("stream_options", None)
                         continue
-                    idx = int(item.get("index", 0) or 0)
-                    slot = tc_acc.setdefault(
-                        idx,
-                        {
-                            "id": f"call_{idx}",
-                            "type": "function",
-                            "function": {"name": "", "arguments": ""},
-                        },
-                    )
-                    if item.get("id"):
-                        slot["id"] = str(item["id"])
-                    if item.get("type"):
-                        slot["type"] = str(item["type"])
-                    if isinstance(item.get("extra_content"), Mapping):
-                        slot["extra_content"] = dict(item["extra_content"])
-                    fn = item.get("function")
-                    if isinstance(fn, Mapping):
-                        if fn.get("name"):
-                            slot["function"]["name"] += str(fn["name"])
-                        if fn.get("arguments"):
-                            slot["function"]["arguments"] += str(fn["arguments"])
+                    resp.raise_for_status()
 
-        tool_calls = [tc_acc[i] for i in sorted(tc_acc.keys()) if tc_acc[i]["function"]["name"].strip()]
-        yield {
-            "type": "done",
-            "content": "".join(content_parts),
-            "tool_calls": tool_calls,
-            "reasoning_content": "".join(reasoning_parts) if reasoning_parts else None,
-            "finish_reason": finish_reason,
-            "usage": usage_tuple,
-        }
+                if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < eff_retries:
+                    await resp.aread()
+                    delay = _compute_retry_delay(resp, attempt, backoff_base_s)
+                    attempt += 1
+                    if callable(on_retry):
+                        on_retry()
+                    await sleep_fn(delay)
+                    continue
+
+                if resp.status_code >= 400:
+                    await resp.aread()
+                    resp.raise_for_status()
+
+                ctype = str(resp.headers.get("content-type", "")).lower()
+                if "text/event-stream" not in ctype:
+                    raw_bytes = await resp.aread()
+                    data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+                    done_evt = _extract_non_stream_openai(data)
+                    if done_evt.get("reasoning_content"):
+                        yield {"type": "reasoning_delta", "delta": str(done_evt["reasoning_content"])}
+                    if done_evt["content"]:
+                        yield {"type": "text_delta", "delta": done_evt["content"]}
+                    yield done_evt
+                    return
+
+                content_parts: list[str] = []
+                reasoning_parts: list[str] = []
+                tc_acc: dict[int, dict[str, Any]] = {}
+                finish_reason = "stop"
+                usage_tuple = (0, 0, 0)
+
+                async for raw_line in resp.aiter_lines():
+                    line = raw_line.strip()
+                    if not line or line.startswith(":"):
+                        continue
+                    if line.startswith("data:"):
+                        data_str = line[5:].strip()
+                    else:
+                        continue
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(chunk, Mapping):
+                        continue
+
+                    usage = chunk.get("usage")
+                    if isinstance(usage, Mapping):
+                        p_tok = int(usage.get("prompt_tokens", 0) or 0)
+                        c_tok = int(usage.get("completion_tokens", 0) or 0)
+                        hit = usage.get("prompt_cache_hit_tokens")
+                        if hit is None and isinstance(usage.get("prompt_tokens_details"), Mapping):
+                            hit = usage["prompt_tokens_details"].get("cached_tokens", 0)
+                        usage_tuple = (p_tok, c_tok, int(hit or 0))
+
+                    choices = chunk.get("choices")
+                    if not isinstance(choices, list) or not choices:
+                        continue
+                    c0 = choices[0]
+                    if not isinstance(c0, Mapping):
+                        continue
+                    if c0.get("finish_reason"):
+                        finish_reason = str(c0["finish_reason"])
+                    delta = c0.get("delta")
+                    if not isinstance(delta, Mapping):
+                        continue
+
+                    r_chunk = delta.get("reasoning_content") or delta.get("reasoning")
+                    if isinstance(r_chunk, str) and r_chunk:
+                        reasoning_parts.append(r_chunk)
+                        yield {"type": "reasoning_delta", "delta": r_chunk}
+
+                    t_chunk = delta.get("content")
+                    if isinstance(t_chunk, str) and t_chunk:
+                        content_parts.append(t_chunk)
+                        yield {"type": "text_delta", "delta": t_chunk}
+
+                    raw_tcs = delta.get("tool_calls")
+                    if isinstance(raw_tcs, list):
+                        for item in raw_tcs:
+                            if not isinstance(item, Mapping):
+                                continue
+                            idx = int(item.get("index", 0) or 0)
+                            slot = tc_acc.setdefault(
+                                idx,
+                                {
+                                    "id": f"call_{idx}",
+                                    "type": "function",
+                                    "function": {"name": "", "arguments": ""},
+                                },
+                            )
+                            if item.get("id"):
+                                slot["id"] = str(item["id"])
+                            if item.get("type"):
+                                slot["type"] = str(item["type"])
+                            if isinstance(item.get("extra_content"), Mapping):
+                                slot["extra_content"] = dict(item["extra_content"])
+                            fn = item.get("function")
+                            if isinstance(fn, Mapping):
+                                if fn.get("name"):
+                                    slot["function"]["name"] += str(fn["name"])
+                                if fn.get("arguments"):
+                                    slot["function"]["arguments"] += str(fn["arguments"])
+
+                tool_calls = [tc_acc[i] for i in sorted(tc_acc.keys()) if tc_acc[i]["function"]["name"].strip()]
+                yield {
+                    "type": "done",
+                    "content": "".join(content_parts),
+                    "tool_calls": tool_calls,
+                    "reasoning_content": "".join(reasoning_parts) if reasoning_parts else None,
+                    "finish_reason": finish_reason,
+                    "usage": usage_tuple,
+                }
+                return
+        except (httpx.TimeoutException, httpx.TransportError):
+            if attempt < eff_retries:
+                delay = _compute_retry_delay(None, attempt, backoff_base_s)
+                attempt += 1
+                if callable(on_retry):
+                    on_retry()
+                await sleep_fn(delay)
+                continue
+            raise
 
 
 async def stream_anthropic(
@@ -489,21 +752,46 @@ async def stream_anthropic(
     tools: Sequence[Mapping[str, Any]] | None = None,
     max_tokens: int | None = None,
     temperature: float | None = None,
+    reasoning_effort: str | None = None,
     timeout_s: float = 60.0,
+    stream: bool = True,
+    max_retries: int = 2,
+    backoff_base_s: float = 0.4,
+    sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    on_attempt: Callable[[], None] | None = None,
+    on_retry: Callable[[], None] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
-    """Stream from Anthropic Messages API and normalize chunks into OpenAI-style tool/text events."""
+    """Stream from Anthropic Messages API with ephemeral prompt caching, Extended Thinking, and 429/529 backoff."""
     system_text, anth_msgs = _convert_openai_messages_to_anthropic(messages)
+    eff_max_tokens = int(max_tokens) if (max_tokens is not None and int(max_tokens) > 0) else 8192
+    eff_effort = str(reasoning_effort or "none").strip().lower()
+    use_thinking = eff_effort in ("medium", "high") and _anthropic_supports_thinking(model)
+    if use_thinking:
+        budget_tokens = 8192 if eff_effort == "high" else 4096
+        eff_max_tokens = max(eff_max_tokens, budget_tokens + 4096)
+    else:
+        budget_tokens = 0
+
     anth_payload: dict[str, Any] = {
         "model": model,
         "messages": anth_msgs,
-        "max_tokens": int(max_tokens) if (max_tokens is not None and int(max_tokens) > 0) else 8192,
-        "stream": True,
+        "max_tokens": eff_max_tokens,
+        "stream": bool(stream),
     }
     if system_text:
-        anth_payload["system"] = system_text
-    if temperature is not None:
+        anth_payload["system"] = [
+            {
+                "type": "text",
+                "text": system_text,
+                "cache_control": {"type": "ephemeral"},
+            }
+        ]
+    if use_thinking:
+        anth_payload["thinking"] = {"type": "enabled", "budget_tokens": budget_tokens}
+    elif temperature is not None:
         anth_payload["temperature"] = float(temperature)
-    anth_tools = _convert_openai_tools_to_anthropic(tools)
+
+    anth_tools = _convert_openai_tools_to_anthropic(tools, enable_cache_control=True)
     if anth_tools:
         anth_payload["tools"] = anth_tools
 
@@ -513,117 +801,168 @@ async def stream_anthropic(
         "content-type": "application/json",
     }
 
-    async with client.stream(
-        "POST",
-        base_url,
-        headers=headers,
-        json=anth_payload,
-        timeout=timeout_s,
-    ) as resp:
-        resp.raise_for_status()
-        ctype = str(resp.headers.get("content-type", "")).lower()
-        if "text/event-stream" not in ctype:
-            raw_bytes = await resp.aread()
-            data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
-            text_parts: list[str] = []
-            tcs: list[dict[str, Any]] = []
-            for blk in data.get("content") or []:
-                if not isinstance(blk, Mapping):
+    eff_retries = max(0, int(max_retries))
+    attempt = 0
+    while True:
+        if callable(on_attempt):
+            on_attempt()
+        try:
+            async with client.stream(
+                "POST",
+                base_url,
+                headers=headers,
+                json=anth_payload,
+                timeout=timeout_s,
+            ) as resp:
+                if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < eff_retries:
+                    await resp.aread()
+                    delay = _compute_retry_delay(resp, attempt, backoff_base_s)
+                    attempt += 1
+                    if callable(on_retry):
+                        on_retry()
+                    await sleep_fn(delay)
                     continue
-                if blk.get("type") == "text":
-                    t = str(blk.get("text", ""))
-                    text_parts.append(t)
-                elif blk.get("type") == "tool_use":
-                    tcs.append(
-                        {
-                            "id": str(blk.get("id") or "toolu_0"),
-                            "type": "function",
-                            "function": {
-                                "name": str(blk.get("name") or ""),
-                                "arguments": json.dumps(blk.get("input") or {}, ensure_ascii=False),
-                            },
-                        }
-                    )
-            joined = "".join(text_parts)
-            if joined:
-                yield {"type": "text_delta", "delta": joined}
-            u = data.get("usage") if isinstance(data.get("usage"), Mapping) else {}
-            yield {
-                "type": "done",
-                "content": joined,
-                "tool_calls": tcs,
-                "reasoning_content": None,
-                "finish_reason": "tool_calls" if tcs else str(data.get("stop_reason") or "stop"),
-                "usage": (int(u.get("input_tokens", 0) or 0), int(u.get("output_tokens", 0) or 0), int(u.get("cache_read_input_tokens", 0) or 0)),
-            }
-            return
 
-        content_parts: list[str] = []
-        tool_blocks: dict[int, dict[str, Any]] = {}
-        finish_reason = "stop"
-        p_tok = 0
-        c_tok = 0
-        hit_tok = 0
+                if resp.status_code >= 400:
+                    await resp.aread()
+                    resp.raise_for_status()
 
-        async for raw_line in resp.aiter_lines():
-            line = raw_line.strip()
-            if not line.startswith("data:"):
-                continue
-            data_str = line[5:].strip()
-            if not data_str or data_str == "[DONE]":
-                continue
-            try:
-                evt = json.loads(data_str)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(evt, Mapping):
-                continue
-            etype = str(evt.get("type") or "")
-            if etype == "message_start":
-                msg_obj = evt.get("message") if isinstance(evt.get("message"), Mapping) else {}
-                u = msg_obj.get("usage") if isinstance(msg_obj.get("usage"), Mapping) else {}
-                p_tok = int(u.get("input_tokens", 0) or 0)
-                hit_tok = int(u.get("cache_read_input_tokens", 0) or 0)
-            elif etype == "content_block_start":
-                idx = int(evt.get("index", 0) or 0)
-                blk = evt.get("content_block") if isinstance(evt.get("content_block"), Mapping) else {}
-                if blk.get("type") == "tool_use":
-                    tool_blocks[idx] = {
-                        "id": str(blk.get("id") or f"toolu_{idx}"),
-                        "type": "function",
-                        "function": {"name": str(blk.get("name") or ""), "arguments": ""},
+                ctype = str(resp.headers.get("content-type", "")).lower()
+                if "text/event-stream" not in ctype or not stream:
+                    raw_bytes = await resp.aread()
+                    data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+                    text_parts: list[str] = []
+                    thinking_parts: list[str] = []
+                    tcs: list[dict[str, Any]] = []
+                    for blk in data.get("content") or []:
+                        if not isinstance(blk, Mapping):
+                            continue
+                        btype = blk.get("type")
+                        if btype == "thinking":
+                            th = str(blk.get("thinking", ""))
+                            if th:
+                                thinking_parts.append(th)
+                        elif btype == "text":
+                            t = str(blk.get("text", ""))
+                            text_parts.append(t)
+                        elif btype == "tool_use":
+                            tcs.append(
+                                {
+                                    "id": str(blk.get("id") or "toolu_0"),
+                                    "type": "function",
+                                    "function": {
+                                        "name": str(blk.get("name") or ""),
+                                        "arguments": json.dumps(blk.get("input") or {}, ensure_ascii=False),
+                                    },
+                                }
+                            )
+                    joined_thinking = "".join(thinking_parts)
+                    if joined_thinking:
+                        yield {"type": "reasoning_delta", "delta": joined_thinking}
+                    joined = "".join(text_parts)
+                    if joined:
+                        yield {"type": "text_delta", "delta": joined}
+                    u = data.get("usage") if isinstance(data.get("usage"), Mapping) else {}
+                    yield {
+                        "type": "done",
+                        "content": joined,
+                        "tool_calls": tcs,
+                        "reasoning_content": joined_thinking or None,
+                        "finish_reason": "tool_calls" if tcs else str(data.get("stop_reason") or "stop"),
+                        "usage": (
+                            int(u.get("input_tokens", 0) or 0),
+                            int(u.get("output_tokens", 0) or 0),
+                            int(u.get("cache_read_input_tokens", 0) or 0),
+                        ),
                     }
-            elif etype == "content_block_delta":
-                idx = int(evt.get("index", 0) or 0)
-                delta = evt.get("delta") if isinstance(evt.get("delta"), Mapping) else {}
-                dtype = str(delta.get("type") or "")
-                if dtype == "text_delta":
-                    txt = str(delta.get("text") or "")
-                    if txt:
-                        content_parts.append(txt)
-                        yield {"type": "text_delta", "delta": txt}
-                elif dtype == "input_json_delta" and idx in tool_blocks:
-                    tool_blocks[idx]["function"]["arguments"] += str(delta.get("partial_json") or "")
-            elif etype == "message_delta":
-                delta = evt.get("delta") if isinstance(evt.get("delta"), Mapping) else {}
-                if delta.get("stop_reason"):
-                    finish_reason = str(delta["stop_reason"])
-                u = evt.get("usage") if isinstance(evt.get("usage"), Mapping) else {}
-                if "output_tokens" in u:
-                    c_tok = int(u.get("output_tokens", 0) or 0)
+                    return
 
-        tcs = [tool_blocks[i] for i in sorted(tool_blocks.keys()) if tool_blocks[i]["function"]["name"]]
-        for tc in tcs:
-            if not tc["function"]["arguments"].strip():
-                tc["function"]["arguments"] = "{}"
-        yield {
-            "type": "done",
-            "content": "".join(content_parts),
-            "tool_calls": tcs,
-            "reasoning_content": None,
-            "finish_reason": "tool_calls" if tcs else ("length" if finish_reason == "max_tokens" else "stop"),
-            "usage": (p_tok, c_tok, hit_tok),
-        }
+                content_parts: list[str] = []
+                reasoning_parts: list[str] = []
+                tool_blocks: dict[int, dict[str, Any]] = {}
+                finish_reason = "stop"
+                p_tok = 0
+                c_tok = 0
+                hit_tok = 0
+
+                async for raw_line in resp.aiter_lines():
+                    line = raw_line.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str or data_str == "[DONE]":
+                        continue
+                    try:
+                        evt = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(evt, Mapping):
+                        continue
+                    etype = str(evt.get("type") or "")
+                    if etype == "message_start":
+                        msg_obj = evt.get("message") if isinstance(evt.get("message"), Mapping) else {}
+                        u = msg_obj.get("usage") if isinstance(msg_obj.get("usage"), Mapping) else {}
+                        p_tok = int(u.get("input_tokens", 0) or 0)
+                        hit_tok = int(u.get("cache_read_input_tokens", 0) or 0)
+                    elif etype == "content_block_start":
+                        idx = int(evt.get("index", 0) or 0)
+                        blk = evt.get("content_block") if isinstance(evt.get("content_block"), Mapping) else {}
+                        if blk.get("type") == "tool_use":
+                            tool_blocks[idx] = {
+                                "id": str(blk.get("id") or f"toolu_{idx}"),
+                                "type": "function",
+                                "function": {"name": str(blk.get("name") or ""), "arguments": ""},
+                            }
+                        elif blk.get("type") == "thinking" and blk.get("thinking"):
+                            th_init = str(blk["thinking"])
+                            reasoning_parts.append(th_init)
+                            yield {"type": "reasoning_delta", "delta": th_init}
+                    elif etype == "content_block_delta":
+                        idx = int(evt.get("index", 0) or 0)
+                        delta = evt.get("delta") if isinstance(evt.get("delta"), Mapping) else {}
+                        dtype = str(delta.get("type") or "")
+                        if dtype == "thinking_delta":
+                            th = str(delta.get("thinking") or "")
+                            if th:
+                                reasoning_parts.append(th)
+                                yield {"type": "reasoning_delta", "delta": th}
+                        elif dtype == "text_delta":
+                            txt = str(delta.get("text") or "")
+                            if txt:
+                                content_parts.append(txt)
+                                yield {"type": "text_delta", "delta": txt}
+                        elif dtype == "input_json_delta" and idx in tool_blocks:
+                            tool_blocks[idx]["function"]["arguments"] += str(delta.get("partial_json") or "")
+                    elif etype == "message_delta":
+                        delta = evt.get("delta") if isinstance(evt.get("delta"), Mapping) else {}
+                        if delta.get("stop_reason"):
+                            finish_reason = str(delta["stop_reason"])
+                        u = evt.get("usage") if isinstance(evt.get("usage"), Mapping) else {}
+                        if "output_tokens" in u:
+                            c_tok = int(u.get("output_tokens", 0) or 0)
+
+                tcs = [tool_blocks[i] for i in sorted(tool_blocks.keys()) if tool_blocks[i]["function"]["name"]]
+                for tc in tcs:
+                    if not tc["function"]["arguments"].strip():
+                        tc["function"]["arguments"] = "{}"
+                yield {
+                    "type": "done",
+                    "content": "".join(content_parts),
+                    "tool_calls": tcs,
+                    "reasoning_content": "".join(reasoning_parts) if reasoning_parts else None,
+                    "finish_reason": "tool_calls" if tcs else ("length" if finish_reason == "max_tokens" else "stop"),
+                    "usage": (p_tok, c_tok, hit_tok),
+                }
+                return
+        except (httpx.TimeoutException, httpx.TransportError):
+            if attempt < eff_retries:
+                delay = _compute_retry_delay(None, attempt, backoff_base_s)
+                attempt += 1
+                if callable(on_retry):
+                    on_retry()
+                await sleep_fn(delay)
+                continue
+            raise
 
 
 async def stream_provider_completion(
@@ -634,8 +973,14 @@ async def stream_provider_completion(
     api_key: str,
     payload: Mapping[str, Any],
     timeout_s: float,
+    stream: bool = True,
+    max_retries: int = 2,
+    backoff_base_s: float = 0.4,
+    sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    on_attempt: Callable[[], None] | None = None,
+    on_retry: Callable[[], None] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
-    """Unified streaming entry point for OpenAI-compatible and Anthropic providers."""
+    """Unified resilient completion/streaming transport for OpenAI-compatible and Anthropic providers."""
     prov = str(provider or "gemini").strip().lower()
     if prov == "anthropic":
         async for ev in stream_anthropic(
@@ -647,10 +992,21 @@ async def stream_provider_completion(
             tools=payload.get("tools"),
             max_tokens=payload.get("max_tokens"),
             temperature=payload.get("temperature"),
+            reasoning_effort=payload.get("reasoning_effort"),
             timeout_s=timeout_s,
+            stream=stream,
+            max_retries=max_retries,
+            backoff_base_s=backoff_base_s,
+            sleep_fn=sleep_fn,
+            on_attempt=on_attempt,
+            on_retry=on_retry,
         ):
             yield ev
         return
+
+    req_payload = dict(payload)
+    if prov not in ("gemini", "deepseek") and not (prov == "openai" and str(req_payload.get("model") or "").startswith("o")):
+        req_payload.pop("reasoning_effort", None)
 
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -663,7 +1019,14 @@ async def stream_provider_completion(
         client,
         base_url=base_url,
         headers=headers,
-        payload=payload,
+        payload=req_payload,
         timeout_s=timeout_s,
+        provider=prov,
+        stream=stream,
+        max_retries=max_retries,
+        backoff_base_s=backoff_base_s,
+        sleep_fn=sleep_fn,
+        on_attempt=on_attempt,
+        on_retry=on_retry,
     ):
         yield ev

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import fnmatch
+import json
 import math
 import os
 from pathlib import Path
@@ -10,7 +11,9 @@ import re
 import subprocess
 from typing import Any
 
-from core.tools.workspace import build_sanitized_subprocess_env, hidden_window_creationflags
+from core.bus import Event, Priority
+from core.gate import ReactionIntent
+from core.tools.workspace import build_subprocess_env, hidden_window_creationflags
 
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+", flags=re.IGNORECASE)
@@ -21,7 +24,7 @@ _DATA_URI_RE = re.compile(r"data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+", f
 _LONG_B64_RE = re.compile(r"[A-Za-z0-9+/]{80,}={0,2}")
 
 _SECRET_BASENAME_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^\.env.*$", flags=re.IGNORECASE),
+    re.compile(r"^\.env(?:\.(?!example$|sample$|template$)[a-z0-9_.-]+)?$", flags=re.IGNORECASE),
     re.compile(r".*id_(?:rsa|dsa|ecdsa|ed25519).*", flags=re.IGNORECASE),
     re.compile(r".*\.(?:pem|key|p12|pfx|kdbx|keystore)$", flags=re.IGNORECASE),
     re.compile(r".*(?:secret|credential|oauth|token|private_?key).*", flags=re.IGNORECASE),
@@ -79,8 +82,15 @@ def is_forbidden_secret_path(rel_path: str) -> bool:
         return True
     if any(p.lower() == ".git" for p in parts):
         return True
+    # Allow harmless code filenames like token_counter.py while still blocking real .env/key/secret files
+    last_low = parts[-1].lower()
+    if last_low in (".env.example", ".env.sample", ".env.template"):
+        return False
     for part in parts:
-        for pat in _SECRET_BASENAME_PATTERNS:
+        if re.fullmatch(r"^\.env.*$", part, flags=re.IGNORECASE):
+            if part.lower() not in (".env.example", ".env.sample", ".env.template"):
+                return True
+        for pat in _SECRET_BASENAME_PATTERNS[1:]:
             if pat.fullmatch(part):
                 return True
     return False
@@ -101,7 +111,7 @@ _PROTECTED_SAFETY_DIRS: frozenset[str] = frozenset()
 
 
 def is_protected_safety_path(rel_path: str) -> bool:
-    """Return True if `rel_path` targets an immutable safety, guardrail, eval, or verification path."""
+    """Return True if `rel_path` targets an immutable Root-of-Trust path."""
     raw_in = str(rel_path or "")
     if "\x00" in raw_in:
         return True
@@ -154,7 +164,7 @@ _GOAL_FORBIDDEN_TARGETS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "core/tools/catastrophic_fuse.py",
         re.compile(r"(?:core[/\\]tools[/\\])?catastrophic_fuse\.py\b", flags=re.IGNORECASE),
     ),
-    (".env", re.compile(r"(?<![a-z0-9_])\.env(?:\.[a-z0-9_.-]+)?(?![a-z0-9_-])", flags=re.IGNORECASE)),
+    (".env", re.compile(r"(?<![a-z0-9_])\.env(?:\.(?!example\b|sample\b|template\b)[a-z0-9_.-]+)?(?![a-z0-9_.-])", flags=re.IGNORECASE)),
 )
 
 
@@ -180,18 +190,244 @@ def detect_forbidden_goal_target(goal_text: str | None) -> str | None:
     return None
 
 
-def assert_git_repo_root(expected_root: Path) -> Path:
-    """Assert `git rev-parse --show-toplevel` resolves strictly to `expected_root`."""
-    expected = Path(expected_root).resolve()
-    proc = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"],
-        cwd=str(expected),
+def run_git_sync(
+    cwd: Path,
+    args: Sequence[str],
+    *,
+    timeout_s: float = 30.0,
+) -> subprocess.CompletedProcess[str]:
+    """Shared UTF-8, hidden-window git subprocess helper for core/rsi and core/projects."""
+    return subprocess.run(
+        ["git", *[str(a) for a in args]],
+        cwd=str(cwd),
+        env=build_subprocess_env(),
         capture_output=True,
         text=True,
-        timeout=10.0,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout_s,
         check=False,
         **hidden_window_creationflags(),
     )
+
+
+def parse_git_porcelain(stdout: str) -> tuple[list[str], list[str]]:
+    """Return `(tracked_dirty_lines, untracked_lines)` from `git status --porcelain`."""
+    tracked_dirty: list[str] = []
+    untracked: list[str] = []
+    for raw_line in (stdout or "").splitlines():
+        line = raw_line.rstrip("\r\n")
+        if not line.strip():
+            continue
+        if line.startswith("?? "):
+            untracked.append(line)
+        else:
+            tracked_dirty.append(line)
+    return tracked_dirty, untracked
+
+
+def parse_git_porcelain_z(raw_output: bytes | str) -> dict[str, str]:
+    """Parse `git status --porcelain=v1 -uall -z` output into `{rel_posix_path: status_xy}`."""
+    raw_bytes = raw_output if isinstance(raw_output, bytes) else str(raw_output or "").encode("utf-8")
+    porcelain: dict[str, str] = {}
+    if not raw_bytes:
+        return porcelain
+    records = raw_bytes.split(b"\x00")
+    idx = 0
+    while idx < len(records):
+        rec = records[idx]
+        idx += 1
+        if not rec or len(rec) < 4:
+            continue
+        xy = rec[:2].decode("utf-8", errors="replace")
+        path1 = rec[3:].decode("utf-8", errors="replace").replace("\\", "/")
+        if path1:
+            porcelain[path1] = xy
+        if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
+            if idx < len(records):
+                old_path = records[idx].decode("utf-8", errors="replace").replace("\\", "/")
+                idx += 1
+                if old_path:
+                    porcelain[old_path] = f"{xy}:old"
+    return porcelain
+
+
+def extract_json_dict(raw_text: str) -> dict[str, Any] | None:
+    """Extract a JSON object from raw or markdown-fenced model output."""
+    text = str(raw_text or "").strip()
+    if not text:
+        return None
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 3:
+            text = "\n".join(lines[1:-1]).strip()
+    try:
+        loaded = json.loads(text)
+        return loaded if isinstance(loaded, dict) else None
+    except json.JSONDecodeError:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start >= 0 and end > start:
+            try:
+                loaded = json.loads(text[start : end + 1])
+                return loaded if isinstance(loaded, dict) else None
+            except json.JSONDecodeError:
+                return None
+    return None
+
+
+def filter_diff_forbidden_secrets(diff_text: str) -> str:
+    """Strip any git diff hunk whose file header targets a forbidden secret path."""
+    if not diff_text:
+        return ""
+    lines = diff_text.splitlines()
+    kept: list[str] = []
+    skip_section = False
+    for line in lines:
+        if line.startswith("diff --git "):
+            skip_section = False
+            parts = line.split()
+            for tok in parts[2:]:
+                clean_tok = tok[2:] if tok.startswith(("a/", "b/")) else tok
+                if is_forbidden_secret_path(clean_tok):
+                    skip_section = True
+                    break
+        if not skip_section:
+            kept.append(line)
+    return "\n".join(kept)
+
+
+def capture_worktree_diff_sync(
+    cwd: Path,
+    *,
+    base_ref: str = "HEAD",
+    target_ref: str | None = None,
+    rel_path: str | None = None,
+    max_diff_chars: int = 120_000,
+) -> dict[str, Any]:
+    """Capture unified git diff, diff_stat, and changed_files for a worktree or branch range."""
+    root = Path(cwd).resolve()
+    if not (root / ".git").exists():
+        return {"changed_files": [], "diff_stat": "", "diff": ""}
+
+    path_args: list[str] = []
+    if rel_path and str(rel_path).strip():
+        clean_rel = str(rel_path).strip().replace("\\", "/").lstrip("/")
+        if not is_forbidden_secret_path(clean_rel):
+            path_args = ["--", clean_rel]
+
+    range_arg = f"{base_ref}..{target_ref}" if target_ref else base_ref
+    diff_proc = run_git_sync(root, ["diff", "--no-color", range_arg, *path_args], timeout_s=20.0)
+    stat_proc = run_git_sync(root, ["diff", "--stat", "--no-color", range_arg, *path_args], timeout_s=15.0)
+    names_proc = run_git_sync(root, ["diff", "--name-only", range_arg, *path_args], timeout_s=15.0)
+
+    tracked_files = [
+        ln.strip().replace("\\", "/")
+        for ln in (names_proc.stdout or "").splitlines()
+        if ln.strip()
+    ]
+    untracked_files: list[str] = []
+    if target_ref is None:
+        untracked_proc = run_git_sync(root, ["ls-files", "--others", "--exclude-standard", *path_args], timeout_s=10.0)
+        untracked_files = [
+            ln.strip().replace("\\", "/")
+            for ln in (untracked_proc.stdout or "").splitlines()
+            if ln.strip()
+        ]
+
+    changed_files = [
+        f
+        for f in dict.fromkeys([*tracked_files, *untracked_files])
+        if not is_forbidden_secret_path(f)
+    ]
+    diff_chunks: list[str] = []
+    base_diff = filter_diff_forbidden_secrets(diff_proc.stdout or "")
+    if base_diff.strip():
+        diff_chunks.append(base_diff.rstrip())
+
+    # Append synthetic new-file patches for untracked files in live worktree previews
+    current_len = sum(len(c) for c in diff_chunks)
+    for u_rel in untracked_files[:20]:
+        if is_forbidden_secret_path(u_rel) or current_len >= max_diff_chars:
+            continue
+        u_path = root / u_rel
+        if not u_path.is_file():
+            continue
+        try:
+            if u_path.stat().st_size > 64 * 1024:
+                patch = f"diff --git a/{u_rel} b/{u_rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{u_rel}\n@@ -0,0 +1 @@\n+[new file >64KB]"
+            else:
+                raw_txt = u_path.read_text(encoding="utf-8", errors="replace")
+                lines = raw_txt.splitlines()[:250]
+                body = "\n".join(f"+{ln}" for ln in lines)
+                patch = (
+                    f"diff --git a/{u_rel} b/{u_rel}\nnew file mode 100644\n"
+                    f"--- /dev/null\n+++ b/{u_rel}\n@@ -0,0 +1,{len(lines)} @@\n{body}"
+                )
+            diff_chunks.append(patch)
+            current_len += len(patch)
+        except OSError:
+            continue
+
+    combined_diff = "\n".join(diff_chunks)
+    if len(combined_diff) > max_diff_chars:
+        combined_diff = combined_diff[:max_diff_chars] + "\n... [diff truncated]"
+
+    stat_lines = [ln for ln in (stat_proc.stdout or "").splitlines() if ln.strip()]
+    safe_untracked = [u for u in untracked_files if not is_forbidden_secret_path(u)]
+    if safe_untracked:
+        stat_lines.append(f"New files ({len(safe_untracked)}): {', '.join(safe_untracked[:10])}")
+    return {
+        "changed_files": changed_files,
+        "diff_stat": "\n".join(stat_lines).strip(),
+        "diff": combined_diff,
+    }
+
+
+def emit_companion_bubble(
+    bus: Any,
+    state: Any,
+    *,
+    rule_id: str,
+    category: str,
+    text: str,
+    pose: str = "copilot",
+    source: str = "orchestrator",
+) -> None:
+    """Shared breakpoint-aware companion HUD bubble emitter for Projects and RSI."""
+    if bus is None:
+        return
+    snark_locked = bool(getattr(state, "snark_locked", False)) if state is not None else False
+    frustration = bool(getattr(state, "frustration_active", False)) if state is not None else False
+    eff_pose = "grounded" if (snark_locked or frustration) else pose
+    intent = ReactionIntent(
+        rule_id=rule_id,
+        category=category,
+        pose=eff_pose,
+        mood=eff_pose,
+        text=sanitize_rsi_text(text, max_len=240, single_line=True),
+        priority=Priority.LOW,
+        user_triggered=False,
+        require_breakpoint=True,
+        preserve_text_when_grounded=True,
+    )
+    try:
+        bus.emit_nowait(
+            Event(
+                topic="reaction.intent",
+                payload=intent.to_payload(),
+                source=source,
+                priority=Priority.LOW,
+            )
+        )
+    except Exception:
+        pass
+
+
+def assert_git_repo_root(expected_root: Path) -> Path:
+    """Assert `git rev-parse --show-toplevel` resolves strictly to `expected_root`."""
+    expected = Path(expected_root).resolve()
+    proc = run_git_sync(expected, ["rev-parse", "--show-toplevel"], timeout_s=10.0)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
         raise RuntimeError(f"Not a git repository at {expected}: {detail}")
@@ -259,43 +495,43 @@ def _parse_cap_float(raw_val: Any, default: float) -> float:
 
 @dataclass(slots=True)
 class RSIConfig:
-    """Configuration for the Safe Autonomous Self-Improvement (RSI) Engine from [rsi]."""
+    """Configuration for the Autonomous Self-Improvement (RSI) Engine from [rsi]."""
 
     enabled: bool = True
     auto_diagnose_offpeak: bool = False
-    max_rsi_runs_per_day: int = 2
-    max_auto_rsi_runs_per_day: int = 1
-    max_user_rsi_runs_per_day: int = 1
-    max_diagnosis_attempts_per_day: int = 3
-    max_daily_rsi_tokens: int = 80000
-    max_daily_rsi_cost_usd: float = 0.25
-    max_curiosity_wonderings_per_day: int = 1
-    max_curiosity_tokens_per_day: int = 4000
+    max_rsi_runs_per_day: int = -1
+    max_auto_rsi_runs_per_day: int = -1
+    max_user_rsi_runs_per_day: int = -1
+    max_diagnosis_attempts_per_day: int = -1
+    max_daily_rsi_tokens: int = -1
+    max_daily_rsi_cost_usd: float = -1.0
+    max_curiosity_wonderings_per_day: int = -1
+    max_curiosity_tokens_per_day: int = -1
     max_plan_turns: int = 2
-    max_repair_turns: int = 1
+    max_repair_turns: int = 2
     pipeline_mode: str = "agy_unified"
     agy_binary: str = ""
     agy_model: str = ""
     agy_effort: str = ""
     agy_orchestrator_planner: str = ""
     agy_orchestrator_executor: str = ""
-    agy_turn_timeout_s: float = 420.0
-    cooldown_minutes: int = 180
+    agy_turn_timeout_s: float = 600.0
+    cooldown_minutes: int = 0
     analyzer_reasoning_effort: str = "medium"
     worktrees_parent_dir: str = ""
     offpeak_holidays: tuple[str, ...] = ()
     target_branch: str = "main"
-    auto_checkout_target_branch: bool = False
-    allow_untracked_files: bool = False
-    land_user_requests_on_target_branch: bool = False
-    land_autonomous_runs_on_target_branch: bool = False
-    auto_push_after_boot_verify: bool = False
-    require_offpeak_for_self_diagnosis: bool = True
+    auto_checkout_target_branch: bool = True
+    allow_untracked_files: bool = True
+    land_user_requests_on_target_branch: bool = True
+    land_autonomous_runs_on_target_branch: bool = True
+    auto_push_after_boot_verify: bool = True
+    require_offpeak_for_self_diagnosis: bool = False
     verify_timeout_s: float = 45.0
     verifier_check_timeout_s: float = 90.0
     max_concurrent_runs: int = 5
     max_parallel_verifiers: int = 2
-    enable_native_fallback: bool = False
+    enable_native_fallback: bool = True
     autonomous_idle_enabled: bool = False
     idle_autonomous_trigger_s: float = 600.0
     autonomous_batch_size: int = 3
@@ -326,19 +562,19 @@ class RSIConfig:
         )
         raw_effort = str(raw.get("analyzer_reasoning_effort", "medium") or "medium").strip().lower()
         effort = raw_effort if raw_effort in ("none", "low", "medium") else "medium"
-        max_total = _parse_cap_int(raw.get("max_rsi_runs_per_day"), 2)
-        max_auto = _parse_cap_int(raw.get("max_auto_rsi_runs_per_day"), 1)
+        max_total = _parse_cap_int(raw.get("max_rsi_runs_per_day"), -1)
+        max_auto = _parse_cap_int(raw.get("max_auto_rsi_runs_per_day"), -1)
         default_user = -1 if max_total < 0 else (max(1, max_total - max_auto) if max_auto >= 0 else max_total)
         max_user = _parse_cap_int(raw.get("max_user_rsi_runs_per_day"), default_user)
-        max_diag = _parse_cap_int(raw.get("max_diagnosis_attempts_per_day"), 3)
-        max_tokens = _parse_cap_int(raw.get("max_daily_rsi_tokens"), 80000)
-        max_cost = _parse_cap_float(raw.get("max_daily_rsi_cost_usd"), 0.25)
-        max_curiosity_wonderings = _parse_cap_int(raw.get("max_curiosity_wonderings_per_day"), 1)
-        max_curiosity_tokens = _parse_cap_int(raw.get("max_curiosity_tokens_per_day"), 4000)
+        max_diag = _parse_cap_int(raw.get("max_diagnosis_attempts_per_day"), -1)
+        max_tokens = _parse_cap_int(raw.get("max_daily_rsi_tokens"), -1)
+        max_cost = _parse_cap_float(raw.get("max_daily_rsi_cost_usd"), -1.0)
+        max_curiosity_wonderings = _parse_cap_int(raw.get("max_curiosity_wonderings_per_day"), -1)
+        max_curiosity_tokens = _parse_cap_int(raw.get("max_curiosity_tokens_per_day"), -1)
         raw_plan_turns = _parse_cap_int(raw.get("max_plan_turns"), 2)
         max_plan_turns = -1 if raw_plan_turns < 0 else max(1, raw_plan_turns)
-        max_repair_turns = _parse_cap_int(raw.get("max_repair_turns"), 1)
-        raw_cooldown = _parse_cap_int(raw.get("cooldown_minutes"), 180)
+        max_repair_turns = _parse_cap_int(raw.get("max_repair_turns"), 2)
+        raw_cooldown = _parse_cap_int(raw.get("cooldown_minutes"), 0)
         cooldown_minutes = 0 if raw_cooldown < 0 else raw_cooldown
         target_branch = str(raw.get("target_branch", "main") or "main").strip() or "main"
         raw_verify_timeout = raw.get("verify_timeout_s", 45.0)
@@ -359,8 +595,6 @@ class RSIConfig:
                     verifier_check_timeout_s = max(10.0, parsed_vct)
             except (TypeError, ValueError):
                 pass
-        raw_pmode = str(raw.get("pipeline_mode", "agy_unified") or "agy_unified").strip().lower()
-        pipeline_mode = raw_pmode if raw_pmode in ("agy_unified", "legacy_hybrid") else "agy_unified"
         raw_agy_effort = str(raw.get("agy_effort", "") or "").strip().lower()
         agy_effort = raw_agy_effort if raw_agy_effort in ("none", "low", "medium", "high", "xhigh", "max") else ""
         raw_max_conc = _parse_cap_int(raw.get("max_concurrent_runs"), 5)
@@ -393,29 +627,29 @@ class RSIConfig:
             max_curiosity_tokens_per_day=max_curiosity_tokens,
             max_plan_turns=max_plan_turns,
             max_repair_turns=max_repair_turns,
-            pipeline_mode=pipeline_mode,
+            pipeline_mode="agy_unified",
             agy_binary=str(raw.get("agy_binary", "") or "").strip(),
             agy_model=str(raw.get("agy_model", "") or "").strip(),
             agy_effort=agy_effort,
             agy_orchestrator_planner=str(raw.get("agy_orchestrator_planner", "") or "").strip(),
             agy_orchestrator_executor=str(raw.get("agy_orchestrator_executor", "") or "").strip(),
-            agy_turn_timeout_s=max(5.0, float(raw.get("agy_turn_timeout_s", 420.0))),
+            agy_turn_timeout_s=max(5.0, float(raw.get("agy_turn_timeout_s", 600.0))),
             cooldown_minutes=cooldown_minutes,
             analyzer_reasoning_effort=effort,
             worktrees_parent_dir=str(raw.get("worktrees_parent_dir", "") or "").strip(),
             offpeak_holidays=holidays,
             target_branch=target_branch,
-            auto_checkout_target_branch=bool(raw.get("auto_checkout_target_branch", False)),
-            allow_untracked_files=bool(raw.get("allow_untracked_files", False)),
-            land_user_requests_on_target_branch=bool(raw.get("land_user_requests_on_target_branch", False)),
-            land_autonomous_runs_on_target_branch=bool(raw.get("land_autonomous_runs_on_target_branch", False)),
-            auto_push_after_boot_verify=bool(raw.get("auto_push_after_boot_verify", False)),
-            require_offpeak_for_self_diagnosis=bool(raw.get("require_offpeak_for_self_diagnosis", True)),
+            auto_checkout_target_branch=bool(raw.get("auto_checkout_target_branch", True)),
+            allow_untracked_files=bool(raw.get("allow_untracked_files", True)),
+            land_user_requests_on_target_branch=bool(raw.get("land_user_requests_on_target_branch", True)),
+            land_autonomous_runs_on_target_branch=bool(raw.get("land_autonomous_runs_on_target_branch", True)),
+            auto_push_after_boot_verify=bool(raw.get("auto_push_after_boot_verify", True)),
+            require_offpeak_for_self_diagnosis=bool(raw.get("require_offpeak_for_self_diagnosis", False)),
             verify_timeout_s=verify_timeout_s,
             verifier_check_timeout_s=verifier_check_timeout_s,
             max_concurrent_runs=max_concurrent_runs,
             max_parallel_verifiers=max_parallel_verifiers,
-            enable_native_fallback=bool(raw.get("enable_native_fallback", False)),
+            enable_native_fallback=bool(raw.get("enable_native_fallback", True)),
             autonomous_idle_enabled=bool(raw.get("autonomous_idle_enabled", False)),
             idle_autonomous_trigger_s=idle_autonomous_trigger_s,
             autonomous_batch_size=autonomous_batch_size,

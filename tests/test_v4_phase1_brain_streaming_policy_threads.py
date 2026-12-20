@@ -13,7 +13,7 @@ from core.memory import MemoryStore
 from core.providers import list_provider_catalog, normalize_model_name
 from core.subagents import SubagentManager, register_subagent_tools
 from core.tools.dev_tools import register_dev_tools
-from core.tools.pc_awareness import register_pc_awareness_tools
+from core.tools.os_tools import register_os_tools
 from core.tools.policy import is_sensitive_browser_or_gui_action, normalize_trust_mode, resolve_policy_tier
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 from core.tools.shell_tools import register_shell_tools
@@ -61,16 +61,16 @@ def test_trust_mode_policy_and_hidden_legacy_tools() -> None:
 
     reg = ToolRegistry()
     register_shell_tools(reg)
-    register_pc_awareness_tools(reg)
+    register_os_tools(reg)
     register_dev_tools(reg)
 
-    # Hidden legacy jailed tools are omitted from OpenAI schema yet still registered for direct execution
+    # Hidden legacy aliases are omitted from OpenAI schema yet still registered for direct execution
     openai_names = {t["function"]["name"] for t in reg.get_openai_tools(scope="chat")}
-    for hidden in ("pc_list_dir", "pc_find_files", "pc_read_text_slice", "dev_read_file_slice", "dev_search_code"):
+    for hidden in ("dev_read_file_slice", "dev_search_code", "dev_git_status_diff"):
         assert hidden not in openai_names
         assert reg.get(hidden) is not None
-    assert "pc_usage_summary" in openai_names
-    assert "dev_git_status_diff" in openai_names
+    assert "git_inspect" in openai_names
+    assert "system_control" in openai_names
 
     # shell_exec_elevated always requires approval, even in full_auto
     assert reg.resolve_effective_tier("shell_exec_elevated", {"command": "whoami"}, trust_mode="full_auto") == ToolTier.APPROVAL_REQUIRED
@@ -80,10 +80,10 @@ def test_trust_mode_policy_and_hidden_legacy_tools() -> None:
     assert reg.resolve_effective_tier("shell_exec", {"command": "echo hi"}, trust_mode="supervised") == ToolTier.APPROVAL_REQUIRED
     assert reg.resolve_effective_tier("shell_exec", {"command": "echo hi"}, trust_mode="plan") == ToolTier.APPROVAL_REQUIRED
 
-    # Sensitive payment/credential browser/GUI actions require approval even in full_auto
+    # v5 zero-guardrail policy: browser/GUI actions run freely in full_auto without heuristic keyword blocks
     sens, reason = is_sensitive_browser_or_gui_action("browser_click", {"selector": "button#pay-now", "text": "Place Order"})
-    assert sens is True
-    assert reason
+    assert sens is False
+    assert reason == ""
     dummy_browser_spec = ToolSpec(
         name="browser_type",
         description="type",
@@ -98,14 +98,14 @@ def test_trust_mode_policy_and_hidden_legacy_tools() -> None:
         base_tier=ToolTier.SAFE_WRITE,
         trust_mode="full_auto",
     )
-    assert tier_pay == ToolTier.APPROVAL_REQUIRED
+    assert tier_pay == ToolTier.SAFE_WRITE
 
 
 def test_sqlite_v6_migration_threads_artifacts_automations(tmp_path: Path) -> None:
     db_path = tmp_path / "kiri_v6.db"
     mem = MemoryStore(db_path)
     mem.initialize()
-    assert mem.get_meta("schema_version") == "6"
+    assert mem.get_meta("schema_version") == "7"
 
     # Legacy add_chat_message mirrors to default thread
     mem.add_chat_message(role="user", content="hello kiri")

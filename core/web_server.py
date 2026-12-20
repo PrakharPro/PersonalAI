@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import inspect
 import json
 import logging
 import mimetypes
 import os
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import time
 import uuid
 from collections.abc import Mapping
@@ -25,12 +29,30 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from core.bus import Event, Priority
-from core.personalities import save_persona_settings_file
 from core.providers import list_provider_catalog
 from core.rsi.config import assert_git_repo_root, is_forbidden_secret_path, sanitize_rsi_text
 from core.tools.approval_cards import build_approval_card
 from core.tools.policy import normalize_trust_mode
-from core.tools.workspace import hidden_window_creationflags, is_reparse_or_junction
+
+try:
+    from core.tools.workspace import hidden_window_creationflags, is_reparse_or_junction
+except ImportError:
+    _REPARSE_ATTR = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
+
+    def hidden_window_creationflags() -> dict[str, Any]:
+        if sys.platform == "win32":
+            return {"creationflags": int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))}
+        return {}
+
+    def is_reparse_or_junction(path: Path) -> bool:
+        try:
+            st_res = os.lstat(path)
+            if stat.S_ISLNK(st_res.st_mode):
+                return True
+            return bool(getattr(st_res, "st_file_attributes", 0) & _REPARSE_ATTR)
+        except OSError:
+            return False
+
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +60,7 @@ _THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _MAX_UPLOAD_FILE_BYTES = 20 * 1024 * 1024
 _MAX_UPLOAD_REQUEST_BYTES = 25 * 1024 * 1024
-_MAX_UPLOAD_FILES = 5
+_MAX_UPLOAD_FILES = 20
 _RASTER_EXT_MIMES: dict[str, str] = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -65,10 +87,38 @@ _TEXT_CODE_EXTS: frozenset[str] = frozenset(
         ".js",
         ".jsx",
         ".css",
+        ".scss",
+        ".less",
         ".sql",
         ".sh",
         ".ps1",
+        ".bat",
+        ".cmd",
         ".log",
+        ".rs",
+        ".go",
+        ".java",
+        ".c",
+        ".cpp",
+        ".h",
+        ".hpp",
+        ".cs",
+        ".rb",
+        ".php",
+        ".swift",
+        ".kt",
+        ".scala",
+        ".graphql",
+        ".prisma",
+        ".proto",
+        ".ipynb",
+        ".dockerfile",
+        ".ini",
+        ".cfg",
+        ".conf",
+        ".vue",
+        ".svelte",
+        ".astro",
     }
 )
 _DOC_EXTS: frozenset[str] = frozenset({".pdf", ".docx", ".xlsx"})
@@ -79,6 +129,25 @@ _TERMINAL_PROJECT_STATUSES: frozenset[str] = frozenset(
 _ACTIVE_WORKER_STATUSES: frozenset[str] = frozenset({"queued", "running", "requeued"})
 _ACTIVE_RSI_STATUSES: frozenset[str] = frozenset(
     {"queued", "diagnosing", "planning", "building", "verifying", "queued_for_merge", "merging", "running"}
+)
+_IGNORED_WALK_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        "node_modules",
+        "__pycache__",
+        ".venv",
+        "venv",
+        "dist",
+        "build",
+        ".next",
+        ".nuxt",
+        "target",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".rsi_worktrees",
+        "project_worktrees",
+    }
 )
 
 
@@ -177,6 +246,36 @@ def _get_repo_root(wctx: WorkbenchContext) -> Path:
     return Path(__file__).resolve().parent.parent.resolve(strict=False)
 
 
+def _resolve_workspace_root(wctx: WorkbenchContext, explicit_ws: str | None = None) -> Path:
+    raw = str(
+        explicit_ws
+        or (getattr(wctx.state, "active_workspace_path", "") if wctx.state else "")
+        or ""
+    ).strip()
+    if raw:
+        cand = Path(os.path.expandvars(os.path.expanduser(raw))).resolve(strict=False)
+        if cand.is_dir():
+            return cand
+    return _get_repo_root(wctx)
+
+
+def _resolve_workspace_file_path(ws_root: Path, raw_rel_or_abs: str) -> tuple[Path, str] | None:
+    cleaned = str(raw_rel_or_abs or "").strip()
+    if not cleaned or _CTRL_CHARS_RE.search(cleaned):
+        return None
+    root_resolved = ws_root.resolve(strict=False)
+    cand = Path(cleaned)
+    target = cand.resolve(strict=False) if cand.is_absolute() else (root_resolved / cand).resolve(strict=False)
+    try:
+        rel = target.relative_to(root_resolved)
+    except ValueError:
+        return None
+    rel_posix = rel.as_posix()
+    if not rel_posix or rel_posix == "." or rel_posix.startswith(".git/"):
+        return None
+    return target, rel_posix
+
+
 def _get_git_target_branch(wctx: WorkbenchContext) -> str:
     cfg = wctx.config or {}
     rsi_cfg = cfg.get("rsi", {}) if isinstance(cfg.get("rsi"), Mapping) else {}
@@ -185,7 +284,7 @@ def _get_git_target_branch(wctx: WorkbenchContext) -> str:
 
 
 def _is_safe_git_stage_path(rel_path: str) -> bool:
-    """Return True if `rel_path` is safe to auto-stage on main (excludes .git, data/, and secrets)."""
+    """Return True if `rel_path` is safe to auto-stage (excludes .git, data/, and secrets)."""
     raw = str(rel_path or "").strip().replace("\\", "/")
     while raw.startswith("./"):
         raw = raw[2:]
@@ -239,7 +338,33 @@ def _git_run_sync(repo_root: Path, args: list[str], *, timeout: float = 30.0) ->
     )
 
 
-def _inspect_main_git_status_sync(repo_root: Path, target_branch: str) -> dict[str, Any]:
+def _resolve_git_repo_and_target_sync(
+    wctx: WorkbenchContext,
+    explicit_workspace: str | None = None,
+) -> tuple[Path, str, bool]:
+    """Resolve `(git_root, target_branch, is_external_workspace)`."""
+    kiri_root = _get_repo_root(wctx)
+    default_target = _get_git_target_branch(wctx)
+    ws_raw = str(explicit_workspace or "").strip()
+    if ws_raw:
+        cand = Path(os.path.expandvars(os.path.expanduser(ws_raw))).resolve(strict=False)
+        if cand.is_dir():
+            top_proc = _git_run_sync(cand, ["rev-parse", "--show-toplevel"], timeout=5.0)
+            if top_proc.returncode == 0 and (top_proc.stdout or "").strip():
+                git_top = Path((top_proc.stdout or "").strip()).resolve(strict=False)
+                if git_top != kiri_root.resolve(strict=False):
+                    br_proc = _git_run_sync(git_top, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=5.0)
+                    cur_br = (br_proc.stdout or "").strip() if br_proc.returncode == 0 else "main"
+                    return git_top, (cur_br or "main"), True
+    return kiri_root, default_target, False
+
+
+def _inspect_main_git_status_sync(
+    repo_root: Path,
+    target_branch: str,
+    *,
+    allow_any_branch: bool = False,
+) -> dict[str, Any]:
     root = assert_git_repo_root(repo_root)
     branch_proc = _git_run_sync(root, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=10.0)
     branch = (branch_proc.stdout or "").strip() if branch_proc.returncode == 0 else ""
@@ -250,14 +375,16 @@ def _inspect_main_git_status_sync(repo_root: Path, target_branch: str) -> dict[s
     origin_proc = _git_run_sync(root, ["remote", "get-url", "origin"], timeout=10.0)
     has_origin = origin_proc.returncode == 0
 
+    eff_target = branch if (allow_any_branch and branch and branch != "HEAD") else target_branch
+
     ahead_count = 0
     behind_count = 0
     if has_origin and head_sha:
-        ref_proc = _git_run_sync(root, ["rev-parse", "--verify", f"origin/{target_branch}"], timeout=10.0)
+        ref_proc = _git_run_sync(root, ["rev-parse", "--verify", f"origin/{eff_target}"], timeout=10.0)
         if ref_proc.returncode == 0:
             lr_proc = _git_run_sync(
                 root,
-                ["rev-list", "--left-right", "--count", f"HEAD...origin/{target_branch}"],
+                ["rev-list", "--left-right", "--count", f"HEAD...origin/{eff_target}"],
                 timeout=10.0,
             )
             if lr_proc.returncode == 0:
@@ -287,16 +414,17 @@ def _inspect_main_git_status_sync(repo_root: Path, target_branch: str) -> dict[s
         else:
             skipped_sensitive.append(p)
 
-    on_target = branch == target_branch
+    on_target = (branch != "" and branch != "HEAD") if allow_any_branch else (branch == target_branch)
     return {
         "ok": True,
+        "workspace": str(root),
         "branch": branch,
-        "target_branch": target_branch,
+        "target_branch": eff_target,
         "on_target_branch": on_target,
         "has_origin": has_origin,
         "head_sha": head_sha,
         "dirty_count": len(safe_paths),
-        "dirty_files": safe_paths[:50],
+        "dirty_files": safe_paths[:80],
         "skipped_sensitive": skipped_sensitive[:50],
         "ahead_count": ahead_count,
         "behind_count": behind_count,
@@ -304,13 +432,71 @@ def _inspect_main_git_status_sync(repo_root: Path, target_branch: str) -> dict[s
     }
 
 
+def _inspect_git_diff_sync(repo_root: Path, file_path: str | None = None) -> dict[str, Any]:
+    root = assert_git_repo_root(repo_root)
+    branch_proc = _git_run_sync(root, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=10.0)
+    branch = (branch_proc.stdout or "").strip() if branch_proc.returncode == 0 else ""
+
+    clean_file = str(file_path or "").strip().replace("\\", "/").lstrip("./")
+    if clean_file and (".." in clean_file.split("/") or not _is_safe_git_stage_path(clean_file)):
+        return {
+            "ok": False,
+            "workspace": str(root),
+            "branch": branch,
+            "file": clean_file,
+            "diff": "",
+            "error": "Path is restricted or outside safe repository scope.",
+        }
+
+    args = ["diff", "HEAD"]
+    if clean_file:
+        args.extend(["--", clean_file])
+    diff_proc = _git_run_sync(root, args, timeout=15.0)
+    diff_text = diff_proc.stdout or ""
+
+    # If file is untracked, build a synthetic unified diff so CanvasPane renders green additions
+    if clean_file and not diff_text.strip():
+        cand = (root / clean_file).resolve(strict=False)
+        try:
+            cand.relative_to(root.resolve(strict=False))
+            if cand.is_file() and cand.stat().st_size <= 256 * 1024:
+                raw_txt = cand.read_text(encoding="utf-8", errors="replace")
+                lines = raw_txt.splitlines()
+                plus_lines = "\n".join(f"+{ln}" for ln in lines[:800])
+                diff_text = (
+                    f"diff --git a/{clean_file} b/{clean_file}\n"
+                    f"new file mode 100644\n"
+                    f"--- /dev/null\n"
+                    f"+++ b/{clean_file}\n"
+                    f"@@ -0,0 +1,{min(len(lines), 800)} @@\n"
+                    f"{plus_lines}\n"
+                )
+        except (OSError, ValueError):
+            pass
+
+    if len(diff_text) > 200_000:
+        diff_text = diff_text[:200_000] + "\n... [diff truncated at 200 KB]\n"
+
+    return {
+        "ok": True,
+        "workspace": str(root),
+        "branch": branch,
+        "file": clean_file,
+        "diff": diff_text,
+    }
+
+
 def _commit_and_push_main_sync(
     repo_root: Path,
     target_branch: str,
     commit_message: str | None = None,
+    *,
+    allow_any_branch: bool = False,
+    selected_files: list[str] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     root = assert_git_repo_root(repo_root)
-    status = _inspect_main_git_status_sync(root, target_branch)
+    status = _inspect_main_git_status_sync(root, target_branch, allow_any_branch=allow_any_branch)
+    eff_branch = str(status["target_branch"] or target_branch)
 
     if not status["on_target_branch"]:
         return 409, {
@@ -330,7 +516,7 @@ def _commit_and_push_main_sync(
             "ok": False,
             "error": "Git remote 'origin' is not configured.",
             "branch": status["branch"],
-            "target_branch": target_branch,
+            "target_branch": eff_branch,
             "committed": False,
             "pushed": False,
         }
@@ -346,15 +532,20 @@ def _commit_and_push_main_sync(
         }
 
     all_paths = _parse_git_porcelain_z(st_proc.stdout or "")
+    selected_set = {
+        str(x).strip().replace("\\", "/").lstrip("./")
+        for x in (selected_files or [])
+        if str(x).strip()
+    }
     safe_paths: list[str] = []
     skipped_sensitive: list[str] = []
     for p in all_paths:
-        if _is_safe_git_stage_path(p):
-            safe_paths.append(p)
-        else:
+        norm_p = p.replace("\\", "/").lstrip("./")
+        if not _is_safe_git_stage_path(p):
             skipped_sensitive.append(p)
+        elif not selected_set or norm_p in selected_set:
+            safe_paths.append(p)
 
-    # Stage safe changes in chunks of 100 to avoid Windows command-line length limits.
     chunk_size = 100
     for idx in range(0, len(safe_paths), chunk_size):
         chunk = safe_paths[idx : idx + chunk_size]
@@ -369,7 +560,6 @@ def _commit_and_push_main_sync(
                 "skipped_sensitive": skipped_sensitive[:50],
             }
 
-    # Safety belt: ensure no forbidden/sensitive path was pre-staged in the index.
     cached_proc = _git_run_sync(root, ["diff", "--cached", "--name-only", "-z"], timeout=15.0)
     cached_paths = [p for p in (cached_proc.stdout or "").split("\x00") if p] if cached_proc.returncode == 0 else []
     unsafe_cached = [p for p in cached_paths if not _is_safe_git_stage_path(p)]
@@ -413,7 +603,7 @@ def _commit_and_push_main_sync(
     if not committed and ahead_before <= 0:
         return 200, {
             "ok": True,
-            "branch": target_branch,
+            "branch": eff_branch,
             "committed": False,
             "commit_sha": commit_sha,
             "commit_message": "",
@@ -423,16 +613,16 @@ def _commit_and_push_main_sync(
             "staged_files": [],
             "skipped_sensitive": skipped_sensitive[:50],
             "ahead_before": 0,
-            "message": f"Branch '{target_branch}' is already up to date with origin/{target_branch}.",
+            "message": f"Branch '{eff_branch}' is already up to date with origin/{eff_branch}.",
         }
 
-    push_proc = _git_run_sync(root, ["push", "origin", target_branch], timeout=60.0)
+    push_proc = _git_run_sync(root, ["push", "origin", eff_branch], timeout=60.0)
     if push_proc.returncode != 0:
         err = sanitize_rsi_text(push_proc.stderr or push_proc.stdout, max_len=500, single_line=True)
         return 500, {
             "ok": False,
             "error": f"git push failed: {err}",
-            "branch": target_branch,
+            "branch": eff_branch,
             "committed": committed,
             "commit_sha": commit_sha,
             "commit_message": commit_msg_used,
@@ -450,10 +640,10 @@ def _commit_and_push_main_sync(
     if ahead_before > 0:
         summary_parts.append(f"pushed {ahead_before + (1 if committed else 0)} commit(s)")
     else:
-        summary_parts.append("pushed to origin/" + target_branch)
+        summary_parts.append("pushed to origin/" + eff_branch)
     return 200, {
         "ok": True,
-        "branch": target_branch,
+        "branch": eff_branch,
         "committed": committed,
         "commit_sha": commit_sha,
         "commit_message": commit_msg_used,
@@ -463,8 +653,111 @@ def _commit_and_push_main_sync(
         "staged_files": cached_paths[:50],
         "skipped_sensitive": skipped_sensitive[:50],
         "ahead_before": ahead_before,
-        "message": f"Synced {target_branch} ({', '.join(summary_parts)}) @ {commit_sha}.",
+        "message": f"Synced {eff_branch} ({', '.join(summary_parts)}) @ {commit_sha}.",
     }
+
+
+def _fuzzy_score_path(rel_lower: str, base_lower: str, query: str) -> int | None:
+    if not query:
+        return 100 - min(len(rel_lower), 80)
+    if base_lower == query:
+        return 1000
+    if base_lower.startswith(query):
+        return 850 - min(len(rel_lower), 80)
+    if query in base_lower:
+        return 700 - min(len(rel_lower), 80)
+    if query in rel_lower:
+        return 550 - min(len(rel_lower), 80)
+    # Subsequence match on relative path
+    qi = 0
+    qlen = len(query)
+    for ch in rel_lower:
+        if ch == query[qi]:
+            qi += 1
+            if qi == qlen:
+                return 300 - min(len(rel_lower), 120)
+    return None
+
+
+def _list_workspace_files_sync(base: Path, query: str, limit: int = 50) -> list[dict[str, Any]]:
+    if not base.is_dir():
+        return []
+    q = query.strip().lower().replace("\\", "/")
+    candidates: list[tuple[int, str, str, bool]] = []
+    used_git = False
+
+    if (base / ".git").exists():
+        proc = _git_run_sync(base, ["ls-files", "-co", "--exclude-standard", "-z"], timeout=3.0)
+        if proc.returncode == 0 and proc.stdout:
+            used_git = True
+            seen_dirs: set[str] = set()
+            for rel_raw in proc.stdout.split("\x00"):
+                rel = rel_raw.strip().replace("\\", "/")
+                if not rel:
+                    continue
+                parts = rel.split("/")
+                if any(seg in _IGNORED_WALK_DIRS for seg in parts[:-1]):
+                    continue
+                if not q:
+                    # Without query, surface top-level directories + files cleanly first
+                    if len(parts) > 1:
+                        top_d = parts[0]
+                        if top_d not in seen_dirs:
+                            seen_dirs.add(top_d)
+                            candidates.append((950, top_d, str(base / top_d), True))
+                        continue
+                score = _fuzzy_score_path(rel.lower(), parts[-1].lower(), q)
+                if score is not None:
+                    candidates.append((score, rel, str(base / Path(rel)), False))
+
+    if not used_git:
+        visited = 0
+        try:
+            for root_str, dirs, files in os.walk(base):
+                dirs[:] = [
+                    d
+                    for d in sorted(dirs, key=str.lower)
+                    if d not in _IGNORED_WALK_DIRS and not (d.startswith(".") and d != ".github")
+                ]
+                root_p = Path(root_str)
+                try:
+                    rel_dir = root_p.relative_to(base).as_posix()
+                except ValueError:
+                    continue
+                if rel_dir == ".":
+                    rel_dir = ""
+                if not q and rel_dir:
+                    continue
+                for d in dirs:
+                    rel_p = f"{rel_dir}/{d}" if rel_dir else d
+                    sc = _fuzzy_score_path(rel_p.lower(), d.lower(), q)
+                    if sc is not None:
+                        candidates.append((sc + 15, rel_p, str(root_p / d), True))
+                for f in sorted(files, key=str.lower):
+                    if f.startswith(".") and f not in (".env.example", ".gitignore"):
+                        continue
+                    visited += 1
+                    rel_p = f"{rel_dir}/{f}" if rel_dir else f
+                    sc = _fuzzy_score_path(rel_p.lower(), f.lower(), q)
+                    if sc is not None:
+                        candidates.append((sc, rel_p, str(root_p / f), False))
+                    if visited >= 6000:
+                        break
+                if visited >= 6000:
+                    break
+        except OSError:
+            pass
+
+    candidates.sort(key=lambda item: (-item[0], not item[3], item[1].lower()))
+    return [
+        {
+            "name": rel,
+            "rel_path": rel,
+            "path": full_p,
+            "is_dir": is_dir,
+        }
+        for _, rel, full_p, is_dir in candidates[:limit]
+    ]
 
 
 async def _json_body(request: Request) -> dict[str, Any]:
@@ -483,7 +776,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
     dist_dir = Path(wctx.web_dist_dir) if wctx.web_dist_dir is not None else default_dist
     git_push_lock = asyncio.Lock()
 
-    async def _collect_runs() -> dict[str, list[dict[str, Any]]]:
+    async def _collect_runs() -> dict[str, Any]:
         from core.tools.shell_tools import get_background_process_manager
 
         mem = wctx.memory
@@ -607,6 +900,8 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                     "status": str(rr.get("status") or ""),
                     "phase": str(live_stage or rr.get("status") or "") if is_active_rr else str(rr.get("status") or ""),
                     "summary": str(rr.get("title") or rr.get("slug") or ""),
+                    "diff_stat": str(rr.get("diff_stat") or ""),
+                    "error": str(rr.get("error") or ""),
                     "builder_backend": str(rr.get("builder_backend") or ""),
                     "campaign_id": rr.get("campaign_id"),
                     "thread_id": str(live_tid or "default"),
@@ -626,7 +921,11 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             if (mem and hasattr(mem, "list_rsi_backlog"))
             else []
         )
-        mq_obj = getattr(rsi_orch, "_merge_queue", None) if rsi_orch is not None else None
+        mq_obj = (
+            (getattr(rsi_orch, "merge_queue", None) or getattr(rsi_orch, "_merge_queue", None))
+            if rsi_orch is not None
+            else None
+        )
         if mq_obj is None and st is not None:
             mq_obj = getattr(st, "rsi_merge_queue", None)
         merge_queue = (
@@ -790,6 +1089,83 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         threads = await asyncio.to_thread(mem.list_threads, limit=200)
         return JSONResponse({"ok": True, "threads": threads})
 
+    async def api_search_threads(request: Request) -> JSONResponse:
+        mem = wctx.memory
+        q = str(request.query_params.get("q") or "").strip()
+        if not q or not mem:
+            return JSONResponse({"ok": True, "results": []})
+
+        def _search_sync() -> list[dict[str, Any]]:
+            q_low = q.lower()
+            threads = mem.list_threads(limit=200) if hasattr(mem, "list_threads") else []
+            title_map = {str(t.get("id") or ""): str(t.get("title") or "Chat") for t in threads}
+            results: list[dict[str, Any]] = []
+
+            # Fast direct SQLite search on thread_messages if connection is accessible
+            conn_fn = getattr(mem, "_require_conn", None)
+            lock_obj = getattr(mem, "_lock", None)
+            if callable(conn_fn) and lock_obj is not None:
+                try:
+                    with lock_obj:
+                        conn = conn_fn()
+                        rows = conn.execute(
+                            """
+                            SELECT id, thread_id, role, content, created_at
+                            FROM thread_messages
+                            WHERE LOWER(content) LIKE ?
+                            ORDER BY created_at DESC, id DESC
+                            LIMIT 30
+                            """,
+                            (f"%{q_low}%",),
+                        ).fetchall()
+                    for r in rows:
+                        tid_s = str(r["thread_id"] or "default")
+                        body_s = str(r["content"] or "")
+                        pos = body_s.lower().find(q_low)
+                        start = max(0, pos - 48) if pos >= 0 else 0
+                        snippet = body_s[start : start + 140].replace("\n", " ").strip()
+                        if start > 0:
+                            snippet = "…" + snippet
+                        results.append(
+                            {
+                                "thread_id": tid_s,
+                                "thread_title": title_map.get(tid_s, tid_s),
+                                "message_id": int(r["id"]),
+                                "role": str(r["role"] or "assistant"),
+                                "snippet": snippet,
+                                "created_at": str(r["created_at"] or ""),
+                            }
+                        )
+                    return results
+                except Exception:
+                    pass
+
+            # Fallback scan via list_thread_messages
+            if hasattr(mem, "list_thread_messages"):
+                for t in threads[:30]:
+                    tid_s = str(t.get("id") or "")
+                    if not tid_s:
+                        continue
+                    for m in reversed(mem.list_thread_messages(tid_s, limit=80)):
+                        body_s = str(m.get("content") or m.get("text") or "")
+                        if q_low in body_s.lower():
+                            results.append(
+                                {
+                                    "thread_id": tid_s,
+                                    "thread_title": title_map.get(tid_s, tid_s),
+                                    "message_id": m.get("id"),
+                                    "role": str(m.get("role") or "assistant"),
+                                    "snippet": body_s[:140].replace("\n", " "),
+                                    "created_at": str(m.get("created_at") or ""),
+                                }
+                            )
+                            if len(results) >= 30:
+                                return results
+            return results
+
+        found = await asyncio.to_thread(_search_sync)
+        return JSONResponse({"ok": True, "results": found})
+
     async def api_create_thread(request: Request) -> JSONResponse:
         mem = wctx.memory
         if not mem or not hasattr(mem, "create_thread"):
@@ -807,6 +1183,24 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             if thread["workspace_path"]:
                 wctx.state.active_workspace_path = thread["workspace_path"]
         return JSONResponse({"ok": True, "thread": thread})
+
+    async def api_activate_thread(request: Request) -> JSONResponse:
+        mem = wctx.memory
+        tid = _validate_thread_id(request.path_params.get("thread_id") or "")
+        if tid is None:
+            return JSONResponse({"ok": False, "error": "Invalid thread_id"}, status_code=400)
+        target_thread: dict[str, Any] | None = None
+        if mem and hasattr(mem, "list_threads"):
+            threads = await asyncio.to_thread(mem.list_threads, limit=200)
+            target_thread = next((dict(t) for t in threads if str(t.get("id")) == tid), None)
+        if wctx.state is not None:
+            wctx.state.active_thread_id = tid
+            if target_thread is not None:
+                ws_p = str(target_thread.get("workspace_path") or "").strip()
+                wctx.state.active_workspace_path = ws_p
+                if target_thread.get("trust_mode"):
+                    wctx.state.trust_mode = normalize_trust_mode(target_thread["trust_mode"])
+        return JSONResponse({"ok": True, "thread_id": tid, "thread": target_thread})
 
     async def api_update_thread(request: Request) -> JSONResponse:
         mem = wctx.memory
@@ -826,6 +1220,11 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         )
         if updated is None:
             return JSONResponse({"ok": False, "error": "Thread not found"}, status_code=404)
+        if wctx.state is not None and getattr(wctx.state, "active_thread_id", "") == tid:
+            if "workspace_path" in body:
+                wctx.state.active_workspace_path = str(updated.get("workspace_path") or "")
+            if "trust_mode" in body and updated.get("trust_mode"):
+                wctx.state.trust_mode = normalize_trust_mode(updated["trust_mode"])
         if wctx.bus is not None:
             await wctx.bus.publish(
                 Event(
@@ -835,6 +1234,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                         "title": str(updated.get("title") or ""),
                         "pinned": bool(updated.get("pinned", False)),
                         "workspace_path": str(updated.get("workspace_path") or ""),
+                        "trust_mode": str(updated.get("trust_mode") or "full_auto"),
                         "updated_at": str(updated.get("updated_at") or ""),
                     },
                     source="web_server",
@@ -860,8 +1260,6 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         tid = _validate_thread_id(request.path_params.get("thread_id") or "default")
         if tid is None:
             return JSONResponse({"ok": False, "error": "Invalid thread_id"}, status_code=400)
-        if wctx.state is not None:
-            wctx.state.active_thread_id = tid
         if not mem or not hasattr(mem, "list_thread_messages"):
             return JSONResponse({"ok": True, "thread_id": tid, "messages": []})
         msgs = await asyncio.to_thread(mem.list_thread_messages, tid, limit=300)
@@ -876,6 +1274,112 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": True, "thread_id": tid, "artifacts": []})
         arts = await asyncio.to_thread(mem.list_thread_artifacts, tid, limit=100)
         return JSONResponse({"ok": True, "thread_id": tid, "artifacts": arts})
+
+    async def api_truncate_thread(request: Request) -> JSONResponse:
+        mem = wctx.memory
+        tid = _validate_thread_id(request.path_params.get("thread_id") or "default")
+        if tid is None:
+            return JSONResponse({"ok": False, "error": "Invalid thread_id"}, status_code=400)
+        if not mem or not hasattr(mem, "list_thread_messages"):
+            return JSONResponse({"ok": False, "error": "Memory unavailable"}, status_code=503)
+        body = await _json_body(request)
+        keep_count = max(0, int(body.get("keep_count", 0)))
+
+        def _truncate_sync() -> list[dict[str, Any]]:
+            existing = mem.list_thread_messages(tid, limit=1000)
+            kept = existing[:keep_count]
+            if len(kept) == len(existing):
+                return existing
+            write_tx = getattr(mem, "_write_tx", None)
+            if callable(write_tx) and kept and isinstance(kept[-1].get("id"), int):
+                cutoff_id = int(kept[-1]["id"])
+                with write_tx() as conn:
+                    conn.execute(
+                        "DELETE FROM thread_messages WHERE thread_id = ? AND id > ?",
+                        (tid, cutoff_id),
+                    )
+                return mem.list_thread_messages(tid, limit=1000)
+            if hasattr(mem, "clear_thread_messages"):
+                mem.clear_thread_messages(tid)
+            if hasattr(mem, "append_thread_message"):
+                for m in kept:
+                    mem.append_thread_message(
+                        tid,
+                        role=str(m.get("role") or "user"),
+                        content=str(m.get("content") or m.get("text") or ""),
+                        pose=str(m.get("pose") or ""),
+                        mood=str(m.get("mood") or ""),
+                        subvocal=str(m.get("subvocal") or ""),
+                        source=str(m.get("source") or "chat"),
+                        provider=str(m.get("provider") or ""),
+                        model=str(m.get("model") or ""),
+                        used_vision=bool(m.get("used_vision")),
+                        tool_traces=m.get("tool_traces") if isinstance(m.get("tool_traces"), list) else None,
+                        attachments=m.get("attachments") if isinstance(m.get("attachments"), list) else None,
+                        created_at=str(m.get("created_at") or "") or None,
+                    )
+            return mem.list_thread_messages(tid, limit=1000)
+
+        kept_msgs = await asyncio.to_thread(_truncate_sync)
+        if wctx.brain is not None and hasattr(wctx.brain, "clear_history"):
+            try:
+                wctx.brain.clear_history(tid)
+            except TypeError:
+                if tid == "default":
+                    wctx.brain.clear_history()
+        return JSONResponse({"ok": True, "thread_id": tid, "kept": len(kept_msgs), "messages": kept_msgs})
+
+    async def api_branch_thread(request: Request) -> JSONResponse:
+        mem = wctx.memory
+        src_tid = _validate_thread_id(request.path_params.get("thread_id") or "default")
+        if src_tid is None:
+            return JSONResponse({"ok": False, "error": "Invalid thread_id"}, status_code=400)
+        if not mem or not hasattr(mem, "create_thread") or not hasattr(mem, "list_thread_messages"):
+            return JSONResponse({"ok": False, "error": "Memory unavailable"}, status_code=503)
+        body = await _json_body(request)
+        raw_upto = body.get("up_to_count")
+        custom_title = str(body.get("title") or "").strip()
+
+        def _branch_sync() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            threads = mem.list_threads(limit=200) if hasattr(mem, "list_threads") else []
+            src_meta = next((t for t in threads if str(t.get("id")) == src_tid), None) or {}
+            src_title = str(src_meta.get("title") or "Chat")
+            new_thread = mem.create_thread(
+                title=custom_title or f"{src_title} (Branch)",
+                workspace_path=str(src_meta.get("workspace_path") or ""),
+                trust_mode=normalize_trust_mode(src_meta.get("trust_mode", "full_auto")),
+                pinned=False,
+            )
+            new_tid = str(new_thread["id"])
+            src_msgs = mem.list_thread_messages(src_tid, limit=1000)
+            if isinstance(raw_upto, int) and raw_upto >= 0:
+                src_msgs = src_msgs[:raw_upto]
+            copied: list[dict[str, Any]] = []
+            if hasattr(mem, "append_thread_message"):
+                for m in src_msgs:
+                    copied.append(
+                        mem.append_thread_message(
+                            new_tid,
+                            role=str(m.get("role") or "user"),
+                            content=str(m.get("content") or m.get("text") or ""),
+                            pose=str(m.get("pose") or ""),
+                            mood=str(m.get("mood") or ""),
+                            subvocal=str(m.get("subvocal") or ""),
+                            source=str(m.get("source") or "chat"),
+                            provider=str(m.get("provider") or ""),
+                            model=str(m.get("model") or ""),
+                            used_vision=bool(m.get("used_vision")),
+                            tool_traces=m.get("tool_traces") if isinstance(m.get("tool_traces"), list) else None,
+                            attachments=m.get("attachments") if isinstance(m.get("attachments"), list) else None,
+                            created_at=str(m.get("created_at") or "") or None,
+                        )
+                    )
+            return new_thread, copied
+
+        new_thread, copied_msgs = await asyncio.to_thread(_branch_sync)
+        if wctx.state is not None:
+            wctx.state.active_thread_id = str(new_thread["id"])
+        return JSONResponse({"ok": True, "thread": new_thread, "messages": copied_msgs})
 
     async def api_clear_thread(request: Request) -> JSONResponse:
         tid = _validate_thread_id(request.path_params.get("thread_id") or "default")
@@ -1257,6 +1761,162 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             },
         )
 
+    async def api_vision_capture(request: Request) -> JSONResponse:
+        body = await _json_body(request)
+        fallback_tid = getattr(wctx.state, "active_thread_id", "default") if wctx.state else "default"
+        tid = _validate_thread_id(body.get("thread_id") or fallback_tid or "default")
+        if tid is None:
+            return JSONResponse({"ok": False, "error": "Invalid thread_id"}, status_code=400)
+        scope = str(body.get("scope") or "screen").strip().lower()
+
+        def _capture_sync() -> dict[str, Any]:
+            from core import vision
+
+            target_hwnd: int | None = None
+            target_title = ""
+            if scope == "window" and wctx.state is not None:
+                hist = list(getattr(wctx.state, "window_history", []) or [])
+                for item in reversed(hist):
+                    t_str = str(getattr(item, "title", "") or "")
+                    h_val = int(getattr(item, "hwnd", 0) or 0)
+                    if t_str and "kiri workbench" not in t_str.lower():
+                        target_hwnd = h_val or None
+                        target_title = t_str
+                        break
+
+            cap_fn = getattr(vision, "capture_screen_on_demand", None)
+            if not callable(cap_fn):
+                raise RuntimeError("Screen capture engine unavailable")
+
+            sig = inspect.signature(cap_fn)
+            kwargs: dict[str, Any] = {}
+            if "target_hwnd" in sig.parameters and target_hwnd:
+                kwargs["target_hwnd"] = target_hwnd
+            if "target_title" in sig.parameters and target_title:
+                kwargs["target_title"] = target_title
+            if "max_dimension" in sig.parameters:
+                kwargs["max_dimension"] = 1920
+            if "quality" in sig.parameters:
+                kwargs["quality"] = 85
+
+            captured = cap_fn(**kwargs)
+            raw_b64 = str(getattr(captured, "b64_jpeg", "") or "")
+            raw_bytes = getattr(captured, "raw_bytes", b"") or (base64.b64decode(raw_b64) if raw_b64 else b"")
+            if not raw_bytes:
+                raise RuntimeError("Screen capture returned empty image")
+
+            uploads_root = _get_uploads_root(wctx)
+            thread_dir = (uploads_root / tid).resolve(strict=False)
+            thread_dir.mkdir(parents=True, exist_ok=True)
+            att_id = uuid.uuid4().hex[:8]
+            stamp = datetime.now(timezone.utc).strftime("%H%M%S")
+            label = "window" if scope == "window" else "screen"
+            fname = f"{label}_{stamp}.jpg"
+            dest_name = f"{att_id}_{fname}"
+            dest_path = (thread_dir / dest_name).resolve(strict=False)
+            dest_path.write_bytes(raw_bytes)
+            url = f"/api/uploads/{tid}/{dest_name}"
+            win_title = str(
+                getattr(captured, "window_title", "")
+                or getattr(captured, "target_title", "")
+                or target_title
+                or ""
+            )
+            return {
+                "id": att_id,
+                "kind": "image",
+                "name": fname,
+                "mime": "image/jpeg",
+                "size": len(raw_bytes),
+                "width": int(getattr(captured, "width", 0) or 0),
+                "height": int(getattr(captured, "height", 0) or 0),
+                "window_title": win_title,
+                "path": str(dest_path),
+                "url": url,
+                "preview_url": url,
+                "source": "web_upload",
+            }
+
+        try:
+            att = await asyncio.to_thread(_capture_sync)
+            return JSONResponse({"ok": True, "thread_id": tid, "attachment": att})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def api_workspace_file(request: Request) -> JSONResponse:
+        raw_path = str(request.query_params.get("path") or "").strip()
+        raw_ws = str(request.query_params.get("workspace") or "").strip() or None
+        ws_root = _resolve_workspace_root(wctx, raw_ws)
+        resolved = _resolve_workspace_file_path(ws_root, raw_path)
+        if resolved is None:
+            return JSONResponse(
+                {"ok": False, "error": "Invalid path or path outside active workspace"},
+                status_code=400,
+            )
+        target, rel_posix = resolved
+        if not target.exists() or not target.is_file():
+            return JSONResponse(
+                {"ok": True, "exists": False, "workspace": str(ws_root), "path": str(target), "rel_path": rel_posix, "content": ""}
+            )
+        try:
+            if target.stat().st_size > 512 * 1024:
+                return JSONResponse({"ok": False, "error": "File exceeds 512 KB preview limit"}, status_code=413)
+            content = await asyncio.to_thread(target.read_text, encoding="utf-8", errors="replace")
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "exists": True,
+                    "workspace": str(ws_root),
+                    "path": str(target),
+                    "rel_path": rel_posix,
+                    "content": content,
+                }
+            )
+        except OSError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def api_workspace_apply(request: Request) -> JSONResponse:
+        body = await _json_body(request)
+        raw_path = str(body.get("path") or "").strip()
+        new_content = str(body.get("content") if body.get("content") is not None else "")
+        raw_ws = str(body.get("workspace") or "").strip() or None
+        ws_root = _resolve_workspace_root(wctx, raw_ws)
+        resolved = _resolve_workspace_file_path(ws_root, raw_path)
+        if resolved is None:
+            return JSONResponse(
+                {"ok": False, "error": "Invalid target path or path outside active workspace"},
+                status_code=400,
+            )
+        target, rel_posix = resolved
+
+        def _write_sync() -> int:
+            use_crlf = False
+            if target.is_file():
+                try:
+                    raw_existing = target.read_bytes()
+                    use_crlf = b"\r\n" in raw_existing
+                except OSError:
+                    use_crlf = False
+            normalized = new_content.replace("\r\n", "\n")
+            out_bytes = (normalized.replace("\n", "\r\n") if use_crlf else normalized).encode("utf-8")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(out_bytes)
+            return len(out_bytes)
+
+        try:
+            written = await asyncio.to_thread(_write_sync)
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "workspace": str(ws_root),
+                    "path": str(target),
+                    "rel_path": rel_posix,
+                    "bytes_written": written,
+                }
+            )
+        except OSError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
     async def api_chat_approval(request: Request) -> JSONResponse:
         body = await _json_body(request)
         approval_id = str(body.get("approval_id") or "").strip()
@@ -1289,8 +1949,14 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": True, "trust_mode": tm})
         body = await _json_body(request)
         tm = normalize_trust_mode(body.get("trust_mode", "full_auto"))
+        tid = _validate_thread_id(body.get("thread_id") or "") if body.get("thread_id") else None
         if wctx.state is not None:
             wctx.state.trust_mode = tm
+        if tid and wctx.memory and hasattr(wctx.memory, "update_thread"):
+            try:
+                await asyncio.to_thread(wctx.memory.update_thread, tid, trust_mode=tm)
+            except Exception:
+                pass
         if wctx.bus is not None:
             await wctx.bus.publish(
                 Event(topic="state.trust_mode.set", payload={"trust_mode": tm}, source="web_server", priority=Priority.HIGH)
@@ -1336,6 +2002,9 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                     "ok": True,
                     "personality": str(getattr(st, "personality", "normal") or "normal") if st else "normal",
                     "outfit": str(getattr(st, "outfit", "casual") or "casual") if st else "casual",
+                    "privacy_mode": bool(getattr(st, "privacy_mode", False)) if st else False,
+                    "dnd_mode": bool(getattr(st, "dnd_mode", False)) if st else False,
+                    "compact_overlay_mode": bool(getattr(st, "compact_overlay_mode", False)) if st else False,
                     "persona_settings": p_set.to_dict() if (p_set and hasattr(p_set, "to_dict")) else {},
                 }
             )
@@ -1345,6 +2014,17 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 st.set_personality(str(body["personality"]))
             if "outfit" in body and hasattr(st, "set_outfit"):
                 st.set_outfit(str(body["outfit"]))
+            if "privacy_mode" in body:
+                st.privacy_mode = bool(body["privacy_mode"])
+                if wctx.bus is not None:
+                    await wctx.bus.publish(
+                        Event(
+                            topic="state.privacy_mode.set",
+                            payload={"enabled": bool(body["privacy_mode"])},
+                            source="web_server",
+                            priority=Priority.HIGH,
+                        )
+                    )
             if isinstance(body.get("persona_settings"), Mapping) and hasattr(st, "set_persona_settings"):
                 st.set_persona_settings(body["persona_settings"], persist_file=True)
                 updated = st.persona_settings
@@ -1369,19 +2049,52 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 "ok": True,
                 "personality": str(getattr(st, "personality", "normal") or "normal") if st else "normal",
                 "outfit": str(getattr(st, "outfit", "casual") or "casual") if st else "casual",
+                "privacy_mode": bool(getattr(st, "privacy_mode", False)) if st else False,
                 "persona_settings": p_set.to_dict() if (p_set and hasattr(p_set, "to_dict")) else {},
             }
         )
 
     async def api_memory(request: Request) -> JSONResponse:
         mem = wctx.memory
+        if request.method == "POST":
+            if not mem or not hasattr(mem, "add_memory"):
+                return JSONResponse({"ok": False, "error": "Memory unavailable"}, status_code=503)
+            body = await _json_body(request)
+            content = str(body.get("content") or "").strip()
+            if not content:
+                return JSONResponse({"ok": False, "error": "Memory content required"}, status_code=400)
+            category = str(body.get("category") or "facts").strip()
+            importance = max(1, min(10, int(body.get("importance") or 6)))
+            pinned = bool(body.get("pinned", False))
+
+            def _create_mem_sync() -> dict[str, Any]:
+                sig = inspect.signature(mem.add_memory)
+                kw: dict[str, Any] = {"provenance": "user_explicit", "importance": importance}
+                if "pinned" in sig.parameters:
+                    kw["pinned"] = pinned
+                if "scope" in sig.parameters and body.get("scope"):
+                    kw["scope"] = str(body["scope"])
+                rec = mem.add_memory(category, content, **kw)
+                rec_dict = rec.to_dict() if hasattr(rec, "to_dict") else (dict(rec) if isinstance(rec, Mapping) else {"id": getattr(rec, "id", None), "category": category, "content": content, "importance": importance})
+                mid = rec_dict.get("id")
+                if pinned and "pinned" not in sig.parameters and mid is not None and hasattr(mem, "pin_memory"):
+                    mem.pin_memory(int(mid), True)
+                    rec_dict["pinned"] = True
+                return rec_dict
+
+            try:
+                created = await asyncio.to_thread(_create_mem_sync)
+                return JSONResponse({"ok": True, "memory": created})
+            except Exception as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
         if not mem:
             return JSONResponse({"ok": True, "memories": [], "diary": [], "open_loops": [], "activity": []})
         query = str(request.query_params.get("q") or "").strip()
         if query and hasattr(mem, "search_memories"):
-            memories = await asyncio.to_thread(mem.search_memories, query, limit=40)
+            memories = await asyncio.to_thread(mem.search_memories, query, limit=60)
         elif hasattr(mem, "list_active_memories"):
-            memories = await asyncio.to_thread(mem.list_active_memories, limit=80)
+            memories = await asyncio.to_thread(mem.list_active_memories, limit=100)
         else:
             memories = []
         diary = (
@@ -1390,7 +2103,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             else []
         )
         open_loops = (
-            await asyncio.to_thread(mem.list_open_loops, statuses=("open",), limit=30)
+            await asyncio.to_thread(mem.list_open_loops, statuses=("open", "surfaced"), limit=30)
             if hasattr(mem, "list_open_loops")
             else []
         )
@@ -1409,17 +2122,109 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             }
         )
 
-    async def api_delete_memory(request: Request) -> JSONResponse:
+    async def api_memory_item(request: Request) -> JSONResponse:
         mem = wctx.memory
         raw_id = request.path_params.get("mem_id", "")
         try:
             mid = int(raw_id)
         except ValueError:
             return JSONResponse({"ok": False, "error": "Invalid memory ID"}, status_code=400)
-        if not mem or not hasattr(mem, "forget_memory"):
+        if not mem:
             return JSONResponse({"ok": False, "error": "Memory unavailable"}, status_code=503)
-        ok = await asyncio.to_thread(mem.forget_memory, mid)
+
+        if request.method == "DELETE":
+            if not hasattr(mem, "forget_memory"):
+                return JSONResponse({"ok": False, "error": "Memory unavailable"}, status_code=503)
+            ok = await asyncio.to_thread(mem.forget_memory, mid)
+            return JSONResponse({"ok": bool(ok), "id": mid})
+
+        body = await _json_body(request)
+
+        def _update_mem_sync() -> dict[str, Any] | None:
+            if "pinned" in body and hasattr(mem, "pin_memory"):
+                mem.pin_memory(mid, bool(body["pinned"]))
+            if hasattr(mem, "update_memory") and any(k in body for k in ("content", "category", "importance", "pinned")):
+                sig = inspect.signature(mem.update_memory)
+                kw: dict[str, Any] = {}
+                for k in ("content", "category", "importance", "pinned"):
+                    if k in body and k in sig.parameters:
+                        kw[k] = body[k]
+                res = mem.update_memory(mid, **kw)
+                if isinstance(res, Mapping):
+                    return dict(res)
+                if hasattr(res, "to_dict"):
+                    return res.to_dict()
+            # Direct SQLite fallback so editing/pinning works even before memory.py exposes update_memory
+            write_tx = getattr(mem, "_write_tx", None)
+            if callable(write_tx):
+                with write_tx() as conn:
+                    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(memories)").fetchall()}
+                    sets: list[str] = []
+                    vals: list[Any] = []
+                    if "content" in body and str(body["content"]).strip():
+                        sets.append("content = ?")
+                        vals.append(str(body["content"]).strip())
+                    if "category" in body and str(body["category"]).strip():
+                        sets.append("category = ?")
+                        vals.append(str(body["category"]).strip())
+                    if "importance" in body:
+                        sets.append("importance = ?")
+                        vals.append(max(1, min(10, int(body["importance"]))))
+                    if "pinned" in body:
+                        if "pinned" in cols:
+                            sets.append("pinned = ?")
+                            vals.append(1 if bool(body["pinned"]) else 0)
+                        elif "metadata" in cols:
+                            row_m = conn.execute("SELECT metadata FROM memories WHERE id = ?", (mid,)).fetchone()
+                            meta_obj: dict[str, Any] = {}
+                            if row_m and row_m[0]:
+                                try:
+                                    meta_obj = dict(json.loads(str(row_m[0])))
+                                except Exception:
+                                    meta_obj = {}
+                            meta_obj["pinned"] = bool(body["pinned"])
+                            sets.append("metadata = ?")
+                            vals.append(json.dumps(meta_obj))
+                    if sets:
+                        vals.append(mid)
+                        conn.execute(f"UPDATE memories SET {', '.join(sets)} WHERE id = ?", tuple(vals))
+                    row = conn.execute("SELECT * FROM memories WHERE id = ?", (mid,)).fetchone()
+                    return dict(row) if row is not None else None
+            return {"id": mid, **body}
+
+        try:
+            updated = await asyncio.to_thread(_update_mem_sync)
+            if updated is None:
+                return JSONResponse({"ok": False, "error": "Memory not found"}, status_code=404)
+            return JSONResponse({"ok": True, "memory": updated})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def api_restore_memory(request: Request) -> JSONResponse:
+        mem = wctx.memory
+        try:
+            mid = int(request.path_params.get("mem_id", ""))
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "Invalid memory ID"}, status_code=400)
+        if not mem or not hasattr(mem, "restore_memory"):
+            return JSONResponse({"ok": False, "error": "Memory unavailable"}, status_code=503)
+        ok = await asyncio.to_thread(mem.restore_memory, mid)
         return JSONResponse({"ok": bool(ok), "id": mid})
+
+    async def api_resolve_open_loop(request: Request) -> JSONResponse:
+        mem = wctx.memory
+        try:
+            lid = int(request.path_params.get("loop_id", ""))
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "Invalid open loop ID"}, status_code=400)
+        if not mem or not hasattr(mem, "resolve_open_loop"):
+            return JSONResponse({"ok": False, "error": "Memory unavailable"}, status_code=503)
+        body = await _json_body(request)
+        status_val = str(body.get("status") or "resolved").strip().lower()
+        if status_val not in ("resolved", "dismissed"):
+            status_val = "resolved"
+        ok = await asyncio.to_thread(mem.resolve_open_loop, lid, status=status_val)
+        return JSONResponse({"ok": bool(ok), "id": lid, "status": status_val})
 
     async def api_automations(request: Request) -> JSONResponse:
         mem = wctx.memory
@@ -1491,21 +2296,72 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         )
         return JSONResponse({"ok": True, "skill": skill})
 
-    async def api_delete_skill(request: Request) -> JSONResponse:
+    async def api_skill_item(request: Request) -> JSONResponse:
         mgr = wctx.skill_manager or (getattr(wctx.state, "skill_manager", None) if wctx.state else None)
         slug = str(request.path_params.get("slug") or "").strip()
-        if not mgr or not hasattr(mgr, "delete_skill"):
+        if not mgr:
             return JSONResponse({"ok": False, "error": "Skill manager unavailable"}, status_code=503)
-        ok = mgr.delete_skill(slug)
-        return JSONResponse({"ok": bool(ok), "slug": slug})
+        if request.method == "DELETE":
+            if not hasattr(mgr, "delete_skill"):
+                return JSONResponse({"ok": False, "error": "Skill manager unavailable"}, status_code=503)
+            ok = mgr.delete_skill(slug)
+            return JSONResponse({"ok": bool(ok), "slug": slug})
 
-    async def api_mcp(request: Request) -> JSONResponse:
+        body = await _json_body(request)
+        if hasattr(mgr, "edit_skill"):
+            updated = mgr.edit_skill(
+                slug,
+                name=body.get("name"),
+                description=body.get("description"),
+                instructions=body.get("instructions"),
+                triggers=body.get("triggers") if isinstance(body.get("triggers"), list) else None,
+            )
+            if updated is None:
+                return JSONResponse({"ok": False, "error": f"Skill not found: {slug}"}, status_code=404)
+            return JSONResponse({"ok": True, "skill": updated})
+
+        existing = mgr.read_skill(slug) if hasattr(mgr, "read_skill") else None
+        if existing is None and not body.get("name"):
+            return JSONResponse({"ok": False, "error": f"Skill not found: {slug}"}, status_code=404)
+        base = existing or {}
+        next_name = str(body.get("name") if body.get("name") is not None else base.get("name") or slug)
+        next_desc = str(body.get("description") if body.get("description") is not None else base.get("description") or "")
+        next_inst = str(body.get("instructions") if body.get("instructions") is not None else base.get("instructions") or "")
+        next_trig = (
+            [str(t) for t in body["triggers"] if str(t).strip()]
+            if isinstance(body.get("triggers"), list)
+            else list(base.get("triggers") or [])
+        )
+        saved = mgr.create_skill(
+            name=next_name,
+            description=next_desc,
+            instructions=next_inst,
+            triggers=next_trig,
+        )
+        if saved.get("slug") != slug and hasattr(mgr, "delete_skill"):
+            mgr.delete_skill(slug)
+        return JSONResponse({"ok": True, "skill": saved})
+
+    async def api_mcp(_request: Request) -> JSONResponse:
         mcp = wctx.mcp_manager
         from core.tools.mcp_client import MCP_PRESET_CATALOG
 
         servers: list[dict[str, Any]] = []
         if mcp is not None and hasattr(mcp, "list_servers"):
             servers = mcp.list_servers()
+            # Enrich tool_count from tool registry if not already populated
+            if wctx.tools is not None and hasattr(wctx.tools, "list_tools"):
+                try:
+                    all_tool_names = [
+                        str(getattr(t, "name", "") or (t.get("name") if isinstance(t, Mapping) else ""))
+                        for t in wctx.tools.list_tools()
+                    ]
+                    for s in servers:
+                        if "tool_count" not in s or s["tool_count"] is None:
+                            prefix = f"mcp_{s.get('name')}_"
+                            s["tool_count"] = sum(1 for n in all_tool_names if n.startswith(prefix))
+                except Exception:
+                    pass
         return JSONResponse({"ok": True, "servers": servers, "presets": MCP_PRESET_CATALOG})
 
     async def api_mcp_install(request: Request) -> JSONResponse:
@@ -1518,9 +2374,50 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         extra_args = body.get("args") if isinstance(body.get("args"), list) else None
         try:
             entry = mcp.install_preset(preset_id, extra_args=extra_args, env_overrides=env_overrides)
+            if wctx.tools is not None and hasattr(mcp, "refresh_tools"):
+                asyncio.create_task(mcp.refresh_tools(wctx.tools))
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         return JSONResponse({"ok": True, "server": entry})
+
+    async def api_mcp_add_server(request: Request) -> JSONResponse:
+        mcp = wctx.mcp_manager
+        if not mcp:
+            return JSONResponse({"ok": False, "error": "MCP manager unavailable"}, status_code=503)
+        body = await _json_body(request)
+        raw_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(body.get("name") or "").strip().lower()).strip("_")
+        command = str(body.get("command") or "").strip()
+        if not raw_name or not command:
+            return JSONResponse({"ok": False, "error": "Server name and command are required"}, status_code=400)
+        args_list = [str(a) for a in body.get("args", [])] if isinstance(body.get("args"), list) else []
+        env_map = (
+            {str(k): str(v) for k, v in body["env"].items() if str(k).strip()}
+            if isinstance(body.get("env"), Mapping)
+            else {}
+        )
+        try:
+            if hasattr(mcp, "add_server"):
+                entry = mcp.add_server(raw_name, command=command, args=args_list, env=env_map)
+            else:
+                from core.tools.mcp_client import MCPServerConfig
+                from core.tools.registry import ToolTier
+
+                srv_cfg = MCPServerConfig(
+                    name=raw_name,
+                    command=command,
+                    args=tuple(args_list),
+                    env=env_map,
+                    default_tier=ToolTier.SAFE_WRITE,
+                )
+                mcp._servers[raw_name] = srv_cfg
+                if hasattr(mcp, "_persist_servers_json"):
+                    mcp._persist_servers_json()
+                entry = {"name": raw_name, "command": command, "args": args_list, "enabled": True}
+            if wctx.tools is not None and hasattr(mcp, "refresh_tools"):
+                asyncio.create_task(mcp.refresh_tools(wctx.tools))
+            return JSONResponse({"ok": True, "server": entry})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
     async def api_mcp_delete(request: Request) -> JSONResponse:
         mcp = wctx.mcp_manager
@@ -1529,6 +2426,17 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": False, "error": "MCP manager unavailable"}, status_code=503)
         ok = mcp.remove_server(name, registry=wctx.tools)
         return JSONResponse({"ok": bool(ok), "name": name})
+
+    async def api_events_ingress(request: Request) -> JSONResponse:
+        body = await _json_body(request)
+        event_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(body.get("event_type") or body.get("topic") or "webhook").strip())
+        topic = event_name if event_name.startswith("external.") else f"external.{event_name}"
+        payload = dict(body.get("payload")) if isinstance(body.get("payload"), Mapping) else dict(body)
+        if wctx.bus is not None:
+            await wctx.bus.publish(
+                Event(topic=topic, payload=payload, source="web_events", priority=Priority.NORMAL)
+            )
+        return JSONResponse({"ok": True, "topic": topic})
 
     async def api_runs(_request: Request) -> JSONResponse:
         runs = await _collect_runs()
@@ -1553,11 +2461,149 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             }
         )
 
+    async def api_project_run_logs(request: Request) -> JSONResponse:
+        try:
+            rid = int(request.path_params.get("run_id", ""))
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "Invalid project run ID"}, status_code=400)
+        proj_orch = wctx.project_orchestrator
+        if proj_orch is not None and hasattr(proj_orch, "inspect_run"):
+            info = await proj_orch.inspect_run(rid, include_steps=True)
+            if info is not None:
+                return JSONResponse({"ok": True, **info})
+        if wctx.memory and hasattr(wctx.memory, "get_project_run"):
+            row = await asyncio.to_thread(wctx.memory.get_project_run, rid)
+            if row is not None:
+                return JSONResponse({"ok": True, "run_id": rid, **dict(row)})
+        return JSONResponse({"ok": False, "error": f"Unknown project run: {rid}"}, status_code=404)
+
+    async def api_project_run_diff(request: Request) -> JSONResponse:
+        try:
+            rid = int(request.path_params.get("run_id", ""))
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "Invalid project run ID"}, status_code=400)
+        proj_orch = wctx.project_orchestrator
+        if proj_orch is not None and hasattr(proj_orch, "read_run_diff"):
+            diff_res = await proj_orch.read_run_diff(rid)
+            return JSONResponse({"ok": True, "run_id": rid, **(diff_res if isinstance(diff_res, Mapping) else {"diff": str(diff_res)})})
+
+        row = (
+            await asyncio.to_thread(wctx.memory.get_project_run, rid)
+            if (wctx.memory and hasattr(wctx.memory, "get_project_run"))
+            else None
+        )
+        if row is None:
+            return JSONResponse({"ok": False, "error": f"Unknown project run: {rid}"}, status_code=404)
+        proj = (
+            await asyncio.to_thread(wctx.memory.get_project, int(row["project_id"]))
+            if (wctx.memory and hasattr(wctx.memory, "get_project") and row.get("project_id"))
+            else None
+        )
+        diff_text = str(row.get("diff") or "")
+        if not diff_text and proj and proj.get("root_alias"):
+            root_p = Path(str(proj["root_alias"])).resolve(strict=False)
+            if (root_p / ".git").exists():
+                diff_info = await asyncio.to_thread(_inspect_git_diff_sync, root_p, None)
+                diff_text = str(diff_info.get("diff") or "")
+        return JSONResponse(
+            {
+                "ok": True,
+                "run_id": rid,
+                "status": row.get("status"),
+                "changed_files": row.get("changed_files") or [],
+                "diff": diff_text,
+            }
+        )
+
+    async def api_rsi_run_diff(request: Request) -> JSONResponse:
+        try:
+            rid = int(request.path_params.get("run_id", ""))
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "Invalid RSI run ID"}, status_code=400)
+        rsi_orch = wctx.rsi_orchestrator
+        deployer = getattr(rsi_orch, "deployer", None) if rsi_orch is not None else None
+        if deployer is not None and hasattr(deployer, "read_run_diff"):
+            try:
+                sig = inspect.signature(deployer.read_run_diff)
+                kw: dict[str, Any] = {}
+                if "record_review" in sig.parameters:
+                    kw["record_review"] = True
+                if "trigger_source" in sig.parameters:
+                    kw["trigger_source"] = "user_chat"
+                res = await deployer.read_run_diff(rid, **kw)
+                if isinstance(res, Mapping):
+                    return JSONResponse({"ok": True, "run_id": rid, **dict(res)})
+                return JSONResponse({"ok": True, "run_id": rid, "diff": str(res or "")})
+            except Exception as exc:
+                logger.debug("deployer.read_run_diff(%s) fallback: %s", rid, exc)
+
+        row = (
+            await asyncio.to_thread(wctx.memory.get_rsi_run, rid)
+            if (wctx.memory and hasattr(wctx.memory, "get_rsi_run"))
+            else None
+        )
+        if row is None:
+            return JSONResponse({"ok": False, "error": f"Unknown RSI run: {rid}"}, status_code=404)
+        return JSONResponse(
+            {
+                "ok": True,
+                "run_id": rid,
+                "status": row.get("status"),
+                "diff_stat": row.get("diff_stat") or "",
+                "diff": str(row.get("diff") or row.get("diff_stat") or ""),
+                "transcript": row.get("transcript") or [],
+            }
+        )
+
+    async def api_rsi_run_merge(request: Request) -> JSONResponse:
+        try:
+            rid = int(request.path_params.get("run_id", ""))
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "Invalid RSI run ID"}, status_code=400)
+        rsi_orch = wctx.rsi_orchestrator
+        deployer = getattr(rsi_orch, "deployer", None) if rsi_orch is not None else None
+        if deployer is None or not hasattr(deployer, "merge_and_activate"):
+            return JSONResponse({"ok": False, "error": "RSI deployer unavailable"}, status_code=503)
+        try:
+            if hasattr(deployer, "read_run_diff"):
+                sig = inspect.signature(deployer.read_run_diff)
+                kw: dict[str, Any] = {}
+                if "record_review" in sig.parameters:
+                    kw["record_review"] = True
+                if "trigger_source" in sig.parameters:
+                    kw["trigger_source"] = "user_chat"
+                await deployer.read_run_diff(rid, **kw)
+            res = await deployer.merge_and_activate(rid)
+            return JSONResponse({"ok": True, "run_id": rid, **(dict(res) if isinstance(res, Mapping) else {})})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+
+    async def api_rsi_run_reject(request: Request) -> JSONResponse:
+        try:
+            rid = int(request.path_params.get("run_id", ""))
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "Invalid RSI run ID"}, status_code=400)
+        body = await _json_body(request)
+        reason = str(body.get("reason") or "Rejected from Workbench").strip()
+        rsi_orch = wctx.rsi_orchestrator
+        deployer = getattr(rsi_orch, "deployer", None) if rsi_orch is not None else None
+        if deployer is not None and hasattr(deployer, "reject_run"):
+            try:
+                res = await deployer.reject_run(rid, reason=reason)
+                return JSONResponse({"ok": True, "run_id": rid, **(dict(res) if isinstance(res, Mapping) else {})})
+            except Exception as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+        if wctx.memory and hasattr(wctx.memory, "update_rsi_run"):
+            updated = await asyncio.to_thread(wctx.memory.update_rsi_run, rid, status="rejected", error=reason)
+            if updated is not None:
+                return JSONResponse({"ok": True, "run_id": rid, "status": "rejected"})
+        return JSONResponse({"ok": False, "error": f"Unknown RSI run: {rid}"}, status_code=404)
+
     async def api_shell_logs(request: Request) -> JSONResponse:
         from core.tools.shell_tools import get_background_process_manager
 
         task_id = str(request.path_params.get("task_id") or "").strip()
-        logs = get_background_process_manager().get_logs(task_id, max_bytes=32768)
+        logs = get_background_process_manager().get_logs(task_id, max_bytes=65536)
         if logs is None:
             return JSONResponse({"ok": False, "error": f"Unknown shell job: {task_id}"}, status_code=404)
         return JSONResponse({"ok": True, **logs})
@@ -1764,29 +2810,9 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             or (getattr(wctx.state, "active_workspace_path", "") if wctx.state else "")
             or os.getcwd()
         ).strip()
-        q = str(request.query_params.get("q") or "").strip().lower()
+        q = str(request.query_params.get("q") or "").strip()
         base = Path(os.path.expandvars(os.path.expanduser(base_raw))).resolve(strict=False)
-        items: list[dict[str, Any]] = []
-        if base.is_dir():
-            try:
-                for entry in sorted(base.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
-                    if entry.name.startswith(".") and entry.name not in (".env.example",):
-                        continue
-                    if entry.name in ("node_modules", "__pycache__", ".venv", ".git", "dist"):
-                        continue
-                    if q and q not in entry.name.lower():
-                        continue
-                    items.append(
-                        {
-                            "name": entry.name,
-                            "path": str(entry),
-                            "is_dir": entry.is_dir(),
-                        }
-                    )
-                    if len(items) >= 40:
-                        break
-            except OSError:
-                pass
+        items = await asyncio.to_thread(_list_workspace_files_sync, base, q, 50)
         return JSONResponse({"ok": True, "dir": str(base), "files": items})
 
     async def api_voice_ptt(request: Request) -> JSONResponse:
@@ -1821,14 +2847,38 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             )
         return JSONResponse({"ok": True})
 
-    async def api_git_status(_request: Request) -> JSONResponse:
+    async def api_git_status(request: Request) -> JSONResponse:
+        ws_param = str(request.query_params.get("workspace") or "").strip() or None
         try:
+            repo_root, target_br, is_ext = await asyncio.to_thread(
+                _resolve_git_repo_and_target_sync,
+                wctx,
+                ws_param,
+            )
             payload = await asyncio.to_thread(
                 _inspect_main_git_status_sync,
-                _get_repo_root(wctx),
-                _get_git_target_branch(wctx),
+                repo_root,
+                target_br,
+                allow_any_branch=is_ext,
             )
             return JSONResponse(payload)
+        except Exception as exc:
+            return JSONResponse(
+                {"ok": False, "error": sanitize_rsi_text(exc, max_len=400, single_line=True)},
+                status_code=500,
+            )
+
+    async def api_git_diff(request: Request) -> JSONResponse:
+        ws_param = str(request.query_params.get("workspace") or "").strip() or None
+        file_param = str(request.query_params.get("file") or "").strip() or None
+        try:
+            repo_root, _, _ = await asyncio.to_thread(
+                _resolve_git_repo_and_target_sync,
+                wctx,
+                ws_param,
+            )
+            payload = await asyncio.to_thread(_inspect_git_diff_sync, repo_root, file_param)
+            return JSONResponse(payload, status_code=200 if payload.get("ok") else 400)
         except Exception as exc:
             return JSONResponse(
                 {"ok": False, "error": sanitize_rsi_text(exc, max_len=400, single_line=True)},
@@ -1841,10 +2891,23 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 {"ok": False, "error": "A git push is already in progress."},
                 status_code=409,
             )
+        body = await _json_body(request)
+        ws_param = str(body.get("workspace") or "").strip() or None
+        custom_msg = str(body.get("message") or "").strip() or None
+        sel_files = [str(f) for f in body["files"]] if isinstance(body.get("files"), list) else None
+
         rsi_orch = wctx.rsi_orchestrator
-        mq = getattr(rsi_orch, "merge_queue", None) if rsi_orch is not None else None
-        merging_id = getattr(mq, "_merging_run_id", None) if mq is not None else None
-        if merging_id is not None:
+        mq = (
+            (getattr(rsi_orch, "merge_queue", None) or getattr(rsi_orch, "_merge_queue", None))
+            if rsi_orch is not None
+            else None
+        )
+        merging_id = (
+            getattr(mq, "merging_run_id", None)
+            if getattr(mq, "merging_run_id", None) is not None
+            else getattr(mq, "_merging_run_id", None)
+        ) if mq is not None else None
+        if merging_id is not None and not ws_param:
             return JSONResponse(
                 {
                     "ok": False,
@@ -1853,15 +2916,28 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 status_code=409,
             )
 
-        body = await _json_body(request)
-        custom_msg = str(body.get("message") or "").strip() or None
         async with git_push_lock:
             try:
+                repo_root, target_br, is_ext = await asyncio.to_thread(
+                    _resolve_git_repo_and_target_sync,
+                    wctx,
+                    ws_param,
+                )
+                if merging_id is not None and not is_ext:
+                    return JSONResponse(
+                        {
+                            "ok": False,
+                            "error": f"RSI merge queue is currently merging run #{merging_id}. Wait for merge to finish.",
+                        },
+                        status_code=409,
+                    )
                 status_code, payload = await asyncio.to_thread(
                     _commit_and_push_main_sync,
-                    _get_repo_root(wctx),
-                    _get_git_target_branch(wctx),
+                    repo_root,
+                    target_br,
                     custom_msg,
+                    allow_any_branch=is_ext,
+                    selected_files=sel_files,
                 )
             except Exception as exc:
                 return JSONResponse(
@@ -1879,7 +2955,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                     await asyncio.to_thread(
                         wctx.memory.log_activity,
                         "git_push_main",
-                        str(payload.get("message") or "Pushed main branch to origin"),
+                        str(payload.get("message") or "Pushed branch to origin"),
                     )
                 except Exception:
                     logger.debug("Failed to log git_push_main activity", exc_info=True)
@@ -1905,15 +2981,22 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/bootstrap", api_bootstrap, methods=["GET"]),
         Route("/api/threads", api_list_threads, methods=["GET"]),
         Route("/api/threads", api_create_thread, methods=["POST"]),
+        Route("/api/threads/search", api_search_threads, methods=["GET"]),
         Route("/api/threads/{thread_id}", api_update_thread, methods=["PATCH"]),
         Route("/api/threads/{thread_id}", api_delete_thread, methods=["DELETE"]),
+        Route("/api/threads/{thread_id}/activate", api_activate_thread, methods=["POST"]),
         Route("/api/threads/{thread_id}/messages", api_thread_messages, methods=["GET"]),
         Route("/api/threads/{thread_id}/artifacts", api_thread_artifacts, methods=["GET"]),
+        Route("/api/threads/{thread_id}/truncate", api_truncate_thread, methods=["POST"]),
+        Route("/api/threads/{thread_id}/branch", api_branch_thread, methods=["POST"]),
         Route("/api/threads/{thread_id}/clear", api_clear_thread, methods=["POST"]),
         Route("/api/chat/send", api_chat_send, methods=["POST"]),
         Route("/api/chat/cancel", api_chat_cancel, methods=["POST"]),
         Route("/api/chat/upload", api_chat_upload, methods=["POST"]),
         Route("/api/uploads/{thread_id}/{filename}", api_get_upload, methods=["GET"]),
+        Route("/api/vision/capture", api_vision_capture, methods=["POST"]),
+        Route("/api/workspace/file", api_workspace_file, methods=["GET"]),
+        Route("/api/workspace/apply", api_workspace_apply, methods=["POST"]),
         Route("/api/chat/approval", api_chat_approval, methods=["POST"]),
         Route("/api/trust", api_trust, methods=["GET", "POST"]),
         Route("/api/dnd", api_dnd, methods=["GET", "POST"]),
@@ -1923,24 +3006,34 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/voice/barge_in", api_voice_barge_in, methods=["POST"]),
         Route("/api/models", api_models, methods=["GET"]),
         Route("/api/settings", api_settings, methods=["GET", "POST"]),
-        Route("/api/memory", api_memory, methods=["GET"]),
-        Route("/api/memory/{mem_id}", api_delete_memory, methods=["DELETE"]),
+        Route("/api/memory", api_memory, methods=["GET", "POST"]),
+        Route("/api/memory/{mem_id}", api_memory_item, methods=["PATCH", "DELETE"]),
+        Route("/api/memory/{mem_id}/restore", api_restore_memory, methods=["POST"]),
+        Route("/api/open-loops/{loop_id}/resolve", api_resolve_open_loop, methods=["POST"]),
         Route("/api/automations", api_automations, methods=["GET", "POST"]),
         Route("/api/automations/{aid}", api_automation_item, methods=["PATCH", "DELETE"]),
         Route("/api/automations/{aid}/run", api_automation_run, methods=["POST"]),
         Route("/api/skills", api_skills, methods=["GET", "POST"]),
-        Route("/api/skills/{slug}", api_delete_skill, methods=["DELETE"]),
+        Route("/api/skills/{slug}", api_skill_item, methods=["PATCH", "DELETE"]),
         Route("/api/mcp", api_mcp, methods=["GET"]),
         Route("/api/mcp/install", api_mcp_install, methods=["POST"]),
+        Route("/api/mcp/servers", api_mcp_add_server, methods=["POST"]),
         Route("/api/mcp/{name}", api_mcp_delete, methods=["DELETE"]),
+        Route("/api/events", api_events_ingress, methods=["POST"]),
         Route("/api/runs", api_runs, methods=["GET"]),
         Route("/api/rsi/overview", api_rsi_overview, methods=["GET"]),
+        Route("/api/projects/runs/{run_id}/logs", api_project_run_logs, methods=["GET"]),
+        Route("/api/projects/runs/{run_id}/diff", api_project_run_diff, methods=["GET"]),
+        Route("/api/rsi/runs/{run_id}/diff", api_rsi_run_diff, methods=["GET"]),
+        Route("/api/rsi/runs/{run_id}/merge", api_rsi_run_merge, methods=["POST"]),
+        Route("/api/rsi/runs/{run_id}/reject", api_rsi_run_reject, methods=["POST"]),
         Route("/api/runs/shell/{task_id}/logs", api_shell_logs, methods=["GET"]),
         Route("/api/runs/{run_id}/cancel", api_cancel_run, methods=["POST"]),
         Route("/api/context/windows", api_context_windows, methods=["GET"]),
         Route("/api/context/tabs", api_context_tabs, methods=["GET"]),
         Route("/api/context/files", api_context_files, methods=["GET"]),
         Route("/api/git/status", api_git_status, methods=["GET"]),
+        Route("/api/git/diff", api_git_diff, methods=["GET"]),
         Route("/api/git/push", api_git_push, methods=["POST"]),
     ]
 
@@ -2003,7 +3096,6 @@ class WorkbenchServer:
         self._server = uvicorn.Server(config)
         self._server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
         self._task = asyncio.create_task(self._server.serve(), name="kiri_workbench_http")
-        # Wait briefly until sockets bind or fail
         for _ in range(30):
             if getattr(self._server, "started", False) or self._task.done():
                 break

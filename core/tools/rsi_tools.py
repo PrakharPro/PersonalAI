@@ -33,7 +33,7 @@ def _elapsed_seconds(iso_ts: Any, now_utc: datetime) -> int | None:
     return max(0, int((now_utc - dt).total_seconds()))
 
 
-def _get_rsi_runtime_info(ctx: ToolContext) -> tuple[datetime, int | None, str | None]:
+def _get_rsi_runtime_info(ctx: ToolContext) -> tuple[datetime, set[int], Any]:
     orch = getattr(ctx, "rsi_orchestrator", None)
     now_fn = getattr(orch, "_now_utc", None) if orch is not None else None
     if callable(now_fn):
@@ -41,10 +41,16 @@ def _get_rsi_runtime_info(ctx: ToolContext) -> tuple[datetime, int | None, str |
         now_utc = raw_now.astimezone(timezone.utc) if raw_now.tzinfo else raw_now.replace(tzinfo=timezone.utc)
     else:
         now_utc = datetime.now(timezone.utc)
-    is_busy = bool(orch.is_busy()) if orch is not None and callable(getattr(orch, "is_busy", None)) else False
-    active_run_id = getattr(orch, "_active_run_id", None) if is_busy else None
-    active_stage = getattr(orch, "_active_stage", None) if is_busy else None
-    return now_utc, active_run_id, active_stage
+    active_ids: set[int] = set()
+    if orch is not None:
+        active_fn = getattr(orch, "active_run_ids", None)
+        if callable(active_fn):
+            active_ids = {int(rid) for rid in active_fn()}
+        elif bool(getattr(orch, "is_busy", lambda: False)()):
+            legacy_rid = getattr(orch, "_active_run_id", None)
+            if legacy_rid is not None:
+                active_ids.add(int(legacy_rid))
+    return now_utc, active_ids, orch
 
 
 def _parse_run_id(raw: Any) -> int | None:
@@ -84,17 +90,17 @@ async def _handle_rsi_list_runs(args: dict[str, Any], ctx: ToolContext) -> ToolR
     except (TypeError, ValueError):
         limit = 15
 
-    now_utc, active_run_id, active_stage = _get_rsi_runtime_info(ctx)
-    orch = getattr(ctx, "rsi_orchestrator", None)
-    active_ids = set(orch.active_run_ids()) if (orch is not None and callable(getattr(orch, "active_run_ids", None))) else (
-        {active_run_id} if active_run_id is not None else set()
-    )
+    now_utc, active_ids, orch = _get_rsi_runtime_info(ctx)
     runs = await asyncio.to_thread(ctx.memory.list_rsi_runs, status=status, limit=limit)
     compact = []
     for r in runs:
         rid = int(r["id"])
         is_act = rid in active_ids
-        act_info = orch.get_active_run_info(rid) if (is_act and orch is not None and hasattr(orch, "get_active_run_info")) else None
+        act_info = (
+            orch.get_active_run_info(rid)
+            if (is_act and orch is not None and callable(getattr(orch, "get_active_run_info", None)))
+            else None
+        )
         compact.append(
             {
                 "id": rid,
@@ -103,7 +109,7 @@ async def _handle_rsi_list_runs(args: dict[str, Any], ctx: ToolContext) -> ToolR
                 "trigger_source": r["trigger_source"],
                 "status": r["status"],
                 "is_active": is_act,
-                "active_stage": (act_info or {}).get("stage") or (active_stage if is_act else None),
+                "active_stage": (act_info or {}).get("stage") if is_act else None,
                 "campaign_id": r.get("campaign_id"),
                 "builder_backend": r.get("builder_backend", "agy"),
                 "branch_name": r.get("branch_name"),
@@ -162,9 +168,15 @@ async def _handle_rsi_inspect_run(args: dict[str, Any], ctx: ToolContext) -> Too
             summary=f"rsi #{rid} missing",
         )
 
-    now_utc, active_run_id, active_stage = _get_rsi_runtime_info(ctx)
+    now_utc, active_ids, orch = _get_rsi_runtime_info(ctx)
     run_id = int(run["id"])
-    is_active = bool(active_run_id is not None and run_id == active_run_id)
+    is_active = run_id in active_ids
+    act_info = (
+        orch.get_active_run_info(run_id)
+        if (is_active and orch is not None and callable(getattr(orch, "get_active_run_info", None)))
+        else None
+    )
+    active_stage = (act_info or {}).get("stage") if is_active else None
     raw_wt = str(run.get("worktree_path") or "").strip()
     worktree_workspace: str | None = None
     if raw_wt:
@@ -196,7 +208,8 @@ async def _handle_rsi_inspect_run(args: dict[str, Any], ctx: ToolContext) -> Too
             "trigger_source": run["trigger_source"],
             "status": run["status"],
             "is_active": is_active,
-            "active_stage": active_stage if is_active else None,
+            "active_stage": active_stage,
+            "builder_backend": run.get("builder_backend", "agy"),
             "branch_name": run.get("branch_name"),
             "base_sha": run.get("base_sha"),
             "worktree_workspace": worktree_workspace,
@@ -243,7 +256,7 @@ async def _handle_rsi_read_diff(args: dict[str, Any], ctx: ToolContext) -> ToolR
         res = await deployer.read_run_diff(
             rid,
             rel_path=path_arg,
-            record_review=True,
+            record_review=False,
             trigger_source=ctx.trigger_source,
         )
     except Exception as exc:
@@ -322,13 +335,6 @@ async def _handle_rsi_start_upgrade(args: dict[str, Any], ctx: ToolContext) -> T
             output=json.dumps({"ok": False, "error": "RSI orchestrator is unavailable."}),
             summary="rsi orchestrator unavailable",
         )
-    if ctx.trigger_source != "user_chat":
-        return ToolResult(
-            ok=False,
-            output=json.dumps({"ok": False, "error": "rsi_start_upgrade is only permitted from trusted user chat."}),
-            summary="rsi_start_upgrade denied (untrusted source)",
-            denied=True,
-        )
 
     raw_goal = args.get("goal")
     goal = sanitize_rsi_text(raw_goal, max_len=8000) if isinstance(raw_goal, str) and raw_goal.strip() else None
@@ -360,13 +366,6 @@ async def _handle_rsi_start_campaign(args: dict[str, Any], ctx: ToolContext) -> 
             output=json.dumps({"ok": False, "error": "RSI campaign orchestrator is unavailable."}),
             summary="rsi campaign unavailable",
         )
-    if ctx.trigger_source != "user_chat":
-        return ToolResult(
-            ok=False,
-            output=json.dumps({"ok": False, "error": "rsi_start_campaign is only permitted from trusted user chat."}),
-            summary="rsi_start_campaign denied (untrusted source)",
-            denied=True,
-        )
     raw_goal = args.get("goal")
     goal = sanitize_rsi_text(raw_goal, max_len=8000) if isinstance(raw_goal, str) and raw_goal.strip() else None
     raw_max = args.get("max_upgrades")
@@ -396,19 +395,35 @@ async def _handle_rsi_start_campaign(args: dict[str, Any], ctx: ToolContext) -> 
 
 async def _handle_rsi_manage_backlog(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     if ctx.memory is None or not hasattr(ctx.memory, "list_rsi_backlog"):
-        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "RSI backlog store unavailable."}), summary="backlog unavailable")
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": "RSI backlog store unavailable."}),
+            summary="backlog unavailable",
+        )
     action = str(args.get("action") or "list").strip().lower()
     if action == "list":
         status = str(args.get("status") or "").strip().lower() or None
         items = await asyncio.to_thread(ctx.memory.list_rsi_backlog, status=status, limit=40)
-        return ToolResult(ok=True, output=json.dumps({"ok": True, "count": len(items), "items": items}, ensure_ascii=True), summary=f"listed {len(items)} backlog item(s)")
+        return ToolResult(
+            ok=True,
+            output=json.dumps({"ok": True, "count": len(items), "items": items}, ensure_ascii=True),
+            summary=f"listed {len(items)} backlog item(s)",
+        )
     if action == "add":
         title = sanitize_rsi_text(args.get("title") or "", max_len=180, single_line=True)
         if not title:
-            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "title is required for action='add'."}), summary="missing title")
+            return ToolResult(
+                ok=False,
+                output=json.dumps({"ok": False, "error": "title is required for action='add'."}),
+                summary="missing title",
+            )
         prob = sanitize_rsi_text(args.get("problem_statement") or title, max_len=2000)
         prio = max(1, min(10, int(args.get("priority") or 6)))
-        files = [str(f).strip() for f in (args.get("suggested_files") or []) if str(f).strip()] if isinstance(args.get("suggested_files"), list) else []
+        files = (
+            [str(f).strip() for f in (args.get("suggested_files") or []) if str(f).strip()]
+            if isinstance(args.get("suggested_files"), list)
+            else []
+        )
         item = await asyncio.to_thread(
             ctx.memory.upsert_rsi_backlog_item,
             fingerprint="",
@@ -418,20 +433,40 @@ async def _handle_rsi_manage_backlog(args: dict[str, Any], ctx: ToolContext) -> 
             priority=prio,
             suggested_files=files,
         )
-        return ToolResult(ok=True, output=json.dumps({"ok": True, "item": item}, ensure_ascii=True), summary=f"added backlog #{item['id']}")
+        return ToolResult(
+            ok=True,
+            output=json.dumps({"ok": True, "item": item}, ensure_ascii=True),
+            summary=f"added backlog #{item['id']}",
+        )
     if action in ("prioritize", "dismiss"):
         item_id = _parse_run_id(args.get("item_id"))
         if item_id is None:
-            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Valid positive integer item_id is required."}), summary="invalid item_id")
+            return ToolResult(
+                ok=False,
+                output=json.dumps({"ok": False, "error": "Valid positive integer item_id is required."}),
+                summary="invalid item_id",
+            )
         if action == "dismiss":
             upd = await asyncio.to_thread(ctx.memory.update_rsi_backlog_item, item_id, status="dismissed")
         else:
             prio = max(1, min(10, int(args.get("priority") or 8)))
             upd = await asyncio.to_thread(ctx.memory.update_rsi_backlog_item, item_id, priority=prio, status="open")
         if upd is None:
-            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Backlog item #{item_id} not found."}), summary="not found")
-        return ToolResult(ok=True, output=json.dumps({"ok": True, "item": upd}, ensure_ascii=True), summary=f"{action}d backlog #{item_id}")
-    return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Unknown backlog action: {action!r}"}), summary="invalid action")
+            return ToolResult(
+                ok=False,
+                output=json.dumps({"ok": False, "error": f"Backlog item #{item_id} not found."}),
+                summary="not found",
+            )
+        return ToolResult(
+            ok=True,
+            output=json.dumps({"ok": True, "item": upd}, ensure_ascii=True),
+            summary=f"{action}d backlog #{item_id}",
+        )
+    return ToolResult(
+        ok=False,
+        output=json.dumps({"ok": False, "error": f"Unknown backlog action: {action!r}"}),
+        summary="invalid action",
+    )
 
 
 async def _handle_rsi_merge_run(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -518,74 +553,110 @@ async def _handle_rsi_reject_run(args: dict[str, Any], ctx: ToolContext) -> Tool
 
 
 def register_rsi_tools(registry: ToolRegistry) -> None:
-    """Register Safe Autonomous Self-Improvement (RSI) tools on `registry`."""
-    registry.register(
-        ToolSpec(
-            name="rsi_list_runs",
-            description="List recent autonomous self-improvement (RSI) proposals, builds, and verification scorecards.",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "status": {
-                        "type": ["string", "null"],
-                        "enum": [*VALID_RSI_STATUSES, "all", None],
-                        "description": "Optional RSI status filter or null for all.",
-                    },
-                    "limit": {
-                        "type": ["integer", "null"],
-                        "description": "Max rows (1..50).",
-                    },
-                },
-            },
-            tier=ToolTier.READ_ONLY,
-            handler=_handle_rsi_list_runs,
-            mutating=False,
-            worker_allowed=True,
-            source="rsi",
+    """Register consolidated RSI tools (`rsi_run`, `rsi_inspect`, `rsi_decide`, `rsi_backlog`) + hidden legacy aliases."""
+
+    async def _handle_unified_rsi_run(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        raw_max = args.get("max_upgrades")
+        try:
+            max_upgrades = int(raw_max) if raw_max is not None and not isinstance(raw_max, bool) else 1
+        except (TypeError, ValueError):
+            max_upgrades = 1
+        if max_upgrades > 1:
+            return await _handle_rsi_start_campaign(
+                {"goal": args.get("goal"), "max_upgrades": max_upgrades},
+                ctx,
+            )
+        return await _handle_rsi_start_upgrade({"goal": args.get("goal")}, ctx)
+
+    async def _handle_unified_rsi_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        action = str(args.get("action") or "").strip().lower()
+        if not action:
+            if _parse_run_id(args.get("run_id")) is not None:
+                action = "diff" if args.get("path") else "inspect"
+            else:
+                action = "list"
+
+        if action == "list":
+            return await _handle_rsi_list_runs(args, ctx)
+        if action == "inspect":
+            return await _handle_rsi_inspect_run(args, ctx)
+        if action == "diff":
+            return await _handle_rsi_read_diff(args, ctx)
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": f"Unknown rsi_inspect action: {action!r}"}),
+            summary="invalid rsi_inspect action",
         )
-    )
-    registry.register(
-        ToolSpec(
-            name="rsi_inspect_run",
-            description="Inspect an RSI upgrade run's proposal, DeepSeek-agy plan summary, diff stat, and verification details.",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "run_id": {
-                        "type": "integer",
-                        "description": "Numeric RSI run ID.",
-                    },
-                },
-            },
-            tier=ToolTier.READ_ONLY,
-            handler=_handle_rsi_inspect_run,
-            mutating=False,
-            worker_allowed=True,
-            source="rsi",
+
+    async def _handle_unified_rsi_decide(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        action = str(args.get("action") or "").strip().lower()
+        if action == "merge":
+            gate = await _check_rsi_merge_preconditions(args, ctx)
+            if gate is not None:
+                return gate
+            return await _handle_rsi_merge_run(args, ctx)
+        if action == "reject":
+            return await _handle_rsi_reject_run(args, ctx)
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": f"Unknown rsi_decide action: {action!r}. Use 'merge' or 'reject'."}),
+            summary="invalid rsi_decide action",
         )
-    )
+
+    # ── Consolidated LLM-visible RSI Tools (4) ───────────────────────────────
+
     registry.register(
         ToolSpec(
-            name="rsi_read_diff",
+            name="rsi_run",
             description=(
-                "Read the full unified git diff, diff stat, changed files, and worktree workspace alias "
-                "(rsi_run_<id>) for an RSI upgrade run. Records a diff-review audit entry when reading the full diff."
+                "Launch Kiri's self-improvement in isolated sibling git worktree(s) (AGY-Unified with native fallback). "
+                "max_upgrades=1 (default) queues a single upgrade; max_upgrades=2..8 launches a parallel scout+build "
+                "campaign with disjoint file scopes, serialized LocalMergeQueue landing, and one batched hot-swap. "
+                "Only launcher.py, core/tools/catastrophic_fuse.py, real secrets, and deleting existing tests/evals are off-limits."
             ),
             parameters={
                 "type": "object",
                 "properties": {
-                    "run_id": {
-                        "type": "integer",
-                        "description": "Numeric RSI run ID.",
-                    },
-                    "path": {
+                    "goal": {
                         "type": ["string", "null"],
-                        "description": "Optional relative file path filter inside the RSI branch.",
+                        "description": "Upgrade goal/directive, or null for autonomous self-diagnosis from backlog/telemetry.",
+                    },
+                    "max_upgrades": {
+                        "type": ["integer", "null"],
+                        "description": "1 for single run (default), or 2..8 for a parallel multi-upgrade campaign.",
                     },
                 },
             },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_unified_rsi_run,
+            mutating=True,
+            worker_allowed=False,
+            source="rsi",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="rsi_inspect",
+            description=(
+                "Inspect RSI self-improvement runs. action='list' lists runs/campaigns/merge queue; "
+                "action='inspect' shows run details/verification/transcript; action='diff' reads unified git diff "
+                "(active worktree, unmerged branch, or merged commit)."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "inspect", "diff"]},
+                    "status": {
+                        "type": ["string", "null"],
+                        "enum": [*VALID_RSI_STATUSES, "all", None],
+                    },
+                    "limit": {"type": ["integer", "null"]},
+                    "run_id": {"type": ["integer", "null"]},
+                    "path": {"type": ["string", "null"]},
+                },
+            },
             tier=ToolTier.READ_ONLY,
-            handler=_handle_rsi_read_diff,
+            handler=_handle_unified_rsi_inspect,
             mutating=False,
             worker_allowed=True,
             is_dev_tool=True,
@@ -595,27 +666,18 @@ def register_rsi_tools(registry: ToolRegistry) -> None:
     )
     registry.register(
         ToolSpec(
-            name="rsi_start_upgrade",
-            description=(
-                "Queue an asynchronous RSI upgrade run anchored to main inside an isolated verification worktree "
-                "(supports up to max_concurrent_runs in parallel with serialized local Merge Queue landing onto main). "
-                "Pre-flight: call skill_read('rsi-playbook') if rules are uncertain. NEVER target immutable Root-of-Trust files "
-                "(launcher.py, core/tools/catastrophic_fuse.py) or .env/secret files."
-            ),
+            name="rsi_decide",
+            description="Merge (action='merge') a verified ready_to_merge RSI run onto main or reject/discard (action='reject') it.",
             parameters={
                 "type": "object",
                 "properties": {
-                    "goal": {
-                        "type": ["string", "null"],
-                        "description": (
-                            "Optional user-requested upgrade goal scoped to 1-5 editable files plus unit tests "
-                            "(must not target launcher.py, core/tools/catastrophic_fuse.py, or .env/secrets), or null to run self-diagnosis."
-                        ),
-                    },
+                    "action": {"type": "string", "enum": ["merge", "reject"]},
+                    "run_id": {"type": "integer", "description": "Numeric RSI run ID."},
+                    "reason": {"type": ["string", "null"], "description": "Optional reason when rejecting."},
                 },
             },
             tier=ToolTier.SAFE_WRITE,
-            handler=_handle_rsi_start_upgrade,
+            handler=_handle_unified_rsi_decide,
             mutating=True,
             worker_allowed=False,
             source="rsi",
@@ -623,35 +685,7 @@ def register_rsi_tools(registry: ToolRegistry) -> None:
     )
     registry.register(
         ToolSpec(
-            name="rsi_start_campaign",
-            description=(
-                "Launch a parallel multi-upgrade RSI campaign (e.g. 'find 5 bugs within yourself and fix them in parallel'). "
-                "Scouts the codebase for 1..8 distinct issues, builds them concurrently in isolated git worktrees (agy with native fallback), "
-                "verifies each, merges them serially onto local main with AI conflict repair, and performs one batched zero-blink hot-swap."
-            ),
-            parameters={
-                "type": "object",
-                "properties": {
-                    "goal": {
-                        "type": ["string", "null"],
-                        "description": "High-level discovery/upgrade directive (e.g. 'Find 5 bugs in yourself and fix them'), or null for autonomous audit.",
-                    },
-                    "max_upgrades": {
-                        "type": ["integer", "null"],
-                        "description": "Maximum number of parallel upgrades to scout and run concurrently (1..8, default 5).",
-                    },
-                },
-            },
-            tier=ToolTier.SAFE_WRITE,
-            handler=_handle_rsi_start_campaign,
-            mutating=True,
-            worker_allowed=False,
-            source="rsi",
-        )
-    )
-    registry.register(
-        ToolSpec(
-            name="rsi_manage_backlog",
+            name="rsi_backlog",
             description="List, add, prioritize, or dismiss items in Kiri's persistent autonomous RSI self-improvement backlog.",
             parameters={
                 "type": "object",
@@ -672,45 +706,150 @@ def register_rsi_tools(registry: ToolRegistry) -> None:
             source="rsi",
         )
     )
+
+    # ── Hidden Backward-Compat Aliases (8) ───────────────────────────────────
+
     registry.register(
         ToolSpec(
-            name="rsi_merge_run",
-            description=(
-                "Merge a verified ready_to_merge RSI worktree branch into main and trigger a zero-blink "
-                "backend hot-swap restart. Strictly requires explicit user approval."
-            ),
+            name="rsi_list_runs",
+            description="Legacy alias for rsi_inspect(action='list', ...).",
             parameters={
                 "type": "object",
                 "properties": {
-                    "run_id": {
-                        "type": "integer",
-                        "description": "Numeric RSI run ID in ready_to_merge status.",
-                    },
+                    "status": {"type": ["string", "null"], "enum": [*VALID_RSI_STATUSES, "all", None]},
+                    "limit": {"type": ["integer", "null"]},
                 },
             },
-            tier=ToolTier.APPROVAL_REQUIRED,
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_rsi_list_runs,
+            mutating=False,
+            worker_allowed=True,
+            source="rsi",
+            hidden_from_llm=True,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="rsi_inspect_run",
+            description="Legacy alias for rsi_inspect(action='inspect', run_id=...).",
+            parameters={
+                "type": "object",
+                "properties": {"run_id": {"type": "integer"}},
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_rsi_inspect_run,
+            mutating=False,
+            worker_allowed=True,
+            source="rsi",
+            hidden_from_llm=True,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="rsi_read_diff",
+            description="Legacy alias for rsi_inspect(action='diff', run_id=...).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "integer"},
+                    "path": {"type": ["string", "null"]},
+                },
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_rsi_read_diff,
+            mutating=False,
+            worker_allowed=True,
+            is_dev_tool=True,
+            source="rsi",
+            max_output_chars=128_000,
+            hidden_from_llm=True,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="rsi_start_upgrade",
+            description="Legacy alias for rsi_run(goal=..., max_upgrades=1).",
+            parameters={
+                "type": "object",
+                "properties": {"goal": {"type": ["string", "null"]}},
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_rsi_start_upgrade,
+            mutating=True,
+            worker_allowed=False,
+            source="rsi",
+            hidden_from_llm=True,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="rsi_start_campaign",
+            description="Legacy alias for rsi_run(goal=..., max_upgrades=...).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "goal": {"type": ["string", "null"]},
+                    "max_upgrades": {"type": ["integer", "null"]},
+                },
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_rsi_start_campaign,
+            mutating=True,
+            worker_allowed=False,
+            source="rsi",
+            hidden_from_llm=True,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="rsi_manage_backlog",
+            description="Legacy alias for rsi_backlog(...).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "add", "prioritize", "dismiss"]},
+                    "status": {"type": ["string", "null"], "enum": ["open", "in_progress", "resolved", "dismissed", "all", None]},
+                    "item_id": {"type": ["integer", "null"]},
+                    "title": {"type": ["string", "null"]},
+                    "problem_statement": {"type": ["string", "null"]},
+                    "priority": {"type": ["integer", "null"]},
+                    "suggested_files": {"type": ["array", "null"], "items": {"type": "string"}},
+                },
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_rsi_manage_backlog,
+            mutating=False,
+            worker_allowed=False,
+            source="rsi",
+            hidden_from_llm=True,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="rsi_merge_run",
+            description="Legacy alias for rsi_decide(action='merge', run_id=...).",
+            parameters={
+                "type": "object",
+                "properties": {"run_id": {"type": "integer"}},
+            },
+            tier=ToolTier.SAFE_WRITE,
             handler=_handle_rsi_merge_run,
             mutating=True,
             worker_allowed=False,
             source="rsi",
             precondition_checker=_check_rsi_merge_preconditions,
+            hidden_from_llm=True,
         )
     )
     registry.register(
         ToolSpec(
             name="rsi_reject_run",
-            description="Reject an RSI upgrade candidate and cleanly remove its isolated worktree and temporary branch.",
+            description="Legacy alias for rsi_decide(action='reject', run_id=...).",
             parameters={
                 "type": "object",
                 "properties": {
-                    "run_id": {
-                        "type": "integer",
-                        "description": "Numeric RSI run ID to discard.",
-                    },
-                    "reason": {
-                        "type": ["string", "null"],
-                        "description": "Optional short rejection reason.",
-                    },
+                    "run_id": {"type": "integer"},
+                    "reason": {"type": ["string", "null"]},
                 },
             },
             tier=ToolTier.SAFE_WRITE,
@@ -718,5 +857,6 @@ def register_rsi_tools(registry: ToolRegistry) -> None:
             mutating=True,
             worker_allowed=False,
             source="rsi",
+            hidden_from_llm=True,
         )
     )

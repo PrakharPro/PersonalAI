@@ -7,10 +7,13 @@ import socket
 import struct
 import sys
 import threading
+import time
 from collections.abc import Mapping
 from typing import Any, BinaryIO
 
-MAX_NATIVE_MSG_BYTES = 1024 * 1024
+MAX_NATIVE_MSG_BYTES = 8 * 1024 * 1024  # 8 MB (supports full DOM Markdown + captureVisibleTab screenshots)
+_CHROME_DOWNSTREAM_MAX_BYTES = 1024 * 1024  # Chrome native host -> extension limit is 1 MB
+_RECV_CHUNK_BYTES = 65536
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -30,7 +33,7 @@ def encode_native_message(payload: Mapping[str, Any]) -> bytes:
     """Serialize a mapping into Chrome's 4-byte little-endian length-prefixed UTF-8 JSON frame."""
     raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     length = len(raw)
-    if length <= 0 or length > MAX_NATIVE_MSG_BYTES:
+    if length <= 0 or length > _CHROME_DOWNSTREAM_MAX_BYTES:
         raise ValueError(f"Native message length out of bounds: {length}")
     return struct.pack("<I", length) + raw
 
@@ -65,7 +68,7 @@ def write_native_message(stream: BinaryIO, payload: Mapping[str, Any]) -> None:
 
 
 class LoopbackBridgeForwarder:
-    """Stdlib TCP NDJSON forwarder targeting Desktop Friend's loopback browser_bridge."""
+    """Full-duplex 64 KB buffered TCP NDJSON forwarder targeting Kiri's loopback browser_bridge."""
 
     def __init__(
         self,
@@ -81,66 +84,90 @@ class LoopbackBridgeForwarder:
         self.port = int(port)
         self.connect_timeout = max(0.2, float(connect_timeout))
         self._sock: socket.socket | None = None
-        self._lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        self._conn_lock = threading.Lock()
+        self._rx_buf = bytearray()
 
     def _connect(self) -> socket.socket:
-        if self._sock is not None:
-            return self._sock
-        sock = socket.create_connection((self.host, self.port), timeout=self.connect_timeout)
-        sock.settimeout(None)
-        self._sock = sock
-        return sock
+        with self._conn_lock:
+            if self._sock is not None:
+                return self._sock
+            sock = socket.create_connection((self.host, self.port), timeout=self.connect_timeout)
+            sock.settimeout(None)
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            self._sock = sock
+            self._rx_buf.clear()
+            return sock
 
     def close(self) -> None:
-        with self._lock:
-            if self._sock is not None:
+        with self._conn_lock:
+            sock = self._sock
+            self._sock = None
+            self._rx_buf.clear()
+            if sock is not None:
                 try:
-                    self._sock.close()
+                    sock.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
-                self._sock = None
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
     def send_event(self, payload: Mapping[str, Any]) -> bool:
         """Forward payload as a single compact NDJSON line; reconnects once on broken pipe."""
         line = (json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
         for _attempt in range(2):
             try:
-                with self._lock:
-                    sock = self._connect()
+                sock = self._connect()
+                with self._send_lock:
                     sock.sendall(line)
                 return True
             except OSError:
                 self.close()
         return False
 
-    def read_line(self, *, timeout_s: float = 0.5) -> dict[str, Any] | None:
-        """Read one NDJSON command line pushed from Desktop Friend's browser_bridge, or None on timeout/EOF."""
-        sock = self._sock
-        if sock is None:
+    def read_line(self, *, timeout_s: float | None = None) -> dict[str, Any] | None:
+        """Read one complete NDJSON line using a persistent 64 KB buffer (never drops partial frames)."""
+        while True:
+            nl_idx = self._rx_buf.find(b"\n")
+            if nl_idx != -1:
+                raw_line = bytes(self._rx_buf[:nl_idx])
+                del self._rx_buf[: nl_idx + 1]
+                if not raw_line.strip():
+                    continue
+                try:
+                    decoded = json.loads(raw_line.decode("utf-8"))
+                    return decoded if isinstance(decoded, dict) else None
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    return None
+
             try:
-                with self._lock:
-                    sock = self._connect()
+                sock = self._connect()
             except OSError:
                 return None
-        try:
-            sock.settimeout(timeout_s)
-            buf = bytearray()
-            while True:
-                ch = sock.recv(1)
-                if not ch:
+
+            try:
+                if timeout_s is not None:
+                    sock.settimeout(timeout_s)
+                chunk = sock.recv(_RECV_CHUNK_BYTES)
+                if timeout_s is not None:
+                    sock.settimeout(None)
+                if not chunk:
                     self.close()
                     return None
-                if ch == b"\n":
-                    break
-                buf.extend(ch)
-                if len(buf) > MAX_NATIVE_MSG_BYTES:
+                self._rx_buf.extend(chunk)
+                if len(self._rx_buf) > MAX_NATIVE_MSG_BYTES:
+                    self._rx_buf.clear()
                     return None
-            decoded = json.loads(buf.decode("utf-8"))
-            return decoded if isinstance(decoded, dict) else None
-        except TimeoutError:
-            return None
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            return None
+            except TimeoutError:
+                return None
+            except OSError:
+                self.close()
+                return None
 
 
 def run_shim(
@@ -150,7 +177,7 @@ def run_shim(
     *,
     enable_downstream_rpc: bool = True,
 ) -> int:
-    """Full-duplex bridge between Chrome native messaging stdio and Desktop Friend's loopback TCP bridge."""
+    """Full-duplex bridge between Chrome native messaging stdio and Kiri's loopback TCP bridge."""
     out_lock = threading.Lock()
     stop_ev = threading.Event()
 
@@ -160,8 +187,10 @@ def run_shim(
 
     def _downstream_pump() -> None:
         while not stop_ev.is_set():
-            cmd = forwarder.read_line(timeout_s=0.25)
+            cmd = forwarder.read_line()
             if cmd is None:
+                if not stop_ev.is_set():
+                    time.sleep(0.25)
                 continue
             try:
                 _safe_write(cmd)
@@ -183,7 +212,7 @@ def run_shim(
             if msg is None:
                 return 0
             ok = forwarder.send_event(msg)
-            if str(msg.get("type", "")) == "rpc_response":
+            if str(msg.get("type", "")) in ("rpc_response", "ping", "active_tab"):
                 continue
             if ok:
                 _safe_write({"ok": True})
@@ -209,7 +238,7 @@ def _configure_windows_binary_stdio() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Desktop Friend Chrome/Edge Native Messaging Host Shim")
+    parser = argparse.ArgumentParser(description="Kiri Chrome/Edge Native Messaging Host Shim")
     parser.add_argument("--host", default="127.0.0.1", help="Loopback bridge host (default 127.0.0.1)")
     parser.add_argument(
         "--port",

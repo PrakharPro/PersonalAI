@@ -1,30 +1,36 @@
 import { useEffect, type DragEvent } from "react";
+import { CanvasPane } from "./components/CanvasPane";
 import { ChatStage } from "./components/ChatStage";
+import { CommandPalette } from "./components/CommandPalette";
 import { Composer } from "./components/Composer";
-import { InspectorDrawer } from "./components/InspectorDrawer";
 import { LeftRail } from "./components/LeftRail";
+import { SettingsModal } from "./components/SettingsModal";
 import { TopBar } from "./components/TopBar";
 import { useWorkbenchStore } from "./store";
-import { AutomationsSkillsView } from "./views/AutomationsSkillsView";
-import { McpHubView } from "./views/McpHubView";
+import { CapabilitiesView } from "./views/CapabilitiesView";
 import { MemoryJournalView } from "./views/MemoryJournalView";
 import { RunsView } from "./views/RunsView";
-import { StudioView } from "./views/StudioView";
 import { wsClient } from "./ws";
 
 export function App() {
-  const {
-    nav,
-    wsUrl,
-    ready,
-    statusText,
-    mobileRailOpen,
-    inspectorOpen,
-    bootstrap,
-    createThread,
-    setMobileRailOpen,
-    setInspector,
-  } = useWorkbenchStore();
+  const nav = useWorkbenchStore((s) => s.nav);
+  const wsUrl = useWorkbenchStore((s) => s.wsUrl);
+  const ready = useWorkbenchStore((s) => s.ready);
+  const statusText = useWorkbenchStore((s) => s.statusText);
+  const mobileRailOpen = useWorkbenchStore((s) => s.mobileRailOpen);
+  const canvasOpen = useWorkbenchStore((s) => s.canvasOpen);
+  const commandPaletteOpen = useWorkbenchStore((s) => s.commandPaletteOpen);
+  const settingsModalOpen = useWorkbenchStore((s) => s.settingsModalOpen);
+
+  const bootstrap = useWorkbenchStore((s) => s.bootstrap);
+  const createThread = useWorkbenchStore((s) => s.createThread);
+  const setMobileRailOpen = useWorkbenchStore((s) => s.setMobileRailOpen);
+  const setCanvasOpen = useWorkbenchStore((s) => s.setCanvasOpen);
+  const setCommandPaletteOpen = useWorkbenchStore((s) => s.setCommandPaletteOpen);
+  const openSettingsModal = useWorkbenchStore((s) => s.openSettingsModal);
+  const closeSettingsModal = useWorkbenchStore((s) => s.closeSettingsModal);
+  const toggleRail = useWorkbenchStore((s) => s.toggleRail);
+  const setNav = useWorkbenchStore((s) => s.setNav);
 
   useEffect(() => {
     void bootstrap();
@@ -36,30 +42,91 @@ export function App() {
     return () => wsClient.stop();
   }, [ready, wsUrl]);
 
+  // Native host (ui/workbench_host.py) deep-link: kiri:workbench-navigate { route, thread_id }
+  useEffect(() => {
+    const onNavigate = (ev: Event) => {
+      const detail = ((ev as CustomEvent).detail || {}) as { route?: string; thread_id?: string };
+      useWorkbenchStore
+        .getState()
+        .navigateRoute(String(detail.route || "chat"), detail.thread_id ? String(detail.thread_id) : undefined);
+    };
+    window.addEventListener("kiri:workbench-navigate", onNavigate);
+    return () => window.removeEventListener("kiri:workbench-navigate", onNavigate);
+  }, []);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey;
-      if (mod && !e.altKey && e.key.toLowerCase() === "k") {
+      const k = e.key.toLowerCase();
+
+      if (mod && !e.altKey && k === "k") {
         e.preventDefault();
-        window.dispatchEvent(new CustomEvent("kiri:focus-thread-search"));
+        setCommandPaletteOpen(!commandPaletteOpen);
         return;
       }
-      if (mod && !e.altKey && e.key.toLowerCase() === "n") {
+      if (mod && !e.altKey && k === "n") {
         e.preventDefault();
         void createThread("New Chat");
         return;
       }
+      if (mod && !e.altKey && k === "b") {
+        e.preventDefault();
+        toggleRail();
+        return;
+      }
+      if (mod && !e.altKey && e.key === "\\") {
+        e.preventDefault();
+        setCanvasOpen(!canvasOpen);
+        return;
+      }
+      if (mod && !e.altKey && e.key === ",") {
+        e.preventDefault();
+        openSettingsModal("general");
+        return;
+      }
+      if (mod && !e.altKey && k === "1") {
+        e.preventDefault();
+        setNav("chat");
+        return;
+      }
+      if (mod && !e.altKey && k === "2") {
+        e.preventDefault();
+        setNav("runs");
+        return;
+      }
+      if (mod && !e.altKey && k === "3") {
+        e.preventDefault();
+        setNav("capabilities");
+        return;
+      }
+      if (mod && !e.altKey && k === "4") {
+        e.preventDefault();
+        setNav("memory");
+        return;
+      }
       if (e.key === "Escape") {
-        if (mobileRailOpen) {
-          setMobileRailOpen(false);
-        } else if (inspectorOpen && window.innerWidth < 768) {
-          setInspector(false);
-        }
+        if (commandPaletteOpen) setCommandPaletteOpen(false);
+        else if (settingsModalOpen) closeSettingsModal();
+        else if (mobileRailOpen) setMobileRailOpen(false);
+        else if (canvasOpen && window.innerWidth < 768) setCanvasOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [createThread, inspectorOpen, mobileRailOpen, setInspector, setMobileRailOpen]);
+  }, [
+    canvasOpen,
+    closeSettingsModal,
+    commandPaletteOpen,
+    createThread,
+    mobileRailOpen,
+    openSettingsModal,
+    setCanvasOpen,
+    setCommandPaletteOpen,
+    setMobileRailOpen,
+    setNav,
+    settingsModalOpen,
+    toggleRail,
+  ]);
 
   const handleChatDrop = (e: DragEvent<HTMLElement>) => {
     if (nav !== "chat") return;
@@ -78,7 +145,7 @@ export function App() {
       <div className="flex-1 flex min-h-0 relative">
         <LeftRail />
         <main
-          className="flex-1 flex flex-col min-w-0 min-h-0"
+          className="flex-1 flex flex-col min-w-0 min-h-0 bg-[var(--bg-base)]"
           onDragOver={(e) => {
             if (nav === "chat" && e.dataTransfer?.types?.includes("Files")) {
               e.preventDefault();
@@ -93,13 +160,14 @@ export function App() {
             </>
           )}
           {nav === "runs" && <RunsView />}
-          {nav === "automations" && <AutomationsSkillsView />}
+          {nav === "capabilities" && <CapabilitiesView />}
           {nav === "memory" && <MemoryJournalView />}
-          {nav === "mcp" && <McpHubView />}
-          {nav === "studio" && <StudioView />}
         </main>
-        <InspectorDrawer />
+        {nav === "chat" && <CanvasPane />}
       </div>
+
+      <CommandPalette />
+      <SettingsModal />
     </div>
   );
 }

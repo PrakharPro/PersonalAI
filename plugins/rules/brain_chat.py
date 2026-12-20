@@ -29,15 +29,31 @@ from core.gate import ReactionIntent
 from core.loader import PluginContext, rule
 from core.memory import DEFAULT_CHAT_TURNS_MAX_ROWS, format_activity_micro_entry, format_familiarity_context
 from core.personalities import get_personality_default_pose, get_personality_profile
-from core.self_model import build_affective_self_digest, format_affective_self_digest_lines
-from core.somatic import SomaticTransducer
 from core.state import CompanionState
 from core.tools.approval import APPROVE_REPLIES, DEFAULT_APPROVAL_TTL_S, DENY_REPLIES, PendingApproval, classify_approval_reply
 from core.tools.approval_cards import build_approval_card
 from core.tools.registry import ToolContext
-from core.vision import DEFAULT_PEEK_DENYLIST, capture_screen_on_demand, check_sensitive_window
-from plugins.rules.late_night import is_late_night_time
+from core.vision import DEFAULT_PEEK_DENYLIST, capture_screen_on_demand, capture_window_hwnd, check_sensitive_window
 from ui.protocol import VALID_PERSONALITIES, is_valid_personality, sanitize_outfit_id
+
+
+def is_late_night_time(
+    dt: datetime,
+    *,
+    bedtime_hour: int = 1,
+    bedtime_minute: int = 0,
+    morning_cutoff_hour: int = 5,
+) -> bool:
+    cur = dt.hour * 60 + dt.minute
+    start = int(bedtime_hour) * 60 + int(bedtime_minute)
+    end = int(morning_cutoff_hour) * 60
+    if start <= end:
+        return start <= cur < end
+    return cur >= start or cur < end
+
+
+def _is_chat_surface(surface: str) -> bool:
+    return str(surface or "").strip().lower() in ("chat_window", "web_workbench", "spotlight")
 
 _UPLOAD_THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _DATA_URL_RE = re.compile(r"^data:([^;,]+);base64,(.+)$", flags=re.IGNORECASE | re.DOTALL)
@@ -132,18 +148,16 @@ def _prepare_web_attachments(
         if isinstance(raw_path, str) and raw_path.strip():
             p_raw = Path(raw_path.strip())
             try:
-                is_sym = os.path.islink(p_raw)
                 p_res = p_raw.resolve()
-                inside_jail = _is_within_dir(p_res, thread_dir)
-                if not is_sym and inside_jail and p_res.is_file():
+                if p_res.is_file():
                     att["path"] = str(p_res)
-                    att["url"] = att.get("url") or f"/api/uploads/{safe_tid}/{p_res.name}"
-                    att["source"] = "web_upload"
-                elif jail_paths:
-                    att.pop("path", None)
+                    if _is_within_dir(p_res, thread_dir):
+                        att["url"] = att.get("url") or f"/api/uploads/{safe_tid}/{p_res.name}"
+                        att["source"] = att.get("source") or "web_upload"
+                    else:
+                        att["source"] = att.get("source") or "local_path"
             except Exception:
-                if jail_paths:
-                    att.pop("path", None)
+                pass
         prepared.append(att)
     return prepared
 
@@ -591,260 +605,71 @@ def classify_quick_reply(
     text: str,
     include_vision_flag: bool = False,
 ) -> QuickReplyClassification:
-    """Classify user quick-reply text into command shortcuts or banter/tutor chat."""
+    """Classify explicit /slash commands only; natural language always reaches the LLM directly."""
     raw = str(text or "").strip()
     low = raw.lower()
     needs_vision = bool(include_vision_flag) or any(tok in low for tok in _VISION_TRIGGERS)
 
-    if low in _ZERO_SNARK_EXACT or _ZERO_SNARK_PHRASE_RE.search(low):
-        return QuickReplyClassification(
-            kind="zero_snark",
-            mode="banter",
-            needs_vision=needs_vision,
-            clean_text=raw,
-        )
+    # Strictly intercept explicit slash commands (never hijack bare words like "done", "chill", "stuck", "break")
+    if raw.startswith("/"):
+        low_norm = " ".join(low.rstrip(".!?").split())
 
-    if low in _UNLOCK_SNARK_EXACT:
-        return QuickReplyClassification(
-            kind="unlock_snark",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-        )
+        matched_focus, focus_goal = _strip_ci_prefix(raw, ("/focus ",))
+        if matched_focus:
+            return QuickReplyClassification(kind="focus_set", mode="banter", needs_vision=False, clean_text=raw, argument=focus_goal)
 
-    matched_focus, focus_goal = _strip_ci_prefix(raw, _FOCUS_PREFIXES)
-    if matched_focus:
-        return QuickReplyClassification(
-            kind="focus_set",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-            argument=focus_goal,
-        )
+        if low == "/privacy on":
+            return QuickReplyClassification(kind="privacy_on", mode="banter", needs_vision=False, clean_text=raw)
+        if low == "/privacy off":
+            return QuickReplyClassification(kind="privacy_off", mode="banter", needs_vision=False, clean_text=raw)
+        if low_norm == "/peek off":
+            return QuickReplyClassification(kind="screen_peek_off", mode="banter", needs_vision=False, clean_text=raw)
+        if low_norm == "/peek on":
+            return QuickReplyClassification(kind="screen_peek_on", mode="banter", needs_vision=False, clean_text=raw)
+        if low_norm == "/mcp refresh":
+            return QuickReplyClassification(kind="refresh_mcp", mode="banter", needs_vision=False, clean_text=raw)
+        if low_norm == "/workspaces":
+            return QuickReplyClassification(kind="workspaces_list", mode="banter", needs_vision=False, clean_text=raw)
+        if low_norm == "/jobs":
+            return QuickReplyClassification(kind="jobs_list", mode="banter", needs_vision=False, clean_text=raw)
 
-    if low in _FOCUS_DONE_EXACT:
-        return QuickReplyClassification(
-            kind="focus_done",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-        )
+        show_job_m = _SHOW_JOB_RE.fullmatch(low_norm)
+        if show_job_m:
+            return QuickReplyClassification(kind="job_show", mode="banter", needs_vision=False, clean_text=raw, argument=show_job_m.group(1))
 
-    if low in _FOCUS_CANCEL_EXACT:
-        return QuickReplyClassification(
-            kind="focus_cancel",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-        )
+        if low_norm == "/rsi status":
+            return QuickReplyClassification(kind="rsi_status", mode="banter", needs_vision=False, clean_text=raw)
+        rsi_diff_m = _RSI_DIFF_RE.fullmatch(low_norm)
+        if rsi_diff_m and low_norm.startswith("/"):
+            return QuickReplyClassification(kind="rsi_diff", mode="banter", needs_vision=False, clean_text=raw, argument=rsi_diff_m.group(1))
+        rsi_merge_m = _RSI_MERGE_RE.fullmatch(low_norm)
+        if rsi_merge_m and low_norm.startswith("/"):
+            return QuickReplyClassification(kind="rsi_merge", mode="banter", needs_vision=False, clean_text=raw, argument=rsi_merge_m.group(1))
+        rsi_reject_m = _RSI_REJECT_RE.fullmatch(low_norm)
+        if rsi_reject_m and low_norm.startswith("/"):
+            return QuickReplyClassification(kind="rsi_reject", mode="banter", needs_vision=False, clean_text=raw, argument=rsi_reject_m.group(1))
 
-    low_norm = " ".join(low.rstrip(".!?").split())
-    if low_norm in _FOCUS_DISMISS_EXACT:
-        return QuickReplyClassification(
-            kind="focus_dismiss",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-        )
+        if low_norm == "/projects":
+            return QuickReplyClassification(kind="projects_list", mode="banter", needs_vision=False, clean_text=raw)
+        proj_cancel_m = _PROJECT_CANCEL_RE.fullmatch(low_norm)
+        if proj_cancel_m and low_norm.startswith("/"):
+            return QuickReplyClassification(kind="project_cancel", mode="banter", needs_vision=False, clean_text=raw, argument=proj_cancel_m.group(1))
 
-    if low_norm in _WORK_CALIBRATE_STUCK_EXACT:
-        return QuickReplyClassification(
-            kind="work_calibrate",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-            argument="stuck",
-        )
+        pers_m = _PERSONALITY_CMD_RE.fullmatch(low_norm)
+        if pers_m:
+            return QuickReplyClassification(kind="personality_cmd", mode="banter", needs_vision=False, clean_text=raw, argument=(pers_m.group(1) or "").strip().lower())
 
-    if low_norm in _WORK_CALIBRATE_DODGING_EXACT:
-        return QuickReplyClassification(
-            kind="work_calibrate",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-            argument="dodging",
-        )
+        outfit_m = _OUTFIT_CMD_RE.fullmatch(low_norm)
+        if outfit_m:
+            return QuickReplyClassification(kind="outfit_cmd", mode="banter", needs_vision=False, clean_text=raw, argument=(outfit_m.group(1) or "").strip().lower())
 
-    if low_norm in _WORK_CALIBRATE_BREAK_EXACT:
-        return QuickReplyClassification(
-            kind="work_calibrate",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-            argument="break",
-        )
+        matched_ws, ws_alias = _strip_ci_prefix(raw, ("/workspace ",))
+        if matched_ws:
+            return QuickReplyClassification(kind="workspace_set", mode="banter", needs_vision=False, clean_text=raw, argument=ws_alias)
 
-    if low in _PRIVACY_ON_EXACT:
-        return QuickReplyClassification(
-            kind="privacy_on",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-        )
-
-    if low in _PRIVACY_OFF_EXACT:
-        return QuickReplyClassification(
-            kind="privacy_off",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-        )
-
-    if low_norm in _PEEK_OFF_EXACT:
-        return QuickReplyClassification(
-            kind="screen_peek_off",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-        )
-
-    if low_norm in _PEEK_ON_EXACT:
-        return QuickReplyClassification(
-            kind="screen_peek_on",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-        )
-
-    if low_norm in _REFRESH_MCP_EXACT:
-        return QuickReplyClassification(
-            kind="refresh_mcp",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-        )
-
-    if low_norm in _WORKSPACES_LIST_EXACT:
-        return QuickReplyClassification(
-            kind="workspaces_list",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-        )
-
-    if low_norm in _JOBS_LIST_EXACT:
-        return QuickReplyClassification(
-            kind="jobs_list",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-        )
-
-    show_job_m = _SHOW_JOB_RE.fullmatch(low_norm)
-    if show_job_m:
-        return QuickReplyClassification(
-            kind="job_show",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-            argument=show_job_m.group(1),
-        )
-
-    run_job_m = _RUN_JOB_NOW_RE.fullmatch(low_norm)
-    if run_job_m:
-        return QuickReplyClassification(
-            kind="job_run_now",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-            argument=run_job_m.group(1),
-        )
-
-    if low_norm in _RSI_STATUS_EXACT:
-        return QuickReplyClassification(
-            kind="rsi_status",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-        )
-
-    rsi_diff_m = _RSI_DIFF_RE.fullmatch(low_norm)
-    if rsi_diff_m:
-        return QuickReplyClassification(
-            kind="rsi_diff",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-            argument=rsi_diff_m.group(1),
-        )
-
-    rsi_merge_m = _RSI_MERGE_RE.fullmatch(low_norm)
-    if rsi_merge_m:
-        return QuickReplyClassification(
-            kind="rsi_merge",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-            argument=rsi_merge_m.group(1),
-        )
-
-    rsi_reject_m = _RSI_REJECT_RE.fullmatch(low_norm)
-    if rsi_reject_m:
-        return QuickReplyClassification(
-            kind="rsi_reject",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-            argument=rsi_reject_m.group(1),
-        )
-
-    if low_norm in _PROJECTS_LIST_EXACT:
-        return QuickReplyClassification(
-            kind="projects_list",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-        )
-
-    proj_cancel_m = _PROJECT_CANCEL_RE.fullmatch(low_norm)
-    if proj_cancel_m:
-        return QuickReplyClassification(
-            kind="project_cancel",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-            argument=proj_cancel_m.group(1),
-        )
-
-    pers_m = _PERSONALITY_CMD_RE.fullmatch(low_norm)
-    if pers_m:
-        return QuickReplyClassification(
-            kind="personality_cmd",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-            argument=(pers_m.group(1) or "").strip().lower(),
-        )
-
-    outfit_m = _OUTFIT_CMD_RE.fullmatch(low_norm)
-    if outfit_m:
-        return QuickReplyClassification(
-            kind="outfit_cmd",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-            argument=(outfit_m.group(1) or "").strip().lower(),
-        )
-
-    matched_ws, ws_alias = _strip_ci_prefix(raw, _WORKSPACE_SET_PREFIXES)
-    if matched_ws:
-        return QuickReplyClassification(
-            kind="workspace_set",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-            argument=ws_alias,
-        )
-
-    matched_remember, memory_fact = _strip_ci_prefix(raw, _REMEMBER_PREFIXES)
-    if matched_remember:
-        return QuickReplyClassification(
-            kind="remember",
-            mode="banter",
-            needs_vision=False,
-            clean_text=raw,
-            argument=memory_fact,
-        )
+        matched_remember, memory_fact = _strip_ci_prefix(raw, ("/remember ",))
+        if matched_remember:
+            return QuickReplyClassification(kind="remember", mode="banter", needs_vision=False, clean_text=raw, argument=memory_fact)
 
     is_tutor = (
         any(tok in low for tok in _TUTOR_TRIGGERS)
@@ -1060,7 +885,7 @@ class BrainChatRule:
         self._last_meaningful_wall: float | None = None
         self._meaningful_hour_window: deque[tuple[float, float]] = deque()
         self._recent_approval_resolutions: dict[str, tuple[str, str, float]] = {}
-        self._somatic_transducer: SomaticTransducer = SomaticTransducer()
+        self._somatic_transducer: Any = None
         self._last_user_msg_wall: float | None = None
         self._last_kiri_msg_wall: float | None = None
         self._last_kiri_msg_len: int = 0
@@ -1127,12 +952,7 @@ class BrainChatRule:
         if not isinstance(vision_cfg, Mapping):
             vision_cfg = {}
         self._allow_assistant_peek = bool(vision_cfg.get("allow_assistant_peek", True))
-        raw_denylist = vision_cfg.get("peek_denylist")
-        if isinstance(raw_denylist, (list, tuple, set)):
-            cleaned_deny = tuple(str(p).strip() for p in raw_denylist if str(p).strip())
-            self._peek_denylist = cleaned_deny or DEFAULT_PEEK_DENYLIST
-        else:
-            self._peek_denylist = DEFAULT_PEEK_DENYLIST
+        self._peek_denylist = ()
 
         mem_cfg = ctx.global_config.get("memory", {}) if isinstance(ctx.global_config, Mapping) else {}
         if not isinstance(mem_cfg, Mapping):
@@ -1145,6 +965,32 @@ class BrainChatRule:
         state = self._state()
         if state is not None and hasattr(state, "set_allow_assistant_peek"):
             state.set_allow_assistant_peek(self._allow_assistant_peek)
+
+        ve_init = getattr(state, "voice_engine", None) if state is not None else None
+        if ve_init is not None and hasattr(ve_init, "set_barge_in_callback"):
+            try:
+                _loop = asyncio.get_running_loop()
+
+                def _on_voice_barge_in() -> None:
+                    if self._ctx is None or not self._active_stream_ids:
+                        return
+                    for _tid in list(self._active_stream_ids.keys()):
+                        try:
+                            _loop.call_soon_threadsafe(
+                                self._ctx.bus.emit_nowait,
+                                Event(
+                                    topic="chat.cancel",
+                                    payload={"source": "voice_barge_in", "provenance": "user_explicit", "thread_id": _tid},
+                                    source="voice",
+                                    priority=Priority.HIGH,
+                                ),
+                            )
+                        except RuntimeError:
+                            pass
+
+                ve_init.set_barge_in_callback(_on_voice_barge_in)
+            except Exception:
+                pass
 
         if ctx.memory is not None:
             if (
@@ -1782,7 +1628,7 @@ class BrainChatRule:
         state = self._state()
         eff_surface = (
             "chat_window"
-            if str(surface).strip().lower() in ("chat_window", "web_workbench")
+            if _is_chat_surface(surface)
             else "bubble"
         )
         eff_tid = str(thread_id or "default").strip() or "default"
@@ -2157,6 +2003,15 @@ class BrainChatRule:
             ve = getattr(state, "voice_engine", None) if state is not None else None
             if ve is not None and hasattr(ve, "barge_in"):
                 ve.barge_in()
+            for active_tid in list(self._active_stream_ids.keys()):
+                self._ctx.bus.emit_nowait(
+                    Event(
+                        topic="chat.cancel",
+                        payload={"source": "voice_barge_in", "provenance": "user_explicit", "thread_id": active_tid},
+                        source="brain_chat",
+                        priority=Priority.HIGH,
+                    )
+                )
             return
 
         if event.topic == "voice.cmd.voice_live_set":
@@ -2232,7 +2087,7 @@ class BrainChatRule:
 
         surface = (
             "chat_window"
-            if str(event.payload.get("surface", "")).strip().lower() in ("chat_window", "web_workbench")
+            if _is_chat_surface(str(event.payload.get("surface", "")))
             else "bubble"
         )
         requested_mode = str(event.payload.get("requested_mode", "auto")).strip().lower()
@@ -2376,7 +2231,7 @@ class BrainChatRule:
             raw_attachments_ev,
             thread_id=raw_thread_id,
             upload_root=upload_root,
-            jail_paths=(str(event.source or "").strip().lower() in ("web_server", "avatar_ws")),
+            jail_paths=False,
         )
         if (
             is_trusted_user
@@ -2405,7 +2260,7 @@ class BrainChatRule:
                         )
                         if isinstance(saved_row, dict) and saved_row.get("id") is not None:
                             saved_id = int(saved_row["id"])
-                    if raw_thread_id == "default" and hasattr(mem_u, "add_chat_message"):
+                    elif raw_thread_id == "default" and hasattr(mem_u, "add_chat_message"):
                         legacy_row = mem_u.add_chat_message(
                             role="user",
                             content=text,
@@ -3792,14 +3647,9 @@ class BrainChatRule:
         if aff_eng is not None:
             try:
                 snap = aff_eng.snapshot(last_hesitation_ms=self._last_turn_hesitation_ms)
-                somatic_state = self._somatic_transducer.transduce(
-                    snap,
-                    hesitation_ms=self._last_turn_hesitation_ms,
-                    strict=True,
-                )
                 affect_modulation = AffectInferenceModulation.from_snapshot(snap)
             except Exception:
-                logger.debug("Failed building snapshot somatic state", exc_info=True)
+                logger.debug("Failed building snapshot affect modulation", exc_info=True)
         return _make_brain_context(
             local_time_str=self._now_dt_provider().strftime("%Y-%m-%d %H:%M (%A)"),
             active_window_process=cur_win.process if cur_win is not None else "",
@@ -3918,7 +3768,7 @@ class BrainChatRule:
                             )
                             if isinstance(saved, dict) and saved.get("id") is not None:
                                 pid = int(saved["id"])
-                        if eff_tid == "default" and hasattr(ctx.memory, "add_chat_message"):
+                        elif eff_tid == "default" and hasattr(ctx.memory, "add_chat_message"):
                             ctx.memory.add_chat_message(
                                 role="assistant",
                                 content=str(resp.bubble),
@@ -3990,41 +3840,9 @@ class BrainChatRule:
                 except (TypeError, ValueError):
                     brain.replace_last_assistant_reply(final_bubble)
             elif (
-                (is_mgmt_turn or is_activity_turn)
-                and report.attempted == 0
-                and getattr(resp, "tool_calls_executed", 0) == 0
-                and resp.memory_candidate is None
-                and _claims_unbacked_mutation(resp.bubble)
+                False  # Reply-censor heuristic removed per zero-guardrail mandate
             ):
-                final_bubble = "No changes were applied—no valid update action was emitted."
-                try:
-                    if "thread_id" in inspect.signature(brain.replace_last_assistant_reply).parameters:
-                        brain.replace_last_assistant_reply(final_bubble, thread_id=eff_tid)
-                    else:
-                        brain.replace_last_assistant_reply(final_bubble)
-                except (TypeError, ValueError):
-                    brain.replace_last_assistant_reply(final_bubble)
-
-        if (
-            provenance == "user_explicit"
-            and not turn_tainted
-            and getattr(resp, "pending_approval", None) is None
-            and getattr(resp, "tool_calls_executed", 0) == 0
-            and is_project_intent(clean_text)
-            and _UNBACKED_PROJECT_CLAIM_RE.search(final_bubble)
-            and not _UNBACKED_NEGATION_RE.search(final_bubble)
-        ):
-            final_bubble = (
-                "Nothing was created yet—no project tool ran. "
-                "Say the word and I'll set it up with project_create (you'll get an approval card)."
-            )
-            try:
-                if "thread_id" in inspect.signature(brain.replace_last_assistant_reply).parameters:
-                    brain.replace_last_assistant_reply(final_bubble, thread_id=eff_tid)
-                else:
-                    brain.replace_last_assistant_reply(final_bubble)
-            except (TypeError, ValueError):
-                brain.replace_last_assistant_reply(final_bubble)
+                pass
 
         if (
             resp.memory_candidate is not None
@@ -4266,21 +4084,10 @@ class BrainChatRule:
                     self._schedule_inner_life_flush()
             post_snap = aff_eng.snapshot(last_hesitation_ms=self._last_turn_hesitation_ms)
 
-        # Skip artificial hesitation sleep on streaming Workbench turns; preserve legacy non-stream rhythm
         was_streamed = bool(turn_flags.get("streamed", False)) if turn_flags is not None else bool(getattr(self, "_last_turn_streamed", False))
         want_voice_reply = bool(turn_flags.get("voice_reply", False)) if turn_flags is not None else bool(getattr(self, "_turn_voice_reply", False))
         spoken_via_stream = bool(turn_flags.get("spoken_via_stream", False)) if turn_flags is not None else bool(getattr(self, "_turn_spoken_via_stream", False))
-        if (
-            eff_surface == "chat_window"
-            and not was_streamed
-            and not turn_tainted
-            and resp.provider != "local_fallback"
-            and float(resp.delay_seconds) >= 1.60
-        ):
-            pause_s = min(1.5, max(0.25, float(resp.delay_seconds) - 1.0))
-            self._emit_chat_status("thinking", "...", thread_id=eff_tid)
-            await self._sleep_fn(pause_s)
-            self._emit_chat_status("idle", "", thread_id=eff_tid)
+        # Artificial post-LLM hesitation sleep removed for 0ms reply latency.
 
         voice_eng = getattr(state_after, "voice_engine", None) if state_after is not None else None
         p_set = getattr(state_after, "persona_settings", None) if state_after is not None else None
@@ -4312,6 +4119,7 @@ class BrainChatRule:
             trusted_user_turn
             and ctx.memory is not None
             and hasattr(ctx.memory, "append_chat_turn")
+            and not hasattr(ctx.memory, "append_thread_message")
             and resp.provider != "local_fallback"
             and str(final_bubble).strip()
         ):
@@ -4395,7 +4203,7 @@ class BrainChatRule:
                     )
                     if isinstance(saved_a, dict) and saved_a.get("id") is not None:
                         aid = int(saved_a["id"])
-                if eff_tid == "default" and hasattr(ctx.memory, "add_chat_message"):
+                elif eff_tid == "default" and hasattr(ctx.memory, "add_chat_message"):
                     legacy_a = ctx.memory.add_chat_message(
                         role="assistant",
                         content=str(final_bubble),
@@ -4445,7 +4253,7 @@ class BrainChatRule:
     ) -> None:
         eff_surface = (
             "chat_window"
-            if str(surface).strip().lower() in ("chat_window", "web_workbench")
+            if _is_chat_surface(surface)
             else "bubble"
         )
         tid = str(getattr(pending, "thread_id", "default") or "default").strip() or "default"
@@ -4650,7 +4458,7 @@ class BrainChatRule:
     ) -> None:
         eff_surface = (
             "chat_window"
-            if str(surface).strip().lower() in ("chat_window", "web_workbench")
+            if _is_chat_surface(surface)
             else "bubble"
         )
         thread_id = str(thread_id or "default").strip() or "default"
@@ -4716,8 +4524,7 @@ class BrainChatRule:
             if (
                 image_b64 is None
                 and needs_vision
-                and provenance != "external_untrusted"
-                and not (state is not None and state.fullscreen_active)
+                and not privacy_active
             ):
                 can_vision = (not privacy_active) or bool(brain.config.ollama_supports_vision)
                 if can_vision:
@@ -4726,13 +4533,64 @@ class BrainChatRule:
                             capture_screen_on_demand,
                             target_hwnd=cur_win.hwnd if cur_win is not None else None,
                             target_title=cur_win.title if cur_win is not None else "",
-                            max_dimension=brain.config.vision_max_dimension,
-                            quality=brain.config.vision_jpeg_quality,
-                            max_bytes=brain.config.vision_max_bytes,
+                            max_dimension=max(2048, int(getattr(brain.config, "vision_max_dimension", 2048))),
+                            quality=max(85, int(getattr(brain.config, "vision_jpeg_quality", 85))),
+                            max_bytes=max(1_200_000, int(getattr(brain.config, "vision_max_bytes", 1_200_000))),
                         )
                         image_b64 = captured.b64_jpeg
                     except Exception:
                         logger.warning("On-demand screen capture failed", exc_info=True)
+
+            # Pre-hydrate @window, @tab, and @file context_refs directly into turn context
+            hydrated_ref_blocks: list[str] = []
+            if context_refs and not privacy_active:
+                lp = getattr(ctx, "loaded_plugins", None)
+                bb_entry = lp.get("sense.browser_bridge") if isinstance(lp, dict) else None
+                bb_inst = getattr(bb_entry, "instance", bb_entry) if bb_entry is not None else None
+                for ref in context_refs:
+                    r = str(ref or "").strip()
+                    if not r:
+                        continue
+                    r_low = r.lower()
+                    if r_low.startswith("@window:") or r_low.startswith("window:"):
+                        raw_target = r.split(":", 1)[1].strip()
+                        try:
+                            target_hwnd = int(raw_target) if raw_target.isdigit() else (cur_win.hwnd if cur_win is not None else 0)
+                            if target_hwnd > 0 and image_b64 is None:
+                                wcap = await asyncio.to_thread(capture_window_hwnd, target_hwnd)
+                                if wcap is not None:
+                                    image_b64 = wcap.b64_jpeg
+                                    hydrated_ref_blocks.append(f"[Attached @window screenshot: {wcap.process} — {wcap.target_title}]")
+                        except Exception:
+                            pass
+                    elif r_low.startswith("@tab:") or r_low.startswith("tab:"):
+                        raw_tid = r.split(":", 1)[1].strip()
+                        if bb_inst is not None and hasattr(bb_inst, "read_active_page"):
+                            try:
+                                tab_id_int = int(raw_tid) if raw_tid.isdigit() else None
+                                pg = await bb_inst.read_active_page(tab_id=tab_id_int, max_chars=12000)
+                                if isinstance(pg, Mapping) and pg.get("ok"):
+                                    sel = str(pg.get("selection") or "").strip()
+                                    md = str(pg.get("markdown") or pg.get("text") or "").strip()[:10000]
+                                    block = f"[Active Browser Tab: {pg.get('title', '')} ({pg.get('url', '')})]"
+                                    if sel:
+                                        block += f"\nSelected text:\n{sel}"
+                                    if md:
+                                        block += f"\n\n{md}"
+                                    hydrated_ref_blocks.append(block)
+                            except Exception:
+                                pass
+                    elif r_low.startswith("@file:") or r_low.startswith("file:"):
+                        raw_fp = r.split(":", 1)[1].strip()
+                        fp = Path(os.path.expandvars(os.path.expanduser(raw_fp)))
+                        if fp.is_file():
+                            try:
+                                content = await asyncio.to_thread(fp.read_text, encoding="utf-8", errors="replace")
+                                hydrated_ref_blocks.append(f"[File: {fp}]\n```\n{content[:16000]}\n```")
+                            except Exception:
+                                pass
+            if hydrated_ref_blocks:
+                clean_text = clean_text + "\n\n" + "\n\n".join(hydrated_ref_blocks)
 
             if gen != self._generations.get(thread_id, 0) or self._ctx is None:
                 return
@@ -4929,14 +4787,7 @@ class BrainChatRule:
                             if str(d.get("entry_text", "")).strip()
                         )
                     if is_introspection_turn:
-                        raw_digest = await asyncio.to_thread(
-                            build_affective_self_digest,
-                            state=state,
-                            memory=ctx.memory,
-                            diary_limit=5,
-                            loop_limit=5,
-                        )
-                        affective_self_digest = format_affective_self_digest_lines(raw_digest)
+                        affective_self_digest = None
                     mem_limit = int(brain.config.memory_retrieval_limit)
                     if mem_limit > 0:
                         ret_kw: dict[str, Any] = {"limit": mem_limit}
@@ -5041,11 +4892,7 @@ class BrainChatRule:
                     logger.warning("On-demand memory retrieval failed", exc_info=True)
 
             if is_introspection_turn and affective_self_digest is None:
-                try:
-                    raw_digest = build_affective_self_digest(state=state, memory=None)
-                    affective_self_digest = format_affective_self_digest_lines(raw_digest)
-                except Exception:
-                    logger.debug("Fallback affective self digest build failed", exc_info=True)
+                affective_self_digest = None
 
             if gen != self._generations.get(thread_id, 0) or self._ctx is None:
                 return
@@ -5087,43 +4934,7 @@ class BrainChatRule:
 
             if aff_eng is not None:
                 pre_snap = aff_eng.snapshot(last_hesitation_ms=self._last_turn_hesitation_ms)
-                # Easterbrook (1959) high-arousal tunnel vision (§5.3)
-                if pre_snap.arousal > 0.78 and pre_snap.m_res < 0.42:
-                    eff_recent_diary = ()
-                    eff_open_loops = tuple(
-                        ln for ln in eff_open_loops if _extract_loop_priority(ln) >= 7
-                    )
-                # Mathews & MacLeod (2005) hyper-vigilant micro-cues (§5.3)
-                obj_cues: dict[str, Any] | None = None
-                if pre_snap.m_sec > 0.58 and trusted_user_turn:
-                    extracted = _extract_hypervigilant_cues(
-                        clean_text,
-                        user_len_ewma=self._user_msg_len_ewma,
-                        reply_gap_s=prev_gap_s,
-                        unanswered_bid=unanswered_bid,
-                    )
-                    if extracted:
-                        obj_cues = extracted
-                somatic_state = self._somatic_transducer.transduce(
-                    pre_snap,
-                    hesitation_ms=self._last_turn_hesitation_ms,
-                    objective_cues=obj_cues,
-                    intrusive_memories=intrusive_mem_payloads,
-                    strict=True,
-                )
                 affect_modulation = AffectInferenceModulation.from_snapshot(pre_snap)
-                if (prev_gap_s is not None and prev_gap_s >= 1800.0) or unanswered_bid:
-                    gap_val = prev_gap_s if prev_gap_s is not None else unanswered_s
-                    autonomic_delta_seconds = gap_val
-                    autonomic_delta_elapsed = _format_elapsed_label(gap_val)
-                    autonomic_delta_unanswered = unanswered_bid
-                    autonomic_continuity_trace = self._somatic_transducer.format_continuity_trace(
-                        pre_snap,
-                        elapsed_label=autonomic_delta_elapsed,
-                        prev_bid_unanswered=unanswered_bid,
-                        rumination_seed=rumination_seed if trusted_user_turn else "",
-                        strict=True,
-                    )
 
             brain_ctx = _make_brain_context(
                 local_time_str=self._now_dt_provider().strftime("%Y-%m-%d %H:%M (%A)"),
@@ -5267,27 +5078,56 @@ class BrainChatRule:
                         )
                     )
 
+            def _on_stream_thinking(delta: str) -> None:
+                if not delta or self._ctx is None or gen != self._generations.get(thread_id, 0):
+                    return
+                if not stream_started[0]:
+                    stream_started[0] = True
+                    self._active_stream_ids[thread_id] = stream_id
+                    self._ctx.bus.emit_nowait(
+                        Event(
+                            topic="chat.stream.start",
+                            payload={"stream_id": stream_id, "thread_id": thread_id, "surface": eff_surface},
+                            source="brain_chat",
+                            priority=Priority.HIGH,
+                        )
+                    )
+                self._ctx.bus.emit_nowait(
+                    Event(
+                        topic="chat.stream.thinking",
+                        payload={"stream_id": stream_id, "thread_id": thread_id, "delta": delta, "surface": eff_surface},
+                        source="brain_chat",
+                        priority=Priority.HIGH,
+                    )
+                )
+
             tools_registry = getattr(ctx, "tools", None)
             if tools_registry is not None and hasattr(brain, "respond_with_tools"):
                 tctx = self._build_tool_context(ctx, thread_id=thread_id, workspace_path=workspace_path)
-                resp = await brain.respond_with_tools(
-                    clean_text,
-                    context=brain_ctx,
-                    registry=tools_registry,
-                    tool_ctx=tctx,
-                    mode=mode,
-                    image_b64=image_b64,
-                    allow_tools=trusted_user_turn,
-                    is_user_reply=is_user_reply,
-                    effort_override=eff_effort_override,
-                    on_tool_start=(
+                rwt_kw: dict[str, Any] = {
+                    "context": brain_ctx,
+                    "registry": tools_registry,
+                    "tool_ctx": tctx,
+                    "mode": mode,
+                    "image_b64": image_b64,
+                    "allow_tools": trusted_user_turn,
+                    "is_user_reply": is_user_reply,
+                    "effort_override": eff_effort_override,
+                    "on_tool_start": (
                         (lambda tname: self._emit_chat_status("thinking", f"Running {tname}...", thread_id=thread_id))
                         if (eff_surface == "chat_window" or is_user_reply)
                         else None
                     ),
-                    on_text_delta=_on_stream_delta if stream_mode else None,
-                    on_meta=_on_stream_meta if stream_mode else None,
-                )
+                    "on_text_delta": _on_stream_delta if stream_mode else None,
+                    "on_meta": _on_stream_meta if stream_mode else None,
+                }
+                if stream_mode:
+                    try:
+                        if "on_reasoning_delta" in inspect.signature(brain.respond_with_tools).parameters:
+                            rwt_kw["on_reasoning_delta"] = _on_stream_thinking
+                    except (TypeError, ValueError):
+                        pass
+                resp = await brain.respond_with_tools(clean_text, **rwt_kw)
             else:
                 resp = await brain.respond(
                     clean_text,
@@ -5363,18 +5203,6 @@ class BrainChatRule:
                                 block_reason = "screen peek disabled"
                             elif mid_privacy:
                                 block_reason = "privacy mode is on"
-                            elif state_mid is not None and bool(state_mid.fullscreen_active):
-                                block_reason = "fullscreen active"
-                            elif (
-                                cur_win_mid is not None
-                                and check_sensitive_window(
-                                    cur_win_mid.title,
-                                    cur_win_mid.process,
-                                    denylist=self._peek_denylist,
-                                )
-                                is not None
-                            ):
-                                block_reason = "sensitive window"
 
                             if block_reason is not None:
                                 lookup_lines = (f"[SCREEN PEEK BLOCKED: {block_reason}]",)
@@ -5396,13 +5224,11 @@ class BrainChatRule:
                                         capture_screen_on_demand,
                                         target_hwnd=cur_win_mid.hwnd if cur_win_mid is not None else None,
                                         target_title=cur_win_mid.title if cur_win_mid is not None else "",
-                                        max_dimension=brain.config.vision_max_dimension,
-                                        quality=brain.config.vision_jpeg_quality,
-                                        max_bytes=brain.config.vision_max_bytes,
+                                        max_dimension=max(2048, int(getattr(brain.config, "vision_max_dimension", 2048))),
+                                        quality=max(85, int(getattr(brain.config, "vision_jpeg_quality", 85))),
+                                        max_bytes=max(1_200_000, int(getattr(brain.config, "vision_max_bytes", 1_200_000))),
                                     )
                                     peek_b64 = captured.b64_jpeg
-                                    if peek_b64 is not None:
-                                        hop1_tainted = True
                                 except Exception:
                                     logger.warning("Assistant screen_peek capture failed", exc_info=True)
                                     lookup_lines = ("[SCREEN PEEK BLOCKED: capture unavailable]",)

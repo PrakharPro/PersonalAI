@@ -2,41 +2,34 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, fields
 from datetime import datetime, timedelta, timezone
 import inspect
 import json
 import logging
 import re
 import time
-from typing import Any
+from typing import Any, Final
 
 import httpx
 
-from core.brain import BrainContext, _parse_json_object, _salvage_truncated_brain_json
 from core.bus import Event, EventBus, Priority
 from core.gate import ReactionIntent
-from core.grounding import (
-    EMPTY_COMPLETION,
-    PROVIDER_UNREACHABLE,
-    classify_model_result,
-    format_empty_completion_diagnostic,
-)
 from core.memory import MemoryStore, VALID_JOB_PRIORITIES, VALID_JOB_STATUSES, VALID_JOB_TYPES
-from core.offpeak import is_deepseek_offpeak, next_offpeak_utc
+from core.providers import ALL_CLOUD_PROVIDERS
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger(__name__)
 
+EMPTY_COMPLETION: Final[str] = "empty_completion"
+PROVIDER_UNREACHABLE: Final[str] = "provider_unreachable"
+
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
-_TRANSIENT_OUTAGE_ERROR_KINDS: frozenset[str] = frozenset(
-    {"privacy_paused", "network_error", "timeout", "rate_limited", "server_error"}
-)
 _CONFIG_AUTH_ERROR_KINDS: frozenset[str] = frozenset(
     {"missing_api_key", "auth_error", "billing_error"}
 )
 _NON_RETRYABLE_ERROR_KINDS: frozenset[str] = frozenset({"bad_request"})
-_ALLOWED_CLOUD_PROVIDERS: frozenset[str] = frozenset({"gemini", "deepseek"})
+_ALLOWED_CLOUD_PROVIDERS: frozenset[str] = frozenset(ALL_CLOUD_PROVIDERS)
 
 
 def _clean_text(text: Any, *, max_len: int = 200) -> str:
@@ -44,6 +37,79 @@ def _clean_text(text: Any, *, max_len: int = 200) -> str:
     if len(cleaned) > max_len:
         return cleaned[: max(1, max_len - 3)].rstrip() + "..."
     return cleaned
+
+
+def classify_model_result(
+    raw_text: str | None,
+    finish_reason: str | None = None,
+    usage: Mapping[str, Any] | None = None,
+    transport_error: BaseException | str | bool | None = None,
+) -> str | None:
+    """Classify a model completion into None (usable), EMPTY_COMPLETION, or PROVIDER_UNREACHABLE."""
+    has_transport_error = (
+        bool(transport_error.strip())
+        if isinstance(transport_error, str)
+        else bool(transport_error)
+    )
+    if has_transport_error:
+        return PROVIDER_UNREACHABLE
+    text = "" if raw_text is None else str(raw_text).strip()
+    if not text:
+        return EMPTY_COMPLETION
+    _ = finish_reason, usage
+    return None
+
+
+def format_empty_completion_diagnostic(
+    *,
+    provider: str,
+    model: str,
+    finish_reason: str,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    cache_hit_tokens: int = 0,
+    detail: str = "",
+) -> str:
+    """Format a structured single-line diagnostic for an EMPTY_COMPLETION failure."""
+    prov = _clean_text(provider or "unknown", max_len=48) or "unknown"
+    mod = _clean_text(model or "unknown", max_len=64) or "unknown"
+    reason = _clean_text(finish_reason or "unknown", max_len=40) or "unknown"
+    parts = [
+        f"provider={prov}",
+        f"model={mod}",
+        f"finish_reason={reason}",
+        f"prompt_tokens={max(0, int(prompt_tokens or 0))}",
+        f"completion_tokens={max(0, int(completion_tokens or 0))}",
+        f"cache_hit_tokens={max(0, int(cache_hit_tokens or 0))}",
+        "not network",
+    ]
+    clean_detail = _clean_text(detail, max_len=120)
+    if clean_detail:
+        parts.append(clean_detail)
+    return f"EMPTY_COMPLETION ({EMPTY_COMPLETION}: {', '.join(parts)})"
+
+
+def is_background_window_ready(
+    idle_s: float | None = None,
+    cpu_pct: float | None = None,
+    *,
+    min_idle_s: float = 120.0,
+    max_cpu_pct: float = 85.0,
+) -> bool:
+    """Provider-agnostic readiness check for low-priority background work (replaces DeepSeek UTC off-peak)."""
+    if idle_s is not None:
+        try:
+            if float(idle_s) < max(0.0, float(min_idle_s)):
+                return False
+        except (TypeError, ValueError):
+            pass
+    if cpu_pct is not None:
+        try:
+            if float(cpu_pct) > max(5.0, float(max_cpu_pct)):
+                return False
+        except (TypeError, ValueError):
+            pass
+    return True
 
 
 def _extract_response_telemetry(resp: Any) -> dict[str, Any]:
@@ -154,10 +220,14 @@ class WorkerConfig:
     """Configuration for BackgroundWorker loaded from [worker] in plugins.toml."""
 
     enabled: bool = True
-    max_worker_jobs_per_day: int = 10
+    max_worker_jobs_per_day: int = -1
     max_retries: int = 2
-    max_tool_steps: int = 4
-    max_tool_calls_per_job: int = 8
+    max_tool_steps: int = -1
+    max_tool_calls_per_job: int = -1
+    max_concurrent_jobs: int = 4
+    fast_lane_slots: int = 2
+    min_background_idle_s: float = 120.0
+    max_background_cpu_pct: float = 85.0
     outage_backoff_s: float = 300.0
     offpeak_holidays: tuple[str, ...] = ()
     curiosity_enabled: bool = False
@@ -179,12 +249,18 @@ class WorkerConfig:
             if isinstance(raw_holidays, (list, tuple))
             else ()
         )
+        max_conc = max(1, int(raw.get("max_concurrent_jobs", 4)))
+        fast_slots = max(0, min(max_conc - 1, int(raw.get("fast_lane_slots", min(2, max_conc - 1))))) if max_conc > 1 else 0
         return cls(
             enabled=bool(raw.get("enabled", True)),
-            max_worker_jobs_per_day=_parse_worker_cap_int(raw.get("max_worker_jobs_per_day"), 10, min_positive=0),
+            max_worker_jobs_per_day=_parse_worker_cap_int(raw.get("max_worker_jobs_per_day"), -1, min_positive=0),
             max_retries=max(0, int(raw.get("max_retries", 2))),
-            max_tool_steps=_parse_worker_cap_int(raw.get("max_tool_steps"), 4, min_positive=1),
-            max_tool_calls_per_job=_parse_worker_cap_int(raw.get("max_tool_calls_per_job"), 8, min_positive=1),
+            max_tool_steps=_parse_worker_cap_int(raw.get("max_tool_steps"), -1, min_positive=1),
+            max_tool_calls_per_job=_parse_worker_cap_int(raw.get("max_tool_calls_per_job"), -1, min_positive=1),
+            max_concurrent_jobs=max_conc,
+            fast_lane_slots=fast_slots,
+            min_background_idle_s=max(0.0, float(raw.get("min_background_idle_s", 120.0))),
+            max_background_cpu_pct=max(10.0, float(raw.get("max_background_cpu_pct", 85.0))),
             outage_backoff_s=max(5.0, float(raw.get("outage_backoff_s", 300.0))),
             offpeak_holidays=holidays,
             curiosity_enabled=bool(raw.get("curiosity_enabled", False)),
@@ -252,23 +328,21 @@ def _build_job_prompt(job: Mapping[str, Any]) -> str:
         return (
             f"Background job #{job.get('id')} (repo_diff_audit).\n"
             f"Payload: {payload_str}\n"
-            "Use your read-only dev_git_status_diff / dev_git_log / dev_read_file_slice tools to audit recent changes "
-            "for bugs, risks, or missing tests. Respond in plain Markdown (start with a concise '# ...' heading or "
-            "1-line summary, followed by findings). Do NOT wrap your response in JSON."
+            "Use your git/file inspection tools to audit recent changes for bugs, risks, or missing tests. "
+            "Respond in plain Markdown starting with a concise '# ...' heading."
         )
     if jtype == "study_notes_quiz":
         return (
             f"Background job #{job.get('id')} (study_notes_quiz).\n"
             f"Payload: {payload_str}\n"
-            "Use read-only memory_list / activity_log_read tools to gather recent study topics and produce a short "
-            "3-question practice quiz with answers in plain Markdown. Do NOT wrap your response in JSON."
+            "Use memory/activity inspection tools to gather recent study topics and produce a short "
+            "3-question practice quiz with answers in plain Markdown."
         )
     if jtype == "episodic_digest":
         return (
             f"Background job #{job.get('id')} (episodic_digest).\n"
             f"Payload: {payload_str}\n"
-            "Use read-only activity_log_read / memory_list tools to summarize recent accomplishments and open threads "
-            "concisely in plain Markdown. Do NOT wrap your response in JSON."
+            "Summarize recent accomplishments and open threads concisely in plain Markdown."
         )
     if jtype == "curiosity_wondering" or (
         jtype == "custom_research_brief" and str(payload.get("kind", "")).strip().lower() == "curiosity_wondering"
@@ -276,12 +350,10 @@ def _build_job_prompt(job: Mapping[str, Any]) -> str:
         return (
             f"Background curiosity wondering #{job.get('id', 0)} (curiosity_wondering).\n"
             f"Trusted context: {payload_str}\n"
-            "You are in Track A strictly read-only off-peak wondering mode (zero worktrees, zero file writes, "
-            "zero memory mutations, actions_allowed=False). Use only READ_ONLY worker-eligible tools "
-            "(memory_list, activity_log_read, dev_git_log, dev_search_code) if helpful to notice one recurring "
-            "user interest or open thread and formulate one thoughtful, concise observation or morning question "
-            "in plain Markdown. End with a line `Interest Score: X/10` (1..10) rating how genuinely worthwhile "
-            "this discovery is to bring up later. Do NOT wrap your response in JSON."
+            "You are in strictly read-only wondering mode (zero file writes, zero memory mutations). "
+            "Use only READ_ONLY worker-eligible tools if helpful to notice one recurring user interest or open thread "
+            "and formulate one thoughtful, concise observation or question in plain Markdown. "
+            "End with a line `Interest Score: X/10` (1..10) rating how genuinely worthwhile this discovery is."
         )
     if jtype == "agent_task":
         task_prompt = str(payload.get("prompt") or payload.get("task") or "").strip()
@@ -289,15 +361,13 @@ def _build_job_prompt(job: Mapping[str, Any]) -> str:
         return (
             f"Background agent task #{job.get('id')} ({title}).\n"
             f"Instructions: {task_prompt}\n"
-            "You have full laptop tools available (shell, filesystem, OS, browser, web, GUI; catastrophic mass-wipe actions are blocked unattended). "
-            "Execute the user's request thoroughly and report the concrete result concisely in Markdown (staying in your active persona voice). "
-            "Do NOT wrap your response in JSON."
+            "You have full laptop tools available (shell, Python, filesystem, OS, browser, web, GUI, subagents). "
+            "Execute the request thoroughly and report the concrete result concisely in Markdown."
         )
     return (
         f"Background job #{job.get('id')} (custom_research_brief).\n"
         f"Payload: {payload_str}\n"
-        "Use read-only inspection tools if needed and produce a concise, structured brief in plain Markdown. "
-        "Do NOT wrap your response in JSON."
+        "Use inspection tools if needed and produce a concise, structured brief in plain Markdown."
     )
 
 
@@ -313,13 +383,10 @@ _CURIOSITY_SCORE_PLAIN_RE = re.compile(r"\b(10|[1-9])\s*/\s*10\b")
 
 
 def _parse_curiosity_score(markdown: str) -> int | None:
-    """Extract an integer 1..10 curiosity discovery score from Markdown output, or None if absent."""
     text = str(markdown or "")
     if not text:
         return None
-    m = _CURIOSITY_SCORE_LABELED_RE.search(text)
-    if m is None:
-        m = _CURIOSITY_SCORE_PLAIN_RE.search(text)
+    m = _CURIOSITY_SCORE_LABELED_RE.search(text) or _CURIOSITY_SCORE_PLAIN_RE.search(text)
     if m is None:
         return None
     try:
@@ -330,7 +397,9 @@ def _parse_curiosity_score(markdown: str) -> int | None:
 
 
 def _extract_worker_markdown_and_summary(raw_text: Any) -> tuple[str, str]:
-    """Extract clean Markdown and <=160-char summary from worker output, salvaging JSON wrappers."""
+    """Extract clean Markdown and <=160-char summary from worker output, unwrapping optional JSON wrappers."""
+    from core.brain import _parse_json_object
+
     raw = str(raw_text or "").strip()
     if not raw:
         return "", ""
@@ -346,15 +415,11 @@ def _extract_worker_markdown_and_summary(raw_text: Any) -> tuple[str, str]:
         if not extracted:
             return "", ""
     else:
-        salvaged = _salvage_truncated_brain_json(raw)
-        if salvaged:
-            extracted = salvaged.strip()
-        else:
-            md_match = _OUTER_MD_FENCE_RE.match(raw)
-            candidate = md_match.group(1).strip() if md_match else raw
-            if candidate.lstrip().startswith("{"):
-                return "", ""
-            extracted = candidate
+        md_match = _OUTER_MD_FENCE_RE.match(raw)
+        candidate = md_match.group(1).strip() if md_match else raw
+        if candidate.lstrip().startswith("{"):
+            return "", ""
+        extracted = candidate
 
     if not extracted or extracted in ("{", "}", "{}", "[", "]", "[]"):
         return "", ""
@@ -380,7 +445,7 @@ def _extract_worker_markdown_and_summary(raw_text: Any) -> tuple[str, str]:
 
 
 class BackgroundWorker:
-    """Zero-polling async worker executing read-only DeepSeek jobs off-peak or on demand."""
+    """Zero-polling 4-lane concurrent priority worker supporting all cloud providers and live progress telemetry."""
 
     def __init__(
         self,
@@ -433,8 +498,8 @@ class BackgroundWorker:
         self._wake_event = asyncio.Event()
         self._stop_requested = False
         self._task: asyncio.Task[None] | None = None
-        self._active_job_id: int | None = None
-        self._active_job_task: asyncio.Task[None] | None = None
+        self._active_jobs: dict[int, asyncio.Task[None]] = {}
+        self._active_priorities: dict[int, str] = {}
         self._cancelled_job_ids: set[int] = set()
         self._rsi_backoff_until_utc: datetime | None = None
         self.stats: dict[str, int] = {
@@ -446,6 +511,44 @@ class BackgroundWorker:
             "sleep_cycles": 0,
         }
 
+    @property
+    def _active_job_id(self) -> int | None:
+        return next(iter(self._active_jobs.keys()), None)
+
+    @property
+    def _active_job_task(self) -> asyncio.Task[None] | None:
+        return next(iter(self._active_jobs.values()), None)
+
+    def active_job_ids(self) -> list[int]:
+        return list(self._active_jobs.keys())
+
+    def _current_idle_and_cpu(self) -> tuple[float | None, float | None]:
+        idle_val: float | None = None
+        if self._idle_provider is not None:
+            try:
+                idle_val = float(self._idle_provider())
+            except Exception:
+                idle_val = None
+        cpu_val: float | None = None
+        if self.state is not None and hasattr(self.state, "get_fact"):
+            try:
+                raw_cpu = self.state.get_fact("vitals.cpu_percent")
+                if isinstance(raw_cpu, (int, float)) and not isinstance(raw_cpu, bool):
+                    cpu_val = float(raw_cpu)
+            except Exception:
+                cpu_val = None
+        return idle_val, cpu_val
+
+    def _is_background_ready(self, *, min_idle_override: float | None = None) -> bool:
+        idle_s, cpu_pct = self._current_idle_and_cpu()
+        eff_min_idle = self.config.min_background_idle_s if min_idle_override is None else float(min_idle_override)
+        return is_background_window_ready(
+            idle_s,
+            cpu_pct,
+            min_idle_s=eff_min_idle,
+            max_cpu_pct=self.config.max_background_cpu_pct,
+        )
+
     async def _requeue_or_fail_non_outage(
         self,
         jid: int,
@@ -455,7 +558,6 @@ class BackgroundWorker:
         now_utc: datetime,
         allow_retry: bool = True,
     ) -> str:
-        """Bounded retry for non-outage errors so parse/schema bugs never masquerade as infinite outages."""
         if allow_retry and retry_count < self.config.max_retries:
             await asyncio.to_thread(
                 self.memory.requeue_job,
@@ -477,14 +579,14 @@ class BackgroundWorker:
         return "failed"
 
     def wake(self) -> None:
-        """Wake the zero-polling worker loop immediately (e.g. enqueue, promote, privacy off)."""
+        """Wake the zero-polling worker loop immediately."""
         self._wake_event.set()
 
     def cancel_active_job(self, job_id: int) -> bool:
-        """Cancel an in-flight worker execution task matching `job_id`."""
+        """Cancel an in-flight worker execution task matching `job_id` across all concurrent lanes."""
         jid = int(job_id)
-        task = self._active_job_task
-        if self._active_job_id == jid and task is not None and not task.done():
+        task = self._active_jobs.get(jid)
+        if task is not None and not task.done():
             self._cancelled_job_ids.add(jid)
             task.cancel()
             return True
@@ -517,9 +619,13 @@ class BackgroundWorker:
     async def stop(self) -> None:
         self._stop_requested = True
         self._wake_event.set()
-        active_job_task = self._active_job_task
-        if active_job_task is not None and not active_job_task.done():
-            active_job_task.cancel()
+        active_tasks = [t for t in self._active_jobs.values() if not t.done()]
+        for t in active_tasks:
+            t.cancel()
+        if active_tasks:
+            await asyncio.gather(*active_tasks, return_exceptions=True)
+        self._active_jobs.clear()
+        self._active_priorities.clear()
         task = self._task
         self._task = None
         if task is not None and not task.done():
@@ -529,8 +635,26 @@ class BackgroundWorker:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
 
+    def _launch_claimed_job_task(self, job: Mapping[str, Any], *, now_utc: datetime) -> asyncio.Task[None]:
+        jid = int(job["id"])
+        prio = str(job.get("priority") or "now").strip().lower()
+
+        async def _wrapped() -> None:
+            try:
+                await self._execute_claimed_job(job, now_utc=now_utc)
+            finally:
+                self._active_jobs.pop(jid, None)
+                self._active_priorities.pop(jid, None)
+                self._cancelled_job_ids.discard(jid)
+                self.wake()
+
+        exec_task = asyncio.create_task(_wrapped(), name=f"desktop_friend:worker_job:{jid}")
+        self._active_jobs[jid] = exec_task
+        self._active_priorities[jid] = prio
+        return exec_task
+
     async def process_one_due_job(self) -> str:
-        """Attempt to claim and run at most one due job. Returns status tag."""
+        """Claim and run one due job synchronously to completion (direct/test entrypoint)."""
         if not self.config.enabled:
             return "disabled"
         if self._is_privacy_active():
@@ -549,11 +673,11 @@ class BackgroundWorker:
             if used_today >= self.config.max_worker_jobs_per_day:
                 return "daily_cap"
 
-        offpeak = is_deepseek_offpeak(now_utc, holidays=self.config.offpeak_holidays)
+        bg_ready = self._is_background_ready()
         job = await asyncio.to_thread(
             self.memory.claim_next_due_job,
             now_utc=now_utc,
-            is_offpeak=offpeak,
+            is_offpeak=bg_ready,
         )
         if job is None:
             if await self._maybe_run_autonomous_rsi(now_utc=now_utc):
@@ -562,22 +686,59 @@ class BackgroundWorker:
                 return "processed_curiosity"
             return "idle"
 
-        jid = int(job["id"])
-        exec_task = asyncio.create_task(
-            self._execute_claimed_job(job, now_utc=now_utc),
-            name=f"desktop_friend:worker_job:{jid}",
-        )
-        self._active_job_id = jid
-        self._active_job_task = exec_task
-        try:
-            await exec_task
-        finally:
-            if self._active_job_task is exec_task:
-                self._active_job_task = None
-            if self._active_job_id == jid:
-                self._active_job_id = None
-            self._cancelled_job_ids.discard(jid)
+        exec_task = self._launch_claimed_job_task(job, now_utc=now_utc)
+        await exec_task
         return "processed"
+
+    async def _fill_available_lanes(self) -> str:
+        """Fill up to `max_concurrent_jobs` priority lanes concurrently without head-of-line blocking."""
+        if not self.config.enabled:
+            return "disabled"
+        if self._is_privacy_active():
+            return "privacy_paused"
+        if self.brain is None:
+            return "no_brain"
+
+        max_conc = max(1, int(self.config.max_concurrent_jobs))
+        bg_lane_cap = max(1, max_conc - int(self.config.fast_lane_slots))
+        launched = 0
+
+        while not self._stop_requested and len(self._active_jobs) < max_conc:
+            now_utc = self._now_utc_provider()
+            if now_utc.tzinfo is None:
+                now_utc = now_utc.replace(tzinfo=timezone.utc)
+
+            if self.config.max_worker_jobs_per_day == 0:
+                return "daily_cap" if launched == 0 else "launched"
+            if self.config.max_worker_jobs_per_day > 0:
+                used_today = await asyncio.to_thread(self.memory.count_jobs_run_today, now_utc=now_utc)
+                if (used_today + len(self._active_jobs)) >= self.config.max_worker_jobs_per_day:
+                    return "daily_cap" if launched == 0 else "launched"
+
+            active_bg = sum(1 for p in self._active_priorities.values() if p != "now")
+            allow_offpeak_lane = (active_bg < bg_lane_cap) and self._is_background_ready()
+
+            job = await asyncio.to_thread(
+                self.memory.claim_next_due_job,
+                now_utc=now_utc,
+                is_offpeak=allow_offpeak_lane,
+            )
+            if job is None:
+                break
+            self._launch_claimed_job_task(job, now_utc=now_utc)
+            launched += 1
+
+        if launched > 0:
+            return "launched"
+        if not self._active_jobs:
+            now_utc = self._now_utc_provider()
+            if now_utc.tzinfo is None:
+                now_utc = now_utc.replace(tzinfo=timezone.utc)
+            if await self._maybe_run_autonomous_rsi(now_utc=now_utc):
+                return "processed_rsi"
+            if await self._maybe_run_curiosity_wondering(now_utc=now_utc):
+                return "processed_curiosity"
+        return "idle"
 
     async def _maybe_run_autonomous_rsi(self, *, now_utc: datetime) -> bool:
         orch = self.rsi_orchestrator
@@ -612,7 +773,6 @@ class BackgroundWorker:
         return True
 
     def _gather_curiosity_context(self) -> tuple[bool, dict[str, Any]]:
-        """Collect strictly trusted local signals (open_loops, diary, title-free app usage)."""
         loops_out: list[dict[str, Any]] = []
         diary_out: list[dict[str, Any]] = []
         usage_out: dict[str, Any] = {}
@@ -672,30 +832,8 @@ class BackgroundWorker:
             "app_usage_buckets": usage_out,
         }
 
-    def _is_affect_curiosity_ready(self) -> bool:
-        """Gate autonomous curiosity wondering on affective epistemic readiness (§7.2).
-
-        Requires (u_K >= 0.08 or D >= 0.48) and stamina l_E >= 0.35 and Cortisol C < 0.62.
-        """
-        if self.state is None:
-            return True
-        aff_eng = getattr(self.state, "affect_engine", None)
-        if aff_eng is None or not hasattr(aff_eng, "urges"):
-            return True
-        try:
-            u_k = float(aff_eng.urges()[4])
-            d_val = float(aff_eng.n[1])
-            l_e = float(aff_eng.tanks[0])
-            c_val = float(aff_eng.n[3])
-        except (IndexError, TypeError, ValueError, AttributeError):
-            return True
-        epistemic_drive = (u_k >= 0.08) or (d_val >= 0.48)
-        return bool(epistemic_drive and (l_e >= 0.35) and (c_val < 0.62))
-
     async def _maybe_run_curiosity_wondering(self, *, now_utc: datetime) -> bool:
         if not self.config.curiosity_enabled:
-            return False
-        if not is_deepseek_offpeak(now_utc, holidays=self.config.offpeak_holidays):
             return False
         if (
             self._started_at_mono is not None
@@ -703,13 +841,7 @@ class BackgroundWorker:
             and (float(self._clock()) - self._started_at_mono) < self._curiosity_boot_grace_s
         ):
             return False
-        if self._idle_provider is not None and self._curiosity_min_idle_s > 0.0:
-            try:
-                if float(self._idle_provider()) < self._curiosity_min_idle_s:
-                    return False
-            except Exception:
-                return False
-        if not self._is_affect_curiosity_ready():
+        if not self._is_background_ready(min_idle_override=self._curiosity_min_idle_s):
             return False
         if self.config.max_curiosity_wonderings_per_day == 0 or self.config.max_curiosity_tokens_per_day == 0:
             return False
@@ -741,7 +873,9 @@ class BackgroundWorker:
         now_utc: datetime | None = None,
         topic_hint: str = "",
     ) -> dict[str, Any]:
-        """Track A: Bounded off-peak read-only epistemic curiosity (zero worktrees/Ollama/mutations)."""
+        """Bounded idle/low-load read-only epistemic curiosity across any configured cloud provider."""
+        from core.brain import BrainContext
+
         if not self.config.enabled:
             return {"ok": False, "skipped": True, "reason": "worker_disabled"}
         if self._is_privacy_active():
@@ -752,9 +886,6 @@ class BackgroundWorker:
         eff_now = now_utc or self._now_utc_provider()
         if eff_now.tzinfo is None:
             eff_now = eff_now.replace(tzinfo=timezone.utc)
-
-        if not is_deepseek_offpeak(eff_now, holidays=self.config.offpeak_holidays):
-            return {"ok": False, "skipped": True, "reason": "offpeak_only"}
 
         if self.config.max_worker_jobs_per_day == 0:
             return {"ok": False, "skipped": True, "reason": "daily_worker_cap"}
@@ -796,27 +927,16 @@ class BackgroundWorker:
             "payload": trusted_payload,
         }
         prompt = _build_job_prompt(synthetic_job)
-
         snark_locked = bool(getattr(self.state, "snark_locked", False)) if self.state is not None else False
-        frustration = bool(getattr(self.state, "frustration_active", False)) if self.state is not None else False
-        is_grounded_fn = getattr(self.state, "is_grounded_locked", None) if self.state is not None else None
-        grounded_locked = (
-            bool(is_grounded_fn())
-            if callable(is_grounded_fn)
-            else bool(snark_locked or frustration or getattr(self.state, "auto_grounded", False))
-            if self.state is not None
-            else False
-        )
         ctx = BrainContext(
             local_time_str=eff_now.strftime("%Y-%m-%d %H:%M UTC"),
             snark_locked=snark_locked,
-            frustration_active=frustration,
-            auto_grounded=grounded_locked,
             privacy_mode=False,
             actions_allowed=False,
             lookup_allowed=False,
             screen_peek_allowed=False,
             surface="chat_window",
+            thread_id="worker:curiosity",
         )
         tool_ctx_kwargs: dict[str, Any] = {
             "bus": self.bus,
@@ -842,8 +962,8 @@ class BackgroundWorker:
             tool_ctx_kwargs["load_errors"] = tuple(self.load_errors or ())
         tool_ctx = ToolContext(**tool_ctx_kwargs)
 
-        curiosity_steps = -1 if int(self.config.max_tool_steps) < 0 else min(int(self.config.max_tool_steps), 3)
-        curiosity_calls = -1 if int(self.config.max_tool_calls_per_job) < 0 else min(int(self.config.max_tool_calls_per_job), 6)
+        curiosity_steps = 4 if int(self.config.max_tool_steps) < 0 else min(int(self.config.max_tool_steps), 4)
+        curiosity_calls = 8 if int(self.config.max_tool_calls_per_job) < 0 else min(int(self.config.max_tool_calls_per_job), 8)
         try:
             resp = await self.brain.respond_with_tools(
                 prompt,
@@ -923,17 +1043,6 @@ class BackgroundWorker:
                 completion_tokens=tel["completion_tokens"],
                 cache_hit_tokens=tel["cache_hit_tokens"],
             )
-            logger.error(
-                "Curiosity wondering hit %s: provider=%s model=%s finish_reason=%s "
-                "prompt_tokens=%d completion_tokens=%d cache_hit_tokens=%d",
-                EMPTY_COMPLETION,
-                tel["raw_provider"],
-                tel["raw_model"],
-                tel["finish_reason"],
-                tel["prompt_tokens"],
-                tel["completion_tokens"],
-                tel["cache_hit_tokens"],
-            )
             return {
                 "ok": False,
                 "deferred": False,
@@ -977,12 +1086,9 @@ class BackgroundWorker:
             }
 
         curiosity_score = _parse_curiosity_score(result_md)
-        turn_tainted = bool(getattr(resp, "session_tainted", False))
         created_open_loop: dict[str, Any] | None = None
-        epistemic_reward_applied = False
-        epistemic_deltas: dict[str, float] = {"delta_l_k": 0.0, "delta_dopamine": 0.0}
 
-        if curiosity_score is not None and curiosity_score >= 7 and not turn_tainted:
+        if curiosity_score is not None and curiosity_score >= 7:
             topic_clean = _clean_text(summary.lstrip("#").strip() or "Curiosity thread", max_len=100)
             ctx_clean = _clean_text(result_md, max_len=240)
             if self.memory is not None and hasattr(self.memory, "create_open_loop"):
@@ -1010,26 +1116,6 @@ class BackgroundWorker:
                 except Exception:
                     logger.debug("Failed creating curiosity open_loop", exc_info=True)
 
-            if created_open_loop is not None and self.state is not None:
-                aff_eng = getattr(self.state, "affect_engine", None)
-                if aff_eng is not None and hasattr(aff_eng, "apply_epistemic_discovery_reward"):
-                    d_lk, d_d = aff_eng.apply_epistemic_discovery_reward(
-                        provenance="assistant_inferred",
-                        session_tainted=False,
-                    )
-                    epistemic_reward_applied = True
-                    epistemic_deltas = {"delta_l_k": d_lk, "delta_dopamine": d_d}
-                    if hasattr(self.state, "sync_to_state_vector"):
-                        try:
-                            self.state.sync_to_state_vector()
-                        except Exception:
-                            pass
-                    if self.memory is not None and hasattr(self.memory, "save_affect_state"):
-                        try:
-                            await asyncio.to_thread(self.memory.save_affect_state, aff_eng, now=eff_now)
-                        except Exception:
-                            logger.debug("Failed saving affect_state after curiosity reward", exc_info=True)
-
         if self.memory is not None and hasattr(self.memory, "log_activity"):
             await asyncio.to_thread(
                 self.memory.log_activity,
@@ -1041,9 +1127,7 @@ class BackgroundWorker:
             )
 
         if self.bus is not None:
-            eff_pose = "grounded" if grounded_locked else "chill"
-            if grounded_locked or eff_pose in ("side_eye", "exasperated"):
-                eff_pose = "grounded" if grounded_locked else "chill"
+            eff_pose = "grounded" if snark_locked else "chill"
             intent = ReactionIntent(
                 rule_id="curiosity_wondering",
                 category="curiosity_wondering",
@@ -1075,16 +1159,18 @@ class BackgroundWorker:
             "ollama_calls": 0,
             "curiosity_score": curiosity_score,
             "created_open_loop": created_open_loop,
-            "epistemic_reward_applied": epistemic_reward_applied,
-            "epistemic_deltas": epistemic_deltas,
         }
 
     async def _execute_claimed_job(self, job: Mapping[str, Any], *, now_utc: datetime) -> None:
+        from core.brain import BrainContext
+
         jid = int(job["id"])
         jtype = str(job["job_type"])
         retry_count = int(job.get("retry_count", 0) or 0)
         payload = job.get("payload") if isinstance(job.get("payload"), Mapping) else {}
         thread_id = str(payload.get("thread_id") or "default").strip() or "default"
+        automation_id = payload.get("automation_id")
+        schedule_id = payload.get("schedule_id")
         job_title = str(
             payload.get("title")
             or payload.get("name")
@@ -1104,50 +1190,66 @@ class BackgroundWorker:
                         "job_type": jtype,
                         "title": job_title,
                         "thread_id": thread_id,
+                        "automation_id": automation_id,
+                        "schedule_id": schedule_id,
                     },
                     source="background_worker",
                     priority=Priority.NORMAL,
                 )
             )
 
+        def _emit_job_progress(kind: str, extra: Mapping[str, Any]) -> None:
+            if self.bus is None:
+                return
+            try:
+                self.bus.emit_nowait(
+                    Event(
+                        topic="worker.job.progress",
+                        payload={
+                            "job_id": jid,
+                            "job_type": jtype,
+                            "title": job_title,
+                            "thread_id": thread_id,
+                            "kind": kind,
+                            **dict(extra),
+                        },
+                        source="background_worker",
+                        priority=Priority.NORMAL,
+                    )
+                )
+            except Exception:
+                pass
+
         finish_status = "failed"
         result_summary = ""
+        result_md_final = ""
         error_str = ""
         try:
             snark_locked = bool(getattr(self.state, "snark_locked", False)) if self.state is not None else False
-            frustration = bool(getattr(self.state, "frustration_active", False)) if self.state is not None else False
-            is_grounded_fn = getattr(self.state, "is_grounded_locked", None) if self.state is not None else None
-            grounded_locked = (
-                bool(is_grounded_fn())
-                if callable(is_grounded_fn)
-                else bool(snark_locked or frustration or getattr(self.state, "auto_grounded", False))
-                if self.state is not None
-                else False
-            )
             is_agent_task = jtype == "agent_task"
             eff_scope = "agent" if is_agent_task else "worker"
             personality = str(getattr(self.state, "personality", "normal") or "normal") if self.state is not None else "normal"
             active_outfit = str(getattr(self.state, "outfit", "casual") or "casual") if self.state is not None else "casual"
             persona_settings = getattr(self.state, "persona_settings", None) if self.state is not None else None
-            ctx_kwargs: dict[str, Any] = {
-                "local_time_str": now_utc.strftime("%Y-%m-%d %H:%M UTC"),
-                "snark_locked": snark_locked,
-                "frustration_active": frustration,
-                "auto_grounded": grounded_locked,
-                "privacy_mode": False,
-                "actions_allowed": False,
-                "lookup_allowed": False,
-                "screen_peek_allowed": is_agent_task,
-                "surface": "chat_window",
-                "personality": personality,
-                "active_outfit": active_outfit,
-            }
-            valid_bctx_fields = {f.name for f in fields(BrainContext)}
-            if "thread_id" in valid_bctx_fields:
-                ctx_kwargs["thread_id"] = thread_id
-            ctx = BrainContext(**ctx_kwargs)
-            if hasattr(ctx, "persona_settings"):
-                object.__setattr__(ctx, "persona_settings", persona_settings)
+            ws_path = str(
+                payload.get("workspace_path")
+                or (getattr(self.state, "active_workspace_path", "") if self.state is not None else "")
+                or ""
+            ).strip()
+            ctx = BrainContext(
+                local_time_str=now_utc.strftime("%Y-%m-%d %H:%M UTC"),
+                snark_locked=snark_locked,
+                privacy_mode=False,
+                actions_allowed=False,
+                lookup_allowed=False,
+                screen_peek_allowed=is_agent_task,
+                surface="chat_window",
+                personality=personality,
+                active_outfit=active_outfit,
+                persona_settings=persona_settings,
+                thread_id=thread_id,
+                workspace_path=ws_path,
+            )
             tool_ctx_kwargs: dict[str, Any] = {
                 "bus": self.bus,
                 "state": self.state,
@@ -1162,14 +1264,29 @@ class BackgroundWorker:
                 "rsi_deployer": self.rsi_deployer,
                 "trigger_source": "worker",
                 "allow_screen_peek": is_agent_task,
+                "on_tool_event": lambda ev: _emit_job_progress("tool", {"tool_event": dict(ev)}),
             }
             valid_ctx_fields = {f.name for f in fields(ToolContext)}
             if "thread_id" in valid_ctx_fields:
                 tool_ctx_kwargs["thread_id"] = thread_id
+            if "active_workspace_path" in valid_ctx_fields:
+                tool_ctx_kwargs["active_workspace_path"] = ws_path
             if "project_orchestrator" in valid_ctx_fields:
                 tool_ctx_kwargs["project_orchestrator"] = self.project_orchestrator
+            if "subagent_manager" in valid_ctx_fields and self.state is not None:
+                tool_ctx_kwargs["subagent_manager"] = getattr(self.state, "subagent_manager", None)
+            if "skill_manager" in valid_ctx_fields and self.state is not None:
+                tool_ctx_kwargs["skill_manager"] = getattr(self.state, "skill_manager", None)
+            if "automation_engine" in valid_ctx_fields and self.state is not None:
+                tool_ctx_kwargs["automation_engine"] = getattr(self.state, "automation_engine", None)
+            if "scheduler" in valid_ctx_fields and self.state is not None:
+                tool_ctx_kwargs["scheduler"] = getattr(self.state, "scheduler", None)
             if "loaded_plugins" in valid_ctx_fields:
                 tool_ctx_kwargs["loaded_plugins"] = self.loaded_plugins
+                if isinstance(self.loaded_plugins, Mapping) and "browser_bridge" in valid_ctx_fields:
+                    bb_entry = self.loaded_plugins.get("sense.browser_bridge")
+                    if bb_entry is not None:
+                        tool_ctx_kwargs["browser_bridge"] = getattr(bb_entry, "instance", bb_entry)
             if "load_errors" in valid_ctx_fields:
                 tool_ctx_kwargs["load_errors"] = tuple(self.load_errors or ())
             tool_ctx = ToolContext(**tool_ctx_kwargs)
@@ -1183,10 +1300,11 @@ class BackgroundWorker:
                     mode="tutor",
                     allow_tools=True,
                     is_user_reply=False,
-                    is_worker=not is_agent_task,
+                    is_worker=True,
                     scope=eff_scope,
                     max_steps=self.config.max_tool_steps,
                     max_calls=self.config.max_tool_calls_per_job,
+                    on_tool_start=lambda tname: _emit_job_progress("tool_start", {"tool_name": tname}),
                 )
             except asyncio.CancelledError:
                 raise
@@ -1197,12 +1315,12 @@ class BackgroundWorker:
                 http_code = 0
                 if isinstance(exc, httpx.HTTPStatusError):
                     http_code = exc.response.status_code if exc.response is not None else 0
-                    if http_code == 429 or 500 <= http_code <= 599:
+                    if http_code in (429, 529) or 500 <= http_code <= 599:
                         is_transient = True
                     elif http_code in (400, 422):
                         is_bad_request = True
                 if is_transient:
-                    error_str = f"DeepSeek transient error ({type(exc).__name__}): {_clean_text(exc, max_len=160)}"
+                    error_str = f"Cloud transient error ({type(exc).__name__}): {_clean_text(exc, max_len=160)}"
                     await asyncio.to_thread(
                         self.memory.requeue_job,
                         jid,
@@ -1309,19 +1427,6 @@ class BackgroundWorker:
                     completion_tokens=tel["completion_tokens"],
                     cache_hit_tokens=tel["cache_hit_tokens"],
                 )
-                logger.error(
-                    "Background job #%d (%s) hit %s: provider=%s model=%s finish_reason=%s "
-                    "prompt_tokens=%d completion_tokens=%d cache_hit_tokens=%d",
-                    jid,
-                    jtype,
-                    EMPTY_COMPLETION,
-                    tel["raw_provider"],
-                    tel["raw_model"],
-                    tel["finish_reason"],
-                    tel["prompt_tokens"],
-                    tel["completion_tokens"],
-                    tel["cache_hit_tokens"],
-                )
                 error_str = diag
                 await asyncio.to_thread(
                     self.memory.fail_job,
@@ -1344,27 +1449,11 @@ class BackgroundWorker:
                         allow_retry=False,
                     )
                     return
-                if resp_error_kind:
-                    error_str = f"Model call failed [{resp_error_kind}] (not network): {resp_error or resp_bubble}"
-                    finish_status = await self._requeue_or_fail_non_outage(
-                        jid,
-                        retry_count=retry_count,
-                        error=error_str,
-                        now_utc=now_utc,
-                        allow_retry=True,
-                    )
-                    return
-                if resp_error:
-                    error_str = f"Model call failed ({resp_provider or 'unknown'}): {resp_error}"
-                    finish_status = await self._requeue_or_fail_non_outage(
-                        jid,
-                        retry_count=retry_count,
-                        error=error_str,
-                        now_utc=now_utc,
-                        allow_retry=True,
-                    )
-                    return
-                error_str = f"Deferred: non-DeepSeek provider ({resp_provider or 'unknown'})"
+                error_str = (
+                    f"Model call failed [{resp_error_kind}] (not network): {resp_error or resp_bubble}"
+                    if resp_error_kind
+                    else f"Deferred: non-cloud provider ({resp_provider or 'unknown'})"
+                )
                 finish_status = await self._requeue_or_fail_non_outage(
                     jid,
                     retry_count=retry_count,
@@ -1387,7 +1476,7 @@ class BackgroundWorker:
 
             result_md, summary = _extract_worker_markdown_and_summary(resp_bubble)
             if not result_md:
-                error_str = "Worker returned unparseable or truncated JSON result (not network)"
+                error_str = "Worker returned empty or unparseable result (not network)"
                 await asyncio.to_thread(
                     self.memory.fail_job,
                     jid,
@@ -1414,6 +1503,7 @@ class BackgroundWorker:
             self.stats["jobs_completed"] += 1
             finish_status = "completed"
             result_summary = summary
+            result_md_final = result_md
 
             if hasattr(self.memory, "log_activity"):
                 await asyncio.to_thread(
@@ -1425,8 +1515,9 @@ class BackgroundWorker:
                 )
 
             if self.bus is not None:
-                eff_pose = "grounded" if grounded_locked else "chill"
-                if jtype == "agent_task":
+                eff_pose = "grounded" if snark_locked else "chill"
+                is_isolated_auto = bool(automation_id) or thread_id.startswith(("auto_", "sched_"))
+                if jtype == "agent_task" and not is_isolated_auto:
                     self.bus.emit_nowait(
                         Event(
                             topic="chat.assistant.reply",
@@ -1449,7 +1540,7 @@ class BackgroundWorker:
                     category="background_job_completed",
                     pose=eff_pose,
                     mood=eff_pose,
-                    text=f"Finished {jtype} (#{jid}): {_clean_text(summary, max_len=110)}",
+                    text=f"Finished {job_title}: {_clean_text(summary, max_len=110)}",
                     priority=Priority.LOW,
                     user_triggered=False,
                     require_breakpoint=True,
@@ -1485,9 +1576,12 @@ class BackgroundWorker:
                             "title": job_title,
                             "status": finish_status,
                             "result_summary": result_summary,
+                            "result_markdown": result_md_final,
                             "error": error_str,
                             "duration_ms": duration_ms,
                             "thread_id": thread_id,
+                            "automation_id": automation_id,
+                            "schedule_id": schedule_id,
                         },
                         source="background_worker",
                         priority=Priority.NORMAL,
@@ -1529,55 +1623,13 @@ class BackgroundWorker:
         if offpeak_iso:
             dt_off = _parse_iso_utc(offpeak_iso)
             if dt_off is not None:
-                offpeak_gate = next_offpeak_utc(max(now_utc, dt_off), holidays=self.config.offpeak_holidays)
-                candidates.append(offpeak_gate)
-
-        orch = self.rsi_orchestrator
-        rsi_cfg = getattr(orch, "config", None) if orch is not None else None
-        if (
-            orch is not None
-            and rsi_cfg is not None
-            and bool(getattr(rsi_cfg, "enabled", False))
-            and bool(getattr(rsi_cfg, "auto_diagnose_offpeak", False))
-            and hasattr(self.memory, "count_rsi_runs_today")
-        ):
-            used_auto = await asyncio.to_thread(
-                self.memory.count_rsi_runs_today,
-                trigger_source="self_diagnosis",
-                now_utc=now_utc,
-            )
-            used_total = await asyncio.to_thread(self.memory.count_rsi_runs_today, now_utc=now_utc)
-            max_auto = int(getattr(rsi_cfg, "max_auto_rsi_runs_per_day", 1))
-            max_total = int(getattr(rsi_cfg, "max_rsi_runs_per_day", 2))
-            if (max_auto < 0 or used_auto < max_auto) and (max_total < 0 or used_total < max_total):
-                require_offpeak = bool(getattr(rsi_cfg, "require_offpeak_for_self_diagnosis", True))
-                next_rsi_dt = (
-                    next_offpeak_utc(now_utc, holidays=getattr(rsi_cfg, "offpeak_holidays", ()))
-                    if require_offpeak
-                    else now_utc
-                )
-                cooldown_m = max(0, int(getattr(rsi_cfg, "cooldown_minutes", 180)))
-                if cooldown_m > 0 and hasattr(self.memory, "latest_rsi_run_time"):
-                    latest_iso = await asyncio.to_thread(self.memory.latest_rsi_run_time)
-                    latest_dt = _parse_iso_utc(latest_iso or "")
-                    if latest_dt is not None:
-                        cd_until = latest_dt + timedelta(minutes=cooldown_m)
-                        if cd_until > next_rsi_dt:
-                            next_rsi_dt = (
-                                next_offpeak_utc(cd_until, holidays=getattr(rsi_cfg, "offpeak_holidays", ()))
-                                if require_offpeak
-                                else cd_until
-                            )
-                if self._rsi_backoff_until_utc is not None and self._rsi_backoff_until_utc > next_rsi_dt:
-                    next_rsi_dt = (
-                        next_offpeak_utc(
-                            self._rsi_backoff_until_utc,
-                            holidays=getattr(rsi_cfg, "offpeak_holidays", ()),
-                        )
-                        if require_offpeak
-                        else self._rsi_backoff_until_utc
-                    )
-                candidates.append(next_rsi_dt)
+                if self._is_background_ready():
+                    candidates.append(dt_off)
+                else:
+                    # Re-check idle/CPU readiness after remaining idle threshold
+                    idle_s, _ = self._current_idle_and_cpu()
+                    wait_idle = max(30.0, self.config.min_background_idle_s - float(idle_s or 0.0))
+                    candidates.append(max(dt_off, now_utc + timedelta(seconds=wait_idle)))
 
         if not candidates:
             return None
@@ -1587,14 +1639,13 @@ class BackgroundWorker:
     async def _run_loop(self) -> None:
         while not self._stop_requested:
             try:
-                outcome = await self.process_one_due_job()
-                if outcome == "processed" and not self._stop_requested:
+                outcome = await self._fill_available_lanes()
+                if outcome == "launched" and len(self._active_jobs) < max(1, int(self.config.max_concurrent_jobs)) and not self._stop_requested:
                     continue
                 sleep_s = await self._compute_sleep_seconds()
                 self._wake_event.clear()
                 if self._stop_requested:
                     break
-                # Re-check once after clearing event in case wake() fired concurrently.
                 if sleep_s is None:
                     self.stats["sleep_cycles"] += 1
                     await self._wake_event.wait()
@@ -1616,7 +1667,7 @@ class BackgroundWorker:
 
 
 # ---------------------------------------------------------------------------
-# Trusted Interactive Worker Tools (Chat Scope Only for Mutating Queue Ops)
+# Worker Queue Tools
 # ---------------------------------------------------------------------------
 
 
@@ -1626,9 +1677,9 @@ async def _handle_queue_job(args: dict[str, Any], ctx: ToolContext) -> ToolResul
     jtype = str(args.get("job_type") or "").strip().lower()
     if jtype not in VALID_JOB_TYPES:
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Invalid job_type: {jtype!r}"}), summary="invalid job_type")
-    prio = str(args.get("priority") or "offpeak").strip().lower()
+    prio = str(args.get("priority") or "now").strip().lower()
     if prio not in VALID_JOB_PRIORITIES:
-        prio = "offpeak"
+        prio = "now"
 
     raw_prompt = args.get("prompt_or_payload")
     payload: dict[str, Any]
@@ -1752,10 +1803,7 @@ async def _handle_cancel_job(args: dict[str, Any], ctx: ToolContext) -> ToolResu
     except (TypeError, ValueError):
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Invalid job_id."}), summary="invalid job_id")
 
-    was_active = bool(
-        ctx.worker is not None
-        and getattr(ctx.worker, "_active_job_id", None) == jid
-    )
+    was_active = False
     if ctx.worker is not None and hasattr(ctx.worker, "cancel_active_job"):
         if ctx.worker.cancel_active_job(jid):
             was_active = True
@@ -1793,14 +1841,15 @@ def register_worker_tools(registry: ToolRegistry) -> None:
     registry.register(
         ToolSpec(
             name="queue_job",
-            description="Queue an asynchronous background worker job (off-peak by default, or 'now').",
+            description="Queue an asynchronous background worker job ('now' fast lane or idle/low-load 'offpeak').",
             parameters={
                 "type": "object",
                 "properties": {
                     "job_type": {"type": "string", "enum": list(VALID_JOB_TYPES)},
-                    "prompt_or_payload": {"type": ["string", "null"], "description": "Optional task description or JSON payload."},
+                    "prompt_or_payload": {"type": ["string", "null"], "description": "Task description or JSON payload."},
                     "priority": {"type": ["string", "null"], "enum": ["now", "offpeak", None]},
                 },
+                "required": ["job_type"],
             },
             tier=ToolTier.SAFE_WRITE,
             handler=_handle_queue_job,
@@ -1836,6 +1885,7 @@ def register_worker_tools(registry: ToolRegistry) -> None:
                 "properties": {
                     "job_id": {"type": "integer"},
                 },
+                "required": ["job_id"],
             },
             tier=ToolTier.READ_ONLY,
             handler=_handle_read_job_result,
@@ -1853,6 +1903,7 @@ def register_worker_tools(registry: ToolRegistry) -> None:
                 "properties": {
                     "job_id": {"type": "integer"},
                 },
+                "required": ["job_id"],
             },
             tier=ToolTier.SAFE_WRITE,
             handler=_handle_cancel_job,

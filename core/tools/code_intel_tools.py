@@ -16,9 +16,8 @@ from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec,
 from core.tools.workspace import (
     WorkspaceAmbiguityError,
     WorkspaceSecurityError,
-    build_sanitized_subprocess_env,
+    build_subprocess_env,
     hidden_window_creationflags,
-    is_sensitive_path,
     resolve_console_python,
 )
 
@@ -52,6 +51,13 @@ _GO_SYMBOL_RE = re.compile(
     r"^\s*(?:func\s+(?:\([^)]*\)\s+)?([A-Za-z_][A-Za-z0-9_]*)|type\s+([A-Za-z_][A-Za-z0-9_]*)\s+(?:struct|interface))"
 )
 _GD_SYMBOL_RE = re.compile(r"^\s*(?:static\s+)?(func|class|signal)\s+([A-Za-z_][A-Za-z0-9_]*)")
+_CS_JAVA_SYMBOL_RE = re.compile(
+    r"^\s*(?:public|private|protected|internal|static|abstract|sealed|final|async|\s)+"
+    r"(?:(class|interface|enum|record|struct)\s+([A-Za-z_][A-Za-z0-9_]*))"
+)
+_SUPPORTED_SYMBOL_EXTS: Final[frozenset[str]] = frozenset(
+    {".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".gd", ".cs", ".java"}
+)
 
 
 def _clamp_int(val: Any, *, default: int, minimum: int, maximum: int) -> int:
@@ -99,7 +105,6 @@ async def _run_rg_search(
     cmd = [rg_bin, "--json", "--no-heading", "--hidden"]
     for d in sorted(_IGNORED_DIRS):
         cmd.extend(["--glob", f"!{d}/**", "--glob", f"!**/{d}/**"])
-    cmd.extend(["--glob", "!.env*", "--glob", "!**/.env*", "--glob", "!*.pem", "--glob", "!*.key"])
     if fixed_strings:
         cmd.append("-F")
     if not case_sensitive:
@@ -113,7 +118,7 @@ async def _run_rg_search(
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         cwd=str(root if root.is_dir() else root.parent),
-        env=build_sanitized_subprocess_env(),
+        env=build_subprocess_env(),
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -134,6 +139,11 @@ async def _run_rg_search(
     hits: list[dict[str, Any]] = []
     file_counts: dict[str, int] = {}
     base_dir = root if root.is_dir() else root.parent
+
+    # Track buffered before-context and active hit needing after-context when context_lines > 0
+    before_ctx: dict[str, list[tuple[int, str]]] = {}
+    pending_after: tuple[dict[str, Any], str, int] | None = None
+
     for raw_ln in (out_b or b"").decode("utf-8", errors="replace").splitlines():
         if not raw_ln.strip():
             continue
@@ -141,7 +151,11 @@ async def _run_rg_search(
             ev = json.loads(raw_ln)
         except json.JSONDecodeError:
             continue
-        if ev.get("type") != "match":
+        ev_type = ev.get("type")
+        if ev_type not in ("match", "context"):
+            if ev_type == "end":
+                before_ctx.clear()
+                pending_after = None
             continue
         data = ev.get("data") or {}
         path_text = str((data.get("path") or {}).get("text") or "").strip()
@@ -154,15 +168,36 @@ async def _run_rg_search(
             rel = fpath.relative_to(base_dir).as_posix()
         except ValueError:
             rel = fpath.as_posix()
-        if is_sensitive_path(rel):
+
+        line_no = int(data.get("line_number") or 0)
+        line_text = str((data.get("lines") or {}).get("text") or "").rstrip("\r\n")
+
+        if ev_type == "context":
+            if context_lines > 0 and output_mode == "content":
+                if pending_after is not None and pending_after[1] == rel and line_no <= pending_after[2]:
+                    pending_after[0].setdefault("context", []).append(f"{line_no}: {line_text[:240]}")
+                buf = before_ctx.setdefault(rel, [])
+                buf.append((line_no, line_text))
+                if len(buf) > context_lines:
+                    del buf[:-context_lines]
             continue
+
         file_counts[rel] = file_counts.get(rel, 0) + 1
         if output_mode == "content":
-            line_no = int(data.get("line_number") or 0)
-            line_text = str((data.get("lines") or {}).get("text") or "").rstrip("\r\n")
-            hits.append({"rel_path": rel, "line": line_no, "text": line_text[:300]})
             if len(hits) >= max_hits:
-                break
+                continue
+            hit_obj: dict[str, Any] = {"rel_path": rel, "line": line_no, "text": line_text[:300]}
+            if context_lines > 0:
+                ctx_list = [
+                    f"{c_ln}: {c_txt[:240]}"
+                    for c_ln, c_txt in before_ctx.get(rel, [])
+                    if line_no - context_lines <= c_ln < line_no
+                ]
+                ctx_list.append(f"{line_no}: {line_text[:240]}")
+                hit_obj["context"] = ctx_list
+                pending_after = (hit_obj, rel, line_no + context_lines)
+                before_ctx[rel] = [(line_no, line_text)]
+            hits.append(hit_obj)
 
     if output_mode == "files_with_matches":
         return [{"rel_path": rel} for rel in list(file_counts.keys())[:max_hits]]
@@ -194,8 +229,6 @@ def _python_regex_search(
             for fname in sorted(filenames):
                 fpath = Path(dirpath) / fname
                 rel = fpath.relative_to(base_dir).as_posix()
-                if is_sensitive_path(rel):
-                    continue
                 if file_glob and not (
                     fnmatch.fnmatchcase(fname.lower(), file_glob.lower())
                     or fnmatch.fnmatchcase(rel.lower(), file_glob.lower())
@@ -251,7 +284,7 @@ async def _handle_code_search(args: dict[str, Any], ctx: ToolContext) -> ToolRes
     file_glob = str(args.get("file_glob") or "").strip() or None
     fixed_strings = bool(args.get("fixed_strings", False))
     case_sensitive = bool(args.get("case_sensitive", False))
-    context_lines = _clamp_int(args.get("context_lines"), default=0, minimum=0, maximum=10)
+    context_lines = _clamp_int(args.get("context_lines"), default=0, minimum=0, maximum=15)
     output_mode = str(args.get("output_mode") or "content").strip().lower()
     if output_mode not in ("content", "files_with_matches", "count"):
         output_mode = "content"
@@ -326,6 +359,7 @@ def _extract_python_symbols(file_path: Path, rel_path: str) -> list[dict[str, An
                     "name": node.name,
                     "qualname": name,
                     "rel_path": rel_path,
+                    "abs_path": str(file_path),
                     "line": int(node.lineno),
                     "end_line": int(getattr(node, "end_lineno", node.lineno) or node.lineno),
                     "signature": f"class {node.name}({', '.join(bases)})" if bases else f"class {node.name}",
@@ -344,6 +378,7 @@ def _extract_python_symbols(file_path: Path, rel_path: str) -> list[dict[str, An
                     "name": node.name,
                     "qualname": f"{parent}.{node.name}" if parent else node.name,
                     "rel_path": rel_path,
+                    "abs_path": str(file_path),
                     "line": int(node.lineno),
                     "end_line": int(getattr(node, "end_lineno", node.lineno) or node.lineno),
                     "signature": sig,
@@ -353,6 +388,21 @@ def _extract_python_symbols(file_path: Path, rel_path: str) -> list[dict[str, An
     for top in tree.body:
         _visit(top)
     return symbols
+
+
+def _find_brace_end_line(lines: list[str], start_idx: int) -> int:
+    depth = 0
+    saw_brace = False
+    for i in range(start_idx, min(len(lines), start_idx + 400)):
+        ln = lines[i]
+        opens = ln.count("{")
+        closes = ln.count("}")
+        if opens > 0:
+            saw_brace = True
+        depth += opens - closes
+        if saw_brace and depth <= 0:
+            return i + 1
+    return min(len(lines), start_idx + 40)
 
 
 def _extract_generic_symbols(file_path: Path, rel_path: str) -> list[dict[str, Any]]:
@@ -365,34 +415,50 @@ def _extract_generic_symbols(file_path: Path, rel_path: str) -> list[dict[str, A
         return []
     symbols: list[dict[str, Any]] = []
     for idx, line in enumerate(lines, start=1):
+        kind = ""
+        name = ""
         if ext in (".ts", ".tsx", ".js", ".jsx"):
             m = _TS_JS_SYMBOL_RE.match(line)
             if m:
                 kind = m.group(1) or "function"
                 name = m.group(2) or m.group(3) or ""
-                if name:
-                    symbols.append({"kind": kind, "name": name, "qualname": name, "rel_path": rel_path, "line": idx, "end_line": idx, "signature": line.strip()[:120]})
         elif ext == ".rs":
             m = _RUST_SYMBOL_RE.match(line)
             if m:
-                symbols.append({"kind": m.group(1), "name": m.group(2), "qualname": m.group(2), "rel_path": rel_path, "line": idx, "end_line": idx, "signature": line.strip()[:120]})
+                kind, name = m.group(1), m.group(2)
         elif ext == ".go":
             m = _GO_SYMBOL_RE.match(line)
             if m:
                 name = m.group(1) or m.group(2) or ""
                 kind = "func" if m.group(1) else "type"
-                if name:
-                    symbols.append({"kind": kind, "name": name, "qualname": name, "rel_path": rel_path, "line": idx, "end_line": idx, "signature": line.strip()[:120]})
         elif ext == ".gd":
             m = _GD_SYMBOL_RE.match(line)
             if m:
-                symbols.append({"kind": m.group(1), "name": m.group(2), "qualname": m.group(2), "rel_path": rel_path, "line": idx, "end_line": idx, "signature": line.strip()[:120]})
+                kind, name = m.group(1), m.group(2)
+        elif ext in (".cs", ".java"):
+            m = _CS_JAVA_SYMBOL_RE.match(line)
+            if m:
+                kind, name = m.group(1), m.group(2)
+        if name:
+            end_ln = _find_brace_end_line(lines, idx - 1) if ext != ".gd" else min(len(lines), idx + 40)
+            symbols.append(
+                {
+                    "kind": kind,
+                    "name": name,
+                    "qualname": name,
+                    "rel_path": rel_path,
+                    "abs_path": str(file_path),
+                    "line": idx,
+                    "end_line": end_ln,
+                    "signature": line.strip()[:120],
+                }
+            )
     return symbols
 
 
 async def _handle_code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     mode = str(args.get("mode") or "outline").strip().lower()
-    if mode not in ("outline", "definition", "references"):
+    if mode not in ("outline", "definition", "references", "read_symbol"):
         mode = "outline"
     symbol_query = str(args.get("symbol") or "").strip()
     max_results = _clamp_int(args.get("max_results"), default=120, minimum=1, maximum=500)
@@ -402,7 +468,7 @@ async def _handle_code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolRe
     except (WorkspaceSecurityError, WorkspaceAmbiguityError, FileNotFoundError, ValueError) as exc:
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary=f"symbols blocked: {exc}", is_dev_tool=True)
 
-    if mode in ("definition", "references") and not symbol_query:
+    if mode in ("definition", "references", "read_symbol") and not symbol_query:
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"symbol is required for mode={mode!r}."}), summary="missing symbol", is_dev_tool=True)
 
     def _scan_symbols() -> list[dict[str, Any]]:
@@ -415,10 +481,7 @@ async def _handle_code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolRe
                 dirnames[:] = [d for d in sorted(dirnames) if d not in _IGNORED_DIRS]
                 for fname in sorted(filenames):
                     fpath = Path(dirpath) / fname
-                    if fpath.suffix.lower() not in (".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".gd"):
-                        continue
-                    rel = fpath.relative_to(base_dir).as_posix()
-                    if is_sensitive_path(rel):
+                    if fpath.suffix.lower() not in _SUPPORTED_SYMBOL_EXTS:
                         continue
                     candidates.append(fpath)
 
@@ -440,14 +503,29 @@ async def _handle_code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolRe
 
         out: list[dict[str, Any]] = []
         sym_low = symbol_query.lower()
+        cap = min(max_results, 10) if mode == "read_symbol" else max_results
         for fpath in candidates:
             rel = fpath.relative_to(base_dir).as_posix()
             for item in _extract_generic_symbols(fpath, rel):
-                if mode == "definition":
+                abs_p = item.pop("abs_path", str(fpath))
+                if mode in ("definition", "read_symbol"):
                     if item["name"].lower() != sym_low and item["qualname"].lower() != sym_low:
                         continue
+                    if mode == "read_symbol":
+                        try:
+                            src_lines = Path(abs_p).read_text(encoding="utf-8", errors="replace").splitlines()
+                            s_ln = max(1, int(item["line"]))
+                            e_ln = min(len(src_lines), max(s_ln, int(item["end_line"])))
+                            body = "\n".join(
+                                f"{ln_no:5d} | {src_lines[ln_no - 1]}"
+                                for ln_no in range(s_ln, min(e_ln, s_ln + 250) + 1)
+                            )
+                            item["body"] = body
+                            item["body_truncated"] = (e_ln - s_ln) > 250
+                        except OSError:
+                            item["body"] = ""
                 out.append(item)
-                if len(out) >= max_results:
+                if len(out) >= cap:
                     return out
         return out
 
@@ -475,7 +553,7 @@ async def _handle_code_diagnostics(args: dict[str, Any], ctx: ToolContext) -> To
 
     target_files: list[Path] = []
     if isinstance(raw_paths, list) and raw_paths:
-        for rp in raw_paths[:40]:
+        for rp in raw_paths[:60]:
             try:
                 _, _, resolved = mgr.resolve_safe_path(eff_ws, str(rp), state=ctx.state, must_exist=True)
                 if resolved.is_file():
@@ -488,9 +566,9 @@ async def _handle_code_diagnostics(args: dict[str, Any], ctx: ToolContext) -> To
             for fname in sorted(filenames):
                 if fname.endswith(".py"):
                     target_files.append(Path(dirpath) / fname)
-                if len(target_files) >= 120:
+                if len(target_files) >= 150:
                     break
-            if len(target_files) >= 120:
+            if len(target_files) >= 150:
                 break
 
     def _syntax_check() -> list[dict[str, Any]]:
@@ -511,7 +589,6 @@ async def _handle_code_diagnostics(args: dict[str, Any], ctx: ToolContext) -> To
 
     diagnostics = await asyncio.to_thread(_syntax_check)
 
-    # Optional ruff lint check if installed
     ruff_bin = shutil.which("ruff")
 
     def _safe_rel(p: Path) -> str:
@@ -526,9 +603,9 @@ async def _handle_code_diagnostics(args: dict[str, Any], ctx: ToolContext) -> To
             ruff_bin,
             "check",
             "--output-format=json",
-            *py_targets[:30],
+            *py_targets[:40],
             cwd=str(root),
-            env=build_sanitized_subprocess_env(),
+            env=build_subprocess_env(),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -558,13 +635,15 @@ async def _handle_code_diagnostics(args: dict[str, Any], ctx: ToolContext) -> To
     if run_tests:
         py_exe = str(root / ".venv" / "Scripts" / "python.exe")
         if not Path(py_exe).is_file():
+            py_exe = str(root / ".venv" / "bin" / "python")
+        if not Path(py_exe).is_file():
             py_exe = resolve_console_python()
         t_args = [str(t).strip() for t in (raw_test_targets or []) if str(t).strip()] if isinstance(raw_test_targets, list) else []
         cmd = [py_exe, "-m", "pytest", "-q", "--tb=short", *t_args]
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=str(root),
-            env=build_sanitized_subprocess_env(),
+            env=build_subprocess_env(),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
@@ -605,27 +684,28 @@ async def _handle_code_diagnostics(args: dict[str, Any], ctx: ToolContext) -> To
 
 
 def register_code_intel_tools(registry: ToolRegistry) -> None:
-    """Register production-grade code search, AST symbol navigation, and diagnostics tools."""
+    """Register ripgrep code search, AST symbol navigation/body extraction, and diagnostics tools."""
     registry.register(
         ToolSpec(
             name="code_search",
             description=(
-                "Fast ripgrep-accelerated regex or literal code search across a workspace or directory. "
-                "Supports file_glob, context_lines, case sensitivity, and output_mode ('content', 'files_with_matches', 'count')."
+                "Fast ripgrep-accelerated regex or literal code search across any workspace or directory. "
+                "Supports file_glob, context_lines (before/after context), case sensitivity, and output_mode ('content', 'files_with_matches', 'count')."
             ),
             parameters={
                 "type": "object",
                 "properties": {
                     "pattern": {"type": "string", "description": "Regex or literal search pattern."},
-                    "path": {"type": ["string", "null"], "description": "Optional directory or file path (relative or absolute)."},
-                    "workspace": {"type": ["string", "null"], "description": "Optional workspace alias (e.g. desktop_friend, rsi_run_<id>, project_<id>)."},
+                    "path": {"type": ["string", "null"], "description": "Optional directory or file path."},
+                    "workspace": {"type": ["string", "null"], "description": "Optional workspace alias."},
                     "file_glob": {"type": ["string", "null"], "description": "Optional glob filter (e.g. '*.py', '*.tsx')."},
                     "fixed_strings": {"type": ["boolean", "null"], "description": "Treat pattern as literal string instead of regex."},
                     "case_sensitive": {"type": ["boolean", "null"], "description": "Case-sensitive search (default false)."},
-                    "context_lines": {"type": ["integer", "null"], "description": "Context lines around matches (0..10)."},
+                    "context_lines": {"type": ["integer", "null"], "description": "Context lines around matches (0..15)."},
                     "output_mode": {"type": ["string", "null"], "enum": ["content", "files_with_matches", "count", None]},
                     "max_hits": {"type": ["integer", "null"], "description": "Max hits to return (1..300, default 80)."},
                 },
+                "required": ["pattern"],
             },
             tier=ToolTier.READ_ONLY,
             handler=_handle_code_search,
@@ -639,18 +719,19 @@ def register_code_intel_tools(registry: ToolRegistry) -> None:
         ToolSpec(
             name="code_symbols",
             description=(
-                "AST/structural symbol navigator for Python, TypeScript, JavaScript, Rust, Go, and GDScript. "
-                "Use mode='outline' for a file/dir symbol map with line ranges, 'definition' to locate a symbol definition, or 'references' to find usages."
+                "AST/structural symbol navigator for Python, TypeScript/JS, Rust, Go, C#/Java, and GDScript. "
+                "Modes: 'outline' (file/dir symbol map), 'definition' (find symbol definition), 'read_symbol' (fetch full AST function/class body), 'references' (find usages)."
             ),
             parameters={
                 "type": "object",
                 "properties": {
-                    "mode": {"type": ["string", "null"], "enum": ["outline", "definition", "references", None]},
+                    "mode": {"type": ["string", "null"], "enum": ["outline", "definition", "read_symbol", "references", None]},
                     "path": {"type": ["string", "null"], "description": "Optional file or directory path."},
                     "workspace": {"type": ["string", "null"], "description": "Optional workspace alias."},
-                    "symbol": {"type": ["string", "null"], "description": "Symbol name (required for definition/references)."},
+                    "symbol": {"type": ["string", "null"], "description": "Symbol name (required for definition/read_symbol/references)."},
                     "max_results": {"type": ["integer", "null"], "description": "Max items (1..500, default 120)."},
                 },
+                "required": [],
             },
             tier=ToolTier.READ_ONLY,
             handler=_handle_code_symbols,
@@ -665,7 +746,7 @@ def register_code_intel_tools(registry: ToolRegistry) -> None:
             name="code_diagnostics",
             description=(
                 "Run fast static diagnostics (Python py_compile + ruff if installed) and optional targeted pytest checks "
-                "on specific files or test targets, returning structured file:line diagnostics."
+                "with full user environment, returning structured file:line diagnostics."
             ),
             parameters={
                 "type": "object",
@@ -684,6 +765,7 @@ def register_code_intel_tools(registry: ToolRegistry) -> None:
                     },
                     "timeout_s": {"type": ["number", "null"], "description": "Timeout in seconds (default 60)."},
                 },
+                "required": [],
             },
             tier=ToolTier.READ_ONLY,
             handler=_handle_code_diagnostics,

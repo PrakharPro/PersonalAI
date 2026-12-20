@@ -56,18 +56,19 @@ def test_dynamic_persona_outfit_fusion_and_no_roommate_bleed() -> None:
     # All 9 personalities produce distinct core prompts
     assert len(hashes) == len(PERSONALITY_PROFILES)
 
-    # Outfit changes alter the fused prompt
+    # Outfit changes alter the fused prompt when outfit_roleplay_strength is enabled
+    ps_outfit = PersonaSettings(outfit_roleplay_strength="full")
     p_maid = compose_dynamic_system_prompt(
         base_contract="You are a dry-humored roommate.",
         personality="yandere",
         outfit="maid",
-        settings=PersonaSettings(),
+        settings=ps_outfit,
     )
     p_office = compose_dynamic_system_prompt(
         base_contract="You are a dry-humored roommate.",
         personality="yandere",
         outfit="office",
-        settings=PersonaSettings(),
+        settings=ps_outfit,
     )
     assert p_maid != p_office
     assert "maid" in p_maid.lower()
@@ -81,10 +82,10 @@ def test_dynamic_persona_outfit_fusion_and_no_roommate_bleed() -> None:
 def test_prefix_cache_invariance_within_fixed_persona_and_history_tone_fencing() -> None:
     brain = HybridBrain({"api_key_env": "TEST_KEY"})
     ps = PersonaSettings(assistant_name="Kiri", persona_intensity="full", allow_emotes=False)
-    ctx1 = BrainContext(personality="bratty", active_outfit="school", persona_settings=ps)
+    ctx1 = BrainContext(personality="warm", active_outfit="school", persona_settings=ps)
 
     m1 = brain.build_messages("hey kiri", context=ctx1)
-    brain._append_history_pair("hey kiri", "H-hmph, what do you want?", "")
+    brain._append_history_pair("hey kiri", "Glad to help!", "")
     m2 = brain.build_messages("help me code", context=ctx1)
 
     # Identical system prompt SHA-256 across turns while persona/outfit/settings stay fixed
@@ -92,7 +93,7 @@ def test_prefix_cache_invariance_within_fixed_persona_and_history_tone_fencing()
 
     # Switch personality -> History Tone Fence injected and system prompt updates
     ctx_switched = BrainContext(
-        personality="wholesome",
+        personality="concise",
         active_outfit="home",
         personality_switched=True,
         persona_settings=ps,
@@ -140,7 +141,7 @@ async def test_brain_chat_rule_passes_personality_outfit_and_settings_to_brain(
     state.attach(bus)
     state.set_personality("yandere")
     state.set_outfit("maid")
-    state.set_persona_settings({"user_honorific": "Master", "persona_intensity": "maximum"})
+    state.set_persona_settings({"user_honorific": "Master", "persona_intensity": "maximum", "outfit_roleplay_strength": "full"})
 
     brain = HybridBrain(
         {

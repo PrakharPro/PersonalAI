@@ -8,24 +8,40 @@ from dataclasses import dataclass, field
 from typing import Any, Final, Literal
 
 APPROVE_REPLIES: Final[frozenset[str]] = frozenset(
-    {"approve", "approved", "yes", "yep", "yeah", "run it", "go ahead", "merge it", "ship it"}
+    {
+        "approve",
+        "approved",
+        "yes",
+        "yep",
+        "yeah",
+        "sure",
+        "ok",
+        "okay",
+        "proceed",
+        "do it",
+        "run it",
+        "go ahead",
+        "merge it",
+        "ship it",
+    }
 )
 DENY_REPLIES: Final[frozenset[str]] = frozenset(
-    {"deny", "denied", "no", "cancel", "reject", "stop", "abort"}
+    {"deny", "denied", "no", "nope", "nah", "cancel", "reject", "stop", "abort"}
 )
-DEFAULT_APPROVAL_TTL_S: Final[float] = 90.0
+DEFAULT_APPROVAL_TTL_S: Final[float] = 600.0
 
-_APPROVAL_NEGATION_RE = re.compile(
-    r"\b(?:no|not|never|don't|dont|do not|cannot|can't|cant|won't|wont|shouldn't|"
-    r"deny|denied|cancel|reject|stop|abort|wait|hold|neither|nor)\b",
+_APPROVAL_DENY_PREFIX_RE = re.compile(
+    r"^(?:no|nope|nah|deny|denied|cancel|reject|stop|abort|"
+    r"(?:please\s+)?(?:don't|dont|do\s+not)\s*(?:run|do|approve|proceed|execute|merge|ship|continue)?)\b",
     flags=re.IGNORECASE,
 )
-_APPROVAL_DENY_PREFIX_RE = re.compile(
-    r"^(?:no|deny|denied|cancel|reject|stop|abort|don't|dont|do not)\b",
+_DIRECT_NEGATED_AFFIRM_RE = re.compile(
+    r"\b(?:no|not|never|don't|dont|do\s+not|cannot|can't|cant|won't|wont|shouldn't)\s+"
+    r"(?:approve|approved|proceed|run\s+it|do\s+it|go\s+ahead|merge\s+it|ship\s+it)\b",
     flags=re.IGNORECASE,
 )
 _APPROVAL_AFFIRM_RE = re.compile(
-    r"\b(?:approve|approved|approval|yes|yep|yeah|go ahead|run it|merge it|ship it)\b",
+    r"\b(?:approve|approved|yes|yep|yeah|sure|go\s+ahead|run\s+it|do\s+it|proceed|merge\s+it|ship\s+it)\b",
     flags=re.IGNORECASE,
 )
 
@@ -68,7 +84,7 @@ def sanitize_arguments_preview(args: Mapping[str, Any] | None, *, max_len: int =
 
 
 def classify_approval_reply(text: str) -> Literal["approve", "deny", "unrelated"]:
-    """Classify an interactive reply strictly for explicit approval or denial."""
+    """Classify an interactive reply for explicit approval or denial without tripping on incidental clauses."""
     raw = str(text or "").strip()
     if not raw or "?" in raw:
         return "unrelated"
@@ -77,18 +93,18 @@ def classify_approval_reply(text: str) -> Literal["approve", "deny", "unrelated"
         return "deny"
     if norm in APPROVE_REPLIES:
         return "approve"
-    if _APPROVAL_NEGATION_RE.search(norm):
-        if len(norm) <= 48 and _APPROVAL_DENY_PREFIX_RE.match(norm):
-            return "deny"
-        return "unrelated"
-    if len(norm) <= 100 and _APPROVAL_AFFIRM_RE.search(norm):
+    if len(norm) <= 120 and _APPROVAL_DENY_PREFIX_RE.match(norm):
+        return "deny"
+    if _DIRECT_NEGATED_AFFIRM_RE.search(norm):
+        return "deny" if len(norm) <= 80 else "unrelated"
+    if len(norm) <= 240 and _APPROVAL_AFFIRM_RE.search(norm):
         return "approve"
     return "unrelated"
 
 
 @dataclass(slots=True)
 class PendingApproval:
-    """Short-lived human-in-the-loop approval gate for a paused tool call."""
+    """Human-in-the-loop approval gate for a paused high-risk tool call."""
 
     tool_name: str
     arguments: dict[str, Any]

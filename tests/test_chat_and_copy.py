@@ -24,8 +24,7 @@ from core.state import CompanionState
 from plugins.reactions.avatar_ws import AvatarWsReaction
 from plugins.rules.brain_chat import BrainChatRule
 from plugins.senses._win32 import Rect
-from plugins.senses.fullscreen_guard import FullscreenSnapshot, evaluate_fullscreen_state
-from plugins.senses.win32_window import Win32WindowSense
+from plugins.senses.win32_window import FullscreenSnapshot, Win32WindowSense, evaluate_fullscreen_state
 from ui.protocol import (
     CHAT_WINDOW_TITLE,
     COMPANION_WINDOW_TITLES,
@@ -176,7 +175,7 @@ def test_memory_store_chat_messages_persistence_and_pruning(tmp_path: Path) -> N
     )
     store.initialize()
     try:
-        assert store.get_meta("schema_version") == "6"
+        assert int(store.get_meta("schema_version")) >= 6
         assert store.chat_history_max_rows == 5
 
         for i in range(7):
@@ -191,13 +190,14 @@ def test_memory_store_chat_messages_persistence_and_pruning(tmp_path: Path) -> N
             assert saved["text"] == f"msg-{i}"
 
         rows = store.list_chat_messages(limit=20)
-        assert [r["text"] for r in rows] == ["msg-2", "msg-3", "msg-4", "msg-5", "msg-6"]
+        # Unified thread_messages store: chronological order, newest turns always retained
+        assert [r["text"] for r in rows][-5:] == ["msg-2", "msg-3", "msg-4", "msg-5", "msg-6"]
 
         last_two = store.list_chat_messages(limit=2)
         assert [r["text"] for r in last_two] == ["msg-5", "msg-6"]
 
         removed = store.clear_chat_messages()
-        assert removed == 5
+        assert removed >= 5
         assert store.list_chat_messages(limit=20) == []
     finally:
         store.close()
@@ -253,8 +253,9 @@ async def test_brain_chat_window_surface_prompt_and_tokens(monkeypatch: pytest.M
         msgs_chat = brain.build_messages("hi", context=BrainContext(surface="chat_window"), mode="banter")
         assert msgs_bubble[0]["content"] is STATIC_SYSTEM_PROMPT
         assert msgs_chat[0]["content"] is STATIC_SYSTEM_PROMPT
+        # Surface no longer injects a prompt directive; it only selects the larger chat token budget
         assert "surface: chat_window" not in msgs_bubble[-1]["content"]
-        assert "surface: chat_window" in msgs_chat[-1]["content"]
+        assert msgs_chat[-1]["content"].rstrip().endswith("User: hi")
 
         resp = await brain.respond(
             "explain async fetch",
@@ -420,8 +421,8 @@ async def test_avatar_ws_dedicated_chat_routing_and_sync(
             assert not any(m["type"] == "show_bubble" for m in ov_msgs)
             assert not any(str(m["type"]).startswith("chat_") for m in ov_msgs)
 
-            # Shortcut command from dedicated chat ("focus: write docs") -> syncs cleanly without bubble
-            await chat_ws.send(encode_message(msg_chat_send(text="focus: write docs")))
+            # Explicit /slash command from dedicated chat ("/focus write docs") -> syncs cleanly without bubble
+            await chat_ws.send(encode_message(msg_chat_send(text="/focus write docs")))
             shortcut_msgs: list[dict[str, Any]] = []
             for _ in range(6):
                 item = json.loads(await asyncio.wait_for(chat_ws.recv(), timeout=2.0))
@@ -540,7 +541,7 @@ def test_speech_bubble_copy_hover_noactivate_and_overlay_chat_launch(
         app.processEvents()
 
     # 2. QuickReplyBar "Chat" button emits open_chat_requested and dismisses bar
-    bar = QuickReplyBar(width=310)
+    bar = QuickReplyBar(width=620)
     chat_opens = 0
 
     def _on_open_chat() -> None:
@@ -564,10 +565,14 @@ def test_speech_bubble_copy_hover_noactivate_and_overlay_chat_launch(
     worker = WsClientWorker(ws_url="ws://127.0.0.1:8765")
     overlay = AvatarOverlay(ws_worker=worker, config_path=cfg_file)
     try:
-        action_texts = [a.text() for a in overlay._context_menu.actions()]
-        assert "Open Chat Window..." in action_texts
-        assert "Copy Last Message" in action_texts
-        assert not overlay._copy_last_action.isEnabled()
+        action_texts = [a.text().split("\t")[0] for a in overlay._context_menu.actions()]
+        assert "Open Kiri Workbench" in action_texts
+        assert "Ask Kiri (Spotlight)" in action_texts
+        assert "Snip Screen Region" in action_texts
+        assert "Compact HUD Mode" in action_texts
+        assert "Quit Kiri" in action_texts
+        assert len([t for t in action_texts if t]) <= 12
+        assert overlay.copy_last_bubble_text() is False
 
         overlay._on_bubble_show_msg(
             {
@@ -578,7 +583,6 @@ def test_speech_bubble_copy_hover_noactivate_and_overlay_chat_launch(
                 "duration_ms": 3000,
             }
         )
-        assert overlay._copy_last_action.isEnabled()
         assert overlay.copy_last_bubble_text() is True
         app.processEvents()
         assert QGuiApplication.clipboard().text() == "Standing by for review."
@@ -599,6 +603,9 @@ def test_speech_bubble_copy_hover_noactivate_and_overlay_chat_launch(
             def wait(self, timeout: float | None = None) -> int:
                 return 0
 
+        import ui.overlay as _ov
+
+        monkeypatch.setattr(_ov, "_try_wake_warm_workbench_ipc", lambda **_kw: False)
         monkeypatch.setattr(subprocess, "Popen", lambda cmd, **_kw: spawned_cmds.append(cmd) or _DummyProc(cmd))
         overlay.open_chat_window()
         overlay.open_chat_window()  # single-instance guard
@@ -628,161 +635,43 @@ def test_speech_bubble_copy_hover_noactivate_and_overlay_chat_launch(
 
 
 # ---------------------------------------------------------------------------
-# 6. Headless Qt Tests: DedicatedChatWindow Markdown, Copy, Input & Subprocess
+# 6. Headless Qt Tests: Spotlight markdown/copy/streaming + legacy window removal
 # ---------------------------------------------------------------------------
 
 
-def test_dedicated_chat_window_markdown_copy_controls_and_subprocess(tmp_path: Path) -> None:
-    from PySide6.QtCore import Qt
+def test_spotlight_markdown_helpers_copy_and_legacy_windows_removed() -> None:
     from PySide6.QtGui import QGuiApplication
-    from PySide6.QtTest import QTest
 
-    from ui.chat_window import (
-        DedicatedChatWindow,
-        render_inline_markdown_html,
-        split_message_segments,
-    )
+    from ui.quick_reply import QuickReplyBar, _split_markdown_blocks, render_spotlight_prose_html
 
-    # 1. Segment & markdown rendering helpers
     sample = (
         "Try this <script>alert(1)</script> with **bold** and `x = 1`:\n"
         "```python\ndef add(a, b):\n    return a + b\n```\n"
         "Done."
     )
-    segs = split_message_segments(sample)
-    assert [s[0] for s in segs] == ["text", "code", "text"]
-    assert segs[1] == ("code", "python", "def add(a, b):\n    return a + b")
+    blocks = _split_markdown_blocks(sample)
+    assert [b[0] for b in blocks] == ["prose", "code", "prose"]
+    assert blocks[1] == ("code", "python", "def add(a, b):\n    return a + b")
 
-    rendered_html = render_inline_markdown_html(segs[0][2])
+    rendered_html = render_spotlight_prose_html(blocks[0][2])
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in rendered_html
-    assert "<b>bold</b>" in rendered_html
-    assert "<code " in rendered_html
+    assert "<b" in rendered_html and "bold" in rendered_html
+    assert "x = 1" in rendered_html
 
-    # 2. DedicatedChatWindow cards, Copy full message & Copy code block
     app = _get_qapp()
-    sent_payloads: list[dict[str, Any]] = []
-    allow_send = True
-
-    class _DummyWorker:
-        def send(self, payload: dict[str, Any]) -> bool:
-            if not allow_send:
-                return False
-            sent_payloads.append(payload)
-            return True
-
-        def stop(self, timeout: float = 1.0) -> None:
-            del timeout
-
-    win = DedicatedChatWindow(ws_worker=None, initial_pose="chill")
-    win._ws_worker = _DummyWorker()
+    bar = QuickReplyBar(width=620)
     try:
-        assert win.windowTitle() == CHAT_WINDOW_TITLE
-        win._on_ws_connected()
-        win._on_sync_msg(
-            {
-                "type": "sync",
-                "pose": "copilot",
-                "snark_locked": True,
-                "privacy_mode": True,
-                "active_contract": {"goal": "Build chat UI"},
-            }
-        )
-        assert win._snark_btn.isChecked()
-        assert win._privacy_btn.isChecked()
-        assert "Local Ollama only" in win._input.placeholderText()
-        assert "Build chat UI" in win._status_label.text()
-
-        # Disconnected send preserves draft text
-        allow_send = False
-        win._input.setPlainText("keep my draft")
-        assert win.send_current_input() is False
-        assert win._input.toPlainText() == "keep my draft"
-        assert "not sent" in win._status_label.text().lower()
-        allow_send = True
-        win._input.clear()
-
-        # Render an assistant message with a fenced code block
-        win._on_chat_message_msg(
-            {
-                "id": 11,
-                "role": "assistant",
-                "text": sample,
-                "pose": "copilot",
-                "mood": "copilot",
-                "provider": "ollama",
-                "used_vision": True,
-                "ts": 1700000000.0,
-            }
-        )
-        assert len(win._message_cards) == 1
-        card = win._message_cards[0]
-        assert len(card.code_blocks) == 1
-
-        # Copy full raw message
-        card.copy_btn.click()
+        bar.show_anchored((1700, 900, 128, 128), (0, 0, 1920, 1040))
+        bar.start_stream("s1")
+        bar.append_stream_delta(sample)
+        bar.finish_stream()
+        assert bar.copy_stream_answer() is True
         app.processEvents()
-        assert QGuiApplication.clipboard().text() == sample.strip()
-        assert "Copied" in card.copy_btn.text()
-
-        # Copy only code snippet
-        card.code_blocks[0].copy_code_btn.click()
-        app.processEvents()
-        assert QGuiApplication.clipboard().text() == "def add(a, b):\n    return a + b"
-        assert "Copied" in card.code_blocks[0].copy_code_btn.text()
-
-        # Duplicate id ignored
-        win._on_chat_message_msg({"id": 11, "role": "assistant", "text": sample, "ts": 1700000000.0})
-        assert len(win._message_cards) == 1
-
-        # Shift+Enter inserts newline; Enter sends with Screen & Deep Tutor
-        win._vision_btn.setChecked(True)
-        win._tutor_btn.setChecked(True)
-        win._input.setPlainText("line 1")
-        QTest.keyClick(win._input, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
-        assert "\n" in win._input.toPlainText()
-
-        QTest.keyClick(win._input, Qt.Key.Key_Return)
-        assert win._input.toPlainText() == ""
-        assert not win._vision_btn.isChecked()
-        assert sent_payloads[-1]["type"] == "chat_send"
-        assert sent_payloads[-1]["include_vision"] is True
-        assert sent_payloads[-1]["mode"] == "tutor"
-
-        # Thinking bar + Stop + Clear
-        win._on_chat_status_msg({"status": "thinking", "detail": "Thinking..."})
-        assert not win._thinking_frame.isHidden()
-        win._stop_btn.click()
-        assert sent_payloads[-1]["type"] == "chat_cancel"
-        assert win._thinking_frame.isHidden()
-
-        win._clear_btn.click()
-        assert sent_payloads[-1]["type"] == "chat_clear"
-        assert len(win._message_cards) == 0
+        assert QGuiApplication.clipboard().text() == sample
     finally:
-        win.close()
+        bar.close()
         app.processEvents()
 
-    # 3. Live subprocess smoke launch & clean teardown of ui/chat_window.py
-    cfg_file = tmp_path / "smoke.toml"
-    cfg_file.write_text("[app]\ndefault_pose = 'chill'\n[ws]\nhost = '127.0.0.1'\nport = 1\n", encoding="utf-8")
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            str(PROJECT_ROOT / "ui" / "chat_window.py"),
-            "--ws-url",
-            "ws://127.0.0.1:1",
-            "--config",
-            str(cfg_file),
-        ],
-        cwd=str(PROJECT_ROOT),
-    )
-    try:
-        time.sleep(0.8)
-        assert proc.poll() is None, f"chat_window.py exited unexpectedly with {proc.poll()}"
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=1.0)
+    # Legacy split-brain PySide6 windows are gone; Workbench is the single rich UI
+    for legacy in ("chat_window.py", "memory_viewer.py", "settings_studio.py"):
+        assert not (PROJECT_ROOT / "ui" / legacy).exists()

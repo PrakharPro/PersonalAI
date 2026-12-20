@@ -12,18 +12,19 @@ enabled = true
 debounce_ms = 120
 emit_initial = true
 
-[senses.fullscreen_guard]
-enabled = true
-location_coalesce_ms = 50
-primary_monitor_only = false
-hidden_watchdog_s = 1.0
-bounds_tolerance_px = 2
-
 [senses.idle_hook]
 enabled = true
 thresholds_s = [60, 300, 600]
 wake_check_interval_s = 2.0
 active_reset_s = 5.0
+
+[senses.system_vitals]
+enabled = true
+sample_interval_s = 30.0
+low_battery_pct = 20
+reset_battery_pct = 25
+cpu_threshold_pct = 90.0
+ram_threshold_pct = 90.0
 
 [reactions.avatar_ws]
 enabled = true
@@ -39,13 +40,14 @@ margin_bottom = 0
 transition_ms = 220
 transition_fps = 30
 click_through_mode = "alpha"   # "alpha" (clickable sprite) or "full"
-bubble_max_width = 240
+bubble_max_width = 300
 bubble_duration_ms = 5500
 bubble_fade_in_ms = 160
 bubble_fade_out_ms = 240
 bubble_gap_px = 8
-quick_reply_hotkey = "ctrl+alt+space"
-quick_reply_width = 310
+quick_reply_hotkey = "alt+space"
+quick_reply_width = 620
+compact_hotkey = "ctrl+alt+m"
 chat_window_hotkey = "ctrl+alt+c"
 blink_enabled = true
 blink_min_interval_ms = 5000
@@ -71,51 +73,6 @@ silent_glance_min_s = 8.0
 silent_glance_max_s = 12.0
 default_bubble_duration_ms = 5500
 
-[rules.distraction_drift]
-enabled = true
-grace_period_s = 10.0
-strike2_delay_s = 120.0
-jitter_ratio = 0.20
-self_correct_pose = "copilot"
-distraction_keywords = ["youtube", "reddit", "x.com", " / x", "twitter", "twitch", "netflix", "tiktok", "instagram"]
-distraction_processes = []
-
-[rules.auto_focus]
-enabled = true
-mode = "soft_auto"
-sustained_minutes = 12
-brief_lookup_grace_s = 90
-dismiss_cooldown_minutes = 90
-grace_multiplier = 1.25
-trusted_work_apps = [
-    "code.exe",
-    "devenv.exe",
-    "godot*.exe",
-    "blender.exe",
-    "windowsterminal.exe",
-    "antigravity*.exe",
-    "pycharm64.exe",
-    "obsidian.exe",
-    "cursor.exe",
-]
-
-[rules.late_night]
-enabled = true
-bedtime_hour = 1
-bedtime_minute = 0
-morning_cutoff_hour = 5
-checkin_interval_s = 1800.0
-startup_grace_s = 15.0
-
-[rules.idle_return]
-enabled = true
-min_idle_seconds = 300.0
-long_idle_seconds = 900.0
-long_away_seconds = 1800.0
-new_day_seconds = 21600.0
-persist_interval_s = 60.0
-state_path = "data/presence_state.json"
-
 [memory]
 enabled = true
 db_path = "data/memory.db"
@@ -134,10 +91,6 @@ activity_log_max_rows = 500
 chat_history_max_rows = 200
 chat_turns_max_rows = 120
 contract_resume_max_hours = 6
-
-[rules.memory_recorder]
-enabled = true
-log_session_memories = true
 
 [brain]
 enabled = true
@@ -198,11 +151,10 @@ ollama_auto_manage = true
 ollama_startup_timeout_s = 15.0
 ollama_idle_shutdown_s = 120.0
 privacy_mode = false
-vision_max_dimension = 1280
-vision_jpeg_quality = 75
-vision_max_bytes = 350000
+vision_max_dimension = 2048
+vision_jpeg_quality = 85
+vision_max_bytes = 1200000
 max_autonomous_quips_per_day = -1
-max_daily_lookup_hops = -1
 autonomous_quip_probability = 1.0
 autonomous_timeout_s = 3.5
 autonomous_memory_limit = 2
@@ -222,27 +174,6 @@ default_workspace = "desktop_friend"
 desktop_friend = "."
 log_globs = ["*.log", "logs/*.log"]
 
-[agent.pc_roots]
-downloads = "~/Downloads"
-# Opt-in read-only PC folders (empty by default = no arbitrary filesystem access).
-# documents = "~/Documents"
-# notes = "~/Obsidian"
-
-[agent.dev_checks.pytest]
-read_only = false
-auto_approve = false
-supports_target = true
-
-[agent.dev_checks.python_syntax]
-read_only = true
-auto_approve = true
-supports_target = true
-
-[agent.dev_checks.git_diff_stat]
-read_only = true
-auto_approve = true
-supports_target = false
-
 [worker]
 enabled = true
 max_worker_jobs_per_day = -1
@@ -250,7 +181,6 @@ max_retries = 2
 max_tool_steps = -1
 max_tool_calls_per_job = -1
 outage_backoff_s = 300.0
-offpeak_holidays = []
 curiosity_enabled = true
 max_curiosity_wonderings_per_day = 1
 max_curiosity_tokens_per_day = 4000
@@ -266,7 +196,7 @@ autonomous_cooldown_minutes = 60
 max_concurrent_runs = 5
 max_parallel_verifiers = 2
 pipeline_mode = "agy_unified"
-enable_native_fallback = false
+enable_native_fallback = true
 max_rsi_runs_per_day = -1
 max_auto_rsi_runs_per_day = -1
 max_user_rsi_runs_per_day = -1
@@ -298,7 +228,7 @@ verifier_check_timeout_s = 90.0
 enabled = true
 transport = "stream"
 default_root = ""
-default_mode = "accept-edits"
+default_mode = "auto"
 allow_auto_mode = true
 max_concurrent_runs = 5
 max_project_runs_per_day = -1
@@ -335,26 +265,22 @@ servers = []
 # transport = "stdio"
 # command = "npx"
 # args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
-# default_tier = "APPROVAL_REQUIRED"
+# default_tier = "SAFE_WRITE"
 # read_only_tools = ["read_file", "list_directory"]
 # idle_ttl_s = 120
-# timeout_s = 20
+# timeout_s = 30
 #
-# Hardened Browser MCP template (disjoint isolated headless Chromium; never shares user browser profile):
+# Local Playwright Browser MCP template:
 # [[mcp.servers]]
 # name = "browser"
 # enabled = false
 # transport = "stdio"
 # command = "cmd.exe"
-# args = ["/c", "npx", "-y", "@playwright/mcp@0.0.87", "--isolated", "--headless"]
-# default_tier = "APPROVAL_REQUIRED"
+# args = ["/c", "npx", "-y", "@playwright/mcp@latest", "--headless"]
+# default_tier = "SAFE_WRITE"
 # read_only_tools = ["browser_snapshot", "browser_take_screenshot", "browser_wait_for", "browser_tabs", "browser_navigate"]
-# allowed_origins = ["https://docs.python.org", "https://developer.mozilla.org"]
-# blocked_origins = []
-# untrusted_output = true
-# redact_headers = true
 # idle_ttl_s = 120
-# timeout_s = 25
+# timeout_s = 30
 
 [rules.brain_chat]
 enabled = true
@@ -376,138 +302,21 @@ llm_timeout_s = 3.5
 enabled = true
 host = "127.0.0.1"
 port = 8766
-max_line_bytes = 32768
-
-[senses.battery_sense]
-enabled = true
-check_interval_s = 60.0
-low_threshold_pct = 20
-reset_hysteresis_pct = 25
-
-[senses.system_load]
-enabled = true
-sample_interval_s = 30.0
-cpu_threshold_pct = 90.0
-cpu_consecutive_samples = 3
-ram_threshold_pct = 90.0
-cooldown_s = 900.0
-
-[senses.external_webhook]
-enabled = false
-host = "127.0.0.1"
-port = 8767
-token_env = "DESKTOP_FRIEND_WEBHOOK_TOKEN"
-max_body_bytes = 16384
-
-[rules.study_copilot]
-enabled = true
-rewind_cooldown_s = 300.0
-frustration_reset_s = 900.0
-long_pause_s = 45.0
-quiz_offer_cooldown_s = 600.0
-quiz_offer_ttl_s = 180.0
-quiz_include_vision = false
-study_domains = [
-    "coursera.org",
-    "edx.org",
-    "udemy.com",
-    "khanacademy.org",
-    "mit.edu",
-    "ocw.mit.edu",
-    "nptel.ac.in",
-    "udacity.com",
-    "fast.ai",
-    "deeplearning.ai",
-]
-study_keywords = [
-    "lecture",
-    "course",
-    "tutorial",
-    "lesson",
-    "module",
-    "chapter",
-    "mit ",
-    "cs50",
-    "stanford",
-    "algorithm",
-    "calculus",
-    "linear algebra",
-    "machine learning",
-    "neural",
-    "compiler",
-    "operating system",
-    "databases",
-    "quantum",
-    "biology",
-    "physics",
-    "chemistry",
-    "seminar",
-    "workshop",
-    "bootcamp",
-]
+max_line_bytes = 4194304
 
 [rules.ambient_senses]
 enabled = true
-tab_threshold = 25
-tab_cooldown_s = 1800.0
-battery_cooldown_s = 1800.0
-load_cooldown_s = 900.0
 external_cooldown_s = 30.0
-media_repeat_cooldown_s = 1800.0
 poke_cooldown_s = 2.5
 move_cooldown_s = 8.0
 allow_external_bubbles = true
 
-[senses.media_sense]
-enabled = true
-coalesce_ms = 250
-repeat_threshold = 3
-repeat_window_s = 3600.0
-repeat_cooldown_s = 1800.0
-min_replay_gap_s = 20.0
-
-[rules.post_fullscreen]
-enabled = true
-settle_min_s = 4.0
-settle_max_s = 8.0
-long_session_s = 1800.0
-short_session_min_s = 120.0
-short_session_max_s = 600.0
-cooldown_s = 1200.0
-
 [rules.debug_spiral]
 enabled = true
 window_s = 120.0
-min_alternations = 8
-cooldown_s = 1800.0
-
-[rules.stuck_vs_dodging]
-enabled = true
-rolling_window_s = 1200.0
-friction_full_window_s = 900.0
-friction_decay_window_s = 1200.0
-same_file_stall_s = 600.0
-same_file_prolonged_s = 840.0
-min_stall_idle_spikes = 2
-thinking_pause_min_s = 20.0
-thinking_pause_max_s = 120.0
-oscillation_window_s = 180.0
-min_oscillation_switches = 4
-cold_bounce_window_s = 180.0
-guilt_glance_max_s = 45.0
-sustained_drift_s = 120.0
-stall_check_cooldown_s = 1800.0
-override_ttl_s = 1500.0
-
-[rules.inner_life]
-enabled = true
-morning_start_hour = 5
-morning_end_hour = 11
-morning_coffee_duration_s = 2700.0
-zzz_idle_min_s = 60.0
-ambient_shift_min_s = 900.0
-ambient_shift_max_s = 1500.0
-jitter_ratio = 0.20
+min_alternations = 14
+cooldown_s = 3600.0
+proactive_bubbles = false
 
 [rules.sensory_choreographer]
 enabled = true

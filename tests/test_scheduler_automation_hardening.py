@@ -420,8 +420,10 @@ async def test_automation_crud_and_engine_fault_isolation(tmp_path: Path) -> Non
     try:
         bus = EventBus()
         bus.bind_loop(asyncio.get_running_loop())
-        published: list[dict[str, Any]] = []
-        bus.subscribe("user.quick_reply", lambda ev: published.append(dict(ev.payload)))
+        started_events: list[dict[str, Any]] = []
+        spoofed_user_events: list[dict[str, Any]] = []
+        bus.subscribe("automation.run.started", lambda ev: started_events.append(dict(ev.payload)))
+        bus.subscribe("user.quick_reply", lambda ev: spoofed_user_events.append(dict(ev.payload)))
 
         eng = AutomationEngine(memory=mem, bus=bus)
         reg = ToolRegistry()
@@ -442,11 +444,15 @@ async def test_automation_crud_and_engine_fault_isolation(tmp_path: Path) -> Non
         r_bad_toggle = await reg.execute("automation_toggle", {"automation_id": sys_auto["id"], "enabled": "false"}, ctx)
         assert not r_bad_toggle.ok
 
-        # Valid toggle / run_now / delete with numeric string ID
+        # Valid toggle / run_now / delete with numeric string ID (runs on isolated auto_<id> lane, never spoofs user chat)
         r_run = await reg.execute("automation_run_now", {"automation_id": str(sys_auto["id"])}, ctx)
         assert r_run.ok
+        run_out = json.loads(r_run.output)
+        assert run_out["thread_id"] == f"auto_{sys_auto['id']}"
         await bus.drain()
-        assert len(published) == 1
+        assert len(started_events) == 1
+        assert started_events[0]["thread_id"] == f"auto_{sys_auto['id']}"
+        assert spoofed_user_events == []
 
         r_toggle = await reg.execute("automation_toggle", {"automation_id": sys_auto["id"], "enabled": False}, ctx)
         assert r_toggle.ok
@@ -479,7 +485,8 @@ async def test_automation_crud_and_engine_fault_isolation(tmp_path: Path) -> Non
 
         await mixed_eng._on_app_event(Event(topic="sense.window.changed", payload={"process": "Code.exe", "title": "Editor"}))
         await bus.drain()
-        assert any("Auto 13" in str(p.get("text")) for p in published)
+        assert any(p.get("name") == "Auto 13" and p.get("thread_id") == "auto_13" for p in started_events)
+        assert spoofed_user_events == []
         await bus.shutdown()
     finally:
         mem.close()

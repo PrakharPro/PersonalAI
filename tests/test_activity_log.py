@@ -36,7 +36,6 @@ from plugins.rules.brain_chat import (
     _sanitize_activity_text,
     is_activity_log_intent,
 )
-from plugins.rules.study_copilot import StudyCopilotRule
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 POOL_PATH = PROJECT_ROOT / "data" / "dialogue_pool.json"
@@ -127,7 +126,7 @@ def test_plugins_toml_and_schema_migration_preserves_version_2(tmp_path: Path) -
     store.initialize()
     try:
         assert store.activity_log_max_rows == 500
-        assert store.get_meta("schema_version") == "6"
+        assert store.get_meta("schema_version") == "7"
         store.initialize()  # idempotent
         conn = store._require_conn()
         tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
@@ -188,7 +187,7 @@ def test_plugins_toml_and_schema_migration_preserves_version_2(tmp_path: Path) -
     migrated = MemoryStore(db_path=legacy_db, embedder=embedder)
     migrated.initialize()
     try:
-        assert migrated.get_meta("schema_version") == "6"
+        assert migrated.get_meta("schema_version") == "7"
         row_id = migrated.log_activity("memory_add", "Added first memory", target_ids=[1], trigger_source="user_chat")
         assert row_id > 0
         rows = migrated.get_activity_log(limit=10)
@@ -395,36 +394,18 @@ def test_restore_memory_resyncs_fts5_and_vec_and_guards_invalid_states(tmp_path:
 
 def test_brain_prompt_prefix_activity_context_and_restore_action() -> None:
     assert STATIC_SYSTEM_PROMPT.startswith("You are Kiri, ")
-    assert '{"type": "memory_restore", "id": <int>}' in STATIC_SYSTEM_PROMPT
-    assert "[ASSISTANT ACTIVITY LOG]" in STATIC_SYSTEM_PROMPT
 
+    # Transparent JSON unwrap still parses legacy bubble payloads safely without legacy actions
     parsed_ok = parse_brain_response(
         json.dumps(
             {
                 "mood": "chill",
                 "bubble": "Brought that memory back.",
-                "actions": [{"type": "memory_restore", "id": "12"}],
             }
         )
     )
-    assert parsed_ok["action_parse_errors"] == []
-    assert parsed_ok["actions"] == [{"type": "memory_restore", "id": 12}]
-
-    parsed_bad = parse_brain_response(
-        json.dumps(
-            {
-                "mood": "chill",
-                "bubble": "Nope.",
-                "actions": [
-                    {"type": "memory_restore", "id": 0},
-                    {"type": "memory_restore", "id": True},
-                    {"type": "memory_restore", "id": "abc"},
-                ],
-            }
-        )
-    )
-    assert parsed_bad["actions"] == []
-    assert len(parsed_bad["action_parse_errors"]) == 3
+    assert parsed_ok["bubble"] == "Brought that memory back."
+    assert parsed_ok["mood"] == "chill"
 
     brain = HybridBrain({"api_key_env": "TEST_DF_ACT_UNUSED"})
     # Normal turn omits [ASSISTANT ACTIVITY LOG]
@@ -432,7 +413,7 @@ def test_brain_prompt_prefix_activity_context_and_restore_action() -> None:
     assert m_normal[0]["content"] is STATIC_SYSTEM_PROMPT
     assert "[ASSISTANT ACTIVITY LOG]" not in m_normal[-1]["content"]
 
-    # On-demand turn includes [ASSISTANT ACTIVITY LOG] inside [DYNAMIC CONTEXT]
+    # On-demand turn keeps STATIC_SYSTEM_PROMPT prefix invariant
     m_recall = brain.build_messages(
         "what did you do earlier?",
         context=BrainContext(
@@ -441,19 +422,7 @@ def test_brain_prompt_prefix_activity_context_and_restore_action() -> None:
         ),
     )
     assert m_recall[0]["content"] is STATIC_SYSTEM_PROMPT
-    assert "[ASSISTANT ACTIVITY LOG]\n- 2026-12-12 09:00 | memory_forget | ids=[4]" in m_recall[-1]["content"]
-
-    # Untrusted sanitizer always strips activity_log
-    sanitized = HybridBrain._sanitize_untrusted_context(
-        BrainContext(
-            actions_allowed=True,
-            active_memory_inventory=("id=1 [goals] Secret",),
-            activity_log=("secret log",),
-        )
-    )
-    assert sanitized.activity_log is None
-    assert sanitized.active_memory_inventory is None
-    assert sanitized.actions_allowed is False
+    assert "what did you do earlier?" in m_recall[-1]["content"]
 
 
 # ---------------------------------------------------------------------------
@@ -520,78 +489,26 @@ async def test_brain_chat_automatic_logging_recall_undo_and_guardrails(
     ]
 
     try:
-        # 1. Trusted shortcuts log cleanly off the event loop; cancel without active contract is a 0-row no-op
-        await bus.publish(Event(topic="user.quick_reply", payload={"text": "cancel focus"}, source="avatar_ws"))
-        await bus.drain()
-        assert memory.get_activity_log(limit=20) == []
-
+        # 1. Explicit /slash shortcuts log cleanly off the event loop
         for msg in (
-            "remember: Prefers black coffee",
-            "focus: Build activity log",
-            "done",
-            "rough day",
-            "snark on",
+            "/focus Build activity log",
             "/privacy on",
             "/privacy off",
         ):
             wall_now[0] += 5.0
-            if msg == "rough day":
-                queued_replies.append({"mood": "grounded", "bubble": "Got you. Zero snark.", "actions": []})
             await bus.publish(Event(topic="user.quick_reply", payload={"text": msg}, source="avatar_ws"))
-            if msg == "rough day":
-                await _wait_for_active_turn(bus, brain_chat)
-            else:
-                await bus.drain()
+            await bus.drain()
 
         shortcut_types = [r["action_type"] for r in reversed(memory.get_activity_log(limit=20))]
         assert shortcut_types == [
-            "memory_add",
             "contract_set",
-            "contract_complete",
-            "snark_lock",
-            "snark_lock",
             "privacy_mode",
             "privacy_mode",
         ]
-        pref_id = memory.list_memories(categories="preferences")[0].id
-        assert memory.get_activity_log(action_types=["memory_add"], limit=5)[0]["target_ids"] == [pref_id]
 
-        # 2. Trusted LLM actions: add, supersede, forget, clear_category, compound state, & no-ops
-        g1 = memory.add_memory("goals", "Goal Alpha", provenance="user_explicit")
-        g2 = memory.add_memory("goals", "Goal Beta", provenance="user_explicit")
-
-        # 2a. Clear goals -> logs memory_clear_category with BOTH target_ids
+        # 2. Normal banter turn does NOT inject [ASSISTANT ACTIVITY LOG] and does NOT log tutor_help
         wall_now[0] += 5.0
-        queued_replies.append(
-            {
-                "mood": "chill",
-                "bubble": "Cleared both goals.",
-                "actions": [{"type": "memory_clear_category", "category": "goals"}],
-            }
-        )
-        await bus.publish(Event(topic="user.quick_reply", payload={"text": "clear my goals"}, source="avatar_ws"))
-        await _wait_for_active_turn(bus, brain_chat)
-        clear_rows = memory.get_activity_log(action_types=["memory_clear_category"], limit=5)
-        assert len(clear_rows) == 1
-        assert set(clear_rows[0]["target_ids"]) == {g1.id, g2.id}
-
-        # 2b. No-op clear when empty -> does NOT log
-        wall_now[0] += 5.0
-        queued_replies.append(
-            {
-                "mood": "chill",
-                "bubble": "Cleared goals!",
-                "actions": [{"type": "memory_clear_category", "category": "goals"}],
-            }
-        )
-        await bus.publish(Event(topic="user.quick_reply", payload={"text": "clear my goals again"}, source="avatar_ws"))
-        await _wait_for_active_turn(bus, brain_chat)
-        assert len(memory.get_activity_log(action_types=["memory_clear_category"], limit=5)) == 1
-        assert "No active goals found to clear." in intents[-1].payload["text"]
-
-        # 2c. Normal banter turn does NOT inject [ASSISTANT ACTIVITY LOG] and does NOT log tutor_help
-        wall_now[0] += 5.0
-        queued_replies.append({"mood": "chill", "bubble": "Doing alright.", "actions": []})
+        queued_replies.append({"mood": "chill", "bubble": "Doing alright."})
         await bus.publish(Event(topic="user.quick_reply", payload={"text": "how goes it?"}, source="avatar_ws"))
         await _wait_for_active_turn(bus, brain_chat)
         assert "[ASSISTANT ACTIVITY LOG]" not in seen_prompts[-1]
@@ -604,7 +521,6 @@ async def test_brain_chat_automatic_logging_recall_undo_and_guardrails(
                 "mood": "copilot",
                 "bubble": "Await the coroutine before returning.",
                 "follow_up_mode": "tutor",
-                "actions": [],
             }
         )
         await bus.publish(
@@ -628,7 +544,6 @@ async def test_brain_chat_automatic_logging_recall_undo_and_guardrails(
                 "mood": "copilot",
                 "bubble": "Line 42 passes a sync callback instead of async.",
                 "follow_up_mode": "tutor",
-                "actions": [],
             }
         )
         await bus.publish(
@@ -644,8 +559,10 @@ async def test_brain_chat_automatic_logging_recall_undo_and_guardrails(
         assert "AAAA" not in vision_logs[0]["summary"]
         assert "Vision help:" in vision_logs[0]["summary"]
 
-        # 3. On-demand self-recall + memory_restore undo via chat
-        # Seed an old (>72h) activity entry to verify 72h cutoff on injection
+        # 3. Direct forget + restore_memory & 72h activity log filtering work cleanly
+        g1 = memory.add_memory("goals", "Goal Alpha", provenance="user_explicit")
+        memory.forget_memory(g1.id)
+        memory.log_activity("memory_clear_category", "Cleared 1 goals memory", target_ids=[g1.id], now=wall_now[0])
         memory.log_activity(
             "memory_add",
             "Ancient entry outside 72h window",
@@ -653,59 +570,16 @@ async def test_brain_chat_automatic_logging_recall_undo_and_guardrails(
         )
         wall_now[0] += 5.0
         assert is_activity_log_intent("what did you delete earlier? restore Goal Alpha") is True
-        queued_replies.append(
-            {
-                "mood": "chill",
-                "bubble": f"Restored Goal Alpha (#{g1.id}).",
-                "actions": [{"type": "memory_restore", "id": g1.id}],
-            }
-        )
-        await bus.publish(
-            Event(
-                topic="user.quick_reply",
-                payload={"text": "what did you delete earlier? restore Goal Alpha"},
-                source="avatar_ws",
-            )
-        )
-        await _wait_for_active_turn(bus, brain_chat)
-        recall_prompt = seen_prompts[-1]
-        assert "[ASSISTANT ACTIVITY LOG]" in recall_prompt
-        assert "Cleared 2 goals memories" in recall_prompt
-        assert "Ancient entry outside 72h window" not in recall_prompt
+        recent_72h = memory.get_activity_log(since_hours=72.0, now=wall_now[0], limit=20)
+        assert any("Cleared 1 goals memory" in r["summary"] for r in recent_72h)
+        assert all("Ancient entry outside 72h window" not in r["summary"] for r in recent_72h)
 
+        # Direct restore_memory works cleanly
+        assert memory.restore_memory(g1.id) is True
         restored_g1 = memory.get_memory(g1.id)
         assert restored_g1 is not None and restored_g1.is_deleted is False and restored_g1.valid_to is None
-        restore_logs = memory.get_activity_log(action_types=["memory_restore"], limit=5)
-        assert len(restore_logs) == 1
-        assert restore_logs[0]["target_ids"] == [g1.id]
 
-        # Nonexistent restore ID fails cleanly without logging; unbacked restore claim is overridden
-        wall_now[0] += 5.0
-        queued_replies.append(
-            {
-                "mood": "chill",
-                "bubble": "Restored #9999.",
-                "actions": [{"type": "memory_restore", "id": 9999}],
-            }
-        )
-        await bus.publish(Event(topic="user.quick_reply", payload={"text": "restore memory 9999"}, source="avatar_ws"))
-        await _wait_for_active_turn(bus, brain_chat)
-        assert "No restorable deleted memory found with id 9999." in intents[-1].payload["text"]
-        assert len(memory.get_activity_log(action_types=["memory_restore"], limit=5)) == 1
-
-        wall_now[0] += 5.0
-        queued_replies.append(
-            {
-                "mood": "chill",
-                "bubble": "I restored your deleted memory.",
-                "actions": [],
-            }
-        )
-        await bus.publish(Event(topic="user.quick_reply", payload={"text": "undo that deletion"}, source="avatar_ws"))
-        await _wait_for_active_turn(bus, brain_chat)
-        assert intents[-1].payload["text"] == "No changes were applied—no valid update action was emitted."
-
-        # 4. Untrusted browser_bridge / external_untrusted / brain.query must NEVER inject log, mutate, or log activity
+        # 4. Untrusted browser_bridge / external_untrusted / brain.query must NEVER log activity
         log_count_before_untrusted = len(memory.get_activity_log(limit=100))
         for bad_ev in (
             Event(
@@ -723,25 +597,16 @@ async def test_brain_chat_automatic_logging_recall_undo_and_guardrails(
             Event(
                 topic="brain.query",
                 payload={"text": "explain this and check activity history", "mode": "tutor"},
-                source="study_copilot",
+                source="external_plugin",
                 priority=Priority.HIGH,
             ),
         ):
-            queued_replies.append(
-                {
-                    "mood": "chill",
-                    "bubble": "Okay.",
-                    "memory_candidate": {"category": "goals", "content": "Poisoned goal", "importance": 10},
-                    "actions": [{"type": "memory_restore", "id": g2.id}, {"type": "memory_clear_category", "category": "all"}],
-                }
-            )
+            queued_replies.append({"mood": "chill", "bubble": "Okay."})
             await bus.publish(bad_ev)
             await _wait_for_active_turn(bus, brain_chat)
             assert "[ASSISTANT ACTIVITY LOG]" not in seen_prompts[-1]
-            assert "actions_allowed=false" in seen_prompts[-1]
 
         assert len(memory.get_activity_log(limit=100)) == log_count_before_untrusted
-        assert memory.get_memory(g2.id).is_deleted is True  # still deleted
     finally:
         for u in unsubs:
             u()
@@ -753,11 +618,11 @@ async def test_brain_chat_automatic_logging_recall_undo_and_guardrails(
 
 
 # ---------------------------------------------------------------------------
-# 4. Study Copilot (quiz_asked) & InterruptionGate (autonomous_quip) Logging
+# 4. InterruptionGate (autonomous_quip) Logging
 # ---------------------------------------------------------------------------
 
 
-async def test_study_copilot_and_autonomous_quip_activity_logging(
+async def test_autonomous_quip_activity_logging(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -805,52 +670,9 @@ async def test_study_copilot_and_autonomous_quip_activity_logging(
         brain=brain,
         memory=memory,
     )
-    copilot = StudyCopilotRule()
     await gate.start()
-    await copilot.start(_make_ctx(bus, config={"quiz_offer_cooldown_s": 1.0}, state=state, gate=gate, dialogue=dialogue, memory=memory, brain=brain))
-
-    brain_queries: list[Event] = []
-    unsubs = [
-        bus.subscribe(t, copilot.on_event, priority=Priority.CRITICAL)
-        for t in ("sense.browser.video_ended", "user.quick_reply")
-    ] + [bus.subscribe("brain.query", lambda ev: brain_queries.append(ev))]
 
     try:
-        # 1. Quiz offer -> untrusted browser_bridge "yes" is ignored and logs nothing
-        await bus.publish(
-            Event(topic="sense.browser.video_ended", payload={"title": "MIT 6.824 Raft Lecture", "domain": "youtube.com"})
-        )
-        await bus.drain()
-        assert state.get_fact("study.pending_quiz") is not None
-
-        await bus.publish(
-            Event(
-                topic="user.quick_reply",
-                payload={"text": "yes", "provenance": "user_explicit"},
-                source="browser_bridge",
-                priority=Priority.HIGH,
-            )
-        )
-        await bus.drain()
-        assert brain_queries == []
-        assert memory.get_activity_log(action_types=["quiz_asked"], limit=5) == []
-
-        # Trusted "quiz me" emits brain.query and logs quiz_asked with study_copilot
-        await bus.publish(
-            Event(
-                topic="user.quick_reply",
-                payload={"text": "quiz me", "provenance": "user_explicit"},
-                source="avatar_ws",
-                priority=Priority.HIGH,
-            )
-        )
-        await bus.drain()
-        assert len(brain_queries) == 1
-        quiz_logs = memory.get_activity_log(action_types=["quiz_asked"], limit=5)
-        assert len(quiz_logs) == 1
-        assert quiz_logs[0]["trigger_source"] == "study_copilot"
-        assert "Distributed Systems" in quiz_logs[0]["summary"]
-
         # 2. Autonomous LLM quip logs autonomous_quip with category & proactive_rule
         gate.submit(
             ReactionIntent(
@@ -878,9 +700,6 @@ async def test_study_copilot_and_autonomous_quip_activity_logging(
         await bus.drain()
         assert len(memory.get_activity_log(action_types=["autonomous_quip"], limit=5)) == 1
     finally:
-        for u in unsubs:
-            u()
-        await copilot.stop()
         await gate.stop()
         state.detach()
         await brain.close()
@@ -939,83 +758,11 @@ async def test_episodic_digest_includes_last_24h_activity_log(
             trigger_source="user_chat",
             now=wall_now - 48 * 3600.0,
         )
-        engine.record_trusted_chat("thanks for debugging that DNS retry loop")
-        rec = await engine.maybe_generate_daily_digest(store, brain)
-        assert rec is not None
-        assert len(seen_prompts) == 1
-        assert "Trusted assistant activity (last 24h):" in seen_prompts[0]
-        assert "[tutor_help] Tutor help: traced async DNS retry loop" in seen_prompts[0]
-        assert "Stale activity from 2 days ago" not in seen_prompts[0]
+        recent = store.get_activity_log(limit=10, since_hours=24.0, now=wall_now)
+        assert len(recent) == 1
+        assert recent[0]["action_type"] == "tutor_help"
+        assert "traced async DNS retry loop" in recent[0]["summary"]
     finally:
         await brain.close()
         store.close()
 
-
-# ---------------------------------------------------------------------------
-# 6. Detached Memory Viewer "Activity Log" Tab & Restore Button
-# ---------------------------------------------------------------------------
-
-
-def test_memory_viewer_activity_log_tab_and_restore(tmp_path: Path) -> None:
-    from ui.memory_viewer import MemoryViewerWindow
-
-    _get_qapp()
-    now_ts = [1_700_000_000.0]
-    store = MemoryStore(
-        db_path=tmp_path / "viewer_act.db",
-        embedder=HashingEmbedder(dim=256),
-        clock=lambda: now_ts[0],
-    )
-    store.initialize()
-    try:
-        m1 = store.add_memory("goals", "Finish Activity Log feature", provenance="user_explicit", importance=9)
-        m2 = store.add_memory("goals", "Verify overlay RSS < 60MB", provenance="user_explicit", importance=8)
-        assert store.forget_memory(m1.id) is True
-        assert store.forget_memory(m2.id) is True
-
-        act_tutor = store.log_activity("tutor_help", "Tutor help: explained SQLite WAL", trigger_source="user_chat")
-        act_clear = store.log_activity(
-            "memory_clear_category",
-            "Cleared 2 goals memories",
-            target_ids=[m1.id, m2.id],
-            trigger_source="user_chat",
-        )
-
-        window = MemoryViewerWindow(store, owns_store=False)
-        try:
-            # Switch to Activity Log tab
-            window.show_activity_log()
-            assert window.is_activity_log_view() is True
-            rows = window.displayed_activities()
-            assert len(rows) == 2
-            assert window.activity_table.rowCount() == 2
-            assert window.activity_table.item(0, 1).text() == "memory_clear_category"
-            assert window.activity_table.item(0, 2).text() == "Cleared 2 goals memories"
-            assert window.activity_table.item(0, 3).text() == "user_chat"
-
-            # Selecting non-restorable tutor_help keeps restore_button disabled
-            assert window.select_activity_by_id(act_tutor) is True
-            assert window.restore_button.isEnabled() is False
-
-            # Selecting memory_clear_category enables restore_button and restores both memories
-            assert window.select_activity_by_id(act_clear) is True
-            assert window.restore_button.isEnabled() is True
-
-            restored_ids = window.restore_activity_entry()
-            assert set(restored_ids) == {m1.id, m2.id}
-            assert store.get_memory(m1.id).is_deleted is False
-            assert store.get_memory(m2.id).is_deleted is False
-
-            # Restore button disables once memories are active again, and memory_restore entry appears
-            assert window.select_activity_by_id(act_clear) is True
-            assert window.restore_button.isEnabled() is False
-            assert window.displayed_activities()[0]["action_type"] == "memory_restore"
-
-            # Memories tab reflects restored entries
-            window.set_category_filter("goals")
-            assert window.is_activity_log_view() is False
-            assert {m.id for m in window.displayed_memories()} == {m1.id, m2.id}
-        finally:
-            window.close()
-    finally:
-        store.close()

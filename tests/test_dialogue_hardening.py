@@ -245,7 +245,7 @@ def test_persona_fallback_quips_lru_order_with_three_candidates(monkeypatch: pyt
         default_pose="grounded",
         fallback_quips={"touch_pat": ("Quip A", "Quip B", "Quip C")},
     )
-    monkeypatch.setattr("core.dialogue.get_personality_profile", lambda _pid: custom_profile)
+    monkeypatch.setattr("core.dialogue.get_personality_profile", lambda _pid, **_kw: custom_profile)
 
     engine = DialogueEngine((), clock=lambda: clock_now[0], rng=random.Random(5))
 
@@ -284,12 +284,12 @@ def test_persona_fallback_single_quip_and_persona_isolation_and_snark_lock() -> 
     engine = DialogueEngine([grounded_line], clock=lambda: clock_now[0], rng=random.Random(1))
 
     # Single-quip category works repeatedly without error
-    first = engine.select_line("idle_return", personality="sweet", snark_locked=False)
+    first = engine.select_line("debug_spiral", personality="sweet", snark_locked=False)
     clock_now[0] += 5.0
-    second = engine.select_line("idle_return", personality="sweet", snark_locked=False)
+    second = engine.select_line("debug_spiral", personality="sweet", snark_locked=False)
     assert first is not None and second is not None
-    assert first.line.id == "persona:sweet:idle_return:0"
-    assert second.line.id == "persona:sweet:idle_return:0"
+    assert first.line.id == "persona:sweet:debug_spiral:0"
+    assert second.line.id == "persona:sweet:debug_spiral:0"
 
     # Distinct personas maintain independent anti-repeat tracking for the same category
     sweet_pick = engine.select_line("touch_pat", personality="sweet", snark_locked=False)
@@ -312,7 +312,7 @@ def test_persona_fallback_single_quip_and_persona_isolation_and_snark_lock() -> 
 # ---------------------------------------------------------------------------
 
 
-def test_score_intent_records_timestamps_and_applies_recency_decay() -> None:
+def test_score_intent_is_pure_and_mark_rule_emitted_applies_recency_decay() -> None:
     clock_now = [200.0]
     engine = DialogueEngine((), clock=lambda: clock_now[0], rng=random.Random(0))
     state = CompanionState()
@@ -324,29 +324,33 @@ def test_score_intent_records_timestamps_and_applies_recency_decay() -> None:
 
     assert engine.last_rule_scored_ts("focus_drift") is None
 
-    # 1. First scoring uses injected clock when now=None and records timestamp without penalty
+    # 1. Scoring is side-effect free: repeated scoring never mutates the emission timestamp or self-penalizes
     s1 = engine.score_intent(intent, state)
+    assert engine.last_rule_scored_ts("focus_drift") is None
+    assert engine.score_intent(intent, state, now=200.0) == pytest.approx(s1, abs=1e-3)
+    assert engine.last_rule_scored_ts("focus_drift") is None
+
+    # 2. Only an actual emission records the timestamp
+    engine.mark_rule_emitted("focus_drift", now=200.0)
     assert engine.last_rule_scored_ts("focus_drift") == 200.0
 
-    # 2. Immediate re-scoring at same timestamp incurs full 12.0 penalty and keeps timestamp updated
+    # 3. Immediate re-score at the same timestamp incurs the full 12.0 recency penalty
     s2 = engine.score_intent(intent, state, now=200.0)
     assert s2 == pytest.approx(s1 - 12.0, abs=1e-3)
     assert engine.last_rule_scored_ts("focus_drift") == 200.0
 
-    # 3. Halfway through the 60s decay window (elapsed = 30s) -> 6.0 penalty
+    # 4. Halfway through the 60s decay window (elapsed = 30s) -> 6.0 penalty
     s3 = engine.score_intent(intent, state, now=230.0)
     assert s3 == pytest.approx(s1 - 6.0, abs=1e-3)
-    assert engine.last_rule_scored_ts("focus_drift") == 230.0
 
-    # 4. At or beyond 60s since last scored -> no penalty
+    # 5. At or beyond 60s since last emission -> no penalty
     s4 = engine.score_intent(intent, state, now=290.0)
     assert s4 == pytest.approx(s1, abs=1e-3)
-    assert engine.last_rule_scored_ts("focus_drift") == 290.0
 
-    # 5. Backward timestamp clamps elapsed at 0.0 (penalty never exceeds 12.0)
-    s5 = engine.score_intent(intent, state, now=280.0)
+    # 6. Backward timestamp clamps elapsed at 0.0 (penalty never exceeds 12.0)
+    s5 = engine.score_intent(intent, state, now=190.0)
     assert s5 == pytest.approx(s1 - 12.0, abs=1e-3)
-    assert engine.last_rule_scored_ts("focus_drift") == 280.0
+    assert engine.last_rule_scored_ts("focus_drift") == 200.0
 
 
 def test_score_intent_ignores_empty_or_none_rule_id_and_isolates_rules() -> None:
@@ -366,5 +370,8 @@ def test_score_intent_ignores_empty_or_none_rule_id_and_isolates_rules() -> None
     score_a = engine.score_intent(first_intent, state, now=500.0)
     score_b = engine.score_intent(other_intent, state, now=500.0)
     assert score_a == score_b
+    assert engine.last_rule_scored_ts("rule_a") is None
+    assert engine.last_rule_scored_ts("rule_b") is None
+    engine.mark_rule_emitted("rule_a", now=500.0)
     assert engine.last_rule_scored_ts("rule_a") == 500.0
-    assert engine.last_rule_scored_ts("rule_b") == 500.0
+    assert engine.last_rule_scored_ts("rule_b") is None

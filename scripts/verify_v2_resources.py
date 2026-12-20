@@ -29,9 +29,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from core.brain import STATIC_SYSTEM_PROMPT, BrainContext, HybridBrain
 from core.self_model import build_static_capability_manifest
 from core.tools.builtins import register_builtin_tools
-from core.tools.dev_runner import register_dev_runner_tools
 from core.tools.dev_tools import register_dev_tools
-from core.tools.pc_awareness import register_pc_awareness_tools
 from core.tools.registry import ToolRegistry
 from core.tools.rsi_tools import register_rsi_tools
 from core.worker import register_worker_tools
@@ -792,10 +790,8 @@ def verify_prefix_cache_invariance(
     registry = ToolRegistry()
     register_builtin_tools(registry)
     register_dev_tools(registry)
-    register_dev_runner_tools(registry, cfg)
     register_worker_tools(registry)
     register_rsi_tools(registry)
-    register_pc_awareness_tools(registry)
 
     manifest = build_static_capability_manifest(
         registry,
@@ -841,8 +837,8 @@ def verify_prefix_cache_invariance(
 
         if msgs[0].get("role") != "system" or not sys_content.startswith(STATIC_SYSTEM_PROMPT):
             leak_errors.append(f"case {idx}: missing STATIC_SYSTEM_PROMPT prefix")
-        if "[RUNTIME CAPABILITIES]" not in sys_content:
-            leak_errors.append(f"case {idx}: missing [RUNTIME CAPABILITIES] in messages[0]")
+        if "[CAPABILITIES]" not in sys_content and "[RUNTIME CAPABILITIES]" not in sys_content:
+            leak_errors.append(f"case {idx}: missing [CAPABILITIES] in messages[0]")
         for loop_line in spec["context"].open_loops_lines:
             if loop_line in sys_content:
                 leak_errors.append(f"case {idx}: open_loops leaked into messages[0]")

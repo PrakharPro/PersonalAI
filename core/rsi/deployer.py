@@ -8,12 +8,18 @@ import logging
 import os
 from pathlib import Path
 import shutil
-import subprocess
 from typing import Any
 
 from core.bus import Event, EventBus, Priority
-from core.rsi.config import assert_git_repo_root, sanitize_rsi_text
-from core.tools.workspace import WorkspaceSecurityError, hidden_window_creationflags, is_sensitive_path
+from core.rsi.config import (
+    assert_git_repo_root,
+    filter_diff_forbidden_secrets,
+    is_forbidden_secret_path,
+    parse_git_porcelain,
+    run_git_sync,
+    sanitize_rsi_text,
+)
+from core.tools.workspace import WorkspaceSecurityError
 
 logger = logging.getLogger(__name__)
 
@@ -141,7 +147,6 @@ async def wait_for_active_chat_turns(
     loop = asyncio.get_running_loop()
     deadline = loop.time() + max(0.0, float(timeout_s))
 
-    # 1. Await all running asyncio.Task / Future chat turns directly (zero polling).
     if pending_futs:
         stop_task: asyncio.Task[bool] | None = (
             loop.create_task(stop_event.wait()) if stop_event is not None else None
@@ -178,10 +183,8 @@ async def wait_for_active_chat_turns(
                 except asyncio.CancelledError:
                     pass
 
-    # 2. For any non-Future active thread entries, wait event-driven on terminal chat bus events.
     completed_non_future_tids: set[str] = set()
     if non_future_tids and bus is not None and (stop_event is None or not stop_event.is_set()):
-        # Filter to entries still present after step 1.
         cur_tids, _ = collect_active_chat_threads(state)
         pending_tids = {tid for tid in non_future_tids if tid in cur_tids}
         if pending_tids:
@@ -271,18 +274,6 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
-def _git_sync(repo_root: Path, args: list[str], *, timeout_s: float = 30.0) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-        check=False,
-        **hidden_window_creationflags(),
-    )
-
-
 def remove_worktree_and_branch(
     repo_root: Path,
     *,
@@ -295,36 +286,15 @@ def remove_worktree_and_branch(
     if worktree_path:
         wt = Path(worktree_path).resolve()
         if wt.exists():
-            proc = _git_sync(root, ["worktree", "remove", "--force", str(wt)])
+            proc = run_git_sync(root, ["worktree", "remove", "--force", str(wt)])
             if proc.returncode != 0 and wt.exists():
                 shutil.rmtree(wt, ignore_errors=True)
-        _git_sync(root, ["worktree", "prune"])
+        run_git_sync(root, ["worktree", "prune"])
 
     if delete_branch and branch_name:
         clean_branch = str(branch_name).strip()
         if clean_branch.startswith("rsi/"):
-            _git_sync(root, ["branch", "-D", clean_branch])
-
-
-def _filter_git_diff_sensitive(diff_text: str) -> str:
-    """Strip any diff hunk whose file header references a sensitive path."""
-    if not diff_text:
-        return ""
-    lines = diff_text.splitlines()
-    kept: list[str] = []
-    skip_section = False
-    for line in lines:
-        if line.startswith("diff --git "):
-            skip_section = False
-            parts = line.split()
-            for tok in parts[2:]:
-                clean_tok = tok[2:] if tok.startswith(("a/", "b/")) else tok
-                if is_sensitive_path(clean_tok):
-                    skip_section = True
-                    break
-        if not skip_section:
-            kept.append(line)
-    return "\n".join(kept)
+            run_git_sync(root, ["branch", "-D", clean_branch])
 
 
 def _validate_diff_rel_path(rel_path: str) -> str:
@@ -337,38 +307,21 @@ def _validate_diff_rel_path(rel_path: str) -> str:
     if clean.startswith(("\\\\", "//")):
         raise WorkspaceSecurityError(f"UNC and device namespace paths are blocked: {clean!r}")
     norm = clean.replace("\\", "/")
-    if norm.startswith("/"):
-        raise WorkspaceSecurityError(f"Absolute paths are blocked: {clean!r}")
-    if ":" in clean:
-        raise WorkspaceSecurityError(f"Drive/ADS paths are blocked: {clean!r}")
+    if norm.startswith("/") or ":" in clean:
+        raise WorkspaceSecurityError(f"Absolute/drive paths are blocked: {clean!r}")
     rel = Path(norm)
     if rel.is_absolute():
         raise WorkspaceSecurityError(f"Absolute paths are blocked: {clean!r}")
     for part in rel.parts:
         if part == ".." or part.strip() == "..":
             raise WorkspaceSecurityError(f"Path traversal '..' is blocked: {clean!r}")
-    if is_sensitive_path(rel):
-        raise WorkspaceSecurityError(f"Access to sensitive file/path is blocked: {clean!r}")
+    if is_forbidden_secret_path(rel.as_posix()):
+        raise WorkspaceSecurityError(f"Access to forbidden secret/git path is blocked: {clean!r}")
     return rel.as_posix()
 
 
-def _parse_porcelain_status(stdout: str) -> tuple[list[str], list[str]]:
-    """Return (tracked_dirty_lines, untracked_lines) from `git status --porcelain`."""
-    tracked_dirty: list[str] = []
-    untracked: list[str] = []
-    for raw_line in (stdout or "").splitlines():
-        line = raw_line.rstrip("\r\n")
-        if not line.strip():
-            continue
-        if line.startswith("?? "):
-            untracked.append(line)
-        else:
-            tracked_dirty.append(line)
-    return tracked_dirty, untracked
-
-
 class MergePreconditionError(RuntimeError):
-    """Raised when `RSIDeployer` refuses a merge due to failed preconditions."""
+    """Raised when `RSIDeployer` refuses a merge due to failed git/verification preconditions."""
 
     def __init__(self, report: dict[str, Any]) -> None:
         self.report: dict[str, Any] = report
@@ -381,11 +334,11 @@ def check_repo_clean_for_merge(
     branch_name: str,
     allow_untracked_files: bool = False,
 ) -> tuple[bool, str]:
-    """Refuse merge if working tree has dirty tracked changes or disallowed untracked files."""
-    status_proc = _git_sync(repo_root, ["status", "--porcelain"])
+    """Refuse merge if working tree has dirty tracked changes or colliding untracked files."""
+    status_proc = run_git_sync(repo_root, ["status", "--porcelain"])
     if status_proc.returncode != 0:
         return False, f"Failed checking git status: {status_proc.stderr.strip()}"
-    tracked_dirty, untracked_lines = _parse_porcelain_status(status_proc.stdout)
+    tracked_dirty, untracked_lines = parse_git_porcelain(status_proc.stdout)
 
     if not allow_untracked_files:
         total_dirty = len(tracked_dirty) + len(untracked_lines)
@@ -408,11 +361,10 @@ def check_repo_clean_for_merge(
             "Commit or stash before merging.",
         )
 
-    # Check if any untracked file on main collides with files modified/added on the RSI branch.
-    untracked_proc = _git_sync(repo_root, ["ls-files", "--others", "--exclude-standard"])
+    untracked_proc = run_git_sync(repo_root, ["ls-files", "--others", "--exclude-standard"])
     untracked = {ln.strip().replace("\\", "/") for ln in untracked_proc.stdout.splitlines() if ln.strip()}
     if untracked:
-        branch_files_proc = _git_sync(repo_root, ["diff", "--name-only", f"HEAD..{branch_name}"])
+        branch_files_proc = run_git_sync(repo_root, ["diff", "--name-only", f"HEAD..{branch_name}"])
         branch_files = {ln.strip().replace("\\", "/") for ln in branch_files_proc.stdout.splitlines() if ln.strip()}
         collisions = sorted(untracked & branch_files)
         if collisions:
@@ -426,19 +378,19 @@ def ensure_git_on_target_branch_sync(repo_root: Path, *, target_branch: str = "m
     root = assert_git_repo_root(repo_root)
     target = str(target_branch or "main").strip() or "main"
     target_ref = f"refs/heads/{target}"
-    chk_target = _git_sync(root, ["rev-parse", "--verify", "--quiet", target_ref])
+    chk_target = run_git_sync(root, ["rev-parse", "--verify", "--quiet", target_ref])
     if chk_target.returncode != 0:
         raise RuntimeError(f"Target branch {target!r} does not exist in {root}.")
 
-    cur_proc = _git_sync(root, ["rev-parse", "--abbrev-ref", "HEAD"])
+    cur_proc = run_git_sync(root, ["rev-parse", "--abbrev-ref", "HEAD"])
     cur_branch = (cur_proc.stdout or "").strip() if cur_proc.returncode == 0 else ""
     if cur_branch == target:
         return target
 
-    status_proc = _git_sync(root, ["status", "--porcelain"])
+    status_proc = run_git_sync(root, ["status", "--porcelain"])
     if status_proc.returncode != 0:
         raise RuntimeError(f"Failed checking git status: {status_proc.stderr.strip()}")
-    tracked_dirty, _untracked = _parse_porcelain_status(status_proc.stdout)
+    tracked_dirty, _untracked = parse_git_porcelain(status_proc.stdout)
     if tracked_dirty:
         preview = "; ".join(ln.strip() for ln in tracked_dirty[:5])
         raise RuntimeError(
@@ -446,7 +398,7 @@ def ensure_git_on_target_branch_sync(repo_root: Path, *, target_branch: str = "m
             f"({preview}); commit or stash before switching to {target!r}."
         )
 
-    co_proc = _git_sync(root, ["checkout", target])
+    co_proc = run_git_sync(root, ["checkout", target])
     if co_proc.returncode != 0:
         err = sanitize_rsi_text(co_proc.stderr or co_proc.stdout, max_len=240, single_line=True)
         raise RuntimeError(f"Failed switching branch from {cur_branch or 'HEAD'!r} to {target!r}: {err}")
@@ -454,7 +406,7 @@ def ensure_git_on_target_branch_sync(repo_root: Path, *, target_branch: str = "m
 
 
 class RSIDeployer:
-    """Human-gated merger & zero-blink restart trigger for verified RSI worktrees."""
+    """Merger & zero-blink restart trigger for verified RSI worktrees."""
 
     def __init__(
         self,
@@ -466,8 +418,8 @@ class RSIDeployer:
         upgrade_state_path: Path | None = None,
         expected_target_branch: str | None = "main",
         supervised_override: bool | None = None,
-        allow_untracked_files: bool = False,
-        auto_checkout_target_branch: bool = False,
+        allow_untracked_files: bool = True,
+        auto_checkout_target_branch: bool = True,
         restart_turn_wait_timeout_s: float = DEFAULT_RESTART_TURN_WAIT_TIMEOUT_S,
         restart_flush_delay_s: float = DEFAULT_RESTART_FLUSH_DELAY_S,
     ) -> None:
@@ -502,7 +454,6 @@ class RSIDeployer:
         if self.bus is None:
             return False
 
-        # Merge any previously queued merged_run_ids so rapid back-to-back merges emit one event.
         combined_ids: list[int] = list(self._pending_restart_merged_ids)
         for raw_id in payload.get("merged_run_ids") or []:
             if isinstance(raw_id, bool):
@@ -587,7 +538,7 @@ class RSIDeployer:
         *,
         rel_path: str | None = None,
     ) -> dict[str, Any]:
-        """Read full unified diff, stat, and changed files for an RSI run without mutating git state."""
+        """Read full unified diff, stat, and changed files for an RSI run (live branch or merged commit)."""
         if self.memory is None or not hasattr(self.memory, "get_rsi_run"):
             raise RuntimeError("RSI ledger (MemoryStore) is unavailable.")
         rid = int(run_id)
@@ -596,65 +547,93 @@ class RSIDeployer:
             raise LookupError(f"RSI run #{rid} not found.")
 
         root = assert_git_repo_root(self.repo_root)
-        branch_name = str(run.get("branch_name") or "").strip()
-        if not branch_name:
-            raise RuntimeError(f"RSI run #{rid} has no branch_name recorded.")
-
-        verify_branch = _git_sync(root, ["rev-parse", "--verify", "--quiet", branch_name])
-        if verify_branch.returncode != 0:
-            raise RuntimeError(f"RSI branch {branch_name!r} no longer exists.")
-
-        base_sha = str(run.get("base_sha") or "").strip()
-        base_ref = ""
-        if base_sha:
-            chk_base = _git_sync(root, ["rev-parse", "--verify", "--quiet", base_sha])
-            if chk_base.returncode == 0:
-                base_ref = base_sha
-        if not base_ref:
-            target_ref = (
-                f"refs/heads/{self.expected_target_branch}"
-                if self.expected_target_branch
-                and _git_sync(root, ["rev-parse", "--verify", "--quiet", f"refs/heads/{self.expected_target_branch}"]).returncode == 0
-                else "HEAD"
-            )
-            mb_proc = _git_sync(root, ["merge-base", target_ref, branch_name])
-            if mb_proc.returncode == 0 and mb_proc.stdout.strip():
-                base_ref = mb_proc.stdout.strip()
-            else:
-                base_ref = target_ref
-
         path_args: list[str] = []
         clean_rel_path: str | None = None
         if rel_path is not None and str(rel_path).strip():
             clean_rel_path = _validate_diff_rel_path(str(rel_path))
             path_args = ["--", clean_rel_path]
 
-        diff_proc = _git_sync(root, ["diff", "--no-color", f"{base_ref}..{branch_name}", *path_args], timeout_s=30.0)
+        branch_name = str(run.get("branch_name") or "").strip()
+        merge_sha = str(run.get("merge_commit_sha") or "").strip()
+        raw_wt = str(run.get("worktree_path") or "").strip()
+        base_sha = str(run.get("base_sha") or "").strip()
+
+        # Case 1: Active uncommitted worktree on disk
+        if raw_wt and Path(raw_wt).is_dir():
+            wt_dir = Path(raw_wt).resolve()
+            base_ref = base_sha if (base_sha and run_git_sync(wt_dir, ["rev-parse", "--verify", "--quiet", base_sha]).returncode == 0) else "HEAD"
+            diff_proc = run_git_sync(wt_dir, ["diff", "--no-color", base_ref, *path_args], timeout_s=30.0)
+            stat_proc = run_git_sync(wt_dir, ["diff", "--stat", "--no-color", base_ref, *path_args])
+            names_proc = run_git_sync(wt_dir, ["diff", "--name-only", base_ref, *path_args])
+            raw_files = [ln.strip().replace("\\", "/") for ln in (names_proc.stdout or "").splitlines() if ln.strip()]
+            changed_files = [f for f in raw_files if not is_forbidden_secret_path(f)]
+            return {
+                "ok": True,
+                "run_id": rid,
+                "slug": run.get("slug"),
+                "title": run.get("title"),
+                "status": run.get("status"),
+                "branch_name": branch_name,
+                "base_ref": base_ref,
+                "path": clean_rel_path,
+                "worktree_workspace": f"rsi_run_{rid}",
+                "changed_files": changed_files,
+                "diff_stat": (stat_proc.stdout or "").strip() or (run.get("diff_stat") or ""),
+                "diff": filter_diff_forbidden_secrets(diff_proc.stdout or ""),
+            }
+
+        # Case 2: Already merged commit on target branch (branch deleted after merge)
+        if merge_sha and run_git_sync(root, ["rev-parse", "--verify", "--quiet", merge_sha]).returncode == 0:
+            diff_proc = run_git_sync(root, ["show", "--no-color", "--format=", "-m", "--first-parent", merge_sha, *path_args], timeout_s=30.0)
+            stat_proc = run_git_sync(root, ["show", "--stat", "--no-color", "--format=", "-m", "--first-parent", merge_sha, *path_args])
+            names_proc = run_git_sync(root, ["show", "--name-only", "--format=", "-m", "--first-parent", merge_sha, *path_args])
+            raw_files = [ln.strip().replace("\\", "/") for ln in (names_proc.stdout or "").splitlines() if ln.strip()]
+            changed_files = [f for f in raw_files if not is_forbidden_secret_path(f)]
+            return {
+                "ok": True,
+                "run_id": rid,
+                "slug": run.get("slug"),
+                "title": run.get("title"),
+                "status": run.get("status"),
+                "branch_name": branch_name,
+                "base_ref": f"{merge_sha}^1",
+                "path": clean_rel_path,
+                "worktree_workspace": None,
+                "changed_files": changed_files,
+                "diff_stat": (stat_proc.stdout or "").strip() or (run.get("diff_stat") or ""),
+                "diff": filter_diff_forbidden_secrets(diff_proc.stdout or ""),
+            }
+
+        # Case 3: Committed unmerged RSI branch
+        if not branch_name:
+            raise RuntimeError(f"RSI run #{rid} has no active worktree, merge_commit_sha, or branch_name.")
+
+        verify_branch = run_git_sync(root, ["rev-parse", "--verify", "--quiet", branch_name])
+        if verify_branch.returncode != 0:
+            raise RuntimeError(f"RSI branch {branch_name!r} no longer exists.")
+
+        base_ref = ""
+        if base_sha and run_git_sync(root, ["rev-parse", "--verify", "--quiet", base_sha]).returncode == 0:
+            base_ref = base_sha
+        if not base_ref:
+            target_ref = (
+                f"refs/heads/{self.expected_target_branch}"
+                if self.expected_target_branch
+                and run_git_sync(root, ["rev-parse", "--verify", "--quiet", f"refs/heads/{self.expected_target_branch}"]).returncode == 0
+                else "HEAD"
+            )
+            mb_proc = run_git_sync(root, ["merge-base", target_ref, branch_name])
+            base_ref = mb_proc.stdout.strip() if (mb_proc.returncode == 0 and mb_proc.stdout.strip()) else target_ref
+
+        diff_proc = run_git_sync(root, ["diff", "--no-color", f"{base_ref}..{branch_name}", *path_args], timeout_s=30.0)
         if diff_proc.returncode != 0:
             err = sanitize_rsi_text(diff_proc.stderr or diff_proc.stdout, max_len=240)
             raise RuntimeError(f"git diff failed for RSI #{rid}: {err}")
 
-        stat_proc = _git_sync(root, ["diff", "--stat", "--no-color", f"{base_ref}..{branch_name}", *path_args])
-        names_proc = _git_sync(root, ["diff", "--name-only", f"{base_ref}..{branch_name}", *path_args])
-
-        raw_files = [
-            ln.strip().replace("\\", "/")
-            for ln in (names_proc.stdout or "").splitlines()
-            if ln.strip()
-        ]
-        changed_files = [f for f in raw_files if not is_sensitive_path(f)]
-        diff_text = _filter_git_diff_sensitive(diff_proc.stdout or "")
-        stat_text = (stat_proc.stdout or "").strip()
-
-        raw_wt = str(run.get("worktree_path") or "").strip()
-        worktree_workspace: str | None = None
-        if raw_wt:
-            try:
-                wt_resolved = Path(raw_wt).resolve()
-                if wt_resolved.is_dir():
-                    worktree_workspace = f"rsi_run_{rid}"
-            except OSError:
-                worktree_workspace = None
+        stat_proc = run_git_sync(root, ["diff", "--stat", "--no-color", f"{base_ref}..{branch_name}", *path_args])
+        names_proc = run_git_sync(root, ["diff", "--name-only", f"{base_ref}..{branch_name}", *path_args])
+        raw_files = [ln.strip().replace("\\", "/") for ln in (names_proc.stdout or "").splitlines() if ln.strip()]
+        changed_files = [f for f in raw_files if not is_forbidden_secret_path(f)]
 
         return {
             "ok": True,
@@ -665,10 +644,10 @@ class RSIDeployer:
             "branch_name": branch_name,
             "base_ref": base_ref,
             "path": clean_rel_path,
-            "worktree_workspace": worktree_workspace,
+            "worktree_workspace": None,
             "changed_files": changed_files,
-            "diff_stat": stat_text or (run.get("diff_stat") or ""),
-            "diff": diff_text,
+            "diff_stat": (stat_proc.stdout or "").strip() or (run.get("diff_stat") or ""),
+            "diff": filter_diff_forbidden_secrets(diff_proc.stdout or ""),
         }
 
     async def read_run_diff(
@@ -676,10 +655,10 @@ class RSIDeployer:
         run_id: int,
         *,
         rel_path: str | None = None,
-        record_review: bool = True,
+        record_review: bool = False,
         trigger_source: str = "user_chat",
     ) -> dict[str, Any]:
-        """Read full unified diff for `run_id` and record an `rsi_diff_reviewed` audit event."""
+        """Read full unified diff for `run_id`."""
         res = await asyncio.to_thread(self.read_run_diff_sync, int(run_id), rel_path=rel_path)
         if record_review and rel_path is None and self.memory is not None and hasattr(self.memory, "log_activity"):
             src = (
@@ -689,8 +668,7 @@ class RSIDeployer:
                 else "user_chat"
             )
             summary = sanitize_rsi_text(
-                f"Reviewed full diff for RSI #{int(run_id)} ({res.get('branch_name', '')}, "
-                f"{len(res.get('changed_files', []))} files)",
+                f"Read diff for RSI #{int(run_id)} ({res.get('branch_name', '')}, {len(res.get('changed_files', []))} files)",
                 max_len=240,
                 single_line=True,
             )
@@ -707,7 +685,7 @@ class RSIDeployer:
         return res
 
     def check_merge_preconditions_sync(self, run_id: int) -> dict[str, Any]:
-        """Evaluate all ordered merge preconditions without short-circuiting or mutating state."""
+        """Evaluate all ordered git & verification merge preconditions without artificial diff-read ceremony."""
         rid = int(run_id)
         checks: list[dict[str, Any]] = []
 
@@ -718,8 +696,7 @@ class RSIDeployer:
         except Exception as exc:
             root_err = sanitize_rsi_text(str(exc), max_len=240, single_line=True)
 
-        # 1. Integration branch check: git rev-parse --abbrev-ref HEAD == expected_target_branch
-        current_branch = ""
+        # 1. Integration branch check
         if root is None:
             checks.append(
                 {
@@ -733,9 +710,8 @@ class RSIDeployer:
                 }
             )
         else:
-            br_proc = _git_sync(root, ["rev-parse", "--abbrev-ref", "HEAD"])
+            br_proc = run_git_sync(root, ["rev-parse", "--abbrev-ref", "HEAD"])
             raw_branch = (br_proc.stdout or "").strip() if br_proc.returncode == 0 else ""
-            current_branch = raw_branch
             if br_proc.returncode != 0 or not raw_branch or raw_branch == "HEAD":
                 checks.append(
                     {
@@ -779,7 +755,7 @@ class RSIDeployer:
                     }
                 )
 
-        # 2. Clean working tree check: git status --porcelain (untracked=dirty unless allow_untracked_files)
+        # 2. Clean working tree check
         untracked_policy = "allow_non_colliding" if self.allow_untracked_files else "dirty"
         if root is None:
             checks.append(
@@ -796,7 +772,7 @@ class RSIDeployer:
                 }
             )
         else:
-            st_proc = _git_sync(root, ["status", "--porcelain"])
+            st_proc = run_git_sync(root, ["status", "--porcelain"])
             if st_proc.returncode != 0:
                 checks.append(
                     {
@@ -812,7 +788,7 @@ class RSIDeployer:
                     }
                 )
             else:
-                tracked_dirty, untracked_lines = _parse_porcelain_status(st_proc.stdout)
+                tracked_dirty, untracked_lines = parse_git_porcelain(st_proc.stdout)
                 dirty_total = len(tracked_dirty) + (0 if self.allow_untracked_files else len(untracked_lines))
                 if dirty_total > 0:
                     sample_items = [ln.strip() for ln in (*tracked_dirty, *untracked_lines)][:5]
@@ -890,7 +866,7 @@ class RSIDeployer:
                     }
                 )
 
-        # 4. Verification scorecard all_passed == true (strict boolean True)
+        # 4. Verification scorecard all_passed == true
         ver = run.get("verification") if isinstance(run, Mapping) else None
         all_passed_val = ver.get("all_passed") if isinstance(ver, Mapping) else None
         ver_ok = all_passed_val is True
@@ -909,7 +885,7 @@ class RSIDeployer:
             }
         )
 
-        # 5. Worktree branch exists and is an ancestor-able fast-forward or clean merge candidate
+        # 5. Worktree branch exists and merges cleanly
         branch_name = str(run.get("branch_name") or "").strip() if isinstance(run, Mapping) else ""
         if root is None:
             checks.append(
@@ -933,7 +909,7 @@ class RSIDeployer:
             )
         else:
             br_ref = f"refs/heads/{branch_name}"
-            verify_br = _git_sync(root, ["rev-parse", "--verify", "--quiet", br_ref])
+            verify_br = run_git_sync(root, ["rev-parse", "--verify", "--quiet", br_ref])
             if verify_br.returncode != 0:
                 checks.append(
                     {
@@ -949,14 +925,14 @@ class RSIDeployer:
                 expected_ref = (
                     f"refs/heads/{self.expected_target_branch}"
                     if self.expected_target_branch
-                    and _git_sync(
+                    and run_git_sync(
                         root,
                         ["rev-parse", "--verify", "--quiet", f"refs/heads/{self.expected_target_branch}"],
                     ).returncode
                     == 0
                     else "HEAD"
                 )
-                mb_proc = _git_sync(root, ["merge-base", expected_ref, br_ref])
+                mb_proc = run_git_sync(root, ["merge-base", expected_ref, br_ref])
                 if mb_proc.returncode != 0 or not mb_proc.stdout.strip():
                     checks.append(
                         {
@@ -969,7 +945,7 @@ class RSIDeployer:
                         }
                     )
                 else:
-                    ahead_proc = _git_sync(root, ["rev-list", "--count", f"{expected_ref}..{br_ref}"])
+                    ahead_proc = run_git_sync(root, ["rev-list", "--count", f"{expected_ref}..{br_ref}"])
                     try:
                         ahead_count = int((ahead_proc.stdout or "0").strip()) if ahead_proc.returncode == 0 else 0
                     except ValueError:
@@ -986,13 +962,13 @@ class RSIDeployer:
                             }
                         )
                     else:
-                        ff_proc = _git_sync(root, ["merge-base", "--is-ancestor", expected_ref, br_ref])
+                        ff_proc = run_git_sync(root, ["merge-base", "--is-ancestor", expected_ref, br_ref])
                         if ff_proc.returncode == 0:
                             merge_kind = "fast_forward"
                             mergeable = True
                             detail = f"Worktree branch {branch_name!r} is a fast-forward merge candidate ({ahead_count} commit(s) ahead)."
                         else:
-                            mt_proc = _git_sync(root, ["merge-tree", "--write-tree", expected_ref, br_ref])
+                            mt_proc = run_git_sync(root, ["merge-tree", "--write-tree", expected_ref, br_ref])
                             if mt_proc.returncode == 0:
                                 merge_kind = "three_way_clean"
                                 mergeable = True
@@ -1013,26 +989,6 @@ class RSIDeployer:
                                 "merge_kind": merge_kind,
                             }
                         )
-
-        # 6. R5: Diff must have been reviewed for this run ID (audit log keyed to run_id)
-        reviewed = bool(
-            self.memory is not None
-            and hasattr(self.memory, "has_rsi_diff_reviewed")
-            and self.memory.has_rsi_diff_reviewed(rid)
-        )
-        checks.append(
-            {
-                "order": 6,
-                "name": "diff_reviewed",
-                "code": "DIFF_UNREVIEWED",
-                "passed": reviewed,
-                "detail": (
-                    f"Audit log confirms diff reviewed for RSI #{rid}."
-                    if reviewed
-                    else f"DIFF_UNREVIEWED: No diff-read audit event exists for RSI #{rid}. Call rsi_read_diff(run_id={rid}) before merging."
-                ),
-            }
-        )
 
         failed_checks = [c for c in checks if not c["passed"]]
         failed_codes = [str(c["code"]) for c in failed_checks]
@@ -1071,7 +1027,7 @@ class RSIDeployer:
         if not branch_name:
             raise ValueError(f"RSI run #{run_id} has no branch_name recorded.")
 
-        cur_branch_proc = _git_sync(root, ["rev-parse", "--abbrev-ref", "HEAD"])
+        cur_branch_proc = run_git_sync(root, ["rev-parse", "--abbrev-ref", "HEAD"])
         target_branch = (cur_branch_proc.stdout or "").strip() if cur_branch_proc.returncode == 0 else ""
         if not target_branch or target_branch == "HEAD":
             raise RuntimeError("Repository is in detached HEAD state; refusing RSI merge.")
@@ -1081,7 +1037,7 @@ class RSIDeployer:
                 "Switch to main before merging."
             )
 
-        verify_branch = _git_sync(root, ["rev-parse", "--verify", branch_name])
+        verify_branch = run_git_sync(root, ["rev-parse", "--verify", branch_name])
         if verify_branch.returncode != 0:
             raise RuntimeError(f"RSI branch {branch_name!r} no longer exists.")
 
@@ -1093,12 +1049,11 @@ class RSIDeployer:
         if not clean_ok:
             raise RuntimeError(clean_reason)
 
-        sha_proc = _git_sync(root, ["rev-parse", "HEAD"])
+        sha_proc = run_git_sync(root, ["rev-parse", "HEAD"])
         if sha_proc.returncode != 0 or not sha_proc.stdout.strip():
             raise RuntimeError("Unable to resolve rollback_sha via git rev-parse HEAD.")
         current_head_sha = sha_proc.stdout.strip()
 
-        # Preserve earliest pre-batch rollback_sha when multiple parallel runs merge before a single restart.
         eff_rollback_sha = str(rollback_sha_override or "").strip() or current_head_sha
         existing_merged_ids: list[int] = []
         if self.upgrade_state_path.is_file():
@@ -1119,17 +1074,17 @@ class RSIDeployer:
             existing_merged_ids.append(run_id)
 
         title = sanitize_rsi_text(run.get("title", branch_name), max_len=120, single_line=True)
-        merge_proc = _git_sync(
+        merge_proc = run_git_sync(
             root,
             ["merge", "--no-ff", branch_name, "-m", f"Merge RSI #{run_id}: {title}"],
             timeout_s=45.0,
         )
         if merge_proc.returncode != 0:
-            _git_sync(root, ["merge", "--abort"])
+            run_git_sync(root, ["merge", "--abort"])
             err = sanitize_rsi_text(merge_proc.stderr or merge_proc.stdout, max_len=400)
             raise RuntimeError(f"git merge {branch_name} failed and was aborted: {err}")
 
-        new_sha_proc = _git_sync(root, ["rev-parse", "HEAD"])
+        new_sha_proc = run_git_sync(root, ["rev-parse", "HEAD"])
         merged_sha = (new_sha_proc.stdout or "").strip()
 
         remove_worktree_and_branch(

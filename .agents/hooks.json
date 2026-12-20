@@ -3,7 +3,7 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "if exist ..\\.venv\\Scripts\\python.exe (..\\.venv\\Scripts\\python.exe hooks\\auto_git_push_hook.py) else (python hooks\\auto_git_push_hook.py)",
+        "command": "if exist .venv\\Scripts\\python.exe (.venv\\Scripts\\python.exe .agents\\hooks\\auto_git_push_hook.py) else if exist ..\\.venv\\Scripts\\python.exe (..\\.venv\\Scripts\\python.exe hooks\\auto_git_push_hook.py) else if exist .agents\\hooks\\auto_git_push_hook.py (python .agents\\hooks\\auto_git_push_hook.py) else (python hooks\\auto_git_push_hook.py)",
         "timeout": 10
       }
     ],
@@ -13,7 +13,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "if exist ..\\.venv\\Scripts\\python.exe (..\\.venv\\Scripts\\python.exe hooks\\auto_git_push_hook.py) else (python hooks\\auto_git_push_hook.py)",
+            "command": "if exist .venv\\Scripts\\python.exe (.venv\\Scripts\\python.exe .agents\\hooks\\auto_git_push_hook.py) else if exist ..\\.venv\\Scripts\\python.exe (..\\.venv\\Scripts\\python.exe hooks\\auto_git_push_hook.py) else if exist .agents\\hooks\\auto_git_push_hook.py (python .agents\\hooks\\auto_git_push_hook.py) else (python hooks\\auto_git_push_hook.py)",
             "timeout": 10
           }
         ]
@@ -22,7 +22,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "if exist ..\\.venv\\Scripts\\python.exe (..\\.venv\\Scripts\\python.exe hooks\\auto_git_push_hook.py) else (python hooks\\auto_git_push_hook.py)",
+        "command": "if exist .venv\\Scripts\\python.exe (.venv\\Scripts\\python.exe .agents\\hooks\\auto_git_push_hook.py) else if exist ..\\.venv\\Scripts\\python.exe (..\\.venv\\Scripts\\python.exe hooks\\auto_git_push_hook.py) else if exist .agents\\hooks\\auto_git_push_hook.py (python .agents\\hooks\\auto_git_push_hook.py) else (python hooks\\auto_git_push_hook.py)",
         "timeout": 10
       }
     ]

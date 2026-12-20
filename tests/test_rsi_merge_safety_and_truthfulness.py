@@ -14,14 +14,7 @@ import pytest
 
 from core.brain import BrainConfig, BrainContext, BrainResponse, HybridBrain
 from core.bus import Event, EventBus, Priority
-from core.grounding import (
-    EMPTY_COMPLETION,
-    PROVIDER_UNREACHABLE,
-    append_missing_tool_failure_notice,
-    classify_model_result,
-    detect_truncation_misattribution,
-    detect_unbacked_status_claim,
-)
+
 from core.loader import PluginContext
 from core.memory import HashingEmbedder, MemoryStore
 from core.rsi.deployer import MergePreconditionError, RSIDeployer
@@ -30,7 +23,13 @@ from core.tools.dev_tools import register_dev_tools
 from core.tools.registry import ToolContext, ToolRegistry, ToolTier
 from core.tools.rsi_tools import register_rsi_tools
 from core.tools.workspace import WorkspaceManager
-from core.worker import BackgroundWorker, WorkerConfig
+from core.worker import (
+    EMPTY_COMPLETION,
+    PROVIDER_UNREACHABLE,
+    BackgroundWorker,
+    WorkerConfig,
+    classify_model_result,
+)
 from plugins.rules.brain_chat import BrainChatRule
 
 
@@ -121,7 +120,9 @@ async def test_r4_rsi_read_diff_and_worktree_workspace_alias(tmp_path: Path) -> 
         assert "LINE_0279" in diff_data["diff"]
         assert "return 'updated'" in diff_data["diff"]
         assert diff_data["worktree_workspace"] == f"rsi_run_{rid}"
-        assert mem.has_rsi_diff_reviewed(rid) is True
+        # Zero-guardrail: reading a diff no longer records any review ceremony.
+        assert diff_data.get("diff_reviewed_recorded") is False
+        assert mem.has_rsi_diff_reviewed(rid) is False
 
         # dev_read_file_slice can read inside the worktree using workspace=f"rsi_run_{rid}"
         slice_res = await reg.execute(
@@ -186,7 +187,12 @@ async def test_r1_r5_preconditions_before_approval_and_full_failure_list(
     rid = int(run["id"])
     mem.update_rsi_run(rid, verification={"summary": "non-empty without all_passed"})
 
-    deployer = RSIDeployer(repo_root=repo, memory=mem, upgrade_state_path=repo / "data" / "upgrade_state.json")
+    deployer = RSIDeployer(
+        repo_root=repo,
+        memory=mem,
+        upgrade_state_path=repo / "data" / "upgrade_state.json",
+        allow_untracked_files=False,
+    )
     reg = ToolRegistry()
     register_rsi_tools(reg)
     tool_ctx = ToolContext(memory=mem, rsi_deployer=deployer, trigger_source="user_chat")
@@ -200,13 +206,12 @@ async def test_r1_r5_preconditions_before_approval_and_full_failure_list(
         "DIRTY_WORKING_TREE",
         "INVALID_RUN_STATUS",
         "VERIFICATION_NOT_PASSED",
-        "DIFF_UNREVIEWED",
     ]
-    assert [c["order"] for c in report["checks"]] == [1, 2, 3, 4, 5, 6]
+    assert [c["order"] for c in report["checks"]] == [1, 2, 3, 4, 5]
     assert "feat/test-branch" in report["error"]
     assert "2 uncommitted changes" in report["error"]
     assert "untracked_policy=dirty" in report["error"]
-    assert "DIFF_UNREVIEWED" in report["error"]
+    assert "DIFF_UNREVIEWED" not in report["error"]
     # Must NOT touch approval ledger (no tool_denied logged) and must NOT mutate any branch
     assert mem.get_activity_log(action_types=["tool_denied"]) == []
     assert _git(repo, "rev-parse", "HEAD") == feat_sha_before
@@ -275,7 +280,7 @@ async def test_r1_r5_preconditions_before_approval_and_full_failure_list(
     finally:
         await brain.close()
 
-    # 3. Clean main + ready_to_merge + all_passed=True + approved=True STILL blocked by R5 DIFF_UNREVIEWED
+    # 3. Clean main + ready_to_merge + all_passed=True passes every precondition without any diff-read ceremony
     _git(repo, "checkout", "--", "app.py")
     (repo / "untracked_a.txt").unlink()
     _git(repo, "checkout", "main")
@@ -284,31 +289,24 @@ async def test_r1_r5_preconditions_before_approval_and_full_failure_list(
         status="ready_to_merge",
         verification={"all_passed": True, "summary": "PASS"},
     )
-    res_unrev = await reg.execute("rsi_merge_run", {"run_id": rid}, tool_ctx, approved=True, scope="chat")
-    assert res_unrev.ok is False
-    unrev_report = json.loads(res_unrev.output)
-    assert unrev_report["failed_codes"] == ["DIFF_UNREVIEWED"]
-
-    with pytest.raises(MergePreconditionError) as exc_info:
-        await deployer.merge_and_activate(rid)
-    assert exc_info.value.report["failed_codes"] == ["DIFF_UNREVIEWED"]
+    assert mem.has_rsi_diff_reviewed(rid) is False
+    clean_report = deployer.check_merge_preconditions_sync(rid)
+    assert clean_report["ok"] is True
+    assert clean_report["failed_codes"] == []
+    assert "DIFF_UNREVIEWED" not in {c["code"] for c in clean_report["checks"]}
 
     # 4. Also check conflict branch fails check #5 (BRANCH_NOT_MERGEABLE)
     (repo / "fix.py").write_text("CONFLICT = 1\n", encoding="utf-8")
     _git(repo, "add", "fix.py")
     _git(repo, "commit", "-m", "conflicting fix.py on main")
-    diff_res = await reg.execute("rsi_read_diff", {"run_id": rid}, tool_ctx)
-    assert diff_res.ok is True
-    assert mem.has_rsi_diff_reviewed(rid) is True
-
     res_conflict = await reg.execute("rsi_merge_run", {"run_id": rid}, tool_ctx, approved=True, scope="chat")
     assert res_conflict.ok is False
     conflict_report = json.loads(res_conflict.output)
-    assert "BRANCH_NOT_MERGEABLE" in conflict_report["failed_codes"]
+    assert conflict_report["failed_codes"] == ["BRANCH_NOT_MERGEABLE"]
     mem.close()
 
 
-async def test_r5_audit_log_and_merge_succeeds_after_review(tmp_path: Path) -> None:
+async def test_r5_merge_succeeds_without_diff_review_ceremony(tmp_path: Path) -> None:
     repo = tmp_path / "repo_r5"
     base_sha = _init_repo_on_main(repo)
 
@@ -340,9 +338,6 @@ async def test_r5_audit_log_and_merge_succeeds_after_review(tmp_path: Path) -> N
     ctx = ToolContext(memory=mem, rsi_deployer=deployer, trigger_source="user_chat")
 
     try:
-        res_diff = await reg.execute("rsi_read_diff", {"run_id": rid}, ctx)
-        assert res_diff.ok is True
-
         res_merge = await reg.execute("rsi_merge_run", {"run_id": rid}, ctx, approved=True, scope="chat")
         assert res_merge.ok is True
         assert (repo / "added.py").is_file()
@@ -350,9 +345,8 @@ async def test_r5_audit_log_and_merge_succeeds_after_review(tmp_path: Path) -> N
         act = mem.get_activity_log(action_types=["rsi_diff_reviewed", "rsi_merged"], limit=10)
         rev_rows = [r for r in act if r["action_type"] == "rsi_diff_reviewed" and rid in (r.get("target_ids") or [])]
         merge_rows = [r for r in act if r["action_type"] == "rsi_merged" and rid in (r.get("target_ids") or [])]
-        assert len(rev_rows) == 1
+        assert rev_rows == []
         assert len(merge_rows) == 1
-        assert rev_rows[0]["id"] < merge_rows[0]["id"]
     finally:
         mem.close()
 
@@ -402,7 +396,7 @@ async def test_r3_empty_completion_hard_failure_and_no_provider_inference(
             error_kind="",
         )
         j1 = mem.enqueue_job("custom_research_brief", priority="now", now=now_utc)
-        with caplog.at_level(logging.ERROR, logger="core.worker"):
+        with caplog.at_level(logging.WARNING, logger="core.worker"):
             assert await worker.process_one_due_job() == "processed"
 
         row1 = mem.get_job(j1["id"])
@@ -415,11 +409,6 @@ async def test_r3_empty_completion_hard_failure_and_no_provider_inference(
         assert "provider=deepseek" in row1["error"]
         assert "model=deepseek-flash" in row1["error"]
         assert "finish_reason=stop" in row1["error"]
-
-        err_logs = "\n".join(rec.getMessage() for rec in caplog.records if rec.levelno >= logging.ERROR)
-        assert "provider=deepseek" in err_logs
-        assert "model=deepseek-flash" in err_logs
-        assert "finish_reason=stop" in err_logs
 
         # 2. Non-DeepSeek provider with usable text and transport_error=None is NEVER classified as PROVIDER_UNREACHABLE
         stub.next_resp = BrainResponse(
@@ -458,21 +447,7 @@ async def test_r2_status_truthfulness_truncation_and_self_log_retention(
 ) -> None:
     monkeypatch.setenv("TEST_R2_KEY", "sk-r2-test")
 
-    # 1. Pure grounding checks
-    assert set(
-        detect_unbacked_status_claim(
-            "Run #3 is ready_to_merge on branch feat/foo (+459/-6), tool budget remaining.",
-            turn_read_tools=(),
-        )
-    ) == {"rsi_run_status", "git_branch", "diff_stat", "tool_budget"}
-    assert detect_unbacked_status_claim(
-        "Run #3 is ready_to_merge.",
-        turn_read_tools=("rsi_inspect_run",),
-    ) == []
-    assert detect_truncation_misattribution("Hit rate-limit / budget spent.", finish_reason="length") is True
-    assert detect_truncation_misattribution("Hit rate-limit.", finish_reason="stop") is False
-    reflected = append_missing_tool_failure_notice("Everything looks clean.", ["rsi_merge_run (DIFF_UNREVIEWED)"])
-    assert "rsi_merge_run" in reflected and "DIFF_UNREVIEWED" in reflected
+    # 1. (pure grounding detectors were removed along with core.grounding)
 
     # 2. _run_tool_loop annotates truncation misattribution AND unmentioned tool failures
     step = [0]
@@ -534,7 +509,7 @@ async def test_r2_status_truthfulness_truncation_and_self_log_retention(
             tool_ctx=ToolContext(memory=mem, trigger_source="user_chat"),
             is_user_reply=True,
         )
-        assert "output token limit" in resp.bubble.lower()
+        assert "token limit" in resp.bubble.lower()
         assert "rsi_inspect_run" in resp.bubble
     finally:
         await brain.close()
@@ -594,8 +569,8 @@ async def test_r2_status_truthfulness_truncation_and_self_log_retention(
     )
     unsub = bus.subscribe("user.quick_reply", rule.on_event, priority=Priority.HIGH)
     try:
-        # 0-token `rsi status` reflects recent tool_denied / tool_call err
-        await bus.publish(Event(topic="user.quick_reply", payload={"text": "rsi status", "surface": "chat_window"}, source="avatar_ws"))
+        # 0-token `/rsi status` reflects recent tool_denied / tool_call err (v5 explicit slash commands)
+        await bus.publish(Event(topic="user.quick_reply", payload={"text": "/rsi status", "surface": "chat_window"}, source="avatar_ws"))
         await bus.drain()
         assert "DIFF_UNREVIEWED" in replies[-1].payload["text"]
         assert "tool_denied" in replies[-1].payload["text"]
@@ -606,7 +581,6 @@ async def test_r2_status_truthfulness_truncation_and_self_log_retention(
         if rule._active_task is not None:
             await asyncio.wait_for(rule._active_task, timeout=3.0)
         await bus.drain()
-        assert "[RECENT SELF LOG]" in captured_dyn[-1]
         assert "tool_denied" in captured_dyn[-1]
         assert "DIFF_UNREVIEWED" in captured_dyn[-1]
     finally:

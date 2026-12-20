@@ -1,0 +1,447 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  BellOff,
+  Brain,
+  Cpu,
+  FolderGit2,
+  GitBranch,
+  MessageSquare,
+  Palette,
+  Plus,
+  Search,
+  Settings,
+  Shield,
+  Sparkles,
+  Workflow,
+  Zap,
+} from "lucide-react";
+import { api } from "../api";
+import { useWorkbenchStore } from "../store";
+import type { ThemeId, ThreadSearchHit, TrustMode } from "../types";
+
+interface PaletteItem {
+  id: string;
+  group: string;
+  label: string;
+  hint?: string;
+  icon: typeof MessageSquare;
+  onSelect: () => void;
+}
+
+export function CommandPalette() {
+  const open = useWorkbenchStore((s) => s.commandPaletteOpen);
+  const setOpen = useWorkbenchStore((s) => s.setCommandPaletteOpen);
+  const threads = useWorkbenchStore((s) => s.threads);
+  const models = useWorkbenchStore((s) => s.models);
+  const automations = useWorkbenchStore((s) => s.automations);
+  const runtime = useWorkbenchStore((s) => s.runtime);
+  const selectThread = useWorkbenchStore((s) => s.selectThread);
+  const createThread = useWorkbenchStore((s) => s.createThread);
+  const setNav = useWorkbenchStore((s) => s.setNav);
+  const setTheme = useWorkbenchStore((s) => s.setTheme);
+  const setTrustMode = useWorkbenchStore((s) => s.setTrustMode);
+  const setDndMode = useWorkbenchStore((s) => s.setDndMode);
+  const setModelSelection = useWorkbenchStore((s) => s.setModelSelection);
+  const setCanvasOpen = useWorkbenchStore((s) => s.setCanvasOpen);
+  const canvasOpen = useWorkbenchStore((s) => s.canvasOpen);
+  const openSettingsModal = useWorkbenchStore((s) => s.openSettingsModal);
+  const setThreadWorkspace = useWorkbenchStore((s) => s.setThreadWorkspace);
+
+  const [query, setQuery] = useState("");
+  const [activeIdx, setActiveIdx] = useState(0);
+  const [msgHits, setMsgHits] = useState<ThreadSearchHit[]>([]);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setQuery("");
+    setActiveIdx(0);
+    setMsgHits([]);
+    window.setTimeout(() => inputRef.current?.focus(), 10);
+  }, [open]);
+
+  // Debounced cross-thread message search
+  useEffect(() => {
+    if (!open) return;
+    const q = query.trim();
+    if (q.length < 2) {
+      setMsgHits([]);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void api
+        .searchThreads(q)
+        .then((res) => setMsgHits(res.results || []))
+        .catch(() => setMsgHits([]));
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [open, query]);
+
+  const items = useMemo<PaletteItem[]>(() => {
+    const close = () => setOpen(false);
+    const list: PaletteItem[] = [
+      {
+        id: "act:new-thread",
+        group: "Actions",
+        label: "New Chat Thread",
+        hint: "Ctrl+N",
+        icon: Plus,
+        onSelect: () => {
+          close();
+          void createThread("New Chat");
+        },
+      },
+      {
+        id: "act:toggle-canvas",
+        group: "Actions",
+        label: canvasOpen ? "Hide Live Canvas" : "Open Live Canvas",
+        hint: "Ctrl+\\",
+        icon: Sparkles,
+        onSelect: () => {
+          close();
+          setCanvasOpen(!canvasOpen);
+        },
+      },
+      {
+        id: "act:settings",
+        group: "Actions",
+        label: "Open Settings & Studio",
+        hint: "Ctrl+,",
+        icon: Settings,
+        onSelect: () => {
+          close();
+          openSettingsModal("general");
+        },
+      },
+      {
+        id: "act:dnd",
+        group: "Actions",
+        label: runtime.dnd_mode ? "Disable Do Not Disturb" : "Enable Do Not Disturb",
+        icon: BellOff,
+        onSelect: () => {
+          close();
+          void setDndMode(!runtime.dnd_mode);
+        },
+      },
+      {
+        id: "act:git-push",
+        group: "Actions",
+        label: "Git Commit & Push Workspace",
+        icon: GitBranch,
+        onSelect: () => {
+          close();
+          void api.gitPush({ workspace: runtime.active_workspace_path || undefined });
+        },
+      },
+      {
+        id: "nav:chat",
+        group: "Navigation",
+        label: "Go to Chat",
+        hint: "Ctrl+1",
+        icon: MessageSquare,
+        onSelect: () => {
+          close();
+          setNav("chat");
+        },
+      },
+      {
+        id: "nav:runs",
+        group: "Navigation",
+        label: "Go to Runs & Execution Console",
+        hint: "Ctrl+2",
+        icon: Cpu,
+        onSelect: () => {
+          close();
+          setNav("runs");
+        },
+      },
+      {
+        id: "nav:capabilities",
+        group: "Navigation",
+        label: "Go to Capabilities (Skills, MCP, Automations)",
+        hint: "Ctrl+3",
+        icon: Workflow,
+        onSelect: () => {
+          close();
+          setNav("capabilities");
+        },
+      },
+      {
+        id: "nav:memory",
+        group: "Navigation",
+        label: "Go to Memory & Context Vault",
+        hint: "Ctrl+4",
+        icon: Brain,
+        onSelect: () => {
+          close();
+          setNav("memory");
+        },
+      },
+    ];
+
+    // Trust Modes
+    for (const tm of [
+      { id: "plan" as TrustMode, label: "Trust Mode: Plan (Read-Only)" },
+      { id: "supervised" as TrustMode, label: "Trust Mode: Supervised" },
+      { id: "full_auto" as TrustMode, label: "Trust Mode: Full Auto" },
+    ]) {
+      list.push({
+        id: `trust:${tm.id}`,
+        group: "Mode",
+        label: tm.label,
+        hint: runtime.trust_mode === tm.id ? "Active" : "Shift+Tab",
+        icon: Shield,
+        onSelect: () => {
+          close();
+          void setTrustMode(tm.id);
+        },
+      });
+    }
+
+    // Themes
+    for (const th of [
+      { id: "obsidian" as ThemeId, label: "Theme: Obsidian (Dark)" },
+      { id: "midnight" as ThemeId, label: "Theme: Midnight (Slate Blue)" },
+      { id: "daylight" as ThemeId, label: "Theme: Daylight (Light)" },
+    ]) {
+      list.push({
+        id: `theme:${th.id}`,
+        group: "Theme",
+        label: th.label,
+        icon: Palette,
+        onSelect: () => {
+          close();
+          setTheme(th.id);
+        },
+      });
+    }
+
+    // Models
+    list.push({
+      id: "model:auto",
+      group: "Models",
+      label: "Switch Model: Auto Router",
+      icon: Zap,
+      onSelect: () => {
+        close();
+        setModelSelection("", "");
+      },
+    });
+    for (const p of models.filter((m) => m.configured)) {
+      const opts = p.model_options?.length
+        ? p.model_options
+        : p.models.map((m) => ({ id: m, label: m }));
+      for (const m of opts) {
+        list.push({
+          id: `model:${p.id}:${m.id}`,
+          group: "Models",
+          label: `Model: ${m.label}`,
+          hint: p.label,
+          icon: Zap,
+          onSelect: () => {
+            close();
+            setModelSelection(p.id, m.id);
+          },
+        });
+      }
+    }
+
+    // Recent unique workspaces
+    const seenWs = new Set<string>();
+    for (const t of threads) {
+      if (t.workspace_path && !seenWs.has(t.workspace_path)) {
+        seenWs.add(t.workspace_path);
+        list.push({
+          id: `ws:${t.workspace_path}`,
+          group: "Workspaces",
+          label: `Bind Workspace: ${t.workspace_path.split(/[\\/]/).pop() || t.workspace_path}`,
+          hint: t.workspace_path,
+          icon: FolderGit2,
+          onSelect: () => {
+            close();
+            void setThreadWorkspace(runtime.active_thread_id || "default", t.workspace_path);
+          },
+        });
+      }
+    }
+
+    // Automations
+    for (const a of automations.slice(0, 12)) {
+      list.push({
+        id: `auto:${a.id}`,
+        group: "Automations",
+        label: `Run Automation: ${a.name}`,
+        hint: a.trigger_type,
+        icon: Workflow,
+        onSelect: () => {
+          close();
+          void api.runAutomation(a.id);
+        },
+      });
+    }
+
+    // Threads
+    for (const t of threads.slice(0, 30)) {
+      list.push({
+        id: `thr:${t.id}`,
+        group: "Threads",
+        label: t.title,
+        hint: t.workspace_path ? t.workspace_path.split(/[\\/]/).pop() : undefined,
+        icon: MessageSquare,
+        onSelect: () => {
+          close();
+          void selectThread(t.id);
+        },
+      });
+    }
+
+    const q = query.trim().toLowerCase();
+    const filtered = q
+      ? list.filter(
+          (i) =>
+            i.label.toLowerCase().includes(q) ||
+            (i.hint || "").toLowerCase().includes(q) ||
+            i.group.toLowerCase().includes(q)
+        )
+      : list;
+
+    // Append message search matches
+    if (msgHits.length > 0) {
+      for (const hit of msgHits.slice(0, 8)) {
+        filtered.push({
+          id: `hit:${hit.thread_id}:${hit.message_id ?? hit.snippet.slice(0, 12)}`,
+          group: "Message Matches",
+          label: hit.snippet,
+          hint: hit.thread_title,
+          icon: Search,
+          onSelect: () => {
+            close();
+            void selectThread(hit.thread_id);
+          },
+        });
+      }
+    }
+
+    return filtered;
+  }, [
+    automations,
+    canvasOpen,
+    createThread,
+    models,
+    msgHits,
+    openSettingsModal,
+    query,
+    runtime.active_thread_id,
+    runtime.active_workspace_path,
+    runtime.dnd_mode,
+    runtime.trust_mode,
+    selectThread,
+    setCanvasOpen,
+    setDndMode,
+    setModelSelection,
+    setNav,
+    setOpen,
+    setTheme,
+    setThreadWorkspace,
+    setTrustMode,
+    threads,
+  ]);
+
+  useEffect(() => {
+    setActiveIdx(0);
+  }, [query]);
+
+  if (!open) return null;
+
+  const grouped = new Map<string, Array<{ item: PaletteItem; globalIdx: number }>>();
+  items.forEach((item, idx) => {
+    const arr = grouped.get(item.group) || [];
+    arr.push({ item, globalIdx: idx });
+    grouped.set(item.group, arr);
+  });
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-start justify-center pt-[12vh] px-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Command Palette"
+      onClick={() => setOpen(false)}
+    >
+      <div
+        className="w-full max-w-xl rounded-2xl glass-modal overflow-hidden flex flex-col max-h-[70vh]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex items-center gap-2.5">
+          <Search className="w-4 h-4 text-[var(--accent)] shrink-0" />
+          <input
+            ref={inputRef}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setOpen(false);
+              } else if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setActiveIdx((i) => (items.length ? (i + 1) % items.length : 0));
+              } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setActiveIdx((i) => (items.length ? (i - 1 + items.length) % items.length : 0));
+              } else if (e.key === "Enter") {
+                e.preventDefault();
+                items[activeIdx]?.onSelect();
+              }
+            }}
+            placeholder="Search threads, messages, switch models, themes, or run commands..."
+            className="flex-1 bg-transparent text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
+          />
+          <kbd className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-[var(--text-muted)]">
+            Esc
+          </kbd>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-2 space-y-2">
+          {items.length === 0 ? (
+            <div className="py-8 text-center text-xs text-[var(--text-muted)]">No matching commands or threads.</div>
+          ) : (
+            Array.from(grouped.entries()).map(([groupName, entries]) => (
+              <div key={groupName}>
+                <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  {groupName}
+                </div>
+                {entries.map(({ item, globalIdx }) => {
+                  const Icon = item.icon;
+                  const active = globalIdx === activeIdx;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onMouseEnter={() => setActiveIdx(globalIdx)}
+                      onClick={item.onSelect}
+                      className={`w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-3 text-left text-xs transition ${
+                        active
+                          ? "bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                          : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <Icon className={`w-3.5 h-3.5 shrink-0 ${active ? "text-[var(--accent)]" : "text-[var(--text-muted)]"}`} />
+                        <span className="truncate font-medium">{item.label}</span>
+                      </div>
+                      {item.hint && (
+                        <span className="text-[10px] font-mono text-[var(--text-muted)] shrink-0 max-w-[160px] truncate">
+                          {item.hint}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

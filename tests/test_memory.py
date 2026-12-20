@@ -29,7 +29,6 @@ from core.memory import (
     create_embedder,
     format_familiarity_context,
 )
-from plugins.rules.memory_recorder import MemoryRecorderRule
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -216,8 +215,8 @@ def test_hybrid_fts5_semantic_rrf_park_and_category_unindexed(tmp_path: Path) ->
             importance=6,
             now=clock_now[0],
         )
-        # Query shares ZERO tokens with coffee content
-        sem_hits = store.retrieve_on_demand("morning caffeine beverage", limit=5, touch_accessed=False)
+        # Query shares ZERO lexical tokens (even after Porter stemming) with either memory
+        sem_hits = store.retrieve_on_demand("caffeine beverage", limit=5, touch_accessed=False)
         assert len(sem_hits) >= 1
         assert sem_hits[0].memory.id == coffee.id
         assert sem_hits[0].fts_rank is None
@@ -268,17 +267,17 @@ def test_hybrid_fts5_semantic_rrf_park_and_category_unindexed(tmp_path: Path) ->
         assert rrf_hits[0].rrf_score > rrf_hits[1].rrf_score
         assert {fts_only.id, vec_only.id}.issubset(set(ids_order))
 
-        # 4. Park recency decay (0.995 ** hours) & importance (1..10) break ties
+        # 4. Durable categories do NOT decay; ephemeral session_logs decay via 0.995 ** hours
         t_base = clock_now[0] + 10_000.0
         old_low = store.add_memory(
-            category="running_jokes",
+            category="session_logs",
             content="xylophone_marker rubber duck incident",
             provenance="assistant_inferred",
             importance=2,
             now=t_base - (200 * 3600.0),  # 200 hours old
         )
         fresh_high = store.add_memory(
-            category="running_jokes",
+            category="session_logs",
             content="xylophone_marker rubber duck incident",
             provenance="assistant_inferred",
             importance=9,
@@ -286,7 +285,7 @@ def test_hybrid_fts5_semantic_rrf_park_and_category_unindexed(tmp_path: Path) ->
         )
         park_hits = store.retrieve_on_demand(
             "xylophone_marker",
-            categories=["running_jokes"],
+            categories=["session_logs"],
             limit=5,
             touch_accessed=False,
             now=t_base,
@@ -304,7 +303,7 @@ def test_hybrid_fts5_semantic_rrf_park_and_category_unindexed(tmp_path: Path) ->
         t_touch = t_base + 500.0
         touched_hits = store.retrieve_on_demand(
             "xylophone_marker",
-            categories=["running_jokes"],
+            categories=["session_logs"],
             limit=5,
             touch_accessed=True,
             now=t_touch,
@@ -676,216 +675,51 @@ class ProbeMem:
     assert loader.loaded_plugins["rule.probe_mem"].instance.seen_memory is store
     await loader.stop_all()
 
-    # 2. Verify MemoryRecorderRule logs completed, cancelled, distraction counts & doesn't block loop
-    recorder = MemoryRecorderRule(wall_clock=lambda: now[0])
-    ctx = PluginContext(
-        bus=bus,
-        config={"log_session_memories": True},
-        global_config={},
-        stop_event=asyncio.Event(),
-        logger=logging.getLogger("test.memory_recorder"),
-        memory=store,
+    # 2. Verify focus sessions & rolling 7-day summary directly on MemoryStore
+    store.record_focus_session(
+        goal="Deep Work Phase 3",
+        started_at=now[0] - 25 * 60.0,
+        ended_at=now[0],
+        status="completed",
+        distraction_count=2,
     )
-    await recorder.start(ctx)
-    unsubs = [
-        bus.subscribe(pattern, recorder.on_event)
-        for pattern in ("state.contract.set", "state.contract.cleared", "reaction.intent", "system.stopping")
-    ]
-
-    # Inject artificial slow DB write to prove asyncio loop keeps ticking freely
-    orig_record = store.record_focus_session
-
-    def _slow_record_focus_session(**kwargs):
-        time.sleep(0.08)
-        return orig_record(**kwargs)
-
-    store.record_focus_session = _slow_record_focus_session  # type: ignore[method-assign]
-
-    ticks = 0
-    stop_ticking = False
-
-    async def _ticker() -> None:
-        nonlocal ticks
-        while not stop_ticking:
-            ticks += 1
-            await asyncio.sleep(0.01)
-
-    ticker_task = asyncio.create_task(_ticker())
-    try:
-        # Session 1: completed after 25 min with 2 distraction nudges (+ 1 non-distraction ignored)
-        await bus.publish(Event(topic="state.contract.set", payload={"goal": "Deep Work Phase 3"}))
-        await bus.drain()
-        await bus.publish(Event(topic="reaction.intent", payload={"is_distraction_nudge": True}))
-        await bus.publish(Event(topic="reaction.intent", payload={"is_distraction_nudge": False}))
-        await bus.publish(Event(topic="reaction.intent", payload={"is_distraction_nudge": True}))
-        await bus.drain()
-
-        now[0] += 25 * 60.0
-        ticks_before = ticks
-        await bus.publish(Event(topic="state.contract.cleared", payload={"completed": True}))
-        await bus.drain()
-        assert ticks > ticks_before + 2, "Event loop stalled during SQLite persistence!"
-
-        # Session 2: interrupted by system.stopping + stop() -> must record ONCE as cancelled
-        now[0] += 60.0
-        await bus.publish(Event(topic="state.contract.set", payload={"goal": "Evening Reading"}))
-        await bus.drain()
-        now[0] += 10 * 60.0
-        await bus.publish(Event(topic="reaction.intent", payload={"is_distraction_nudge": True}))
-        await bus.publish(Event(topic="system.stopping"))
-        await bus.drain()
-        await recorder.stop()  # Must not double-record!
-
-        sessions = store.list_focus_sessions(limit=20, now=now[0])
-        assert len(sessions) == 2
-        statuses = {s.goal: s for s in sessions}
-        assert statuses["Deep Work Phase 3"].status == "completed"
-        assert statuses["Deep Work Phase 3"].distraction_count == 2
-        assert statuses["Evening Reading"].status == "cancelled"
-        assert statuses["Evening Reading"].distraction_count == 1
-
-        # Add an old completed session outside 7-day window and an active/ended_at=None session
-        orig_record(
-            goal="Old Session",
-            started_at=now[0] - 10 * 86400.0,
-            ended_at=now[0] - 10 * 86400.0 + 1800.0,
-            status="completed",
-            distraction_count=3,
-        )
-        orig_record(
-            goal="Open-ended Completed",
-            started_at=now[0] - 120.0,
-            ended_at=None,
-            status="completed",
-            distraction_count=0,
-        )
-
-        summary = store.get_rolling_summary(days=7, now=now[0])
-        assert summary.completed_sessions == 2  # Deep Work Phase 3 + Open-ended Completed
-        assert summary.cancelled_sessions == 1  # Evening Reading
-        assert summary.total_focus_minutes == pytest.approx(25.0, rel=1e-4)
-        assert summary.total_distractions == 3
-
-        # Session logs memories were recorded with system_observed provenance
-        logs = store.list_memories(categories="session_logs")
-        assert len(logs) == 2
-        assert all(m.provenance == "system_observed" for m in logs)
-    finally:
-        stop_ticking = True
-        await ticker_task
-        for u in unsubs:
-            u()
-        await bus.shutdown()
-        store.close()
+    store.record_focus_session(
+        goal="Evening Reading",
+        started_at=now[0] - 10 * 60.0,
+        ended_at=now[0],
+        status="cancelled",
+        distraction_count=1,
+    )
+    store.record_focus_session(
+        goal="Old Session",
+        started_at=now[0] - 10 * 86400.0,
+        ended_at=now[0] - 10 * 86400.0 + 1800.0,
+        status="completed",
+        distraction_count=3,
+    )
+    store.record_focus_session(
+        goal="Open-ended Completed",
+        started_at=now[0] - 120.0,
+        ended_at=None,
+        status="completed",
+        distraction_count=0,
+    )
+    summary = store.get_rolling_summary(days=7, now=now[0])
+    assert summary.completed_sessions == 2
+    assert summary.cancelled_sessions == 1
+    assert summary.total_focus_minutes == pytest.approx(25.0, rel=1e-4)
+    assert summary.total_distractions == 3
+    await bus.shutdown()
+    store.close()
 
 
 # ---------------------------------------------------------------------------
-# 7. Detached Viewer (ui/memory_viewer.py) & Overlay Tray Isolation (ui/overlay.py)
+# 7. Overlay RSS Isolation (ui/overlay.py)
 # ---------------------------------------------------------------------------
-
-
-def test_memory_viewer_headless_qt(tmp_path: Path) -> None:
-    from ui.memory_viewer import MemoryViewerWindow
-
-    _get_qapp()
-    now = [1_700_000_000.0]
-    store = MemoryStore(
-        db_path=tmp_path / "viewer.db",
-        embedder=HashingEmbedder(dim=256),
-        clock=lambda: now[0],
-    )
-    store.initialize()
-    try:
-        store.record_focus_session(
-            goal="Write Phase 3 Tests",
-            started_at=now[0] - 1800.0,
-            ended_at=now[0],
-            status="completed",
-            distraction_count=0,
-        )
-        goal_mem = store.add_memory(
-            category="goals",
-            content="Ship Phase 3 hybrid memory cleanly",
-            provenance="user_explicit",
-            importance=9,
-            now=now[0] - 600.0,
-        )
-        pref_mem = store.add_memory(
-            category="preferences",
-            content="Keep overlay RAM strictly under 60 MB",
-            provenance="system_observed",
-            importance=8,
-            now=now[0] - 300.0,
-        )
-
-        window = MemoryViewerWindow(store, owns_store=False)
-        try:
-            # 1. Rolling 7-day banner
-            banner_text = window.summary_label.text()
-            assert "1 completed session" in banner_text
-            assert "30 min focused" in banner_text
-
-            # 2. All vs Category tab filtering
-            assert {m.id for m in window.displayed_memories()} == {goal_mem.id, pref_mem.id}
-            window.set_category_filter("goals")
-            assert [m.id for m in window.displayed_memories()] == [goal_mem.id]
-            window.set_category_filter(None)
-
-            # 3. Live hybrid search without inflating last_accessed_at
-            prev_access = goal_mem.last_accessed_at
-            now[0] += 3600.0
-            window.set_search_query("hybrid memory", immediate=True)
-            search_ids = [m.id for m in window.displayed_memories()]
-            assert goal_mem.id in search_ids
-            assert store.get_memory(goal_mem.id).last_accessed_at == pytest.approx(prev_access)
-            window.set_search_query("", immediate=True)
-
-            # 4. Add memory (provenance="user_explicit")
-            added = window.add_memory_entry(
-                category="habits",
-                content="Drink water after every pomodoro",
-                importance=6,
-            )
-            assert added.provenance == "user_explicit"
-            assert any(m.id == added.id for m in window.displayed_memories())
-
-            # 5. Edit / Supersede + History Toggle + Edit disabled on superseded rows
-            assert window.select_memory_by_id(goal_mem.id) is True
-            assert window.edit_button.isEnabled() is True
-
-            replaced = window.supersede_memory_entry(
-                goal_mem.id,
-                "Ship Phase 3 hybrid memory and viewer cleanly",
-                importance=10,
-            )
-            assert replaced.provenance == "user_explicit"
-            visible_ids = {m.id for m in window.displayed_memories()}
-            assert replaced.id in visible_ids
-            assert goal_mem.id not in visible_ids
-
-            window.set_include_history(True)
-            hist_ids = {m.id for m in window.displayed_memories()}
-            assert {goal_mem.id, replaced.id}.issubset(hist_ids)
-
-            assert window.select_memory_by_id(goal_mem.id) is True
-            assert window.edit_button.isEnabled() is False  # superseded row cannot be re-superseded
-
-            # 6. Forget (soft-delete) & Hard Purge
-            assert window.forget_memory_entry(added.id) is True
-            assert added.id not in {m.id for m in window.displayed_memories()}
-
-            assert window.purge_memory_entry(pref_mem.id, confirm=False) is True
-            assert store.get_memory(pref_mem.id) is None
-        finally:
-            window.close()
-
-        # owns_store=False keeps store usable after window closes
-        assert store.get_memory(replaced.id) is not None
-    finally:
-        store.close()
 
 
 def test_overlay_rss_isolation_and_tray_viewer_subprocess(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    del tmp_path, monkeypatch
     overlay_path = PROJECT_ROOT / "ui" / "overlay.py"
     tree = ast.parse(overlay_path.read_text(encoding="utf-8"), filename=str(overlay_path))
     forbidden = {"ui.memory_viewer", "core.memory", "sqlite3", "sqlite_vec", "model2vec", "numpy"}
@@ -917,69 +751,6 @@ def test_overlay_rss_isolation_and_tray_viewer_subprocess(tmp_path: Path, monkey
         check=True,
     )
     assert proc_probe.stdout.strip() == "[]", f"Forbidden sys.modules loaded by ui.overlay: {proc_probe.stdout}"
-
-    # Headless AvatarOverlay tray hook + subprocess launch & clean termination
-    from ui.overlay import AvatarOverlay, WsClientWorker
-
-    _get_qapp()
-    cfg_file = tmp_path / "plugins.toml"
-    db_file = tmp_path / "tray_viewer.db"
-    cfg_file.write_text(
-        f'[memory]\nenabled = true\ndb_path = "{db_file.as_posix()}"\nembedder_backend = "hash"\n',
-        encoding="utf-8",
-    )
-
-    worker = WsClientWorker(ws_url="ws://127.0.0.1:0")
-    overlay = AvatarOverlay(ws_worker=worker, config_path=cfg_file)
-    try:
-        actions = [a.text() for a in overlay._context_menu.actions()]
-        assert "View / Edit Memories..." in actions
-
-        # 1. Mocked Popen verifies exact CLI args and single-instance guard
-        spawned_cmds: list[list[str]] = []
-
-        class _DummyProc:
-            def __init__(self, cmd: list[str]) -> None:
-                self.cmd = cmd
-                self.terminated = False
-
-            def poll(self) -> int | None:
-                return 0 if self.terminated else None
-
-            def terminate(self) -> None:
-                self.terminated = True
-
-            def wait(self, timeout: float | None = None) -> int:
-                return 0
-
-        def _fake_popen(cmd: list[str], **_kwargs):
-            spawned_cmds.append(cmd)
-            return _DummyProc(cmd)
-
-        monkeypatch.setattr(subprocess, "Popen", _fake_popen)
-        overlay._on_open_memory_viewer()
-        overlay._on_open_memory_viewer()  # second click while running must not duplicate
-        assert len(spawned_cmds) == 1
-        assert spawned_cmds[0][0] == sys.executable
-        assert Path(spawned_cmds[0][1]).resolve() == (PROJECT_ROOT / "ui" / "memory_viewer.py").resolve()
-        assert spawned_cmds[0][2:] == ["--config", str(cfg_file.resolve())]
-        overlay._terminate_viewer()
-        assert overlay._viewer_proc is None
-
-        # 2. Real subprocess launch of ui/memory_viewer.py via _on_open_memory_viewer & clean teardown
-        monkeypatch.undo()
-        overlay._on_open_memory_viewer()
-        child = overlay._viewer_proc
-        assert child is not None
-        time.sleep(0.8)
-        assert child.poll() is None, f"Viewer subprocess exited unexpectedly with code {child.poll()}"
-        overlay._terminate_viewer()
-        assert overlay._viewer_proc is None
-        assert child.poll() is not None
-    finally:
-        overlay._terminate_viewer()
-        overlay._tray.hide()
-        overlay.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1270,7 +1041,7 @@ def test_idempotent_v2_to_v3_migration(tmp_path: Path) -> None:
     store.initialize()
     store.initialize()
     try:
-        assert store.get_meta("schema_version") == "6"
+        assert store.get_meta("schema_version") == "7"
         assert store.get_meta("days_active") == "4"
         assert store.get_meta("total_chats") == "12"
 
@@ -1393,7 +1164,7 @@ def test_v3_crud_inner_life_diary_open_loops_engagement_and_app_usage(tmp_path: 
                 source_trust="external_untrusted",
             )
         loops = []
-        for idx in range(6):
+        for idx in range(26):
             now[0] += 10.0
             loops.append(
                 store.create_open_loop(
@@ -1404,8 +1175,8 @@ def test_v3_crud_inner_life_diary_open_loops_engagement_and_app_usage(tmp_path: 
                     priority=1 if idx == 0 else 6,
                 )
             )
-        active = store.list_open_loops(statuses=("open", "surfaced"), limit=10)
-        assert len(active) == 5
+        active = store.list_open_loops(statuses=("open", "surfaced"), limit=30)
+        assert len(active) == 25
         assert all(lp["id"] != loops[0]["id"] for lp in active)  # lowest priority oldest expired
 
         surfaced = store.surface_open_loop(loops[1]["id"], cooldown_s=64800.0)

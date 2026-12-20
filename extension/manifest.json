@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Desktop Friend Browser Bridge",
-  "version": "0.2.0",
-  "description": "Two-way local browser control & study bridge for Desktop Friend.",
+  "name": "Kiri Browser Bridge",
+  "version": "1.0.0",
+  "description": "Instant active-page Markdown reader, @tab context provider, and live DOM action bridge for Kiri.",
   "permissions": [
     "nativeMessaging",
     "tabs",
@@ -16,18 +16,5 @@
   ],
   "background": {
     "service_worker": "background.js"
-  },
-  "content_scripts": [
-    {
-      "matches": [
-        "http://*/*",
-        "https://*/*"
-      ],
-      "js": [
-        "content_video.js"
-      ],
-      "run_at": "document_idle",
-      "all_frames": false
-    }
-  ]
+  }
 }

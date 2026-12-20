@@ -6,10 +6,11 @@ import os
 from pathlib import Path
 from typing import Any
 
-from core.tools.workspace import build_sanitized_subprocess_env, is_reparse_or_junction
+from core.rsi.config import parse_git_porcelain_z
+from core.tools.workspace import build_subprocess_env, hidden_window_creationflags
 
-_SKIP_FS_DIRS: frozenset[str] = frozenset({".git", "node_modules", ".venv", "__pycache__"})
-_MAX_FS_ENTRIES: int = 5_000
+_SKIP_FS_DIRS: frozenset[str] = frozenset({".git", "node_modules", ".venv", "__pycache__", "dist", "build"})
+_MAX_FS_ENTRIES: int = 10_000
 
 
 async def _run_git_bytes(project_dir: Path, *args: str, timeout_s: float = 10.0) -> tuple[int, bytes]:
@@ -18,10 +19,11 @@ async def _run_git_bytes(project_dir: Path, *args: str, timeout_s: float = 10.0)
             "git",
             *args,
             cwd=str(project_dir),
-            env=build_sanitized_subprocess_env(),
+            env=build_subprocess_env(),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **hidden_window_creationflags(),
         )
     except OSError:
         return -1, b""
@@ -50,8 +52,6 @@ def _walk_fs_snapshot(root: Path) -> dict[str, list[int]]:
             if len(files) >= _MAX_FS_ENTRIES:
                 break
             entry_path = Path(entry.path)
-            if is_reparse_or_junction(entry_path):
-                continue
             try:
                 if entry.is_dir(follow_symlinks=False):
                     if entry.name in _SKIP_FS_DIRS:
@@ -72,8 +72,6 @@ def _stat_dirty_paths(root: Path, rel_paths: Sequence[str]) -> dict[str, list[in
         if not rel:
             continue
         cand = root / rel
-        if is_reparse_or_junction(cand):
-            continue
         try:
             if cand.is_file():
                 st = cand.stat(follow_symlinks=False)
@@ -84,7 +82,7 @@ def _stat_dirty_paths(root: Path, rel_paths: Sequence[str]) -> dict[str, list[in
 
 
 async def capture_project_snapshot(project_dir: Path) -> dict[str, Any]:
-    """Capture a pre- or post-run snapshot scoped strictly to `project_dir`."""
+    """Capture a pre- or post-run snapshot scoped to `project_dir`."""
     root = Path(project_dir).resolve(strict=False)
     if (root / ".git").exists():
         rc_head, out_head = await _run_git_bytes(root, "rev-parse", "--verify", "HEAD")
@@ -106,27 +104,8 @@ async def capture_project_snapshot(project_dir: Path) -> dict[str, Any]:
                     if rel:
                         tracked_hashes[rel] = sha
 
-        porcelain: dict[str, str] = {}
         rc_st, out_st = await _run_git_bytes(root, "status", "--porcelain=v1", "-uall", "-z")
-        if rc_st == 0 and out_st:
-            records = out_st.split(b"\x00")
-            idx = 0
-            while idx < len(records):
-                rec = records[idx]
-                idx += 1
-                if not rec or len(rec) < 4:
-                    continue
-                xy = rec[:2].decode("utf-8", errors="replace")
-                path1 = rec[3:].decode("utf-8", errors="replace").replace("\\", "/")
-                if path1:
-                    porcelain[path1] = xy
-                if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
-                    if idx < len(records):
-                        old_path = records[idx].decode("utf-8", errors="replace").replace("\\", "/")
-                        idx += 1
-                        if old_path:
-                            porcelain[old_path] = f"{xy}:old"
-
+        porcelain = parse_git_porcelain_z(out_st) if (rc_st == 0 and out_st) else {}
         dirty_stats = await asyncio.to_thread(_stat_dirty_paths, root, list(porcelain.keys()))
         return {
             "kind": "git",

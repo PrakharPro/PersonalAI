@@ -6,6 +6,7 @@ import {
   Loader2,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   XCircle,
 } from "lucide-react";
 import type { ApprovalRequestPayload } from "../types";
@@ -13,6 +14,7 @@ import type { ApprovalRequestPayload } from "../types";
 interface ApprovalCardProps {
   card: ApprovalRequestPayload;
   onRespond?: (decision: "approve" | "deny") => void;
+  onApproveAndAuto?: () => void;
 }
 
 const RISK_STYLES: Record<string, string> = {
@@ -44,7 +46,7 @@ const OUTCOME_LABELS: Record<string, { label: string; badge: string }> = {
   },
 };
 
-export function ApprovalCard({ card, onRespond }: ApprovalCardProps) {
+export function ApprovalCard({ card, onRespond, onApproveAndAuto }: ApprovalCardProps) {
   const isSettled = card.status === "settled";
   const isSubmitting = card.status === "submitting";
   const [remainingS, setRemainingS] = useState<number>(() => Math.max(0, Math.round(card.expires_in_s || 0)));
@@ -53,15 +55,32 @@ export function ApprovalCard({ card, onRespond }: ApprovalCardProps) {
     if (isSettled) return;
     const baseMs = card.received_at_ms || Date.now();
     const deadlineMs = baseMs + Math.max(0, card.expires_in_s || 0) * 1000;
-
     const update = () => {
-      const rem = Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000));
-      setRemainingS(rem);
+      setRemainingS(Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000)));
     };
     update();
     const id = window.setInterval(update, 1000);
     return () => window.clearInterval(id);
   }, [card.approval_id, card.expires_in_s, card.received_at_ms, isSettled]);
+
+  // Keyboard shortcuts: Y approve, N deny (when not typing in an input)
+  useEffect(() => {
+    if (isSettled || isSubmitting || !onRespond) return;
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        onRespond("approve");
+      } else if (e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        onRespond("deny");
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [isSettled, isSubmitting, onRespond]);
 
   if (isSettled) {
     const outcomeKey = String(card.outcome || "approved").toLowerCase();
@@ -100,7 +119,7 @@ export function ApprovalCard({ card, onRespond }: ApprovalCardProps) {
 
   return (
     <div
-      className="rounded-2xl p-4 border border-[var(--warn)]/60 bg-[var(--bg-elevated)] shadow-lg space-y-3"
+      className="rounded-2xl p-4 border border-[var(--warn)]/50 glass-modal space-y-3"
       role="region"
       aria-label={`Tool approval request: ${card.title}`}
       data-approval-id={card.approval_id}
@@ -118,13 +137,10 @@ export function ApprovalCard({ card, onRespond }: ApprovalCardProps) {
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          <span className={`px-2 py-0.5 rounded-full text-[11px] font-semibold uppercase border ${riskStyle}`}>
+          <span className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold uppercase border ${riskStyle}`}>
             {riskKey} risk
           </span>
-          <span
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-mono bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-[var(--text-secondary)]"
-            title="Time remaining before approval expires"
-          >
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-mono bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-[var(--text-secondary)]">
             <Clock className="w-3 h-3" />
             {remainingS}s
           </span>
@@ -141,10 +157,10 @@ export function ApprovalCard({ card, onRespond }: ApprovalCardProps) {
             <tbody>
               {card.details.map((row, i) => (
                 <tr key={i} className="border-b border-[var(--border-subtle)] last:border-b-0">
-                  <td className="px-3 py-1.5 font-medium text-[var(--text-muted)] whitespace-nowrap align-top w-32">
+                  <td className="px-3 py-1.5 font-medium text-[var(--text-muted)] whitespace-nowrap align-top w-28">
                     {row.label}
                   </td>
-                  <td className="px-3 py-1.5 font-mono text-[11px] text-[var(--code-text)] break-all select-text">
+                  <td className="px-3 py-1.5 font-mono text-[11px] text-[var(--accent-2)] break-all select-text whitespace-pre-wrap">
                     {row.value}
                   </td>
                 </tr>
@@ -165,27 +181,33 @@ export function ApprovalCard({ card, onRespond }: ApprovalCardProps) {
           type="button"
           disabled={isSubmitting || remainingS <= 0}
           onClick={() => onRespond?.("approve")}
-          className="px-3.5 py-1.5 rounded-lg bg-[var(--ok)] text-slate-950 text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed transition"
+          className="px-3.5 py-1.5 rounded-lg bg-[var(--ok)] text-slate-950 text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 disabled:opacity-50 transition"
         >
-          {isSubmitting ? (
-            <>
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              Submitting...
-            </>
-          ) : (
-            <>
-              <ShieldCheck className="w-3.5 h-3.5" />
-              Approve &amp; Run
-            </>
-          )}
+          {isSubmitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5" />}
+          {isSubmitting ? "Submitting..." : "Approve & Run"}
+          <kbd className="text-[10px] font-mono px-1 rounded bg-black/15">Y</kbd>
         </button>
+
+        {onApproveAndAuto && (
+          <button
+            type="button"
+            disabled={isSubmitting || remainingS <= 0}
+            onClick={onApproveAndAuto}
+            className="px-3 py-1.5 rounded-lg bg-[var(--accent-soft)] border border-[var(--accent)]/40 text-[var(--accent)] text-xs font-medium inline-flex items-center gap-1.5 hover:opacity-90 disabled:opacity-50 transition"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            Approve &amp; Full Auto
+          </button>
+        )}
+
         <button
           type="button"
           disabled={isSubmitting || remainingS <= 0}
           onClick={() => onRespond?.("deny")}
-          className="px-3.5 py-1.5 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-strong)] text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 disabled:cursor-not-allowed transition"
+          className="px-3.5 py-1.5 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-strong)] text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 inline-flex items-center gap-1.5 transition"
         >
-          {isSubmitting ? "Submitting..." : "Deny"}
+          Deny
+          <kbd className="text-[10px] font-mono px-1 rounded bg-[var(--bg-base)]">N</kbd>
         </button>
       </div>
     </div>

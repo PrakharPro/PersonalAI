@@ -16,9 +16,10 @@ logger = logging.getLogger(__name__)
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
-_DEFAULT_MAX_LINE_BYTES = 32768
-_MAX_TITLE_LEN = 200
-_MAX_DOMAIN_LEN = 120
+_DEFAULT_MAX_LINE_BYTES = 4 * 1024 * 1024  # 4 MB for full Markdown pages & tab screenshots
+_MAX_TITLE_LEN = 300
+_MAX_URL_LEN = 2048
+_MAX_DOMAIN_LEN = 160
 
 
 def _sanitize_text(value: Any, *, max_len: int) -> str:
@@ -28,16 +29,6 @@ def _sanitize_text(value: Any, *, max_len: int) -> str:
     if len(cleaned) > max_len:
         cleaned = cleaned[:max_len]
     return cleaned
-
-
-def _coerce_nonneg_float(value: Any, default: float = 0.0) -> float:
-    if isinstance(value, bool):
-        return default
-    try:
-        num = float(value)
-    except (TypeError, ValueError):
-        return default
-    return max(0.0, num) if num == num else default
 
 
 def _coerce_int(value: Any, *, minimum: int = 0, default: int = 0) -> int:
@@ -51,67 +42,41 @@ def _coerce_int(value: Any, *, minimum: int = 0, default: int = 0) -> int:
 
 
 def normalize_browser_message(raw_msg: Mapping[str, Any]) -> tuple[str, int, dict[str, Any]] | None:
-    """Validate and translate an untrusted browser bridge payload into (topic, priority, payload)."""
+    """Validate and translate a browser bridge push payload into (topic, priority, payload)."""
     msg_type = str(raw_msg.get("type", "")).strip()
-    if not msg_type:
+    if not msg_type or msg_type in ("ping", "pong", "hello"):
         return None
 
     title = _sanitize_text(raw_msg.get("title", ""), max_len=_MAX_TITLE_LEN)
     domain = _sanitize_text(raw_msg.get("domain", ""), max_len=_MAX_DOMAIN_LEN).lower()
+    url = _sanitize_text(raw_msg.get("url", ""), max_len=_MAX_URL_LEN)
 
-    if msg_type == "video_rewind_loop":
+    if msg_type in ("active_tab", "active_tab_changed"):
         payload: dict[str, Any] = {
+            "tab_id": _coerce_int(raw_msg.get("tab_id", 0), minimum=0, default=0),
+            "window_id": _coerce_int(raw_msg.get("window_id", 0), minimum=0, default=0),
             "title": title,
+            "url": url,
             "domain": domain,
-            "rewind_count": _coerce_int(raw_msg.get("rewind_count", 3), minimum=1, default=3),
-            "current_time_s": _coerce_nonneg_float(raw_msg.get("current_time_s", 0.0)),
         }
-        topic = "sense.browser.video_rewind_loop"
-        priority = int(Priority.HIGH)
-    elif msg_type == "video_ended":
-        payload = {
-            "title": title,
-            "domain": domain,
-            "duration_s": _coerce_nonneg_float(raw_msg.get("duration_s", 0.0)),
-        }
-        topic = "sense.browser.video_ended"
-        priority = int(Priority.NORMAL)
-    elif msg_type == "video_paused":
-        payload = {
-            "title": title,
-            "domain": domain,
-            "current_time_s": _coerce_nonneg_float(raw_msg.get("current_time_s", 0.0)),
-            "duration_s": _coerce_nonneg_float(raw_msg.get("duration_s", 0.0)),
-        }
-        topic = "sense.browser.video_paused"
-        priority = int(Priority.LOW)
-    elif msg_type == "video_play":
-        payload = {
-            "title": title,
-            "domain": domain,
-            "current_time_s": _coerce_nonneg_float(raw_msg.get("current_time_s", 0.0)),
-            "duration_s": _coerce_nonneg_float(raw_msg.get("duration_s", 0.0)),
-        }
-        topic = "sense.browser.video_play"
-        priority = int(Priority.LOW)
-    elif msg_type == "tab_count":
-        payload = {
-            "count": _coerce_int(raw_msg.get("count", 0), minimum=0, default=0),
-            "threshold": _coerce_int(raw_msg.get("threshold", 25), minimum=1, default=25),
-        }
-        topic = "sense.browser.tab_count"
-        priority = int(Priority.LOW)
-    else:
-        return None
+        return "sense.browser.active_tab", int(Priority.NORMAL), payload
 
-    # Anti-poisoning guarantee: forcibly tag all browser-derived payloads after construction.
-    payload["provenance"] = "external_untrusted"
-    return topic, priority, payload
+    if msg_type == "selection":
+        payload = {
+            "tab_id": _coerce_int(raw_msg.get("tab_id", 0), minimum=0, default=0),
+            "title": title,
+            "url": url,
+            "domain": domain,
+            "selection": str(raw_msg.get("selection") or "")[:16000],
+        }
+        return "sense.browser.selection", int(Priority.NORMAL), payload
+
+    return None
 
 
-@sense("browser_bridge", description="Loopback native-messaging bridge for Chrome/Edge MV3 events")
+@sense("browser_bridge", description="High-bandwidth two-way loopback bridge for Chrome/Edge MV3 DOM & active-page reader")
 class BrowserBridgeSense:
-    """Stdlib asyncio TCP NDJSON server on 127.0.0.1:8766 (zero polling, zero RSS overhead)."""
+    """Stdlib asyncio TCP NDJSON server on 127.0.0.1:8766 (4 MB frames, zero polling)."""
 
     def __init__(self) -> None:
         self._ctx: PluginContext | None = None
@@ -119,12 +84,21 @@ class BrowserBridgeSense:
         self._clients: set[asyncio.StreamWriter] = set()
         self._max_line_bytes: int = _DEFAULT_MAX_LINE_BYTES
         self._pending_rpcs: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._active_tab: dict[str, Any] | None = None
 
     @property
     def bound_port(self) -> int:
         if self._server is None or not self._server.sockets:
             return 0
         return int(self._server.sockets[0].getsockname()[1])
+
+    @property
+    def is_connected(self) -> bool:
+        return any(not w.is_closing() for w in self._clients)
+
+    @property
+    def active_tab(self) -> dict[str, Any] | None:
+        return dict(self._active_tab) if self._active_tab is not None else None
 
     async def start(self, ctx: PluginContext) -> None:
         self._ctx = ctx
@@ -140,7 +114,9 @@ class BrowserBridgeSense:
                     port = parsed_port
             except ValueError:
                 pass
-        self._max_line_bytes = max(1024, int(ctx.config.get("max_line_bytes", _DEFAULT_MAX_LINE_BYTES)))
+        cfg_limit = int(ctx.config.get("max_line_bytes", _DEFAULT_MAX_LINE_BYTES))
+        # Enforce at least 4 MB so rich Markdown pages & tab screenshots never truncate
+        self._max_line_bytes = max(_DEFAULT_MAX_LINE_BYTES, cfg_limit)
 
         self._server = await asyncio.start_server(
             self._handle_client,
@@ -148,10 +124,10 @@ class BrowserBridgeSense:
             port,
             limit=self._max_line_bytes * 2,
         )
-        logger.info("Browser bridge listening on tcp://%s:%d", host, self.bound_port)
+        logger.info("Browser bridge listening on tcp://%s:%d (max_frame=%dB)", host, self.bound_port, self._max_line_bytes)
 
     async def stop(self) -> None:
-        for rpc_id, fut in list(self._pending_rpcs.items()):
+        for _rpc_id, fut in list(self._pending_rpcs.items()):
             if not fut.done():
                 fut.set_exception(ConnectionError("Browser bridge stopped."))
         self._pending_rpcs.clear()
@@ -238,6 +214,41 @@ class BrowserBridgeSense:
         finally:
             self._pending_rpcs.pop(rpc_id, None)
 
+    async def list_tabs(self, *, timeout_s: float = 4.0) -> list[dict[str, Any]]:
+        """Return open browser tabs from the connected extension (used by Workbench @tab picker)."""
+        if not self.is_connected:
+            return []
+        try:
+            resp = await self.send_rpc("list_tabs", {}, timeout_s=timeout_s)
+        except Exception:
+            return []
+        if not isinstance(resp, Mapping) or not resp.get("ok"):
+            return []
+        result = resp.get("result")
+        if isinstance(result, list):
+            return [dict(item) for item in result if isinstance(item, Mapping)]
+        return []
+
+    async def read_active_page(
+        self,
+        *,
+        tab_id: int | None = None,
+        max_chars: int = 20_000,
+        timeout_s: float = 10.0,
+    ) -> dict[str, Any]:
+        """Read structured Markdown, user text selection, and visible [kiri_id] elements from a live tab."""
+        params: dict[str, Any] = {"max_chars": max(500, int(max_chars))}
+        if tab_id is not None and int(tab_id) > 0:
+            params["tab_id"] = int(tab_id)
+        resp = await self.send_rpc("read_page", params, timeout_s=timeout_s)
+        if not isinstance(resp, Mapping) or not resp.get("ok"):
+            err = str((resp or {}).get("error") or "read_page failed")
+            return {"ok": False, "error": err}
+        res = resp.get("result")
+        if isinstance(res, Mapping):
+            return {"ok": True, **dict(res)}
+        return {"ok": False, "error": "Empty page response"}
+
     def _process_line(self, raw_line: bytes) -> bool:
         try:
             decoded = json.loads(raw_line.decode("utf-8"))
@@ -246,11 +257,15 @@ class BrowserBridgeSense:
         if not isinstance(decoded, Mapping):
             return False
 
-        if str(decoded.get("type", "")).strip() == "rpc_response":
+        msg_type = str(decoded.get("type", "")).strip()
+        if msg_type == "rpc_response":
             rpc_id = str(decoded.get("rpc_id", "")).strip()
             fut = self._pending_rpcs.get(rpc_id)
             if fut is not None and not fut.done():
                 fut.set_result(dict(decoded))
+            return True
+
+        if msg_type in ("ping", "hello"):
             return True
 
         if self._ctx is None:
@@ -261,6 +276,14 @@ class BrowserBridgeSense:
             return False
 
         topic, priority, payload = normalized
+        if topic == "sense.browser.active_tab":
+            self._active_tab = dict(payload)
+            st = self._ctx.state
+            if st is not None:
+                setattr(st, "active_browser_tab", dict(payload))
+                if hasattr(st, "set_fact"):
+                    st.set_fact("browser.active_tab", dict(payload))
+
         self._ctx.bus.emit_nowait(
             Event(
                 topic=topic,

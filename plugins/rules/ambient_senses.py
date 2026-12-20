@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 import re
 from typing import Any
 
@@ -8,8 +7,6 @@ from core.bus import Event, Priority
 from core.gate import ReactionIntent
 from core.loader import PluginContext, rule
 from core.state import CompanionState
-
-logger = logging.getLogger(__name__)
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
@@ -24,29 +21,20 @@ def _clean_short(text: Any, *, max_len: int = 120) -> str:
 @rule(
     "ambient_senses",
     subscribes=(
-        "sense.power.low_battery",
-        "sense.browser.tab_count",
-        "sense.system.high_load",
         "sense.external.event",
-        "sense.media.track_repeated",
         "sense.avatar.poked",
         "sense.avatar.touched",
         "sense.avatar.moved",
     ),
     priority=Priority.LOW,
-    description="Routes ambient battery, tab hoarding, load, media repeat, avatar touch, and external events",
+    description="Routes direct user sprite touch/poke/drag interactions and explicit external webhook signals",
 )
 class AmbientSensesRule:
-    """Breakpoint-gated, cooldown-protected router for ambient and physical senses."""
+    """Zero-nag router for direct user avatar interactions and explicit external events."""
 
     def __init__(self) -> None:
         self._ctx: PluginContext | None = None
-        self._tab_threshold: int = 25
-        self._tab_cooldown_s: float = 1800.0
-        self._battery_cooldown_s: float = 1800.0
-        self._load_cooldown_s: float = 900.0
         self._external_cooldown_s: float = 30.0
-        self._media_repeat_cooldown_s: float = 1800.0
         self._poke_cooldown_s: float = 2.5
         self._touch_cooldown_s: float = 2.0
         self._move_cooldown_s: float = 8.0
@@ -55,12 +43,7 @@ class AmbientSensesRule:
     async def start(self, ctx: PluginContext) -> None:
         self._ctx = ctx
         cfg = ctx.config
-        self._tab_threshold = max(1, int(cfg.get("tab_threshold", 25)))
-        self._tab_cooldown_s = max(0.0, float(cfg.get("tab_cooldown_s", 1800.0)))
-        self._battery_cooldown_s = max(0.0, float(cfg.get("battery_cooldown_s", 1800.0)))
-        self._load_cooldown_s = max(0.0, float(cfg.get("load_cooldown_s", 900.0)))
         self._external_cooldown_s = max(0.0, float(cfg.get("external_cooldown_s", 30.0)))
-        self._media_repeat_cooldown_s = max(0.0, float(cfg.get("media_repeat_cooldown_s", 1800.0)))
         self._poke_cooldown_s = max(0.0, float(cfg.get("poke_cooldown_s", 2.5)))
         self._touch_cooldown_s = max(0.0, float(cfg.get("touch_cooldown_s", 2.0)))
         self._move_cooldown_s = max(0.0, float(cfg.get("move_cooldown_s", 8.0)))
@@ -97,97 +80,18 @@ class AmbientSensesRule:
         topic = event.topic
         p = event.payload
 
-        if topic == "sense.power.low_battery":
-            if state.has_fact("ambient.low_battery.cooldown"):
-                return
-            if self._battery_cooldown_s > 0.0:
-                state.set_fact("ambient.low_battery.cooldown", True, ttl_s=self._battery_cooldown_s)
-            pct = p.get("battery_percent")
-            pct_str = str(int(pct)) if isinstance(pct, (int, float)) else "low"
-            self._emit_intent(
-                ReactionIntent(
-                    rule_id="ambient_senses",
-                    category="low_battery",
-                    pose="side_eye",
-                    mood="side_eye",
-                    priority=Priority.NORMAL,
-                    context={"battery_percent": pct_str},
-                    require_breakpoint=True,
-                )
-            )
-            return
-
-        if topic == "sense.browser.tab_count":
-            count = int(p.get("count", 0) or 0)
-            if count < self._tab_threshold:
-                return
-            if state.has_fact("ambient.tab_hoarding.cooldown"):
-                return
-            if self._tab_cooldown_s > 0.0:
-                state.set_fact("ambient.tab_hoarding.cooldown", True, ttl_s=self._tab_cooldown_s)
-            self._emit_intent(
-                ReactionIntent(
-                    rule_id="ambient_senses",
-                    category="tab_hoarding",
-                    pose="side_eye",
-                    mood="side_eye",
-                    priority=Priority.LOW,
-                    context={"tab_count": count},
-                    require_breakpoint=True,
-                    actions=(
-                        {"id": "review_tabs", "label": "Review Tabs", "prompt": "List my open browser tabs and help me clean up clutter."},
-                    ),
-                )
-            )
-            return
-
-        if topic == "sense.system.high_load":
-            if state.has_fact("ambient.high_load.cooldown"):
-                return
-            if self._load_cooldown_s > 0.0:
-                state.set_fact("ambient.high_load.cooldown", True, ttl_s=self._load_cooldown_s)
-            reason = str(p.get("reason", "cpu")).strip().lower()
-            reason_tag = "ram" if reason == "ram" else "cpu"
-            cpu_val = p.get("cpu_percent", 0)
-            ram_val = p.get("ram_percent", 0)
-            self._emit_intent(
-                ReactionIntent(
-                    rule_id="ambient_senses",
-                    category="high_system_load",
-                    pose="copilot",
-                    mood="copilot",
-                    priority=Priority.LOW,
-                    tags=(reason_tag,),
-                    context={
-                        "cpu_percent": int(round(float(cpu_val))),
-                        "ram_percent": int(round(float(ram_val))),
-                    },
-                    require_breakpoint=True,
-                    actions=(
-                        {"id": "check_load", "label": "Check Load", "prompt": "Check top CPU/RAM processes and listening ports right now."},
-                    ),
-                )
-            )
-            return
-
         if topic == "sense.external.event":
-            if not self._allow_external_bubbles:
-                return
-            if state.has_fact("ambient.external_event.cooldown"):
+            if not self._allow_external_bubbles or state.has_fact("ambient.external_event.cooldown"):
                 return
             ev_name = _clean_short(p.get("event", "external"), max_len=40)
             if not ev_name:
                 return
-            msg_text = _clean_short(p.get("message", ""), max_len=120)
-            bubble_text = msg_text or f"External signal: {ev_name}."
+            msg_text = _clean_short(p.get("message", ""), max_len=140)
+            bubble_text = msg_text or f"Signal: {ev_name}."
             if self._external_cooldown_s > 0.0:
                 state.set_fact("ambient.external_event.cooldown", True, ttl_s=self._external_cooldown_s)
             ev_low = ev_name.lower()
-            pose = (
-                "hype"
-                if any(tok in ev_low for tok in ("done", "finish", "pass", "complete", "ready"))
-                else "chill"
-            )
+            pose = "hype" if any(tok in ev_low for tok in ("done", "finish", "pass", "complete", "ready")) else "chill"
             self._emit_intent(
                 ReactionIntent(
                     rule_id="ambient_senses",
@@ -197,29 +101,6 @@ class AmbientSensesRule:
                     text=bubble_text,
                     priority=Priority.LOW,
                     require_breakpoint=True,
-                    preserve_text_when_grounded=False,
-                )
-            )
-            return
-
-        if topic == "sense.media.track_repeated":
-            if state.has_fact("ambient.media_repeat.cooldown"):
-                return
-            if self._media_repeat_cooldown_s > 0.0:
-                state.set_fact("ambient.media_repeat.cooldown", True, ttl_s=self._media_repeat_cooldown_s)
-            title = _clean_short(p.get("title", ""), max_len=60) or "that track"
-            artist = _clean_short(p.get("artist", ""), max_len=40)
-            play_count = max(2, int(p.get("play_count", 3) or 3))
-            self._emit_intent(
-                ReactionIntent(
-                    rule_id="ambient_senses",
-                    category="track_repeated",
-                    pose="chill",
-                    mood="chill",
-                    priority=Priority.LOW,
-                    context={"title": title, "artist": artist, "play_count": play_count},
-                    require_breakpoint=True,
-                    allow_silent_glance=True,
                 )
             )
             return
@@ -231,14 +112,11 @@ class AmbientSensesRule:
                 state.set_fact("ambient.poke.cooldown", True, ttl_s=self._poke_cooldown_s)
             poke_count = max(1, int(p.get("poke_count", 3) or 3))
             if poke_count >= 6:
-                tier_tag = "poke_max"
-                pose = "exasperated"
+                tier_tag, pose = "poke_max", "exasperated"
             elif poke_count >= 4:
-                tier_tag = "poke_medium"
-                pose = "side_eye"
+                tier_tag, pose = "poke_medium", "side_eye"
             else:
-                tier_tag = "poke_mild"
-                pose = "side_eye"
+                tier_tag, pose = "poke_mild", "side_eye"
             self._emit_intent(
                 ReactionIntent(
                     rule_id="ambient_senses",

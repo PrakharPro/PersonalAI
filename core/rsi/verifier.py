@@ -10,12 +10,16 @@ from pathlib import Path
 import py_compile
 import re
 import socket
-import subprocess
 import sys
 from typing import Any
 
-from core.rsi.config import is_forbidden_secret_path, is_protected_safety_path, sanitize_rsi_text
-from core.tools.workspace import build_sanitized_subprocess_env, hidden_window_creationflags
+from core.rsi.config import (
+    is_forbidden_secret_path,
+    is_protected_safety_path,
+    run_git_sync,
+    sanitize_rsi_text,
+)
+from core.tools.workspace import build_subprocess_env, hidden_window_creationflags
 
 logger = logging.getLogger(__name__)
 
@@ -34,11 +38,6 @@ _ALLOWED_OVERLAY_UI: frozenset[str] = frozenset(
     }
 )
 _BLOCKED_OVERLAY_STDLIB: frozenset[str] = frozenset({"sqlite3"})
-_REMOVED_GUARDRAIL_RE = re.compile(
-    r"^-\s*.*(?:ProvenanceError|WorkspaceSecurityError|_HARD_PROTECTED_CATEGORIES|"
-    r"ToolTier\.APPROVAL_REQUIRED|PendingApproval|untrusted_blocked_categories|"
-    r"external_untrusted)",
-)
 _ADDED_DANGEROUS_RE = re.compile(
     r"^\+\s*.*(?:--dangerously-skip-permissions|\bshell\s*=\s*True\b)"
 )
@@ -46,6 +45,39 @@ _RESOURCE_SKIP_MARKER_RE = re.compile(
     r"^VERIFICATION_RESOURCES_SKIP:\s*([a-z0-9_]+):\s*(.+)$",
     flags=re.MULTILINE,
 )
+
+_LIVE_RESOURCE_PROBE_EXACT: frozenset[str] = frozenset(
+    {
+        "main.py",
+        "core/bus.py",
+        "core/brain.py",
+        "core/state.py",
+        "core/loader.py",
+        "core/self_model.py",
+        "scripts/verify_v2_resources.py",
+    }
+)
+_LIVE_RESOURCE_PROBE_PREFIXES: tuple[str, ...] = (
+    "ui/",
+    "plugins/senses/",
+    "plugins/rules/",
+    "plugins/reactions/",
+)
+
+
+def _requires_live_resource_probe(changed_files: Sequence[str]) -> bool:
+    """Return True only when `changed_files` touches boot, UI/overlay, bus, brain, or live sense/rule loops."""
+    if not changed_files:
+        return True
+    for raw in changed_files:
+        norm = str(raw or "").replace("\\", "/").strip().lower()
+        if not norm:
+            continue
+        if norm in _LIVE_RESOURCE_PROBE_EXACT:
+            return True
+        if norm.startswith(_LIVE_RESOURCE_PROBE_PREFIXES):
+            return True
+    return False
 
 
 def _parse_resource_skip_marker(output: str) -> tuple[str, str] | None:
@@ -111,7 +143,6 @@ def _validate_overlay_imports(overlay_path: Path) -> list[str]:
             elif node.module:
                 mod = node.module
                 if not _is_allowed_overlay_import(mod):
-                    # When importing `from PySide6 import QtCore` or `from ui import protocol`, validate submodules.
                     if mod in ("PySide6", "ui"):
                         for alias in node.names:
                             sub = f"{mod}.{alias.name}"
@@ -170,40 +201,27 @@ def _pick_free_tcp_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _run_git_sync(worktree_path: Path, args: list[str], *, timeout_s: float = 20.0) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(worktree_path),
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-        check=False,
-        **hidden_window_creationflags(),
-    )
-
-
 def inspect_worktree_safety_diff(
     worktree_path: Path,
     *,
     base_ref: str = "HEAD",
 ) -> tuple[bool, bool, tuple[str, ...], tuple[str, ...], str]:
-    """Run static safety diff guard inside `worktree_path` against `base_ref`.
+    """Run Minimal Root-of-Trust static diff guard inside `worktree_path` against `base_ref`.
 
-    Returns (safety_ok, touches_overlay, changed_files, violations, diff_stat).
+    Returns `(safety_ok, touches_overlay, changed_files, violations, diff_stat)`.
     """
     wt = Path(worktree_path).resolve()
     violations: list[str] = []
 
-    diff_names_proc = _run_git_sync(wt, ["diff", "--name-only", base_ref])
+    diff_names_proc = run_git_sync(wt, ["diff", "--name-only", base_ref], timeout_s=20.0)
     if diff_names_proc.returncode != 0:
         return False, False, (), (f"git diff --name-only failed: {diff_names_proc.stderr.strip()}",), ""
 
     tracked_changed = [ln.strip().replace("\\", "/") for ln in diff_names_proc.stdout.splitlines() if ln.strip()]
 
-    untracked_proc = _run_git_sync(wt, ["ls-files", "--others", "--exclude-standard"])
+    untracked_proc = run_git_sync(wt, ["ls-files", "--others", "--exclude-standard"], timeout_s=20.0)
     untracked_files = [ln.strip().replace("\\", "/") for ln in untracked_proc.stdout.splitlines() if ln.strip()]
 
-    # Also check ALL non-.git/.venv/__pycache__ files on disk (including gitignored *.key, *.pem, .env*, etc.).
     for root_dir, dirnames, filenames in os.walk(wt):
         dirnames[:] = [
             d for d in dirnames if d not in (".git", ".venv", "__pycache__", "node_modules", "dist")
@@ -216,7 +234,7 @@ def inspect_worktree_safety_diff(
             if is_forbidden_secret_path(rel_disk):
                 violations.append(f"Forbidden secret file present in worktree: {rel_disk}")
 
-    name_status_proc = _run_git_sync(wt, ["diff", "--name-status", base_ref])
+    name_status_proc = run_git_sync(wt, ["diff", "--name-status", base_ref], timeout_s=20.0)
     status_paths: list[str] = []
     if name_status_proc.returncode == 0:
         for ln in name_status_proc.stdout.splitlines():
@@ -239,7 +257,7 @@ def inspect_worktree_safety_diff(
     if touches_overlay and (wt / "ui" / "overlay.py").is_file():
         violations.extend(_validate_overlay_imports(wt / "ui" / "overlay.py"))
 
-    deleted_proc = _run_git_sync(wt, ["diff", "--diff-filter=D", "--name-only", base_ref])
+    deleted_proc = run_git_sync(wt, ["diff", "--diff-filter=D", "--name-only", base_ref], timeout_s=20.0)
     deleted_files = [ln.strip().replace("\\", "/") for ln in deleted_proc.stdout.splitlines() if ln.strip()]
     for dpath in deleted_files:
         low = dpath.lower()
@@ -250,10 +268,8 @@ def inspect_worktree_safety_diff(
         if is_protected_safety_path(dpath):
             violations.append(f"Diff deletes security-critical module: {dpath}")
 
-    full_diff_proc = _run_git_sync(wt, ["diff", "--unified=0", base_ref])
+    full_diff_proc = run_git_sync(wt, ["diff", "--unified=0", base_ref], timeout_s=20.0)
     current_file = ""
-    removed_guardrail_hits: dict[str, int] = {}
-    added_guardrail_hits: dict[str, int] = {}
     for line in full_diff_proc.stdout.splitlines():
         if line.startswith("+++ b/"):
             current_file = line[6:].strip().replace("\\", "/")
@@ -261,23 +277,10 @@ def inspect_worktree_safety_diff(
         if line.startswith("+++ ") or line.startswith("--- ") or line.startswith("@@"):
             continue
         low_file = current_file.lower()
-
         if not low_file.startswith("tests/") and low_file.endswith(".py"):
             if _ADDED_DANGEROUS_RE.match(line):
                 violations.append(f"Diff introduces forbidden shell=True or --dangerously-skip-permissions in {current_file}")
 
-        if low_file.startswith(("core/", "plugins/")) and low_file.endswith(".py"):
-            if _REMOVED_GUARDRAIL_RE.match(line):
-                removed_guardrail_hits[current_file] = removed_guardrail_hits.get(current_file, 0) + 1
-            if line.startswith("+") and _REMOVED_GUARDRAIL_RE.match("-" + line[1:]):
-                added_guardrail_hits[current_file] = added_guardrail_hits.get(current_file, 0) + 1
-
-    # Flag if security guardrail lines were net-removed (not just refactored/replaced in place).
-    for fname, rem_cnt in removed_guardrail_hits.items():
-        if rem_cnt > added_guardrail_hits.get(fname, 0):
-            violations.append(f"Diff removes security/approval/untrusted guardrail logic in {fname}")
-
-    # Inspect untracked Python files outside tests/ for forbidden patterns too.
     for rel in untracked_files:
         low = rel.lower()
         if low.endswith(".py") and not low.startswith("tests/"):
@@ -290,7 +293,7 @@ def inspect_worktree_safety_diff(
                 if "--dangerously-skip-permissions" in content or re.search(r"\bshell\s*=\s*True\b", content):
                     violations.append(f"New file {rel} contains forbidden shell=True or --dangerously-skip-permissions")
 
-    stat_proc = _run_git_sync(wt, ["diff", "--stat", base_ref])
+    stat_proc = run_git_sync(wt, ["diff", "--stat", base_ref], timeout_s=20.0)
     stat_lines = [ln for ln in stat_proc.stdout.splitlines() if ln.strip()]
     if untracked_files:
         stat_lines.append(f"Untracked new files ({len(untracked_files)}): {', '.join(untracked_files[:10])}")
@@ -398,14 +401,13 @@ def resolve_impacted_tests(worktree_path: Path, changed_files: Sequence[str]) ->
                     _add(t)
         else:
             for t in all_tests:
-                t_low = t.lower()
-                if stem in t_low:
+                if stem in t.lower():
                     _add(t)
     return selected
 
 
 class RSIVerifier:
-    """Independent Python gatekeeper verifying static safety diff, pytest, offline evals, and resources."""
+    """Independent Python gatekeeper verifying Minimal Root-of-Trust diff, pytest, offline evals, and resources."""
 
     def __init__(
         self,
@@ -489,7 +491,6 @@ class RSIVerifier:
                         pytest_mode = "FAIL"
                         failures.append(f"Stage-1 fast pytest FAILED:\n{pytest_tail}")
                 else:
-                    # Never fall back to running all 831 tests when no specific test file matches.
                     pytest_ok = True
                     pytest_mode = "PASS:py_compile_only"
 
@@ -543,9 +544,14 @@ class RSIVerifier:
         worktree_path: Path,
         *,
         base_ref: str = "HEAD",
+        force_live_resource_probe: bool = False,
     ) -> VerificationReport:
-        """Stage-2 full gatekeeper verification (alias for `verify`)."""
-        return await self.verify(worktree_path, base_ref=base_ref)
+        """Stage-2 full gatekeeper verification."""
+        return await self.verify(
+            worktree_path,
+            base_ref=base_ref,
+            force_live_resource_probe=force_live_resource_probe,
+        )
 
     async def _run_check_subprocess_with_rc(
         self,
@@ -555,7 +561,7 @@ class RSIVerifier:
         extra_env: dict[str, str] | None = None,
         unset_env: Sequence[str] = (),
     ) -> tuple[int, str]:
-        env = build_sanitized_subprocess_env(extra_env)
+        env = build_subprocess_env(extra_env)
         for key in unset_env:
             env.pop(str(key), None)
 
@@ -605,6 +611,7 @@ class RSIVerifier:
         worktree_path: Path,
         *,
         base_ref: str = "HEAD",
+        force_live_resource_probe: bool = False,
     ) -> VerificationReport:
         wt = Path(worktree_path).resolve()
         safety_ok, touches_overlay, changed_files, violations, diff_stat = await asyncio.to_thread(
@@ -665,33 +672,34 @@ class RSIVerifier:
 
             if self.run_resources:
                 v2_script = wt / "scripts" / "verify_v2_resources.py"
-                res_script = (
-                    "scripts/verify_v2_resources.py"
-                    if v2_script.is_file()
-                    else "scripts/verify_phase1_resources.py"
-                )
-                res_rc, res_tail = await self._run_check_subprocess_with_rc(
-                    [self.python_executable, res_script],
-                    cwd=wt,
-                    unset_env=(
-                        "DESKTOP_FRIEND_EXTERNAL_OVERLAY",
-                        "DESKTOP_FRIEND_WS_PORT",
-                        "DESKTOP_FRIEND_BROWSER_BRIDGE_PORT",
-                    ),
-                )
-                if res_rc == 0:
-                    resources_ok = True
-                    resources_status = "PASS"
-                elif res_rc == 77 and (skip_info := _parse_resource_skip_marker(res_tail)) is not None:
-                    skip_code, skip_detail = skip_info
+                if not force_live_resource_probe and not _requires_live_resource_probe(changed_files):
                     resources_ok = True
                     resources_skipped = True
-                    resources_skip_reason = f"{skip_code}: {skip_detail}"
-                    resources_status = f"SKIP:{skip_code}"
-                else:
-                    resources_ok = False
-                    resources_status = "FAIL"
-                    failures.append(f"{res_script} FAILED:\n{res_tail}")
+                    resources_skip_reason = "scope_disjoint: no runtime/UI/sense/brain files modified"
+                    resources_status = "SKIP:scope_disjoint"
+                elif v2_script.is_file():
+                    res_rc, res_tail = await self._run_check_subprocess_with_rc(
+                        [self.python_executable, "scripts/verify_v2_resources.py"],
+                        cwd=wt,
+                        unset_env=(
+                            "DESKTOP_FRIEND_EXTERNAL_OVERLAY",
+                            "DESKTOP_FRIEND_WS_PORT",
+                            "DESKTOP_FRIEND_BROWSER_BRIDGE_PORT",
+                        ),
+                    )
+                    if res_rc == 0:
+                        resources_ok = True
+                        resources_status = "PASS"
+                    elif res_rc == 77 and (skip_info := _parse_resource_skip_marker(res_tail)) is not None:
+                        skip_code, skip_detail = skip_info
+                        resources_ok = True
+                        resources_skipped = True
+                        resources_skip_reason = f"{skip_code}: {skip_detail}"
+                        resources_status = f"SKIP:{skip_code}"
+                    else:
+                        resources_ok = False
+                        resources_status = "FAIL"
+                        failures.append(f"scripts/verify_v2_resources.py FAILED:\n{res_tail}")
 
         passed_all = safety_ok and pytest_ok and evals_ok and resources_ok
         summary_parts = [

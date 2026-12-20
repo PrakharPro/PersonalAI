@@ -21,12 +21,18 @@ def _escape_vbs(value: str) -> str:
     return value.replace('"', '""')
 
 
-def build_vbs_launcher(project_root: Path, pythonw_exe: Path) -> str:
-    """Build a silent VBScript launcher (window style 0) invoking pythonw.exe main.py."""
+def build_vbs_launcher(
+    project_root: Path,
+    pythonw_exe: Path,
+    *,
+    entry_script: str = "launcher.py",
+) -> str:
+    """Build a silent VBScript launcher (window style 0) invoking pythonw.exe launcher.py."""
     root_escaped = _escape_vbs(str(project_root))
     pyw_escaped = _escape_vbs(str(pythonw_exe))
-    # Inside VBScript string: ""{pyw}"" ""main.py"" -> "{pyw}" "main.py"
-    cmd_escaped = f'""{pyw_escaped}"" ""main.py""'
+    script_escaped = _escape_vbs(str(entry_script or "launcher.py"))
+    # Inside VBScript string: ""{pyw}"" ""launcher.py"" -> "{pyw}" "launcher.py"
+    cmd_escaped = f'""{pyw_escaped}"" ""{script_escaped}""'
     return (
         'Set WshShell = CreateObject("WScript.Shell")\n'
         f'WshShell.CurrentDirectory = "{root_escaped}"\n'

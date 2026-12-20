@@ -1,9 +1,23 @@
-import { useEffect, useState } from "react";
-import { ChevronDown, ChevronRight, GitMerge, Layers, RefreshCw } from "lucide-react";
-import { GitPushButton } from "../components/GitPushButton";
-import { InlineRunCard } from "../components/InlineRunCard";
+import { useEffect, useMemo, useState } from "react";
 import {
-  countActiveRuns,
+  Bot,
+  CheckCircle2,
+  Cpu,
+  FileDiff,
+  FolderCode,
+  GitMerge,
+  Loader2,
+  RefreshCw,
+  Search,
+  Sparkles,
+  StopCircle,
+  Terminal,
+  XCircle,
+} from "lucide-react";
+import { api } from "../api";
+import { DiffLinesView } from "../components/CodeBlock";
+import { MarkdownRenderer } from "../components/MarkdownRenderer";
+import {
   isProjectRunActive,
   isRsiRunActive,
   isShellJobActive,
@@ -13,111 +27,307 @@ import {
 } from "../store";
 import type { RunFilterKind } from "../types";
 
+interface UnifiedRun {
+  key: string;
+  kind: "subagent" | "project" | "shell" | "worker" | "rsi";
+  rawId: string | number;
+  title: string;
+  subtitle: string;
+  status: string;
+  active: boolean;
+  isError: boolean;
+  threadId: string;
+  sortMs: number;
+  output?: string;
+  error?: string;
+  diffStat?: string;
+  changedFiles?: string[];
+  builderBackend?: string;
+  phase?: string;
+  branchName?: string;
+}
+
+function stripAnsi(s: string): string {
+  return (s || "").replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "");
+}
+
+function toMs(raw?: string | number | null): number {
+  if (!raw) return 0;
+  if (typeof raw === "number") return raw < 1e12 ? raw * 1000 : raw;
+  const p = Date.parse(raw);
+  return Number.isNaN(p) ? 0 : p;
+}
+
 export function RunsView() {
-  const {
-    subagents,
-    projectRuns,
-    shellJobs,
-    workerJobs,
-    rsiRuns,
-    rsiCampaigns,
-    rsiBacklog,
-    mergeQueue,
-    refreshRuns,
-    cancelRun,
-  } = useWorkbenchStore();
+  const subagents = useWorkbenchStore((s) => s.subagents);
+  const projectRuns = useWorkbenchStore((s) => s.projectRuns);
+  const shellJobs = useWorkbenchStore((s) => s.shellJobs);
+  const workerJobs = useWorkbenchStore((s) => s.workerJobs);
+  const rsiRuns = useWorkbenchStore((s) => s.rsiRuns);
+  const mergeQueue = useWorkbenchStore((s) => s.mergeQueue);
+  const runDiffsByKey = useWorkbenchStore((s) => s.runDiffsByKey);
+  const refreshRuns = useWorkbenchStore((s) => s.refreshRuns);
+  const cancelRun = useWorkbenchStore((s) => s.cancelRun);
 
   const [filter, setFilter] = useState<RunFilterKind>("all");
+  const [search, setSearch] = useState("");
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [detailTab, setDetailTab] = useState<"output" | "diff">("output");
   const [refreshing, setRefreshing] = useState(false);
-  const [backlogOpen, setBacklogOpen] = useState(false);
+  const [detailLogs, setDetailLogs] = useState<string>("");
+  const [detailDiff, setDetailDiff] = useState<string>("");
+  const [actionBusy, setActionBusy] = useState<string | null>(null);
+  const [actionMsg, setActionMsg] = useState<string | null>(null);
 
   useEffect(() => {
     void refreshRuns();
   }, [refreshRuns]);
 
-  const handleRefresh = async () => {
-    setRefreshing(true);
+  const allRuns = useMemo<UnifiedRun[]>(() => {
+    const out: UnifiedRun[] = [];
+    for (const s of subagents) {
+      const st = String(s.status || "running").toLowerCase();
+      out.push({
+        key: s.id,
+        kind: "subagent",
+        rawId: s.id,
+        title: s.role || "Subagent",
+        subtitle: s.task || s.id,
+        status: s.status || "running",
+        active: isSubagentActive(s),
+        isError: st === "failed" || st === "error",
+        threadId: s.thread_id || "default",
+        sortMs: toMs(s.created_at),
+        output: s.output,
+        error: s.error,
+        diffStat: s.diff_stat,
+        changedFiles: s.changed_files,
+        branchName: s.branch_name,
+      });
+    }
+    for (const p of projectRuns) {
+      const pid = p.run_id ?? p.id;
+      const st = String(p.status || "running").toLowerCase();
+      out.push({
+        key: `proj:${pid}`,
+        kind: "project",
+        rawId: pid,
+        title: p.slug ? `${p.slug} (#${pid})` : `Project #${pid}`,
+        subtitle: p.summary || p.task || "",
+        status: p.status || "running",
+        active: isProjectRunActive(p),
+        isError: st === "failed" || st === "timed_out" || st === "cancelled",
+        threadId: p.thread_id || "default",
+        sortMs: toMs(p.updated_at ?? p.created_at),
+        error: p.error,
+        changedFiles: p.changed_files,
+        phase: p.phase,
+      });
+    }
+    for (const sh of shellJobs) {
+      const st = String(sh.status || "running").toLowerCase();
+      out.push({
+        key: `shell:${sh.task_id}`,
+        kind: "shell",
+        rawId: sh.task_id,
+        title: sh.command || `Shell #${sh.task_id}`,
+        subtitle: sh.pid ? `PID ${sh.pid}${sh.returncode != null ? ` • exit ${sh.returncode}` : ""}` : sh.task_id,
+        status: sh.status || "running",
+        active: isShellJobActive(sh),
+        isError: st === "failed" || st === "killed",
+        threadId: sh.thread_id || "default",
+        sortMs: toMs(sh.started_at),
+        output: [sh.stdout_tail, sh.stderr_tail].filter(Boolean).join("\n"),
+        error: sh.stderr_tail,
+      });
+    }
+    for (const w of workerJobs) {
+      const wid = w.job_id ?? w.id;
+      const st = String(w.status || "queued").toLowerCase();
+      out.push({
+        key: `job:${wid}`,
+        kind: "worker",
+        rawId: wid,
+        title: w.title || `${w.job_type || "worker"} #${wid}`,
+        subtitle: w.result_summary || w.summary || w.job_type || "",
+        status: w.status || "queued",
+        active: isWorkerJobActive(w),
+        isError: st === "failed",
+        threadId: w.thread_id || "default",
+        sortMs: toMs(w.updated_at ?? w.created_at),
+        output: w.result_summary || w.summary,
+        error: w.error,
+      });
+    }
+    for (const r of rsiRuns) {
+      const rid = r.run_id ?? r.id;
+      const st = String(r.status || "diagnosing").toLowerCase();
+      out.push({
+        key: `rsi:${rid}`,
+        kind: "rsi",
+        rawId: rid,
+        title: r.slug ? `${r.slug} (#${rid})` : `RSI #${rid}`,
+        subtitle: r.summary || r.phase || "",
+        status: r.status || "diagnosing",
+        active: isRsiRunActive(r),
+        isError: st === "failed" || st === "rejected" || st === "rolled_back",
+        threadId: r.thread_id || "default",
+        sortMs: toMs(r.updated_at ?? r.created_at),
+        error: r.error,
+        diffStat: r.diff_stat,
+        builderBackend: r.builder_backend,
+        phase: r.phase,
+      });
+    }
+    return out.sort((a, b) => Number(b.active) - Number(a.active) || b.sortMs - a.sortMs);
+  }, [subagents, projectRuns, shellJobs, workerJobs, rsiRuns]);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return allRuns.filter((r) => {
+      if (filter === "active" && !r.active) return false;
+      if (filter === "subagents" && r.kind !== "subagent") return false;
+      if (filter === "project_runs" && r.kind !== "project") return false;
+      if (filter === "shell_jobs" && r.kind !== "shell") return false;
+      if (filter === "worker_jobs" && r.kind !== "worker") return false;
+      if (filter === "rsi_runs" && r.kind !== "rsi") return false;
+      if (q && !`${r.title} ${r.subtitle} ${r.status}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [allRuns, filter, search]);
+
+  const selected = filtered.find((r) => r.key === selectedKey) || filtered[0] || null;
+
+  // Fetch rich detail logs/diff when selection changes
+  useEffect(() => {
+    setDetailLogs("");
+    setDetailDiff("");
+    setActionMsg(null);
+    if (!selected) return;
+    let cancelled = false;
+
+    if (selected.kind === "shell") {
+      void api
+        .getShellLogs(String(selected.rawId))
+        .then((res) => {
+          if (!cancelled) {
+            setDetailLogs(stripAnsi([res.stdout, res.stderr].filter(Boolean).join("\n")));
+          }
+        })
+        .catch(() => {});
+    } else if (selected.kind === "project") {
+      void api
+        .getProjectRunLogs(selected.rawId)
+        .then((res) => {
+          if (!cancelled) {
+            const parts = [
+              res.response || "",
+              res.steps?.length ? `\n--- Steps (${res.steps.length}) ---\n${res.steps.join("\n")}` : "",
+              res.error ? `\n--- Error ---\n${res.error}` : "",
+            ].filter(Boolean);
+            setDetailLogs(stripAnsi(parts.join("\n")));
+          }
+        })
+        .catch(() => {});
+      void api
+        .getProjectRunDiff(selected.rawId)
+        .then((res) => {
+          if (!cancelled && res.diff) setDetailDiff(res.diff);
+        })
+        .catch(() => {});
+    } else if (selected.kind === "rsi") {
+      void api
+        .getRsiRunDiff(selected.rawId)
+        .then((res) => {
+          if (!cancelled) {
+            setDetailDiff(res.diff || res.diff_stat || "");
+            if (res.transcript?.length) {
+              setDetailLogs(
+                res.transcript
+                  .map((t) => `[${String(t.role || t.stage || "step")}]\n${String(t.content || t.text || "")}`)
+                  .join("\n\n")
+              );
+            }
+          }
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selected?.key, selected?.status]);
+
+  const liveOrFetchedDiff = (selected ? runDiffsByKey[selected.key] : "") || detailDiff;
+
+  const filterChips: Array<{ id: RunFilterKind; label: string; count: number }> = [
+    { id: "all", label: "All", count: allRuns.length },
+    { id: "active", label: "Active", count: allRuns.filter((r) => r.active).length },
+    { id: "subagents", label: "Subagents", count: subagents.length },
+    { id: "project_runs", label: "Projects", count: projectRuns.length },
+    { id: "shell_jobs", label: "Shell", count: shellJobs.length },
+    { id: "worker_jobs", label: "Worker", count: workerJobs.length },
+    { id: "rsi_runs", label: "RSI", count: rsiRuns.length },
+  ];
+
+  const handleRsiDecision = async (runId: string | number, decision: "merge" | "reject") => {
+    setActionBusy(decision);
+    setActionMsg(null);
     try {
+      const res = decision === "merge" ? await api.mergeRsiRun(runId) : await api.rejectRsiRun(runId);
+      setActionMsg(res.ok ? `Run #${runId} ${decision === "merge" ? "merged" : "rejected"}.` : res.error || "Action failed");
       await refreshRuns();
+    } catch (err) {
+      setActionMsg(err instanceof Error ? err.message : "Action failed");
     } finally {
-      setRefreshing(false);
+      setActionBusy(null);
     }
   };
 
-  const totalActive = countActiveRuns({
-    subagents,
-    projectRuns,
-    shellJobs,
-    workerJobs,
-    rsiRuns,
-  });
-
-  const tabs: Array<{ id: RunFilterKind; label: string; count: number; activeCount: number }> = [
-    {
-      id: "all",
-      label: "All",
-      count:
-        subagents.length +
-        projectRuns.length +
-        shellJobs.length +
-        workerJobs.length +
-        rsiRuns.length,
-      activeCount: totalActive,
-    },
-    {
-      id: "subagents",
-      label: "Subagents",
-      count: subagents.length,
-      activeCount: subagents.filter(isSubagentActive).length,
-    },
-    {
-      id: "project_runs",
-      label: "Projects",
-      count: projectRuns.length,
-      activeCount: projectRuns.filter(isProjectRunActive).length,
-    },
-    {
-      id: "shell_jobs",
-      label: "Shell Jobs",
-      count: shellJobs.length,
-      activeCount: shellJobs.filter(isShellJobActive).length,
-    },
-    {
-      id: "worker_jobs",
-      label: "Worker Jobs",
-      count: workerJobs.length,
-      activeCount: workerJobs.filter(isWorkerJobActive).length,
-    },
-    {
-      id: "rsi_runs",
-      label: "RSI Runs",
-      count: rsiRuns.length,
-      activeCount: rsiRuns.filter(isRsiRunActive).length,
-    },
-  ];
-
-  const showSubagents = filter === "all" || filter === "subagents";
-  const showProjects = filter === "all" || filter === "project_runs";
-  const showShell = filter === "all" || filter === "shell_jobs";
-  const showWorker = filter === "all" || filter === "worker_jobs";
-  const showRsi = filter === "all" || filter === "rsi_runs";
+  const renderKindIcon = (kind: UnifiedRun["kind"]) => {
+    if (kind === "subagent") return <Bot className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />;
+    if (kind === "project") return <FolderCode className="w-3.5 h-3.5 text-[var(--accent-2)] shrink-0" />;
+    if (kind === "shell") return <Terminal className="w-3.5 h-3.5 text-[var(--ok)] shrink-0" />;
+    if (kind === "worker") return <Cpu className="w-3.5 h-3.5 text-[var(--warn)] shrink-0" />;
+    return <Sparkles className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />;
+  };
 
   return (
-    <div className="flex-1 overflow-y-auto p-4 md:p-6 space-y-6 select-text">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-lg font-semibold">Live Runs, Background Tasks &amp; Shell Jobs</h2>
-          <p className="text-xs text-[var(--text-secondary)]">
-            Real-time telemetry across parallel subagents, project runs, background shell processes, worker jobs, and RSI upgrades.
-          </p>
+    <div className="flex-1 flex flex-col min-h-0 bg-[var(--bg-base)]">
+      {/* Header Toolbar */}
+      <div className="px-5 py-3 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] flex flex-wrap items-center justify-between gap-3 shrink-0">
+        <div className="flex items-center gap-3">
+          <h2 className="text-sm font-semibold text-[var(--text-primary)]">Execution Console</h2>
+          {(mergeQueue.merging_run_id !== null || mergeQueue.queued_run_ids.length > 0 || mergeQueue.pending_restart) && (
+            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-mono bg-[var(--accent-soft)] text-[var(--accent)]">
+              <GitMerge className="w-3 h-3" />
+              {mergeQueue.merging_run_id !== null ? `Merging #${mergeQueue.merging_run_id}` : `${mergeQueue.queued_run_ids.length} queued`}
+              {mergeQueue.pending_restart && " • Restart pending"}
+            </span>
+          )}
         </div>
-        <div className="flex items-center gap-2">
-          <GitPushButton />
+
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="flex items-center gap-1.5 px-2.5 h-7 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)]">
+            <Search className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Filter runs..."
+              className="bg-transparent text-xs outline-none w-36"
+            />
+          </div>
           <button
             type="button"
-            onClick={() => void handleRefresh()}
-            aria-label="Refresh background runs"
-            className="px-3 py-1.5 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-xs flex items-center gap-1.5 hover:bg-[var(--bg-hover)]"
+            onClick={async () => {
+              setRefreshing(true);
+              try {
+                await refreshRuns();
+              } finally {
+                setRefreshing(false);
+              }
+            }}
+            className="h-7 px-2.5 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-xs inline-flex items-center gap-1.5 hover:bg-[var(--bg-hover)]"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`} />
             Refresh
@@ -125,246 +335,198 @@ export function RunsView() {
         </div>
       </div>
 
-      {/* Filter Bar */}
-      <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Filter run types">
-        {tabs.map((tab) => {
-          const active = filter === tab.id;
+      {/* Filter Pills */}
+      <div className="px-5 py-2 border-b border-[var(--border-subtle)] flex flex-wrap gap-1.5 shrink-0">
+        {filterChips.map((chip) => {
+          const active = filter === chip.id;
           return (
             <button
-              key={tab.id}
+              key={chip.id}
               type="button"
-              role="tab"
-              aria-selected={active}
-              onClick={() => setFilter(tab.id)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition inline-flex items-center gap-1.5 ${
+              onClick={() => setFilter(chip.id)}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition inline-flex items-center gap-1.5 ${
                 active
-                  ? "bg-[var(--accent-soft)] border-[var(--accent)]/50 text-[var(--accent)]"
+                  ? "bg-[var(--accent-soft)] border-[var(--accent)]/40 text-[var(--accent)]"
                   : "bg-[var(--bg-panel)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               }`}
             >
-              <span>{tab.label}</span>
-              <span className="text-[10px] font-mono px-1.5 py-0.2 rounded-full bg-[var(--bg-base)]/60">
-                {tab.count}
-              </span>
-              {tab.activeCount > 0 && (
-                <span className="w-2 h-2 rounded-full bg-[var(--ok)] animate-pulse" title={`${tab.activeCount} active`} />
-              )}
+              {chip.label}
+              <span className="font-mono text-[10px] opacity-75">{chip.count}</span>
             </button>
           );
         })}
       </div>
 
-      {showSubagents && (
-        <section className="space-y-2.5">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-            Subagents ({subagents.length})
-          </h3>
-          {subagents.length === 0 ? (
-            <div className="p-4 rounded-xl glass-card text-xs text-[var(--text-muted)]">No subagents spawned yet.</div>
-          ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-              {subagents.map((s) => (
-                <InlineRunCard key={s.id} item={{ kind: "subagent", data: s }} onCancel={cancelRun} />
-              ))}
+      {/* Master-Detail Split */}
+      <div className="flex-1 flex min-h-0">
+        {/* Left List */}
+        <div className="w-80 lg:w-96 shrink-0 border-r border-[var(--border-subtle)] overflow-y-auto p-2 space-y-1 bg-[var(--bg-rail)]">
+          {filtered.length === 0 ? (
+            <div className="p-8 text-center text-xs text-[var(--text-muted)]">
+              No runs match this filter.
             </div>
-          )}
-        </section>
-      )}
-
-      {showProjects && (
-        <section className="space-y-2.5">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-            Project Runs ({projectRuns.length})
-          </h3>
-          {projectRuns.length === 0 ? (
-            <div className="p-4 rounded-xl glass-card text-xs text-[var(--text-muted)]">No project runs recorded.</div>
           ) : (
-            <div className="space-y-2">
-              {projectRuns.map((r, i) => (
-                <InlineRunCard
-                  key={String(r.run_id ?? r.id ?? i)}
-                  item={{ kind: "project", data: r }}
-                  onCancel={cancelRun}
-                />
-              ))}
-            </div>
-          )}
-        </section>
-      )}
-
-      {showShell && (
-        <section className="space-y-2.5">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-            Background Shell Jobs ({shellJobs.length})
-          </h3>
-          {shellJobs.length === 0 ? (
-            <div className="p-4 rounded-xl glass-card text-xs text-[var(--text-muted)]">No background shell jobs.</div>
-          ) : (
-            <div className="space-y-2">
-              {shellJobs.map((j, i) => (
-                <InlineRunCard
-                  key={String(j.task_id || i)}
-                  item={{ kind: "shell", data: j }}
-                  onCancel={cancelRun}
-                />
-              ))}
-            </div>
-          )}
-        </section>
-      )}
-
-      {showWorker && (
-        <section className="space-y-2.5">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-            Background Worker Jobs ({workerJobs.length})
-          </h3>
-          {workerJobs.length === 0 ? (
-            <div className="p-4 rounded-xl glass-card text-xs text-[var(--text-muted)]">No worker jobs recorded.</div>
-          ) : (
-            <div className="space-y-2">
-              {workerJobs.map((w, i) => (
-                <InlineRunCard
-                  key={String(w.job_id ?? w.id ?? i)}
-                  item={{ kind: "worker", data: w }}
-                  onCancel={cancelRun}
-                />
-              ))}
-            </div>
-          )}
-        </section>
-      )}
-
-      {showRsi && (
-        <section className="space-y-3">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-            RSI Self-Upgrade Runs ({rsiRuns.length})
-          </h3>
-
-          {/* Live Merge Queue & Campaigns Summary */}
-          {(rsiCampaigns.length > 0 ||
-            mergeQueue.merging_run_id !== null ||
-            mergeQueue.queued_run_ids.length > 0 ||
-            mergeQueue.pending_restart) && (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-              <div className="p-3 rounded-xl glass-card border border-[var(--border-subtle)] space-y-2 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold inline-flex items-center gap-1.5 text-[var(--text-primary)]">
-                    <GitMerge className="w-3.5 h-3.5 text-[var(--accent)]" />
-                    Local Merge Queue
-                  </span>
-                  {mergeQueue.pending_restart && (
-                    <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[var(--warn)]/20 text-[var(--warn)]">
-                      Hot-Swap Pending
+            filtered.map((r) => {
+              const activeSel = selected?.key === r.key;
+              return (
+                <button
+                  key={r.key}
+                  type="button"
+                  data-run-id={r.key}
+                  data-run-status={r.status}
+                  onClick={() => setSelectedKey(r.key)}
+                  className={`w-full p-2.5 rounded-xl text-left border transition space-y-1 ${
+                    activeSel
+                      ? "bg-[var(--bg-panel)] border-[var(--border-strong)] shadow-sm"
+                      : "border-transparent hover:bg-[var(--bg-hover)]"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      {r.active ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)] shrink-0" />
+                      ) : r.isError ? (
+                        <XCircle className="w-3.5 h-3.5 text-[var(--danger)] shrink-0" />
+                      ) : (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-[var(--ok)] shrink-0" />
+                      )}
+                      {renderKindIcon(r.kind)}
+                      <span className="text-xs font-medium text-[var(--text-primary)] truncate font-mono">
+                        {r.title}
+                      </span>
+                    </div>
+                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[var(--bg-base)] text-[var(--text-muted)] capitalize shrink-0">
+                      {r.status}
                     </span>
+                  </div>
+                  {r.subtitle && (
+                    <div className="text-[11px] text-[var(--text-secondary)] truncate pl-5">
+                      {r.subtitle}
+                    </div>
+                  )}
+                </button>
+              );
+            })
+          )}
+        </div>
+
+        {/* Right Detail Inspector */}
+        <div className="flex-1 flex flex-col min-w-0 bg-[var(--bg-base)]">
+          {!selected ? (
+            <div className="flex-1 flex items-center justify-center text-xs text-[var(--text-muted)]">
+              Select a run to inspect live logs, markdown output, and diffs.
+            </div>
+          ) : (
+            <>
+              <div className="px-5 py-3 border-b border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 shrink-0 bg-[var(--bg-elevated)]">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    {renderKindIcon(selected.kind)}
+                    <h3 className="text-sm font-semibold font-mono truncate">{selected.title}</h3>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold capitalize bg-[var(--accent-soft)] text-[var(--accent)]">
+                      {selected.status}
+                    </span>
+                  </div>
+                  {selected.diffStat && (
+                    <div className="text-[11px] font-mono text-[var(--text-muted)] mt-0.5">{selected.diffStat}</div>
                   )}
                 </div>
-                <div className="flex flex-wrap gap-3 text-[11px] text-[var(--text-secondary)] font-mono">
-                  <span>
-                    Merging:{" "}
-                    {mergeQueue.merging_run_id !== null ? `#${mergeQueue.merging_run_id}` : "idle"}
-                  </span>
-                  <span>
-                    Queued:{" "}
-                    {mergeQueue.queued_run_ids.length > 0
-                      ? mergeQueue.queued_run_ids.map((id) => `#${id}`).join(", ")
-                      : "none"}
-                  </span>
-                  <span>
-                    Batch Merged: {mergeQueue.merged_run_ids.length}
-                  </span>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {(selected.kind === "project" || selected.kind === "rsi") && (
+                    <div className="flex p-0.5 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] mr-1">
+                      <button
+                        type="button"
+                        onClick={() => setDetailTab("output")}
+                        className={`px-2 py-0.5 rounded text-[11px] font-medium ${detailTab === "output" ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]" : "text-[var(--text-muted)]"}`}
+                      >
+                        Output
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDetailTab("diff")}
+                        className={`px-2 py-0.5 rounded text-[11px] font-medium inline-flex items-center gap-1 ${detailTab === "diff" ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]" : "text-[var(--text-muted)]"}`}
+                      >
+                        <FileDiff className="w-3 h-3" /> Diff
+                      </button>
+                    </div>
+                  )}
+
+                  {selected.kind === "rsi" && String(selected.status).toLowerCase() === "ready_to_merge" && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={Boolean(actionBusy)}
+                        onClick={() => void handleRsiDecision(selected.rawId, "merge")}
+                        className="px-2.5 py-1 rounded-lg bg-[var(--ok)] text-slate-950 text-xs font-semibold hover:opacity-90 disabled:opacity-50"
+                      >
+                        {actionBusy === "merge" ? "Merging..." : "Merge"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(actionBusy)}
+                        onClick={() => void handleRsiDecision(selected.rawId, "reject")}
+                        className="px-2.5 py-1 rounded-lg bg-[var(--danger)]/15 text-[var(--danger)] text-xs font-medium hover:bg-[var(--danger)]/25 disabled:opacity-50"
+                      >
+                        Reject
+                      </button>
+                    </>
+                  )}
+
+                  {selected.active && (
+                    <button
+                      type="button"
+                      onClick={() => void cancelRun(selected.key)}
+                      className="px-2.5 py-1 rounded-lg bg-[var(--danger)]/15 text-[var(--danger)] text-xs font-semibold inline-flex items-center gap-1 hover:bg-[var(--danger)]/25"
+                    >
+                      <StopCircle className="w-3.5 h-3.5" />
+                      {selected.kind === "shell" ? "Kill" : "Cancel"}
+                    </button>
+                  )}
                 </div>
               </div>
 
-              {rsiCampaigns.length > 0 && (
-                <div className="p-3 rounded-xl glass-card border border-[var(--border-subtle)] space-y-2 text-xs">
-                  <div className="font-semibold inline-flex items-center gap-1.5 text-[var(--text-primary)]">
-                    <Layers className="w-3.5 h-3.5 text-[var(--accent)]" />
-                    RSI Campaigns ({rsiCampaigns.length})
-                  </div>
-                  <div className="space-y-1.5 max-h-28 overflow-y-auto">
-                    {rsiCampaigns.slice(0, 4).map((c) => {
-                      const cid = c.campaign_id ?? c.id;
-                      return (
-                        <div
-                          key={cid}
-                          className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]"
-                        >
-                          <span className="truncate font-medium text-[var(--text-primary)]">
-                            #{cid}: {c.goal || "Autonomous campaign"}
-                          </span>
-                          <span className="shrink-0 font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-subtle)]">
-                            {c.status}
-                            {typeof c.total_runs === "number"
-                              ? ` • ${c.merged_runs ?? 0}/${c.total_runs} merged`
-                              : ""}
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </div>
+              {actionMsg && (
+                <div className="mx-5 mt-3 px-3 py-2 rounded-lg bg-[var(--accent-soft)] text-xs text-[var(--text-primary)]">
+                  {actionMsg}
                 </div>
               )}
-            </div>
-          )}
 
-          {/* Collapsible Autonomous RSI Backlog */}
-          {rsiBacklog.length > 0 && (
-            <div className="rounded-xl glass-card border border-[var(--border-subtle)] text-xs">
-              <button
-                type="button"
-                onClick={() => setBacklogOpen((prev) => !prev)}
-                className="w-full px-3 py-2 flex items-center justify-between text-left hover:bg-[var(--bg-hover)] rounded-xl"
-              >
-                <span className="font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5">
-                  {backlogOpen ? (
-                    <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)]" />
-                  ) : (
-                    <ChevronRight className="w-3.5 h-3.5 text-[var(--text-muted)]" />
-                  )}
-                  Autonomous RSI Backlog ({rsiBacklog.length})
-                </span>
-                <span className="text-[10px] font-mono text-[var(--text-muted)]">
-                  {rsiBacklog.filter((b) => b.status === "open").length} open
-                </span>
-              </button>
-              {backlogOpen && (
-                <div className="px-3 pb-3 space-y-1.5 border-t border-[var(--border-subtle)] pt-2">
-                  {rsiBacklog.slice(0, 12).map((item) => (
-                    <div
-                      key={item.id}
-                      className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]"
-                    >
-                      <span className="truncate">
-                        <span className="font-mono text-[var(--text-muted)] mr-1.5">
-                          [P{item.priority}]
-                        </span>
-                        {item.title}
-                      </span>
-                      <span className="shrink-0 font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] capitalize">
-                        {item.status}
-                      </span>
+              <div className="flex-1 overflow-y-auto p-5 select-text space-y-4">
+                {detailTab === "diff" && (selected.kind === "project" || selected.kind === "rsi") ? (
+                  liveOrFetchedDiff ? (
+                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--code-bg)] overflow-hidden">
+                      <DiffLinesView diffText={liveOrFetchedDiff} />
                     </div>
-                  ))}
-                </div>
-              )}
-            </div>
+                  ) : (
+                    <div className="text-xs text-[var(--text-muted)]">No diff patch available for this run yet.</div>
+                  )
+                ) : selected.kind === "subagent" && selected.output ? (
+                  <div className="space-y-3">
+                    {selected.branchName && (
+                      <div className="text-[11px] font-mono text-[var(--accent-2)]">
+                        Worktree Branch: {selected.branchName}
+                      </div>
+                    )}
+                    <MarkdownRenderer content={selected.output} />
+                  </div>
+                ) : (
+                  <>
+                    {selected.error && (
+                      <pre className="p-3 rounded-xl bg-[var(--danger)]/10 border border-[var(--danger)]/30 font-mono text-xs text-[var(--danger)] whitespace-pre-wrap">
+                        {stripAnsi(selected.error)}
+                      </pre>
+                    )}
+                    <pre className="p-3.5 rounded-xl bg-[var(--code-bg)] border border-[var(--border-subtle)] font-mono text-xs leading-relaxed text-[var(--code-text)] whitespace-pre-wrap min-h-[180px]">
+                      {detailLogs || stripAnsi(selected.output || selected.subtitle || "Waiting for output...")}
+                    </pre>
+                  </>
+                )}
+              </div>
+            </>
           )}
-
-          {rsiRuns.length === 0 ? (
-            <div className="p-4 rounded-xl glass-card text-xs text-[var(--text-muted)]">No RSI runs recorded.</div>
-          ) : (
-            <div className="space-y-2">
-              {rsiRuns.map((r, i) => (
-                <InlineRunCard
-                  key={String(r.run_id ?? r.id ?? i)}
-                  item={{ kind: "rsi", data: r }}
-                  onCancel={cancelRun}
-                />
-              ))}
-            </div>
-          )}
-        </section>
-      )}
+        </div>
+      </div>
     </div>
   );
 }

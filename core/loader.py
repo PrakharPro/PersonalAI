@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 import importlib.util
 import inspect
 import logging
@@ -145,7 +146,7 @@ def reaction(
 
 
 class PluginLoader:
-    """Discovers, configures, starts, and cleanly stops decorated plugins."""
+    """Discovers, configures, starts concurrently per tier, and cleanly stops decorated plugins."""
 
     def __init__(
         self,
@@ -154,6 +155,7 @@ class PluginLoader:
         plugins_root: Path | str,
         stop_event: asyncio.Event | None = None,
         *,
+        global_config: Mapping[str, Any] | None = None,
         state: Any = None,
         gate: Any = None,
         dialogue: Any = None,
@@ -189,13 +191,21 @@ class PluginLoader:
         self.start_order: list[str] = []
         self.stop_order: list[str] = []
         self.load_errors: list[str] = []
-        self.global_config: dict[str, Any] = self._load_config()
+        self._preloaded_config = global_config is not None
+        self.global_config: dict[str, Any] = (
+            dict(global_config) if global_config is not None else self._load_config()
+        )
+        self._config_mtime_ns: int | None = self._stat_config_mtime_ns()
+
+    def _stat_config_mtime_ns(self) -> int | None:
+        try:
+            return self.config_path.stat().st_mtime_ns if self.config_path.is_file() else None
+        except OSError:
+            return None
 
     def _record_load_error(self, message: str) -> None:
         cleaned = str(message).strip()
-        if not cleaned:
-            return
-        if cleaned in self.load_errors:
+        if not cleaned or cleaned in self.load_errors:
             return
         if len(self.load_errors) >= self.max_load_errors:
             return
@@ -319,16 +329,16 @@ class PluginLoader:
             except Exception:
                 logger.exception("Error stopping plugin '%s'", key)
 
-    async def _start_spec(self, spec: PluginSpec) -> None:
+    async def _start_spec(self, spec: PluginSpec) -> tuple[str, _LoadedPlugin] | None:
         cfg = self._plugin_config(spec.kind, spec.name)
         if not cfg.get("enabled", True):
             logger.info("Skipping disabled %s plugin '%s'", spec.kind, spec.name)
-            return
+            return None
 
         key = f"{spec.kind}.{spec.name}"
         if key in self.loaded_plugins:
             logger.warning("Duplicate plugin '%s' ignored", key)
-            return
+            return None
 
         ctx = PluginContext(
             bus=self.bus,
@@ -413,19 +423,40 @@ class PluginLoader:
             msg = f"Failed starting {key}: {exc}"
             self._record_load_error(msg)
             logger.exception(msg)
-            return
+            return None
 
-        self.loaded_plugins[key] = entry
-        self.start_order.append(key)
-        logger.info("Started %s plugin '%s'", spec.kind, spec.name)
+        return key, entry
 
     async def start_all(self) -> list[str]:
-        """Discover and start enabled plugins in dependency order: reactions -> rules -> senses."""
-        self.global_config = self._load_config()
+        """Discover and start enabled plugins concurrently per tier: reactions -> rules -> senses."""
+        cur_mtime = self._stat_config_mtime_ns()
+        if not self._preloaded_config and (cur_mtime != self._config_mtime_ns or not self.global_config):
+            self.global_config = self._load_config()
+            self._config_mtime_ns = cur_mtime
+
         for kind, kind_dir, _ in _KIND_DIR_MAP:
             specs = self._discover_specs(kind, kind_dir)
+            if not specs:
+                continue
+            unique_specs: list[PluginSpec] = []
+            seen_keys: set[str] = set()
             for spec in specs:
-                await self._start_spec(spec)
+                k = f"{spec.kind}.{spec.name}"
+                if k in self.loaded_plugins or k in seen_keys:
+                    logger.warning("Duplicate plugin '%s' ignored", k)
+                    continue
+                seen_keys.add(k)
+                unique_specs.append(spec)
+            if not unique_specs:
+                continue
+            results = await asyncio.gather(*(self._start_spec(sp) for sp in unique_specs))
+            for item in results:
+                if item is None:
+                    continue
+                key, entry = item
+                self.loaded_plugins[key] = entry
+                self.start_order.append(key)
+                logger.info("Started %s plugin '%s'", entry.spec.kind, entry.spec.name)
         return list(self.start_order)
 
     async def stop_all(self) -> None:

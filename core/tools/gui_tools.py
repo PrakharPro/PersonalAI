@@ -12,7 +12,12 @@ from typing import Any, Final
 
 from core.bus import Event, Priority
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
-from core.vision import capture_screen_on_demand
+from core.vision import (
+    capture_annotated_som,
+    capture_region,
+    capture_screen_on_demand,
+    extract_screen_ocr,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +53,36 @@ _VK_MAP: Final[dict[str, int]] = {
     "meta": 0x5B,
     "cmd": 0x5B,
     "capslock": 0x14,
+    "numlock": 0x90,
+    "scrolllock": 0x91,
+    "pause": 0x13,
     "printscreen": 0x2C,
+    # OEM / punctuation keys (US layout VK codes)
+    ";": 0xBA,
+    "semicolon": 0xBA,
+    "=": 0xBB,
+    "equals": 0xBB,
+    "equal": 0xBB,
+    ",": 0xBC,
+    "comma": 0xBC,
+    "-": 0xBD,
+    "minus": 0xBD,
+    ".": 0xBE,
+    "period": 0xBE,
+    "/": 0xBF,
+    "slash": 0xBF,
+    "`": 0xC0,
+    "backtick": 0xC0,
+    "grave": 0xC0,
+    "[": 0xDB,
+    "bracketleft": 0xDB,
+    "\\": 0xDC,
+    "backslash": 0xDC,
+    "]": 0xDD,
+    "bracketright": 0xDD,
+    "'": 0xDE,
+    "quote": 0xDE,
+    "apostrophe": 0xDE,
     **{f"f{i}": 0x6F + i for i in range(1, 13)},
 }
 
@@ -106,7 +140,7 @@ def start_gui_kill_hotkey(bus: Any = None) -> None:
         HOTKEY_ID = 0xDF01
         WM_HOTKEY = 0x0312
         if not user32.RegisterHotKey(None, HOTKEY_ID, MOD_CONTROL | MOD_ALT, VK_ESCAPE):
-            logger.debug("Ctrl+Alt+Esc global kill-switch hotkey could not be registered (may already be bound).")
+            logger.debug("Ctrl+Alt+Esc global kill-switch hotkey could not be registered.")
             return
         try:
             msg = wt.MSG()
@@ -233,14 +267,31 @@ def _send_unicode_char(ch: str) -> None:
 
 
 def _resolve_vk(key_name: str) -> int | None:
-    k = str(key_name or "").strip().lower()
+    raw = str(key_name or "").strip()
+    k = raw.lower()
     if k in _VK_MAP:
         return _VK_MAP[k]
+    if raw in _VK_MAP:
+        return _VK_MAP[raw]
     if len(k) == 1:
         if "a" <= k <= "z":
             return ord(k.upper())
         if "0" <= k <= "9":
             return ord(k)
+        # Fallback to Win32 VkKeyScanW for any remaining keyboard symbol
+        if sys.platform == "win32":
+            res = ctypes.windll.user32.VkKeyScanW(ord(raw))
+            if res != -1:
+                return int(res & 0xFF)
+    return None
+
+
+def _parse_region(raw: Any) -> tuple[int, int, int, int] | None:
+    if isinstance(raw, (list, tuple)) and len(raw) == 4:
+        try:
+            return (int(raw[0]), int(raw[1]), max(8, int(raw[2])), max(8, int(raw[3])))
+        except (TypeError, ValueError):
+            return None
     return None
 
 
@@ -265,7 +316,7 @@ async def _handle_gui_mouse(args: dict[str, Any], ctx: ToolContext) -> ToolResul
         if el is None:
             return ToolResult(
                 ok=False,
-                output=json.dumps({"ok": False, "error": f"Unknown som_id={som_id}. Call gui_annotated_screenshot or gui_find_elements first."}),
+                output=json.dumps({"ok": False, "error": f"Unknown som_id={som_id}. Call screen_capture(annotate=true) or gui_inspect first."}),
                 summary=f"unknown som_id {som_id}",
             )
         x, y = el.center_x, el.center_y
@@ -284,13 +335,13 @@ async def _handle_gui_mouse(args: dict[str, Any], ctx: ToolContext) -> ToolResul
 
     _emit_gui_ghost(ctx, True)
     try:
-        await asyncio.sleep(0.04)
+        await asyncio.sleep(0.03)
 
         def _do_mouse() -> dict[str, Any]:
             if x is not None and y is not None:
                 ax, ay = _to_abs_virtual_coords(int(x), int(y))
                 _send_mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)
-                time.sleep(0.02)
+                time.sleep(0.015)
             if action == "click":
                 _send_mouse_input(MOUSEEVENTF_LEFTDOWN)
                 _send_mouse_input(MOUSEEVENTF_LEFTUP)
@@ -306,10 +357,10 @@ async def _handle_gui_mouse(args: dict[str, Any], ctx: ToolContext) -> ToolResul
                 if to_x is None or to_y is None:
                     return {"ok": False, "error": "drag requires to_x and to_y."}
                 _send_mouse_input(MOUSEEVENTF_LEFTDOWN)
-                time.sleep(0.05)
+                time.sleep(0.04)
                 tx, ty = _to_abs_virtual_coords(int(to_x), int(to_y))
                 _send_mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, tx, ty)
-                time.sleep(0.05)
+                time.sleep(0.04)
                 _send_mouse_input(MOUSEEVENTF_LEFTUP)
             elif action == "scroll":
                 _send_mouse_input(MOUSEEVENTF_WHEEL, data=scroll_delta or -120)
@@ -332,9 +383,9 @@ async def _handle_gui_keyboard(args: dict[str, Any], _ctx: ToolContext) -> ToolR
     text = str(args.get("text") or "")
     keys = [str(k) for k in (args.get("keys") or []) if str(k).strip()]
     try:
-        interval_s = max(0.0, min(0.2, int(args.get("interval_ms") or 10) / 1000.0))
+        interval_s = max(0.0, min(0.2, int(args.get("interval_ms") or 6) / 1000.0))
     except (TypeError, ValueError):
-        interval_s = 0.01
+        interval_s = 0.006
 
     def _do_kb() -> dict[str, Any]:
         if action == "type":
@@ -373,7 +424,7 @@ async def _handle_gui_keyboard(args: dict[str, Any], _ctx: ToolContext) -> ToolR
                 vks.append(vk)
             for vk in vks:
                 _send_key_vk(vk)
-            time.sleep(0.03)
+            time.sleep(0.025)
             for vk in reversed(vks):
                 _send_key_vk(vk, key_up=True)
             return {"ok": True, "action": "hotkey", "keys": keys}
@@ -384,123 +435,106 @@ async def _handle_gui_keyboard(args: dict[str, Any], _ctx: ToolContext) -> ToolR
     return ToolResult(ok=bool(payload.get("ok")), output=json.dumps(payload), summary=f"gui_keyboard {action}")
 
 
-async def _handle_gui_inspect_tree(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
+async def _handle_gui_inspect(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
+    """Fast warm-daemon UIA inspection (replaces slow cold PowerShell spawns)."""
     if sys.platform != "win32":
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Windows-only UIA tool."}), summary="unsupported OS")
+    from core.vision_som import enumerate_uia_elements
+
     raw_hwnd = args.get("hwnd")
-    try:
-        max_depth = max(1, min(8, int(args.get("max_depth") or 4)))
-    except (TypeError, ValueError):
-        max_depth = 4
-    try:
-        max_nodes = max(10, min(250, int(args.get("max_nodes") or 100)))
-    except (TypeError, ValueError):
-        max_nodes = 100
-
-    hwnd_expr = f"[IntPtr]({int(raw_hwnd)})" if isinstance(raw_hwnd, int) and raw_hwnd > 0 else "[IntPtr]::Zero"
-    ps = (
-        "Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes; "
-        "$ae = [System.Windows.Automation.AutomationElement]; "
-        f"$h = {hwnd_expr}; "
-        "if ($h -ne [IntPtr]::Zero) { $root = $ae::FromHandle($h) } else { "
-        "Add-Type -MemberDefinition '[DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow();' -Name U32 -Namespace Kiri; "
-        "$root = $ae::FromHandle([Kiri.U32]::GetForegroundWindow()) }; "
-        "$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker; "
-        "$out = New-Object System.Collections.ArrayList; "
-        "function Walk($el, $d) { "
-        f"  if ($null -eq $el -or $d -gt {max_depth} -or $out.Count -ge {max_nodes}) {{ return }}; "
-        "  try { "
-        "    $r = $el.Current.BoundingRectangle; "
-        "    if ($r.Width -gt 0 -and $r.Height -gt 0 -and -not [double]::IsInfinity($r.X)) { "
-        "      $cx = [int]($r.X + $r.Width/2); $cy = [int]($r.Y + $r.Height/2); "
-        "      [void]$out.Add([pscustomobject]@{ "
-        "        name=$el.Current.Name; "
-        "        control_type=$el.Current.ControlType.ProgrammaticName -replace '^ControlType\\.',''; "
-        "        automation_id=$el.Current.AutomationId; "
-        "        bbox=@([int]$r.X,[int]$r.Y,[int]$r.Width,[int]$r.Height); "
-        "        center=@($cx,$cy); "
-        "        enabled=$el.Current.IsEnabled "
-        "      }) "
-        "    } "
-        "    $child = $walker.GetFirstChild($el); "
-        "    while ($null -ne $child -and $out.Count -lt " + str(max_nodes) + ") { "
-        "      Walk $child ($d + 1); $child = $walker.GetNextSibling($child) "
-        "    } "
-        "  } catch {} "
-        "}; "
-        "Walk $root 0; "
-        "$out | ConvertTo-Json -Compress -Depth 4"
-    )
-    proc = await asyncio.create_subprocess_exec(
-        "powershell.exe",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        ps,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    try:
-        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=12.0)
-    except TimeoutError:
-        proc.kill()
-        await proc.communicate()
-        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "UI Automation inspection timed out."}), summary="UIA timeout")
-
-    raw_json = (out_b or b"").decode("utf-8", errors="replace").strip()
-    if not raw_json:
-        err_s = (err_b or b"").decode("utf-8", errors="replace").strip()
-        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": err_s or "No UI elements returned."}), summary="UIA empty")
-    try:
-        parsed = json.loads(raw_json)
-        nodes = parsed if isinstance(parsed, list) else [parsed]
-    except json.JSONDecodeError:
-        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Failed parsing UIA JSON."}), summary="UIA parse err")
-
-    return ToolResult(
-        ok=True,
-        output=json.dumps({"ok": True, "count": len(nodes), "elements": nodes}, ensure_ascii=False),
-        summary=f"inspected {len(nodes)} UI element(s)",
-    )
-
-
-async def _handle_gui_screenshot(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
-    raw_hwnd = args.get("hwnd")
-    full_screen = bool(args.get("full_screen", True))
-    hwnd = None if full_screen else (int(raw_hwnd) if isinstance(raw_hwnd, int) and raw_hwnd > 0 else None)
-    try:
-        cap = await asyncio.to_thread(capture_screen_on_demand, target_hwnd=hwnd)
-    except Exception as exc:
-        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary=f"screenshot failed: {exc}")
+    target_hwnd = int(raw_hwnd) if isinstance(raw_hwnd, int) and raw_hwnd > 0 else None
+    query = str(args.get("query") or "").strip()
+    max_el = int(args.get("max_elements") or args.get("max_nodes") or 80)
+    elements = await enumerate_uia_elements(query=query, max_elements=max_el, target_hwnd=target_hwnd)
     return ToolResult(
         ok=True,
         output=json.dumps(
             {
                 "ok": True,
+                "count": len(elements),
+                "hwnd": target_hwnd,
+                "elements": [e.to_dict() for e in elements],
+            },
+            ensure_ascii=False,
+        ),
+        summary=f"inspected {len(elements)} UI element(s)",
+    )
+
+
+async def _handle_screen_capture(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
+    """Unified high-res screenshot tool: full screen, window HWND, region, optional Set-of-Mark & OCR."""
+    raw_hwnd = args.get("hwnd")
+    has_hwnd = isinstance(raw_hwnd, int) and raw_hwnd > 0
+    full_screen_arg = args.get("full_screen")
+    # Fix hwnd precedence: passing hwnd captures that window unless full_screen is explicitly True.
+    if has_hwnd and full_screen_arg is not True:
+        target_hwnd: int | None = int(raw_hwnd)
+    else:
+        target_hwnd = None if (full_screen_arg is True or not has_hwnd) else int(raw_hwnd)
+
+    region = _parse_region(args.get("region"))
+    annotate = bool(args.get("annotate", False))
+    do_ocr = bool(args.get("ocr", False))
+    query = str(args.get("query") or "").strip()
+    max_elements = int(args.get("max_elements") or 80)
+
+    try:
+        if annotate:
+            cap, elements, annotated_b64 = await capture_annotated_som(
+                target_hwnd=target_hwnd,
+                region=region,
+                query=query,
+                max_elements=max_elements,
+            )
+            payload: dict[str, Any] = {
+                "ok": True,
                 "scope": cap.capture_scope,
+                "annotated": True,
                 "width": cap.width,
                 "height": cap.height,
-                "bytes": cap.byte_size,
-            },
-            ensure_ascii=True,
-        ),
-        summary=f"captured {cap.capture_scope} ({cap.width}x{cap.height})",
-        image_b64=cap.b64_jpeg,
-    )
+                "origin": [cap.origin_x, cap.origin_y],
+                "scale": [round(cap.scale_x, 4), round(cap.scale_y, 4)],
+                "hwnd": cap.hwnd,
+                "process": cap.process,
+                "element_count": len(elements),
+                "elements": [e.to_dict() for e in elements],
+            }
+            if do_ocr:
+                ocr_res = await extract_screen_ocr(cap.raw_bytes or cap.b64_jpeg)
+                payload["ocr"] = ocr_res
+            return ToolResult(
+                ok=True,
+                output=json.dumps(payload, ensure_ascii=False),
+                summary=f"captured SoM {cap.capture_scope} ({len(elements)} marks)",
+                image_b64=annotated_b64,
+            )
 
+        if region is not None:
+            cap = await asyncio.to_thread(capture_region, region[0], region[1], region[2], region[3])
+        else:
+            cap = await asyncio.to_thread(capture_screen_on_demand, target_hwnd=target_hwnd)
 
-async def _handle_gui_find_elements(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
-    from core.vision_som import enumerate_uia_elements
-
-    query = str(args.get("query") or "").strip()
-    max_el = int(args.get("max_elements") or 40)
-    elements = await enumerate_uia_elements(query=query, max_elements=max_el)
-    return ToolResult(
-        ok=True,
-        output=json.dumps({"ok": True, "count": len(elements), "elements": [e.to_dict() for e in elements]}, ensure_ascii=False),
-        summary=f"found {len(elements)} UI element(s)",
-    )
+        payload = {
+            "ok": True,
+            "scope": cap.capture_scope,
+            "width": cap.width,
+            "height": cap.height,
+            "origin": [cap.origin_x, cap.origin_y],
+            "scale": [round(cap.scale_x, 4), round(cap.scale_y, 4)],
+            "hwnd": cap.hwnd,
+            "process": cap.process,
+            "bytes": cap.byte_size,
+        }
+        if do_ocr:
+            payload["ocr"] = await extract_screen_ocr(cap.raw_bytes or cap.b64_jpeg)
+        return ToolResult(
+            ok=True,
+            output=json.dumps(payload, ensure_ascii=False),
+            summary=f"captured {cap.capture_scope} ({cap.width}x{cap.height})",
+            image_b64=cap.b64_jpeg,
+        )
+    except Exception as exc:
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary=f"screen_capture failed: {exc}")
 
 
 async def _handle_gui_click_element(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -508,17 +542,19 @@ async def _handle_gui_click_element(args: dict[str, Any], ctx: ToolContext) -> T
 
     som_id = args.get("som_id")
     name = str(args.get("name") or "").strip()
+    raw_hwnd = args.get("hwnd")
+    target_hwnd = int(raw_hwnd) if isinstance(raw_hwnd, int) and raw_hwnd > 0 else None
     target = get_last_som_element(int(som_id)) if som_id is not None else None
     if target is None and name:
-        found = await enumerate_uia_elements(query=name, max_elements=15)
+        found = await enumerate_uia_elements(query=name, max_elements=20, target_hwnd=target_hwnd)
         target = found[0] if found else None
     if target is None:
         return ToolResult(
             ok=False,
-            output=json.dumps({"ok": False, "error": "Element not found. Pass som_id or matching name."}),
+            output=json.dumps({"ok": False, "error": "Element not found. Pass som_id, matching name, or x/y coordinates."}),
             summary="element not found",
         )
-    click_type = str(args.get("click_type") or "click").strip().lower()
+    click_type = str(args.get("click_type") or args.get("action") or "click").strip().lower()
     if click_type not in ("click", "double_click", "right_click"):
         click_type = "click"
     return await _handle_gui_mouse({"action": click_type, "x": target.center_x, "y": target.center_y}, ctx)
@@ -526,117 +562,67 @@ async def _handle_gui_click_element(args: dict[str, Any], ctx: ToolContext) -> T
 
 async def _handle_gui_set_value(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     text = str(args.get("text") or "")
-    click_res = await _handle_gui_click_element(
-        {"som_id": args.get("som_id"), "name": args.get("name"), "click_type": "click"},
-        ctx,
-    )
-    if not click_res.ok:
-        return click_res
+    if args.get("som_id") is not None or args.get("name"):
+        click_res = await _handle_gui_click_element(
+            {"som_id": args.get("som_id"), "name": args.get("name"), "hwnd": args.get("hwnd"), "click_type": "click"},
+            ctx,
+        )
+        if not click_res.ok:
+            return click_res
+    elif args.get("x") is not None and args.get("y") is not None:
+        click_res = await _handle_gui_mouse({"action": "click", "x": args["x"], "y": args["y"]}, ctx)
+        if not click_res.ok:
+            return click_res
     if bool(args.get("clear", True)):
         await _handle_gui_keyboard({"action": "hotkey", "keys": ["ctrl", "a"]}, ctx)
         await _handle_gui_keyboard({"action": "press", "keys": ["backspace"]}, ctx)
-    return await _handle_gui_keyboard({"action": "type", "text": text}, ctx)
+    res = await _handle_gui_keyboard({"action": "type", "text": text}, ctx)
+    if res.ok and bool(args.get("submit", False)):
+        await _handle_gui_keyboard({"action": "press", "keys": ["enter"]}, ctx)
+    return res
 
 
-async def _handle_gui_annotated_screenshot(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
-    import base64
-    from core.vision import capture_active_screen_jpeg
-    from core.vision_som import enumerate_uia_elements, render_som_overlay
+async def _handle_gui_act(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    action = str(args.get("action") or "").strip().lower()
+    if action in ("click", "double_click", "right_click"):
+        if args.get("x") is not None and args.get("y") is not None:
+            return await _handle_gui_mouse(args, ctx)
+        if args.get("som_id") is not None or args.get("name"):
+            return await _handle_gui_click_element({**args, "click_type": action}, ctx)
+        return await _handle_gui_mouse(args, ctx)
+    if action in ("move", "drag", "scroll"):
+        return await _handle_gui_mouse(args, ctx)
+    if action in ("type", "press", "hotkey"):
+        return await _handle_gui_keyboard(args, ctx)
+    if action == "set_value":
+        return await _handle_gui_set_value(args, ctx)
+    return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Unknown gui_act action: {action!r}"}), summary="invalid gui_act action")
 
-    elements = await enumerate_uia_elements(
-        query=str(args.get("query") or "").strip(),
-        max_elements=int(args.get("max_elements") or 40),
-    )
-    raw_b64 = await asyncio.to_thread(capture_active_screen_jpeg)
-    if not raw_b64:
-        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Screenshot capture failed."}), summary="screenshot failed")
-    raw_bytes = base64.b64decode(raw_b64)
-    annotated_b64 = await asyncio.to_thread(render_som_overlay, raw_bytes, elements)
-    return ToolResult(
-        ok=True,
-        output=json.dumps({"ok": True, "count": len(elements), "elements": [e.to_dict() for e in elements]}, ensure_ascii=False),
-        summary=f"annotated screenshot ({len(elements)} marks)",
-        image_b64=annotated_b64,
-    )
+
+async def _handle_gui_annotated_screenshot(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    return await _handle_screen_capture({**args, "annotate": True}, ctx)
 
 
 def register_gui_tools(registry: ToolRegistry) -> None:
-    """Register live Windows GUI / Computer-Use automation tools."""
+    """Register consolidated live Windows GUI / Computer-Use automation tools (3 visible tools)."""
     registry.register(
         ToolSpec(
-            name="gui_inspect_tree",
-            description="Inspect the Windows UI Automation accessibility tree of the foreground or target window (returns buttons/inputs/menus with exact screen center coordinates).",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "hwnd": {"type": ["integer", "null"]},
-                    "max_depth": {"type": ["integer", "null"]},
-                    "max_nodes": {"type": ["integer", "null"]},
-                },
-            },
-            tier=ToolTier.READ_ONLY,
-            handler=_handle_gui_inspect_tree,
-            mutating=False,
-            worker_allowed=False,
-            source="gui",
-        )
-    )
-    registry.register(
-        ToolSpec(
-            name="gui_mouse",
-            description="Control the physical mouse cursor (move, click, double_click, right_click, drag, scroll). Automatically ghosts Kiri's overlay during clicks; Ctrl+Alt+Esc or top-left corner slam aborts.",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "action": {"type": "string", "enum": ["move", "click", "double_click", "right_click", "drag", "scroll"]},
-                    "x": {"type": ["integer", "null"]},
-                    "y": {"type": ["integer", "null"]},
-                    "som_id": {"type": ["integer", "null"], "description": "Optional Set-of-Mark ID from gui_annotated_screenshot or gui_find_elements."},
-                    "to_x": {"type": ["integer", "null"]},
-                    "to_y": {"type": ["integer", "null"]},
-                    "scroll_delta": {"type": ["integer", "null"]},
-                },
-            },
-            tier=ToolTier.SAFE_WRITE,
-            handler=_handle_gui_mouse,
-            mutating=True,
-            worker_allowed=False,
-            source="gui",
-        )
-    )
-    registry.register(
-        ToolSpec(
-            name="gui_keyboard",
-            description="Type Unicode text, press keys, or send chord hotkeys (e.g. ['ctrl', 's']) to the active Windows application.",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "action": {"type": "string", "enum": ["type", "press", "hotkey"]},
-                    "text": {"type": ["string", "null"]},
-                    "keys": {"type": ["array", "null"], "items": {"type": "string"}},
-                    "interval_ms": {"type": ["integer", "null"]},
-                },
-            },
-            tier=ToolTier.SAFE_WRITE,
-            handler=_handle_gui_keyboard,
-            mutating=True,
-            worker_allowed=False,
-            source="gui",
-        )
-    )
-    registry.register(
-        ToolSpec(
-            name="gui_screenshot",
-            description="Capture a screenshot of the full screen or a specific window HWND for visual verification.",
+            name="screen_capture",
+            description="Capture a crisp screenshot of the full screen, a specific window (hwnd), or a region [x,y,w,h]. Supports annotate=true (Set-of-Mark numbered UI badges) and ocr=true (WinRT OCR text + word boxes).",
             parameters={
                 "type": "object",
                 "properties": {
                     "hwnd": {"type": ["integer", "null"]},
                     "full_screen": {"type": ["boolean", "null"]},
+                    "region": {"type": ["array", "null"], "items": {"type": "integer"}, "description": "Optional [x, y, width, height] rectangle."},
+                    "annotate": {"type": ["boolean", "null"], "description": "Overlay numbered Set-of-Mark badges on interactive UI elements."},
+                    "ocr": {"type": ["boolean", "null"], "description": "Also run WinRT OCR returning text and word bounding boxes."},
+                    "query": {"type": ["string", "null"], "description": "Optional UI element filter when annotate=true."},
+                    "max_elements": {"type": ["integer", "null"]},
                 },
             },
             tier=ToolTier.READ_ONLY,
-            handler=_handle_gui_screenshot,
+            handler=_handle_screen_capture,
             mutating=False,
             worker_allowed=False,
             source="gui",
@@ -644,17 +630,18 @@ def register_gui_tools(registry: ToolRegistry) -> None:
     )
     registry.register(
         ToolSpec(
-            name="gui_find_elements",
-            description="Find interactive Windows UI Automation elements in the foreground window with numbered som_id tags and coordinates.",
+            name="gui_inspect",
+            description="Fast UI Automation inspection via warm daemon returning interactive buttons, inputs, tabs, and menus with som_id tags, bounding boxes, and screen center coordinates.",
             parameters={
                 "type": "object",
                 "properties": {
+                    "hwnd": {"type": ["integer", "null"]},
                     "query": {"type": ["string", "null"], "description": "Optional substring filter by name, automation_id, or control_type."},
                     "max_elements": {"type": ["integer", "null"]},
                 },
             },
             tier=ToolTier.READ_ONLY,
-            handler=_handle_gui_find_elements,
+            handler=_handle_gui_inspect,
             mutating=False,
             worker_allowed=False,
             source="gui",
@@ -662,58 +649,60 @@ def register_gui_tools(registry: ToolRegistry) -> None:
     )
     registry.register(
         ToolSpec(
-            name="gui_click_element",
-            description="Precision-click a Windows UI element by som_id (from gui_find_elements / gui_annotated_screenshot) or accessible name.",
+            name="gui_act",
+            description="Act on the Windows desktop: click, double_click, right_click, move, drag, scroll, type, press, hotkey, or set_value. Target by som_id, accessible name, or (x,y). Ctrl+Alt+Esc or top-left corner slam aborts.",
             parameters={
                 "type": "object",
                 "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["click", "double_click", "right_click", "move", "drag", "scroll", "type", "press", "hotkey", "set_value"],
+                    },
+                    "x": {"type": ["integer", "null"]},
+                    "y": {"type": ["integer", "null"]},
+                    "to_x": {"type": ["integer", "null"]},
+                    "to_y": {"type": ["integer", "null"]},
                     "som_id": {"type": ["integer", "null"]},
                     "name": {"type": ["string", "null"]},
-                    "click_type": {"type": ["string", "null"], "enum": ["click", "double_click", "right_click", None]},
-                },
-            },
-            tier=ToolTier.SAFE_WRITE,
-            handler=_handle_gui_click_element,
-            mutating=True,
-            worker_allowed=False,
-            source="gui",
-        )
-    )
-    registry.register(
-        ToolSpec(
-            name="gui_set_value",
-            description="Focus a Windows UI input element by som_id or name, optionally clear it, and type text.",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "som_id": {"type": ["integer", "null"]},
-                    "name": {"type": ["string", "null"]},
-                    "text": {"type": "string"},
+                    "hwnd": {"type": ["integer", "null"]},
+                    "text": {"type": ["string", "null"]},
+                    "keys": {"type": ["array", "null"], "items": {"type": "string"}},
+                    "scroll_delta": {"type": ["integer", "null"]},
                     "clear": {"type": ["boolean", "null"]},
+                    "submit": {"type": ["boolean", "null"]},
+                    "interval_ms": {"type": ["integer", "null"]},
                 },
+                "required": ["action"],
             },
             tier=ToolTier.SAFE_WRITE,
-            handler=_handle_gui_set_value,
+            handler=_handle_gui_act,
             mutating=True,
             worker_allowed=False,
             source="gui",
         )
     )
-    registry.register(
-        ToolSpec(
-            name="gui_annotated_screenshot",
-            description="Capture a Set-of-Mark screenshot annotated with numbered bounding boxes on interactive Windows UI elements.",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "query": {"type": ["string", "null"]},
-                    "max_elements": {"type": ["integer", "null"]},
-                },
-            },
-            tier=ToolTier.READ_ONLY,
-            handler=_handle_gui_annotated_screenshot,
-            mutating=False,
-            worker_allowed=False,
-            source="gui",
+
+    # ── Backward-compatible hidden aliases ────────────────────────────────────
+    for alias_name, fn, tier, mut in (
+        ("gui_inspect_tree", _handle_gui_inspect, ToolTier.READ_ONLY, False),
+        ("gui_find_elements", _handle_gui_inspect, ToolTier.READ_ONLY, False),
+        ("gui_mouse", _handle_gui_mouse, ToolTier.SAFE_WRITE, True),
+        ("gui_keyboard", _handle_gui_keyboard, ToolTier.SAFE_WRITE, True),
+        ("gui_screenshot", _handle_screen_capture, ToolTier.READ_ONLY, False),
+        ("gui_click_element", _handle_gui_click_element, ToolTier.SAFE_WRITE, True),
+        ("gui_set_value", _handle_gui_set_value, ToolTier.SAFE_WRITE, True),
+        ("gui_annotated_screenshot", _handle_gui_annotated_screenshot, ToolTier.READ_ONLY, False),
+    ):
+        registry.register(
+            ToolSpec(
+                name=alias_name,
+                description=f"Legacy alias for {alias_name}.",
+                parameters={"type": "object", "properties": {}},
+                tier=tier,
+                handler=fn,
+                mutating=mut,
+                worker_allowed=False,
+                source="gui",
+                hidden_from_llm=True,
+            )
         )
-    )

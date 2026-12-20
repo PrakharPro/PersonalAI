@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import math
 import re
-from collections.abc import Mapping
-from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from core.automations import next_cron_datetime, validate_cron_expr
+from core.bus import Event, Priority
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger(__name__)
@@ -61,8 +63,19 @@ def _compute_next_daily_utc(daily_hhmm: str, now_utc: datetime) -> datetime:
     return cand_local.astimezone(timezone.utc)
 
 
+def _compute_next_cron_utc(cron_expr: str, now_utc: datetime) -> datetime:
+    ok, err = validate_cron_expr(cron_expr)
+    if not ok:
+        raise ValueError(err)
+    local_now = now_utc.astimezone()
+    nxt_local = next_cron_datetime(cron_expr.strip(), local_now)
+    if nxt_local is None:
+        raise ValueError(f"Cron expression has no upcoming match within 5 years: {cron_expr!r}")
+    return nxt_local.astimezone(timezone.utc)
+
+
 class TaskScheduler:
-    """Zero-polling SQLite-persisted timer and recurring task scheduler wired to BackgroundWorker."""
+    """Zero-polling SQLite-persisted timer, interval, daily, and cron scheduler wired to BackgroundWorker."""
 
     def __init__(self, *, memory: Any, worker: Any, bus: Any = None) -> None:
         self.memory = memory
@@ -71,6 +84,7 @@ class TaskScheduler:
         self._wake_event = asyncio.Event()
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[Any] | None = None
+        self._unsub: Any = None
 
     def wake(self) -> None:
         self._wake_event.set()
@@ -80,17 +94,48 @@ class TaskScheduler:
             return
         self._stop_event.clear()
         self._wake_event.clear()
+        if self.bus is not None and hasattr(self.bus, "subscribe"):
+            self._unsub = self.bus.subscribe(
+                "worker.job.finished",
+                self._on_worker_job_finished,
+                priority=Priority.LOW,
+                name="scheduler.worker_finished",
+            )
         self._task = asyncio.create_task(self._run_loop(), name="kiri-task-scheduler")
 
     async def stop(self) -> None:
         self._stop_event.set()
         self._wake_event.set()
+        if callable(self._unsub):
+            try:
+                self._unsub()
+            except Exception:
+                pass
+            self._unsub = None
         if self._task is not None:
             try:
                 await asyncio.wait_for(self._task, timeout=3.0)
             except Exception:
                 self._task.cancel()
             self._task = None
+
+    async def _on_worker_job_finished(self, event: Event) -> None:
+        if self.memory is None or not hasattr(self.memory, "update_scheduled_task"):
+            return
+        p = event.payload if isinstance(event.payload, Mapping) else {}
+        sid = p.get("schedule_id")
+        if not isinstance(sid, int) or isinstance(sid, bool) or sid <= 0:
+            return
+        summary = str(p.get("result_summary") or p.get("error") or p.get("status") or "").strip()[:300]
+        if summary:
+            try:
+                await asyncio.to_thread(
+                    self.memory.update_scheduled_task,
+                    sid,
+                    last_result=summary,
+                )
+            except Exception:
+                logger.debug("Failed recording scheduled task #%d result", sid, exc_info=True)
 
     async def tick_once(self, *, now_utc: datetime | None = None) -> int:
         if self.memory is None or not hasattr(self.memory, "claim_due_scheduled_tasks"):
@@ -107,7 +152,9 @@ class TaskScheduler:
                 if tid is None or tid <= 0:
                     raise ValueError(f"Invalid scheduled task id: {item.get('id')!r}")
                 kind = str(item.get("schedule_kind") or "").strip().lower()
-                if kind not in ("once", "interval", "daily"):
+                raw_daily_or_cron = str(item.get("daily_time_local") or "").strip()
+                is_cron_stored = kind == "cron" or (kind == "daily" and len(raw_daily_or_cron.split()) == 5)
+                if kind not in ("once", "interval", "daily", "cron"):
                     raise ValueError(f"Unsupported schedule_kind: {item.get('schedule_kind')!r}")
                 raw_prompt = item.get("prompt")
                 prompt = raw_prompt.strip() if isinstance(raw_prompt, str) else ""
@@ -127,13 +174,16 @@ class TaskScheduler:
                         raise ValueError(f"Invalid interval_seconds: {raw_iv!r}")
                     iv = max(10, parsed_iv)
                     next_run_at = now + timedelta(seconds=iv)
+                elif is_cron_stored:
+                    next_run_at = _compute_next_cron_utc(raw_daily_or_cron, now)
                 elif kind == "daily":
-                    next_run_at = _compute_next_daily_utc(item.get("daily_time_local"), now + timedelta(seconds=61))
+                    next_run_at = _compute_next_daily_utc(raw_daily_or_cron, now + timedelta(seconds=61))
 
                 payload = {
                     "title": name,
                     "prompt": prompt,
                     "schedule_id": tid,
+                    "thread_id": f"sched_{tid}",
                 }
                 if hasattr(self.memory, "enqueue_job"):
                     await asyncio.to_thread(
@@ -180,16 +230,16 @@ class TaskScheduler:
                         logger.warning("TaskScheduler failed to disable malformed task #%s", tid, exc_info=True)
         return fired
 
-    async def _compute_sleep_s(self) -> float:
+    async def _compute_sleep_s(self) -> float | None:
         if self.memory is None or not hasattr(self.memory, "list_scheduled_tasks"):
-            return 300.0
+            return None
         tasks = await asyncio.to_thread(self.memory.list_scheduled_tasks, include_disabled=False)
         if not tasks:
-            return 300.0
+            return None
         try:
             earliest = _parse_utc_iso(str(tasks[0]["next_run_at"]))
             delta = (earliest - datetime.now(timezone.utc)).total_seconds()
-            return max(0.2, min(300.0, delta))
+            return max(0.2, min(3600.0, delta))
         except Exception:
             return 30.0
 
@@ -205,10 +255,13 @@ class TaskScheduler:
             sleep_s = await self._compute_sleep_s()
             if self._stop_event.is_set():
                 break
-            try:
-                await asyncio.wait_for(self._wake_event.wait(), timeout=sleep_s)
-            except TimeoutError:
-                pass
+            if sleep_s is None:
+                await self._wake_event.wait()
+            else:
+                try:
+                    await asyncio.wait_for(self._wake_event.wait(), timeout=sleep_s)
+                except TimeoutError:
+                    pass
 
 
 async def _handle_task_run_background(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -218,10 +271,12 @@ async def _handle_task_run_background(args: dict[str, Any], ctx: ToolContext) ->
     if not prompt:
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "prompt must not be empty."}), summary="empty prompt")
     title = str(args.get("title") or prompt[:60]).strip()
+    tid = str(getattr(ctx, "thread_id", "default") or "default").strip() or "default"
+    ws = str(getattr(ctx, "active_workspace_path", "") or "").strip()
     job = await asyncio.to_thread(
         ctx.memory.enqueue_job,
         "agent_task",
-        payload={"title": title, "prompt": prompt},
+        payload={"title": title, "prompt": prompt, "thread_id": tid, "workspace_path": ws},
         priority="now",
     )
     if ctx.worker is not None and hasattr(ctx.worker, "wake"):
@@ -229,7 +284,7 @@ async def _handle_task_run_background(args: dict[str, Any], ctx: ToolContext) ->
     jid = int(job["id"]) if isinstance(job, dict) else int(getattr(job, "id", 0))
     return ToolResult(
         ok=True,
-        output=json.dumps({"ok": True, "job_id": jid, "title": title, "priority": "now"}, ensure_ascii=False),
+        output=json.dumps({"ok": True, "job_id": jid, "title": title, "priority": "now", "thread_id": tid}, ensure_ascii=False),
         summary=f"queued immediate background agent task #{jid}",
     )
 
@@ -246,12 +301,19 @@ async def _handle_schedule_create(args: dict[str, Any], ctx: ToolContext) -> Too
     delay_s = args.get("delay_seconds")
     interval_s = args.get("interval_seconds")
     daily_local = args.get("daily_time_local")
+    cron_expr = args.get("cron_expr")
 
     if daily_local is not None and not isinstance(daily_local, str):
         return ToolResult(
             ok=False,
             output=json.dumps({"ok": False, "error": "Invalid daily_time_local (use HH:MM)."}),
             summary="invalid time",
+        )
+    if cron_expr is not None and not isinstance(cron_expr, str):
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": "Invalid cron_expr (expected 5-field cron string)."}),
+            summary="invalid cron",
         )
 
     try:
@@ -264,7 +326,22 @@ async def _handle_schedule_create(args: dict[str, Any], ctx: ToolContext) -> Too
             summary="invalid schedule value",
         )
 
-    if isinstance(daily_local, str) and daily_local.strip():
+    if isinstance(cron_expr, str) and cron_expr.strip():
+        try:
+            next_run = _compute_next_cron_utc(cron_expr.strip(), now_utc)
+        except ValueError as exc:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary="invalid cron")
+        # Persist 5-field cron expression in daily_time_local with schedule_kind='daily' for SQLite CHECK constraint safety
+        row = await asyncio.to_thread(
+            ctx.memory.create_scheduled_task,
+            name=name,
+            prompt=prompt,
+            schedule_kind="daily",
+            daily_time_local=cron_expr.strip(),
+            next_run_at=next_run,
+            now=now_utc,
+        )
+    elif isinstance(daily_local, str) and daily_local.strip():
         try:
             next_run = _compute_next_daily_utc(daily_local.strip(), now_utc)
         except ValueError as exc:
@@ -342,17 +419,18 @@ async def _handle_schedule_cancel(args: dict[str, Any], ctx: ToolContext) -> Too
 
 
 def register_scheduler_tools(registry: ToolRegistry) -> None:
-    """Register immediate async background task + persistent timer/recurring schedule tools."""
+    """Register immediate async background task + persistent timer/recurring/cron schedule tools."""
     registry.register(
         ToolSpec(
             name="task_run_background",
-            description="Launch an immediate asynchronous background agent task with full laptop tool access and notify the user when done.",
+            description="Launch an immediate asynchronous background agent task on a dedicated priority worker lane and notify when done.",
             parameters={
                 "type": "object",
                 "properties": {
                     "prompt": {"type": "string", "description": "Full instructions for the background task."},
                     "title": {"type": ["string", "null"], "description": "Optional short task title."},
                 },
+                "required": ["prompt"],
             },
             tier=ToolTier.SAFE_WRITE,
             handler=_handle_task_run_background,
@@ -364,7 +442,10 @@ def register_scheduler_tools(registry: ToolRegistry) -> None:
     registry.register(
         ToolSpec(
             name="schedule_create",
-            description="Create a persistent one-shot timer (delay_seconds), recurring interval (interval_seconds), or daily automation (daily_time_local 'HH:MM') with full tool access.",
+            description=(
+                "Create a persistent one-shot timer (delay_seconds), recurring interval (interval_seconds), "
+                "daily time (daily_time_local 'HH:MM'), or 5-field cron schedule (cron_expr)."
+            ),
             parameters={
                 "type": "object",
                 "properties": {
@@ -373,7 +454,9 @@ def register_scheduler_tools(registry: ToolRegistry) -> None:
                     "delay_seconds": {"type": ["integer", "null"]},
                     "interval_seconds": {"type": ["integer", "null"]},
                     "daily_time_local": {"type": ["string", "null"], "description": "24-hour local time 'HH:MM' for daily schedule."},
+                    "cron_expr": {"type": ["string", "null"], "description": "Optional 5-field cron expression ('min hour dom month dow')."},
                 },
+                "required": ["name", "prompt"],
             },
             tier=ToolTier.SAFE_WRITE,
             handler=_handle_schedule_create,
@@ -403,6 +486,7 @@ def register_scheduler_tools(registry: ToolRegistry) -> None:
                 "properties": {
                     "schedule_id": {"type": "integer"},
                 },
+                "required": ["schedule_id"],
             },
             tier=ToolTier.SAFE_WRITE,
             handler=_handle_schedule_cancel,

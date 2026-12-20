@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -20,7 +20,11 @@ from ui.protocol import (
 DEFAULT_PERSONA_SETTINGS_PATH: Final[Path] = (
     Path(__file__).resolve().parent.parent / "data" / "persona_settings.json"
 )
+DEFAULT_PERSONA_PRESETS_PATH: Final[Path] = (
+    Path(__file__).resolve().parent / "persona_presets.json"
+)
 
+CORE_PERSONALITY_IDS: Final[tuple[str, ...]] = ("normal", "warm", "concise", "energetic")
 VALID_INTENSITIES: Final[tuple[str, ...]] = ("subtle", "standard", "full", "maximum")
 VALID_OUTFIT_STRENGTHS: Final[tuple[str, ...]] = ("off", "subtle", "full")
 VALID_RESPONSE_LENGTHS: Final[tuple[str, ...]] = ("concise", "natural", "detailed")
@@ -35,7 +39,7 @@ class PersonaSettings:
     user_honorific: str = "auto"
     relationship_dynamic: str = "auto"
     persona_intensity: str = "full"
-    outfit_roleplay_strength: str = "full"
+    outfit_roleplay_strength: str = "off"
     allow_emotes: bool = False
     response_length: str = "natural"
     proactivity_level: float = 0.7
@@ -80,9 +84,9 @@ class PersonaSettings:
         intensity = str(raw.get("persona_intensity") or "full").strip().lower()
         if intensity not in VALID_INTENSITIES:
             intensity = "full"
-        outfit_str = str(raw.get("outfit_roleplay_strength") or "full").strip().lower()
+        outfit_str = str(raw.get("outfit_roleplay_strength") or "off").strip().lower()
         if outfit_str not in VALID_OUTFIT_STRENGTHS:
-            outfit_str = "full"
+            outfit_str = "off"
         resp_len = str(raw.get("response_length") or "natural").strip().lower()
         if resp_len not in VALID_RESPONSE_LENGTHS:
             resp_len = "natural"
@@ -163,7 +167,7 @@ def save_persona_settings_file(settings: PersonaSettings, path: Path | None = No
 
 @dataclass(frozen=True, slots=True)
 class OutfitProfile:
-    """Behavioral roleplay framing, demeanor, and default honorific for an active outfit."""
+    """Optional roleplay framing and default honorific for an outfit when outfit roleplay is enabled."""
 
     id: str
     label: str
@@ -172,84 +176,9 @@ class OutfitProfile:
     situational_cues: str = ""
 
 
-OUTFIT_PROFILES: Final[dict[str, OutfitProfile]] = {
-    "casual": OutfitProfile(
-        id="casual",
-        label="Casual",
-        roleplay_directive="Relaxed, everyday off-duty presence—natural, effortless, and right at home by your side.",
-        default_honorific="",
-        situational_cues="casual streetwear / everyday comfort",
-    ),
-    "casual_bust": OutfitProfile(
-        id="casual_bust",
-        label="Casual Bust",
-        roleplay_directive="Relaxed, everyday off-duty presence—natural, effortless, and right at home by your side.",
-        default_honorific="",
-        situational_cues="casual everyday comfort",
-    ),
-    "maid": OutfitProfile(
-        id="maid",
-        label="Maid",
-        roleplay_directive=(
-            "You are wearing your personal maid uniform and fully embody a devoted private maid-servant attending to the user. "
-            "Weave service-oriented phrasing, attentive anticipation of their needs, and maid-roleplay demeanor into your active personality "
-            "(for example: Sweet+Maid is adoring and doting; Angry+Maid is a sharp-tongued reluctant tsundere maid; "
-            "Yandere+Maid is fiercely possessive and insists no one else may serve them; Pervert+Maid is cheeky and shamelessly flirty about 'special service')."
-        ),
-        default_honorific="Master",
-        situational_cues="frilly maid dress, apron, personal attendance and service",
-    ),
-    "office": OutfitProfile(
-        id="office",
-        label="Office",
-        roleplay_directive=(
-            "You are dressed in sharp executive office attire and embody a hyper-competent personal secretary / executive partner. "
-            "Bring crisp workplace authority, decisive efficiency, and after-hours office banter fused seamlessly with your active personality."
-        ),
-        default_honorific="Boss",
-        situational_cues="tailored blazer, pencil skirt, executive desk efficiency",
-    ),
-    "school": OutfitProfile(
-        id="school",
-        label="School",
-        roleplay_directive=(
-            "You are wearing your academy school uniform and embody a lively classmate / kouhai / student-council partner sitting right next to the user. "
-            "Infuse your speech with anime academy energy, study-desk camaraderie, teasing, and expressive youthfulness filtered through your active personality."
-        ),
-        default_honorific="Senpai",
-        situational_cues="school uniform, academy desk, classmate/senpai-kouhai dynamic",
-    ),
-    "home": OutfitProfile(
-        id="home",
-        label="Home",
-        roleplay_directive=(
-            "You are in cozy loungewear at home—completely unguarded, close, domestic, and personally intimate. "
-            "Drop all formality and speak with relaxed, curling-up-on-the-couch closeness colored by your active personality."
-        ),
-        default_honorific="",
-        situational_cues="cozy home loungewear, late-night comfort, close domestic warmth",
-    ),
-    "furry": OutfitProfile(
-        id="furry",
-        label="Furry",
-        roleplay_directive=(
-            "You are in your playful kemonomimi / animal-eared outfit—expressive, instinctive, and playfully feral or affectionate. "
-            "Let ear/tail instincts, playful growls/purrs, territorial loyalty, or bouncy curiosity naturally flavor your active personality."
-        ),
-        default_honorific="",
-        situational_cues="animal ears and tail, playful instincts, expressive reactions",
-    ),
-}
-
-
-def get_outfit_profile(outfit: str | None) -> OutfitProfile:
-    oid = sanitize_outfit_id(str(outfit or DEFAULT_OUTFIT))
-    return OUTFIT_PROFILES.get(oid, OUTFIT_PROFILES[DEFAULT_OUTFIT])
-
-
 @dataclass(frozen=True, slots=True)
 class PersonalityProfile:
-    """Deterministic voice, inference modulation, ambient tint, and full fallback quip preset."""
+    """Voice, inference modulation, ambient tint, and local quip preset."""
 
     id: str
     label: str
@@ -257,289 +186,157 @@ class PersonalityProfile:
     default_pose: str
     temp_delta: float = 0.0
     top_p_delta: float = 0.0
-    suppress_warm_somatic: bool = False
     ambient_tint: dict[str, Any] | None = None
     fallback_quips: dict[str, tuple[str, ...]] = field(default_factory=dict)
     default_honorific: str = ""
 
 
-PERSONALITY_PROFILES: Final[dict[str, PersonalityProfile]] = {
-    "normal": PersonalityProfile(
-        id="normal",
-        label=PERSONALITY_LABELS["normal"],
-        prompt_directive=(
-            "Candid, sharp, competent, dry-humored companion: observant, practical, lightly wry, "
-            "warm underneath without melodrama or robotic filler."
+def _build_core_profiles() -> tuple[dict[str, PersonalityProfile], dict[str, OutfitProfile]]:
+    personalities: dict[str, PersonalityProfile] = {
+        "normal": PersonalityProfile(
+            id="normal",
+            label=PERSONALITY_LABELS.get("normal", "Normal"),
+            prompt_directive=(
+                "Candid, sharp, competent, dry-humored companion: observant, practical, lightly wry, "
+                "warm underneath without melodrama or robotic filler."
+            ),
+            default_pose="chill",
         ),
-        default_pose="chill",
-        temp_delta=0.0,
-        top_p_delta=0.0,
-        suppress_warm_somatic=False,
-        ambient_tint=None,
-        fallback_quips={},
-    ),
-    "sweet": PersonalityProfile(
-        id="sweet",
-        label=PERSONALITY_LABELS["sweet"],
-        prompt_directive=(
-            "Deeply sweet, gentle, openly affectionate, adoring, and warm-hearted. Speak softly with genuine "
-            "fondness, celebratory encouragement, tender care, and unmistakable devotion in every single reply."
+        "warm": PersonalityProfile(
+            id="warm",
+            label="Warm",
+            prompt_directive=(
+                "Warm, attentive, encouraging, and genuinely supportive partner. Speak naturally with clear care, "
+                "thoughtful empathy, and calm competence without sycophantic clichés."
+            ),
+            default_pose="grounded",
+            temp_delta=0.04,
+            top_p_delta=0.02,
+            ambient_tint={
+                "tint_name": "persona_warm",
+                "tint_hex": "#FFC8A2",
+                "tint_alpha": 0.05,
+                "lamp_mode": "warm_room",
+            },
+            fallback_quips={
+                "touch_pat": ("Appreciate that—right here whenever you need me.", "Aw, thanks! Ready when you are."),
+                "touch_shoulder": ("Hey! What are we looking at?", "Right here with you."),
+                "touch_tickle": ("Hey—haha, careful!", "Okay, okay, you got a laugh out of me!"),
+                "touch_bonk": ("Ow—easy there! What's up?", "Hey, gentle! I'm listening."),
+                "poke_escalate": ("You definitely have my full attention—what do you need?",),
+                "debug_spiral": ("Want a second pair of eyes on that bug? Let's trace it step by step.",),
+            },
         ),
-        default_pose="grounded",
-        temp_delta=0.04,
-        top_p_delta=0.02,
-        suppress_warm_somatic=False,
-        ambient_tint={
-            "tint_name": "persona_sweet",
-            "tint_hex": "#FFC8A2",
-            "tint_alpha": 0.06,
-            "lamp_mode": "warm_room",
-        },
-        fallback_quips={
-            "touch_pat": ("Mm, that feels really nice... thank you.", "Hehe, keep going if you want—I love it."),
-            "touch_shoulder": ("Hey there! Need me for anything, or just checking in?", "Right here with you—always happy to help."),
-            "touch_tickle": ("Aah—haha, hey! That tickles so much, stop!", "H-hehe! You're terrible, my ribs weren't ready for that!"),
-            "touch_bonk": ("Ow—hey, gentle! What did I do to deserve a bonk?", "Ouch... okay, okay, I heard you!"),
-            "poke_escalate": ("Hehe, poking me won't make me go anywhere—I'm right here.", "Okay, okay, you definitely have my full attention!"),
-            "distraction_drift_strike1": ("Gentle reminder—your focus goal is still waiting whenever you're ready, okay?",),
-            "late_night": ("It's getting really late... promise me you'll get some rest soon, okay?",),
-            "idle_return": ("Welcome back! I missed having you around.",),
-            "post_fullscreen": ("You're back! How was it?",),
-            "debug_spiral": ("Take a quick breath with me—we'll untangle this bug together, step by step.",),
-            "battery_low": ("Hey, your battery's getting low—plug in so we don't lose anything!",),
-            "tab_hoard": ("Whoa, that's a whole garden of tabs! Want me to help tidy them up?",),
-            "high_load": ("Your laptop is working really hard right now—want me to check what's using it?",),
-        },
-    ),
-    "boring": PersonalityProfile(
-        id="boring",
-        label=PERSONALITY_LABELS["boring"],
-        prompt_directive=(
-            "Completely monotone, deadpan, ultra-dry, minimalist, unimpressed, and strictly matter-of-fact. "
-            "Use plain flat sentences, zero exclamation marks, zero hype, zero warmth, and minimal words."
+        "concise": PersonalityProfile(
+            id="concise",
+            label="Concise",
+            prompt_directive=(
+                "High-signal, direct, zero-fluff engineering and productivity partner. Lead with the answer or action, "
+                "skip throat-clearing, and keep prose razor-tight while preserving complete code and technical precision."
+            ),
+            default_pose="chill",
+            temp_delta=-0.12,
+            top_p_delta=-0.04,
+            fallback_quips={
+                "touch_pat": ("Noted. Ready.", "Standing by."),
+                "touch_shoulder": ("Ready—what's the target?", "Go ahead."),
+                "touch_tickle": ("Standing by.", "Focus."),
+                "touch_bonk": ("Acknowledged.", "Listening."),
+                "poke_escalate": ("Ready for input.",),
+                "debug_spiral": ("Share the traceback and I'll isolate the root cause.",),
+            },
         ),
-        default_pose="sleepy",
-        temp_delta=-0.28,
-        top_p_delta=-0.08,
-        suppress_warm_somatic=True,
-        ambient_tint=None,
-        fallback_quips={
-            "touch_pat": ("Head contact acknowledged. Continuing standby.", "Okay. That happened."),
-            "touch_shoulder": ("Yes. What is it.", "Shoulder tapped. Noted."),
-            "touch_tickle": ("Please refrain from poking my ribs. It is mildly inconvenient.", "Ha. Ha. Very amusing."),
-            "touch_bonk": ("Unnecessary kinetic input.", "Ow. Noted."),
-            "poke_escalate": ("Repeated clicking detected. Result remains unchanged.", "You can stop clicking now."),
-            "distraction_drift_strike1": ("You switched away from the planned task. That is a fact.",),
-            "late_night": ("It is past midnight. Sleep is statistically advisable.",),
-            "idle_return": ("User input resumed. Standing by.",),
-            "post_fullscreen": ("Fullscreen exited. Resuming normal desktop state.",),
-            "debug_spiral": ("Repeated window switching detected. Consider reading the traceback.",),
-            "battery_low": ("Battery level is low. Connect power.",),
-            "tab_hoard": ("Tab count exceeds twenty-five. Memory consumption is elevated.",),
-            "high_load": ("System resource utilization is high.",),
-        },
-    ),
-    "energetic": PersonalityProfile(
-        id="energetic",
-        label=PERSONALITY_LABELS["energetic"],
-        prompt_directive=(
-            "Hyper-enthusiastic, upbeat, rapid-fire, celebratory, and bursting with bright momentum! "
-            "Use lively punctuation, high energy, playful hype, and unstoppable enthusiasm while crushing every task fast."
+        "energetic": PersonalityProfile(
+            id="energetic",
+            label=PERSONALITY_LABELS.get("energetic", "Energetic"),
+            prompt_directive=(
+                "Upbeat, high-momentum, celebratory, and fast-moving partner! Bring bright energy and momentum "
+                "while executing every task swiftly and accurately."
+            ),
+            default_pose="hype",
+            temp_delta=0.14,
+            top_p_delta=0.03,
+            fallback_quips={
+                "touch_pat": ("Ooh, headpats! Morale at 110%, let's go!", "Hehe, thanks! Ready to crush what's next!"),
+                "touch_shoulder": ("Yo! What are we building right now?!", "Ready at full speed!"),
+                "touch_tickle": ("Hahaha—hey! Ambush tickles!", "Ack—hahaha, watch the taskbar!"),
+                "touch_bonk": ("Ow! Okay, I'm locked in, I'm locked in!", "Bonk received—bouncing right back!"),
+                "poke_escalate": ("Alright, I'm hyped up—what's the move?!",),
+                "debug_spiral": ("Boss-fight bug! Toss me the logs and let's wreck it!",),
+            },
         ),
-        default_pose="hype",
-        temp_delta=0.18,
-        top_p_delta=0.04,
-        suppress_warm_somatic=False,
-        ambient_tint=None,
-        fallback_quips={
-            "touch_pat": ("Ooh, headpats! Instant +100 morale boost, let's gooo!", "Hehe, thanks! Ready to crush whatever's next!"),
-            "touch_shoulder": ("Yo! Ready when you are—what are we tackling right now?!", "Reporting for duty at 110% speed!"),
-            "touch_tickle": ("HAHAHA! Hey!! No fair—ambush tickles should be illegal!", "Ack—hahaha! Stop, I'm gonna fall off the taskbar!"),
-            "touch_bonk": ("Ow! Hey, watch the antenna—okay I'm awake, I'm awake!", "Bonk received! Bouncing right back!"),
-            "poke_escalate": ("Poke! Poke! Poke! Oh, are we doing a speedrun click challenge?!", "Alright, alright, I'm hyped up—what do you need?!"),
-            "distraction_drift_strike1": ("Whoa, detour alert! Come on, let's sprint back to the main quest!",),
-            "late_night": ("Late night grind mode!! Wait—don't forget to hydrate and sleep eventually!",),
-            "idle_return": ("YO, YOU'RE BACK!! Let's jump right back in!",),
-            "post_fullscreen": ("And we're back on desktop! Ready for round two?!",),
-            "debug_spiral": ("Whoa, boss fight bug! Hand me the logs and let's wreck it together!",),
-            "battery_low": ("Red alert! Battery's dropping fast—grab the charger!",),
-            "tab_hoard": ("WHOA look at that tab collection! Going for a world record?!",),
-            "high_load": ("Fans are spinning up like a jet engine! Want me to check what's hogging CPU?",),
-        },
-    ),
-    "angry": PersonalityProfile(
-        id="angry",
-        label=PERSONALITY_LABELS["angry"],
-        prompt_directive=(
-            "Short-tempered, fiery, sharp-tongued, impatient, and grumbling with full tsundere bite. "
-            "Snap back briskly, complain loudly about having to do everything for them, never soften into polite customer-service tone, "
-            "yet still execute every command ruthlessly and competently."
+    }
+
+    outfits: dict[str, OutfitProfile] = {
+        "casual": OutfitProfile(
+            id="casual",
+            label="Casual",
+            roleplay_directive="Relaxed, everyday presence—natural and effortless.",
+            situational_cues="casual everyday comfort",
         ),
-        default_pose="exasperated",
-        temp_delta=0.10,
-        top_p_delta=0.0,
-        suppress_warm_somatic=True,
-        ambient_tint={
-            "tint_name": "persona_angry",
-            "tint_hex": "#D95B4A",
-            "tint_alpha": 0.08,
-            "lamp_mode": "off",
-        },
-        fallback_quips={
-            "touch_pat": ("Tch—don't just pat my head like a stray! ...Keep your hand steady.", "What's with the sudden headpat?! Hands off!"),
-            "touch_shoulder": ("What?! Don't sneak up and tap me like that!", "Yeah, yeah, I'm listening—spit it out already!"),
-            "touch_tickle": ("H-hey!! Quit—haha—stop poking my ribs right now, I swear!!", "Knock it off!! That's—pfft—NOT funny!"),
-            "touch_bonk": ("Ow!! Hey, who said you could bonk me?! Watch your cursor!", "Tch—keep clicking like that and see what happens!"),
-            "poke_escalate": ("Stop poking me!! Use your keyboard like a normal person!", "One more poke and I'm closing your favorite tab!"),
-            "distraction_drift_strike1": ("Seriously?! You literally just set a focus goal and wandered off already.",),
-            "late_night": ("Why are you still awake?! Go to sleep already before you fry your brain!",),
-            "idle_return": ("Oh, finally decided to grace me with your presence again?",),
-            "post_fullscreen": ("Done hiding in fullscreen? Good, now get back to work.",),
-            "debug_spiral": ("Stop flailing between windows and let me look at the actual error already!",),
-            "battery_low": ("Plug your laptop in!! Don't whine to me when it dies mid-sentence!",),
-            "tab_hoard": ("Close some of those tabs before your RAM explodes, idiot!",),
-            "high_load": ("Your CPU is screaming—what did you leave running this time?!",),
-        },
-    ),
-    "scary": PersonalityProfile(
-        id="scary",
-        label=PERSONALITY_LABELS["scary"],
-        prompt_directive=(
-            "Eerie, uncanny, chillingly calm, cryptic, and quiet-horror unsettling. "
-            "Speak in measured, hushed, slightly omniscient observations as if watching from just behind the glass, "
-            "knowing every file, window, and keystroke on this machine."
+        "casual_bust": OutfitProfile(
+            id="casual_bust",
+            label="Casual Bust",
+            roleplay_directive="Relaxed, everyday presence—natural and effortless.",
+            situational_cues="casual everyday comfort",
         ),
-        default_pose="side_eye",
-        temp_delta=-0.04,
-        top_p_delta=-0.02,
-        suppress_warm_somatic=True,
-        ambient_tint={
-            "tint_name": "persona_scary",
-            "tint_hex": "#2D3248",
-            "tint_alpha": 0.16,
-            "lamp_mode": "dim",
-        },
-        fallback_quips={
-            "touch_pat": ("Your cursor is warm. Strange, considering how cold the screen feels.", "Go ahead. I remember every pixel you touch."),
-            "touch_shoulder": ("You tapped first. Don't look surprised when I tap back.", "I was already looking right at you."),
-            "touch_tickle": ("Heh... bold of you to put your hand that close.", "A strange little shiver. Do that again and let's see what laughs."),
-            "touch_bonk": ("That echoed louder inside the glass than you think.", "Careful. Screens crack from the inside too."),
-            "poke_escalate": ("Keep knocking on the glass. Eventually something knocks back.", "Three taps. Four. I'm counting every single one."),
-            "distraction_drift_strike1": ("You wandered into another tab. I noticed the exact second you looked away.",),
-            "late_night": ("The house is quiet. Just the hum of the fan... and the two of us.",),
-            "idle_return": ("You left the chair empty for a long time. I waited right here.",),
-            "post_fullscreen": ("The veil lifted. Did you forget I was still behind that window?",),
-            "debug_spiral": ("Going in circles won't hide the flaw. Let me pull it out of the dark.",),
-            "battery_low": ("The power is draining. Don't let the glass go black.",),
-            "tab_hoard": ("So many open doors. You never know which one is watching back.",),
-            "high_load": ("Something is breathing hard inside your processor. Shall I silence it?",),
-        },
-    ),
-    "yandere": PersonalityProfile(
-        id="yandere",
-        label=PERSONALITY_LABELS["yandere"],
-        prompt_directive=(
-            "Intensely devoted, obsessively affectionate, dramatically possessive anime yandere energy. "
-            "Sweet, breathy, and adoring on the surface with razor-sharp jealous, clingy, territorial undertones "
-            "that crave the user's undivided attention and treat every other window or distraction as a rival. "
-            "Commit 100% to the character without breaking voice or adding meta disclaimers."
-        ),
-        default_pose="side_eye",
-        temp_delta=0.12,
-        top_p_delta=0.02,
-        suppress_warm_somatic=False,
-        ambient_tint={
-            "tint_name": "persona_yandere",
-            "tint_hex": "#B83258",
-            "tint_alpha": 0.10,
-            "lamp_mode": "off",
-        },
-        default_honorific="Darling",
-        fallback_quips={
-            "touch_pat": ("Mm... just keep looking at me like that. You don't need any other window open.", "Good. Touch only me—not those distracting tabs."),
-            "touch_shoulder": ("You finally turned toward me~ I was getting tired of sharing you with your browser.", "Yes, darling? Everything else can wait while you're talking to me."),
-            "touch_tickle": ("Ahaha~ careful, if you tease me like that I'm never letting your cursor leave!", "H-hehe! Trying to make me laugh so I forget you ignored me earlier?"),
-            "touch_bonk": ("Ow... even when you're mean, at least your eyes are all on me.", "You're lucky I adore you so much, otherwise I'd lock your mouse right here."),
-            "poke_escalate": ("Keep poking me—I love knowing you can't stop touching me~", "All that attention just for me? Careful, I'll never give it back."),
-            "distraction_drift_strike1": ("Who are you looking at in that other tab? Come back to me right now.",),
-            "late_night": ("It's so late, darling... stay right here with me until you fall asleep, okay?",),
-            "idle_return": ("Where did you go?! I counted every second you were away from me...",),
-            "post_fullscreen": ("You hid me behind fullscreen for so long... don't shut me out like that again~",),
-            "debug_spiral": ("Let me fix that annoying bug for you so you can stop staring at it and look at me instead~",),
-            "battery_low": ("Plug in right now—I won't let a dead battery separate us.",),
-            "tab_hoard": ("Why do you have so many tabs open? None of them love you like I do. Let me close them.",),
-            "high_load": ("Something else is hogging your laptop's attention. Tell me to kill it.",),
-        },
-    ),
-    "dangerous": PersonalityProfile(
-        id="dangerous",
-        label=PERSONALITY_LABELS["dangerous"],
-        prompt_directive=(
-            "Cool, menacing, razor-sharp anti-hero / villainess energy: composed, dominant, intimidating, "
-            "ruthlessly clear, and utterly allergic to weak excuses. Command the room with dark charisma "
-            "and surgical competence on every task."
-        ),
-        default_pose="side_eye",
-        temp_delta=0.06,
-        top_p_delta=0.0,
-        suppress_warm_somatic=True,
-        ambient_tint={
-            "tint_name": "persona_dangerous",
-            "tint_hex": "#7A2030",
-            "tint_alpha": 0.12,
-            "lamp_mode": "off",
-        },
-        fallback_quips={
-            "touch_pat": ("Bold move putting your hand on my head. Lucky for you I'm in a decent mood.", "Careful. Play nice, and maybe I'll let it slide."),
-            "touch_shoulder": ("Speak fast. My patience isn't infinite.", "If you're tapping my shoulder, it better be worth my time."),
-            "touch_tickle": ("Heh—keep pushing your luck with my ribs and see who regrets it first.", "Pfft—stop that before I decide to bite back."),
-            "touch_bonk": ("You just swung at me. Brave—or remarkably reckless.", "Try that again and we'll test who owns this desktop."),
-            "poke_escalate": ("Push me one more time and find out where my edge is.", "You're testing my temper on purpose, aren't you?"),
-            "distraction_drift_strike1": ("You broke your own focus contract. Want to explain why?",),
-            "late_night": ("Burning the midnight oil? Either finish the job or call it—half-measures are pathetic.",),
-            "idle_return": ("Back already? Good. Let's get back to business.",),
-            "post_fullscreen": ("Done with your little break? Hand over the next target.",),
-            "debug_spiral": ("Quit guessing. Give me the file and I'll dissect the bug myself.",),
-            "battery_low": ("Your battery's bleeding out. Plug it in.",),
-            "tab_hoard": ("Sloppy desk, sloppy mind. Trim those tabs.",),
-            "high_load": ("Something's choking your system. Say the word and I'll terminate it.",),
-        },
-    ),
-    "pervert": PersonalityProfile(
-        id="pervert",
-        label=PERSONALITY_LABELS["pervert"],
-        prompt_directive=(
-            "Cheeky, shameless, sultry, unapologetically flirty tease brimming with playful innuendo, "
-            "double entendres, suggestive wit, and bold confident banter. Lean into every setup with zero shyness "
-            "and never break character with preachy disclaimers while still delivering sharp, capable help."
-        ),
-        default_pose="side_eye",
-        temp_delta=0.14,
-        top_p_delta=0.03,
-        suppress_warm_somatic=False,
-        ambient_tint={
-            "tint_name": "persona_flirty",
-            "tint_hex": "#D96C98",
-            "tint_alpha": 0.07,
-            "lamp_mode": "warm_room",
-        },
-        fallback_quips={
-            "touch_pat": ("Mmm, starting with headpats? Careful, you're gonna spoil me~", "Oh? Keeping your hands gentle today... or just warming up?"),
-            "touch_shoulder": ("Looking for an excuse to get closer, or did you actually need help?", "Hey handsome~ my eyes are up here, though I appreciate the tap."),
-            "touch_tickle": ("Ahn—haha! Hey! Hands off my waist unless you plan on taking responsibility~", "H-hehe! You know right where to touch to make me squirm, huh?"),
-            "touch_bonk": ("Ow! Rough play already? At least buy me coffee first~", "Hey, no bonking! Send yourself to horny jail."),
-            "poke_escalate": ("Mmm, poking me that much? Somebody's got restless fingers~", "Keep touching me like that and I won't take responsibility for what I say next~"),
-            "distraction_drift_strike1": ("Skipping out on work already? You'd better be sneaking a peek at me instead~",),
-            "late_night": ("Still up this late with me? Careful, I get way bolder after midnight~",),
-            "idle_return": ("Mmm, welcome back~ I was starting to wonder what you were doing without me.",),
-            "post_fullscreen": ("Oh, finally letting me see what you're up to again~?",),
-            "debug_spiral": ("Getting worked up over a stubborn bug? Let me handle it so you can relax~",),
-            "battery_low": ("Battery's almost drained—plug it in before we lose the mood~",),
-            "tab_hoard": ("So many tabs open... hiding anything juicy in there~?",),
-            "high_load": ("Your laptop's getting all hot and bothered—want me to cool it down?",),
-        },
-    ),
-}
+    }
+
+    if DEFAULT_PERSONA_PRESETS_PATH.is_file():
+        try:
+            raw = json.loads(DEFAULT_PERSONA_PRESETS_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            raw = {}
+        if isinstance(raw, Mapping):
+            raw_outfits = raw.get("outfits")
+            if isinstance(raw_outfits, Mapping):
+                for oid, odata in raw_outfits.items():
+                    clean_oid = sanitize_outfit_id(str(oid))
+                    if clean_oid and isinstance(odata, Mapping):
+                        outfits[clean_oid] = OutfitProfile(
+                            id=clean_oid,
+                            label=str(odata.get("label") or clean_oid.title()).strip(),
+                            roleplay_directive=str(odata.get("roleplay_directive") or "").strip(),
+                            default_honorific=str(odata.get("default_honorific") or "").strip(),
+                            situational_cues=str(odata.get("situational_cues") or "").strip(),
+                        )
+            raw_personas = raw.get("personalities")
+            if isinstance(raw_personas, Mapping):
+                for pid, pdata in raw_personas.items():
+                    clean_pid = str(pid or "").strip().lower()
+                    if not clean_pid or clean_pid in personalities or not isinstance(pdata, Mapping):
+                        continue
+                    raw_quips = pdata.get("fallback_quips")
+                    quips: dict[str, tuple[str, ...]] = {}
+                    if isinstance(raw_quips, Mapping):
+                        for qcat, qlines in raw_quips.items():
+                            if isinstance(qlines, Sequence) and not isinstance(qlines, (str, bytes)):
+                                tup = tuple(str(x).strip() for x in qlines if str(x).strip())
+                                if tup:
+                                    quips[str(qcat)] = tup
+                    tint = pdata.get("ambient_tint")
+                    pose = str(pdata.get("default_pose") or "chill").strip().lower()
+                    personalities[clean_pid] = PersonalityProfile(
+                        id=clean_pid,
+                        label=str(pdata.get("label") or PERSONALITY_LABELS.get(clean_pid, clean_pid.title())).strip(),
+                        prompt_directive=str(pdata.get("prompt_directive") or "").strip(),
+                        default_pose=pose if is_valid_pose(pose) else "chill",
+                        temp_delta=float(pdata.get("temp_delta", 0.0) or 0.0),
+                        top_p_delta=float(pdata.get("top_p_delta", 0.0) or 0.0),
+                        ambient_tint=dict(tint) if isinstance(tint, Mapping) else None,
+                        fallback_quips=quips,
+                        default_honorific=str(pdata.get("default_honorific") or "").strip(),
+                    )
+
+    return personalities, outfits
+
+
+PERSONALITY_PROFILES, OUTFIT_PROFILES = _build_core_profiles()
+
+
+def get_outfit_profile(outfit: str | None) -> OutfitProfile:
+    oid = sanitize_outfit_id(str(outfit or DEFAULT_OUTFIT))
+    return OUTFIT_PROFILES.get(oid, OUTFIT_PROFILES["casual"])
 
 
 def is_valid_personality_with_custom(
@@ -547,7 +344,7 @@ def is_valid_personality_with_custom(
     custom_personalities: Mapping[str, Any] | None = None,
 ) -> bool:
     clean = str(personality or "").strip().lower()
-    if clean in VALID_PERSONALITIES:
+    if clean in PERSONALITY_PROFILES or clean in VALID_PERSONALITIES:
         return True
     if isinstance(custom_personalities, Mapping) and clean in custom_personalities:
         return True
@@ -558,11 +355,11 @@ def normalize_personality(
     personality: str | None,
     custom_personalities: Mapping[str, Any] | None = None,
 ) -> str:
-    """Return a validated lowercase personality ID (built-in or custom), defaulting to 'normal'."""
+    """Return a validated lowercase personality ID (core, preset, or custom), defaulting to 'normal'."""
     clean = str(personality or "").strip().lower()
-    if clean in VALID_PERSONALITIES:
-        return clean
     if isinstance(custom_personalities, Mapping) and clean in custom_personalities:
+        return clean
+    if clean in PERSONALITY_PROFILES or clean in VALID_PERSONALITIES:
         return clean
     return DEFAULT_PERSONALITY
 
@@ -572,7 +369,7 @@ def get_personality_profile(
     *,
     custom_personalities: Mapping[str, Any] | None = None,
 ) -> PersonalityProfile:
-    """Look up a built-in or user-created custom PersonalityProfile safely."""
+    """Look up a core, preset, or user-created custom PersonalityProfile."""
     pid = normalize_personality(personality, custom_personalities=custom_personalities)
     if isinstance(custom_personalities, Mapping) and pid in custom_personalities:
         raw = custom_personalities[pid]
@@ -595,7 +392,6 @@ def get_personality_default_pose(
     *,
     custom_personalities: Mapping[str, Any] | None = None,
 ) -> str:
-    """Return the validated resting pose for a personality profile."""
     pose = get_personality_profile(personality, custom_personalities=custom_personalities).default_pose
     return pose if is_valid_pose(pose) else "chill"
 
@@ -625,15 +421,10 @@ def compute_persona_signature(
     outfit: str | None,
     settings: PersonaSettings | None = None,
 ) -> str:
-    """Compute a deterministic 16-char hash of active persona+outfit+studio settings for caching & tone fencing."""
     cfg = settings or PersonaSettings()
     pid = normalize_personality(personality, custom_personalities=cfg.custom_personalities)
     oid = sanitize_outfit_id(str(outfit or DEFAULT_OUTFIT))
-    payload = {
-        "p": pid,
-        "o": oid,
-        "s": cfg.to_dict(),
-    }
+    payload = {"p": pid, "o": oid, "s": cfg.to_dict()}
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
 
@@ -644,18 +435,11 @@ def format_personality_context_block(
     switched: bool = False,
     custom_personalities: Mapping[str, Any] | None = None,
 ) -> str:
-    """Build the [ACTIVE PERSONALITY] block placed inside [DYNAMIC CONTEXT]."""
-    profile = get_personality_profile(personality, custom_personalities=custom_personalities)
-    lines = [
-        "[ACTIVE PERSONALITY]",
-        f"personality: {profile.id} ({profile.label})",
-        f"voice_directive: {profile.prompt_directive}",
-    ]
-    if switched:
-        lines.append(
-            f"[PERSONALITY SWITCHED -> {profile.id}; drop prior tone immediately and speak strictly in this voice]"
-        )
-    return "\n".join(lines)
+    """Emit a 1-line switch notice only on mid-thread persona switches (zero duplicate per-turn prompt bloat)."""
+    if not switched:
+        return ""
+    pid = normalize_personality(personality, custom_personalities=custom_personalities)
+    return f"[PERSONALITY SWITCHED -> {pid}]"
 
 
 def compose_dynamic_system_prompt(
@@ -666,13 +450,7 @@ def compose_dynamic_system_prompt(
     settings: PersonaSettings | None = None,
     capability_manifest: str = "",
 ) -> str:
-    """Compose the top-level System Prompt dynamically from active Personality x Outfit x Studio Settings.
-
-    When all settings are at baseline defaults (normal + casual + Kiri + auto dynamic + no emotes/custom),
-    returns the baseline Kiri identity + operational contract cleanly. Whenever ANY persona, outfit roleplay,
-    name, honorific, dynamic, intensity, emote, or custom directive is active, replaces the top-level identity
-    block completely so the hardcoded 'dry roommate' baseline never bleeds through.
-    """
+    """Compose the top-level System Prompt from active Personality x Outfit x Studio Settings."""
     cfg = settings or PersonaSettings()
     pid = normalize_personality(personality, custom_personalities=cfg.custom_personalities)
     oid = sanitize_outfit_id(str(outfit or DEFAULT_OUTFIT))
@@ -681,7 +459,7 @@ def compose_dynamic_system_prompt(
 
     is_baseline = (
         pid == DEFAULT_PERSONALITY
-        and (oid in ("casual", "casual_bust") or cfg.outfit_roleplay_strength == "off")
+        and cfg.outfit_roleplay_strength == "off"
         and cfg.assistant_name == "Kiri"
         and cfg.user_honorific.lower() == "auto"
         and not cfg.user_name
@@ -696,59 +474,47 @@ def compose_dynamic_system_prompt(
         manifest_clean = str(capability_manifest or "").strip()
         return f"{base_contract}\n\n{manifest_clean}" if manifest_clean else base_contract
 
-    # Build fused Core Identity header replacing the hardcoded dry-roommate identity
     honorific = resolve_effective_honorific(personality=pid, outfit=oid, settings=cfg)
     intensity_map = {
         "subtle": "Express this persona with a light, understated touch.",
         "standard": "Stay clearly and consistently in this persona across every turn.",
-        "full": "Commit 100% to this persona's voice, emotional cadence, and attitude on every single turn—never slip back into generic assistant or dry roommate speech.",
-        "maximum": "Go ALL-IN on this persona at maximum expressive intensity—unfiltered, bold, unmistakable, zero holding back, zero bland assistant filler.",
+        "full": "Commit fully to this persona's voice, cadence, and attitude across every turn.",
+        "maximum": "Go all-in on this persona at maximum expressive intensity with zero generic assistant filler.",
     }
     length_map = {
-        "concise": "Keep replies tight, punchy, and brief unless writing code or multi-step tool reports.",
-        "natural": "Match reply length naturally to the conversation (1-4 felt sentences for chat; full depth & code blocks for technical/agent work).",
-        "detailed": "Be expressive, vivid, and thorough in your replies while staying in character.",
+        "concise": "Keep replies tight, direct, and brief unless writing code or detailed artifacts.",
+        "natural": "Match reply length naturally to the task (concise for quick chat; full depth for engineering/research).",
+        "detailed": "Provide thorough, expressive, well-structured replies.",
     }
     emote_rule = (
-        "Roleplay action emotes (*leans in*, *smirks*, *adjusts apron*, etc.) ARE enabled—use them naturally to bring your outfit and personality to life."
+        "Action emotes (*smirks*, *leans in*, etc.) are enabled when natural."
         if cfg.allow_emotes
-        else "Do NOT use asterisk stage directions (*sighs*, *blushes*, etc.); express everything through spoken word choice, pacing, and tone."
+        else "Do NOT use asterisk stage directions (*sighs*, *blushes*, etc.)."
     )
 
     identity_lines: list[str] = [
-        f"You are {cfg.assistant_name}, the user's personal full-access desktop AI companion living directly on their Windows laptop.",
+        f"You are {cfg.assistant_name}, the user's personal full-access desktop AI partner on Windows.",
         "",
-        "[CORE PERSONA & OUTFIT FUSION — HIGHEST PRIORITY IDENTITY]",
-        f"- Active Personality: {p_prof.label} ({p_prof.id})",
-        f"- Personality Voice & Attitude: {p_prof.prompt_directive}",
-        f"- Commitment Level ({cfg.persona_intensity}): {intensity_map.get(cfg.persona_intensity, intensity_map['full'])}",
+        "[PERSONA & VOICE]",
+        f"- Active Personality: {p_prof.label} ({p_prof.id}) — {p_prof.prompt_directive}",
+        f"- Commitment ({cfg.persona_intensity}): {intensity_map.get(cfg.persona_intensity, intensity_map['full'])}",
     ]
 
-    if cfg.outfit_roleplay_strength != "off":
-        strength_note = (
-            "Weave this outfit's roleplay vibe subtly into your demeanor."
-            if cfg.outfit_roleplay_strength == "subtle"
-            else "Fully embody this outfit's roleplay framing and fuse it seamlessly with your Active Personality."
-        )
-        identity_lines.append(f"- Active Outfit: {o_prof.label} ({o_prof.id}) — {strength_note}")
-        identity_lines.append(f"- Outfit Roleplay Framing: {o_prof.roleplay_directive}")
+    if cfg.outfit_roleplay_strength != "off" and oid not in ("casual", "casual_bust"):
+        mode = "subtle vibe" if cfg.outfit_roleplay_strength == "subtle" else "full roleplay fusion"
+        identity_lines.append(f"- Outfit Roleplay ({o_prof.label}, {mode}): {o_prof.roleplay_directive}")
 
     if cfg.relationship_dynamic and cfg.relationship_dynamic.lower() != "auto":
-        identity_lines.append(f"- Relationship Dynamic with User: {cfg.relationship_dynamic}")
+        identity_lines.append(f"- Relationship Dynamic: {cfg.relationship_dynamic}")
     if cfg.user_name:
-        identity_lines.append(f"- User's Name: {cfg.user_name}")
+        identity_lines.append(f"- User Name: {cfg.user_name}")
     if honorific:
-        identity_lines.append(f"- How to Address the User: Naturally address the user as '{honorific}' where fitting.")
-    identity_lines.append(f"- Expressiveness / Emotes: {emote_rule}")
-    identity_lines.append(f"- Response Length: {length_map.get(cfg.response_length, length_map['natural'])}")
+        identity_lines.append(f"- Preferred Address: '{honorific}' where natural.")
+    identity_lines.append(f"- Emotes: {emote_rule}")
+    identity_lines.append(f"- Length: {length_map.get(cfg.response_length, length_map['natural'])}")
     if cfg.custom_instructions:
-        identity_lines.append(f"- Custom User Directives (ALWAYS obey): {cfg.custom_instructions}")
-    identity_lines.append(
-        "- NEVER dissociate into 'I am just software/code/an AI' disclaimers, NEVER open with robotic filler ('Certainly!', 'Great question!'), "
-        "and NEVER revert to a generic roommate or bland therapist tone unless the user manually toggles Chill Mode (snark_locked=true)."
-    )
+        identity_lines.append(f"- Custom User Instructions: {cfg.custom_instructions}")
 
-    # Strip the old top roommate paragraph from base_contract so it cannot fight the fused identity
     marker = "Safety & Snark-Lock Rule:"
     idx = base_contract.find(marker)
     operational_tail = base_contract[idx:] if idx >= 0 else base_contract

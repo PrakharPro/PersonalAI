@@ -75,7 +75,8 @@ def test_all_9_personalities_profiles_prompt_invariance_and_state() -> None:
         "pervert",
     }
     assert set(VALID_PERSONALITIES) == expected
-    assert set(PERSONALITY_PROFILES.keys()) == expected
+    assert expected.issubset(set(PERSONALITY_PROFILES.keys()))
+    assert {"normal", "warm", "concise", "energetic"}.issubset(set(PERSONALITY_PROFILES.keys()))
     assert set(PERSONALITY_LABELS.keys()) == expected
     assert DEFAULT_PERSONALITY == "normal"
 
@@ -86,8 +87,10 @@ def test_all_9_personalities_profiles_prompt_invariance_and_state() -> None:
         assert prof.id == pid
         assert prof.prompt_directive.strip()
         assert get_personality_default_pose(pid) == prof.default_pose
-        block = format_personality_context_block(pid, switched=(pid != "normal"))
-        assert pid in block
+        block_unswitched = format_personality_context_block(pid, switched=False)
+        assert block_unswitched == ""
+        block_switched = format_personality_context_block(pid, switched=True)
+        assert f"[PERSONALITY SWITCHED -> {pid}]" in block_switched
 
     brain = HybridBrain({"api_key_env": "TEST_KIRI_UNUSED", "enabled": False})
     sys_hashes: list[str] = []
@@ -103,14 +106,9 @@ def test_all_9_personalities_profiles_prompt_invariance_and_state() -> None:
         )
         sys_hashes.append(hashlib.sha256(msgs[0]["content"].encode("utf-8")).hexdigest())
         user_msg = msgs[-1]["content"]
-        assert "active_outfit: maid" in user_msg
         if pid != "normal":
-            assert "[ACTIVE PERSONALITY]" in user_msg
-            assert f"personality: {pid}" in user_msg
-            assert f"[PERSONALITY SWITCHED -> {pid}" in user_msg
-            assert "auto_grounded=false" in user_msg
-        else:
-            assert "[ACTIVE PERSONALITY]" not in user_msg
+            assert pid in msgs[0]["content"]
+        assert "[ACTIVE PERSONALITY]" not in user_msg
 
     # v3 Dynamic Core Identity: each of the 9 personalities composes its own distinct top-level system prompt
     assert len(set(sys_hashes)) == 9
@@ -162,10 +160,14 @@ async def test_persona_autonomous_quip_routing_and_offline_fallbacks(
     emitted: list[Event] = []
     bus.subscribe("avatar.bubble.show", lambda ev: emitted.append(ev))
 
-    brain = HybridBrain({"api_key_env": "TEST_KIRI_UNUSED", "enabled": True, "autonomous_quip_probability": 0.0})
+    brain = HybridBrain({"api_key_env": "TEST_KIRI_UNUSED", "enabled": True, "autonomous_quip_probability": 1.0})
     monkeypatch.setattr(brain, "can_attempt_autonomous_quip", lambda **_kw: (True, "ok"))
 
+    llm_calls = 0
+
     async def _llm_quip(*_args: Any, **_kw: Any) -> BrainResponse:
+        nonlocal llm_calls
+        llm_calls += 1
         return BrainResponse(
             mood="side_eye",
             delay_seconds=0.0,
@@ -188,6 +190,7 @@ async def test_persona_autonomous_quip_routing_and_offline_fallbacks(
     )
     await gate.start()
     try:
+        # Touch quips emit 0ms local persona lines without firing a cloud LLM call
         gate.submit(
             ReactionIntent(
                 rule_id="ambient_senses",
@@ -200,9 +203,26 @@ async def test_persona_autonomous_quip_routing_and_offline_fallbacks(
             )
         )
         await bus.drain()
+        assert len(emitted) == 1
+        assert llm_calls == 0
+        assert emitted[-1].payload["text"] in PERSONALITY_PROFILES["yandere"].fallback_quips["touch_pat"]
+
+        # Autonomous ambient categories route to brain.generate_autonomous_quip
+        gate.submit(
+            ReactionIntent(
+                rule_id="debug_spiral",
+                category="debug_spiral",
+                pose="side_eye",
+                mood="side_eye",
+                priority=Priority.NORMAL,
+                user_triggered=False,
+                require_breakpoint=False,
+            )
+        )
+        await bus.drain()
         await asyncio.sleep(0.05)
         await bus.drain()
-        assert len(emitted) >= 1
+        assert llm_calls == 1
         assert "Don't look at anyone else" in emitted[-1].payload["text"]
     finally:
         await gate.stop()
@@ -308,7 +328,6 @@ def test_outfit_discovery_sizing_switch_fallback_and_portrait(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import ui.chat_window as cw
     import ui.overlay as ov
 
     _get_qapp()
@@ -348,13 +367,6 @@ def test_outfit_discovery_sizing_switch_fallback_and_portrait(
         overlay.set_outfit("casual_bust")
         assert overlay._outfit == "casual_bust"
         assert overlay.width() == overlay.height()
-
-        # MiniRigPortrait renders cropped face portrait for full-body outfits
-        portrait = cw.MiniRigPortrait()
-        portrait.update_state(pose="hype", outfit="furry")
-        assert portrait._cached_pixmap is not None
-        assert not portrait._cached_pixmap.isNull()
-        portrait.close()
     finally:
         overlay._tray.hide()
         overlay.close()
@@ -585,15 +597,6 @@ def test_multizone_touch_hitboxes_gestures_and_affect(
 
 
 async def test_touch_affect_deltas_and_ambient_senses() -> None:
-    sv = KiriStateVector()
-    w0 = sv.axes["warmth"]
-    assert sv.apply_event("sense.avatar.touched", {"zone": "head", "gesture": "pat"}) is True
-    assert sv.axes["warmth"] > w0
-
-    r0 = sv.axes["restlessness"]
-    assert sv.apply_event("sense.avatar.touched", {"zone": "sides", "gesture": "tickle"}) is True
-    assert sv.axes["restlessness"] > r0
-
     classifier = AppraisalClassifier()
     app_pat = classifier.classify_bus_event("sense.avatar.touched", {"zone": "head", "gesture": "pat"})
     assert app_pat.a_pleas > 0.0
@@ -601,6 +604,18 @@ async def test_touch_affect_deltas_and_ambient_senses() -> None:
     app_tickle = classifier.classify_bus_event("sense.avatar.touched", {"zone": "sides", "gesture": "tickle"})
     assert app_tickle.a_pleas > 0.0
     assert app_tickle.a_nov > 0.0
+
+    state = CompanionState()
+    state.sync_to_state_vector()
+    w0 = state.state_vector.axes["warmth"]
+    state.affect_engine.apply_appraisal_impulse(app_pat)
+    state.sync_to_state_vector()
+    assert state.state_vector.axes["warmth"] > w0
+
+    r0 = state.state_vector.axes["restlessness"]
+    state.affect_engine.apply_appraisal_impulse(app_tickle)
+    state.sync_to_state_vector()
+    assert state.state_vector.axes["restlessness"] > r0
 
     bus = EventBus()
     bus.bind_loop(asyncio.get_running_loop())

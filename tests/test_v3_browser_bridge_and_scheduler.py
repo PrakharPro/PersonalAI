@@ -28,7 +28,7 @@ async def test_browser_bridge_two_way_rpc_and_legacy_one_way_events() -> None:
     bus = EventBus()
     bus.bind_loop(asyncio.get_running_loop())
     page_events: list[dict[str, Any]] = []
-    bus.subscribe("sense.browser.video_rewind_loop", lambda ev: page_events.append(dict(ev.payload)))
+    bus.subscribe("sense.browser.active_tab", lambda ev: page_events.append(dict(ev.payload)))
 
     bridge = BrowserBridgeSense()
     ctx = PluginContext(
@@ -45,13 +45,15 @@ async def test_browser_bridge_two_way_rpc_and_legacy_one_way_events() -> None:
         sock_port = bridge._server.sockets[0].getsockname()[1]
         reader, writer = await asyncio.open_connection("127.0.0.1", sock_port)
         try:
-            # 1. Backward-compatible 1-way video_rewind_loop event
-            writer.write((json.dumps({"type": "video_rewind_loop", "domain": "youtube.com", "title": "Async Guide", "rewind_count": 3}) + "\n").encode("utf-8"))
+            # 1. One-way active_tab push event (video_* events were removed in v5)
+            writer.write((json.dumps({"type": "active_tab", "domain": "youtube.com", "title": "Async Guide", "tab_id": 7}) + "\n").encode("utf-8"))
             await writer.drain()
             await asyncio.sleep(0.05)
             await bus.drain()
             assert len(page_events) >= 1
             assert page_events[-1]["domain"] == "youtube.com"
+            assert page_events[-1]["tab_id"] == 7
+            assert bridge.active_tab is not None and bridge.active_tab["title"] == "Async Guide"
 
             # 2. Two-way JSON-RPC request -> response correlation by rpc_id
             async def _respond_once() -> None:

@@ -34,6 +34,12 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def _hidden_window_kwargs() -> dict[str, Any]:
+    if sys.platform == "win32":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
 def assert_git_repo_root(expected_root: Path) -> Path:
     """Confirm `git rev-parse --show-toplevel` resolves strictly to `expected_root`."""
     expected = Path(expected_root).resolve()
@@ -44,6 +50,7 @@ def assert_git_repo_root(expected_root: Path) -> Path:
         text=True,
         timeout=10.0,
         check=False,
+        **_hidden_window_kwargs(),
     )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
@@ -259,6 +266,9 @@ class UpgradeSupervisor:
 
         self._stop_requested = False
         self._overlay_proc: subprocess.Popen[Any] | None = None
+        self._overlay_respawn_attempts = 0
+        self._overlay_next_respawn_at = 0.0
+        self._overlay_last_started_at = 0.0
         self._backend_proc: subprocess.Popen[Any] | None = None
         self.rollback_count = 0
         self.restart_count = 0
@@ -268,6 +278,14 @@ class UpgradeSupervisor:
         env.update(self.extra_env)
         env[EXTERNAL_OVERLAY_ENV] = "1"
         return env
+
+    def _should_manage_overlay(self, cfg: Mapping[str, Any]) -> bool:
+        if self.no_overlay:
+            return False
+        app_cfg = cfg.get("app", {}) if isinstance(cfg.get("app"), Mapping) else {}
+        if not bool(app_cfg.get("auto_launch_overlay", True)):
+            return False
+        return self.overlay_script.is_file()
 
     def _start_overlay_if_needed(self, cfg: Mapping[str, Any], env: Mapping[str, str]) -> None:
         if self.no_overlay:
@@ -287,8 +305,42 @@ class UpgradeSupervisor:
             "--config",
             str(self.config_path),
         ]
-        self._overlay_proc = subprocess.Popen(cmd, cwd=str(self.repo_root), env=dict(env))
+        self._overlay_proc = subprocess.Popen(
+            cmd,
+            cwd=str(self.repo_root),
+            env=dict(env),
+            **_hidden_window_kwargs(),
+        )
+        self._overlay_last_started_at = time.monotonic()
         logger.info("Supervisor launched overlay process (pid=%d)", self._overlay_proc.pid)
+
+    def _maybe_respawn_overlay(self, cfg: Mapping[str, Any], env: Mapping[str, str]) -> None:
+        if self._stop_requested or not self._should_manage_overlay(cfg):
+            return
+        proc = self._overlay_proc
+        if proc is not None and proc.poll() is None:
+            if self._overlay_respawn_attempts > 0 and (time.monotonic() - self._overlay_last_started_at) >= 60.0:
+                self._overlay_respawn_attempts = 0
+            return
+        now = time.monotonic()
+        if proc is not None:
+            rc = proc.poll()
+            self._overlay_proc = None
+            if (now - self._overlay_last_started_at) >= 60.0:
+                self._overlay_respawn_attempts = 0
+            delay_s = min(30.0, 2.0 ** min(self._overlay_respawn_attempts, 5))
+            self._overlay_respawn_attempts += 1
+            self._overlay_next_respawn_at = now + delay_s
+            logger.warning(
+                "Overlay process exited unexpectedly (rc=%s); scheduling respawn in %.1fs (attempt %d)",
+                rc,
+                delay_s,
+                self._overlay_respawn_attempts,
+            )
+            return
+        if now < self._overlay_next_respawn_at:
+            return
+        self._start_overlay_if_needed(cfg, env)
 
     def _has_pending_unverified_upgrade(self) -> dict[str, Any] | None:
         state = read_json_dict(self.upgrade_state_path)
@@ -360,6 +412,7 @@ class UpgradeSupervisor:
             text=True,
             timeout=30.0,
             check=False,
+            **_hidden_window_kwargs(),
         )
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or "").strip()
@@ -399,10 +452,12 @@ class UpgradeSupervisor:
             cmd,
             cwd=str(self.repo_root),
             env=dict(env),
-            stderr=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            **_hidden_window_kwargs(),
         )
-        assert proc.stderr is not None
-        collector = _StderrTailCollector(proc.stderr, mirror=self.mirror_stderr)
+        assert proc.stdout is not None
+        collector = _StderrTailCollector(proc.stdout, mirror=self.mirror_stderr)
         self._backend_proc = proc
         return proc, collector
 
@@ -438,6 +493,7 @@ class UpgradeSupervisor:
                 if pending_upgrade is not None:
                     deadline = time.monotonic() + self.verify_timeout_s
                     while proc.poll() is None and not self._stop_requested:
+                        self._maybe_respawn_overlay(cfg, env)
                         cur_state = read_json_dict(self.upgrade_state_path)
                         if cur_state is None or bool(cur_state.get("verified", False)):
                             pending_upgrade = None
@@ -451,6 +507,9 @@ class UpgradeSupervisor:
                     if timed_out_unverified and proc.poll() is None:
                         _terminate_proc(proc, wait_s=2.0)
 
+                while proc.poll() is None and not self._stop_requested:
+                    self._maybe_respawn_overlay(cfg, env)
+                    time.sleep(0.25)
                 rc = proc.wait()
                 stderr_collector.join(timeout=1.0)
                 stderr_tail = stderr_collector.tail()

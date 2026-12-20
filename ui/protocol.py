@@ -113,6 +113,7 @@ VALID_TOUCH_GESTURES: tuple[str, ...] = ("pat", "tap", "tickle", "poke", "bonk")
 
 OVERLAY_WINDOW_TITLE = "DesktopFriendOverlay"
 QUICK_REPLY_WINDOW_TITLE = "DesktopFriendQuickReply"
+SNIP_OVERLAY_WINDOW_TITLE = "KiriScreenSnipOverlay"
 CHAT_WINDOW_TITLE = "Desktop Friend — Chat"
 WORKBENCH_WINDOW_TITLE = "Kiri Workbench"
 MEMORY_VIEWER_WINDOW_TITLE = "Desktop Friend — Memory Viewer"
@@ -121,6 +122,7 @@ COMPANION_WINDOW_TITLES: frozenset[str] = frozenset(
     {
         OVERLAY_WINDOW_TITLE,
         QUICK_REPLY_WINDOW_TITLE,
+        SNIP_OVERLAY_WINDOW_TITLE,
         CHAT_WINDOW_TITLE,
         WORKBENCH_WINDOW_TITLE,
         MEMORY_VIEWER_WINDOW_TITLE,
@@ -422,18 +424,57 @@ def msg_trigger_test_bubble(*, ts: float | None = None) -> dict[str, Any]:
     }
 
 
+def _normalize_protocol_attachments(
+    attachments: Sequence[Mapping[str, Any] | str] | None,
+) -> list[dict[str, Any]]:
+    if not attachments:
+        return []
+    norm_att: list[dict[str, Any]] = []
+    for a in attachments:
+        if isinstance(a, Mapping):
+            norm_att.append(dict(a))
+        elif isinstance(a, str) and a.strip():
+            p = a.strip()
+            ext = Path(p).suffix.lower()
+            kind = "image" if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif") else "file"
+            norm_att.append({"path": p, "name": Path(p).name or p, "kind": kind})
+    return norm_att
+
+
 def msg_quick_reply(
     *,
     text: str,
     include_vision: bool = False,
+    stream_mode: bool | None = None,
+    surface: str | None = None,
+    thread_id: str | None = None,
+    attachments: Sequence[Mapping[str, Any] | str] | None = None,
+    context_refs: Sequence[Mapping[str, Any]] | None = None,
+    active_window: Mapping[str, Any] | None = None,
     ts: float | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "type": "quick_reply",
         "text": str(text),
         "include_vision": bool(include_vision),
         "ts": time.time() if ts is None else ts,
     }
+    if stream_mode is not None:
+        payload["stream_mode"] = bool(stream_mode)
+    if surface is not None and str(surface).strip():
+        payload["surface"] = str(surface).strip()
+    if thread_id is not None and str(thread_id).strip():
+        payload["thread_id"] = str(thread_id).strip()
+    norm_att = _normalize_protocol_attachments(attachments)
+    if norm_att:
+        payload["attachments"] = norm_att
+    if context_refs:
+        norm_refs = [dict(r) for r in context_refs if isinstance(r, Mapping)]
+        if norm_refs:
+            payload["context_refs"] = norm_refs
+    if isinstance(active_window, Mapping) and active_window:
+        payload["active_window"] = dict(active_window)
+    return payload
 
 
 def msg_toggle_privacy_mode(
@@ -502,6 +543,10 @@ def msg_chat_send(
     include_vision: bool = False,
     mode: str = "auto",
     attachments: Sequence[Mapping[str, Any] | str] | None = None,
+    stream_mode: bool | None = None,
+    surface: str | None = None,
+    thread_id: str | None = None,
+    context_refs: Sequence[Mapping[str, Any]] | None = None,
     ts: float | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
@@ -511,18 +556,19 @@ def msg_chat_send(
         "mode": str(mode),
         "ts": time.time() if ts is None else ts,
     }
-    if attachments:
-        norm_att: list[dict[str, Any]] = []
-        for a in attachments:
-            if isinstance(a, Mapping):
-                norm_att.append(dict(a))
-            elif isinstance(a, str) and a.strip():
-                p = a.strip()
-                ext = Path(p).suffix.lower()
-                kind = "image" if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif") else "file"
-                norm_att.append({"path": p, "name": Path(p).name or p, "kind": kind})
-        if norm_att:
-            payload["attachments"] = norm_att
+    if stream_mode is not None:
+        payload["stream_mode"] = bool(stream_mode)
+    if surface is not None and str(surface).strip():
+        payload["surface"] = str(surface).strip()
+    if thread_id is not None and str(thread_id).strip():
+        payload["thread_id"] = str(thread_id).strip()
+    norm_att = _normalize_protocol_attachments(attachments)
+    if norm_att:
+        payload["attachments"] = norm_att
+    if context_refs:
+        norm_refs = [dict(r) for r in context_refs if isinstance(r, Mapping)]
+        if norm_refs:
+            payload["context_refs"] = norm_refs
     return payload
 
 
@@ -545,11 +591,21 @@ def msg_chat_clear(*, ts: float | None = None) -> dict[str, Any]:
     }
 
 
-def msg_chat_cancel(*, ts: float | None = None) -> dict[str, Any]:
-    return {
+def msg_chat_cancel(
+    *,
+    thread_id: str | None = None,
+    stream_id: str | None = None,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "type": "chat_cancel",
         "ts": time.time() if ts is None else ts,
     }
+    if thread_id is not None and str(thread_id).strip():
+        payload["thread_id"] = str(thread_id).strip()
+    if stream_id is not None and str(stream_id).strip():
+        payload["stream_id"] = str(stream_id).strip()
+    return payload
 
 
 def msg_chat_message(
@@ -1449,3 +1505,53 @@ def msg_bubble_action_click(
         "prompt": str(prompt),
         "ts": time.time() if ts is None else ts,
     }
+
+
+def msg_chat_stream_thinking(
+    *,
+    stream_id: str,
+    delta: str,
+    thread_id: str = "default",
+    surface: str = "chat_window",
+    ts: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "chat_stream_thinking",
+        "stream_id": str(stream_id),
+        "thread_id": str(thread_id or "default"),
+        "delta": str(delta),
+        "surface": str(surface or "chat_window"),
+        "ts": time.time() if ts is None else ts,
+    }
+
+
+def msg_workbench_navigate(
+    *,
+    route: str = "chat",
+    thread_id: str = "",
+    ts: float | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "type": "workbench_navigate",
+        "route": str(route or "chat").strip().lower() or "chat",
+        "ts": time.time() if ts is None else ts,
+    }
+    if str(thread_id or "").strip():
+        payload["thread_id"] = str(thread_id).strip()
+    return payload
+
+
+def msg_voice_ptt_toggle(
+    *,
+    active: bool | None = None,
+    reason: str = "spotlight",
+    ts: float | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "type": "voice_ptt_toggle",
+        "reason": str(reason or "spotlight"),
+        "ts": time.time() if ts is None else ts,
+    }
+    if active is not None:
+        payload["active"] = bool(active)
+    return payload

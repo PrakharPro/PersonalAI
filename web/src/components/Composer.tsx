@@ -9,94 +9,178 @@ import {
 } from "react";
 import {
   AlertCircle,
+  AppWindow,
   Camera,
+  ChevronDown,
+  CornerDownLeft,
+  FileCode2,
   FileText,
+  Globe,
   Loader2,
   Mic,
   Paperclip,
   Radio,
   Send,
+  Shield,
+  ShieldAlert,
+  Sparkles,
   Square,
   Upload,
   VolumeX,
+  Workflow,
   X,
+  Zap,
 } from "lucide-react";
 import { api } from "../api";
 import { useWorkbenchStore } from "../store";
 import type { AttachmentMeta, TrustMode } from "../types";
 
 const SLASH_COMMANDS = [
-  { cmd: "/screen", desc: "Arm live screen snapshot for next message" },
-  { cmd: "/clear", desc: "Clear messages in the current thread" },
-  { cmd: "/runs", desc: "Open Live Runs & Background Tasks view" },
+  { cmd: "/screen", desc: "Capture live screen screenshot" },
+  { cmd: "/clear", desc: "Clear messages in current thread" },
+  { cmd: "/runs", desc: "Open Runs & Execution Console" },
   { cmd: "/plan", desc: "Switch to Plan (read-only) mode" },
   { cmd: "/supervised", desc: "Switch to Supervised approval mode" },
   { cmd: "/auto", desc: "Switch to Full Auto mode" },
-  { cmd: "/trust", desc: "Set trust mode: /trust plan|supervised|full_auto" },
-  { cmd: "/model", desc: "Focus or switch model override" },
   { cmd: "/new", desc: "Create a new chat thread" },
   { cmd: "/dnd", desc: "Toggle Do Not Disturb" },
-  { cmd: "/help", desc: "Show available slash commands & shortcuts" },
 ];
 
+interface SuggestionItem {
+  group: string;
+  label: string;
+  sub?: string;
+  insert: string;
+  icon: typeof FileCode2;
+}
+
+const TRUST_META: Record<TrustMode, { label: string; color: string; icon: typeof Shield }> = {
+  plan: { label: "Plan", color: "text-[var(--accent-2)] bg-[var(--accent-2)]/12 border-[var(--accent-2)]/30", icon: Shield },
+  supervised: { label: "Supervised", color: "text-[var(--warn)] bg-[var(--warn)]/12 border-[var(--warn)]/30", icon: ShieldAlert },
+  full_auto: { label: "Auto", color: "text-[var(--ok)] bg-[var(--ok)]/12 border-[var(--ok)]/30", icon: Sparkles },
+};
+
+const EFFORT_OPTIONS = [
+  { id: "auto", label: "Auto" },
+  { id: "none", label: "Instant" },
+  { id: "low", label: "Low" },
+  { id: "medium", label: "Medium" },
+  { id: "high", label: "High" },
+];
+
+function VoiceWaveformCanvas({ level, recording }: { level: number; recording: boolean }) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const barsRef = useRef<number[]>(new Array(24).fill(0.12));
+
+  useEffect(() => {
+    let raf = 0;
+    const render = () => {
+      const c = canvasRef.current;
+      if (!c) return;
+      const ctx = c.getContext("2d");
+      if (!ctx) return;
+      const w = c.width;
+      const h = c.height;
+      ctx.clearRect(0, 0, w, h);
+
+      const bars = barsRef.current;
+      bars.shift();
+      const target = Math.max(0.08, Math.min(1, level * 1.4 + (Math.random() * 0.14 * Math.max(0.25, level))));
+      bars.push(target);
+
+      const barW = 2.5;
+      const gap = (w - bars.length * barW) / (bars.length - 1);
+      ctx.fillStyle = recording ? "#f87171" : "#7c6cff";
+      bars.forEach((val, idx) => {
+        const bh = Math.max(3, Math.round(val * (h - 2)));
+        const x = idx * (barW + gap);
+        const y = Math.round((h - bh) / 2);
+        ctx.beginPath();
+        ctx.roundRect(x, y, barW, bh, 2);
+        ctx.fill();
+      });
+      raf = window.requestAnimationFrame(render);
+    };
+    raf = window.requestAnimationFrame(render);
+    return () => window.cancelAnimationFrame(raf);
+  }, [level, recording]);
+
+  return <canvas ref={canvasRef} width={112} height={22} className="shrink-0" />;
+}
+
 export function Composer() {
-  const {
-    models,
-    selectedProvider,
-    selectedModel,
-    selectedEffort,
-    setModelSelection,
-    setEffortSelection,
-    sendMessage,
-    cancelChat,
-    clearThread,
-    setNav,
-    setTrustMode,
-    setDndMode,
-    createThread,
-    runtime,
-    voiceState,
-    streamingId,
-    statusText,
-  } = useWorkbenchStore();
+  const models = useWorkbenchStore((s) => s.models);
+  const skills = useWorkbenchStore((s) => s.skills);
+  const artifacts = useWorkbenchStore((s) => s.artifacts);
+  const selectedProvider = useWorkbenchStore((s) => s.selectedProvider);
+  const selectedModel = useWorkbenchStore((s) => s.selectedModel);
+  const selectedEffort = useWorkbenchStore((s) => s.selectedEffort);
+  const runtime = useWorkbenchStore((s) => s.runtime);
+  const voiceState = useWorkbenchStore((s) => s.voiceState);
+  const queuedPrompts = useWorkbenchStore((s) => s.queuedPrompts);
+  const isThreadBusy = useWorkbenchStore((s) => Boolean(s.streamingId || s.statusText));
+
+  const setModelSelection = useWorkbenchStore((s) => s.setModelSelection);
+  const setEffortSelection = useWorkbenchStore((s) => s.setEffortSelection);
+  const sendMessage = useWorkbenchStore((s) => s.sendMessage);
+  const enqueuePrompt = useWorkbenchStore((s) => s.enqueuePrompt);
+  const removeQueuedPrompt = useWorkbenchStore((s) => s.removeQueuedPrompt);
+  const cancelChat = useWorkbenchStore((s) => s.cancelChat);
+  const clearThread = useWorkbenchStore((s) => s.clearThread);
+  const setNav = useWorkbenchStore((s) => s.setNav);
+  const setTrustMode = useWorkbenchStore((s) => s.setTrustMode);
+  const cycleTrustMode = useWorkbenchStore((s) => s.cycleTrustMode);
+  const setDndMode = useWorkbenchStore((s) => s.setDndMode);
+  const createThread = useWorkbenchStore((s) => s.createThread);
+  const openArtifact = useWorkbenchStore((s) => s.openArtifact);
 
   const activeTid = runtime.active_thread_id || "default";
-  const isThreadBusy = Boolean(streamingId || statusText);
 
   const [text, setText] = useState("");
-  const [includeVision, setIncludeVision] = useState(false);
   const [attachments, setAttachments] = useState<AttachmentMeta[]>([]);
   const [uploadingCount, setUploadingCount] = useState(0);
+  const [capturing, setCapturing] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
-  const [helpNotice, setHelpNotice] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [contextRefs, setContextRefs] = useState<string[]>([]);
-  const [suggestions, setSuggestions] = useState<Array<{ label: string; insert: string }>>([]);
+  const [suggestions, setSuggestions] = useState<SuggestionItem[]>([]);
   const [activeSugIdx, setActiveSugIdx] = useState(0);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [effortMenuOpen, setEffortMenuOpen] = useState(false);
+  const [captureMenuOpen, setCaptureMenuOpen] = useState(false);
+  const [modelSearch, setModelSearch] = useState("");
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const modelSelectRef = useRef<HTMLSelectElement | null>(null);
   const autocompleteSeqRef = useRef(0);
+  const modelMenuRef = useRef<HTMLDivElement | null>(null);
+  const effortMenuRef = useRef<HTMLDivElement | null>(null);
+  const captureMenuRef = useRef<HTMLDivElement | null>(null);
 
-  // Reset thread-scoped draft attachments/screen-snapshot/errors when switching threads
   useEffect(() => {
     autocompleteSeqRef.current += 1;
     setAttachments([]);
     setContextRefs([]);
-    setIncludeVision(false);
     setUploadError(null);
     setUploadingCount(0);
     setSuggestions([]);
-    setHelpNotice(null);
   }, [activeTid]);
 
-  // Auto-resize textarea between 44px and 200px
+  useEffect(() => {
+    const onOutside = (e: MouseEvent) => {
+      if (modelMenuRef.current && !modelMenuRef.current.contains(e.target as Node)) setModelMenuOpen(false);
+      if (effortMenuRef.current && !effortMenuRef.current.contains(e.target as Node)) setEffortMenuOpen(false);
+      if (captureMenuRef.current && !captureMenuRef.current.contains(e.target as Node)) setCaptureMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onOutside);
+    return () => window.removeEventListener("mousedown", onOutside);
+  }, []);
+
+  // Auto-resize textarea
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
-    el.style.height = "44px";
-    const next = Math.min(200, Math.max(44, el.scrollHeight));
-    el.style.height = `${next}px`;
+    el.style.height = "40px";
+    el.style.height = `${Math.min(200, Math.max(40, el.scrollHeight))}px`;
   }, [text]);
 
   const uploadFiles = useCallback(
@@ -106,7 +190,7 @@ export function Composer() {
       setUploadingCount((c) => c + files.length);
       try {
         const res = await api.uploadAttachments(activeTid, files);
-        if (res.attachments && res.attachments.length > 0) {
+        if (res.attachments?.length) {
           setAttachments((prev) => [...prev, ...res.attachments]);
         }
       } catch (err) {
@@ -118,13 +202,29 @@ export function Composer() {
     [activeTid]
   );
 
-  // Allow drops from ChatStage/main container
+  const captureSnapshot = useCallback(
+    async (scope: "screen" | "window") => {
+      setCaptureMenuOpen(false);
+      setCapturing(true);
+      setUploadError(null);
+      try {
+        const res = await api.visionCapture(activeTid, scope);
+        if (res.attachment) {
+          setAttachments((prev) => [...prev, res.attachment]);
+        }
+      } catch (err) {
+        setUploadError(err instanceof Error ? err.message : "Screen capture failed");
+      } finally {
+        setCapturing(false);
+      }
+    },
+    [activeTid]
+  );
+
   useEffect(() => {
     const onDropped = (ev: Event) => {
       const custom = ev as CustomEvent<File[]>;
-      if (custom.detail && custom.detail.length > 0) {
-        void uploadFiles(custom.detail);
-      }
+      if (custom.detail?.length) void uploadFiles(custom.detail);
     };
     window.addEventListener("kiri:drop-files", onDropped);
     return () => window.removeEventListener("kiri:drop-files", onDropped);
@@ -133,77 +233,169 @@ export function Composer() {
   const handleInputChange = async (val: string) => {
     const seq = ++autocompleteSeqRef.current;
     setText(val);
-    setHelpNotice(null);
     const trimmed = val.trimStart();
+
     if (trimmed.startsWith("/") && !trimmed.includes(" ")) {
-      const matches = SLASH_COMMANDS.filter((c) => c.cmd.startsWith(trimmed.toLowerCase())).map((c) => ({
-        label: `${c.cmd} — ${c.desc}`,
-        insert: c.cmd,
-      }));
-      setSuggestions(matches);
+      setSuggestions(
+        SLASH_COMMANDS.filter((c) => c.cmd.startsWith(trimmed.toLowerCase())).map((c) => ({
+          group: "Commands",
+          label: c.cmd,
+          sub: c.desc,
+          insert: c.cmd,
+          icon: Zap,
+        }))
+      );
       setActiveSugIdx(0);
       return;
     }
 
-    const atMatch = /@(file|window|tab)(?::([^\s]*))?$/i.exec(val);
+    // Unified instant `@` context popover
+    const atMatch = /@([a-zA-Z0-9_.:/\\-]*)$/.exec(val);
     if (atMatch) {
-      const kind = atMatch[1].toLowerCase();
-      const q = atMatch[2] || "";
-      try {
-        if (kind === "window") {
-          const res = await api.contextWindows();
-          if (seq !== autocompleteSeqRef.current) return;
-          setSuggestions(
-            res.windows.slice(0, 8).map((w) => ({
-              label: `Window: ${w.process} — ${w.title}`,
+      const rawToken = atMatch[1] || "";
+      const low = rawToken.toLowerCase();
+
+      // Specific prefix lookups
+      if (low.startsWith("window:")) {
+        const q = rawToken.slice(7).toLowerCase();
+        const res = await api.contextWindows().catch(() => ({ windows: [] }));
+        if (seq !== autocompleteSeqRef.current) return;
+        setSuggestions(
+          res.windows
+            .filter((w) => !q || `${w.process} ${w.title}`.toLowerCase().includes(q))
+            .slice(0, 8)
+            .map((w) => ({
+              group: "Windows",
+              label: w.process,
+              sub: w.title,
               insert: `@window:${w.process}|${w.title}`,
+              icon: AppWindow,
             }))
-          );
-          setActiveSugIdx(0);
-          return;
-        }
-        if (kind === "tab") {
-          const res = await api.contextTabs();
-          if (seq !== autocompleteSeqRef.current) return;
-          setSuggestions(
-            res.tabs.slice(0, 8).map((t) => ({
-              label: `Tab: ${t.title || t.url || "untitled"}`,
-              insert: `@tab:${t.url || t.title || ""}`,
-            }))
-          );
-          setActiveSugIdx(0);
-          return;
-        }
-        if (kind === "file") {
-          const res = await api.contextFiles(runtime.active_workspace_path, q);
-          if (seq !== autocompleteSeqRef.current) return;
-          setSuggestions(
-            res.files.slice(0, 10).map((f) => ({
-              label: `${f.is_dir ? "📁" : "📄"} ${f.name}`,
-              insert: `@file:${f.path}`,
-            }))
-          );
-          setActiveSugIdx(0);
-          return;
-        }
-      } catch {
-        // ignore autocomplete errors
+        );
+        setActiveSugIdx(0);
+        return;
       }
+
+      if (low.startsWith("tab:")) {
+        const q = rawToken.slice(4).toLowerCase();
+        const res = await api.contextTabs().catch(() => ({ tabs: [] }));
+        if (seq !== autocompleteSeqRef.current) return;
+        setSuggestions(
+          res.tabs
+            .filter((t) => !q || `${t.title || ""} ${t.url || ""}`.toLowerCase().includes(q))
+            .slice(0, 8)
+            .map((t) => ({
+              group: "Browser Tabs",
+              label: t.title || t.url || "Tab",
+              sub: t.url,
+              insert: `@tab:${t.url || t.title || ""}`,
+              icon: Globe,
+            }))
+        );
+        setActiveSugIdx(0);
+        return;
+      }
+
+      if (low.startsWith("file:") || rawToken.length >= 1) {
+        const fileQ = low.startsWith("file:") ? rawToken.slice(5) : rawToken;
+        const [fRes, wRes, tRes] = await Promise.all([
+          api.contextFiles(runtime.active_workspace_path, fileQ).catch(() => ({ files: [] })),
+          rawToken.length <= 2 ? api.contextWindows().catch(() => ({ windows: [] })) : Promise.resolve({ windows: [] }),
+          rawToken.length <= 2 ? api.contextTabs().catch(() => ({ tabs: [] })) : Promise.resolve({ tabs: [] }),
+        ]);
+        if (seq !== autocompleteSeqRef.current) return;
+
+        const out: SuggestionItem[] = [];
+        for (const f of fRes.files.slice(0, 10)) {
+          out.push({
+            group: "Files",
+            label: f.rel_path || f.name,
+            sub: f.is_dir ? "Folder" : undefined,
+            insert: `@file:${f.path}`,
+            icon: FileCode2,
+          });
+        }
+        if (!low.startsWith("file:")) {
+          for (const w of wRes.windows.slice(0, 3)) {
+            out.push({
+              group: "Windows",
+              label: w.process,
+              sub: w.title,
+              insert: `@window:${w.process}|${w.title}`,
+              icon: AppWindow,
+            });
+          }
+          for (const t of tRes.tabs.slice(0, 3)) {
+            out.push({
+              group: "Browser Tabs",
+              label: t.title || "Tab",
+              sub: t.url,
+              insert: `@tab:${t.url || t.title || ""}`,
+              icon: Globe,
+            });
+          }
+          for (const sk of skills.filter((s) => s.name.toLowerCase().includes(low)).slice(0, 3)) {
+            out.push({
+              group: "Skills",
+              label: sk.name,
+              sub: sk.description,
+              insert: `@skill:${sk.slug}`,
+              icon: Workflow,
+            });
+          }
+          for (const ar of artifacts.filter((a) => (a.title || "").toLowerCase().includes(low)).slice(0, 2)) {
+            out.push({
+              group: "Artifacts",
+              label: ar.title || ar.kind,
+              sub: ar.language,
+              insert: `@artifact:${ar.title || ar.id || "latest"}`,
+              icon: Sparkles,
+            });
+          }
+        }
+        setSuggestions(out);
+        setActiveSugIdx(0);
+        return;
+      }
+
+      // Bare `@`: show quick categorized menu
+      const out: SuggestionItem[] = [
+        { group: "Context", label: "@file:", sub: "Search workspace files", insert: "@file:", icon: FileCode2 },
+        { group: "Context", label: "@window:", sub: "Attach active desktop window", insert: "@window:", icon: AppWindow },
+        { group: "Context", label: "@tab:", sub: "Attach live browser tab", insert: "@tab:", icon: Globe },
+      ];
+      for (const sk of skills.slice(0, 4)) {
+        out.push({
+          group: "Skills",
+          label: sk.name,
+          sub: sk.slug,
+          insert: `@skill:${sk.slug}`,
+          icon: Workflow,
+        });
+      }
+      setSuggestions(out);
+      setActiveSugIdx(0);
+      return;
     }
-    if (seq === autocompleteSeqRef.current) {
-      setSuggestions([]);
-    }
+
+    if (seq === autocompleteSeqRef.current) setSuggestions([]);
   };
 
   const applySuggestion = (insert: string) => {
     if (insert.startsWith("/")) {
-      setText(insert + (insert === "/trust" || insert === "/model" ? " " : ""));
+      setText(insert + " ");
       setSuggestions([]);
       textareaRef.current?.focus();
       return;
     }
+    if (insert === "@file:" || insert === "@window:" || insert === "@tab:") {
+      setText((prev) => prev.replace(/@[a-zA-Z0-9_.:/\\-]*$/, insert));
+      void handleInputChange(text.replace(/@[a-zA-Z0-9_.:/\\-]*$/, insert));
+      textareaRef.current?.focus();
+      return;
+    }
     setContextRefs((prev) => (prev.includes(insert) ? prev : [...prev, insert]));
-    setText((prev) => prev.replace(/@(file|window|tab)(?::[^\s]*)?$/i, "").trimEnd() + " ");
+    setText((prev) => prev.replace(/@[a-zA-Z0-9_.:/\\-]*$/, "").trimEnd() + " ");
     setSuggestions([]);
     textareaRef.current?.focus();
   };
@@ -224,123 +416,76 @@ export function Composer() {
     }
   };
 
-  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
-    if (!isDragging) setIsDragging(true);
-  };
-
-  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setIsDragging(false);
-  };
-
-  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setIsDragging(false);
-    const files = Array.from(e.dataTransfer?.files || []);
-    if (files.length > 0) {
-      void uploadFiles(files);
-    }
-  };
-
   const submit = async () => {
     const clean = text.trim();
-    if (!clean && attachments.length === 0 && !includeVision) return;
+    if (!clean && attachments.length === 0) return;
 
     const lower = clean.toLowerCase();
     if (lower === "/plan") {
       await setTrustMode("plan");
       setText("");
-      setSuggestions([]);
       return;
     }
     if (lower === "/supervised") {
       await setTrustMode("supervised");
       setText("");
-      setSuggestions([]);
       return;
     }
     if (lower === "/auto") {
       await setTrustMode("full_auto");
       setText("");
-      setSuggestions([]);
       return;
-    }
-    if (lower.startsWith("/trust ")) {
-      const arg = lower.slice(7).trim();
-      const mapped: TrustMode | null =
-        arg === "plan" ? "plan" : arg === "supervised" ? "supervised" : arg === "auto" || arg === "full_auto" ? "full_auto" : null;
-      if (mapped) {
-        await setTrustMode(mapped);
-        setText("");
-        setSuggestions([]);
-        return;
-      }
     }
     if (lower === "/new") {
       await createThread("New Chat");
       setText("");
-      setSuggestions([]);
       return;
     }
     if (lower === "/clear") {
       await clearThread(activeTid);
       setText("");
-      setSuggestions([]);
       return;
     }
     if (lower === "/runs") {
       setNav("runs");
       setText("");
-      setSuggestions([]);
       return;
     }
     if (lower === "/dnd") {
       await setDndMode(!runtime.dnd_mode);
       setText("");
-      setSuggestions([]);
       return;
     }
     if (lower === "/screen") {
-      setIncludeVision(true);
       setText("");
-      setSuggestions([]);
-      return;
-    }
-    if (lower === "/model") {
-      setText("");
-      setSuggestions([]);
-      modelSelectRef.current?.focus();
-      return;
-    }
-    if (lower === "/help") {
-      setText("");
-      setSuggestions([]);
-      setHelpNotice(
-        "Slash commands: /screen, /clear, /runs, /plan, /supervised, /auto, /trust, /model, /new, /dnd • Shortcuts: Ctrl+K (search), Ctrl+N (new thread), Esc (close)"
-      );
+      void captureSnapshot("screen");
       return;
     }
 
-    const toSend = clean;
-    const atts = [...attachments];
-    const refs = [...contextRefs];
-    const vis = includeVision;
+    const payload = {
+      text: clean,
+      attachments: [...attachments],
+      context_refs: [...contextRefs],
+    };
     setText("");
     setAttachments([]);
     setContextRefs([]);
-    setIncludeVision(false);
     setSuggestions([]);
     setUploadError(null);
-    setHelpNotice(null);
 
-    await sendMessage({ text: toSend, include_vision: vis, attachments: atts, context_refs: refs });
+    if (isThreadBusy) {
+      enqueuePrompt(payload);
+    } else {
+      await sendMessage(payload);
+    }
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Tab" && e.shiftKey) {
+      e.preventDefault();
+      void cycleTrustMode();
+      return;
+    }
     if (suggestions.length > 0) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -352,15 +497,9 @@ export function Composer() {
         setActiveSugIdx((i) => (i - 1 + suggestions.length) % suggestions.length);
         return;
       }
-      if (e.key === "Tab") {
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
         e.preventDefault();
-        applySuggestion(suggestions[activeSugIdx]?.insert || suggestions[0].insert);
-        return;
-      }
-      if (e.key === "Enter" && !e.shiftKey) {
-        e.preventDefault();
-        const chosen = suggestions[activeSugIdx] || suggestions[0];
-        if (chosen) applySuggestion(chosen.insert);
+        applySuggestion((suggestions[activeSugIdx] || suggestions[0]).insert);
         return;
       }
       if (e.key === "Escape") {
@@ -372,159 +511,124 @@ export function Composer() {
 
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      if (!isThreadBusy) {
-        void submit();
-      }
+      void submit();
     }
   };
 
   const configuredProviders = models.filter((m) => m.configured);
+  const currentModelLabel = (() => {
+    if (!selectedProvider || !selectedModel) return "Auto Router";
+    const prov = models.find((p) => p.id === selectedProvider);
+    const opt = prov?.model_options?.find((o) => o.id === selectedModel);
+    return opt?.label || selectedModel;
+  })();
+  const trustMeta = TRUST_META[runtime.trust_mode] || TRUST_META.full_auto;
+  const TrustIcon = trustMeta.icon;
 
   return (
     <div
-      className="border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 sm:px-4 md:px-8 py-3 shrink-0 relative"
-      onDragOver={handleDragOver}
-      onDragLeave={handleDragLeave}
-      onDrop={handleDrop}
+      className="px-3 sm:px-4 md:px-8 pb-4 pt-2 shrink-0 relative"
+      onDragOver={(e: DragEvent<HTMLDivElement>) => {
+        e.preventDefault();
+        if (!isDragging) setIsDragging(true);
+      }}
+      onDragLeave={(e: DragEvent<HTMLDivElement>) => {
+        e.preventDefault();
+        setIsDragging(false);
+      }}
+      onDrop={(e: DragEvent<HTMLDivElement>) => {
+        e.preventDefault();
+        setIsDragging(false);
+        const files = Array.from(e.dataTransfer?.files || []);
+        if (files.length) void uploadFiles(files);
+      }}
     >
       {isDragging && (
         <div className="absolute inset-2 z-30 rounded-2xl border-2 border-dashed border-[var(--accent)] bg-[var(--accent-soft)] backdrop-blur-sm flex items-center justify-center gap-2 text-xs font-semibold text-[var(--accent)] pointer-events-none">
-          <Upload className="w-4 h-4" />
-          Drop files or images to attach to this thread
+          <Upload className="w-4 h-4" /> Drop files or images to attach
         </div>
       )}
 
-      <div className="max-w-3xl mx-auto relative">
+      <div className="max-w-3xl mx-auto relative space-y-2">
+        {/* Queued follow-up prompts while streaming */}
+        {queuedPrompts.length > 0 && (
+          <div className="space-y-1">
+            {queuedPrompts.map((qp) => (
+              <div
+                key={qp.id}
+                className="px-3 py-1.5 rounded-lg bg-[var(--accent-soft)] border border-[var(--accent)]/30 flex items-center justify-between gap-2 text-xs"
+              >
+                <span className="inline-flex items-center gap-2 min-w-0">
+                  <CornerDownLeft className="w-3 h-3 text-[var(--accent)] shrink-0" />
+                  <span className="text-[10px] font-semibold uppercase text-[var(--accent)] shrink-0">Queued</span>
+                  <span className="truncate text-[var(--text-primary)]">{qp.text}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => removeQueuedPrompt(qp.id, activeTid)}
+                  className="p-0.5 rounded hover:bg-black/20 text-[var(--text-muted)]"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Unified Autocomplete Popover */}
         {suggestions.length > 0 && (
           <div
             role="listbox"
             aria-label="Autocomplete suggestions"
-            className="absolute bottom-full left-0 right-0 mb-2 rounded-xl glass-panel shadow-xl overflow-hidden z-20 max-h-60 overflow-y-auto"
+            className="absolute bottom-full left-0 right-0 mb-2 rounded-xl glass-panel overflow-hidden z-30 max-h-64 overflow-y-auto p-1"
           >
             {suggestions.map((s, idx) => {
+              const Icon = s.icon;
               const selected = idx === activeSugIdx;
               return (
                 <button
-                  key={idx}
+                  key={`${s.group}:${s.insert}:${idx}`}
                   type="button"
                   role="option"
                   aria-selected={selected}
                   onMouseEnter={() => setActiveSugIdx(idx)}
                   onClick={() => applySuggestion(s.insert)}
-                  className={`w-full text-left px-3 py-2 text-xs border-b border-[var(--border-subtle)] last:border-b-0 transition ${
+                  className={`w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-xs text-left transition ${
                     selected
-                      ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
-                      : "hover:bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                      ? "bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                   }`}
                 >
-                  {s.label}
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Icon className={`w-3.5 h-3.5 shrink-0 ${selected ? "text-[var(--accent)]" : "text-[var(--text-muted)]"}`} />
+                    <span className="font-mono font-medium truncate">{s.label}</span>
+                    {s.sub && <span className="text-[11px] text-[var(--text-muted)] truncate">{s.sub}</span>}
+                  </div>
+                  <span className="text-[9.5px] uppercase tracking-wider text-[var(--text-muted)] shrink-0">
+                    {s.group}
+                  </span>
                 </button>
               );
             })}
           </div>
         )}
 
-        {helpNotice && (
-          <div className="mb-2 px-3 py-2 rounded-xl bg-[var(--bg-panel)] border border-[var(--border-subtle)] flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
-            <span>{helpNotice}</span>
-            <button
-              type="button"
-              onClick={() => setHelpNotice(null)}
-              aria-label="Dismiss help notice"
-              className="p-0.5 rounded hover:bg-[var(--bg-hover)]"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        )}
-
         {uploadError && (
-          <div className="mb-2 px-3 py-2 rounded-xl bg-[var(--danger)]/15 border border-[var(--danger)]/35 flex items-center justify-between gap-2 text-xs text-[var(--danger)]">
+          <div className="px-3 py-2 rounded-xl bg-[var(--danger)]/15 border border-[var(--danger)]/35 flex items-center justify-between text-xs text-[var(--danger)]">
             <span className="flex items-center gap-1.5">
               <AlertCircle className="w-3.5 h-3.5 shrink-0" />
               {uploadError}
             </span>
-            <button
-              type="button"
-              onClick={() => setUploadError(null)}
-              aria-label="Dismiss upload error"
-              className="p-0.5 rounded hover:bg-black/10"
-            >
+            <button type="button" onClick={() => setUploadError(null)}>
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
         )}
 
-        {(includeVision || attachments.length > 0 || contextRefs.length > 0 || uploadingCount > 0) && (
-          <div className="flex flex-wrap items-center gap-1.5 mb-2">
-            {includeVision && (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium bg-[var(--accent-soft)] border border-[var(--accent)]/40 text-[var(--accent)]">
-                <Camera className="w-3 h-3" />
-                <span>Screen Snapshot Armed</span>
-                <button
-                  type="button"
-                  onClick={() => setIncludeVision(false)}
-                  aria-label="Clear armed screen snapshot"
-                  className="hover:opacity-75"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </span>
-            )}
-
-            {contextRefs.map((r) => (
-              <span
-                key={r}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-[var(--accent-soft)] text-[var(--accent)]"
-              >
-                <span className="max-w-[200px] truncate">{r}</span>
-                <button
-                  type="button"
-                  onClick={() => setContextRefs((prev) => prev.filter((x) => x !== r))}
-                  aria-label={`Remove context reference ${r}`}
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </span>
-            ))}
-
-            {attachments.map((a, idx) => (
-              <span
-                key={a.id || idx}
-                className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] bg-[var(--bg-panel)] border border-[var(--border-strong)] text-[var(--text-primary)]"
-              >
-                {a.kind === "image" && (a.preview_url || a.url || a.data_url) ? (
-                  <img
-                    src={a.preview_url || a.url || a.data_url}
-                    alt={a.name}
-                    className="w-4 h-4 rounded object-cover"
-                  />
-                ) : (
-                  <FileText className="w-3 h-3 text-[var(--text-muted)]" />
-                )}
-                <span className="max-w-[160px] truncate">{a.name}</span>
-                <button
-                  type="button"
-                  onClick={() => setAttachments((prev) => prev.filter((_, i) => i !== idx))}
-                  aria-label={`Remove attachment ${a.name}`}
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </span>
-            ))}
-
-            {uploadingCount > 0 && (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-[var(--text-secondary)]">
-                <Loader2 className="w-3 h-3 animate-spin text-[var(--accent)]" />
-                Uploading {uploadingCount}...
-              </span>
-            )}
-          </div>
-        )}
-
+        {/* Live Voice Waveform Bar */}
         {(voiceState.state !== "idle" || voiceState.live_mode) && (
-          <div className="mb-2 px-3 py-1.5 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent)]/40 flex items-center justify-between gap-3 text-xs">
-            <div className="flex items-center gap-2 min-w-0">
+          <div className="px-3 py-1.5 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent)]/40 flex items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2.5 min-w-0">
               {voiceState.state === "transcribing" ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)] shrink-0" />
               ) : (
@@ -532,9 +636,7 @@ export function Composer() {
                   className={`w-2 h-2 rounded-full shrink-0 ${
                     voiceState.state === "recording"
                       ? "bg-[var(--danger)] animate-pulse"
-                      : voiceState.state === "speaking"
-                      ? "bg-[var(--accent)] animate-pulse"
-                      : "bg-[var(--ok)] animate-pulse"
+                      : "bg-[var(--accent)] animate-pulse"
                   }`}
                 />
               )}
@@ -542,28 +644,19 @@ export function Composer() {
                 {voiceState.state === "recording"
                   ? "Recording — click mic to send"
                   : voiceState.state === "transcribing"
-                  ? "Transcribing speech..."
+                  ? "Transcribing..."
                   : voiceState.state === "speaking"
                   ? "Kiri is speaking..."
                   : "Live Voice: Listening"}
               </span>
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              <div className="w-20 h-1.5 rounded-full bg-black/30 overflow-hidden">
-                <div
-                  className={`h-full transition-all duration-100 ${
-                    voiceState.state === "recording" ? "bg-[var(--danger)]" : "bg-[var(--accent)]"
-                  }`}
-                  style={{ width: `${Math.max(6, Math.min(100, Math.round(voiceState.level * 100)))}%` }}
-                />
-              </div>
+              <VoiceWaveformCanvas level={voiceState.level} recording={voiceState.state === "recording"} />
               {voiceState.state === "speaking" && (
                 <button
                   type="button"
                   onClick={() => void api.voiceBargeIn()}
-                  className="px-2 py-0.5 rounded-md bg-black/30 hover:bg-black/50 text-[var(--text-primary)] flex items-center gap-1"
-                  title="Stop Kiri speaking"
-                  aria-label="Stop Kiri speaking"
+                  className="px-2 py-0.5 rounded-md bg-black/30 hover:bg-black/50 text-[var(--text-primary)] inline-flex items-center gap-1"
                 >
                   <VolumeX className="w-3 h-3" /> Stop
                 </button>
@@ -572,7 +665,76 @@ export function Composer() {
           </div>
         )}
 
-        <div className="rounded-2xl glass-card border border-[var(--border-strong)] focus-within:border-[var(--accent)] transition p-2.5">
+        {/* Main Composer Shell */}
+        <div className="rounded-2xl bg-[var(--bg-elevated)] border border-[var(--border-strong)] focus-within:border-[var(--accent)]/80 shadow-[var(--specular-inset),var(--shadow-popover)] transition p-2.5 space-y-2">
+          {/* Attachment & Context Pill Tray */}
+          {(attachments.length > 0 || contextRefs.length > 0 || uploadingCount > 0 || capturing) && (
+            <div className="flex flex-wrap items-center gap-1.5 px-1">
+              {contextRefs.map((r) => (
+                <span
+                  key={r}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent)]/25"
+                >
+                  <span className="max-w-[200px] truncate">{r}</span>
+                  <button type="button" onClick={() => setContextRefs((p) => p.filter((x) => x !== r))}>
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              ))}
+
+              {attachments.map((a, idx) => (
+                <div
+                  key={a.id || idx}
+                  className="inline-flex items-center gap-1.5 pr-1.5 pl-1 py-0.5 rounded-lg text-[11px] bg-[var(--bg-panel)] border border-[var(--border-strong)]"
+                >
+                  {a.kind === "image" && (a.preview_url || a.url || a.data_url) ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openArtifact(
+                          {
+                            kind: "image",
+                            title: a.name,
+                            language: "text",
+                            file_path: "",
+                            content: "",
+                            preview_url: a.preview_url || a.url || a.data_url,
+                          },
+                          "preview"
+                        )
+                      }
+                      className="rounded overflow-hidden"
+                    >
+                      <img
+                        src={a.preview_url || a.url || a.data_url}
+                        alt={a.name}
+                        className="w-8 h-6 object-cover rounded"
+                      />
+                    </button>
+                  ) : (
+                    <FileText className="w-3.5 h-3.5 text-[var(--text-muted)] ml-1" />
+                  )}
+                  <span className="max-w-[140px] truncate font-mono">{a.name}</span>
+                  <button
+                    type="button"
+                    aria-label={`Remove attachment ${a.name}`}
+                    onClick={() => setAttachments((p) => p.filter((_, i) => i !== idx))}
+                    className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              ))}
+
+              {(uploadingCount > 0 || capturing) && (
+                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] bg-[var(--bg-panel)] text-[var(--text-secondary)]">
+                  <Loader2 className="w-3 h-3 animate-spin text-[var(--accent)]" />
+                  {capturing ? "Capturing..." : `Uploading ${uploadingCount}...`}
+                </span>
+              )}
+            </div>
+          )}
+
           <textarea
             ref={textareaRef}
             value={text}
@@ -581,73 +743,171 @@ export function Composer() {
             onPaste={handlePaste}
             rows={1}
             aria-label="Chat message input"
-            placeholder="Ask Kiri anything... (@file, @window, @tab, / commands, Ctrl+V or drop files)"
-            className="w-full bg-transparent resize-none outline-none text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] min-h-[44px] max-h-[200px] overflow-y-auto select-text"
+            placeholder={
+              isThreadBusy
+                ? "Type to queue a follow-up prompt while Kiri works..."
+                : "Ask Kiri anything... (@ for context, / for commands, paste or drop files)"
+            }
+            className="w-full bg-transparent resize-none outline-none text-[13.75px] px-1 text-[var(--text-primary)] placeholder:text-[var(--text-muted)] min-h-[40px] max-h-[200px] overflow-y-auto select-text"
           />
 
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)] mt-1">
-            <div className="flex items-center gap-1.5 flex-wrap">
-              <select
-                ref={modelSelectRef}
-                value={selectedProvider ? `${selectedProvider}::${selectedModel}` : ""}
-                onChange={(e) => {
-                  if (!e.target.value) {
-                    setModelSelection("", "");
-                    return;
-                  }
-                  const [prov, mod] = e.target.value.split("::");
-                  setModelSelection(prov, mod);
-                }}
-                className="text-[11px] px-2 py-1 rounded-lg bg-[var(--select-bg)] border border-[var(--border-subtle)] text-[var(--select-text)] outline-none"
-                title="Model Override"
-                aria-label="Model Override"
-              >
-                <option value="">Auto Router</option>
-                {configuredProviders.map((p) => {
-                  const opts =
-                    p.model_options && p.model_options.length > 0
-                      ? p.model_options
-                      : p.models.map((m) => ({ id: m, label: m }));
-                  return opts.map((m) => (
-                    <option key={`${p.id}::${m.id}`} value={`${p.id}::${m.id}`}>
-                      {m.label}
-                    </option>
-                  ));
-                })}
-              </select>
-
-              <select
-                value={selectedEffort}
-                onChange={(e) => setEffortSelection(e.target.value)}
-                className="text-[11px] px-2 py-1 rounded-lg bg-[var(--select-bg)] border border-[var(--border-subtle)] text-[var(--select-text)] outline-none"
-                title="Reasoning Effort"
-                aria-label="Reasoning Effort"
-              >
-                <option value="auto">Effort: Auto</option>
-                <option value="none">Effort: Instant</option>
-                <option value="low">Effort: Low</option>
-                <option value="medium">Effort: Medium</option>
-                <option value="high">Effort: High</option>
-              </select>
-
+          {/* Clean Bottom Control Strip */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[var(--border-subtle)]">
+            <div className="flex items-center gap-1 flex-wrap">
+              {/* Cursor-style Trust Mode Cycle Pill */}
               <button
                 type="button"
-                onClick={() => setIncludeVision((v) => !v)}
-                aria-pressed={includeVision}
-                aria-label="Include Live Screen Snapshot"
-                className={`p-1.5 rounded-lg text-xs transition ${
-                  includeVision
-                    ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                    : "hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
-                }`}
-                title="Include Live Screen Snapshot (/screen)"
+                onClick={() => void cycleTrustMode()}
+                title="Cycle Trust Mode (Shift+Tab): Plan → Supervised → Auto"
+                className={`h-7 px-2 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1 transition ${trustMeta.color}`}
               >
-                <Camera className="w-4 h-4" />
+                <TrustIcon className="w-3 h-3" />
+                {trustMeta.label}
               </button>
 
+              {/* Grouped Model Switcher Popover */}
+              <div ref={modelMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setModelMenuOpen((v) => !v)}
+                  className="h-7 px-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel)] hover:border-[var(--border-strong)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 max-w-[170px] transition"
+                >
+                  <span className="truncate">{currentModelLabel}</span>
+                  <ChevronDown className="w-3 h-3 shrink-0 opacity-70" />
+                </button>
+                {modelMenuOpen && (
+                  <div className="absolute bottom-full left-0 mb-2 w-72 rounded-xl glass-panel p-2 space-y-1.5 z-40 text-xs">
+                    <input
+                      autoFocus
+                      value={modelSearch}
+                      onChange={(e) => setModelSearch(e.target.value)}
+                      placeholder="Filter models..."
+                      className="w-full px-2 py-1 rounded-lg bg-[var(--bg-base)] border border-[var(--border-subtle)] text-[11px] outline-none"
+                    />
+                    <div className="max-h-60 overflow-y-auto space-y-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setModelSelection("", "");
+                          setModelMenuOpen(false);
+                        }}
+                        className={`w-full px-2 py-1.5 rounded-lg text-left flex items-center justify-between ${
+                          !selectedProvider ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium" : "hover:bg-[var(--bg-hover)]"
+                        }`}
+                      >
+                        Auto Router
+                        <span className="text-[10px] font-mono opacity-70">Default</span>
+                      </button>
+                      {configuredProviders.map((p) => {
+                        const opts = (p.model_options?.length ? p.model_options : p.models.map((m) => ({ id: m, label: m }))).filter(
+                          (o) => !modelSearch.trim() || `${p.label} ${o.label} ${o.id}`.toLowerCase().includes(modelSearch.toLowerCase())
+                        );
+                        if (opts.length === 0) return null;
+                        return (
+                          <div key={p.id} className="pt-1">
+                            <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                              {p.label}
+                            </div>
+                            {opts.map((m) => {
+                              const active = selectedProvider === p.id && selectedModel === m.id;
+                              return (
+                                <button
+                                  key={`${p.id}::${m.id}`}
+                                  type="button"
+                                  onClick={() => {
+                                    setModelSelection(p.id, m.id);
+                                    setModelMenuOpen(false);
+                                  }}
+                                  className={`w-full px-2 py-1.5 rounded-lg text-left flex items-center justify-between gap-2 ${
+                                    active ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium" : "hover:bg-[var(--bg-hover)]"
+                                  }`}
+                                >
+                                  <span className="truncate">{m.label}</span>
+                                  {"tier" in m && typeof m.tier === "string" && m.tier && (
+                                    <span className="text-[9.5px] font-mono px-1 rounded bg-[var(--bg-base)] text-[var(--text-muted)]">
+                                      {m.tier}
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Effort Popover */}
+              <div ref={effortMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setEffortMenuOpen((v) => !v)}
+                  className="h-7 px-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-panel)] hover:border-[var(--border-strong)] text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 transition"
+                >
+                  <span>{EFFORT_OPTIONS.find((e) => e.id === selectedEffort)?.label || "Auto"}</span>
+                  <ChevronDown className="w-3 h-3 opacity-70" />
+                </button>
+                {effortMenuOpen && (
+                  <div className="absolute bottom-full left-0 mb-2 w-32 rounded-xl glass-panel p-1 z-40 text-xs">
+                    {EFFORT_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setEffortSelection(opt.id);
+                          setEffortMenuOpen(false);
+                        }}
+                        className={`w-full px-2.5 py-1.5 rounded-lg text-left ${
+                          selectedEffort === opt.id
+                            ? "bg-[var(--accent-soft)] text-[var(--accent)] font-medium"
+                            : "hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Screen / Window Instant Capture */}
+              <div ref={captureMenuRef} className="relative">
+                <button
+                  type="button"
+                  disabled={capturing}
+                  onClick={() => setCaptureMenuOpen((v) => !v)}
+                  className="h-7 w-7 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center transition"
+                  title="Capture Screen or Active Window"
+                >
+                  {capturing ? <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)]" /> : <Camera className="w-4 h-4" />}
+                </button>
+                {captureMenuOpen && (
+                  <div className="absolute bottom-full left-0 mb-2 w-48 rounded-xl glass-panel p-1 z-40 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => void captureSnapshot("screen")}
+                      className="w-full px-2.5 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] flex items-center gap-2 text-left"
+                    >
+                      <Camera className="w-3.5 h-3.5 text-[var(--accent)]" />
+                      Capture Full Screen
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void captureSnapshot("window")}
+                      className="w-full px-2.5 py-1.5 rounded-lg hover:bg-[var(--bg-hover)] flex items-center gap-2 text-left"
+                    >
+                      <AppWindow className="w-3.5 h-3.5 text-[var(--accent-2)]" />
+                      Capture Active Window
+                    </button>
+                  </div>
+                )}
+              </div>
+
               <label
-                className="p-1.5 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] cursor-pointer"
-                title="Attach File or Image"
+                className="h-7 w-7 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer transition"
+                title="Attach files or images"
               >
                 <Paperclip className="w-4 h-4" />
                 <input
@@ -658,9 +918,7 @@ export function Composer() {
                   onChange={(e) => {
                     const files = Array.from(e.target.files || []);
                     e.target.value = "";
-                    if (files.length > 0) {
-                      void uploadFiles(files);
-                    }
+                    if (files.length) void uploadFiles(files);
                   }}
                 />
               </label>
@@ -668,65 +926,54 @@ export function Composer() {
               <button
                 type="button"
                 onClick={() => void api.voicePtt(voiceState.state !== "recording")}
-                aria-label={
-                  voiceState.state === "recording" ? "Stop Recording & Send" : "Push-to-Talk Voice Input"
-                }
-                className={`p-1.5 rounded-lg transition ${
+                className={`h-7 w-7 rounded-lg inline-flex items-center justify-center transition ${
                   voiceState.state === "recording"
                     ? "bg-[var(--danger)]/20 text-[var(--danger)] animate-pulse"
-                    : voiceState.state === "transcribing"
-                    ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                    : "hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
+                    : "hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 }`}
-                title={voiceState.state === "recording" ? "Stop Recording & Send" : "Push-to-Talk (Ctrl+Alt+V)"}
+                title="Push-to-Talk Voice (Ctrl+Alt+V)"
               >
-                {voiceState.state === "recording" ? (
-                  <Square className="w-4 h-4 fill-current" />
-                ) : voiceState.state === "transcribing" ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Mic className="w-4 h-4" />
-                )}
+                {voiceState.state === "recording" ? <Square className="w-3.5 h-3.5 fill-current" /> : <Mic className="w-4 h-4" />}
               </button>
 
               <button
                 type="button"
                 onClick={() => void api.voiceLive(!voiceState.live_mode)}
-                aria-pressed={voiceState.live_mode}
-                aria-label="Toggle Hands-Free Live Voice Mode"
-                className={`p-1.5 rounded-lg transition ${
+                className={`h-7 w-7 rounded-lg inline-flex items-center justify-center transition ${
                   voiceState.live_mode
                     ? "bg-[var(--ok)]/20 text-[var(--ok)]"
-                    : "hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
+                    : "hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 }`}
-                title="Toggle Hands-Free Live Voice Mode"
+                title="Hands-Free Live Voice Mode"
               >
                 <Radio className="w-4 h-4" />
               </button>
             </div>
 
-            {isThreadBusy ? (
+            <div className="flex items-center gap-1.5">
+              {isThreadBusy && (
+                <button
+                  type="button"
+                  aria-label="Stop generating response"
+                  onClick={() => void cancelChat(activeTid)}
+                  className="h-7 px-3 rounded-lg bg-[var(--danger)]/15 border border-[var(--danger)]/40 text-[var(--danger)] text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[var(--danger)]/25 transition"
+                >
+                  <Square className="w-3 h-3 fill-current" />
+                  Stop
+                </button>
+              )}
+
               <button
                 type="button"
-                onClick={() => void cancelChat(activeTid)}
-                aria-label="Stop generating response"
-                className="px-3.5 py-1.5 rounded-xl bg-[var(--danger)] text-white text-xs font-semibold flex items-center gap-1.5 hover:opacity-90 transition"
-              >
-                <Square className="w-3.5 h-3.5 fill-current" />
-                Stop
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={uploadingCount > 0}
-                onClick={() => void submit()}
                 aria-label="Send message"
-                className="px-3.5 py-1.5 rounded-xl bg-[var(--accent)] text-white text-xs font-semibold flex items-center gap-1.5 hover:opacity-90 disabled:opacity-50 transition"
+                disabled={uploadingCount > 0 || (!text.trim() && attachments.length === 0)}
+                onClick={() => void submit()}
+                className="h-7 px-3 rounded-lg bg-[var(--accent)] text-white text-xs font-semibold inline-flex items-center gap-1.5 hover:opacity-90 disabled:opacity-40 transition"
               >
-                <Send className="w-3.5 h-3.5" />
-                Send
+                <Send className="w-3 h-3" />
+                {isThreadBusy ? "Queue" : "Send"}
               </button>
-            )}
+            </div>
           </div>
         </div>
       </div>

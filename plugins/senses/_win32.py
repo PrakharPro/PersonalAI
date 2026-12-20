@@ -188,6 +188,30 @@ if sys.platform == "win32":
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     shell32 = ctypes.WinDLL("shell32", use_last_error=True)
     dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+    gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+
+    WNDENUMPROC = ctypes.WINFUNCTYPE(BOOL, HWND, wt.LPARAM)
+
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", DWORD),
+            ("biWidth", LONG),
+            ("biHeight", LONG),
+            ("biPlanes", wt.WORD),
+            ("biBitCount", wt.WORD),
+            ("biCompression", DWORD),
+            ("biSizeImage", DWORD),
+            ("biXPelsPerMeter", LONG),
+            ("biYPelsPerMeter", LONG),
+            ("biClrUsed", DWORD),
+            ("biClrImportant", DWORD),
+        ]
+
+    class BITMAPINFO(ctypes.Structure):
+        _fields_ = [
+            ("bmiHeader", BITMAPINFOHEADER),
+            ("bmiColors", DWORD * 3),
+        ]
 
     # 64-bit safe prototypes
     user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
@@ -315,9 +339,39 @@ if sys.platform == "win32":
     dwmapi.DwmGetWindowAttribute.argtypes = [HWND, DWORD, ctypes.c_void_p, DWORD]
     dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
 
+    user32.EnumWindows.argtypes = [WNDENUMPROC, wt.LPARAM]
+    user32.EnumWindows.restype = BOOL
+
+    user32.GetWindowDC.argtypes = [HWND]
+    user32.GetWindowDC.restype = HANDLE
+
+    user32.ReleaseDC.argtypes = [HWND, HANDLE]
+    user32.ReleaseDC.restype = INT
+
+    user32.PrintWindow.argtypes = [HWND, HANDLE, UINT]
+    user32.PrintWindow.restype = BOOL
+
+    gdi32.CreateCompatibleDC.argtypes = [HANDLE]
+    gdi32.CreateCompatibleDC.restype = HANDLE
+
+    gdi32.CreateCompatibleBitmap.argtypes = [HANDLE, INT, INT]
+    gdi32.CreateCompatibleBitmap.restype = HANDLE
+
+    gdi32.SelectObject.argtypes = [HANDLE, HANDLE]
+    gdi32.SelectObject.restype = HANDLE
+
+    gdi32.DeleteObject.argtypes = [HANDLE]
+    gdi32.DeleteObject.restype = BOOL
+
+    gdi32.DeleteDC.argtypes = [HANDLE]
+    gdi32.DeleteDC.restype = BOOL
+
+    gdi32.GetDIBits.argtypes = [HANDLE, HANDLE, UINT, UINT, ctypes.c_void_p, ctypes.POINTER(BITMAPINFO), UINT]
+    gdi32.GetDIBits.restype = INT
+
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
 else:  # pragma: no cover - non-Windows fallback
-    user32 = kernel32 = shell32 = dwmapi = None
+    user32 = kernel32 = shell32 = dwmapi = gdi32 = None
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = None
 
 
@@ -598,6 +652,148 @@ def apply_overlay_ex_styles(hwnd: int, *, click_through_full: bool) -> bool:
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         )
     )
+
+
+def enumerate_visible_windows(
+    *,
+    own_pid: int = 0,
+    ignore_titles: Sequence[str] | frozenset[str] = (),
+) -> list[dict[str, object]]:
+    """Enumerate top-level visible uncloaked windows with physical bounds."""
+    if sys.platform != "win32" or user32 is None:
+        return []
+    ignored = set(ignore_titles)
+    found: list[dict[str, object]] = []
+
+    def _cb(hwnd_ptr: int, _lparam: int) -> bool:
+        hwnd = int(hwnd_ptr) if hwnd_ptr else 0
+        if not hwnd or not is_window_visible_uncloaked(hwnd):
+            return True
+        info = get_window_info(hwnd)
+        if info is None or not info.title.strip():
+            return True
+        if own_pid and info.pid == own_pid:
+            return True
+        if info.title in ignored or is_shell_or_desktop_window(hwnd, info.class_name):
+            return True
+        rect = get_extended_frame_bounds(hwnd)
+        if rect is None or (rect.right - rect.left) < 32 or (rect.bottom - rect.top) < 32:
+            return True
+        found.append(
+            {
+                "hwnd": info.hwnd,
+                "pid": info.pid,
+                "tid": info.tid,
+                "process": info.process,
+                "title": info.title,
+                "class_name": info.class_name,
+                "rect_phys": [rect.left, rect.top, rect.right, rect.bottom],
+                "is_maximized": is_window_maximized_with_chrome(hwnd),
+            }
+        )
+        return True
+
+    proc = WNDENUMPROC(_cb)
+    user32.EnumWindows(proc, 0)
+    return found
+
+
+def capture_window_bgra_printwindow(hwnd: int) -> tuple[bytes, int, int, Rect] | None:
+    """Capture an occlusion-free BGRA frame of a window via Win32 PrintWindow (PW_RENDERFULLCONTENT)."""
+    if sys.platform != "win32" or user32 is None or gdi32 is None or not hwnd:
+        return None
+    if not is_window_visible_uncloaked(hwnd):
+        return None
+    win_rect = get_window_rect(hwnd)
+    ext_rect = get_extended_frame_bounds(hwnd) or win_rect
+    if win_rect is None or ext_rect is None:
+        return None
+    w = int(win_rect.right - win_rect.left)
+    h = int(win_rect.bottom - win_rect.top)
+    if w < 32 or h < 32 or w > 16384 or h > 16384:
+        return None
+
+    h_wnd = HWND(hwnd)
+    wnd_dc = user32.GetWindowDC(h_wnd)
+    if not wnd_dc:
+        return None
+    mem_dc = None
+    bmp = None
+    old_obj = None
+    try:
+        mem_dc = gdi32.CreateCompatibleDC(wnd_dc)
+        if not mem_dc:
+            return None
+        bmp = gdi32.CreateCompatibleBitmap(wnd_dc, w, h)
+        if not bmp:
+            return None
+        old_obj = gdi32.SelectObject(mem_dc, bmp)
+        # PW_RENDERFULLCONTENT = 0x00000002 renders DirectComposition / modern DWM surfaces
+        ok = bool(user32.PrintWindow(h_wnd, mem_dc, 2))
+        if not ok:
+            ok = bool(user32.PrintWindow(h_wnd, mem_dc, 0))
+        if not ok:
+            return None
+
+        bmi = BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = w
+        bmi.bmiHeader.biHeight = -h  # top-down DIB
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bmi.bmiHeader.biCompression = 0  # BI_RGB
+
+        buf_size = w * h * 4
+        buf = ctypes.create_string_buffer(buf_size)
+        lines = gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, ctypes.byref(bmi), 0)
+        if lines != h:
+            return None
+
+        raw = buf.raw
+        # Guard against all-black failed D3D/hardware-protected PrintWindow buffers
+        sample_step = max(4, (buf_size // 512) & ~3)
+        non_zero = False
+        for offset in range(0, min(buf_size, sample_step * 512), sample_step):
+            if raw[offset] or raw[offset + 1] or raw[offset + 2]:
+                non_zero = True
+                break
+        if not non_zero:
+            return None
+
+        # Crop invisible DWM shadow border if extended frame bounds are tighter than GetWindowRect
+        crop_l = max(0, min(w - 1, ext_rect.left - win_rect.left))
+        crop_t = max(0, min(h - 1, ext_rect.top - win_rect.top))
+        crop_r = max(crop_l + 1, min(w, w - (win_rect.right - ext_rect.right)))
+        crop_b = max(crop_t + 1, min(h, h - (win_rect.bottom - ext_rect.bottom)))
+        if (crop_l, crop_t, crop_r, crop_b) == (0, 0, w, h):
+            return raw, w, h, win_rect
+
+        cw = crop_r - crop_l
+        ch = crop_b - crop_t
+        if cw < 32 or ch < 32:
+            return raw, w, h, win_rect
+        stride = w * 4
+        row_bytes = cw * 4
+        cropped = bytearray(cw * ch * 4)
+        for row_idx in range(ch):
+            src_off = (crop_t + row_idx) * stride + crop_l * 4
+            dst_off = row_idx * row_bytes
+            cropped[dst_off : dst_off + row_bytes] = raw[src_off : src_off + row_bytes]
+        cropped_rect = Rect(
+            win_rect.left + crop_l,
+            win_rect.top + crop_t,
+            win_rect.left + crop_r,
+            win_rect.top + crop_b,
+        )
+        return bytes(cropped), cw, ch, cropped_rect
+    finally:
+        if mem_dc and old_obj:
+            gdi32.SelectObject(mem_dc, old_obj)
+        if bmp:
+            gdi32.DeleteObject(bmp)
+        if mem_dc:
+            gdi32.DeleteDC(mem_dc)
+        user32.ReleaseDC(h_wnd, wnd_dc)
 
 
 WinEventCallback = Callable[[int, int, int, int, int, int], None]

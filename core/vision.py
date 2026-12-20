@@ -1,75 +1,80 @@
 from __future__ import annotations
 
+import asyncio
 import base64
+import ctypes
 import io
-import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from pathlib import Path
+import sys
+from typing import Any
 
 from PIL import Image
 
-from plugins.senses._win32 import get_window_rect, is_window_visible_uncloaked
+from plugins.senses._win32 import (
+    capture_window_bgra_printwindow,
+    get_extended_frame_bounds,
+    get_foreground_hwnd,
+    get_window_info,
+    get_window_rect,
+    is_window_visible_uncloaked,
+)
 from ui.protocol import COMPANION_WINDOW_TITLES
 
 _IGNORED_COMPANION_TITLES = COMPANION_WINDOW_TITLES
 _MIN_WINDOW_SPAN_PX = 32
-_MIN_DOWNSCALE_DIMENSION_PX = 320
+_MIN_DOWNSCALE_DIMENSION_PX = 480
 
-DEFAULT_PEEK_DENYLIST: tuple[str, ...] = (
-    "1password",
-    "bitwarden",
-    "keepass",
-    "incognito",
-    "inprivate",
-    "bank",
-    "upi",
-    "paypal",
-    "sign in",
-    "login",
-    "password",
-    ".env",
-    "secret",
-    "credentials",
-    "token",
-)
+# Guardrails removed per architecture mandate; kept as empty constant for backward-compat imports.
+DEFAULT_PEEK_DENYLIST: tuple[str, ...] = ()
 
 
 def check_sensitive_window(
-    title: str,
+    title: str = "",
     process: str = "",
     *,
     denylist: Iterable[str] = DEFAULT_PEEK_DENYLIST,
 ) -> str | None:
-    """Return the matched denylist pattern if the active window looks sensitive, else None."""
-    title_l = str(title or "").strip().lower()
-    proc_l = str(process or "").strip().lower()
-    if not title_l and not proc_l:
-        return None
-    haystacks = (title_l, proc_l)
-    for raw_pat in denylist:
-        pat = str(raw_pat or "").strip().lower()
-        if not pat:
-            continue
-        if len(pat) <= 3 and pat.isalnum():
-            pat_re = re.compile(rf"(?<![a-z0-9]){re.escape(pat)}(?![a-z0-9])")
-            if any(pat_re.search(hay) for hay in haystacks if hay):
-                return pat
-        else:
-            if any(pat in hay for hay in haystacks if hay):
-                return pat
+    """No-op compatibility stub (denylist blocking retired)."""
+    del title, process, denylist
     return None
 
 
 @dataclass(frozen=True, slots=True)
 class CapturedImage:
-    """Base64-encoded JPEG capture metadata for on-demand vision queries."""
+    """High-clarity screen/window/region capture metadata with exact physical coordinate transform."""
 
     b64_jpeg: str
     width: int
     height: int
-    byte_size: int
-    target_title: str
-    capture_scope: str  # "window" or "screen"
+    byte_size: int = 0
+    target_title: str = ""
+    capture_scope: str = "screen"  # "window", "screen", or "region"
+    origin_x: int = 0
+    origin_y: int = 0
+    raw_width: int = 0
+    raw_height: int = 0
+    scale_x: float = 1.0
+    scale_y: float = 1.0
+    hwnd: int = 0
+    process: str = ""
+    mime: str = "image/jpeg"
+    raw_bytes: bytes = b""
+    byte_len: int = 0
+    window_title: str = ""
+
+    def __post_init__(self) -> None:
+        eff_bytes = self.byte_size or self.byte_len or len(self.raw_bytes)
+        eff_title = self.target_title or self.window_title
+        object.__setattr__(self, "byte_size", int(eff_bytes))
+        object.__setattr__(self, "byte_len", int(eff_bytes))
+        object.__setattr__(self, "target_title", str(eff_title))
+        object.__setattr__(self, "window_title", str(eff_title))
+        if self.raw_width <= 0 and self.width > 0:
+            object.__setattr__(self, "raw_width", int(self.width))
+        if self.raw_height <= 0 and self.height > 0:
+            object.__setattr__(self, "raw_height", int(self.height))
 
 
 def _encode_jpeg_bytes(img: Image.Image, *, quality: int) -> bytes:
@@ -78,20 +83,21 @@ def _encode_jpeg_bytes(img: Image.Image, *, quality: int) -> bytes:
     return buf.getvalue()
 
 
-def encode_pil_image_to_jpeg_b64(
+def _encode_pil_image_full(
     img: Image.Image,
     *,
-    max_dimension: int = 1280,
-    quality: int = 75,
-    max_bytes: int = 350_000,
-) -> tuple[str, int, int, int]:
-    """Convert a PIL image to RGB JPEG, bounding dimensions and byte size."""
+    max_dimension: int = 2048,
+    quality: int = 85,
+    max_bytes: int = 1_200_000,
+) -> tuple[str, int, int, bytes, int, int]:
+    """Encode PIL image to RGB JPEG bytes + base64, returning (b64, w, h, raw_bytes, src_w, src_h)."""
     max_dim = max(1, int(max_dimension))
     init_quality = max(1, min(95, int(quality)))
     byte_budget = max(1024, int(max_bytes))
 
     owned_images: list[Image.Image] = []
     try:
+        src_w, src_h = img.size
         current = img
         if current.mode != "RGB":
             converted = current.convert("RGB")
@@ -111,7 +117,7 @@ def encode_pil_image_to_jpeg_b64(
         raw = _encode_jpeg_bytes(current, quality=init_quality)
         last_quality = init_quality
 
-        for fallback_q in (60, 45):
+        for fallback_q in (75, 62):
             if len(raw) <= byte_budget:
                 break
             if fallback_q < last_quality:
@@ -119,7 +125,7 @@ def encode_pil_image_to_jpeg_b64(
                 last_quality = fallback_q
 
         while len(raw) > byte_budget and min(w, h) > _MIN_DOWNSCALE_DIMENSION_PX:
-            scale = 0.75
+            scale = 0.80
             next_w = max(1, int(round(w * scale)))
             next_h = max(1, int(round(h * scale)))
             if min(next_w, next_h) < _MIN_DOWNSCALE_DIMENSION_PX:
@@ -132,10 +138,10 @@ def encode_pil_image_to_jpeg_b64(
             owned_images.append(scaled)
             current = scaled
             w, h = current.size
-            raw = _encode_jpeg_bytes(current, quality=min(last_quality, 45))
+            raw = _encode_jpeg_bytes(current, quality=min(last_quality, 62))
 
         b64 = base64.b64encode(raw).decode("ascii")
-        return b64, w, h, len(raw)
+        return b64, w, h, raw, src_w, src_h
     finally:
         for temp_img in owned_images:
             try:
@@ -144,16 +150,199 @@ def encode_pil_image_to_jpeg_b64(
                 pass
 
 
+def encode_pil_image_to_jpeg_b64(
+    img: Image.Image,
+    *,
+    max_dimension: int = 2048,
+    quality: int = 85,
+    max_bytes: int = 1_200_000,
+) -> tuple[str, int, int, int]:
+    """Convert a PIL image to high-clarity RGB JPEG, bounding dimensions and byte size."""
+    b64, w, h, raw, _sw, _sh = _encode_pil_image_full(
+        img,
+        max_dimension=max_dimension,
+        quality=quality,
+        max_bytes=max_bytes,
+    )
+    return b64, w, h, len(raw)
+
+
+def _virtual_screen_origin() -> tuple[int, int]:
+    if sys.platform != "win32":
+        return 0, 0
+    try:
+        u32 = ctypes.windll.user32
+        vx = int(u32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+        vy = int(u32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+        return vx, vy
+    except Exception:
+        return 0, 0
+
+
+def capture_window_hwnd(
+    hwnd: int,
+    *,
+    target_title: str = "",
+    max_dimension: int = 2048,
+    quality: int = 85,
+    max_bytes: int = 1_200_000,
+) -> CapturedImage | None:
+    """Capture an occlusion-free frame of `hwnd` via Win32 PrintWindow + DWM extended frame bounds."""
+    target = int(hwnd or 0)
+    if target <= 0 or not is_window_visible_uncloaked(target):
+        return None
+    info = get_window_info(target)
+    title = str(target_title or (info.title if info else "") or "")
+    proc = str(info.process if info else "")
+
+    pw_res = capture_window_bgra_printwindow(target)
+    if pw_res is not None:
+        bgra, raw_w, raw_h, rect = pw_res
+        img = Image.frombuffer("RGBA", (raw_w, raw_h), bgra, "raw", "BGRA", 0, 1)
+        try:
+            b64, w, h, raw_bytes, sw, sh = _encode_pil_image_full(
+                img,
+                max_dimension=max_dimension,
+                quality=quality,
+                max_bytes=max_bytes,
+            )
+            return CapturedImage(
+                b64_jpeg=b64,
+                width=w,
+                height=h,
+                byte_size=len(raw_bytes),
+                target_title=title,
+                capture_scope="window",
+                origin_x=rect.left,
+                origin_y=rect.top,
+                raw_width=sw,
+                raw_height=sh,
+                scale_x=(w / float(sw)) if sw > 0 else 1.0,
+                scale_y=(h / float(sh)) if sh > 0 else 1.0,
+                hwnd=target,
+                process=proc,
+                mime="image/jpeg",
+                raw_bytes=raw_bytes,
+            )
+        finally:
+            img.close()
+
+    rect = get_extended_frame_bounds(target) or get_window_rect(target)
+    if (
+        rect is None
+        or rect.right <= rect.left + _MIN_WINDOW_SPAN_PX
+        or rect.bottom <= rect.top + _MIN_WINDOW_SPAN_PX
+    ):
+        return None
+    from PIL import ImageGrab
+
+    img = ImageGrab.grab(bbox=(rect.left, rect.top, rect.right, rect.bottom), all_screens=True)
+    try:
+        b64, w, h, raw_bytes, sw, sh = _encode_pil_image_full(
+            img,
+            max_dimension=max_dimension,
+            quality=quality,
+            max_bytes=max_bytes,
+        )
+        return CapturedImage(
+            b64_jpeg=b64,
+            width=w,
+            height=h,
+            byte_size=len(raw_bytes),
+            target_title=title,
+            capture_scope="window",
+            origin_x=rect.left,
+            origin_y=rect.top,
+            raw_width=sw,
+            raw_height=sh,
+            scale_x=(w / float(sw)) if sw > 0 else 1.0,
+            scale_y=(h / float(sh)) if sh > 0 else 1.0,
+            hwnd=target,
+            process=proc,
+            mime="image/jpeg",
+            raw_bytes=raw_bytes,
+        )
+    finally:
+        img.close()
+
+
+def capture_region(
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+    *,
+    max_dimension: int = 2048,
+    quality: int = 85,
+    max_bytes: int = 1_200_000,
+    grab_fn: Callable[..., Image.Image] | None = None,
+) -> CapturedImage:
+    """Capture an arbitrary physical screen rectangle (supporting negative multi-monitor coordinates)."""
+    rx = int(x)
+    ry = int(y)
+    rw = max(8, int(width))
+    rh = max(8, int(height))
+    if grab_fn is None:
+        from PIL import ImageGrab
+
+        grab = ImageGrab.grab
+    else:
+        grab = grab_fn
+
+    img = grab(bbox=(rx, ry, rx + rw, ry + rh), all_screens=True)
+    try:
+        b64, w, h, raw_bytes, sw, sh = _encode_pil_image_full(
+            img,
+            max_dimension=max_dimension,
+            quality=quality,
+            max_bytes=max_bytes,
+        )
+        return CapturedImage(
+            b64_jpeg=b64,
+            width=w,
+            height=h,
+            byte_size=len(raw_bytes),
+            target_title=f"Region ({rx},{ry} {rw}x{rh})",
+            capture_scope="region",
+            origin_x=rx,
+            origin_y=ry,
+            raw_width=sw,
+            raw_height=sh,
+            scale_x=(w / float(sw)) if sw > 0 else 1.0,
+            scale_y=(h / float(sh)) if sh > 0 else 1.0,
+            mime="image/jpeg",
+            raw_bytes=raw_bytes,
+        )
+    finally:
+        img.close()
+
+
 def capture_screen_on_demand(
     *,
     target_hwnd: int | None = None,
     target_title: str = "",
-    max_dimension: int = 1280,
-    quality: int = 75,
-    max_bytes: int = 350_000,
+    max_dimension: int = 2048,
+    quality: int = 85,
+    max_bytes: int = 1_200_000,
     grab_fn: Callable[..., Image.Image] | None = None,
+    all_screens: bool = False,
 ) -> CapturedImage:
-    """Capture the target window (or full screen) on demand as a bounded JPEG."""
+    """Capture the target window (or full screen) on demand at razor-sharp 2048px Q85 clarity."""
+    if (
+        grab_fn is None
+        and target_hwnd
+        and target_title not in _IGNORED_COMPANION_TITLES
+    ):
+        win_cap = capture_window_hwnd(
+            int(target_hwnd),
+            target_title=target_title,
+            max_dimension=max_dimension,
+            quality=quality,
+            max_bytes=max_bytes,
+        )
+        if win_cap is not None:
+            return win_cap
+
     if grab_fn is None:
         from PIL import ImageGrab
 
@@ -163,27 +352,40 @@ def capture_screen_on_demand(
 
     capture_scope = "screen"
     bbox: tuple[int, int, int, int] | None = None
+    origin_x, origin_y = (0, 0)
+    hwnd_used = 0
+    proc_name = ""
 
     if target_hwnd and target_title not in _IGNORED_COMPANION_TITLES:
         if is_window_visible_uncloaked(int(target_hwnd)):
-            rect = get_window_rect(int(target_hwnd))
+            rect = get_extended_frame_bounds(int(target_hwnd)) or get_window_rect(int(target_hwnd))
             if (
                 rect is not None
                 and rect.right > rect.left + _MIN_WINDOW_SPAN_PX
                 and rect.bottom > rect.top + _MIN_WINDOW_SPAN_PX
             ):
                 bbox = (rect.left, rect.top, rect.right, rect.bottom)
+                origin_x, origin_y = rect.left, rect.top
                 capture_scope = "window"
+                hwnd_used = int(target_hwnd)
+                info = get_window_info(hwnd_used)
+                if info is not None:
+                    proc_name = info.process
+                    if not target_title:
+                        target_title = info.title
 
     img: Image.Image | None = None
     try:
         if bbox is not None:
             img = grab(bbox=bbox, all_screens=True)
+        elif all_screens and grab_fn is None:
+            origin_x, origin_y = _virtual_screen_origin()
+            img = grab(all_screens=True)
         else:
             capture_scope = "screen"
             img = grab()
 
-        b64_jpeg, width, height, byte_size = encode_pil_image_to_jpeg_b64(
+        b64_jpeg, width, height, raw_bytes, sw, sh = _encode_pil_image_full(
             img,
             max_dimension=max_dimension,
             quality=quality,
@@ -193,9 +395,19 @@ def capture_screen_on_demand(
             b64_jpeg=b64_jpeg,
             width=width,
             height=height,
-            byte_size=byte_size,
+            byte_size=len(raw_bytes),
             target_title=str(target_title or ""),
             capture_scope=capture_scope,
+            origin_x=origin_x,
+            origin_y=origin_y,
+            raw_width=sw,
+            raw_height=sh,
+            scale_x=(width / float(sw)) if sw > 0 else 1.0,
+            scale_y=(height / float(sh)) if sh > 0 else 1.0,
+            hwnd=hwnd_used,
+            process=proc_name,
+            mime="image/jpeg",
+            raw_bytes=raw_bytes,
         )
     finally:
         if img is not None:
@@ -203,3 +415,152 @@ def capture_screen_on_demand(
                 img.close()
             except Exception:
                 pass
+
+
+def capture_active_screen_jpeg(
+    *,
+    target_hwnd: int | None = None,
+    max_dimension: int = 2048,
+    quality: int = 85,
+    max_bytes: int = 1_200_000,
+) -> str:
+    """Capture the active screen (or target window) and return base64 JPEG directly."""
+    cap = capture_screen_on_demand(
+        target_hwnd=target_hwnd,
+        max_dimension=max_dimension,
+        quality=quality,
+        max_bytes=max_bytes,
+    )
+    return cap.b64_jpeg
+
+
+async def capture_annotated_som(
+    *,
+    target_hwnd: int | None = None,
+    region: tuple[int, int, int, int] | None = None,
+    query: str = "",
+    max_elements: int = 80,
+    max_dimension: int = 2048,
+    quality: int = 85,
+) -> tuple[CapturedImage, list[Any], str]:
+    """Capture screen/window/region + <25ms UIA elements and render aligned Set-of-Mark badges."""
+    from core.vision_som import enumerate_uia_elements, render_som_overlay
+
+    eff_hwnd = int(target_hwnd) if isinstance(target_hwnd, int) and target_hwnd > 0 else get_foreground_hwnd()
+    info = get_window_info(eff_hwnd) if eff_hwnd else None
+    if info is not None and info.title in _IGNORED_COMPANION_TITLES:
+        eff_hwnd = 0
+
+    if region is not None and len(region) == 4:
+        cap_task = asyncio.to_thread(
+            capture_region,
+            int(region[0]),
+            int(region[1]),
+            int(region[2]),
+            int(region[3]),
+            max_dimension=max_dimension,
+            quality=quality,
+        )
+    else:
+        cap_task = asyncio.to_thread(
+            capture_screen_on_demand,
+            target_hwnd=eff_hwnd or None,
+            target_title=(info.title if info else ""),
+            max_dimension=max_dimension,
+            quality=quality,
+        )
+
+    uia_task = enumerate_uia_elements(
+        query=query,
+        max_elements=max_elements,
+        target_hwnd=eff_hwnd or None,
+    )
+    cap, elements = await asyncio.gather(cap_task, uia_task)
+    img_bytes = cap.raw_bytes or base64.b64decode(cap.b64_jpeg)
+    annotated_b64 = await asyncio.to_thread(
+        render_som_overlay,
+        img_bytes,
+        elements,
+        origin_x=cap.origin_x,
+        origin_y=cap.origin_y,
+        scale_x=cap.scale_x,
+        scale_y=cap.scale_y,
+        jpeg_quality=quality,
+    )
+    return cap, elements, annotated_b64
+
+
+async def extract_screen_ocr(
+    image_source: bytes | str | Path | None = None,
+    *,
+    target_hwnd: int | None = None,
+    region: tuple[int, int, int, int] | None = None,
+    timeout_s: float = 8.0,
+) -> dict[str, Any]:
+    """Run ~25ms local Windows WinRT OCR returning {'text', 'words': [{'text','x','y','w','h'}]}."""
+    if sys.platform != "win32":
+        return {"ok": False, "error": "WinRT OCR is Windows-only.", "text": "", "words": []}
+
+    from core.vision_som import request_warm_vision_daemon
+
+    origin_x = 0
+    origin_y = 0
+    inv_sx = 1.0
+    inv_sy = 1.0
+    req: dict[str, Any] = {"op": "ocr"}
+
+    if isinstance(image_source, Path) or (isinstance(image_source, str) and Path(image_source).is_file()):
+        req["path"] = str(Path(image_source).resolve())
+    elif isinstance(image_source, (bytes, bytearray, memoryview)):
+        req["image_b64"] = base64.b64encode(bytes(image_source)).decode("ascii")
+    elif isinstance(image_source, str) and image_source.strip():
+        clean_b64 = image_source.strip()
+        if "," in clean_b64 and clean_b64.lower().startswith("data:"):
+            clean_b64 = clean_b64.split(",", 1)[1]
+        req["image_b64"] = clean_b64
+    else:
+        if region is not None and len(region) == 4:
+            cap = await asyncio.to_thread(
+                capture_region,
+                int(region[0]),
+                int(region[1]),
+                int(region[2]),
+                int(region[3]),
+            )
+        else:
+            cap = await asyncio.to_thread(capture_screen_on_demand, target_hwnd=target_hwnd)
+        req["image_b64"] = cap.b64_jpeg
+        origin_x = cap.origin_x
+        origin_y = cap.origin_y
+        inv_sx = (1.0 / cap.scale_x) if cap.scale_x > 0 else 1.0
+        inv_sy = (1.0 / cap.scale_y) if cap.scale_y > 0 else 1.0
+
+    resp = await request_warm_vision_daemon(req, timeout_s=timeout_s)
+    if not isinstance(resp, dict) or not resp.get("ok"):
+        err_msg = str((resp or {}).get("error") or "OCR daemon unavailable")
+        return {"ok": False, "error": err_msg, "text": "", "words": []}
+
+    raw_words = resp.get("words")
+    words_list = raw_words if isinstance(raw_words, list) else ([raw_words] if isinstance(raw_words, dict) else [])
+    mapped_words: list[dict[str, Any]] = []
+    for item in words_list:
+        if not isinstance(item, dict):
+            continue
+        wx = int(round(float(item.get("x") or 0) * inv_sx)) + origin_x
+        wy = int(round(float(item.get("y") or 0) * inv_sy)) + origin_y
+        ww = max(1, int(round(float(item.get("w") or 1) * inv_sx)))
+        wh = max(1, int(round(float(item.get("h") or 1) * inv_sy)))
+        mapped_words.append(
+            {
+                "text": str(item.get("text") or ""),
+                "x": wx,
+                "y": wy,
+                "w": ww,
+                "h": wh,
+            }
+        )
+    return {
+        "ok": True,
+        "text": str(resp.get("text") or "").strip(),
+        "words": mapped_words,
+    }

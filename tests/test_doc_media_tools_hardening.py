@@ -35,7 +35,7 @@ class _FakePage:
             raise self._get_text_exc
         return self._text
 
-    def insert_text(self, point: tuple[int, int], content: str, fontsize: int = 11) -> None:
+    def insert_text(self, point: tuple[int, int], content: str, fontsize: float = 11, fontname: str = "helv") -> None:
         if self._insert_text_exc is not None:
             raise self._insert_text_exc
         self.inserted.append((point, content, fontsize))
@@ -62,12 +62,15 @@ class _FakeDoc:
     def __iter__(self):
         return iter(self._pages)
 
+    def __getitem__(self, idx: int) -> _FakePage:
+        return self._pages[idx]
+
     def __len__(self) -> int:
         if self._len_exc is not None:
             raise self._len_exc
         return len(self._pages)
 
-    def new_page(self) -> _FakePage:
+    def new_page(self, **_kw: Any) -> _FakePage:
         if self._new_page_exc is not None:
             raise self._new_page_exc
         page = self._page_factory() if self._page_factory is not None else _FakePage()
@@ -86,6 +89,9 @@ class _FakeDoc:
 def _install_fake_fitz(monkeypatch: pytest.MonkeyPatch, open_fn: Any) -> None:
     fake_mod = types.ModuleType("fitz")
     fake_mod.open = open_fn  # type: ignore[attr-defined]
+    fake_mod.Rect = lambda x0, y0, x1, y1: types.SimpleNamespace(  # type: ignore[attr-defined]
+        x0=x0, y0=y0, x1=x1, y1=y1, width=x1 - x0, height=y1 - y0
+    )
     monkeypatch.setitem(sys.modules, "fitz", fake_mod)
 
 
@@ -158,12 +164,27 @@ def test_doc_read_pdf_happy_path_closes_handle(
     _install_fake_fitz(monkeypatch, lambda _p: fake_doc)
 
     res = _doc_read_sync(pdf_path)
-    assert res == {
-        "ok": True,
-        "kind": "pdf",
-        "pages": 2,
-        "text": "Alpha\n\n--- Page Break ---\n\nBeta",
-    }
+    assert res["ok"] is True
+    assert res["kind"] == "pdf"
+    assert res["total_pages"] == 2
+    assert res["read_pages"] == [1, 2]
+    assert "--- Page 1/2 ---\nAlpha" in res["text"]
+    assert "--- Page 2/2 ---\nBeta" in res["text"]
+    assert fake_doc.close_calls == 1
+
+
+def test_doc_read_pdf_paginates_with_page_range(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pdf_path = tmp_path / "paged.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4 dummy")
+    fake_doc = _FakeDoc(pages=[_FakePage("P1"), _FakePage("P2"), _FakePage("P3"), _FakePage("P4")])
+    _install_fake_fitz(monkeypatch, lambda _p: fake_doc)
+
+    res = _doc_read_sync(pdf_path, pages="2-3")
+    assert res["read_pages"] == [2, 3]
+    assert "P2" in res["text"] and "P3" in res["text"]
+    assert "P1" not in res["text"] and "P4" not in res["text"]
     assert fake_doc.close_calls == 1
 
 

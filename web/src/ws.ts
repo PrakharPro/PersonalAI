@@ -4,6 +4,8 @@ class WorkbenchWsClient {
   private ws: WebSocket | null = null;
   private timer: number | null = null;
   private stopped = false;
+  private attempt = 0;
+  private hadConnectedBefore = false;
 
   connect(url: string) {
     this.stopped = false;
@@ -12,6 +14,10 @@ class WorkbenchWsClient {
       const ws = new WebSocket(url);
       this.ws = ws;
       ws.onopen = () => {
+        const isReconnect = this.hadConnectedBefore;
+        this.hadConnectedBefore = true;
+        this.attempt = 0;
+
         const st = useWorkbenchStore.getState();
         st.setWsConnected(true);
         ws.send(
@@ -25,10 +31,13 @@ class WorkbenchWsClient {
         ws.send(
           JSON.stringify({
             type: "chat_history_request",
-            limit: 100,
+            limit: 120,
             thread_id: st.runtime.active_thread_id || "default",
           })
         );
+        if (isReconnect) {
+          void st.resyncAfterReconnect();
+        }
       };
       ws.onmessage = (ev) => {
         try {
@@ -42,19 +51,26 @@ class WorkbenchWsClient {
       };
       ws.onclose = () => {
         useWorkbenchStore.getState().setWsConnected(false);
-        if (!this.stopped) {
-          this.timer = window.setTimeout(() => this.connect(url), 1800);
-        }
+        this.scheduleReconnect(url);
       };
       ws.onerror = () => {
         ws.close();
       };
     } catch {
       useWorkbenchStore.getState().setWsConnected(false);
-      if (!this.stopped) {
-        this.timer = window.setTimeout(() => this.connect(url), 2500);
-      }
+      this.scheduleReconnect(url);
     }
+  }
+
+  private scheduleReconnect(url: string) {
+    if (this.stopped) return;
+    if (this.timer !== null) {
+      window.clearTimeout(this.timer);
+    }
+    const base = Math.min(10_000, 900 * Math.pow(1.8, this.attempt));
+    const jitter = Math.round(Math.random() * 400);
+    this.attempt = Math.min(this.attempt + 1, 8);
+    this.timer = window.setTimeout(() => this.connect(url), base + jitter);
   }
 
   send(payload: Record<string, unknown>) {

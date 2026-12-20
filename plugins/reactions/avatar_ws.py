@@ -42,6 +42,7 @@ from ui.protocol import (
     msg_chat_stream_delta,
     msg_chat_stream_end,
     msg_chat_stream_start,
+    msg_chat_stream_thinking,
     msg_clear_bubble,
     msg_get_perf_stats,
     msg_perf_stats,
@@ -69,8 +70,10 @@ from ui.protocol import (
     msg_sync,
     msg_thread_updated,
     msg_tool_trace,
+    msg_voice_ptt_toggle,
     msg_voice_state,
     msg_window_geometry,
+    msg_workbench_navigate,
     msg_worker_job_update,
     normalize_props,
     sanitize_outfit_id,
@@ -469,6 +472,12 @@ class AvatarWsReaction:
                 name="avatar_ws.project_run_finished",
             ),
             ctx.bus.subscribe(
+                "project.run.diff",
+                self._on_project_run_diff,
+                priority=Priority.NORMAL,
+                name="avatar_ws.project_run_diff",
+            ),
+            ctx.bus.subscribe(
                 "state.persona_settings.set",
                 self._on_persona_settings_event,
                 priority=Priority.HIGH,
@@ -499,6 +508,12 @@ class AvatarWsReaction:
                 name="avatar_ws.chat_stream_delta",
             ),
             ctx.bus.subscribe(
+                "chat.stream.thinking",
+                self._on_chat_stream_thinking,
+                priority=Priority.HIGH,
+                name="avatar_ws.chat_stream_thinking",
+            ),
+            ctx.bus.subscribe(
                 "chat.stream.end",
                 self._on_chat_stream_end,
                 priority=Priority.HIGH,
@@ -517,6 +532,12 @@ class AvatarWsReaction:
                 name="avatar_ws.subagent_started",
             ),
             ctx.bus.subscribe(
+                "subagent.progress",
+                self._on_subagent_update,
+                priority=Priority.HIGH,
+                name="avatar_ws.subagent_progress",
+            ),
+            ctx.bus.subscribe(
                 "subagent.finished",
                 self._on_subagent_update,
                 priority=Priority.HIGH,
@@ -527,6 +548,18 @@ class AvatarWsReaction:
                 self._on_voice_state,
                 priority=Priority.HIGH,
                 name="avatar_ws.voice_state",
+            ),
+            ctx.bus.subscribe(
+                "voice.ptt_toggle",
+                self._on_voice_ptt_toggle,
+                priority=Priority.HIGH,
+                name="avatar_ws.voice_ptt_toggle",
+            ),
+            ctx.bus.subscribe(
+                "workbench.navigate",
+                self._on_workbench_navigate,
+                priority=Priority.HIGH,
+                name="avatar_ws.workbench_navigate",
             ),
             ctx.bus.subscribe(
                 "state.trust_mode.set",
@@ -565,6 +598,12 @@ class AvatarWsReaction:
                 name="avatar_ws.worker_job_started",
             ),
             ctx.bus.subscribe(
+                "worker.job.progress",
+                self._on_worker_job_update,
+                priority=Priority.HIGH,
+                name="avatar_ws.worker_job_progress",
+            ),
+            ctx.bus.subscribe(
                 "worker.job.finished",
                 self._on_worker_job_update,
                 priority=Priority.HIGH,
@@ -599,6 +638,12 @@ class AvatarWsReaction:
                 self._on_rsi_run_update,
                 priority=Priority.HIGH,
                 name="avatar_ws.rsi_run_progress",
+            ),
+            ctx.bus.subscribe(
+                "rsi.run.diff",
+                self._on_rsi_run_diff,
+                priority=Priority.NORMAL,
+                name="avatar_ws.rsi_run_diff",
             ),
             ctx.bus.subscribe(
                 "rsi.run.finished",
@@ -1527,26 +1572,61 @@ class AvatarWsReaction:
                     priority=Priority.HIGH,
                 )
             )
+        elif msg_type == "workbench_navigate":
+            route = str(msg.get("route") or "chat").strip().lower() or "chat"
+            tid = str(msg.get("thread_id") or "").strip()
+            await self._broadcast(msg_workbench_navigate(route=route, thread_id=tid))
+        elif msg_type == "voice_ptt_toggle":
+            active_arg = msg.get("active")
+            await self._ctx.bus.publish(
+                Event(
+                    topic="voice.cmd.voice_ptt",
+                    payload=({"active": bool(active_arg)} if active_arg is not None else {}),
+                    source="avatar_ws",
+                    priority=Priority.HIGH,
+                )
+            )
         elif msg_type == "quick_reply":
             text = str(msg.get("text", "")).strip()
             include_vision = bool(msg.get("include_vision", False))
-            if text:
-                await self._record_and_broadcast_chat_message(
-                    role="user",
-                    text=text,
-                    source="quick_reply",
-                    used_vision=include_vision,
-                    thread_id="default",
-                )
+            stream_mode = bool(msg.get("stream_mode", False))
+            req_surface = str(msg.get("surface") or "bubble").strip().lower()
+            if req_surface not in ("bubble", "spotlight", "chat_window", "web_workbench"):
+                req_surface = "bubble"
+            raw_tid = str(msg.get("thread_id") or "default").strip() or "default"
+            if not _WS_THREAD_ID_RE.fullmatch(raw_tid):
+                raw_tid = "default"
+            raw_atts = msg.get("attachments")
+            attachments = [dict(a) for a in raw_atts if isinstance(a, Mapping)] if isinstance(raw_atts, list) else []
+            if text or attachments:
+                eff_text = text or "Please inspect the attached image/file."
+                if not stream_mode and req_surface == "bubble":
+                    await self._record_and_broadcast_chat_message(
+                        role="user",
+                        text=eff_text,
+                        source="quick_reply",
+                        used_vision=include_vision,
+                        thread_id=raw_tid,
+                        attachments=attachments or None,
+                    )
+                qr_payload: dict[str, Any] = {
+                    "text": eff_text,
+                    "include_vision": include_vision,
+                    "provenance": "user_explicit",
+                    "surface": req_surface,
+                    "stream_mode": stream_mode,
+                    "thread_id": raw_tid,
+                    "persisted_in_thread": (not stream_mode and req_surface == "bubble"),
+                }
+                if attachments:
+                    qr_payload["attachments"] = attachments
+                for opt_key in ("context_refs", "active_window", "workspace_path", "provider_override", "model_override", "effort_override", "voice_reply"):
+                    if opt_key in msg and msg[opt_key] is not None:
+                        qr_payload[opt_key] = msg[opt_key]
                 await self._ctx.bus.publish(
                     Event(
                         topic="user.quick_reply",
-                        payload={
-                            "text": text,
-                            "include_vision": include_vision,
-                            "provenance": "user_explicit",
-                            "persisted_in_thread": True,
-                        },
+                        payload=qr_payload,
                         source="avatar_ws",
                         priority=Priority.HIGH,
                     )
@@ -2057,6 +2137,36 @@ class AvatarWsReaction:
             )
         )
 
+    async def _on_chat_stream_thinking(self, event: Event) -> None:
+        p = event.payload or {}
+        await self._broadcast(
+            msg_chat_stream_thinking(
+                stream_id=str(p.get("stream_id") or ""),
+                delta=str(p.get("delta") or ""),
+                thread_id=str(p.get("thread_id") or "default"),
+                surface=str(p.get("surface") or "chat_window"),
+            )
+        )
+
+    async def _on_voice_ptt_toggle(self, event: Event) -> None:
+        p = event.payload or {}
+        raw_active = p.get("active")
+        await self._broadcast(
+            msg_voice_ptt_toggle(
+                active=(bool(raw_active) if raw_active is not None else None),
+                reason=str(p.get("reason") or "spotlight"),
+            )
+        )
+
+    async def _on_workbench_navigate(self, event: Event) -> None:
+        p = event.payload or {}
+        await self._broadcast(
+            msg_workbench_navigate(
+                route=str(p.get("route") or "chat"),
+                thread_id=str(p.get("thread_id") or ""),
+            )
+        )
+
     async def _on_chat_stream_end(self, event: Event) -> None:
         p = event.payload or {}
         await self._broadcast(
@@ -2497,6 +2607,53 @@ class AvatarWsReaction:
         async with self._chat_order_lock:
             await self._broadcast_chat(payload)
 
+    async def _on_rsi_run_diff(self, event: Event) -> None:
+        p = event.payload or {}
+        raw_rid = p.get("run_id")
+        if raw_rid is None or isinstance(raw_rid, bool):
+            return
+        try:
+            run_id = int(raw_rid)
+        except (TypeError, ValueError):
+            return
+        payload: dict[str, Any] = {
+            "type": "rsi_run_diff",
+            "run_id": run_id,
+            "changed_files": list(p.get("changed_files") or ()),
+            "diff_stat": str(p.get("diff_stat") or ""),
+            "patch_preview": str(p.get("patch_preview") or p.get("diff") or "")[:64000],
+            "thread_id": str(p.get("thread_id") or "default").strip() or "default",
+            "ts": time.time(),
+        }
+        if self._chat_order_lock is None:
+            self._chat_order_lock = asyncio.Lock()
+        async with self._chat_order_lock:
+            await self._broadcast_chat(payload)
+
+    async def _on_project_run_diff(self, event: Event) -> None:
+        p = event.payload or {}
+        raw_rid = p.get("run_id")
+        if raw_rid is None or isinstance(raw_rid, bool):
+            return
+        try:
+            run_id = int(raw_rid)
+        except (TypeError, ValueError):
+            return
+        payload: dict[str, Any] = {
+            "type": "project_run_diff",
+            "run_id": run_id,
+            "slug": str(p.get("slug") or ""),
+            "changed_files": list(p.get("changed_files") or ()),
+            "diff_stat": str(p.get("diff_stat") or ""),
+            "patch_preview": str(p.get("patch_preview") or p.get("diff") or "")[:64000],
+            "thread_id": str(p.get("thread_id") or "default").strip() or "default",
+            "ts": time.time(),
+        }
+        if self._chat_order_lock is None:
+            self._chat_order_lock = asyncio.Lock()
+        async with self._chat_order_lock:
+            await self._broadcast_chat(payload)
+
     async def _on_project_run_finished(self, event: Event) -> None:
         p = event.payload or {}
         raw_rid = p.get("run_id")
@@ -2509,14 +2666,24 @@ class AvatarWsReaction:
         existing = self._active_project_runs.pop(run_id, None)
         slug = str(p.get("slug", "") or "") or (str(existing.get("slug", "") or "") if existing else "")
         eff_tid = str(p.get("thread_id") or (existing.get("thread_id") if existing else "default") or "default").strip() or "default"
+        summary = str(p.get("summary") or p.get("error") or "")
         payload = msg_project_progress(
             run_id=run_id,
             index=-1,
-            summary="",
+            summary=summary,
             status="finished",
             slug=slug,
             thread_id=eff_tid,
         )
+        # Preserve exact terminal metadata for Workbench live console
+        if p.get("status"):
+            payload["outcome"] = str(p["status"])
+        if p.get("changed_files"):
+            payload["changed_files"] = list(p["changed_files"])
+        if p.get("verification") is not None:
+            payload["verification"] = p["verification"]
+        if p.get("duration_s") is not None:
+            payload["duration_s"] = p["duration_s"]
         if self._chat_order_lock is None:
             self._chat_order_lock = asyncio.Lock()
         async with self._chat_order_lock:

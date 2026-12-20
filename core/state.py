@@ -13,7 +13,6 @@ from core.bus import Event, EventBus, Priority
 from ui.protocol import (
     DEFAULT_OUTFIT,
     DEFAULT_PERSONALITY,
-    is_valid_personality,
     is_valid_pose,
     is_valid_prop,
     normalize_props,
@@ -38,13 +37,6 @@ KIRI_AXIS_DEFAULTS: Final[dict[str, float]] = {
     "focus_sync": 0.35,
     "restlessness": 0.20,
 }
-KIRI_AXIS_DECAY_RATES: Final[dict[str, float]] = {
-    "energy": 0.00385,
-    "curiosity": 0.01540,
-    "warmth": 0.00289,
-    "focus_sync": 0.02310,
-    "restlessness": 0.02773,
-}
 CANONICAL_INNER_BANDS: Final[tuple[str, ...]] = (
     "grounded_steady",
     "quiet_sleepy",
@@ -53,7 +45,6 @@ CANONICAL_INNER_BANDS: Final[tuple[str, ...]] = (
     "curious_alert",
     "warm_chill",
 )
-_WARMTH_EVENT_SOFT_FLOOR: Final[float] = 0.25
 
 
 def _clamp01(value: Any, *, default: float = 0.0) -> float:
@@ -69,11 +60,13 @@ def _clamp01(value: Any, *, default: float = 0.0) -> float:
 
 
 class KiriStateVector:
-    """5-axis internal state with lazy analytical Ornstein-Uhlenbeck decay (zero polling)."""
+    """Lightweight HUD/avatar projection facade backed directly by `KiriAffectEngine` (zero duplicate physics)."""
 
     def __init__(
         self,
         *,
+        affect_getter: Callable[[], Any] | None = None,
+        contract_getter: Callable[[], bool] | None = None,
         energy: float = KIRI_AXIS_DEFAULTS["energy"],
         curiosity: float = KIRI_AXIS_DEFAULTS["curiosity"],
         warmth: float = KIRI_AXIS_DEFAULTS["warmth"],
@@ -85,6 +78,8 @@ class KiriStateVector:
         cooldown_clock: Callable[[], float] | None = None,
         now_dt_provider: Callable[[], datetime] = datetime.now,
     ) -> None:
+        self._affect_getter = affect_getter
+        self._contract_getter = contract_getter
         self._clock = clock
         self._cooldown_clock = cooldown_clock
         self._now_dt_provider = now_dt_provider
@@ -96,13 +91,45 @@ class KiriStateVector:
         init_ts = float(clock()) if last_evaluated_ts is None else float(last_evaluated_ts)
         self.last_evaluated_ts: float = init_ts if math.isfinite(init_ts) else float(clock())
         self.last_event_topic: str = str(last_event_topic or "")
-        self._cooldowns: dict[str, float] = {}
-        self._flushed_axes: dict[str, float] = self.axes
-        self._last_flush_ts: float = self._current_cooldown_now()
+        self._flushed_axes: dict[str, float] = dict(self.axes)
+        self._last_flush_ts: float = float((cooldown_clock or clock)())
 
-    def _current_cooldown_now(self) -> float:
-        fn = self._cooldown_clock if self._cooldown_clock is not None else self._clock
-        return float(fn())
+    def bind(self, affect_getter: Callable[[], Any], contract_getter: Callable[[], bool]) -> None:
+        self._affect_getter = affect_getter
+        self._contract_getter = contract_getter
+        self.sync_from_affect()
+
+    def sync_from_affect(self, *, active_contract: bool | None = None) -> dict[str, float]:
+        aff = self._affect_getter() if callable(self._affect_getter) else None
+        has_contract = (
+            bool(active_contract)
+            if active_contract is not None
+            else (bool(self._contract_getter()) if callable(self._contract_getter) else False)
+        )
+        if aff is not None:
+            sync_fn = getattr(aff, "sync_to_state_vector", None)
+            if callable(sync_fn):
+                try:
+                    projected = sync_fn(self, active_contract=has_contract)
+                    if isinstance(projected, Mapping):
+                        for k in KIRI_AXES:
+                            if k in projected:
+                                setattr(self, k, _clamp01(projected[k], default=getattr(self, k)))
+                        return self.axes
+                except Exception:
+                    pass
+            # Direct lightweight CompanionMood projection fallback
+            energy_val = getattr(aff, "energy", None)
+            valence_val = float(getattr(aff, "valence", 0.1) or 0.0)
+            arousal_val = float(getattr(aff, "arousal", 0.45) or 0.45)
+            rapport_val = float(getattr(aff, "rapport", 0.55) or 0.55)
+            self.energy = _clamp01(energy_val if energy_val is not None else (0.45 + 0.45 * arousal_val), default=0.72)
+            self.warmth = _clamp01(0.45 + 0.35 * rapport_val + 0.20 * max(-0.5, valence_val), default=0.50)
+            self.curiosity = _clamp01(0.40 + 0.30 * arousal_val + (0.12 if has_contract else 0.0), default=0.45)
+            self.focus_sync = _clamp01(0.75 if has_contract else (0.30 + 0.20 * self.energy), default=0.35)
+            self.restlessness = _clamp01(0.12 if has_contract else max(0.08, 0.30 - 0.20 * rapport_val), default=0.20)
+            self.last_evaluated_ts = float(getattr(aff, "last_wall_ts", self._clock()) or self._clock())
+        return self.axes
 
     @property
     def axes(self) -> dict[str, float]:
@@ -114,285 +141,25 @@ class KiriStateVector:
             "restlessness": self.restlessness,
         }
 
-    def compute_targets(
-        self,
-        *,
-        hour: int | None = None,
-        late_night: bool | None = None,
-        battery_low: bool = False,
-        active_contract: bool = False,
-        idle_s: float = 0.0,
-        zzz_active: bool = False,
-        familiarity_tier: str = "new",
-    ) -> dict[str, float]:
-        eff_hour = self._now_dt_provider().hour if hour is None else (int(hour) % 24)
-        eff_late_night = (1 <= eff_hour < 5) if late_night is None else bool(late_night)
-        eff_idle = max(0.0, float(idle_s))
+    def evaluate(self, *, active_contract: bool | None = None, **kwargs: Any) -> dict[str, float]:
+        now = kwargs.get("now")
+        self.last_evaluated_ts = float(self._clock()) if now is None else float(now)
+        return self.sync_from_affect(active_contract=active_contract)
 
-        if 1 <= eff_hour < 5:
-            energy_target = 0.30
-        elif eff_hour >= 22 or eff_hour < 7:
-            energy_target = 0.55
-        else:
-            energy_target = 0.72
-        if battery_low:
-            energy_target -= 0.15
-        energy_target = _clamp01(energy_target, default=0.72)
-
-        if active_contract:
-            curiosity_target = 0.55
-        elif eff_idle >= 600.0:
-            curiosity_target = 0.30
-        else:
-            curiosity_target = 0.45
-
-        tier_norm = str(familiarity_tier or "new").strip().lower()
-        tier_bonus = 0.15 if tier_norm == "old_roommate" else (0.08 if tier_norm == "settled" else 0.0)
-        warmth_target = min(0.85, 0.50 + tier_bonus + (0.05 if eff_late_night else 0.0))
-
-        if active_contract:
-            focus_target = 0.75
-        elif eff_idle >= 300.0:
-            focus_target = 0.15
-        else:
-            focus_target = 0.35
-
-        if zzz_active:
-            restless_target = 0.08
-        elif 180.0 <= eff_idle < 900.0 and not eff_late_night:
-            restless_target = 0.35
-        else:
-            restless_target = 0.20
-
-        return {
-            "energy": energy_target,
-            "curiosity": curiosity_target,
-            "warmth": warmth_target,
-            "focus_sync": focus_target,
-            "restlessness": restless_target,
-        }
-
-    def evaluate(
-        self,
-        *,
-        now: float | None = None,
-        hour: int | None = None,
-        late_night: bool | None = None,
-        battery_low: bool = False,
-        active_contract: bool = False,
-        idle_s: float = 0.0,
-        zzz_active: bool = False,
-        familiarity_tier: str = "new",
-    ) -> dict[str, float]:
-        cur = float(self._clock()) if now is None else float(now)
-        dt_min = max(0.0, (cur - self.last_evaluated_ts) / 60.0)
-        targets = self.compute_targets(
-            hour=hour,
-            late_night=late_night,
-            battery_low=battery_low,
-            active_contract=active_contract,
-            idle_s=idle_s,
-            zzz_active=zzz_active,
-            familiarity_tier=familiarity_tier,
-        )
-        if dt_min > 0.0:
-            for axis in KIRI_AXES:
-                x_prev = getattr(self, axis)
-                x_target = targets[axis]
-                lam = KIRI_AXIS_DECAY_RATES[axis]
-                x_next = _clamp01(
-                    x_target + (x_prev - x_target) * math.exp(-lam * dt_min),
-                    default=KIRI_AXIS_DEFAULTS[axis],
-                )
-                setattr(self, axis, x_next)
-        self.last_evaluated_ts = cur
-        return self.axes
-
-    def _resolve_event_spec(
-        self,
-        topic: str,
-        payload: Mapping[str, Any],
-    ) -> tuple[str, float, tuple[float, float, float, float, float]] | None:
-        t = str(topic or "").strip().lower()
+    def apply_event(self, topic: str, payload: Mapping[str, Any] | None = None, **kwargs: Any) -> bool:
+        del payload
+        t = str(topic or "").strip()
         if not t:
-            return None
-
-        if t == "user.quick_reply":
-            if str(payload.get("provenance", "")).strip().lower() == "external_untrusted":
-                return None
-            mode = str(payload.get("mode", "banter") or "banter").strip().lower()
-            if mode == "tutor":
-                return ("user.quick_reply:tutor", 10.0, (-0.01, 0.10, 0.04, 0.08, -0.10))
-            return ("user.quick_reply:chat", 10.0, (0.02, 0.06, 0.04, 0.02, -0.08))
-
-        if t == "state.contract.set":
-            return ("state.contract.set", 30.0, (0.04, 0.06, 0.02, 0.22, -0.12))
-
-        if t == "state.contract.cleared":
-            if bool(payload.get("completed", False)):
-                return ("state.contract.cleared:completed", 30.0, (-0.03, 0.04, 0.10, 0.10, -0.15))
-            return ("state.contract.cleared:cancelled", 30.0, (-0.02, 0.00, 0.00, -0.15, 0.08))
-
-        if t == "reaction.intent":
-            if not bool(payload.get("is_distraction_nudge", False)):
-                return None
-            raw_strike = payload.get("strike", 1)
-            strike = 1 if isinstance(raw_strike, bool) else int(raw_strike or 1)
-            if strike >= 2:
-                return ("reaction.intent:distraction_2", 300.0, (-0.02, -0.05, -0.04, -0.20, -0.05))
-            return ("reaction.intent:distraction_1", 60.0, (0.00, -0.03, -0.02, -0.14, 0.10))
-
-        if t == "rule.self_corrected":
-            return ("rule.self_corrected", 120.0, (0.02, 0.03, 0.04, 0.14, -0.08))
-
-        if t == "rule.debug_spiral" or (
-            t == "work_assessment" and str(payload.get("label", "")).strip().lower() == "stuck"
-        ):
-            return ("rule.debug_spiral", 300.0, (-0.05, 0.08, 0.06, 0.05, 0.06))
-
-        if t in ("sense.power.low_battery", "sense.battery.low"):
-            return ("sense.power.low_battery", 600.0, (-0.15, -0.04, 0.00, -0.04, -0.05))
-
-        if t in ("sense.power.ac_restored", "sense.power.recovered", "sense.battery.ac_restored") or (
-            t == "sense.power.ac_changed" and bool(payload.get("on_ac", False))
-        ):
-            return ("sense.power.recovered", 600.0, (0.12, 0.02, 0.00, 0.00, 0.00))
-
-        if t in ("sense.system.high_load", "sense.system_load.high"):
-            return ("sense.system.high_load", 600.0, (-0.06, 0.07, 0.00, -0.03, 0.08))
-
-        if t == "sense.media.playing":
-            if "playing" in payload and not bool(payload.get("playing")):
-                return None
-            if "state" in payload and str(payload.get("state", "")).strip().lower() != "playing":
-                return None
-            return ("sense.media.playing", 120.0, (0.02, 0.03, 0.04, 0.05, -0.10))
-
-        if t == "sense.idle.threshold":
-            raw_idle = payload.get("idle_seconds", payload.get("seconds", payload.get("threshold")))
-            if raw_idle is not None and not isinstance(raw_idle, bool):
-                try:
-                    if float(raw_idle) < 600.0:
-                        return None
-                except (TypeError, ValueError):
-                    return None
-            return ("sense.idle.threshold", 300.0, (0.08, -0.08, 0.00, -0.10, -0.15))
-
-        if t == "sense.idle.resumed":
-            raw_idle = payload.get("was_idle", payload.get("idle_seconds", payload.get("duration_s")))
-            if raw_idle is not None and not isinstance(raw_idle, bool):
-                try:
-                    if float(raw_idle) < 1800.0:
-                        return None
-                except (TypeError, ValueError):
-                    return None
-            return ("sense.idle.resumed", 300.0, (0.10, 0.08, 0.05, 0.00, -0.05))
-
-        if t in ("avatar.patted", "sense.avatar.patted"):
-            raw_pats = payload.get("pat_count", 1)
-            pat_count = 0 if isinstance(raw_pats, bool) else int(raw_pats or 0)
-            if pat_count < 1:
-                return None
-            return ("avatar.patted", 6.0, (0.01, 0.03, 0.05, 0.00, -0.06))
-
-        if t in ("sense.avatar.poked", "avatar.poked"):
-            raw_pokes = payload.get("poke_count", 1)
-            poke_count = 1 if isinstance(raw_pokes, bool) else int(raw_pokes or 0)
-            if poke_count >= 3:
-                return ("sense.avatar.poked:annoyed", 60.0, (-0.02, -0.02, -0.04, -0.03, 0.12))
-            if poke_count >= 1:
-                return ("sense.avatar.poked:gentle", 30.0, (0.01, 0.04, 0.05, 0.00, -0.06))
-            return None
-
-        if t in ("sense.avatar.touched", "avatar.touched"):
-            gesture = str(payload.get("gesture", "pat") or "pat").strip().lower()
-            if gesture == "tickle":
-                return ("avatar.touched:tickle", 4.0, (0.04, 0.06, 0.05, 0.00, 0.04))
-            if gesture in ("pat", "tap"):
-                return (f"avatar.touched:{gesture}", 4.0, (0.01, 0.03, 0.05, 0.00, -0.05))
-            if gesture in ("bonk", "poke"):
-                return (f"avatar.touched:{gesture}", 10.0, (-0.02, -0.01, -0.03, -0.02, 0.08))
-            return None
-
-        if t in ("worker.job.finished", "background_job.completed"):
-            status = str(payload.get("status", "completed") or "").strip().lower()
-            if status != "completed":
-                return None
-            return ("worker.job.finished", 60.0, (-0.02, 0.06, 0.03, 0.02, -0.08))
-
-        return None
-
-    def apply_event(
-        self,
-        topic: str,
-        payload: Mapping[str, Any] | None = None,
-        *,
-        now: float | None = None,
-        hour: int | None = None,
-        late_night: bool | None = None,
-        battery_low: bool = False,
-        active_contract: bool = False,
-        idle_s: float = 0.0,
-        zzz_active: bool = False,
-        familiarity_tier: str = "new",
-    ) -> bool:
-        """Apply a deterministic numeric delta from a trusted structural/numeric event."""
-        p = payload if isinstance(payload, Mapping) else {}
-        spec = self._resolve_event_spec(topic, p)
-        if spec is None:
             return False
-
-        self.evaluate(
-            now=now,
-            hour=hour,
-            late_night=late_night,
-            battery_low=battery_low,
-            active_contract=active_contract,
-            idle_s=idle_s,
-            zzz_active=zzz_active,
-            familiarity_tier=familiarity_tier,
-        )
-
-        cd_key, cooldown_s, deltas = spec
-        cd_now = self._current_cooldown_now() if now is None else float(now)
-        if cd_key in self._cooldowns and cd_now < self._cooldowns[cd_key]:
-            return False
-
-        self._cooldowns[cd_key] = cd_now + max(0.0, float(cooldown_s))
-        for axis, delta in zip(KIRI_AXES, deltas, strict=True):
-            old_val = getattr(self, axis)
-            new_val = _clamp01(old_val + delta, default=old_val)
-            if axis == "warmth" and delta < 0.0:
-                soft_floor = min(old_val, _WARMTH_EVENT_SOFT_FLOOR)
-                new_val = max(soft_floor, new_val)
-            setattr(self, axis, new_val)
-        self.last_event_topic = str(topic or "").strip()
+        self.last_event_topic = t
+        self.sync_from_affect(active_contract=kwargs.get("active_contract"))
         return True
 
-    def tone_mode(
-        self,
-        *,
-        snark_locked: bool = False,
-        frustration_active: bool = False,
-        auto_grounded: bool = False,
-    ) -> str:
-        if snark_locked or frustration_active or auto_grounded:
-            return "grounded"
-        return "normal"
+    def tone_mode(self, *, snark_locked: bool = False, **_kwargs: Any) -> str:
+        return "grounded" if snark_locked else "normal"
 
-    def band(
-        self,
-        *,
-        snark_locked: bool = False,
-        frustration_active: bool = False,
-        auto_grounded: bool = False,
-        late_night: bool = False,
-    ) -> str:
-        if self.tone_mode(
-            snark_locked=snark_locked,
-            frustration_active=frustration_active,
-            auto_grounded=auto_grounded,
-        ) == "grounded":
+    def band(self, *, snark_locked: bool = False, late_night: bool = False, **_kwargs: Any) -> str:
+        if snark_locked:
             return "grounded_steady"
         if self.energy <= 0.38 or (late_night and self.energy <= 0.50):
             return "quiet_sleepy"
@@ -406,54 +173,43 @@ class KiriStateVector:
 
     @property
     def breath_period_ms(self) -> int:
+        aff = self._affect_getter() if callable(self._affect_getter) else None
+        bp = getattr(aff, "breath_period_ms", None) if aff is not None else None
+        if callable(bp):
+            try:
+                return int(bp())
+            except Exception:
+                pass
+        elif isinstance(bp, (int, float)):
+            return int(bp)
         return max(3400, min(5600, round(5200 - 1600 * self.energy)))
 
     @property
     def blink_interval_ms(self) -> int:
+        aff = self._affect_getter() if callable(self._affect_getter) else None
+        bi = getattr(aff, "blink_interval_ms", None) if aff is not None else None
+        if callable(bi):
+            try:
+                return int(bi())
+            except Exception:
+                pass
+        elif isinstance(bi, (int, float)):
+            return int(bi)
         return max(
             3500,
             min(9000, round(4500 + 4000 * self.focus_sync - 1500 * max(0.0, self.restlessness - 0.4))),
         )
 
-    def derived(
-        self,
-        *,
-        snark_locked: bool = False,
-        frustration_active: bool = False,
-        auto_grounded: bool = False,
-        late_night: bool = False,
-    ) -> dict[str, Any]:
-        t_mode = self.tone_mode(
-            snark_locked=snark_locked,
-            frustration_active=frustration_active,
-            auto_grounded=auto_grounded,
-        )
+    def derived(self, *, snark_locked: bool = False, late_night: bool = False, **_kwargs: Any) -> dict[str, Any]:
         return {
-            "band": self.band(
-                snark_locked=snark_locked,
-                frustration_active=frustration_active,
-                auto_grounded=auto_grounded,
-                late_night=late_night,
-            ),
-            "tone_mode": t_mode,
+            "band": self.band(snark_locked=snark_locked, late_night=late_night),
+            "tone_mode": self.tone_mode(snark_locked=snark_locked),
             "breath_period_ms": self.breath_period_ms,
             "blink_interval_ms": self.blink_interval_ms,
         }
 
-    def to_prompt_summary(
-        self,
-        *,
-        snark_locked: bool = False,
-        frustration_active: bool = False,
-        auto_grounded: bool = False,
-        late_night: bool = False,
-    ) -> str:
-        b = self.band(
-            snark_locked=snark_locked,
-            frustration_active=frustration_active,
-            auto_grounded=auto_grounded,
-            late_night=late_night,
-        )
+    def to_prompt_summary(self, *, snark_locked: bool = False, late_night: bool = False, **_kwargs: Any) -> str:
+        b = self.band(snark_locked=snark_locked, late_night=late_night)
         return (
             f"energy={self.energy:.2f}, curiosity={self.curiosity:.2f}, "
             f"warmth={self.warmth:.2f}, focus_sync={self.focus_sync:.2f}, "
@@ -466,21 +222,15 @@ class KiriStateVector:
     def is_dirty(self, *, threshold: float = 0.03) -> bool:
         return self.max_delta_since_flush() >= max(0.0, float(threshold))
 
-    def should_flush(
-        self,
-        *,
-        now: float | None = None,
-        threshold: float = 0.03,
-        debounce_s: float = 15.0,
-    ) -> bool:
+    def should_flush(self, *, now: float | None = None, threshold: float = 0.03, debounce_s: float = 15.0) -> bool:
         if not self.is_dirty(threshold=threshold):
             return False
-        cur = self._current_cooldown_now() if now is None else float(now)
+        cur = float((self._cooldown_clock or self._clock)()) if now is None else float(now)
         return (cur - self._last_flush_ts) >= max(0.0, float(debounce_s))
 
     def mark_flushed(self, *, now: float | None = None) -> None:
-        self._flushed_axes = self.axes
-        self._last_flush_ts = self._current_cooldown_now() if now is None else float(now)
+        self._flushed_axes = dict(self.axes)
+        self._last_flush_ts = float((self._cooldown_clock or self._clock)()) if now is None else float(now)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -567,8 +317,16 @@ class FocusContract:
         goal = str(data.get("goal", "")).strip() or "Focus Session"
         raw_kw = data.get("keywords", data.get("target_keywords", ()))
         raw_proc = data.get("processes", data.get("target_processes", ()))
-        keywords = tuple(str(k).strip().lower() for k in raw_kw if str(k).strip()) if isinstance(raw_kw, Iterable) and not isinstance(raw_kw, (str, bytes)) else ()
-        processes = tuple(str(p).strip().lower() for p in raw_proc if str(p).strip()) if isinstance(raw_proc, Iterable) and not isinstance(raw_proc, (str, bytes)) else ()
+        keywords = (
+            tuple(str(k).strip().lower() for k in raw_kw if str(k).strip())
+            if isinstance(raw_kw, Iterable) and not isinstance(raw_kw, (str, bytes))
+            else ()
+        )
+        processes = (
+            tuple(str(p).strip().lower() for p in raw_proc if str(p).strip())
+            if isinstance(raw_proc, Iterable) and not isinstance(raw_proc, (str, bytes))
+            else ()
+        )
         ts_val = float(data["started_ts"]) if "started_ts" in data else (time.monotonic() if started_ts is None else float(started_ts))
         inferred = bool(data.get("inferred", False))
         source = str(data.get("source", "user") or "user").strip() or "user"
@@ -596,7 +354,7 @@ class WindowTransition:
 
 @dataclass(slots=True)
 class FactEntry:
-    """Valve Left 4 Dead-style blackboard fact with optional monotonic TTL."""
+    """Blackboard fact with optional monotonic TTL."""
 
     value: Any
     set_at: float
@@ -630,14 +388,17 @@ class CompanionState:
         self.auto_grounded_reason: str = ""
         self.auto_grounded_expires_at: float = 0.0
         sv_eval_clock = clock if (clock is not time.monotonic and wall_clock is time.time) else wall_clock
-        self.state_vector: KiriStateVector = KiriStateVector(
-            clock=sv_eval_clock,
-            cooldown_clock=clock,
-        )
         self.affect_engine: KiriAffectEngine = KiriAffectEngine(
             last_wall_ts=float(sv_eval_clock()),
         )
         self.active_contract: FocusContract | None = None
+        self.state_vector: KiriStateVector = KiriStateVector(
+            affect_getter=lambda: self.affect_engine,
+            contract_getter=lambda: self.active_contract is not None,
+            clock=sv_eval_clock,
+            cooldown_clock=clock,
+        )
+        self.state_vector.sync_from_affect()
         self.contract_started_epoch: float | None = None
         self._runtime_rehydrated: bool = False
         self.work_assessment: WorkAssessment = WorkAssessment()
@@ -650,7 +411,7 @@ class CompanionState:
         self._facts: dict[str, FactEntry] = {}
         self._unsubscribers: list[Callable[[], None]] = []
         self._bus: EventBus | None = None
-        self._local_system_events: deque[dict[str, str]] = deque(maxlen=20)
+        self._local_system_events: deque[dict[str, str]] = deque(maxlen=100)
         self.pending_approval: Any = None
         self.pending_approvals_by_thread: dict[str, Any] = {}
         self.active_chat_threads: dict[str, dict[str, Any]] = {}
@@ -672,108 +433,21 @@ class CompanionState:
         self.detach()
         self._bus = bus
         self._unsubscribers = [
-            bus.subscribe(
-                "sense.fullscreen.entered",
-                self._on_fullscreen_entered,
-                priority=Priority.CRITICAL,
-                name="state.fullscreen_entered",
-            ),
-            bus.subscribe(
-                "sense.fullscreen.exited",
-                self._on_fullscreen_exited,
-                priority=Priority.CRITICAL,
-                name="state.fullscreen_exited",
-            ),
-            bus.subscribe(
-                "sense.window.changed",
-                self._on_window_changed,
-                priority=Priority.CRITICAL,
-                name="state.window_changed",
-            ),
-            bus.subscribe(
-                "avatar.pose.set",
-                self._on_pose_set,
-                priority=Priority.CRITICAL,
-                name="state.pose_set",
-            ),
-            bus.subscribe(
-                "state.contract.set",
-                self._on_contract_set,
-                priority=Priority.CRITICAL,
-                name="state.contract_set",
-            ),
-            bus.subscribe(
-                "state.contract.cleared",
-                self._on_contract_cleared,
-                priority=Priority.CRITICAL,
-                name="state.contract_cleared",
-            ),
-            bus.subscribe(
-                "state.snark_lock.set",
-                self._on_snark_lock_set,
-                priority=Priority.CRITICAL,
-                name="state.snark_lock_set",
-            ),
-            bus.subscribe(
-                "state.frustration.set",
-                self._on_frustration_set,
-                priority=Priority.CRITICAL,
-                name="state.frustration_set",
-            ),
-            bus.subscribe(
-                "state.auto_grounded.set",
-                self._on_auto_grounded_set,
-                priority=Priority.CRITICAL,
-                name="state.auto_grounded_set",
-            ),
-            bus.subscribe(
-                "state.privacy_mode.set",
-                self._on_privacy_mode_set,
-                priority=Priority.CRITICAL,
-                name="state.privacy_mode_set",
-            ),
-            bus.subscribe(
-                "state.screen_peek.set",
-                self._on_screen_peek_set,
-                priority=Priority.CRITICAL,
-                name="state.screen_peek_set",
-            ),
-            bus.subscribe(
-                "state.work_override.set",
-                self._on_work_override_set,
-                priority=Priority.CRITICAL,
-                name="state.work_override_set",
-            ),
-            bus.subscribe(
-                "avatar.prop.set",
-                self._on_prop_set,
-                priority=Priority.CRITICAL,
-                name="state.prop_set",
-            ),
-            bus.subscribe(
-                "avatar.props.set",
-                self._on_props_set,
-                priority=Priority.CRITICAL,
-                name="state.props_set",
-            ),
-            bus.subscribe(
-                "state.personality.set",
-                self._on_personality_set,
-                priority=Priority.CRITICAL,
-                name="state.personality_set",
-            ),
-            bus.subscribe(
-                "state.outfit.set",
-                self._on_outfit_set,
-                priority=Priority.CRITICAL,
-                name="state.outfit_set",
-            ),
-            bus.subscribe(
-                "state.persona_settings.set",
-                self._on_persona_settings_set,
-                priority=Priority.CRITICAL,
-                name="state.persona_settings_set",
-            ),
+            bus.subscribe("sense.fullscreen.entered", self._on_fullscreen_entered, priority=Priority.CRITICAL, name="state.fullscreen_entered"),
+            bus.subscribe("sense.fullscreen.exited", self._on_fullscreen_exited, priority=Priority.CRITICAL, name="state.fullscreen_exited"),
+            bus.subscribe("sense.window.changed", self._on_window_changed, priority=Priority.CRITICAL, name="state.window_changed"),
+            bus.subscribe("avatar.pose.set", self._on_pose_set, priority=Priority.CRITICAL, name="state.pose_set"),
+            bus.subscribe("state.contract.set", self._on_contract_set, priority=Priority.CRITICAL, name="state.contract_set"),
+            bus.subscribe("state.contract.cleared", self._on_contract_cleared, priority=Priority.CRITICAL, name="state.contract_cleared"),
+            bus.subscribe("state.snark_lock.set", self._on_snark_lock_set, priority=Priority.CRITICAL, name="state.snark_lock_set"),
+            bus.subscribe("state.privacy_mode.set", self._on_privacy_mode_set, priority=Priority.CRITICAL, name="state.privacy_mode_set"),
+            bus.subscribe("state.screen_peek.set", self._on_screen_peek_set, priority=Priority.CRITICAL, name="state.screen_peek_set"),
+            bus.subscribe("state.work_override.set", self._on_work_override_set, priority=Priority.CRITICAL, name="state.work_override_set"),
+            bus.subscribe("avatar.prop.set", self._on_prop_set, priority=Priority.CRITICAL, name="state.prop_set"),
+            bus.subscribe("avatar.props.set", self._on_props_set, priority=Priority.CRITICAL, name="state.props_set"),
+            bus.subscribe("state.personality.set", self._on_personality_set, priority=Priority.CRITICAL, name="state.personality_set"),
+            bus.subscribe("state.outfit.set", self._on_outfit_set, priority=Priority.CRITICAL, name="state.outfit_set"),
+            bus.subscribe("state.persona_settings.set", self._on_persona_settings_set, priority=Priority.CRITICAL, name="state.persona_settings_set"),
         ]
 
     def detach(self) -> None:
@@ -782,9 +456,9 @@ class CompanionState:
         self._unsubscribers.clear()
         self._bus = None
 
-    def get_recent_system_events(self, limit: int = 10) -> list[dict[str, str]]:
+    def get_recent_system_events(self, limit: int = 20) -> list[dict[str, str]]:
         """Return up to `limit` sanitized recent system milestone events from the attached EventBus."""
-        eff_limit = max(0, min(20, int(limit)))
+        eff_limit = max(0, min(100, int(limit)))
         if eff_limit <= 0:
             return []
         if self._bus is not None and hasattr(self._bus, "get_recent_system_events"):
@@ -794,10 +468,7 @@ class CompanionState:
     def set_mood(self, mood: str) -> bool:
         if not is_valid_pose(mood):
             return False
-        if self.is_grounded_locked():
-            self.mood = "grounded"
-            return True
-        self.mood = mood
+        self.mood = "grounded" if self.is_grounded_locked() else mood
         return True
 
     def set_prop(self, prop: str, enabled: bool) -> bool:
@@ -845,6 +516,7 @@ class CompanionState:
         self.cooldown_until = 0.0
         self.clear_facts(prefix="distraction.")
         self.clear_work_override()
+        self.state_vector.sync_from_affect(active_contract=True)
         return contract
 
     def clear_contract(self) -> FocusContract | None:
@@ -855,6 +527,7 @@ class CompanionState:
         self.cooldown_until = 0.0
         self.clear_facts(prefix="distraction.")
         self.clear_work_override()
+        self.state_vector.sync_from_affect(active_contract=False)
         return prev
 
     def set_snark_lock(self, locked: bool, reason: str = "") -> None:
@@ -866,26 +539,6 @@ class CompanionState:
     def set_frustration(self, active: bool) -> None:
         self.frustration_active = bool(active)
 
-    def _emit_auto_grounded_event(self) -> None:
-        if self._bus is None:
-            return
-        try:
-            self._bus.emit_nowait(
-                Event(
-                    topic="state.auto_grounded.set",
-                    payload={
-                        "active": bool(self.auto_grounded),
-                        "reason": str(self.auto_grounded_reason),
-                        "expires_at": float(self.auto_grounded_expires_at),
-                    },
-                    source="state",
-                    priority=Priority.HIGH,
-                )
-            )
-        except RuntimeError:
-            # No running event loop in synchronous unit tests.
-            pass
-
     def set_auto_grounded(
         self,
         active: bool,
@@ -895,45 +548,22 @@ class CompanionState:
         now: float | None = None,
         _emit: bool = True,
     ) -> bool:
-        """Activate or clear auto-grounded protection with monotonic TTL; returns True on transition."""
-        current = self._clock() if now is None else float(now)
-        prev_active = bool(self.auto_grounded)
-        prev_reason = str(self.auto_grounded_reason)
-        eff_ttl = max(0.0, float(ttl_s))
-
-        if active and eff_ttl > 0.0:
-            self.auto_grounded = True
-            self.auto_grounded_reason = str(reason or "").strip()
-            self.auto_grounded_expires_at = current + eff_ttl
-        else:
-            self.auto_grounded = False
-            self.auto_grounded_reason = ""
-            self.auto_grounded_expires_at = 0.0
-
-        transitioned = (prev_active != self.auto_grounded) or (
-            self.auto_grounded and prev_reason != self.auto_grounded_reason
-        )
-        if transitioned and _emit:
-            self._emit_auto_grounded_event()
-        return transitioned
+        del active, reason, ttl_s, now, _emit
+        self.auto_grounded = False
+        self.auto_grounded_reason = ""
+        self.auto_grounded_expires_at = 0.0
+        return False
 
     def is_auto_grounded(self, now: float | None = None) -> bool:
-        """Return True while auto_grounded is active and unexpired, auto-clearing on expiry."""
-        if not self.auto_grounded:
-            return False
-        current = self._clock() if now is None else float(now)
-        if self.auto_grounded_expires_at > 0.0 and current >= self.auto_grounded_expires_at:
-            self.set_auto_grounded(False, now=current)
-            return False
-        return True
+        del now
+        return False
 
     def is_grounded_locked(self, now: float | None = None) -> bool:
-        """Return True ONLY when manual Chill Mode (snark_locked) is enabled; never auto-mute user persona."""
-        _ = now
+        """Return True ONLY when manual Chill Mode (`snark_locked`) is enabled."""
+        del now
         return bool(self.snark_locked)
 
     def set_personality(self, personality: str, *, reason: str = "user") -> bool:
-        """Update active personality profile (built-in or custom); returns True when valid and changed."""
         del reason
         from core.personalities import is_valid_personality_with_custom
 
@@ -953,7 +583,6 @@ class CompanionState:
         *,
         persist_file: bool = True,
     ) -> bool:
-        """Update PersonaSettings (accepts PersonaSettings or partial dict patch) and flag tone pivot on change."""
         from core.personalities import (
             PersonaSettings,
             compute_persona_signature,
@@ -980,13 +609,11 @@ class CompanionState:
         return changed
 
     def consume_personality_switched(self) -> bool:
-        """Return True once after a personality transition to emit a prompt boundary cue."""
         val = bool(self._personality_switched_pending)
         self._personality_switched_pending = False
         return val
 
     def set_outfit(self, outfit: str, *, reason: str = "user") -> bool:
-        """Update active outfit pack ID; returns True when changed and flags persona switch for tone fencing."""
         del reason
         clean = sanitize_outfit_id(outfit)
         changed = clean != self.outfit
@@ -1059,7 +686,6 @@ class CompanionState:
         return pending
 
     def to_runtime_snapshot(self, *, now_epoch: float | None = None) -> dict[str, Any]:
-        """Serialize persistent runtime state flags and active contract for restart continuity."""
         ts_epoch = float(self._wall_clock() if now_epoch is None else now_epoch)
         contract_payload: dict[str, Any] | None = None
         if self.active_contract is not None:
@@ -1091,7 +717,6 @@ class CompanionState:
         contract_resume_max_hours: float = 6.0,
         now_epoch: float | None = None,
     ) -> dict[str, bool]:
-        """Rehydrate persisted snark_locked, privacy_mode, personality, outfit, and fresh active_contract."""
         self._runtime_rehydrated = True
         if not isinstance(snapshot, Mapping):
             return {
@@ -1158,11 +783,9 @@ class CompanionState:
         }
 
     def sync_to_state_vector(self) -> dict[str, float]:
-        """Project multi-timescale affect_engine onto legacy 5-axis KiriStateVector."""
-        return self.affect_engine.sync_to_state_vector(
-            self.state_vector,
-            active_contract=(self.active_contract is not None),
-        )
+        """Project `affect_engine` onto the HUD `state_vector` facade."""
+        self.state_vector.bind(lambda: self.affect_engine, lambda: self.active_contract is not None)
+        return self.state_vector.sync_from_affect(active_contract=(self.active_contract is not None))
 
     def rehydrate_affect_state(
         self,
@@ -1171,22 +794,27 @@ class CompanionState:
         now_wall: float | None = None,
         local_dt: datetime | None = None,
     ) -> KiriAffectEngine:
-        """Rehydrate affect_engine from SQLite v4 affect_state, advance lazily across gap, and sync."""
         now_f = float(self._wall_clock() if now_wall is None else now_wall)
         if isinstance(row, Mapping):
-            self.affect_engine = KiriAffectEngine.from_db_dict(row)
-        dt_gap = max(0.0, now_f - float(self.affect_engine.last_wall_ts))
-        if dt_gap > 0.0:
-            self.affect_engine.advance_to(
-                now_f,
-                local_dt=local_dt if local_dt is not None else datetime.fromtimestamp(now_f),
-                idle_s_at_end=dt_gap,
-            )
+            from_db = getattr(KiriAffectEngine, "from_db_dict", None) or getattr(KiriAffectEngine, "from_dict", None)
+            if callable(from_db):
+                self.affect_engine = from_db(row)
+        last_ts = float(getattr(self.affect_engine, "last_wall_ts", now_f) or now_f)
+        dt_gap = max(0.0, now_f - last_ts)
+        adv_fn = getattr(self.affect_engine, "advance_to", None)
+        if dt_gap > 0.0 and callable(adv_fn):
+            try:
+                adv_fn(
+                    now_f,
+                    local_dt=local_dt if local_dt is not None else datetime.fromtimestamp(now_f),
+                    idle_s_at_end=dt_gap,
+                )
+            except TypeError:
+                adv_fn(now_f)
         self.sync_to_state_vector()
         return self.affect_engine
 
     def active_work_override(self, now: float | None = None) -> str | None:
-        """Return active non-expired user work-state override, clearing expired ones."""
         wa = self.work_assessment
         if wa.user_override is None:
             return None
@@ -1203,7 +831,6 @@ class CompanionState:
         ttl_s: float = 1500.0,
         now: float | None = None,
     ) -> bool:
-        """Set or clear a temporary user calibration override ('stuck'|'dodging'|'break')."""
         current = self._clock() if now is None else float(now)
         if override is None or not str(override).strip():
             return self.clear_work_override(now=current)
@@ -1220,7 +847,6 @@ class CompanionState:
         return True
 
     def clear_work_override(self, *, now: float | None = None) -> bool:
-        """Clear any active user calibration override and restore heuristic fallback label."""
         wa = self.work_assessment
         had_override = wa.user_override is not None
         wa.user_override = None
@@ -1254,7 +880,6 @@ class CompanionState:
         reasons: Iterable[str],
         now: float | None = None,
     ) -> bool:
-        """Update WorkAssessment fields and return True when the label changed."""
         current = self._clock() if now is None else float(now)
         wa = self.work_assessment
         prev_label = wa.label
@@ -1268,7 +893,6 @@ class CompanionState:
         return eff_label != prev_label
 
     def format_work_signal(self, now: float | None = None) -> str:
-        """Format compact [DYNAMIC CONTEXT] line when non-flowing, else empty string."""
         self.active_work_override(now=now)
         wa = self.work_assessment
         if wa.label == "flowing":
@@ -1324,7 +948,7 @@ class CompanionState:
             return []
         return list(self.window_history)[-limit:]
 
-    # --- Key-value fact blackboard (Left 4 Dead style) ---
+    # --- Key-value fact blackboard ---
 
     def _prune_facts(self, now: float) -> None:
         expired = [k for k, entry in self._facts.items() if entry.expires_at is not None and now >= entry.expires_at]
@@ -1407,40 +1031,16 @@ class CompanionState:
             inferred=bool(p.get("inferred", False)),
             source=str(p.get("source", "user") or "user"),
         )
-        self.state_vector.apply_event(
-            "state.contract.set",
-            p,
-            active_contract=True,
-        )
+        self.state_vector.apply_event("state.contract.set", p, active_contract=True)
 
     def _on_contract_cleared(self, event: Event) -> None:
         p = event.payload
         self.clear_contract()
-        self.state_vector.apply_event(
-            "state.contract.cleared",
-            p,
-            active_contract=False,
-        )
+        self.state_vector.apply_event("state.contract.cleared", p, active_contract=False)
 
     def _on_snark_lock_set(self, event: Event) -> None:
         p = event.payload
         self.set_snark_lock(bool(p.get("locked", False)), str(p.get("reason", "")))
-
-    def _on_frustration_set(self, event: Event) -> None:
-        self.set_frustration(bool(event.payload.get("active", False)))
-
-    def _on_auto_grounded_set(self, event: Event) -> None:
-        if event.source == "state":
-            return
-        p = event.payload
-        raw_ttl = p.get("ttl_s", 1800.0)
-        ttl_s = 1800.0 if raw_ttl is None else float(raw_ttl)
-        self.set_auto_grounded(
-            bool(p.get("active", False)),
-            reason=str(p.get("reason", "") or ""),
-            ttl_s=ttl_s,
-            _emit=False,
-        )
 
     def _on_privacy_mode_set(self, event: Event) -> None:
         self.set_privacy_mode(bool(event.payload.get("enabled", False)))

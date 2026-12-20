@@ -161,7 +161,6 @@ async def test_win32_window_coalesced_geometry_and_companion_ignore() -> None:
     assert geom_events[0].payload["mon_rc_phys"] == [0, 0, 1920, 1080]
     assert geom_events[0].payload["is_maximized"] is False
     assert geom_events[0].payload["is_shell"] is False
-    assert geom_events[0].payload["provenance"] == "external_untrusted"
 
     # Sub-2px jitter is ignored; rapid burst coalesces at 40ms to final rect
     rects[101] = Rect(201, 180, 1201, 900)

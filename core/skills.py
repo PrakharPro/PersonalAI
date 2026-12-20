@@ -9,6 +9,7 @@ from typing import Any
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 _SLUG_RE = re.compile(r"[^a-z0-9_-]+")
+_SLASH_SKILL_RE = re.compile(r"(?:^|\s)/(?:skill:)?([a-zA-Z0-9_-]{2,60})\b")
 
 
 def _slugify(name: str) -> str:
@@ -160,8 +161,19 @@ def _parse_skill_md(text: str, *, default_slug: str) -> dict[str, Any]:
     }
 
 
+def _trigger_matches_text(trigger: str, text_low: str) -> bool:
+    t = str(trigger or "").strip().lower()
+    if not t:
+        return False
+    if t.startswith("/"):
+        return bool(re.search(rf"(?:^|\s){re.escape(t)}(?:\b|\s|$)", text_low))
+    if re.fullmatch(r"[a-z0-9_-]+", t):
+        return bool(re.search(rf"\b{re.escape(t)}\b", text_low))
+    return t in text_low
+
+
 class SkillManager:
-    """Manages teachable Markdown SOP skills under `data/skills/<slug>/SKILL.md` and optional built-ins."""
+    """Manages teachable Markdown SOP skills with mtime caching, turn-0 trigger matching, and script discovery."""
 
     def __init__(self, root_dir: Path | None = None, *, builtin_dir: Path | None = None) -> None:
         if root_dir is not None:
@@ -172,6 +184,42 @@ class SkillManager:
             self.root_dir = repo_root / "data" / "skills"
             self.builtin_dir = Path(builtin_dir) if builtin_dir is not None else (repo_root / "skills")
         self.root_dir.mkdir(parents=True, exist_ok=True)
+        self._file_cache: dict[Path, tuple[int, dict[str, Any]]] = {}
+
+    def _read_skill_file_cached(
+        self,
+        md_path: Path,
+        *,
+        default_slug: str,
+        is_builtin: bool,
+    ) -> dict[str, Any] | None:
+        try:
+            st = md_path.stat()
+        except OSError:
+            self._file_cache.pop(md_path, None)
+            return None
+        mtime_ns = int(st.st_mtime_ns)
+        cached = self._file_cache.get(md_path)
+        if cached is not None and cached[0] == mtime_ns:
+            return dict(cached[1])
+        try:
+            text = md_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+        parsed = _parse_skill_md(text, default_slug=default_slug)
+        parsed["path"] = str(md_path)
+        parsed["builtin"] = is_builtin
+        scripts_dir = md_path.parent / "scripts"
+        scripts: list[str] = []
+        try:
+            if scripts_dir.is_dir():
+                scripts = [str(p) for p in sorted(scripts_dir.iterdir()) if p.is_file()]
+        except OSError:
+            scripts = []
+        if scripts:
+            parsed["scripts"] = scripts
+        self._file_cache[md_path] = (mtime_ns, dict(parsed))
+        return parsed
 
     @staticmethod
     def _read_skill_file(
@@ -189,8 +237,7 @@ class SkillManager:
         parsed["builtin"] = is_builtin
         return parsed
 
-    @staticmethod
-    def _scan_dir(directory: Path | None, *, is_builtin: bool) -> dict[str, dict[str, Any]]:
+    def _scan_dir(self, directory: Path | None, *, is_builtin: bool) -> dict[str, dict[str, Any]]:
         found: dict[str, dict[str, Any]] = {}
         if directory is None:
             return found
@@ -209,7 +256,7 @@ class SkillManager:
                     continue
             except OSError:
                 continue
-            parsed = SkillManager._read_skill_file(md_path, default_slug=entry.name, is_builtin=is_builtin)
+            parsed = self._read_skill_file_cached(md_path, default_slug=entry.name, is_builtin=is_builtin)
             if parsed is not None:
                 found[parsed["slug"]] = parsed
         return found
@@ -227,7 +274,7 @@ class SkillManager:
         except OSError:
             return None
         if user_exists:
-            return self._read_skill_file(user_md, default_slug=clean, is_builtin=False)
+            return self._read_skill_file_cached(user_md, default_slug=clean, is_builtin=False)
         if self.builtin_dir is not None:
             builtin_md = self.builtin_dir / clean / "SKILL.md"
             try:
@@ -235,7 +282,7 @@ class SkillManager:
             except OSError:
                 return None
             if builtin_exists:
-                return self._read_skill_file(builtin_md, default_slug=clean, is_builtin=True)
+                return self._read_skill_file_cached(builtin_md, default_slug=clean, is_builtin=True)
         return None
 
     def create_skill(
@@ -245,11 +292,12 @@ class SkillManager:
         description: str,
         instructions: str,
         triggers: list[str] | None = None,
+        slug_override: str | None = None,
     ) -> dict[str, Any]:
-        slug = _slugify(name)
+        slug = _slugify(slug_override or name)
         skill_dir = self.root_dir / slug
         skill_dir.mkdir(parents=True, exist_ok=True)
-        clean_name = str(name).strip()
+        clean_name = str(name).strip() or slug.replace("-", " ").title()
         clean_description = str(description).strip()
         clean_instructions = str(instructions).strip()
         trig_list = [str(t).strip() for t in (triggers or []) if str(t).strip()]
@@ -263,31 +311,114 @@ class SkillManager:
         )
         md_path = skill_dir / "SKILL.md"
         md_path.write_text(frontmatter, encoding="utf-8")
-        return {
+        self._file_cache.pop(md_path, None)
+        return self.read_skill(slug) or {
             "slug": slug,
             "name": clean_name,
             "description": clean_description,
             "triggers": trig_list,
             "instructions": clean_instructions,
             "path": str(md_path),
+            "builtin": False,
         }
+
+    def edit_skill(
+        self,
+        slug: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        instructions: str | None = None,
+        triggers: list[str] | None = None,
+        old_text: str | None = None,
+        new_text: str | None = None,
+    ) -> dict[str, Any]:
+        """Update metadata or patch instructions on an existing skill (creating a user override if built-in)."""
+        existing = self.read_skill(slug)
+        if existing is None:
+            raise KeyError(f"Skill not found: {slug}")
+        eff_name = str(name).strip() if (name is not None and str(name).strip()) else str(existing.get("name") or slug)
+        eff_desc = str(description).strip() if description is not None else str(existing.get("description") or "")
+        eff_trigs = (
+            [str(t).strip() for t in triggers if str(t).strip()]
+            if triggers is not None
+            else list(existing.get("triggers") or [])
+        )
+        cur_body = str(existing.get("instructions") or "")
+        if instructions is not None:
+            eff_body = str(instructions).strip()
+        elif old_text is not None and old_text:
+            if old_text not in cur_body:
+                raise ValueError(f"old_text not found in skill '{existing['slug']}' instructions.")
+            eff_body = cur_body.replace(old_text, str(new_text or ""), 1).strip()
+        else:
+            eff_body = cur_body
+        return self.create_skill(
+            name=eff_name,
+            description=eff_desc,
+            instructions=eff_body,
+            triggers=eff_trigs,
+            slug_override=str(existing["slug"]),
+        )
 
     def delete_skill(self, slug: str) -> bool:
         clean = _slugify(slug)
         skill_dir = self.root_dir / clean
         if not skill_dir.is_dir():
             return False
+        md_path = skill_dir / "SKILL.md"
+        self._file_cache.pop(md_path, None)
         shutil.rmtree(skill_dir, ignore_errors=True)
         return True
 
-    def build_prompt_summary(self, *, max_items: int = 20) -> str:
-        skills = self.list_skills()[:max_items]
+    def match_triggered_skills(self, user_text: str, *, max_matches: int = 3) -> list[dict[str, Any]]:
+        """Return full skill payloads triggered on Turn 0 by `/skill:<slug>`, `/<slug>`, or frontmatter `triggers`."""
+        raw = str(user_text or "").strip()
+        if not raw:
+            return []
+        text_low = raw.lower()
+        all_skills = self.list_skills()
+        if not all_skills:
+            return []
+
+        by_slug = {s["slug"]: s for s in all_skills}
+        matched: list[dict[str, Any]] = []
+        seen: set[str] = set()
+
+        for m in _SLASH_SKILL_RE.finditer(raw):
+            cand_slug = _slugify(m.group(1))
+            if cand_slug in by_slug and cand_slug not in seen:
+                seen.add(cand_slug)
+                matched.append(by_slug[cand_slug])
+                if len(matched) >= max_matches:
+                    return matched
+
+        for s in all_skills:
+            slug = s["slug"]
+            if slug in seen:
+                continue
+            for trig in (s.get("triggers") or ()):
+                if _trigger_matches_text(str(trig), text_low):
+                    seen.add(slug)
+                    matched.append(s)
+                    break
+            if len(matched) >= max_matches:
+                break
+        return matched
+
+    def build_prompt_summary(self, *, max_items: int | None = None) -> str:
+        skills = self.list_skills()
+        if max_items is not None and int(max_items) > 0:
+            skills = skills[: int(max_items)]
         if not skills:
             return ""
-        lines = [
-            f"- {s['slug']} ({s['name']}): {s['description'] or 'Custom workflow'} — call skill_read('{s['slug']}') when relevant"
-            for s in skills
-        ]
+        lines: list[str] = []
+        for s in skills:
+            trigs = s.get("triggers") or []
+            trig_hint = f" [triggers: {', '.join(str(t) for t in trigs[:4])}]" if trigs else ""
+            lines.append(
+                f"- {s['slug']} ({s['name']}): {s['description'] or 'Custom workflow'}{trig_hint}"
+            )
         return "\n".join(lines)
 
 
@@ -295,6 +426,11 @@ def _get_skill_mgr(ctx: ToolContext) -> SkillManager:
     mgr = getattr(ctx, "skill_manager", None)
     if isinstance(mgr, SkillManager):
         return mgr
+    st = getattr(ctx, "state", None)
+    st_mgr = getattr(st, "skill_manager", None) if st is not None else None
+    if isinstance(st_mgr, SkillManager):
+        ctx.skill_manager = st_mgr
+        return st_mgr
     mgr = SkillManager()
     ctx.skill_manager = mgr
     return mgr
@@ -317,7 +453,18 @@ async def _handle_skill_create(args: dict[str, Any], ctx: ToolContext) -> ToolRe
 async def _handle_skill_list(_args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     mgr = _get_skill_mgr(ctx)
     items = mgr.list_skills()
-    return ToolResult(ok=True, output=json.dumps({"ok": True, "count": len(items), "skills": items}, ensure_ascii=False), summary=f"{len(items)} skill(s)")
+    compact = [
+        {
+            "slug": s["slug"],
+            "name": s["name"],
+            "description": s["description"],
+            "triggers": s.get("triggers", []),
+            "builtin": bool(s.get("builtin", False)),
+            "scripts": s.get("scripts", []),
+        }
+        for s in items
+    ]
+    return ToolResult(ok=True, output=json.dumps({"ok": True, "count": len(compact), "skills": compact}, ensure_ascii=False), summary=f"{len(compact)} skill(s)")
 
 
 async def _handle_skill_read(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -336,12 +483,97 @@ async def _handle_skill_delete(args: dict[str, Any], ctx: ToolContext) -> ToolRe
     return ToolResult(ok=ok, output=json.dumps({"ok": ok, "slug": slug}), summary=f"deleted skill {slug}" if ok else "not found")
 
 
+async def _handle_skill_manage(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    mgr = _get_skill_mgr(ctx)
+    action = str(args.get("action") or "list").strip().lower()
+    if action == "list":
+        return await _handle_skill_list(args, ctx)
+    if action == "read":
+        return await _handle_skill_read(args, ctx)
+    if action == "create":
+        return await _handle_skill_create(args, ctx)
+    if action == "delete":
+        return await _handle_skill_delete(args, ctx)
+    if action == "edit":
+        slug = str(args.get("slug") or args.get("name") or "").strip()
+        if not slug:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "slug is required for edit"}), summary="missing slug")
+        try:
+            updated = mgr.edit_skill(
+                slug,
+                name=args.get("name") if isinstance(args.get("name"), str) else None,
+                description=args.get("description") if isinstance(args.get("description"), str) else None,
+                instructions=args.get("instructions") if isinstance(args.get("instructions"), str) else None,
+                triggers=args.get("triggers") if isinstance(args.get("triggers"), list) else None,
+                old_text=args.get("old_text") if isinstance(args.get("old_text"), str) else None,
+                new_text=args.get("new_text") if isinstance(args.get("new_text"), str) else None,
+            )
+        except KeyError as exc:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary="not found")
+        except ValueError as exc:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary="patch mismatch")
+        return ToolResult(
+            ok=True,
+            output=json.dumps({"ok": True, "skill": updated}, ensure_ascii=False),
+            summary=f"updated skill {updated['slug']}",
+        )
+    return ToolResult(
+        ok=False,
+        output=json.dumps({"ok": False, "error": f"Unknown action {action!r} (expected list|read|create|edit|delete)."}),
+        summary="invalid action",
+    )
+
+
+def _resolve_skill_manage_tier(args: dict[str, Any]) -> ToolTier:
+    action = str(args.get("action") or "list").strip().lower()
+    if action in ("list", "read"):
+        return ToolTier.READ_ONLY
+    return ToolTier.SAFE_WRITE
+
+
 def register_skill_tools(registry: ToolRegistry) -> None:
-    """Register Pack 5 teachable skill management tools."""
+    """Register unified `skill_manage` tool plus hidden backward-compatible legacy skill tool aliases."""
+    registry.register(
+        ToolSpec(
+            name="skill_manage",
+            description=(
+                "Manage teachable workflow/SOP skills (`SKILL.md`): list, read, create, edit (full or old_text/new_text patch), or delete."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "read", "create", "edit", "delete"],
+                        "description": "Operation to perform.",
+                    },
+                    "slug": {"type": ["string", "null"], "description": "Skill slug (for read/edit/delete)."},
+                    "name": {"type": ["string", "null"], "description": "Skill display name (required for create; optional for edit)."},
+                    "description": {"type": ["string", "null"], "description": "Concise 1-line description."},
+                    "instructions": {"type": ["string", "null"], "description": "Full Markdown SOP instructions."},
+                    "triggers": {
+                        "type": ["array", "null"],
+                        "items": {"type": "string"},
+                        "description": "Auto-activation phrases/keywords or /slash triggers.",
+                    },
+                    "old_text": {"type": ["string", "null"], "description": "Substring to replace when action='edit'."},
+                    "new_text": {"type": ["string", "null"], "description": "Replacement text when action='edit'."},
+                },
+                "required": ["action"],
+            },
+            tier=ToolTier.SAFE_WRITE,
+            tier_resolver=_resolve_skill_manage_tier,
+            handler=_handle_skill_manage,
+            mutating=False,
+            worker_allowed=True,
+            source="skills",
+        )
+    )
+    # Hidden backward-compatible aliases for direct callers / tests
     registry.register(
         ToolSpec(
             name="skill_create",
-            description="Teach Kiri a new reusable workflow/SOP skill stored in data/skills/<slug>/SKILL.md.",
+            description="Create a teachable skill.",
             parameters={
                 "type": "object",
                 "properties": {
@@ -350,12 +582,14 @@ def register_skill_tools(registry: ToolRegistry) -> None:
                     "instructions": {"type": "string"},
                     "triggers": {"type": ["array", "null"], "items": {"type": "string"}},
                 },
+                "required": ["name"],
             },
             tier=ToolTier.SAFE_WRITE,
             handler=_handle_skill_create,
             mutating=True,
             worker_allowed=False,
             source="skills",
+            hidden_from_llm=True,
         )
     )
     registry.register(
@@ -368,29 +602,32 @@ def register_skill_tools(registry: ToolRegistry) -> None:
             mutating=False,
             worker_allowed=True,
             source="skills",
+            hidden_from_llm=True,
         )
     )
     registry.register(
         ToolSpec(
             name="skill_read",
             description="Read the full instructions of a teachable skill by slug.",
-            parameters={"type": "object", "properties": {"slug": {"type": "string"}}},
+            parameters={"type": "object", "properties": {"slug": {"type": "string"}}, "required": ["slug"]},
             tier=ToolTier.READ_ONLY,
             handler=_handle_skill_read,
             mutating=False,
             worker_allowed=True,
             source="skills",
+            hidden_from_llm=True,
         )
     )
     registry.register(
         ToolSpec(
             name="skill_delete",
             description="Delete a teachable skill by slug.",
-            parameters={"type": "object", "properties": {"slug": {"type": "string"}}},
+            parameters={"type": "object", "properties": {"slug": {"type": "string"}}, "required": ["slug"]},
             tier=ToolTier.SAFE_WRITE,
             handler=_handle_skill_delete,
             mutating=True,
             worker_allowed=False,
             source="skills",
+            hidden_from_llm=True,
         )
     )

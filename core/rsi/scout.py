@@ -12,8 +12,7 @@ from core.rsi.agy_session import AgyStreamSession
 from core.rsi.analyzer import RSIAnalyzer, RSIProposal, validate_proposal_safety
 from core.rsi.config import (
     RSIConfig,
-    is_forbidden_secret_path,
-    is_protected_safety_path,
+    extract_json_dict,
     sanitize_rsi_text,
 )
 from core.tools.code_intel_tools import register_code_intel_tools
@@ -33,6 +32,7 @@ _SCOUT_JSON_SCHEMA: dict[str, Any] = {
             "items": {
                 "type": "object",
                 "properties": {
+                    "backlog_id": {"type": ["integer", "null"]},
                     "slug": {"type": "string"},
                     "title": {"type": "string"},
                     "problem_statement": {"type": "string"},
@@ -50,25 +50,28 @@ _SCOUT_JSON_SCHEMA: dict[str, Any] = {
 }
 
 _SCOUT_SYSTEM_PROMPT = (
-    "You are Kiri's Multi-Issue RSI Codebase Scout & Campaign Planner.\n"
-    "Your job is to inspect the codebase and telemetry and return 1 to N distinct, concrete, high-value, "
-    "SAFE engineering upgrades that can be implemented in PARALLEL in isolated git worktrees.\n\n"
+    "You are Kiri's High-Signal RSI Codebase Scout & Campaign Planner.\n"
+    "Inspect the codebase and telemetry and return ONLY high-value, concrete, evidence-backed engineering upgrades "
+    "that can execute in PARALLEL in isolated git worktrees. If the codebase is healthy and there is no concrete bug "
+    "or actionable backlog item, return `{\"no_upgrade_needed\": true, \"reason\": \"...\", \"proposals\": []}` rather than noisy churn.\n\n"
     "RULES:\n"
-    "- Maximize FILE-DISJOINTNESS across proposals so parallel worktrees merge cleanly onto main.\n"
-    "- Every module in the repository is editable EXCEPT immutable Root-of-Trust files: "
-    "`launcher.py` and `core/tools/catastrophic_fuse.py`, plus `.env*`/secret/git-internal paths.\n"
-    "- Preserve all 5 Non-Regression Gates: (1) ui/overlay.py <60MB stdlib/PySide6-core AST whitelist, "
-    "(2) 0.00% steady-state idle CPU, (3) byte-identical STATIC_SYSTEM_PROMPT prefix cache, "
-    "(4) external_untrusted / APPROVAL_REQUIRED / secret boundaries, (5) focused 1-5 file scope + unit tests.\n"
-    "- Never propose deleting existing tests/test_*.py or evals/cases/*.json files.\n\n"
+    "- Enforce strict FILE-DISJOINTNESS (`files_in_scope` must not overlap across proposals in the same wave).\n"
+    "- When addressing an item from `open_backlog_items`, set `\"backlog_id\": <id>` on that proposal.\n"
+    "- All modules are editable (Web Workbench UI lives in `web/src/*` and `core/web_server.py`) EXCEPT immutable "
+    "Root-of-Trust files: `launcher.py`, `core/tools/catastrophic_fuse.py`, and `.env*`/secret/git-internal paths.\n"
+    "- Preserve non-regressions: (1) `ui/overlay.py` <60MB stdlib/PySide6-core/`ui.*` import policy, "
+    "(2) 0.00% steady-state idle CPU (event-driven, zero polling), (3) byte-identical `STATIC_SYSTEM_PROMPT` prefix cache, "
+    "(4) focused file scope + deterministic unit tests, (5) never delete existing `tests/test_*.py` or `evals/cases/*.json`.\n\n"
     "Respond with ONLY a single JSON object (no markdown fences):\n"
     "{\n"
+    '  "no_upgrade_needed": false,\n'
     '  "proposals": [\n'
     "    {\n"
+    '      "backlog_id": null,\n'
     '      "slug": "short-kebab-slug",\n'
-    '      "title": "Concise bugfix or upgrade title",\n'
-    '      "problem_statement": "Concrete bug/gap grounded in actual code or telemetry",\n'
-    '      "user_value": "Concrete benefit",\n'
+    '      "title": "Concise bugfix or capability upgrade",\n'
+    '      "problem_statement": "Concrete defect/gap grounded in actual code or telemetry",\n'
+    '      "user_value": "Concrete measurable benefit",\n'
     '      "proposed_architecture": "Specific modular fix + unit tests",\n'
     '      "files_in_scope": ["core/example.py", "tests/test_example.py"],\n'
     '      "acceptance_criteria": ["Criterion 1"],\n'
@@ -79,38 +82,91 @@ _SCOUT_SYSTEM_PROMPT = (
 )
 
 
-def _extract_json_payload(raw_text: str) -> dict[str, Any] | None:
-    text = str(raw_text or "").strip()
-    if not text:
-        return None
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if len(lines) >= 3:
-            text = "\n".join(lines[1:-1]).strip()
-    try:
-        loaded = json.loads(text)
-        return loaded if isinstance(loaded, dict) else None
-    except json.JSONDecodeError:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start >= 0 and end > start:
-            try:
-                loaded = json.loads(text[start : end + 1])
-                return loaded if isinstance(loaded, dict) else None
-            except json.JSONDecodeError:
-                return None
-    return None
+def _normalize_scope_set(files: Sequence[str]) -> set[str]:
+    return {
+        str(rel).replace("\\", "/").strip().lower()
+        for rel in files
+        if str(rel).strip()
+    }
 
 
-def _is_proposal_path_safe(prop: RSIProposal) -> bool:
-    for rel in prop.files_in_scope:
-        if is_forbidden_secret_path(rel) or is_protected_safety_path(rel):
-            return False
-    return True
+def match_proposal_backlog_id(
+    proposal: RSIProposal,
+    backlog_items: Sequence[Mapping[str, Any]],
+) -> RSIProposal:
+    """Resolve exact `backlog_id` against `backlog_items` by ID, file overlap, or title tokens."""
+    if not backlog_items:
+        return proposal
+    valid_ids: dict[int, Mapping[str, Any]] = {}
+    for item in backlog_items:
+        if not isinstance(item, Mapping):
+            continue
+        raw_id = item.get("id")
+        if isinstance(raw_id, bool) or raw_id is None:
+            continue
+        try:
+            valid_ids[int(raw_id)] = item
+        except (TypeError, ValueError):
+            continue
+
+    if proposal.backlog_id is not None and proposal.backlog_id in valid_ids:
+        return proposal
+
+    prop_files = _normalize_scope_set(proposal.files_in_scope)
+    prop_words = {w for w in proposal.title.lower().split() if len(w) >= 4}
+    best_id: int | None = None
+    best_score = 0
+    for bid, item in valid_ids.items():
+        sug_files = _normalize_scope_set(item.get("suggested_files") or ())
+        file_hits = len(prop_files & sug_files) * 4
+        item_title = str(item.get("title") or "").lower()
+        word_hits = sum(1 for w in prop_words if w in item_title)
+        score = file_hits + word_hits
+        if score > best_score and score >= 2:
+            best_score = score
+            best_id = bid
+
+    if best_id is None:
+        return proposal
+    return RSIProposal(
+        slug=proposal.slug,
+        title=proposal.title,
+        problem_statement=proposal.problem_statement,
+        user_value=proposal.user_value,
+        proposed_architecture=proposal.proposed_architecture,
+        files_in_scope=proposal.files_in_scope,
+        acceptance_criteria=proposal.acceptance_criteria,
+        touches_overlay=proposal.touches_overlay,
+        backlog_id=best_id,
+    )
+
+
+def select_disjoint_proposals(
+    proposals: Sequence[RSIProposal],
+    *,
+    max_items: int,
+) -> list[RSIProposal]:
+    """Enforce `files_in_scope` disjointness in Python so parallel worktrees never thrash the same file."""
+    selected: list[RSIProposal] = []
+    claimed_files: set[str] = set()
+    for prop in proposals:
+        scope = _normalize_scope_set(prop.files_in_scope)
+        if scope and (scope & claimed_files):
+            logger.info(
+                "Deferring overlapping RSI proposal '%s' (collides on %s)",
+                prop.slug,
+                sorted(scope & claimed_files),
+            )
+            continue
+        selected.append(prop)
+        claimed_files.update(scope)
+        if len(selected) >= max_items:
+            break
+    return selected
 
 
 class RSIScout:
-    """Agentic codebase & telemetry auditor producing N partitioned RSI proposals (AGY read-only primary)."""
+    """Agentic codebase & telemetry auditor producing N file-disjoint RSI proposals."""
 
     def __init__(
         self,
@@ -130,8 +186,6 @@ class RSIScout:
         self._session_factory = session_factory
 
     def _create_scout_session(self) -> Any:
-        # Omit --json-schema in stream-json mode: agy.exe v1.6.1 hangs when --json-schema
-        # is combined with --input-format stream-json. Prompt enforces structured JSON output.
         if self._session_factory is not None:
             kwargs: dict[str, Any] = {"cwd": self.repo_root, "conversation_id": None}
             try:
@@ -174,7 +228,7 @@ class RSIScout:
         eff_now = now_utc or datetime.now(timezone.utc)
         if eff_now.tzinfo is None:
             eff_now = eff_now.replace(tzinfo=timezone.utc)
-        clean_goal = sanitize_rsi_text(goal or "", max_len=6000)
+        clean_goal = sanitize_rsi_text(goal or "", max_len=12000)
 
         telemetry = await self.analyzer._collect_telemetry(
             self_inspect_snapshot=self_inspect_snapshot,
@@ -196,31 +250,32 @@ class RSIScout:
         user_payload = {
             "trigger_source": trigger_source,
             "requested_count": eff_max,
-            "user_goal": clean_goal or "Find the highest-impact concrete bugs, inefficiencies, or reliability gaps in the codebase.",
+            "user_goal": clean_goal or "Resolve verified high-impact bugs or open backlog items with zero speculative churn.",
             "open_backlog_items": compact_backlog,
             "telemetry": telemetry,
         }
 
         raw_data: dict[str, Any] | None = None
-        is_agy_unified = str(getattr(self.config, "pipeline_mode", "agy_unified") or "agy_unified").strip().lower() == "agy_unified"
+        scout_prompt = (
+            "READ-ONLY CAMPAIGN SCOUT (PLAN MODE — DO NOT EDIT ANY FILES).\n\n"
+            f"{_SCOUT_SYSTEM_PROMPT}\n\n"
+            f"Inspect the repository read-only and identify up to {eff_max} concrete, file-disjoint upgrades. "
+            "Do NOT inspect `.git` or `.env*`.\n\n"
+            f"Context:\n{json.dumps(user_payload, ensure_ascii=True)}"
+        )
 
-        if is_agy_unified:
-            scout_prompt = (
-                "READ-ONLY CAMPAIGN SCOUT (PLAN MODE — DO NOT EDIT ANY FILES).\n\n"
-                f"{_SCOUT_SYSTEM_PROMPT}\n\n"
-                f"Inspect the repository read-only and identify up to {eff_max} concrete, file-disjoint upgrades. "
-                "Do NOT inspect `.git` or `.env*`.\n\n"
-                f"Context:\n{json.dumps(user_payload, ensure_ascii=True)}"
-            )
+        try:
             sess = self._create_scout_session()
             async with sess:
                 turn_res = await sess.send_turn(scout_prompt)
             if turn_res.status != "success":
                 raise RuntimeError(turn_res.error or f"AGY scout returned status={turn_res.status!r}")
-            raw_data = _extract_json_payload(str(turn_res.response or ""))
-        else:
-            # Legacy hybrid mode: HybridBrain agentic tool pass / structured JSON
-            if self.brain is not None and hasattr(self.brain, "respond_with_tools") and not getattr(self.brain, "_scout_single_shot", False):
+            raw_data = extract_json_dict(str(turn_res.response or ""))
+        except Exception as agy_exc:
+            if not (self.config.enable_native_fallback and self.brain is not None):
+                raise
+            logger.warning("AGY RSIScout unavailable (%s); falling back to HybridBrain read-only scout", agy_exc)
+            if hasattr(self.brain, "respond_with_tools") and not getattr(self.brain, "_scout_single_shot", False):
                 try:
                     from core.brain import BrainContext
 
@@ -244,12 +299,6 @@ class RSIScout:
                         screen_peek_allowed=False,
                         thread_id="rsi_scout",
                     )
-                    scout_prompt = (
-                        f"{_SCOUT_SYSTEM_PROMPT}\n\n"
-                        "Use read-only code_search / code_symbols / code_diagnostics / dev_read_file_slice tools to verify "
-                        f"up to {eff_max} real, concrete, file-disjoint issues before outputting the JSON object.\n\n"
-                        f"Context:\n{json.dumps(user_payload, ensure_ascii=True)}"
-                    )
                     resp = await self.brain.respond_with_tools(
                         scout_prompt,
                         context=bctx,
@@ -260,14 +309,14 @@ class RSIScout:
                         is_user_reply=False,
                         is_worker=True,
                         scope="worker",
-                        max_steps=8,
-                        max_calls=18,
+                        max_steps=10,
+                        max_calls=24,
                     )
-                    raw_data = _extract_json_payload(str(resp.bubble or resp.raw_text or ""))
+                    raw_data = extract_json_dict(str(resp.bubble or resp.raw_text or ""))
                 except Exception as exc:
-                    logger.debug("Agentic RSIScout tool pass fell back to structured JSON: %s", exc)
+                    logger.debug("Agentic RSIScout fallback failed: %s", exc)
 
-            if raw_data is None and self.brain is not None:
+            if raw_data is None:
                 json_caller = getattr(self.brain, "call_structured_json", None) or getattr(self.brain, "call_deepseek_json", None)
                 if callable(json_caller):
                     messages = [
@@ -289,14 +338,14 @@ class RSIScout:
 
         raw_list = raw_data.get("proposals")
         if not isinstance(raw_list, list):
-            # Support single-proposal dict fallback
             if raw_data.get("title") and raw_data.get("proposed_architecture"):
                 raw_list = [raw_data]
             else:
                 return []
 
-        proposals: list[RSIProposal] = []
+        candidates: list[RSIProposal] = []
         seen_slugs: set[str] = set()
+        used_backlog_ids: set[int] = set()
         for item in raw_list:
             if not isinstance(item, Mapping):
                 continue
@@ -306,17 +355,28 @@ class RSIScout:
                 continue
             if trigger_source == "self_diagnosis" and prop.touches_overlay:
                 continue
-            if is_agy_unified:
-                if not _is_proposal_path_safe(prop):
-                    continue
-            else:
-                safe_ok, _safe_reason = validate_proposal_safety(prop)
-                if not safe_ok:
-                    continue
+            safe_ok, _safe_reason = validate_proposal_safety(prop)
+            if not safe_ok:
+                continue
             if prop.slug in seen_slugs:
                 continue
+            prop = match_proposal_backlog_id(prop, backlog_items)
+            if prop.backlog_id is not None:
+                if prop.backlog_id in used_backlog_ids:
+                    prop = RSIProposal(
+                        slug=prop.slug,
+                        title=prop.title,
+                        problem_statement=prop.problem_statement,
+                        user_value=prop.user_value,
+                        proposed_architecture=prop.proposed_architecture,
+                        files_in_scope=prop.files_in_scope,
+                        acceptance_criteria=prop.acceptance_criteria,
+                        touches_overlay=prop.touches_overlay,
+                        backlog_id=None,
+                    )
+                else:
+                    used_backlog_ids.add(prop.backlog_id)
             seen_slugs.add(prop.slug)
-            proposals.append(prop)
-            if len(proposals) >= eff_max:
-                break
-        return proposals
+            candidates.append(prop)
+
+        return select_disjoint_proposals(candidates, max_items=eff_max)

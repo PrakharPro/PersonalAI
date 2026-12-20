@@ -1,8 +1,35 @@
 export type TrustMode = "plan" | "supervised" | "full_auto";
-export type ThemeId = "obsidian" | "midnight" | "paper" | "sakura";
-export type NavSection = "chat" | "runs" | "automations" | "memory" | "mcp" | "studio";
-export type InspectorTab = "artifacts" | "runs" | "vision";
-export type RunFilterKind = "all" | "subagents" | "project_runs" | "shell_jobs" | "worker_jobs" | "rsi_runs";
+export type ThemeId = "obsidian" | "midnight" | "daylight";
+export type NavSection = "chat" | "runs" | "capabilities" | "memory";
+export type CapabilitiesTab = "skills" | "mcp" | "automations";
+export type SettingsTab = "general" | "providers" | "voice" | "companion";
+export type CanvasMode = "preview" | "code" | "diff";
+export type RunFilterKind = "all" | "active" | "subagents" | "project_runs" | "shell_jobs" | "worker_jobs" | "rsi_runs";
+
+export interface PyWebViewWindowState {
+  frameless?: boolean;
+  maximized?: boolean;
+  pinned?: boolean;
+}
+
+export interface PyWebViewHostApi {
+  minimize?: () => Promise<unknown> | void;
+  toggle_maximize?: () => Promise<PyWebViewWindowState | unknown> | void;
+  close_or_hide?: () => Promise<unknown> | void;
+  hide_to_tray?: () => Promise<unknown> | void;
+  toggle_always_on_top?: (pinned?: boolean) => Promise<PyWebViewWindowState | boolean | unknown> | boolean;
+  is_frameless?: () => Promise<boolean> | boolean;
+  get_window_state?: () => Promise<PyWebViewWindowState> | PyWebViewWindowState;
+  start_drag?: () => Promise<unknown> | void;
+}
+
+declare global {
+  interface Window {
+    pywebview?: {
+      api?: PyWebViewHostApi;
+    };
+  }
+}
 
 export interface ThreadSummary {
   id: string;
@@ -15,12 +42,24 @@ export interface ThreadSummary {
   updated_at: string;
 }
 
+export interface ThreadSearchHit {
+  thread_id: string;
+  thread_title: string;
+  message_id?: number | string;
+  role: string;
+  snippet: string;
+  created_at: string;
+}
+
 export interface AttachmentMeta {
   id?: string;
   kind: "image" | "file" | string;
   name: string;
   mime?: string;
   size?: number;
+  width?: number;
+  height?: number;
+  window_title?: string;
   path?: string;
   url?: string;
   preview_url?: string;
@@ -48,6 +87,7 @@ export interface ChatMessage {
   pose?: string | null;
   mood?: string | null;
   subvocal?: string;
+  thinking?: string;
   source?: string;
   provider?: string;
   model?: string;
@@ -64,11 +104,13 @@ export interface ChatMessage {
 export interface ThreadArtifact {
   id?: number | string;
   thread_id?: string;
-  kind: string;
+  kind: "code" | "diff" | "html" | "react" | "mermaid" | "svg" | "markdown" | "image" | string;
   title: string;
   language: string;
   file_path: string;
   content: string;
+  preview_url?: string;
+  version?: number;
   created_at?: string;
 }
 
@@ -120,6 +162,10 @@ export interface SubagentInfo {
   role: string;
   task: string;
   workspace_path: string;
+  worktree_path?: string;
+  branch_name?: string;
+  diff_stat?: string;
+  changed_files?: string[];
   status: string;
   output: string;
   error: string;
@@ -140,6 +186,7 @@ export interface ProjectRunInfo {
   status: string;
   index?: number;
   phase?: string;
+  changed_files?: string[];
   thread_id?: string;
   created_at?: string | number;
   updated_at?: string | number;
@@ -204,6 +251,8 @@ export interface RsiRunInfo {
     | string;
   phase?: string;
   summary?: string;
+  diff_stat?: string;
+  error?: string;
   slug?: string;
   builder_backend?: string;
   campaign_id?: number | null;
@@ -268,6 +317,15 @@ export interface ActivityStatus {
 export interface StreamingTurn {
   streamId: string;
   text: string;
+  thinking: string;
+}
+
+export interface QueuedPrompt {
+  id: string;
+  text: string;
+  include_vision?: boolean;
+  attachments?: AttachmentMeta[];
+  context_refs?: string[];
 }
 
 export interface AutomationItem {
@@ -290,6 +348,7 @@ export interface SkillItem {
   triggers: string[];
   instructions: string;
   path?: string;
+  builtin?: boolean;
 }
 
 export interface McpPreset {
@@ -308,6 +367,48 @@ export interface McpServerInfo {
   enabled: boolean;
   connected?: boolean;
   tool_count?: number;
+}
+
+export interface MemoryRecordItem {
+  id: number;
+  category: string;
+  content: string;
+  importance?: number;
+  pinned?: boolean | number;
+  provenance?: string;
+  metadata?: Record<string, unknown> | string | null;
+  created_at?: string | number;
+  last_accessed_at?: string | number;
+}
+
+export interface OpenLoopItem {
+  id: number;
+  topic?: string;
+  summary?: string;
+  content?: string;
+  priority?: number;
+  status?: string;
+  created_at?: string | number;
+}
+
+export interface PersonaSettingsState {
+  assistant_name?: string;
+  user_name?: string;
+  user_honorific?: string;
+  relationship_dynamic?: string;
+  persona_intensity?: string;
+  outfit_roleplay_strength?: string;
+  allow_emotes?: boolean;
+  response_length?: string;
+  proactivity_level?: number;
+  custom_instructions?: string;
+  fast_model?: string;
+  agent_model?: string;
+  voice_enabled?: boolean;
+  voice_hotkey?: string;
+  voice_rate?: number;
+  voice_pitch?: number;
+  [key: string]: unknown;
 }
 
 export interface CompanionRuntimeState {

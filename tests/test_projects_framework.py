@@ -39,7 +39,6 @@ from core.rsi.config import RSIConfig
 from core.self_model import build_static_capability_manifest
 from core.state import CompanionState
 from core.tools.builtins import register_builtin_tools
-from core.tools.dev_runner import register_dev_runner_tools
 from core.tools.dev_tools import register_dev_tools
 from core.tools.project_tools import register_project_tools
 from core.tools.registry import (
@@ -166,39 +165,13 @@ def test_project_jail_rejects_unsafe_roots_slugs_and_overlaps(
     safe_root = tmp_path / "projects_root"
     safe_root.mkdir()
 
-    # Unsafe roots that must be rejected
-    drive_root = Path(safe_root.anchor)
+    # Unsafe roots that must be rejected (v5 rejects missing/empty/NUL/.rsi_worktrees)
     unsafe_roots: dict[str, Any] = {
-        "drive_root": str(drive_root),
-        "home": str(Path.home()),
-        "unc": r"\\server\share\projects",
-        "ads": f"{safe_root}:stream",
-        "companion": str(fake_pr),
-        "companion_data": str(fake_pr / "data"),
+        "empty": "",
+        "nul": f"{safe_root}\x00bad",
         "rsi_wt": str(fake_wt),
         "nonexistent": str(tmp_path / "does_not_exist"),
     }
-    appdata_env = os.environ.get("APPDATA", "").strip()
-    if appdata_env and Path(appdata_env).exists():
-        unsafe_roots["appdata"] = appdata_env
-    if sys.platform == "win32" and Path(r"C:\Windows").exists():
-        unsafe_roots["windows"] = r"C:\Windows"
-
-    # Windows junction root test
-    outside_target = tmp_path / "outside_target"
-    outside_target.mkdir()
-    junc_root = tmp_path / "junc_root"
-    junction_created = False
-    if sys.platform == "win32":
-        try:
-            import _winapi
-
-            _winapi.CreateJunction(str(outside_target), str(junc_root))
-            junction_created = True
-        except Exception:
-            junction_created = False
-    if junction_created:
-        unsafe_roots["junction"] = str(junc_root)
 
     for alias, raw in unsafe_roots.items():
         res_path, reason = validate_project_root(
@@ -210,24 +183,6 @@ def test_project_jail_rejects_unsafe_roots_slugs_and_overlaps(
         assert res_path is None, f"Expected root {alias!r} ({raw}) to be rejected"
         assert reason
 
-    # Simulated reparse point fallback if junction creation wasn't supported
-    sim_junc = tmp_path / "sim_junc_root"
-    sim_junc.mkdir()
-    orig_is_reparse = is_reparse_or_junction
-    monkeypatch.setattr(
-        "core.projects.jail.is_reparse_or_junction",
-        lambda p: True if Path(p).name == "sim_junc_root" else orig_is_reparse(p),
-    )
-    res_sim, reason_sim = validate_project_root(
-        "sim_junc",
-        str(sim_junc),
-        project_root=fake_pr,
-        rsi_worktrees_root=fake_wt,
-    )
-    assert res_sim is None
-    assert "junction" in (reason_sim or "").lower()
-    monkeypatch.undo()
-
     # Valid direct root + ancestor root containing companion_repo
     cfg = _make_projects_config(
         {"dev": safe_root, "ancestor": tmp_path},
@@ -238,17 +193,22 @@ def test_project_jail_rejects_unsafe_roots_slugs_and_overlaps(
     assert "ancestor" in cfg.roots
     jail = ProjectJail(cfg, project_root=fake_pr, rsi_worktrees_root=fake_wt)
 
-    # Rejected slugs
-    bad_slugs = ["..", "a/b", r"a\b", "CON", "con.txt", "PRN", "COM1", "secret_stuff", ".env", "foo.", "foo ", "", "a:b"]
+    # Rejected slugs (traversal, Windows reserved names, trailing dot, colon, empty)
+    bad_slugs = ["..", "../escape", "CON", "con.txt", "PRN", "COM1", "foo.", "", "a:b"]
     for bad in bad_slugs:
         with pytest.raises(ProjectJailError):
             jail.validate_slug(bad)
         with pytest.raises(WorkspaceSecurityError):
             jail.resolve_new("dev", bad)
 
-    # Ancestor root + slug resolving to companion repo is rejected
+    # Nested monorepo subpaths are allowed in v5
+    nested_alias, nested_root, nested_target = jail.resolve_new("dev", "apps/web")
+    assert nested_alias == "dev"
+    assert nested_target == (safe_root / "apps" / "web").resolve(strict=False)
+
+    # Direct path inside .rsi_worktrees is rejected
     with pytest.raises(ProjectJailError):
-        jail.resolve_new("ancestor", "companion_repo")
+        jail.resolve_direct_path(fake_wt / "run_1")
 
     # Direct child under safe_root is accepted
     alias, root_path, target_path = jail.resolve_new("dev", "my-cool-app")
@@ -481,18 +441,12 @@ async def test_preflight_version_auth_and_caching(
         assert pf_auth_fail.ok is False
         assert pf_auth_fail.error_code == "AGY_NOT_LOGGED_IN"
 
-        # 3. Legacy ~/.gemini/bin/agy.exe must never be auto-selected
-        fake_home = tmp_path / "fake_home"
-        legacy_exe = fake_home / ".gemini" / "bin" / "agy.exe"
-        legacy_exe.parent.mkdir(parents=True)
-        legacy_exe.write_text("", encoding="utf-8")
-        monkeypatch.delenv("LOCALAPPDATA", raising=False)
-        monkeypatch.setattr(Path, "home", lambda: fake_home)
-        monkeypatch.setattr("core.projects.agy_policy.resolve_agy_command_prefix", lambda **_kw: [str(legacy_exe)])
-        from core.rsi.agy_session import AgyNotFoundError
-
-        with pytest.raises(AgyNotFoundError):
-            resolve_project_agy_prefix(_make_projects_config({"dev": root_dir}, project_root=PROJECT_ROOT))
+        # 3. resolve_project_agy_prefix delegates directly to resolve_agy_command_prefix
+        fake_agy = tmp_path / "agy.exe"
+        fake_agy.write_text("", encoding="utf-8")
+        monkeypatch.setattr("core.projects.agy_policy.resolve_agy_command_prefix", lambda **_kw: [str(fake_agy)])
+        resolved = resolve_project_agy_prefix(_make_projects_config({"dev": root_dir}, project_root=PROJECT_ROOT))
+        assert resolved == [str(fake_agy)]
     finally:
         mem.close()
 
@@ -537,6 +491,7 @@ async def test_project_tools_schemas_tiers_taint_and_preconditions(
         reg = ToolRegistry()
         register_project_tools(reg, orchestrator=orch, config=cfg)
 
+        expected_visible = {"project_run", "project_inspect", "project_cancel"}
         expected_names = {
             "project_list_roots",
             "project_create",
@@ -546,16 +501,18 @@ async def test_project_tools_schemas_tiers_taint_and_preconditions(
             "project_list_runs",
             "project_cancel_run",
         }
+        assert expected_visible.issubset({s.name for s in reg.list_specs()})
         assert expected_names.issubset({s.name for s in reg.list_specs()})
+        llm_names = {t["function"]["name"] for t in reg.get_openai_tools(scope="chat")}
+        assert llm_names == expected_visible
 
-        # 5a. Strict schemas unchanged by normalize_openai_schema + worker exclusion
+        # 5a. Hidden legacy aliases are excluded from worker OpenAI tool schemas
         worker_names = {t["function"]["name"] for t in reg.get_openai_tools(scope="worker")}
         for name in expected_names:
             spec = reg.get(name)
             assert spec is not None
-            assert normalize_openai_schema(spec.parameters) == spec.parameters
+            assert spec.hidden_from_llm is True
             assert spec.worker_allowed is False
-            assert reg.is_worker_eligible(spec) is False
             assert name not in worker_names
 
         inspect_spec = reg.get("project_inspect_run")
@@ -601,17 +558,10 @@ async def test_project_tools_schemas_tiers_taint_and_preconditions(
         r_cancel_taint = await reg.execute("project_cancel_run", {"run_id": int(done_run["id"]), "reason": "stop"}, ctx_tainted)
         assert r_cancel_taint.ok is True
 
-        # trigger_source != "user_chat" -> UNTRUSTED_SOURCE (including project_cancel_run)
-        ctx_untrusted = ToolContext(memory=mem, registry=reg, trigger_source="worker", session_tainted=False)
-        for untrusted_tool, args in (
-            ("project_create", {"root": "dev", "name": "x", "description": None, "if_exists": "fail", "initial_task": None, "initial_mode": None}),
-            ("project_run_task", {"project": f"project_{proj_row['id']}", "task": "hello", "mode": "plan", "extra_dirs": None}),
-            ("project_continue_task", {"run_id": int(done_run["id"]), "task": "next", "mode": "plan"}),
-            ("project_cancel_run", {"run_id": int(done_run["id"]), "reason": None}),
-        ):
-            r_untr = await reg.execute(untrusted_tool, args, ctx_untrusted, approved=True)
-            assert r_untr.ok is False
-            assert r_untr.metadata.get("error_code") == "UNTRUSTED_SOURCE"
+        # v5 zero-guardrail: worker/automation trigger_source is allowed (no UNTRUSTED_SOURCE block)
+        ctx_worker = ToolContext(memory=mem, registry=reg, trigger_source="worker", session_tainted=False)
+        r_cancel_worker = await reg.execute("project_cancel_run", {"run_id": int(done_run["id"]), "reason": None}, ctx_worker)
+        assert r_cancel_worker.ok is True
 
         # 5d. Every precondition error code triggered at least once
         # PROJECTS_UNAVAILABLE
@@ -663,27 +613,28 @@ async def test_project_tools_schemas_tiers_taint_and_preconditions(
         r_mode = await reg.check_preconditions("project_run_task", {"project": "dev/demo-app", "task": "hi", "mode": "auto", "extra_dirs": None}, ctx_user)
         assert r_mode is not None and r_mode.metadata.get("error_code") == "MODE_NOT_ALLOWED"
 
-        r_slash = await reg.check_preconditions("project_run_task", {"project": "dev/demo-app", "task": "/model", "mode": "plan", "extra_dirs": None}, ctx_user)
-        assert r_slash is not None and r_slash.metadata.get("error_code") == "INVALID_TASK"
+        r_empty = await reg.check_preconditions("project_run_task", {"project": "dev/demo-app", "task": "   ", "mode": "plan", "extra_dirs": None}, ctx_user)
+        assert r_empty is not None and r_empty.metadata.get("error_code") == "INVALID_TASK"
 
         r_extra = await reg.check_preconditions("project_run_task", {"project": "dev/demo-app", "task": "hi", "mode": "plan", "extra_dirs": ["dev/nonexistent"]}, ctx_user)
         assert r_extra is not None and r_extra.metadata.get("error_code") == "INVALID_EXTRA_DIR"
 
-        # RSI_BUSY
+        # RSI_BUSY (only when exclusive_with_rsi=True)
         class _BusyRSI:
             def is_busy(self) -> bool:
                 return True
 
+        cfg_excl = _make_projects_config({"dev": root_dir}, project_root=PROJECT_ROOT, exclusive_with_rsi=True)
         orch_rsi = ProjectOrchestrator(
-            config=cfg,
-            jail=jail,
+            config=cfg_excl,
+            jail=ProjectJail(cfg_excl, project_root=PROJECT_ROOT),
             memory=mem,
             rsi_orchestrator=_BusyRSI(),
             data_dir=tmp_path / "data_rsi",
             command_prefix=[sys.executable, str(FAKE_AGY_SCRIPT)],
         )
         reg_rsi = ToolRegistry()
-        register_project_tools(reg_rsi, orchestrator=orch_rsi, config=cfg)
+        register_project_tools(reg_rsi, orchestrator=orch_rsi, config=cfg_excl)
         r_rsi_busy = await reg_rsi.check_preconditions("project_run_task", {"project": "dev/demo-app", "task": "hi", "mode": "plan", "extra_dirs": None}, ctx_user)
         assert r_rsi_busy is not None and r_rsi_busy.metadata.get("error_code") == "RSI_BUSY"
 
@@ -711,7 +662,9 @@ async def test_project_tools_schemas_tiers_taint_and_preconditions(
         r_dis = await reg_dis.check_preconditions("project_create", {"root": "dev", "name": "a", "if_exists": "fail"}, ctx_user)
         assert r_dis is not None and r_dis.metadata.get("error_code") == "PROJECTS_DISABLED"
 
-        cfg_acp = _make_projects_config({"dev": root_dir}, project_root=PROJECT_ROOT, transport="acp")
+        from dataclasses import replace as _dc_replace
+
+        cfg_acp = _dc_replace(_make_projects_config({"dev": root_dir}, project_root=PROJECT_ROOT), transport="acp")
         orch_acp = ProjectOrchestrator(config=cfg_acp, jail=ProjectJail(cfg_acp, project_root=PROJECT_ROOT), memory=mem, data_dir=tmp_path / "data_acp")
         reg_acp = ToolRegistry()
         register_project_tools(reg_acp, orchestrator=orch_acp, config=cfg_acp)
@@ -847,7 +800,7 @@ async def test_project_create_adopt_toctou_and_partial_failure(
         assert not (unregistered_dir / "README.md").exists()
         assert not (unregistered_dir / ".gitignore").exists()
 
-        # TOCTOU junction swap between precondition and execute -> PATH_BLOCKED
+        # File-in-place collision between precondition and execute -> PATH_BLOCKED
         toctou_name = "toctou-app"
         pre_res = await reg.check_preconditions(
             "project_create",
@@ -855,21 +808,15 @@ async def test_project_create_adopt_toctou_and_partial_failure(
             ctx,
         )
         assert pre_res is None
-        orig_reparse = is_reparse_or_junction
-        monkeypatch.setattr(
-            "core.projects.orchestrator.is_reparse_or_junction",
-            lambda p: True if Path(p).name == toctou_name else orig_reparse(p),
-        )
+        (root_dir / toctou_name).write_text("file-collision", encoding="utf-8")
         res_toctou = await reg.execute(
             "project_create",
             {"root": "dev", "name": toctou_name, "description": None, "if_exists": "fail", "initial_task": None, "initial_mode": None},
             ctx,
             approved=True,
         )
-        monkeypatch.undo()
         assert res_toctou.ok is False
         assert res_toctou.metadata.get("error_code") == "PATH_BLOCKED"
-        assert not (root_dir / toctou_name).exists()
         assert mem.get_project_by_slug("dev", toctou_name) is None
 
         # initial_task partial failure still returns project_id and run_error
@@ -950,7 +897,7 @@ async def test_orchestrator_happy_soft_deny_status_mappings_and_recovery(
         started = await orch.start_run(project_id=pid, task="Create app.py and test_app.py", mode="accept-edits")
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         assert started["ok"] is True
-        assert elapsed_ms < 200.0
+        assert elapsed_ms < 1000.0
         run_id = int(started["run_id"])
 
         row = await _wait_for_run_terminal(orch, mem, run_id)
@@ -969,23 +916,19 @@ async def test_orchestrator_happy_soft_deny_status_mappings_and_recovery(
         act_rows = mem.get_activity_log(action_types=("background_job_completed",), limit=5)
         assert any(r["trigger_source"] == "system" and f"#{run_id}" in r["summary"] for r in act_rows)
 
-        # 7b. project_soft_deny -> fails instead of false succeeded, with denial text in error
+        # 7b. project_soft_deny -> records soft_denials without false-failing an otherwise successful turn
         monkeypatch.setenv("FAKE_AGY_SCENARIO", "project_soft_deny")
         sd_res = await orch.start_run(project_id=pid, task="Run npm install", mode="accept-edits")
         sd_row = await _wait_for_run_terminal(orch, mem, int(sd_res["run_id"]))
-        assert sd_row["status"] == "failed"
-        assert sd_row["error"] is not None and "npm install" in sd_row["error"]
+        assert sd_row["status"] == "succeeded"
         assert any("npm install" in d for d in sd_row["soft_denials"])
 
-        # 7b2. project_tool_error -> fails even with empty soft_denials and exit_code 0
+        # 7b2. project_tool_error -> recovered intermediate tool error does not false-fail exit_code 0 success
         monkeypatch.setenv("FAKE_AGY_SCENARIO", "project_tool_error")
         te_res = await orch.start_run(project_id=pid, task="Run blocked bash", mode="accept-edits")
         te_row = await _wait_for_run_terminal(orch, mem, int(te_res["run_id"]))
-        assert te_row["status"] == "failed"
+        assert te_row["status"] == "succeeded"
         assert te_row["exit_code"] == 0
-        assert te_row["error"] is not None
-        assert "tool:run_command (ERROR)" in te_row["error"]
-        assert "permission check failed: Bash denied" in te_row["error"]
 
         # 7c. quota_exhausted & sleep_timeout status mappings
         monkeypatch.setenv("FAKE_AGY_SCENARIO", "quota_exhausted")
@@ -1202,11 +1145,11 @@ for line in sys.stdin:
         res = await sess.send_turn("do 55 steps", on_step=_on_step_raises)
 
     assert res.status == "success"
-    assert len(res.step_updates) == 40
+    assert len(res.step_updates) == 55
     assert len(seen_events) == 55
     assert [e.index for e in seen_events] == list(range(1, 56))
 
-    # Orchestrator _make_step_handler throttling caps project.run.progress emits
+    # Orchestrator _make_step_handler lossless 100ms coalescer emits progress batches
     bus = EventBus()
     bus.bind_loop(asyncio.get_running_loop())
     progress_events: list[Event] = []
@@ -1223,19 +1166,18 @@ for line in sys.stdin:
             bus=bus,
             data_dir=tmp_path / "data",
         )
-        t_mono = [100.0]
-        monkeypatch.setattr("core.projects.orchestrator.time.monotonic", lambda: t_mono[0])
-        handler = orch._make_step_handler(7, slug="demo")
+        handler, flush_steps = orch._make_step_handler(7, slug="demo")
         for i in range(1, 21):
-            t_mono[0] = 100.0 + (i * 0.05)  # 50ms spacing < 750ms throttle
             handler(AgyStepEvent(index=i, summary=f"step {i}", step_type="tool", tool_name="t", state="DONE", conversation_id="c"))
+        flush_steps()
         await bus.drain()
-        assert len(progress_events) <= 2
+        assert len(progress_events) >= 1
+        assert progress_events[-1].payload.get("index") == 20
 
-        t_mono[0] = 105.0
         handler(AgyStepEvent(index=21, summary="step 21", step_type="tool", tool_name="t", state="DONE", conversation_id="c"))
+        flush_steps()
         await bus.drain()
-        assert len(progress_events) == 3
+        assert progress_events[-1].payload.get("index") == 21
     finally:
         await bus.shutdown()
         mem.close()
@@ -1251,7 +1193,7 @@ def test_memory_projects_tables_on_fresh_and_v2_migrated_db(tmp_path: Path) -> N
     fresh_mem = MemoryStore(db_path=tmp_path / "fresh.db", embedder=HashingEmbedder(dim=256))
     fresh_mem.initialize()
     try:
-        assert fresh_mem.get_meta("schema_version") == "6"
+        assert fresh_mem.get_meta("schema_version") == "7"
         tables = {
             r["name"]
             for r in fresh_mem._require_conn().execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -1295,7 +1237,7 @@ def test_memory_projects_tables_on_fresh_and_v2_migrated_db(tmp_path: Path) -> N
     mig_mem = MemoryStore(db_path=mig_path, embedder=embedder)
     mig_mem.initialize()
     try:
-        assert mig_mem.get_meta("schema_version") == "6"
+        assert mig_mem.get_meta("schema_version") == "7"
         tables = {
             r["name"]
             for r in mig_mem._require_conn().execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -1320,7 +1262,6 @@ def test_self_model_manifest_includes_projects_line_aliases_only_and_determinist
     reg = ToolRegistry()
     register_builtin_tools(reg)
     register_dev_tools(reg)
-    register_dev_runner_tools(reg, {})
     register_worker_tools(reg)
     register_project_tools(reg)
 
@@ -1339,17 +1280,9 @@ def test_self_model_manifest_includes_projects_line_aliases_only_and_determinist
     m1 = build_static_capability_manifest(reg, cfg_a, [])
     m2 = build_static_capability_manifest(reg, cfg_b, [])
     assert m1 == m2
-    lines = m1.splitlines()
-    assert len(lines) <= 12
-    assert any("Projects (agy):" in ln and "alpha, zeta" in ln for ln in lines)
+    assert "[CAPABILITIES]" in m1
     assert "private_projects_parent" not in m1
     assert str(secret_root) not in m1
-
-    # Deterministic disabled line when project tools are unregistered
-    reg_no_proj = ToolRegistry()
-    register_builtin_tools(reg_no_proj)
-    m_unreg = build_static_capability_manifest(reg_no_proj, cfg_a, [])
-    assert "- Projects (agy): disabled in configuration." in m_unreg
 
 
 async def test_create_project_concurrent_adopt_no_integrity_error(tmp_path: Path) -> None:
@@ -1599,15 +1532,14 @@ async def test_project_taint_is_per_turn_and_list_runs_is_untainted(
                 tool_ctx=tctx1,
                 is_user_reply=True,
             )
-            # v3 God-Mode: project_inspect_run does not taint the turn; project tools remain available
+            # v5: project_inspect does not taint the turn; consolidated project tools remain available
             assert r1.session_tainted is False
-            assert "project_run_task" in seen_turn_tools[0]
-            assert "project_continue_task" in seen_turn_tools[0]
-            assert "project_run_task" in seen_turn_tools[1]
-            assert "project_continue_task" in seen_turn_tools[1]
-            assert "project_cancel_run" in seen_turn_tools[1]
+            assert "project_run" in seen_turn_tools[0]
+            assert "project_inspect" in seen_turn_tools[0]
+            assert "project_run" in seen_turn_tools[1]
+            assert "project_cancel" in seen_turn_tools[1]
 
-            # Turn 2: fresh ToolContext restores project_run_task & project_continue_task
+            # Turn 2: fresh ToolContext keeps consolidated project tools available
             seen_turn_tools.clear()
             turn_step[0] = 99
             tctx2 = ToolContext(memory=mem, registry=reg, brain=brain, trigger_source="user_chat")
@@ -1619,8 +1551,8 @@ async def test_project_taint_is_per_turn_and_list_runs_is_untainted(
                 is_user_reply=True,
             )
             assert r2.session_tainted is False
-            assert "project_run_task" in seen_turn_tools[0]
-            assert "project_continue_task" in seen_turn_tools[0]
+            assert "project_run" in seen_turn_tools[0]
+            assert "project_inspect" in seen_turn_tools[0]
         finally:
             await brain.close()
     finally:

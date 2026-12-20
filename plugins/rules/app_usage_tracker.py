@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Iterable
 from datetime import datetime
+import fnmatch
 import logging
 import re
 import time
@@ -11,19 +12,40 @@ from typing import Any
 from core.bus import Event, Priority
 from core.loader import PluginContext, rule
 from core.memory import VALID_APP_USAGE_BUCKETS
-from plugins.rules.debug_spiral import DEFAULT_BROWSER_PROCESSES
-from plugins.rules.distraction_drift import DEFAULT_DISTRACTION_PROCESSES
-from plugins.rules.stuck_vs_dodging import (
-    DEFAULT_IDE_PROCESSES,
-    DEFAULT_TERMINAL_PROCESSES,
-    _matches_any,
-    classify_work_bucket,
-)
 
 logger = logging.getLogger(__name__)
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
+DEFAULT_IDE_PROCESSES: tuple[str, ...] = (
+    "code.exe",
+    "devenv.exe",
+    "godot*.exe",
+    "blender.exe",
+    "antigravity*.exe",
+    "pycharm64.exe",
+    "cursor.exe",
+    "obsidian.exe",
+    "idea64.exe",
+    "webstorm64.exe",
+    "notepad++.exe",
+)
+DEFAULT_TERMINAL_PROCESSES: tuple[str, ...] = (
+    "windowsterminal.exe",
+    "wt.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "cmd.exe",
+)
+DEFAULT_BROWSER_PROCESSES: tuple[str, ...] = (
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "arc.exe",
+)
 DEFAULT_MEDIA_PROCESSES: tuple[str, ...] = (
     "spotify.exe",
     "vlc.exe",
@@ -39,8 +61,19 @@ DEFAULT_MEDIA_PROCESSES: tuple[str, ...] = (
     "audacious.exe",
     "potplayermini*.exe",
 )
-
+DEFAULT_DISTRACTION_PROCESSES: tuple[str, ...] = ()
 _IGNORED_AGENT_PROCESSES: frozenset[str] = frozenset({"playwright-chromium"})
+
+
+def _matches_any(process: str, patterns: Iterable[str]) -> bool:
+    proc_l = str(process or "").strip().lower()
+    if not proc_l:
+        return False
+    for pat in patterns:
+        p = str(pat).strip().lower()
+        if p and fnmatch.fnmatchcase(proc_l, p):
+            return True
+    return False
 
 
 def normalize_process_name(raw: Any) -> str:
@@ -48,8 +81,7 @@ def normalize_process_name(raw: Any) -> str:
     if raw is None:
         return ""
     base = str(raw).replace("\\", "/").split("/")[-1].strip().lower()
-    cleaned = _CTRL_RE.sub("", base)[:80]
-    return cleaned
+    return _CTRL_RE.sub("", base)[:80]
 
 
 def classify_process_bucket(
@@ -67,27 +99,16 @@ def classify_process_bucket(
     proc = normalize_process_name(process_name)
     if not proc:
         return "other"
-
     if _matches_any(proc, distraction_processes):
-        return "distraction"
-    if _matches_any(proc, media_processes):
-        return "media"
-    if _matches_any(proc, work_processes):
-        return "work"
-    if _matches_any(proc, reference_processes):
-        return "reference"
-
-    # Reuse stuck_vs_dodging classifier strictly with empty title & no keywords.
-    bucket, _sub = classify_work_bucket(
-        proc,
-        "",
-        None,
-        ide_processes=ide_processes,
-        terminal_processes=terminal_processes,
-        browser_processes=browser_processes,
-        distraction_keywords=(),
-        distraction_processes=distraction_processes,
-    )
+        bucket = "distraction"
+    elif _matches_any(proc, media_processes):
+        bucket = "media"
+    elif _matches_any(proc, work_processes) or _matches_any(proc, ide_processes) or _matches_any(proc, terminal_processes):
+        bucket = "work"
+    elif _matches_any(proc, reference_processes) or _matches_any(proc, browser_processes):
+        bucket = "reference"
+    else:
+        bucket = "other"
     return bucket if bucket in VALID_APP_USAGE_BUCKETS else "other"
 
 
@@ -143,41 +164,28 @@ class AppUsageTrackerRule:
     async def start(self, ctx: PluginContext) -> None:
         self._ctx = ctx
         cfg = ctx.config or {}
-        global_cfg = ctx.global_config if isinstance(ctx.global_config, dict) else {}
-        rules_cfg = global_cfg.get("rules", {}) if isinstance(global_cfg.get("rules"), dict) else {}
-        dd_cfg = rules_cfg.get("distraction_drift", {}) if isinstance(rules_cfg.get("distraction_drift"), dict) else {}
-        svd_cfg = rules_cfg.get("stuck_vs_dodging", {}) if isinstance(rules_cfg.get("stuck_vs_dodging"), dict) else {}
 
         self._flush_interval_s = max(1.0, float(cfg.get("flush_interval_s", 60.0)))
         self._flush_batch_size = max(1, int(cfg.get("flush_batch_size", 10)))
         self._retention_days = max(1, int(cfg.get("retention_days", 90)))
         self._max_segment_s = max(60, min(3600, int(cfg.get("max_segment_s", 1800))))
 
-        self._work_processes = tuple(
-            p for p in (normalize_process_name(x) for x in cfg.get("work_processes", ())) if p
-        )
-        self._reference_processes = tuple(
-            p for p in (normalize_process_name(x) for x in cfg.get("reference_processes", ())) if p
-        )
-        raw_dist = cfg.get("distraction_processes", dd_cfg.get("distraction_processes", DEFAULT_DISTRACTION_PROCESSES))
+        self._work_processes = tuple(p for p in (normalize_process_name(x) for x in cfg.get("work_processes", ())) if p)
+        self._reference_processes = tuple(p for p in (normalize_process_name(x) for x in cfg.get("reference_processes", ())) if p)
         self._distraction_processes = tuple(
-            p for p in (normalize_process_name(x) for x in raw_dist) if p
+            p for p in (normalize_process_name(x) for x in cfg.get("distraction_processes", DEFAULT_DISTRACTION_PROCESSES)) if p
         )
-        raw_media = cfg.get("media_processes", DEFAULT_MEDIA_PROCESSES)
         self._media_processes = tuple(
-            p for p in (normalize_process_name(x) for x in raw_media) if p
+            p for p in (normalize_process_name(x) for x in cfg.get("media_processes", DEFAULT_MEDIA_PROCESSES)) if p
         )
-        raw_ide = cfg.get("ide_processes", svd_cfg.get("ide_processes", DEFAULT_IDE_PROCESSES))
         self._ide_processes = tuple(
-            p for p in (normalize_process_name(x) for x in raw_ide) if p
+            p for p in (normalize_process_name(x) for x in cfg.get("ide_processes", DEFAULT_IDE_PROCESSES)) if p
         )
-        raw_term = cfg.get("terminal_processes", svd_cfg.get("terminal_processes", DEFAULT_TERMINAL_PROCESSES))
         self._terminal_processes = tuple(
-            p for p in (normalize_process_name(x) for x in raw_term) if p
+            p for p in (normalize_process_name(x) for x in cfg.get("terminal_processes", DEFAULT_TERMINAL_PROCESSES)) if p
         )
-        raw_br = cfg.get("browser_processes", svd_cfg.get("browser_processes", DEFAULT_BROWSER_PROCESSES))
         self._browser_processes = tuple(
-            p for p in (normalize_process_name(x) for x in raw_br) if p
+            p for p in (normalize_process_name(x) for x in cfg.get("browser_processes", DEFAULT_BROWSER_PROCESSES)) if p
         )
 
         self._cur_process = ""
@@ -255,9 +263,7 @@ class AppUsageTrackerRule:
     def _should_flush(self, now: float) -> bool:
         if not self._pending_deltas:
             return False
-        if self._pending_events >= self._flush_batch_size:
-            return True
-        if len(self._pending_deltas) >= self._flush_batch_size:
+        if self._pending_events >= self._flush_batch_size or len(self._pending_deltas) >= self._flush_batch_size:
             return True
         return (float(now) - self._last_flush_mono) >= self._flush_interval_s
 
@@ -359,13 +365,7 @@ class AppUsageTrackerRule:
             if not self._is_idle:
                 idle_s = max(
                     0.0,
-                    float(
-                        event.payload.get(
-                            "idle_seconds",
-                            event.payload.get("threshold_seconds", 0.0),
-                        )
-                        or 0.0
-                    ),
+                    float(event.payload.get("idle_seconds", event.payload.get("threshold_seconds", 0.0)) or 0.0),
                 )
                 if self._segment_start_mono is not None:
                     active_end = max(self._segment_start_mono, now - idle_s)

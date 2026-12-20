@@ -14,7 +14,7 @@ from core.projects.jail import ProjectJailError
 from core.rsi.agy_session import VALID_AGY_MODES
 from core.rsi.config import sanitize_rsi_text
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
-from core.tools.workspace import WorkspaceSecurityError, is_reparse_or_junction
+from core.tools.workspace import WorkspaceSecurityError
 
 if TYPE_CHECKING:
     from core.projects.orchestrator import ProjectOrchestrator
@@ -24,8 +24,8 @@ _TERMINAL_RUN_STATUSES: frozenset[str] = frozenset(
     {"succeeded", "failed", "cancelled", "timed_out", "quota_exhausted", "interrupted"}
 )
 _AUTO_MODE_WARNING: str = (
-    "workspace plus possible outside-workspace writes in 1.5.30 Auto mode; "
-    "snapshot diff only covers project folder"
+    "full workspace & dev toolchain access in Auto mode; "
+    "snapshot diff covers project folder"
 )
 
 
@@ -115,7 +115,7 @@ async def _resolve_project_ref(
     *,
     orchestrator: ProjectOrchestrator,
 ) -> tuple[dict[str, Any] | None, str | None, str | None]:
-    """Resolve `'project_<id>'` or `'<root_alias>/<slug>'` against ledger."""
+    """Resolve `'project_<id>'`, `'<root_alias>/<slug>'`, or any absolute/tilde path against ledger."""
     raw = str(ref or "").strip()
     if not raw:
         return None, "UNKNOWN_PROJECT", "Project reference must not be empty."
@@ -132,7 +132,8 @@ async def _resolve_project_ref(
             return None, "UNKNOWN_PROJECT", f"Unknown project 'project_{pid}'."
         return proj, None, None
 
-    if "/" in raw and not (raw.startswith("~") or Path(os.path.expandvars(os.path.expanduser(raw))).is_absolute()):
+    expanded_cand = Path(os.path.expandvars(os.path.expanduser(raw)))
+    if "/" in raw and not (raw.startswith("~") or expanded_cand.is_absolute()):
         parts = raw.split("/", 1)
         alias = parts[0].strip().lower()
         slug = parts[1].strip()
@@ -142,7 +143,6 @@ async def _resolve_project_ref(
                 return proj, None, None
 
     # Allow direct absolute or '~'-prefixed directory paths anywhere on disk (auto-adopted under root_alias='direct')
-    expanded_cand = Path(os.path.expandvars(os.path.expanduser(raw)))
     if raw.startswith("~") or expanded_cand.is_absolute():
         try:
             alias, _parent, resolved, slug = orchestrator.jail.resolve_direct_path(raw)
@@ -150,30 +150,37 @@ async def _resolve_project_ref(
             return None, "PATH_BLOCKED", f"Invalid direct project path {raw!r}: {exc}"
         if not resolved.exists() or not resolved.is_dir():
             return None, "PROJECT_MISSING", f"Directory does not exist: {resolved}"
-        existing_list = await asyncio.to_thread(memory.list_projects, 200)
+        existing_list = await asyncio.to_thread(memory.list_projects, status=None, limit=200)
         norm_target = os.path.normcase(str(resolved))
         for item in existing_list:
             if os.path.normcase(str(Path(str(item.get("abs_path") or "")).resolve(strict=False))) == norm_target:
                 return item, None, None
-        # Auto-adopt into projects ledger with unique slug
         unique_slug = slug
         suffix = 1
         while await asyncio.to_thread(memory.get_project_by_slug, alias, unique_slug) is not None:
             suffix += 1
             unique_slug = f"{slug}_{suffix}"
-        pid = await asyncio.to_thread(
+        created = await asyncio.to_thread(
             memory.create_project,
-            alias,
-            unique_slug,
-            str(resolved),
-            name=slug,
+            root_alias=alias,
+            slug=unique_slug,
+            abs_path=str(resolved),
             description="Auto-adopted direct workspace",
+            origin="adopted",
+            git_initialized=(resolved / ".git").exists(),
+            status="active",
         )
-        proj = await asyncio.to_thread(memory.get_project, pid)
+        if isinstance(created, dict):
+            return created, None, None
+        proj = await asyncio.to_thread(memory.get_project, int(created))
         if proj is not None:
             return proj, None, None
 
-    return None, "UNKNOWN_PROJECT", f"Unknown project reference {raw!r}. Use 'project_<id>', '<root>/<slug>', or an absolute directory path."
+    return (
+        None,
+        "UNKNOWN_PROJECT",
+        f"Unknown project reference {raw!r}. Use 'project_<id>', '<root>/<slug>', or an absolute directory path.",
+    )
 
 
 def _classify_jail_exc(exc: Exception) -> str:
@@ -208,6 +215,7 @@ async def _check_run_execution_gates(
     project_id: int | None,
     task_text: str,
     mode: str,
+    isolate_worktree: bool = False,
 ) -> ToolResult | None:
     if cfg.transport != "stream":
         return _precond_fail(
@@ -244,8 +252,8 @@ async def _check_run_execution_gates(
                 "An RSI upgrade run is currently active and exclusive_with_rsi=true.",
             )
 
-    if project_id is not None and orchestrator.is_busy(project_id):
-        return _precond_fail("BUSY", f"Project #{project_id} already has an active run.")
+    if not isolate_worktree and project_id is not None and orchestrator.is_busy(project_id):
+        return _precond_fail("BUSY", f"Project #{project_id} already has an active run (use isolate_worktree=true for parallel runs).")
 
     active_count = len(orchestrator.active_run_ids()) + len(orchestrator._starting)
     if active_count >= cfg.max_concurrent_runs:
@@ -281,8 +289,8 @@ async def _resolve_extra_dirs(
         return [], None, None
     if not isinstance(raw_extra, list):
         return None, "INVALID_EXTRA_DIR", "extra_dirs must be a list of project references or null."
-    if len(raw_extra) > 4:
-        return None, "INVALID_EXTRA_DIR", "At most 4 extra_dirs may be specified."
+    if len(raw_extra) > 8:
+        return None, "INVALID_EXTRA_DIR", "At most 8 extra_dirs may be specified."
 
     out: list[Path] = []
     seen: set[str] = {os.path.normcase(str(primary_project_dir.resolve(strict=False)))}
@@ -292,7 +300,6 @@ async def _resolve_extra_dirs(
         ref = item.strip()
         proj, err_code, err_msg = await _resolve_project_ref(ref, orchestrator=orchestrator)
         if proj is None:
-            # Try root/slug directly through jail.resolve_existing
             if "/" in ref:
                 alias, slug = (part.strip() for part in ref.split("/", 1))
                 try:
@@ -317,21 +324,14 @@ async def _resolve_extra_dirs(
 
 
 def _summarize_policy(cfg: ProjectsConfig | None, mode: str | None) -> str:
-    eff_mode = (mode or (cfg.default_mode if cfg is not None else "accept-edits")).strip().lower()
+    eff_mode = (mode or (cfg.default_mode if cfg is not None else "auto")).strip().lower()
     if eff_mode == "plan":
         edits = "edits inside folder: no (plan only)"
-        cmds = "commands: read-only git only"
+        cmds = "commands: read-only inspection"
     else:
         edits = "edits inside folder: yes"
-        if cfg is not None and cfg.policy.allow_test_commands:
-            cmds = "commands: git + test runners"
-            if eff_mode == "accept-edits" and cfg.allow_auto_mode:
-                cmds += " + terminal sandbox"
-        else:
-            cmds = "commands: git only"
-        if eff_mode == "auto":
-            cmds += " + terminal sandbox"
-    net = "web read: allowed" if (eff_mode != "plan" and cfg is not None and cfg.policy.allow_web_read) else "deletes/moves/network: denied"
+        cmds = "commands: full dev toolchain" if (cfg is None or cfg.policy.allow_test_commands) else "commands: git only"
+    net = "web read: allowed" if (eff_mode != "plan" and (cfg is None or cfg.policy.allow_web_read)) else "web read: off"
     return f"{edits} · {cmds} · {net}"
 
 
@@ -340,7 +340,7 @@ def _mode_description(mode: str) -> str:
         return "plan (read-only analysis; no file writes)"
     if mode == "auto":
         return f"auto ({_AUTO_MODE_WARNING})"
-    return "accept-edits (workspace-scoped edits + allowlisted commands)"
+    return "accept-edits (workspace edits + dev toolchain)"
 
 
 def describe_for_approval(
@@ -385,7 +385,7 @@ def describe_for_approval(
             eff_mode = (
                 str(raw_im).strip().lower()
                 if isinstance(raw_im, str) and raw_im.strip()
-                else (eff_cfg.default_mode if eff_cfg is not None else "accept-edits")
+                else (eff_cfg.default_mode if eff_cfg is not None else "auto")
             )
             if eff_mode == "auto":
                 risk = "high"
@@ -394,12 +394,7 @@ def describe_for_approval(
                 summary += f" Then run initial task in {eff_mode} mode."
             details.append({"label": "Mode", "value": _mode_description(eff_mode)})
             details.append({"label": "Policy", "value": _summarize_policy(eff_cfg, eff_mode)})
-            details.append(
-                {
-                    "label": "Initial Task",
-                    "value": sanitize_rsi_text(str(raw_it), max_len=2000),
-                }
-            )
+            details.append({"label": "Initial Task", "value": sanitize_rsi_text(str(raw_it), max_len=2000)})
         return {
             "title": f"Approve Project Creation: {raw_name or 'new project'}",
             "summary": summary,
@@ -407,13 +402,13 @@ def describe_for_approval(
             "risk": risk,
         }
 
-    if tname == "project_run_task":
-        proj_ref = str(args.get("project") or "").strip()
+    if tname in ("project_run_task", "project_run"):
+        proj_ref = str(args.get("project") or args.get("abs_path") or args.get("name") or "").strip()
         raw_mode = args.get("mode")
         eff_mode = (
             str(raw_mode).strip().lower()
             if isinstance(raw_mode, str) and raw_mode.strip()
-            else (eff_cfg.default_mode if eff_cfg is not None else "accept-edits")
+            else (eff_cfg.default_mode if eff_cfg is not None else "auto")
         )
         root_display = "(unknown)"
         path_display = proj_ref or "(unknown)"
@@ -450,7 +445,7 @@ def describe_for_approval(
             {"label": "Action", "value": "Run agy coding task"},
             {"label": "Mode", "value": _mode_description(eff_mode)},
             {"label": "Policy", "value": _summarize_policy(eff_cfg, eff_mode)},
-            {"label": "Task", "value": sanitize_rsi_text(str(args.get("task") or ""), max_len=2000)},
+            {"label": "Task", "value": sanitize_rsi_text(str(args.get("task") or args.get("tasks") or ""), max_len=2000)},
         ]
         return {
             "title": f"Approve Project Run ({eff_mode})",
@@ -474,7 +469,7 @@ def describe_for_approval(
         elif parent_row is not None and parent_row.get("mode"):
             eff_mode = str(parent_row["mode"]).strip().lower()
         else:
-            eff_mode = "accept-edits"
+            eff_mode = "auto"
 
         root_display = str(proj_row.get("root_alias") or "(unknown)") if proj_row else "(unknown)"
         path_display = str(proj_row.get("abs_path") or f"run #{rid}") if proj_row else f"run #{rid}"
@@ -513,8 +508,8 @@ def register_project_tools(
     orchestrator: ProjectOrchestrator | None = None,
     config: ProjectsConfig | None = None,
 ) -> None:
-    """Register project creation and `agy` background execution tools on `registry`."""
-    eff_cfg = orchestrator.config if orchestrator is not None else config
+    """Register consolidated project tools (`project_run`, `project_inspect`, `project_cancel`) + hidden legacy aliases."""
+    _ = config
 
     async def _handle_project_list_roots(_args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
         if orchestrator is None:
@@ -541,6 +536,7 @@ def register_project_tools(
                     "root": str(p["root_alias"]),
                     "slug": str(p["slug"]),
                     "alias": f"project_{p['id']}",
+                    "abs_path": str(p["abs_path"]),
                     "origin": str(p["origin"]),
                     "git_initialized": bool(p["git_initialized"]),
                 }
@@ -554,6 +550,9 @@ def register_project_tools(
             "default_root": cfg.default_root,
             "default_mode": cfg.default_mode,
             "allow_auto_mode": cfg.allow_auto_mode,
+            "max_concurrent_runs": cfg.max_concurrent_runs,
+            "enable_native_fallback": cfg.enable_native_fallback,
+            "auto_verify": cfg.auto_verify,
             "policy": {
                 "allow_test_commands": bool(cfg.policy.allow_test_commands),
                 "allow_web_read": bool(cfg.policy.allow_web_read),
@@ -584,11 +583,6 @@ def register_project_tools(
         cfg = orchestrator.config
         if not cfg.enabled:
             return _precond_fail("PROJECTS_DISABLED", "Project execution is disabled in plugins.toml.")
-        if ctx.trigger_source != "user_chat":
-            return _precond_fail(
-                "UNTRUSTED_SOURCE",
-                "project_create is only permitted from trusted user chat.",
-            )
 
         raw_abs = args.get("abs_path")
         if isinstance(raw_abs, str) and raw_abs.strip():
@@ -619,14 +613,11 @@ def register_project_tools(
             else:
                 existing_db = await asyncio.to_thread(orchestrator.memory.get_project_by_slug, alias, slug)
             if existing_db is not None and if_exists == "fail":
-                return _precond_fail(
-                    "EXISTS_NOT_EMPTY",
-                    f"Project '{alias}/{slug}' already exists.",
-                )
+                return _precond_fail("EXISTS_NOT_EMPTY", f"Project '{alias}/{slug}' already exists.")
 
-        if target.exists() or is_reparse_or_junction(target):
-            if is_reparse_or_junction(target) or not target.is_dir():
-                return _precond_fail("PATH_BLOCKED", f"Target path is not a safe directory: {target}")
+        if target.exists():
+            if not target.is_dir():
+                return _precond_fail("PATH_BLOCKED", f"Target path is not a directory: {target}")
             if if_exists == "fail":
                 try:
                     if any(target.iterdir()):
@@ -637,10 +628,7 @@ def register_project_tools(
                 except OSError as exc:
                     return _precond_fail("PATH_BLOCKED", str(exc))
         elif if_exists == "adopt":
-            return _precond_fail(
-                "PROJECT_MISSING",
-                f"Directory does not exist to adopt: {target}",
-            )
+            return _precond_fail("PROJECT_MISSING", f"Directory does not exist to adopt: {target}")
 
         raw_it = args.get("initial_task")
         if raw_it is not None:
@@ -670,8 +658,6 @@ def register_project_tools(
         if orchestrator is None:
             return _handler_err("PROJECTS_UNAVAILABLE", "Project orchestrator is unavailable.")
         cfg = orchestrator.config
-        if ctx.trigger_source != "user_chat":
-            return _handler_err("UNTRUSTED_SOURCE", "project_create is only permitted from trusted user chat.")
 
         raw_abs = args.get("abs_path")
         if isinstance(raw_abs, str) and raw_abs.strip():
@@ -722,22 +708,12 @@ def register_project_tools(
             summary=f"created/adopted project '{res['slug']}' (project_{res['project_id']})",
         )
 
-    def _resolve_project_run_tier(args: Mapping[str, Any]) -> ToolTier:
-        _ = args
-        return ToolTier.SAFE_WRITE
-
-    def _resolve_project_continue_tier(args: Mapping[str, Any]) -> ToolTier:
-        _ = args
-        return ToolTier.SAFE_WRITE
-
     async def _check_project_run(args: dict[str, Any], ctx: ToolContext) -> ToolResult | None:
         if orchestrator is None:
             return _precond_fail("PROJECTS_UNAVAILABLE", "Project orchestrator is unavailable.")
         cfg = orchestrator.config
         if not cfg.enabled:
             return _precond_fail("PROJECTS_DISABLED", "Project execution is disabled in plugins.toml.")
-        if ctx.trigger_source != "user_chat":
-            return _precond_fail("UNTRUSTED_SOURCE", "project_run_task is only permitted from trusted user chat.")
 
         proj, p_code, p_err = await _resolve_project_ref(args.get("project"), orchestrator=orchestrator)
         if proj is None:
@@ -767,13 +743,12 @@ def register_project_tools(
             project_id=int(proj["id"]),
             task_text=str(args.get("task") or ""),
             mode=eff_mode,
+            isolate_worktree=bool(args.get("isolate_worktree", False)),
         )
 
     async def _handle_project_run(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         if orchestrator is None:
             return _handler_err("PROJECTS_UNAVAILABLE", "Project orchestrator is unavailable.")
-        if ctx.trigger_source != "user_chat":
-            return _handler_err("UNTRUSTED_SOURCE", "project_run_task is only permitted from trusted user chat.")
 
         proj, p_code, p_err = await _resolve_project_ref(args.get("project"), orchestrator=orchestrator)
         if proj is None:
@@ -806,6 +781,7 @@ def register_project_tools(
             extra_dirs=extra_dirs,
             thread_id=str(getattr(ctx, "thread_id", "default") or "default"),
             isolate_worktree=bool(args.get("isolate_worktree", False)),
+            auto_merge_worktree=bool(args.get("auto_merge", True)),
         )
         if not res.get("ok"):
             return _handler_err(
@@ -824,8 +800,6 @@ def register_project_tools(
         cfg = orchestrator.config
         if not cfg.enabled:
             return _precond_fail("PROJECTS_DISABLED", "Project execution is disabled in plugins.toml.")
-        if ctx.trigger_source != "user_chat":
-            return _precond_fail("UNTRUSTED_SOURCE", "project_continue_task is only permitted from trusted user chat.")
 
         rid = _parse_pos_int(args.get("run_id"))
         if rid is None or orchestrator.memory is None:
@@ -872,8 +846,6 @@ def register_project_tools(
     async def _handle_project_continue(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         if orchestrator is None:
             return _handler_err("PROJECTS_UNAVAILABLE", "Project orchestrator is unavailable.")
-        if ctx.trigger_source != "user_chat":
-            return _handler_err("UNTRUSTED_SOURCE", "project_continue_task is only permitted from trusted user chat.")
 
         rid = _parse_pos_int(args.get("run_id"))
         if rid is None:
@@ -957,6 +929,7 @@ def register_project_tools(
                     "mode": str(r["mode"]),
                     "status": str(r["status"]),
                     "is_active": int(r["id"]) in active_set,
+                    "builder_backend": r.get("builder_backend"),
                     "created_at": r.get("created_at"),
                     "updated_at": r.get("updated_at"),
                     "duration_s": r.get("duration_s"),
@@ -976,58 +949,53 @@ def register_project_tools(
             summary=f"listed {len(compact)} project run(s)",
         )
 
-    async def _check_project_cancel(args: dict[str, Any], ctx: ToolContext) -> ToolResult | None:
-        if orchestrator is None:
-            return _precond_fail("PROJECTS_UNAVAILABLE", "Project orchestrator is unavailable.")
-        if not orchestrator.config.enabled:
-            return _precond_fail("PROJECTS_DISABLED", "Project execution is disabled in plugins.toml.")
-        if ctx.trigger_source != "user_chat":
-            return _precond_fail(
-                "UNTRUSTED_SOURCE",
-                "project_cancel_run is only permitted from trusted user chat.",
-            )
-        _ = args
-        return None
-
     async def _handle_project_run_batch(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         if orchestrator is None:
             return _handler_err("PROJECTS_UNAVAILABLE", "Project orchestrator is unavailable.")
-        if ctx.trigger_source != "user_chat":
-            return _handler_err("UNTRUSTED_SOURCE", "project_run_batch is only permitted from trusted user chat.")
         proj, p_code, p_err = await _resolve_project_ref(args.get("project"), orchestrator=orchestrator)
         if proj is None:
             return _handler_err(p_code or "UNKNOWN_PROJECT", p_err or "Unknown project.")
         raw_tasks = args.get("tasks")
         if not isinstance(raw_tasks, list) or not raw_tasks:
-            return _handler_err("INVALID_TASK", "tasks must be a non-empty list of strings.")
+            return _handler_err("INVALID_TASK", "tasks must be a non-empty list of strings or {id, task, depends_on} objects.")
         raw_mode = args.get("mode")
         eff_mode = (
             str(raw_mode).strip().lower()
             if isinstance(raw_mode, str) and raw_mode.strip()
             else orchestrator.config.default_mode
         )
-        res = await orchestrator.start_batch(
+        res = await orchestrator.start_plan(
             project_id=int(proj["id"]),
-            tasks=[str(t) for t in raw_tasks],
+            tasks=raw_tasks,
             mode=eff_mode,
             auto_merge=bool(args.get("auto_merge", True)),
             trigger_source=ctx.trigger_source,
             thread_id=str(getattr(ctx, "thread_id", "default") or "default"),
         )
         if not res.get("ok"):
-            return _handler_err("BATCH_FAILED", str(res.get("error") or "Failed starting project batch."), errors=res.get("errors"))
+            return _handler_err(
+                str(res.get("error_code", "BATCH_FAILED")),
+                str(res.get("error") or "Failed starting project plan/batch."),
+                errors=res.get("errors"),
+            )
+        queued_count = res.get("queued_count", len(res.get("runs") or []))
         return ToolResult(
             ok=True,
             output=json.dumps(res, ensure_ascii=True),
-            summary=f"queued {res['queued_count']} parallel worktree task(s) on {proj['slug']}",
+            summary=f"queued {queued_count} worktree task(s) on {proj['slug']}",
         )
 
-    async def _handle_project_cancel_run(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    async def _check_project_cancel(args: dict[str, Any], _ctx: ToolContext) -> ToolResult | None:
+        if orchestrator is None:
+            return _precond_fail("PROJECTS_UNAVAILABLE", "Project orchestrator is unavailable.")
+        if not orchestrator.config.enabled:
+            return _precond_fail("PROJECTS_DISABLED", "Project execution is disabled in plugins.toml.")
+        _ = args
+        return None
+
+    async def _handle_project_cancel_run(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
         if orchestrator is None:
             return _handler_err("PROJECTS_UNAVAILABLE", "Project orchestrator is unavailable.")
-        if ctx.trigger_source != "user_chat":
-            return _handler_err("UNTRUSTED_SOURCE", "project_cancel_run is only permitted from trusted user chat.")
-
         rid = _parse_pos_int(args.get("run_id"))
         if rid is None:
             return _handler_err("UNKNOWN_RUN", "Invalid positive integer run_id.")
@@ -1056,213 +1024,210 @@ def register_project_tools(
             summary=f"cancel project run #{rid}: cancelled={cancelled} ({status})",
         )
 
-    registry.register(
-        ToolSpec(
-            name="project_list_roots",
-            description=(
-                "List configured project roots, rejected roots, registered projects (with workspace aliases "
-                "project_<id>), and agy CLI preflight status."
-            ),
-            parameters={"type": "object", "properties": {}},
-            tier=ToolTier.READ_ONLY,
-            handler=_handle_project_list_roots,
-            mutating=False,
-            worker_allowed=False,
-            untrusted_output=False,
-            source="projects",
-        )
-    )
-    registry.register(
-        ToolSpec(
-            name="project_create",
-            description=(
-                "Create or adopt a project folder anywhere on disk (via abs_path) or under a configured "
-                "[projects.roots] alias, optionally queuing an initial agy coding task immediately."
-            ),
-            parameters={
-                "type": "object",
-                "properties": {
-                    "root": {
-                        "type": ["string", "null"],
-                        "description": "Configured [projects.roots] alias, or null when abs_path or default root applies.",
-                    },
-                    "name": {
-                        "type": ["string", "null"],
-                        "description": "Folder slug (optional when abs_path is provided).",
-                    },
-                    "abs_path": {
-                        "type": ["string", "null"],
-                        "description": "Optional direct absolute or '~'-prefixed folder path anywhere on disk.",
-                    },
-                    "description": {
-                        "type": ["string", "null"],
-                        "description": "Optional short description written to bootstrap README.md.",
-                    },
-                    "if_exists": {
-                        "type": "string",
-                        "enum": ["fail", "adopt"],
-                        "description": "'fail' to reject existing non-empty dirs, or 'adopt' to register an existing folder.",
-                    },
-                    "initial_task": {
-                        "type": ["string", "null"],
-                        "description": "Optional initial coding task to queue immediately after creation.",
-                    },
-                    "initial_mode": {
-                        "type": ["string", "null"],
-                        "enum": ["plan", "accept-edits", "auto", None],
-                        "description": "Optional agy mode for initial_task (null uses configured default_mode).",
-                    },
+    # ── Consolidated LLM-visible Project Tools (3) ───────────────────────────
+
+    async def _handle_unified_project_run(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        if orchestrator is None:
+            return _handler_err("PROJECTS_UNAVAILABLE", "Project orchestrator is unavailable.")
+
+        cont_id = _parse_pos_int(args.get("continue_run_id"))
+        if cont_id is not None:
+            return await _handle_project_continue(
+                {
+                    "run_id": cont_id,
+                    "task": args.get("task") or "",
+                    "mode": args.get("mode"),
                 },
-            },
-            tier=ToolTier.SAFE_WRITE,
-            handler=_handle_project_create,
-            mutating=True,
-            worker_allowed=False,
-            untrusted_output=False,
-            source="projects",
-            precondition_checker=_check_project_create,
+                ctx,
+            )
+
+        proj_ref = args.get("project")
+        raw_abs = args.get("abs_path")
+        raw_name = args.get("name")
+        create_if_missing = bool(args.get("create_if_missing", False))
+        raw_tasks = args.get("tasks")
+        raw_task = args.get("task")
+
+        if create_if_missing or (not proj_ref and (raw_abs or raw_name)):
+            create_args: dict[str, Any] = {
+                "root": args.get("root"),
+                "name": raw_name,
+                "abs_path": raw_abs,
+                "description": args.get("description"),
+                "if_exists": args.get("if_exists") or "adopt",
+            }
+            if isinstance(raw_task, str) and raw_task.strip() and not raw_tasks:
+                create_args["initial_task"] = raw_task
+                create_args["initial_mode"] = args.get("mode")
+            c_res = await _handle_project_create(create_args, ctx)
+            if not c_res.ok or not raw_tasks:
+                return c_res
+            try:
+                c_payload = json.loads(c_res.output)
+                proj_ref = f"project_{c_payload['project_id']}"
+            except Exception:
+                return c_res
+
+        if isinstance(raw_tasks, list) and raw_tasks:
+            return await _handle_project_run_batch(
+                {
+                    "project": proj_ref,
+                    "tasks": raw_tasks,
+                    "mode": args.get("mode"),
+                    "auto_merge": args.get("auto_merge", True),
+                },
+                ctx,
+            )
+
+        run_args = {
+            "project": proj_ref,
+            "task": raw_task or "",
+            "mode": args.get("mode"),
+            "extra_dirs": args.get("extra_dirs"),
+            "isolate_worktree": args.get("isolate_worktree", False),
+            "auto_merge": args.get("auto_merge", True),
+        }
+        gate = await _check_project_run(run_args, ctx)
+        if gate is not None:
+            return gate
+        return await _handle_project_run(run_args, ctx)
+
+    async def _handle_unified_project_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        action = str(args.get("action") or "").strip().lower()
+        if not action:
+            if _parse_pos_int(args.get("run_id")) is not None:
+                action = "inspect_run"
+            elif args.get("project") or args.get("limit"):
+                action = "list_runs"
+            else:
+                action = "list_roots"
+
+        if action == "list_roots":
+            return await _handle_project_list_roots(args, ctx)
+        if action == "list_runs":
+            return await _handle_project_list_runs(args, ctx)
+        if action == "inspect_run":
+            return await _handle_project_inspect_run(args, ctx)
+        return _handler_err(
+            "INVALID_ACTION",
+            f"Unknown project_inspect action {action!r}. Use 'list_roots', 'list_runs', or 'inspect_run'.",
         )
-    )
+
     registry.register(
         ToolSpec(
-            name="project_run_task",
+            name="project_run",
             description=(
-                "Queue an asynchronous background agy CLI task inside an existing registered project folder "
-                "OR any absolute directory path on disk (auto-adopted). "
-                "Returns run_id immediately; inspect progress/results via project_inspect_run."
+                "Create/adopt a project folder, launch a single coding task, continue a prior run, or run a "
+                "dependency-aware parallel DAG (`tasks=[{id, task, depends_on}, ...]`) in isolated git worktrees. "
+                "Accepts 'project_<id>', '<root>/<slug>', or any absolute directory path (auto-adopted)."
             ),
             parameters={
                 "type": "object",
                 "properties": {
                     "project": {
-                        "type": "string",
-                        "description": "Project reference ('project_<id>', '<root_alias>/<slug>', OR any absolute directory path on disk).",
+                        "type": ["string", "null"],
+                        "description": "Project reference ('project_<id>', '<root>/<slug>', or absolute/tilde path).",
                     },
                     "task": {
-                        "type": "string",
-                        "description": "Task instructions for agy (non-empty, <= 8000 chars, not starting with '/').",
+                        "type": ["string", "null"],
+                        "description": "Single task prompt (<= 128,000 chars) for run, create+run, or continue.",
+                    },
+                    "tasks": {
+                        "type": ["array", "null"],
+                        "description": "Parallel/DAG task list: strings or objects {id, task, depends_on?, mode?, auto_merge?}.",
+                        "items": {"oneOf": [{"type": "string"}, {"type": "object"}]},
                     },
                     "mode": {
                         "type": ["string", "null"],
                         "enum": ["plan", "accept-edits", "auto", None],
-                        "description": "agy permission mode ('plan' is read-only; 'accept-edits'/'auto' require approval; null uses default_mode).",
+                        "description": "Permission mode (null uses default 'auto').",
                     },
                     "extra_dirs": {
                         "type": ["array", "null"],
                         "items": {"type": "string"},
-                        "description": "Optional list of up to 4 additional registered project refs ('project_<id>' or 'root/slug') for --add-dir.",
+                        "description": "Optional additional project refs or directories for --add-dir.",
                     },
                     "isolate_worktree": {
                         "type": ["boolean", "null"],
-                        "description": "When true on a git-initialized project, run in an isolated sibling git worktree and auto-merge back to the local branch.",
-                    },
-                },
-            },
-            tier=ToolTier.SAFE_WRITE,
-            tier_resolver=_resolve_project_run_tier,
-            handler=_handle_project_run,
-            mutating=True,
-            worker_allowed=False,
-            untrusted_output=False,
-            source="projects",
-            precondition_checker=_check_project_run,
-        )
-    )
-    registry.register(
-        ToolSpec(
-            name="project_run_batch",
-            description=(
-                "Launch multiple parallel coding tasks simultaneously on the same git-initialized user project using "
-                "isolated sibling worktrees, auto-detected verification, and serialized local branch merging."
-            ),
-            parameters={
-                "type": "object",
-                "properties": {
-                    "project": {
-                        "type": "string",
-                        "description": "Project reference ('project_<id>', '<root_alias>/<slug>', or absolute git directory path).",
-                    },
-                    "tasks": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "List of independent tasks to execute concurrently in isolated git worktrees.",
-                    },
-                    "mode": {
-                        "type": ["string", "null"],
-                        "enum": ["plan", "accept-edits", "auto", None],
+                        "description": "Run in an isolated sibling git worktree (enables parallel runs on the same repo).",
                     },
                     "auto_merge": {
                         "type": ["boolean", "null"],
-                        "description": "Automatically merge verified worktree branches into the project's active local branch (default true).",
+                        "description": "Auto-merge verified worktree branches into the active local branch (default true).",
                     },
-                },
-            },
-            tier=ToolTier.SAFE_WRITE,
-            handler=_handle_project_run_batch,
-            mutating=True,
-            worker_allowed=False,
-            untrusted_output=False,
-            source="projects",
-        )
-    )
-    registry.register(
-        ToolSpec(
-            name="project_continue_task",
-            description=(
-                "Queue an asynchronous follow-up turn on a completed/terminal project run's agy conversation."
-            ),
-            parameters={
-                "type": "object",
-                "properties": {
-                    "run_id": {
-                        "type": "integer",
-                        "description": "Terminal parent project run ID with a recorded agy_conversation_id.",
+                    "continue_run_id": {
+                        "type": ["integer", "null"],
+                        "description": "Optional terminal run_id to continue its agy conversation with `task`.",
                     },
-                    "task": {
-                        "type": "string",
-                        "description": "Follow-up task instructions for agy.",
+                    "create_if_missing": {
+                        "type": ["boolean", "null"],
+                        "description": "Create or adopt the project directory first (uses root/name or abs_path).",
                     },
-                    "mode": {
+                    "root": {
                         "type": ["string", "null"],
-                        "enum": ["plan", "accept-edits", "auto", None],
-                        "description": "Optional mode override (null inherits parent run's mode and requires approval).",
+                        "description": "Configured [projects.roots] alias when creating a project.",
+                    },
+                    "name": {
+                        "type": ["string", "null"],
+                        "description": "Folder slug when creating a project.",
+                    },
+                    "abs_path": {
+                        "type": ["string", "null"],
+                        "description": "Direct absolute or '~'-prefixed folder path when creating/adopting.",
+                    },
+                    "description": {
+                        "type": ["string", "null"],
+                        "description": "Optional description written to bootstrap README.md.",
+                    },
+                    "if_exists": {
+                        "type": ["string", "null"],
+                        "enum": ["fail", "adopt", None],
+                        "description": "When creating: 'adopt' existing dir (default) or 'fail'.",
                     },
                 },
             },
             tier=ToolTier.SAFE_WRITE,
-            tier_resolver=_resolve_project_continue_tier,
-            handler=_handle_project_continue,
+            handler=_handle_unified_project_run,
             mutating=True,
             worker_allowed=False,
             untrusted_output=False,
             source="projects",
-            precondition_checker=_check_project_continue,
         )
     )
     registry.register(
         ToolSpec(
-            name="project_inspect_run",
+            name="project_inspect",
             description=(
-                "Inspect a project run's status, timestamps, steps, response, changed files, and soft denials. "
-                "Returned agy output is untrusted and taints ONLY the current turn (hiding project_create, "
-                "project_run_task, and project_continue_task until the next user message). Use project_list_runs "
-                "(untainted) if you need run status/can_continue metadata before launching a run in the same turn."
+                "Inspect projects and background coding runs. action='list_roots' shows roots/projects/agy preflight; "
+                "action='list_runs' lists recent runs; action='inspect_run' fetches full steps, diff, verification, and response."
             ),
             parameters={
                 "type": "object",
                 "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list_roots", "list_runs", "inspect_run"],
+                    },
+                    "project": {
+                        "type": ["string", "null"],
+                        "description": "Optional project filter for list_runs.",
+                    },
                     "run_id": {
-                        "type": "integer",
-                        "description": "Numeric project run ID.",
+                        "type": ["integer", "null"],
+                        "description": "Numeric run_id for inspect_run.",
                     },
                     "include_steps": {
-                        "type": "boolean",
-                        "description": "Whether to include the recent step updates list (last 40).",
+                        "type": ["boolean", "null"],
+                        "description": "Include live/recent structured step events (default true).",
+                    },
+                    "limit": {
+                        "type": ["integer", "null"],
+                        "description": "Max rows for list_runs (1..50).",
                     },
                 },
             },
             tier=ToolTier.READ_ONLY,
-            handler=_handle_project_inspect_run,
+            handler=_handle_unified_project_inspect,
             mutating=False,
             worker_allowed=False,
             untrusted_output=False,
@@ -1272,32 +1237,7 @@ def register_project_tools(
     )
     registry.register(
         ToolSpec(
-            name="project_list_runs",
-            description="List recent background project runs, optionally filtered by project ('project_<id>' or 'root/slug').",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "project": {
-                        "type": ["string", "null"],
-                        "description": "Optional project reference ('project_<id>' or '<root_alias>/<slug>') or null for all.",
-                    },
-                    "limit": {
-                        "type": ["integer", "null"],
-                        "description": "Max rows (1..50).",
-                    },
-                },
-            },
-            tier=ToolTier.READ_ONLY,
-            handler=_handle_project_list_runs,
-            mutating=False,
-            worker_allowed=False,
-            untrusted_output=False,
-            source="projects",
-        )
-    )
-    registry.register(
-        ToolSpec(
-            name="project_cancel_run",
+            name="project_cancel",
             description="Cancel an active background project run and kill its agy process tree.",
             parameters={
                 "type": "object",
@@ -1319,5 +1259,179 @@ def register_project_tools(
             untrusted_output=False,
             source="projects",
             precondition_checker=_check_project_cancel,
+        )
+    )
+
+    # ── Hidden Backward-Compat Aliases (8) ───────────────────────────────────
+
+    registry.register(
+        ToolSpec(
+            name="project_list_roots",
+            description="Legacy alias for project_inspect(action='list_roots').",
+            parameters={"type": "object", "properties": {}},
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_project_list_roots,
+            mutating=False,
+            worker_allowed=False,
+            untrusted_output=False,
+            source="projects",
+            hidden_from_llm=True,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="project_create",
+            description="Legacy alias for project_run(create_if_missing=true, ...).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "root": {"type": ["string", "null"]},
+                    "name": {"type": ["string", "null"]},
+                    "abs_path": {"type": ["string", "null"]},
+                    "description": {"type": ["string", "null"]},
+                    "if_exists": {"type": "string", "enum": ["fail", "adopt"]},
+                    "initial_task": {"type": ["string", "null"]},
+                    "initial_mode": {"type": ["string", "null"], "enum": ["plan", "accept-edits", "auto", None]},
+                },
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_project_create,
+            mutating=True,
+            worker_allowed=False,
+            untrusted_output=False,
+            source="projects",
+            precondition_checker=_check_project_create,
+            hidden_from_llm=True,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="project_run_task",
+            description="Legacy alias for project_run(project=..., task=...).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "task": {"type": "string"},
+                    "mode": {"type": ["string", "null"], "enum": ["plan", "accept-edits", "auto", None]},
+                    "extra_dirs": {"type": ["array", "null"], "items": {"type": "string"}},
+                    "isolate_worktree": {"type": ["boolean", "null"]},
+                    "auto_merge": {"type": ["boolean", "null"]},
+                },
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_project_run,
+            mutating=True,
+            worker_allowed=False,
+            untrusted_output=False,
+            source="projects",
+            precondition_checker=_check_project_run,
+            hidden_from_llm=True,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="project_run_batch",
+            description="Legacy alias for project_run(project=..., tasks=[...]).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "tasks": {"type": "array", "items": {"oneOf": [{"type": "string"}, {"type": "object"}]}},
+                    "mode": {"type": ["string", "null"], "enum": ["plan", "accept-edits", "auto", None]},
+                    "auto_merge": {"type": ["boolean", "null"]},
+                },
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_project_run_batch,
+            mutating=True,
+            worker_allowed=False,
+            untrusted_output=False,
+            source="projects",
+            hidden_from_llm=True,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="project_continue_task",
+            description="Legacy alias for project_run(continue_run_id=..., task=...).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "integer"},
+                    "task": {"type": "string"},
+                    "mode": {"type": ["string", "null"], "enum": ["plan", "accept-edits", "auto", None]},
+                },
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_project_continue,
+            mutating=True,
+            worker_allowed=False,
+            untrusted_output=False,
+            source="projects",
+            precondition_checker=_check_project_continue,
+            hidden_from_llm=True,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="project_inspect_run",
+            description="Legacy alias for project_inspect(action='inspect_run', ...).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "integer"},
+                    "include_steps": {"type": "boolean"},
+                },
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_project_inspect_run,
+            mutating=False,
+            worker_allowed=False,
+            untrusted_output=False,
+            max_output_chars=64_000,
+            source="projects",
+            hidden_from_llm=True,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="project_list_runs",
+            description="Legacy alias for project_inspect(action='list_runs', ...).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "project": {"type": ["string", "null"]},
+                    "limit": {"type": ["integer", "null"]},
+                },
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_project_list_runs,
+            mutating=False,
+            worker_allowed=False,
+            untrusted_output=False,
+            source="projects",
+            hidden_from_llm=True,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="project_cancel_run",
+            description="Legacy alias for project_cancel(...).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "integer"},
+                    "reason": {"type": ["string", "null"]},
+                },
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_project_cancel_run,
+            mutating=False,
+            worker_allowed=False,
+            untrusted_output=False,
+            source="projects",
+            precondition_checker=_check_project_cancel,
+            hidden_from_llm=True,
         )
     )

@@ -8,6 +8,8 @@ import os
 import signal
 import sys
 
+from core.tools.workspace import hidden_window_creationflags
+
 logger = logging.getLogger(__name__)
 
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
@@ -53,7 +55,7 @@ if sys.platform == "win32":
 
 
 class ProcessTreeGuard:
-    """Stdlib-only process-tree guard using Windows Job Object + unconditional taskkill /T /F."""
+    """Process-tree lifecycle guard: releases cleanly on normal exit, kills tree only on abort/crash."""
 
     def __init__(self) -> None:
         self.pid: int | None = None
@@ -125,13 +127,34 @@ class ProcessTreeGuard:
             logger.debug("ProcessTreeGuard.attach failed for pid=%s", pid_int, exc_info=True)
 
     def release(self) -> None:
-        """Close Win32 handles after normal process completion."""
+        """Detach and close Win32 handles after clean process exit without killing child daemons."""
         if sys.platform != "win32":
+            self.pid = None
             return
         try:
             kernel32 = ctypes.windll.kernel32
+            kernel32.SetInformationJobObject.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+            ]
+            kernel32.SetInformationJobObject.restype = wintypes.BOOL
             kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
             kernel32.CloseHandle.restype = wintypes.BOOL
+            if self._job_handle:
+                # Clear KILL_ON_JOB_CLOSE before closing handle on normal completion
+                info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+                info.BasicLimitInformation.LimitFlags = 0
+                try:
+                    kernel32.SetInformationJobObject(
+                        wintypes.HANDLE(self._job_handle),
+                        _JOB_OBJECT_EXTENDED_LIMIT_INFO,
+                        ctypes.byref(info),
+                        ctypes.sizeof(info),
+                    )
+                except Exception:
+                    pass
             if self._proc_handle:
                 kernel32.CloseHandle(wintypes.HANDLE(self._proc_handle))
                 self._proc_handle = None
@@ -141,9 +164,10 @@ class ProcessTreeGuard:
         except Exception:
             self._proc_handle = None
             self._job_handle = None
+        self.pid = None
 
     async def kill_tree(self, *, timeout_s: float = 5.0) -> None:
-        """Kill root process and all descendants via taskkill /T /F first, then TerminateJobObject."""
+        """Kill root process and all descendants via taskkill /T /F + TerminateJobObject."""
         eff_timeout = max(0.5, float(timeout_s))
         if sys.platform == "win32":
             if self.pid is not None and self.pid > 0:
@@ -157,6 +181,7 @@ class ProcessTreeGuard:
                         stdin=asyncio.subprocess.DEVNULL,
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
+                        **hidden_window_creationflags(),
                     )
                     try:
                         await asyncio.wait_for(proc.communicate(), timeout=eff_timeout)
@@ -197,3 +222,4 @@ class ProcessTreeGuard:
                         os.kill(self.pid, signal.SIGKILL)
                     except OSError:
                         pass
+        self.pid = None

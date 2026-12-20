@@ -5,27 +5,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import logging
 from pathlib import Path
-import subprocess
 from typing import Any
 
 from core.bus import Event, EventBus, Priority
-from core.rsi.config import sanitize_rsi_text
+from core.rsi.config import run_git_sync, sanitize_rsi_text
 from core.rsi.verifier import inspect_worktree_safety_diff
-from core.tools.workspace import hidden_window_creationflags
 
 logger = logging.getLogger(__name__)
-
-
-def _git_sync(cwd: Path, args: list[str], *, timeout_s: float = 30.0) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-        check=False,
-        **hidden_window_creationflags(),
-    )
 
 
 def _has_conflict_markers(wt_path: Path, rel_paths: list[str]) -> list[str]:
@@ -216,7 +202,6 @@ class LocalMergeQueue:
     async def _pause_entry(self, entry: _MergeQueueEntry, *, abort_merge: bool = False) -> None:
         """Preserve a verified entry when the queue stops; never fail or delete its work."""
         if entry.run_id in self._merged_in_batch:
-            # The merge already landed before the stop arrived; report real success.
             if not entry.future.done():
                 entry.future.set_result(
                     {"ok": True, "run_id": entry.run_id, "status": "merged", "merged": True, "paused": True}
@@ -224,7 +209,7 @@ class LocalMergeQueue:
             return
         if abort_merge:
             try:
-                await asyncio.to_thread(_git_sync, entry.wt_path, ["merge", "--abort"], timeout_s=15.0)
+                await asyncio.to_thread(run_git_sync, entry.wt_path, ["merge", "--abort"], timeout_s=15.0)
             except Exception:
                 logger.debug("Failed aborting in-progress merge for RSI #%d", entry.run_id, exc_info=True)
         try:
@@ -289,7 +274,6 @@ class LocalMergeQueue:
                         if not entry.future.done():
                             entry.future.set_result(result)
                 except asyncio.CancelledError:
-                    # Shutdown / hot-swap stopped the queue mid-entry: preserve verified work.
                     try:
                         await asyncio.shield(self._pause_entry(entry, abort_merge=True))
                     except BaseException:
@@ -342,14 +326,13 @@ class LocalMergeQueue:
         await asyncio.to_thread(self.memory.update_rsi_run, entry.run_id, status="merging")
         self._emit_run_progress(entry, "merging", "merging", f"Integrating RSI #{entry.run_id} onto {self.target_branch}")
 
-        sha_proc = await asyncio.to_thread(_git_sync, self.repo_root, ["rev-parse", target_ref])
+        sha_proc = await asyncio.to_thread(run_git_sync, self.repo_root, ["rev-parse", target_ref])
         if sha_proc.returncode != 0 or not sha_proc.stdout.strip():
-            sha_proc = await asyncio.to_thread(_git_sync, self.repo_root, ["rev-parse", "HEAD"])
+            sha_proc = await asyncio.to_thread(run_git_sync, self.repo_root, ["rev-parse", "HEAD"])
         current_main_sha = (sha_proc.stdout or "").strip()
         if not self._batch_rollback_sha and current_main_sha:
             self._batch_rollback_sha = current_main_sha
 
-        # 1. Determine whether main advanced since this worktree branched.
         main_advanced = bool(current_main_sha and current_main_sha != entry.base_sha)
         if main_advanced:
             self._emit_run_progress(
@@ -359,7 +342,7 @@ class LocalMergeQueue:
                 f"Integrating latest {self.target_branch} into RSI #{entry.run_id}",
             )
             m_proc = await asyncio.to_thread(
-                _git_sync,
+                run_git_sync,
                 entry.wt_path,
                 [
                     "-c",
@@ -380,24 +363,24 @@ class LocalMergeQueue:
                     f"Resolving merge conflicts with {self.target_branch} for RSI #{entry.run_id}",
                 )
                 conf_proc = await asyncio.to_thread(
-                    _git_sync,
+                    run_git_sync,
                     entry.wt_path,
                     ["diff", "--name-only", "--diff-filter=U"],
                 )
                 conflicted = [ln.strip() for ln in (conf_proc.stdout or "").splitlines() if ln.strip()]
-                diff_proc = await asyncio.to_thread(_git_sync, entry.wt_path, ["diff"])
+                diff_proc = await asyncio.to_thread(run_git_sync, entry.wt_path, ["diff"])
                 conflict_prompt = (
                     "MERGE CONFLICT RESOLUTION REQUIRED INSIDE THIS WORKTREE.\n"
                     f"Latest `{self.target_branch}` ({current_main_sha[:10]}) advanced while this branch was building.\n"
                     f"Conflicted files: {', '.join(conflicted) or '(unknown)'}\n\n"
-                    f"Conflict diff:\n{sanitize_rsi_text(diff_proc.stdout or m_proc.stdout or m_proc.stderr, max_len=10000)}\n\n"
+                    f"Conflict diff:\n{sanitize_rsi_text(diff_proc.stdout or m_proc.stdout or m_proc.stderr, max_len=12000)}\n\n"
                     "Resolve every conflict marker cleanly while preserving BOTH the changes from main and this upgrade's fix. "
                     "Do NOT touch .git or .env/secrets."
                 )
                 repaired = await self._invoke_repair(entry, conflict_prompt)
                 still_marked = await asyncio.to_thread(_has_conflict_markers, entry.wt_path, conflicted)
                 if not repaired or still_marked:
-                    await asyncio.to_thread(_git_sync, entry.wt_path, ["merge", "--abort"])
+                    await asyncio.to_thread(run_git_sync, entry.wt_path, ["merge", "--abort"])
                     err_msg = f"Merge conflict with {self.target_branch} could not be resolved automatically ({', '.join(still_marked or conflicted)})."
                     await asyncio.to_thread(
                         self.memory.update_rsi_run,
@@ -407,9 +390,9 @@ class LocalMergeQueue:
                     )
                     return {"ok": False, "run_id": entry.run_id, "status": "ready_to_merge", "merged": False, "error": err_msg}
 
-                await asyncio.to_thread(_git_sync, entry.wt_path, ["add", "-A"])
+                await asyncio.to_thread(run_git_sync, entry.wt_path, ["add", "-A"])
                 c_proc = await asyncio.to_thread(
-                    _git_sync,
+                    run_git_sync,
                     entry.wt_path,
                     [
                         "-c",
@@ -422,12 +405,11 @@ class LocalMergeQueue:
                     ],
                 )
                 if c_proc.returncode != 0:
-                    await asyncio.to_thread(_git_sync, entry.wt_path, ["merge", "--abort"])
+                    await asyncio.to_thread(run_git_sync, entry.wt_path, ["merge", "--abort"])
                     err_msg = f"Failed committing conflict resolution: {sanitize_rsi_text(c_proc.stderr or c_proc.stdout, max_len=240)}"
                     await asyncio.to_thread(self.memory.update_rsi_run, entry.run_id, status="ready_to_merge", error=err_msg)
                     return {"ok": False, "run_id": entry.run_id, "status": "ready_to_merge", "merged": False, "error": err_msg}
 
-        # 2. Fast-path (<2s) when main did not advance, or targeted integration verification (~3-12s) when rebased.
         ver_dict_to_persist: dict[str, Any] | None = None
         diff_stat_to_persist: str | None = None
         if not main_advanced and self.merge_verify_mode == "targeted":
@@ -500,14 +482,14 @@ class LocalMergeQueue:
                     "MERGE QUEUE INTEGRATION VERIFICATION FAILED AFTER INTEGRATING LATEST MAIN.\n"
                     f"Summary: {report.summary}\n\n"
                     f"Failure details:\n{sanitize_rsi_text(report.failure_tail, max_len=10000)}\n\n"
-                    "Fix the integration issue inside this worktree without weakening guardrails or deleting tests."
+                    "Fix the integration issue inside this worktree without deleting existing tests."
                 )
                 if await self._invoke_repair(entry, repair_prompt):
-                    st_proc = await asyncio.to_thread(_git_sync, entry.wt_path, ["status", "--porcelain"])
+                    st_proc = await asyncio.to_thread(run_git_sync, entry.wt_path, ["status", "--porcelain"])
                     if st_proc.returncode == 0 and st_proc.stdout.strip():
-                        await asyncio.to_thread(_git_sync, entry.wt_path, ["add", "-A"])
+                        await asyncio.to_thread(run_git_sync, entry.wt_path, ["add", "-A"])
                         await asyncio.to_thread(
-                            _git_sync,
+                            run_git_sync,
                             entry.wt_path,
                             [
                                 "-c",
@@ -534,7 +516,6 @@ class LocalMergeQueue:
             ver_dict_to_persist = report.to_dict()
             diff_stat_to_persist = report.diff_stat
 
-        # 3. Mark ready_to_merge, record diff review, and merge locally onto target_branch with deferred restart!
         self._emit_run_progress(
             entry,
             "merging",
@@ -550,7 +531,6 @@ class LocalMergeQueue:
             error=None,
         )
         try:
-            await self.deployer.read_run_diff(entry.run_id, record_review=True, trigger_source="rsi")
             merge_res = await self.deployer.merge_and_activate(
                 entry.run_id,
                 defer_restart=True,
@@ -604,7 +584,6 @@ class LocalMergeQueue:
         if not self._pending_restart or not self._merged_in_batch:
             return False
         if not self._can_restart_now():
-            # Subscribe once to finish events so we trigger immediately when external runs finish (zero polling).
             if self.bus is not None and not self._unsub_deferred:
                 async def _recheck(_ev: Event) -> None:
                     await self.maybe_trigger_batched_restart()

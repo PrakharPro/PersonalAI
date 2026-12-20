@@ -337,8 +337,11 @@ async def test_avatar_ws_v2_sync_routing_isolation_and_client_events(tmp_path: P
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(overlay_ws.recv(), timeout=0.15)
 
-            # 5. state.auto_grounded.set -> sync + set_inner_state with grounded tone
-            state.set_auto_grounded(True, reason="distress", ttl_s=1800.0)
+            # 5. v5: state.set_auto_grounded is a no-op; explicit snark_lock + state.auto_grounded.set
+            # broadcasts sync + set_inner_state with grounded tone
+            assert state.set_auto_grounded(True, reason="distress", ttl_s=1800.0) is False
+            state.set_snark_lock(True, reason="user_grounded")
+            await bus.publish(Event(topic="state.auto_grounded.set", payload={"active": True}))
             ov_ag = [json.loads(await asyncio.wait_for(overlay_ws.recv(), timeout=2.0)) for _ in range(2)]
             ch_ag = [json.loads(await asyncio.wait_for(chat_ws.recv(), timeout=2.0)) for _ in range(2)]
             assert {m["type"] for m in ov_ag} == {"sync", "set_inner_state"}
@@ -355,7 +358,6 @@ async def test_avatar_ws_v2_sync_routing_isolation_and_client_events(tmp_path: P
             assert ch_sv["type"] == "set_inner_state"
 
             # 7. Client -> Server: avatar_patted & avatar_spatial_event
-            warmth_before = state.state_vector.warmth
             await overlay_ws.send(encode_message(msg_avatar_patted(pat_count=2, duration_s=1.1)))
             await overlay_ws.send(
                 encode_message(msg_avatar_spatial_event(event="perched", x=500, y=90, edge="top"))
@@ -363,13 +365,15 @@ async def test_avatar_ws_v2_sync_routing_isolation_and_client_events(tmp_path: P
             await asyncio.sleep(0.05)
             await bus.drain()
 
-            assert state.state_vector.warmth > warmth_before
+            assert state.state_vector.last_event_topic == "avatar.patted"
             assert len(patted_events) == 1
             assert patted_events[0].payload == {"pat_count": 2, "duration_s": 1.1}
             assert len(spatial_events) == 1
             assert spatial_events[0].payload == {"event": "perched", "x": 500, "y": 90, "edge": "top"}
 
-            # pat also emitted set_inner_state
+            # Affect update + state.vector.updated broadcasts set_inner_state
+            state.affect_engine.n[0] = min(1.0, state.affect_engine.n[0] + 0.15)
+            await bus.publish(Event(topic="state.vector.updated", payload={}))
             ov_pat_sv = json.loads(await asyncio.wait_for(overlay_ws.recv(), timeout=2.0))
             assert ov_pat_sv["type"] == "set_inner_state"
     finally:
@@ -507,7 +511,7 @@ async def test_avatar_ws_somatic_vagal_kinematics_affect_summary_and_recoil_rout
             assert 3400 <= sv_derived["breath_period_ms"] <= 5600
             assert 3500 <= sv_derived["blink_interval_ms"] <= 9000
             assert "Valence:" in sv_derived["affect_summary"]
-            assert "Relational Security: 77%" in sv_derived["affect_summary"]
+            assert "Rapport: 77%" in sv_derived["affect_summary"]
             assert "recoil_seq" not in sv_derived
 
             # Emit state.vector.updated carrying transient recoil_seq + recoil_kind

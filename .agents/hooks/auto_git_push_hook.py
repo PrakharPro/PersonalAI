@@ -97,11 +97,16 @@ def _inspect_repo(cwd: Path) -> dict[str, Any] | None:
                 ahead_count = 0
 
     root_norm = root_str.replace("\\", "/").lower()
-    is_rsi_worktree = ".rsi_worktrees" in root_norm or branch.startswith("rsi/")
+    is_isolated_worktree = (
+        ".rsi_worktrees" in root_norm
+        or "project_worktrees" in root_norm
+        or branch.startswith("rsi/")
+        or branch.startswith("kiri/")
+    )
     return {
         "root": root_str,
         "branch": branch,
-        "is_rsi_worktree": is_rsi_worktree,
+        "is_rsi_worktree": is_isolated_worktree,
         "head": head,
         "tracked_dirty": tracked_dirty,
         "untracked_code": untracked_code,

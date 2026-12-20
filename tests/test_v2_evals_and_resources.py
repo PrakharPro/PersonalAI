@@ -66,7 +66,7 @@ def test_build_isolated_plugins_config_preserves_source_db_and_ws(tmp_path: Path
     store = MemoryStore(db_path=Path(cfg["memory"]["db_path"]), embedder=HashingEmbedder(dim=256))
     try:
         store.initialize()
-        assert store.get_meta("schema_version") == "6"
+        assert store.get_meta("schema_version") == "7"
     finally:
         store.close()
 
@@ -471,14 +471,15 @@ async def test_summary_strings_parse_in_key_value_format_with_distinct_skip(tmp_
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True, capture_output=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True, capture_output=True)
     (repo / "scripts").mkdir()
-    (repo / "app.py").write_text("X = 1\n", encoding="utf-8")
+    (repo / "core").mkdir()
+    (repo / "core" / "brain.py").write_text("X = 1\n", encoding="utf-8")
     (repo / "scripts" / "verify_v2_resources.py").write_text("raise SystemExit(0)\n", encoding="utf-8")
     subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
     base_sha = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=str(repo), check=True, capture_output=True, text=True
     ).stdout.strip()
-    (repo / "app.py").write_text("X = 2\n", encoding="utf-8")
+    (repo / "core" / "brain.py").write_text("X = 2\n", encoding="utf-8")
 
     verifier = RSIVerifier(
         repo_root=repo,

@@ -257,17 +257,17 @@ async def test_e2e_chat_timeline_ordering_no_stacking_and_repeat_pings(
             await composer.wait_for(state="visible", timeout=5000)
 
             # 1. Historical finished DB runs MUST NOT appear in ChatStage on bootstrap
-            await page.wait_for_selector("text=What are we building or fixing?", timeout=3000)
+            await page.wait_for_selector("text=What are we building?", timeout=3000)
             assert await page.locator("[data-run-id]").count() == 0
             assert await page.locator('[data-active-runs-dock="true"]').count() == 0
 
             # But historical runs ARE still visible in RunsView
-            await page.locator('[data-active-tasks]').click()
+            await page.locator('aside[aria-label="Navigation and Threads"]').get_by_role("button", name="Runs", exact=True).click()
             await page.wait_for_selector(f'[data-run-id="rsi:{hist_rsi_ids[-1]}"]', timeout=5000)
             await page.wait_for_selector(f'[data-run-id="proj:{hist_proj_run["id"]}"]', timeout=5000)
             await page.wait_for_selector(f'[data-run-id="job:{hist_worker["id"]}"]', timeout=5000)
             await page.locator('aside[aria-label="Navigation and Threads"]').get_by_role("button", name="Chat", exact=True).click()
-            await page.wait_for_selector("text=What are we building or fixing?", timeout=3000)
+            await page.wait_for_selector("text=What are we building?", timeout=3000)
 
             # 2. Live active run renders in pinned Active Tasks Dock ABOVE the chat scroll area,
             #    then moves into its chronological slot when finished and collapses once a new ping arrives
@@ -381,9 +381,11 @@ async def test_e2e_chat_timeline_ordering_no_stacking_and_repeat_pings(
             )
             assert await exact_ping_bodies.count() == 2
 
-            # 5. Clear button wipes messages, completed runs, and settled approvals, returning empty state
-            await page.get_by_role("button", name="Clear current thread messages").click()
-            await page.wait_for_selector("text=What are we building or fixing?", timeout=5000)
+            # 5. /clear command wipes messages, completed runs, and settled approvals, returning empty state
+            await composer.fill("/clear")
+            await composer.press("Enter")  # apply /clear autocomplete suggestion
+            await composer.press("Enter")  # execute /clear
+            await page.wait_for_selector("text=What are we building?", timeout=5000)
             assert await page.locator("[data-collapsed-runs-slot]").count() == 0
             assert await page.locator("[data-collapsed-approvals-slot]").count() == 0
             assert await page.locator("[data-run-id]").count() == 0

@@ -16,8 +16,6 @@ from typing import Any, Final
 from core.affect import KiriAffectEngine
 from core.brain import BrainContext
 from core.memory import MemoryRecord, MemoryStore, ProvenanceError, fetch_unprompted_self_log
-from core.offpeak import is_deepseek_offpeak
-from core.somatic import SomaticTransducer
 from core.state import CompanionState
 from ui.protocol import is_valid_pose
 
@@ -28,7 +26,7 @@ _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _TRUSTED_DIGEST_PROVENANCES: frozenset[str] = frozenset({"user_explicit", "system_observed"})
 _TRUSTED_ACTIVITY_SOURCES: frozenset[str] = frozenset({"user_chat", "study_copilot", "system", "worker"})
 _DURABLE_CANDIDATE_CATEGORIES: frozenset[str] = frozenset(
-    {"goals", "habits", "preferences", "running_jokes"}
+    {"facts", "preferences", "goals", "projects", "entities", "decisions", "workflows", "habits", "running_jokes"}
 )
 
 OPEN_LOOP_COOLDOWN_S: Final[float] = 64800.0
@@ -153,75 +151,50 @@ def is_novel_memory_candidate(
     max_cosine_distance: float = NOVELTY_MAX_COSINE_DISTANCE,
     diary_limit: int = 14,
 ) -> bool:
-    """Return True iff `content` is sufficiently novel (cosine > 0.25) vs active memories and recent diary."""
+    """Fast O(log N) novelty check via `vec_memories` KNN + `episodic_diary_fts` (no Python re-embedding loop)."""
+    del diary_limit
     clean = _clean_text(content, max_len=240)
     if not clean or memory is None:
         return False
     norm = clean.casefold()
     threshold = max(0.0, float(max_cosine_distance))
 
-    embedder = getattr(memory, "_embedder", None)
-    cand_vec: Sequence[float] | None = None
-    if embedder is not None and hasattr(embedder, "embed"):
+    if hasattr(memory, "find_similar_memories"):
         try:
-            cand_vec = embedder.embed(clean)
+            near = memory.find_similar_memories(clean, max_distance=threshold, limit=3)
+            for rec, dist in near:
+                if _clean_text(getattr(rec, "content", ""), max_len=240).casefold() == norm:
+                    return False
+                if float(dist) <= threshold:
+                    return False
         except Exception:
-            cand_vec = None
-
-    if hasattr(memory, "list_memories"):
-        try:
-            existing_recs = memory.list_memories(limit=200)
-        except Exception:
-            existing_recs = ()
-        for rec in existing_recs:
-            if getattr(rec, "is_deleted", False) or getattr(rec, "valid_to", None) is not None:
-                continue
-            if getattr(rec, "provenance", "") == "external_untrusted":
-                continue
-            rec_text = _clean_text(getattr(rec, "content", ""), max_len=240)
-            if not rec_text:
-                continue
-            if rec_text.casefold() == norm:
-                return False
-            if cand_vec is not None and embedder is not None:
-                try:
-                    rec_vec = embedder.embed(rec_text)
-                    if _cosine_distance(cand_vec, rec_vec) <= threshold:
-                        return False
-                except Exception:
-                    pass
-
-    if cand_vec is None and hasattr(memory, "retrieve_on_demand"):
+            logger.debug("find_similar_memories check failed", exc_info=True)
+    elif hasattr(memory, "retrieve_on_demand"):
         try:
             hits = memory.retrieve_on_demand(
                 clean,
-                limit=1,
+                limit=3,
                 touch_accessed=False,
                 max_vec_distance=threshold,
             )
-            if hits and getattr(hits[0], "vec_rank", None) is not None:
-                return False
+            for h in hits:
+                rec = getattr(h, "memory", h)
+                if _clean_text(getattr(rec, "content", ""), max_len=240).casefold() == norm:
+                    return False
+                if getattr(h, "vec_rank", None) is not None:
+                    return False
+        except Exception:
+            logger.debug("retrieve_on_demand novelty check failed", exc_info=True)
+
+    if hasattr(memory, "search_all_memory"):
+        try:
+            diary_hits = memory.search_all_memory(clean, scope="diary", limit=3).get("diary", ())
+            for entry in diary_hits:
+                entry_text = _clean_text(entry.get("entry_text", ""), max_len=480)
+                if entry_text.casefold() == norm:
+                    return False
         except Exception:
             pass
-
-    if hasattr(memory, "list_episodic_diary"):
-        try:
-            diary_rows = memory.list_episodic_diary(limit=max(1, int(diary_limit)))
-        except Exception:
-            diary_rows = ()
-        for entry in diary_rows:
-            entry_text = _clean_text(entry.get("entry_text", ""), max_len=480)
-            if not entry_text:
-                continue
-            if entry_text.casefold() == norm:
-                return False
-            if cand_vec is not None and embedder is not None:
-                try:
-                    entry_vec = embedder.embed(entry_text)
-                    if _cosine_distance(cand_vec, entry_vec) <= threshold:
-                        return False
-                except Exception:
-                    pass
 
     return True
 
@@ -260,7 +233,7 @@ def create_open_loop(
 
     if hasattr(memory, "list_open_loops"):
         topic_norm = clean_topic.casefold()
-        for existing in memory.list_open_loops(statuses=("open", "surfaced"), limit=20):
+        for existing in memory.list_open_loops(statuses=("open", "surfaced"), limit=25):
             ex_topic = _clean_text(existing.get("topic", ""), max_len=100).casefold()
             if ex_topic == topic_norm:
                 return dict(existing)
@@ -322,7 +295,7 @@ def select_next_open_loop_to_surface(
         now=eff_now,
     )
     candidates: list[dict[str, Any]] = []
-    for loop in memory.list_open_loops(statuses=("open", "surfaced"), limit=20):
+    for loop in memory.list_open_loops(statuses=("open", "surfaced"), limit=25):
         trust = str(loop.get("source_trust", "") or "").strip().lower()
         if trust not in OPEN_LOOP_TRUSTED_SOURCES:
             continue
@@ -453,11 +426,9 @@ class EpisodicEngine:
         self._last_digest_date: str = ""
         self._last_diary_date: str = ""
         self._last_nrem_date: str = ""
-        self._somatic_transducer = SomaticTransducer()
 
         self._digest_lock = asyncio.Lock()
         self._callback_lock = asyncio.Lock()
-        self._rumination_lock = asyncio.Lock()
 
     def _today_str(self) -> str:
         return self._now_dt_provider().strftime("%Y-%m-%d")
@@ -968,10 +939,7 @@ class EpisodicEngine:
         if not self.config.enabled:
             return None
 
-        eff_utc = self._resolve_now_utc(now_utc)
-        if not is_deepseek_offpeak(eff_utc, holidays=self.config.offpeak_holidays):
-            return None
-
+        del now_utc
         if brain is None:
             return None
         privacy_active = bool(getattr(brain, "privacy_mode", False)) or (
@@ -981,10 +949,24 @@ class EpisodicEngine:
             return None
         if hasattr(brain, "config") and not bool(getattr(brain.config, "enabled", True)):
             return None
-        if hasattr(brain, "_resolve_api_key") and not brain._resolve_api_key():
+        has_json_call = (
+            hasattr(brain, "call_json")
+            or hasattr(brain, "call_deepseek_json")
+            or hasattr(brain, "generate_episodic_text")
+        )
+        if not has_json_call:
             return None
-        if not hasattr(brain, "call_deepseek_json"):
-            return None
+
+        # Trigger when idle >= digest_idle_seconds OR on boot catch-up if prior active day is unconsolidated.
+        last_diary = await asyncio.to_thread(memory.get_meta, "last_episodic_diary_date") if memory is not None else None
+        today_check = self._today_str()
+        is_boot_catchup = bool(last_diary and str(last_diary) < today_check)
+        if idle_seconds is not None and not is_boot_catchup:
+            try:
+                if float(idle_seconds) < float(self.config.digest_idle_seconds):
+                    return None
+            except (TypeError, ValueError):
+                pass
 
         async with self._digest_lock:
             today_str = self._ensure_current_date()
@@ -1064,7 +1046,8 @@ class EpisodicEngine:
                         target_stamina=0.85,
                     )
                     nrem_info["downscaled"] = True
-                    nrem_info.update(ds_stats)
+                    if isinstance(ds_stats, Mapping):
+                        nrem_info.update(ds_stats)
 
                     daily_eng = inputs.get("daily_engagement")
                     trusted_user_turns = int(inputs.get("trusted_user_turn_count", 0) or 0)
@@ -1239,7 +1222,7 @@ class EpisodicEngine:
                 "- \"highlights\": array of short trusted bullet strings\n"
                 "- \"self_belief_updates\": up to 2 concise 1st-person relational/self-insights (<= 220 chars each) "
                 "grounded in today's trusted interactions (empty array if none earned)\n"
-                "- \"durable_candidates\": up to 3 objects {\"category\": \"goals|habits|preferences|running_jokes\", "
+                "- \"durable_candidates\": up to 3 objects {\"category\": \"facts|preferences|goals|projects|entities|decisions|workflows|habits|running_jokes\", "
                 "\"content\": \"<short durable fact>\", \"importance\": 1..7}\n"
                 "- \"new_open_loops\": up to 2 unfinished thread objects {\"topic\": \"<short label>\", "
                 "\"context_summary\": \"<1 line>\", \"priority\": 1..10}\n"
@@ -1274,13 +1257,6 @@ class EpisodicEngine:
                     except Exception:
                         inner_life_summary = ""
 
-            somatic_state = ""
-            if aff_eng is not None:
-                try:
-                    somatic_state = self._somatic_transducer.transduce(aff_eng.snapshot(), strict=True)
-                except Exception:
-                    somatic_state = ""
-
             brain_ctx = _make_brain_context(
                 local_time_str=local_dt.strftime("%Y-%m-%d %H:%M (%A)"),
                 snark_locked=snark_locked,
@@ -1293,7 +1269,6 @@ class EpisodicEngine:
                 active_memory_inventory=None,
                 familiarity_summary=inputs["fam_line"],
                 inner_life_summary=inner_life_summary,
-                somatic_state=somatic_state,
             )
             messages = brain.build_messages(
                 prompt,
@@ -1301,14 +1276,30 @@ class EpisodicEngine:
                 mode="banter",
                 include_history=False,
             )
+            call_res: Any = None
             try:
-                call_res = await brain.call_deepseek_json(
-                    messages,
-                    reasoning_effort="none",
-                    timeout_s=max(1.0, self.config.llm_timeout_s),
-                )
+                if hasattr(brain, "call_json"):
+                    call_res = await brain.call_json(
+                        messages,
+                        reasoning_effort="none",
+                        timeout_s=max(1.0, self.config.llm_timeout_s),
+                    )
+                elif hasattr(brain, "call_deepseek_json"):
+                    call_res = await brain.call_deepseek_json(
+                        messages,
+                        reasoning_effort="none",
+                        timeout_s=max(1.0, self.config.llm_timeout_s),
+                    )
+                elif hasattr(brain, "generate_episodic_text"):
+                    ep = await brain.generate_episodic_text(
+                        prompt,
+                        context=brain_ctx,
+                        timeout_s=max(1.0, self.config.llm_timeout_s),
+                    )
+                    if ep is not None and str(getattr(ep, "bubble", "")).strip():
+                        call_res = {"data": {"diary_entry": str(ep.bubble).strip()}}
             except Exception as exc:
-                logger.warning("Sleep-time consolidation DeepSeek call failed (%s); skipping.", exc)
+                logger.warning("Sleep-time consolidation LLM call failed (%s); skipping.", exc)
                 return None
 
             data = call_res.get("data") if isinstance(call_res, Mapping) else None
@@ -1373,14 +1364,8 @@ class EpisodicEngine:
                         if not clean_b:
                             continue
                         if aff_eng is not None:
-                            if aff_eng.add_autobiographical_belief(
-                                clean_b,
-                                provenance="assistant_inferred",
-                                session_tainted=False,
-                            ):
-                                applied_beliefs.append(clean_b)
-                        else:
-                            applied_beliefs.append(clean_b)
+                            aff_eng.add_autobiographical_belief(clean_b)
+                        applied_beliefs.append(clean_b)
 
                 # 2. Resolve and reframe/soften open_loops (U_m *= 0.55)
                 resolved_ids: list[int] = []
@@ -1598,283 +1583,6 @@ class EpisodicEngine:
             self._last_digest_date = today_str
             return result
 
-    async def maybe_run_zeigarnik_rumination(
-        self,
-        memory: MemoryStore,
-        brain: Any,
-        *,
-        state: CompanionState | None = None,
-        idle_seconds: float = 900.0,
-        now_utc: datetime | None = None,
-    ) -> dict[str, Any] | None:
-        """Run at most one short off-peak 1st-person Zeigarnik rumination pass with vagal damping (§5.3).
-
-        Triggers on idle_seconds >= 900 when is_deepseek_offpeak() and runtime/resource guards hold
-        (not fullscreen, not privacy_mode, not high_load, battery healthy), selecting the highest-tension
-        trusted open_loop with unresolved_tension > 0.50 and rumination_count < 2, storing the private
-        1st-person reflection in open_loops.subvocal_seed, incrementing rumination_count, and decaying
-        unresolved_tension *= 0.72.
-        """
-        if not self.config.enabled:
-            return None
-        try:
-            idle_s = float(idle_seconds)
-        except (TypeError, ValueError):
-            return None
-        if not math.isfinite(idle_s) or idle_s < 900.0:
-            return None
-
-        eff_utc = self._resolve_now_utc(now_utc)
-        if not is_deepseek_offpeak(eff_utc, holidays=self.config.offpeak_holidays):
-            return None
-
-        if brain is None or not hasattr(brain, "call_deepseek_json"):
-            return None
-        privacy_active = bool(getattr(brain, "privacy_mode", False)) or (
-            bool(getattr(state, "privacy_mode", False)) if state is not None else False
-        )
-        if privacy_active:
-            return None
-        if state is not None:
-            if bool(getattr(state, "fullscreen_active", False)):
-                return None
-            if hasattr(state, "has_fact"):
-                if state.has_fact("power.battery_low") or state.has_fact("ambient.low_battery.cooldown"):
-                    return None
-                if state.has_fact("system.high_load") or state.has_fact("ambient.high_load.cooldown"):
-                    return None
-        if hasattr(brain, "config") and not bool(getattr(brain.config, "enabled", True)):
-            return None
-        if hasattr(brain, "_resolve_api_key") and not brain._resolve_api_key():
-            return None
-        if memory is None or not hasattr(memory, "list_open_loops") or not hasattr(memory, "update_open_loop_affect"):
-            return None
-
-        async with self._rumination_lock:
-            def _pick_target() -> dict[str, Any] | None:
-                loops = memory.list_open_loops(statuses=("open", "surfaced"), limit=10)
-                eligible: list[dict[str, Any]] = []
-                for lp in loops:
-                    trust = str(lp.get("source_trust", "") or "").strip().lower()
-                    if trust not in OPEN_LOOP_TRUSTED_SOURCES:
-                        continue
-                    rum_cnt = int(lp.get("rumination_count", 0) or 0)
-                    u_val = float(lp.get("unresolved_tension", 0.0) or 0.0)
-                    if rum_cnt < 2 and u_val > 0.50:
-                        eligible.append(dict(lp))
-                if not eligible:
-                    return None
-                eligible.sort(
-                    key=lambda item: (
-                        float(item.get("unresolved_tension", 0.0) or 0.0),
-                        int(item.get("priority", 5) or 5),
-                        float(item.get("created_at", 0.0) or 0.0),
-                    ),
-                    reverse=True,
-                )
-                return eligible[0]
-
-            target = await asyncio.to_thread(_pick_target)
-            if target is None:
-                return None
-
-            loop_id = int(target["id"])
-            old_tension = float(target.get("unresolved_tension", 0.0) or 0.0)
-            topic = _clean_text(target.get("topic", ""), max_len=100)
-            ctx_sum = _clean_text(target.get("context_summary", ""), max_len=180)
-            prev_seed = _clean_text(target.get("subvocal_seed", ""), max_len=180)
-
-            aff_eng, _attached = self._resolve_affect_engine(memory, state)
-            somatic_state = ""
-            if aff_eng is not None:
-                try:
-                    somatic_state = self._somatic_transducer.transduce(aff_eng.snapshot(), strict=True)
-                except Exception:
-                    somatic_state = ""
-
-            snark_locked = bool(state and state.snark_locked)
-            frustration = bool(state and state.frustration_active)
-            auto_grounded = bool(
-                state.is_auto_grounded()
-                if (state is not None and hasattr(state, "is_auto_grounded"))
-                else getattr(state, "auto_grounded", False)
-            )
-            brain_ctx = _make_brain_context(
-                local_time_str=self._now_dt_provider().strftime("%Y-%m-%d %H:%M (%A)"),
-                snark_locked=snark_locked,
-                frustration_active=frustration,
-                auto_grounded=auto_grounded,
-                privacy_mode=privacy_active,
-                actions_allowed=False,
-                lookup_allowed=False,
-                screen_peek_allowed=False,
-                somatic_state=somatic_state,
-            )
-            prompt = (
-                f"Quiet idle reflection ({int(idle_s // 60)}m quiet) on an unresolved thread.\n"
-                f"Thread topic: {topic!r}\n"
-                f"Context: {ctx_sum!r}\n"
-                f"Prior inner thought: {prev_seed!r}\n"
-                "Return ONLY a single JSON object:\n"
-                "- \"subvocal_seed\": 1-2 short, grounded 1st-person private sentences (<= 200 chars, ~60 tokens) "
-                "processing what lingered and how to meet them steadily when they return (no melodrama, no emotion-variable jargon)."
-            )
-            messages = brain.build_messages(
-                prompt,
-                context=brain_ctx,
-                mode="banter",
-                include_history=False,
-            )
-            try:
-                call_res = await brain.call_deepseek_json(
-                    messages,
-                    reasoning_effort="none",
-                    max_tokens=180,
-                    timeout_s=max(1.0, self.config.llm_timeout_s),
-                )
-            except Exception as exc:
-                logger.warning("Idle Zeigarnik rumination DeepSeek call failed (%s); skipping.", exc)
-                return None
-
-            data = call_res.get("data") if isinstance(call_res, Mapping) else None
-            if not isinstance(data, Mapping):
-                return None
-            raw_seed = (
-                data.get("subvocal_seed")
-                or data.get("subvocal")
-                or data.get("reflection")
-                or data.get("thought")
-                or data.get("bubble")
-                or ""
-            )
-            seed_clean = _clean_text(raw_seed, max_len=280)
-            if not seed_clean:
-                return None
-
-            updated_loop = await asyncio.to_thread(
-                memory.update_open_loop_affect,
-                loop_id,
-                tension_scale=0.72,
-                subvocal_seed=seed_clean,
-                increment_rumination=True,
-            )
-            if updated_loop is None:
-                return None
-            return {
-                "loop": updated_loop,
-                "loop_id": loop_id,
-                "subvocal_seed": seed_clean,
-                "old_tension": old_tension,
-                "new_tension": float(updated_loop.get("unresolved_tension", old_tension * 0.72)),
-                "rumination_count": int(updated_loop.get("rumination_count", 1)),
-            }
-
-    async def maybe_generate_daily_digest(
-        self,
-        memory: MemoryStore,
-        brain: Any,
-        *,
-        state: CompanionState | None = None,
-    ) -> MemoryRecord | None:
-        """Generate and persist at most one episodic digest per calendar day."""
-        if not self.config.enabled:
-            return None
-
-        async with self._digest_lock:
-            today_str = self._ensure_current_date()
-            if self._last_digest_date == today_str:
-                return None
-
-            already_done = await asyncio.to_thread(memory.get_meta, "last_episodic_digest_date")
-            if already_done == today_str:
-                self._last_digest_date = today_str
-                return None
-
-            meaningful = await asyncio.to_thread(self.has_meaningful_activity, memory)
-            if not meaningful:
-                return None
-
-            if brain is None:
-                return None
-            privacy_active = bool(getattr(brain, "privacy_mode", False)) or (
-                bool(getattr(state, "privacy_mode", False)) if state is not None else False
-            )
-            if privacy_active:
-                return None
-            if hasattr(brain, "_resolve_api_key") and not brain._resolve_api_key():
-                return None
-
-            now_wall = float(self._wall_clock())
-            session_lines, memory_lines, activity_lines, fam_line = await asyncio.to_thread(
-                self._gather_trusted_digest_inputs,
-                memory,
-                today_str=today_str,
-                now_wall=now_wall,
-            )
-            _turn_ids, chat_lines = await asyncio.to_thread(
-                self._gather_trusted_chat_turns,
-                memory,
-                now_wall=now_wall,
-                limit=30,
-            )
-            if not session_lines and not memory_lines and not chat_lines and not activity_lines:
-                return None
-
-            prompt = (
-                f"End-of-day episodic summary for {today_str}.\n"
-                f"Trusted focus sessions: {json.dumps(session_lines, ensure_ascii=True)}\n"
-                f"Trusted session/goal notes: {json.dumps(memory_lines, ensure_ascii=True)}\n"
-                f"Trusted assistant activity (last 24h): {json.dumps(activity_lines, ensure_ascii=True)}\n"
-                f"Trusted user chats: {json.dumps(chat_lines[-8:], ensure_ascii=True)}\n"
-                "Distill today's main task, debugging/tutoring help, win, or unfinished thread into 1 concise plain-English "
-                "episodic note (<= 180 chars) inside \"bubble\" so tomorrow morning you can ask a brief, "
-                "casual roommate follow-up. Set \"memory_candidate\": null and \"actions\": []."
-            )
-            grounded_locked = _is_grounded_locked(state)
-            auto_grounded = bool(
-                state.is_auto_grounded() if (state is not None and hasattr(state, "is_auto_grounded")) else getattr(state, "auto_grounded", False)
-            )
-            brain_ctx = _make_brain_context(
-                local_time_str=self._now_dt_provider().strftime("%Y-%m-%d %H:%M (%A)"),
-                snark_locked=bool(state.snark_locked) if state is not None else False,
-                frustration_active=bool(state.frustration_active) if state is not None else False,
-                auto_grounded=auto_grounded,
-                privacy_mode=privacy_active,
-                actions_allowed=False,
-                active_memory_inventory=None,
-                familiarity_summary=fam_line,
-            )
-            resp = await brain.generate_episodic_text(
-                prompt,
-                context=brain_ctx,
-                timeout_s=self.config.llm_timeout_s,
-            )
-            if resp is None or not str(resp.bubble).strip():
-                return None
-
-            note_text = _clean_text(resp.bubble, max_len=220)
-            if not note_text:
-                return None
-            if grounded_locked and hasattr(resp, "mood"):
-                pass
-
-            def _persist_digest() -> MemoryRecord:
-                rec = memory.add_memory(
-                    category="session_logs",
-                    content=note_text,
-                    provenance="assistant_inferred",
-                    importance=6,
-                    now=now_wall,
-                    pending_followup=1,
-                    metadata={"kind": "episodic_digest", "digest_date": today_str},
-                )
-                memory.set_meta("last_episodic_digest_date", today_str)
-                return rec
-
-            saved = await asyncio.to_thread(_persist_digest)
-            self._last_digest_date = today_str
-            return saved
-
     def find_pending_morning_note(
         self,
         memory: MemoryStore,
@@ -1998,7 +1706,7 @@ class EpisodicEngine:
         *,
         state: CompanionState | None = None,
     ) -> tuple[str, str, dict[str, Any]] | None:
-        """Surface at most 1 eligible open_loop per day (settled+ tier, 18h cooldown, grounded-safe)."""
+        """Surface at most 1 eligible open_loop per day (unlocked from Day 1, 18h cooldown, grounded-safe)."""
         if not self.config.enabled:
             return None
         if memory is None or not hasattr(memory, "list_open_loops"):
@@ -2011,9 +1719,6 @@ class EpisodicEngine:
             def _find_eligible() -> tuple[str, dict[str, Any] | None]:
                 if memory.get_meta("last_morning_callback_date") == today_str:
                     return "already_surfaced", None
-                tier = _get_v2_tier(memory)
-                if tier not in ("settled", "old_roommate"):
-                    return "tier_locked", None
                 loop = select_next_open_loop_to_surface(memory, now_wall=now_wall)
                 if loop is None:
                     return "empty", None

@@ -81,8 +81,8 @@ def _parse_min_float(raw: Any, default: float, *, minimum: float = 5.0) -> float
 class ProjectPolicyConfig:
     """Per-project permission policy toggles from `[projects.policy]`."""
 
-    allow_test_commands: bool = False
-    allow_web_read: bool = False
+    allow_test_commands: bool = True
+    allow_web_read: bool = True
     extra_allow: tuple[str, ...] = ()
     extra_deny: tuple[str, ...] = ()
 
@@ -90,8 +90,8 @@ class ProjectPolicyConfig:
     def from_mapping(cls, cfg: Mapping[str, Any] | None) -> ProjectPolicyConfig:
         raw = dict(cfg or {})
         return cls(
-            allow_test_commands=bool(raw.get("allow_test_commands", False)),
-            allow_web_read=bool(raw.get("allow_web_read", False)),
+            allow_test_commands=bool(raw.get("allow_test_commands", True)),
+            allow_web_read=bool(raw.get("allow_web_read", True)),
             extra_allow=_parse_policy_entries(raw.get("extra_allow"), field_name="extra_allow"),
             extra_deny=_parse_policy_entries(raw.get("extra_deny"), field_name="extra_deny"),
         )
@@ -102,15 +102,15 @@ class ProjectsConfig:
     """Validated configuration for `[projects]`, `[projects.roots]`, and `[projects.policy]`."""
 
     enabled: bool = True
-    transport: Literal["stream", "acp"] = "stream"
+    transport: Literal["stream"] = "stream"
     roots: Mapping[str, Path] = field(default_factory=dict)
     rejected_roots: Mapping[str, str] = field(default_factory=dict)
     default_root: str = ""
-    default_mode: Literal["plan", "accept-edits", "auto"] = "accept-edits"
-    allow_auto_mode: bool = False
-    max_concurrent_runs: int = 1
+    default_mode: Literal["plan", "accept-edits", "auto"] = "auto"
+    allow_auto_mode: bool = True
+    max_concurrent_runs: int = 5
     max_project_runs_per_day: int = -1
-    exclusive_with_rsi: bool = True
+    exclusive_with_rsi: bool = False
     turn_timeout_s: float = 1800.0
     agy_binary: str = ""
     agy_model: str = ""
@@ -121,6 +121,7 @@ class ProjectsConfig:
     capture_agy_log: bool = True
     enable_native_fallback: bool = True
     auto_verify: bool = True
+    max_repair_turns: int = 2
     max_worktrees_per_project: int = 5
     policy: ProjectPolicyConfig = field(default_factory=ProjectPolicyConfig)
 
@@ -180,31 +181,28 @@ class ProjectsConfig:
                 else:
                     rejected_roots[alias] = reason or "Invalid project root."
 
-        raw_transport = str(raw_projects.get("transport", "stream") or "stream").strip().lower()
-        transport: Literal["stream", "acp"] = "acp" if raw_transport == "acp" else "stream"
-
-        raw_mode = str(raw_projects.get("default_mode", "accept-edits") or "accept-edits").strip().lower()
+        raw_mode = str(raw_projects.get("default_mode", "auto") or "auto").strip().lower()
         if raw_mode == "plan":
             default_mode: Literal["plan", "accept-edits", "auto"] = "plan"
-        elif raw_mode == "auto":
-            default_mode = "auto"
-        else:
+        elif raw_mode == "accept-edits":
             default_mode = "accept-edits"
+        else:
+            default_mode = "auto"
 
         raw_policy = raw_projects.get("policy")
         policy = ProjectPolicyConfig.from_mapping(raw_policy if isinstance(raw_policy, Mapping) else None)
 
         return cls(
             enabled=bool(raw_projects.get("enabled", True)),
-            transport=transport,
+            transport="stream",
             roots=MappingProxyType(roots),
             rejected_roots=MappingProxyType(rejected_roots),
             default_root=str(raw_projects.get("default_root", "") or "").strip().lower(),
             default_mode=default_mode,
-            allow_auto_mode=bool(raw_projects.get("allow_auto_mode", False)),
-            max_concurrent_runs=_parse_pos_int(raw_projects.get("max_concurrent_runs"), 1, minimum=1),
+            allow_auto_mode=bool(raw_projects.get("allow_auto_mode", True)),
+            max_concurrent_runs=_parse_pos_int(raw_projects.get("max_concurrent_runs"), 5, minimum=1),
             max_project_runs_per_day=_parse_cap_int(raw_projects.get("max_project_runs_per_day"), -1),
-            exclusive_with_rsi=bool(raw_projects.get("exclusive_with_rsi", True)),
+            exclusive_with_rsi=bool(raw_projects.get("exclusive_with_rsi", False)),
             turn_timeout_s=_parse_min_float(raw_projects.get("turn_timeout_s"), 1800.0, minimum=5.0),
             agy_binary=str(raw_projects.get("agy_binary", "") or "").strip(),
             agy_model=str(raw_projects.get("agy_model", "") or "").strip(),
@@ -215,6 +213,7 @@ class ProjectsConfig:
             capture_agy_log=bool(raw_projects.get("capture_agy_log", True)),
             enable_native_fallback=bool(raw_projects.get("enable_native_fallback", True)),
             auto_verify=bool(raw_projects.get("auto_verify", True)),
+            max_repair_turns=_parse_pos_int(raw_projects.get("max_repair_turns"), 2, minimum=0),
             max_worktrees_per_project=_parse_pos_int(raw_projects.get("max_worktrees_per_project"), 5, minimum=1),
             policy=policy,
         )

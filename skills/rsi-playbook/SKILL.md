@@ -1,80 +1,70 @@
 ---
 name: RSI Self-Improvement Playbook
-description: Mandatory pre-flight guide before calling rsi_start_upgrade or rsi_start_campaign — Minimal Root-of-Trust, parallel worktrees, two-stage verification, LocalMergeQueue, and autonomous backlog
-triggers: [rsi, self-improvement, upgrade yourself, rsi_start_upgrade, rsi_start_campaign, rsi_manage_backlog, improve codebase]
+description: Pre-flight guide for rsi_run, rsi_inspect, rsi_decide, and rsi_backlog — Minimal Root-of-Trust, parallel worktrees with disjoint file selection, warm-session self-repair, smart resource probing, and LocalMergeQueue
+triggers: ["rsi", "self-improvement", "upgrade yourself", "rsi_run", "rsi_start_upgrade", "rsi_start_campaign", "rsi_backlog", "rsi_manage_backlog", "improve codebase"]
 ---
 
-# Kiri's RSI (Recursive Self-Improvement) Pre-Flight Playbook
+# Kiri's RSI (Recursive Self-Improvement) Playbook
 
-Read and follow this playbook **before** calling `rsi_start_upgrade` or `rsi_start_campaign`. Every RSI run executes via **AGY-Unified** (`pipeline_mode = "agy_unified"`, strict AGY-only with `enable_native_fallback = false`) in an isolated secret-free sibling git worktree: single-shot AGY (`--mode=auto --json-schema`) handles diagnosis, planning, building, and targeted unit testing (with read-only AGY `--mode=plan` scouting for multi-issue campaigns), followed by fast targeted verification (`<2–12s` serialized `LocalMergeQueue` landing onto `main`), a single batched zero-blink `launcher.py` hot-swap restart, and automatic `git push origin main` after boot health verification succeeds.
+Every RSI run executes via **AGY-Unified** (`pipeline_mode = "agy_unified"`, with `enable_native_fallback = true` so runs transparently fall back to `NativeWorktreeBuilder` if AGY is unavailable or hits quota) in an isolated secret-free sibling git worktree. A single continuous session diagnoses, plans, edits, and tests — staying warm across verification for bounded self-repair turns (`max_repair_turns = 2`) — followed by serialized `LocalMergeQueue` landing onto `main`, one batched zero-blink `launcher.py` hot-swap restart, and automatic `git push origin main` after boot health verification succeeds.
 
 ---
 
-## 1. Mandatory Pre-Flight Checklist
+## 1. Pre-Flight Checklist
 
-1. **Check live RSI state**: Call `self_inspect(section="rsi")` or `rsi_list_runs` to confirm `enabled=true`, Privacy Mode is off (RSI requires cloud LLM providers; Ollama is forbidden), and inspect active parallel runs, `merge_queue`, and `protected_safety_paths`.
+1. **Inspect live RSI state**: Call `rsi_inspect(action="list")` (or `self_inspect(section="rsi")`) to view active runs, recent campaigns, and `merge_queue`.
 2. **Choose Single Upgrade vs Parallel Campaign**:
-   - Single focused fix/feature -> `rsi_start_upgrade(goal=...)`.
-   - Multi-bug audit or multi-issue wave (e.g., *"find 5 bugs in yourself and fix them in parallel"*) -> `rsi_start_campaign(goal=..., max_items=5)`. `RSIScout` audits the codebase with read-only code-intel tools and spawns up to `max_concurrent_runs` (default 5) isolated worktrees concurrently.
-   - Persistent self-improvement ideas or friction items -> `rsi_manage_backlog(action="add"|"list"|"update")`.
-3. **Locate the true owner module(s)**: Inspect the codebase with `code_search`, `code_symbols`, or `dev_read_file_slice`. Never guess file paths.
-4. **Check Minimal Root-of-Trust BEFORE launching**:
-   - Only `launcher.py`, `core/tools/catastrophic_fuse.py`, secrets/credentials/env files, and deleting existing `tests/test_*.py` or `evals/cases/*.json` are immutable.
-   - `core/rsi/*` (including `core/rsi/analyzer.py`, `core/rsi/orchestrator.py`, `core/rsi/verifier.py`, `core/rsi/merge_queue.py`), `core/memory.py`, `core/projects/*`, `core/tools/*`, `core/brain.py`, `plugins/*`, `ui/*`, and additive `tests/` / `evals/` ARE editable under RSI!
-5. **Confirm RSI is the right tool**:
-   - External user repositories under `[projects.roots]` -> use `project_*` tools (`project_run_task` / `project_run_batch`), NOT RSI. Projects run independently and concurrently alongside RSI (`exclusive_with_rsi = false`).
+   - Single focused fix/feature -> `rsi_run(goal="...")` (`max_upgrades=1`, default).
+   - Multi-bug audit or multi-issue wave (e.g. *"find 5 bugs in yourself and fix them in parallel"*) -> `rsi_run(goal="...", max_upgrades=5)`. `RSIScout` audits the codebase and `select_disjoint_proposals()` enforces Python-level `files_in_scope` disjointness across parallel worktrees.
+   - Persistent upgrade ideas -> `rsi_backlog(action="list"|"add"|"prioritize"|"dismiss")`.
+3. **Locate the true owner module(s)** before launching (`code_search`, `code_symbols`, `dev_read_file_slice`). Never guess paths.
+4. **Confirm RSI is the right tool**:
+   - External user repositories -> use `project_run` / `project_inspect` / `project_cancel`, NOT RSI. Projects run independently alongside RSI (`exclusive_with_rsi = false`).
    - Persona / outfit / voice toggles -> use `persona_configure`, NOT RSI.
 
 ---
 
-## 2. Minimal Root-of-Trust (WILL ALWAYS FAIL IN RSI)
+## 2. Minimal Root-of-Trust
 
-Both `RSIAnalyzer` / `RSIScout` and `RSIVerifier` hard-block these boundaries:
+Only these boundaries are hard-blocked (both `validate_proposal_safety` and `RSIVerifier` enforce them deterministically by path — no prose regex filtering):
 
 ### A. Immutable Protected Safety Modules (`PROTECTED_SAFETY_PATHS`)
 - `launcher.py` (external watchdog supervisor and automatic boot rollback)
 - `core/tools/catastrophic_fuse.py` (OS/disk catastrophic mass-wipe fuse)
 
 ### B. Forbidden Secret & Git-Internal Paths
-Never target or create files matching any of these patterns:
-- `.env`, `.env.*`, `.git/*`
+- Real `.env`, `.env.*` (templates `.env.example`, `.env.sample`, `.env.template` ARE allowed), `.git/*`
 - SSH / TLS / keystore files: `*id_rsa*`, `*id_dsa*`, `*id_ecdsa*`, `*id_ed25519*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.kdbx`, `*.keystore`
-- Any path component containing `secret`, `credential`, `oauth`, `token`, or `private_key`.
+- Any path component containing `secret`, `credential`, `oauth`, `token`, or `private_key`
 
-### C. Diff-Verifier Hard Bans
-Even in editable modules, `RSIVerifier` hard-fails a worktree if the diff:
-- Deletes any existing `tests/test_*.py` test suite or `evals/cases/*.json` eval suite (adding new tests/evals is allowed and encouraged).
-- Net-removes security guardrail symbols across `core/` or `plugins/` (`ProvenanceError`, `WorkspaceSecurityError`, `_HARD_PROTECTED_CATEGORIES`, `ToolTier.APPROVAL_REQUIRED`, `PendingApproval`, `untrusted_blocked_categories`, `external_untrusted`).
+### C. Diff-Verifier Checks
+- Never delete an existing `tests/test_*.py` or `evals/cases/*.json` suite (adding new tests/evals is encouraged).
 - Never use `shell=True` or `--dangerously-skip-permissions` outside `tests/`.
-- Produces zero modified/added files.
+- Diff must contain at least one modified or added file.
+- Refactoring and deleting dead/redundant code across `core/`, `plugins/`, `ui/`, and `web/` is explicitly allowed — there are no net-line-removal diff blockers.
 
 ---
 
-## 3. The 5 Hard Non-Regression Gates
+## 3. Architecture & Runtime Guarantees
 
-Every RSI plan and diff must satisfy all 5 gates:
-
-1. **Gate 1 — Overlay `< 60.00 MB` RSS & AST Import Whitelist**:
-   - Avoid editing `ui/overlay.py` unless truly required; rich dashboards belong in Workbench (`web/src/*`, `core/web_server.py`) or `ui/chat_window.py`.
-   - Inside `ui/overlay.py`, AST verification permits **ONLY**: Python stdlib (excluding `sqlite3`), `PySide6.QtCore`, `PySide6.QtGui`, `PySide6.QtWidgets`, and `ui.{protocol,ws_lite,quick_reply}`.
-2. **Gate 2 — `0.00%` Steady-State Idle CPU (`< 1.0%` ceiling)**:
+1. **Overlay `< 60.00 MB` RSS & AST Import Allowlist**:
+   - Rich dashboards and settings live in the unified Workbench (`web/src/*`, `core/web_server.py`) — legacy split-brain windows have been removed.
+   - Inside `ui/overlay.py`, AST verification permits ONLY Python stdlib (excluding `sqlite3`), `PySide6.QtCore`, `PySide6.QtGui`, `PySide6.QtWidgets`, and `ui.{protocol,ws_lite,quick_reply}`.
+2. **Smart Stage-2 Resource Probe Gating**:
+   - `RSIVerifier` runs the ~25s live `scripts/verify_v2_resources.py` probe only when changed files touch runtime/UI/sense/brain paths (`_requires_live_resource_probe`). Disjoint docs/tests/helper edits report `SKIP:scope_disjoint` to keep turnaround fast.
+3. **`0.00%` Steady-State Idle CPU**:
    - Strictly event-driven (`EventBus`, OS hooks, `asyncio.Event`, one-shot timers). Zero background polling loops.
-3. **Gate 3 — Prefix-Cache Invariance**:
-   - `STATIC_SYSTEM_PROMPT` in `core/brain.py` must remain byte-identical across turns.
-4. **Gate 4 — Security, Provenance & Secret-Free Worktrees**:
-   - Preserve `external_untrusted` / `session_tainted` boundaries, `APPROVAL_REQUIRED` gates, and secret scrubbing.
-   - Sibling worktrees scrub `.env*` and secret files automatically; unit tests must mock HTTP via `httpx.MockTransport` and mock env keys via `monkeypatch.setenv(...)`.
-5. **Gate 5 — Scope Discipline & Deterministic Unit Tests**:
-   - Partition parallel campaign tasks across disjoint files whenever possible; when two parallel branches touch the same file, `LocalMergeQueue` auto-merges latest `main` and runs a bounded AI conflict-repair turn before Stage-2 verification.
-   - Inject deterministic clocks in unit tests so tests never flake across midnight or late-night boundaries.
+4. **Prefix-Cache Invariance**:
+   - `STATIC_SYSTEM_PROMPT` in `core/brain.py` stays byte-identical across turns.
+5. **High-Signal Autonomous Backlog**:
+   - `AutonomousRSIDaemon` clusters repeated runtime errors (`min_error_occurrences = 3`), filters transient errors (timeouts, rate limits, 429/502/503/504, network resets), never loops failed RSI runs back into backlog, and does not launch speculative empty-backlog fishing campaigns.
+   - Exact `backlog_id` tracking links scouted proposals cleanly to backlog items.
 
 ---
 
-## 4. Parallel AGY-Unified Execution, Fast Local Merge Queue & Batched Hot-Swap
+## 4. Parallel Execution, Live Streaming & Fast Landing
 
-- Up to `max_concurrent_runs` (default `5`) RSI worktrees execute concurrently under strict AGY-only mode (`enable_native_fallback = false`, cached `agy login --status` preflight, default model `gemini-pro-orchestrator-neon` with `gemini-4-neon-xhigh` planner + `gemini-helium-high` executor).
-- **Single-Shot AGY Worktree Turn**: `agy` diagnoses, plans, implements, writes unit tests, and runs targeted `pytest` inside the secret-free worktree in one continuous session (zero `RSIAnalyzer` prose-regex middleman).
-- **Stage 1 (`verify_fast`)**: Runs per worktree in parallel (`<8s`: static Root-of-Trust safety diff + `py_compile` + impacted `pytest` targets + in-process prefix-cache check when `brain`/tools change + `npm run build` only if `web/` changed).
-- **Fast Landing (`LocalMergeQueue`)**: Serializes merges onto local `main` one at a time — `<2s` fast-path safety-diff + `--no-ff` merge when `main` hasn't moved, or rebase + 1 bounded AGY conflict-repair turn + targeted `verify_fast` (`~5–12s`) when `main` advanced.
-- **Batched Zero-Blink Restart & Post-Boot Push**: `LocalMergeQueue` preserves the pre-batch `rollback_sha` in `data/upgrade_state.json` and emits **one** `system.upgrade_restart_requested` after active runs settle. Once `main.py` boots and verifies `upgrade_state.json`, `auto_push_after_boot_verify = true` pushes `main` to `origin/main` in a hidden subprocess.
-- **Autonomous Self-Improvement (`AutonomousRSIDaemon`)**: Captures runtime errors, tool friction, and `data/rsi_last_rollback.json` autopsies into `rsi_backlog` + `data/rsi_backlog.md`, and wakes on `sense.idle.threshold` when the PC is idle and healthy.
+- Up to `max_concurrent_runs` (default unlimited/configured) worktrees run concurrently with **100ms lossless structured step coalescing** (`rsi.run.step`, up to 250 steps) and live `rsi.run.diff` streaming to the Workbench UI.
+- **Warm-Session Self-Repair**: If `verify_fast` fails after the build turn, the orchestrator sends the verification failure right back into the same open `AgyStreamSession` / `NativeWorktreeBuilder` for up to `max_repair_turns = 2` repair turns (zero cold-start).
+- **Direct Diff Inspection**: `rsi_inspect(action="diff", run_id=...)` works on live active worktrees, unmerged branches, and already-merged commits (`merge_commit_sha`) without ceremony or `DIFF_UNREVIEWED` gates.
+- **Decisions**: `rsi_decide(action="merge", run_id=...)` merges verified runs (`ToolTier.SAFE_WRITE`); `rsi_decide(action="reject", run_id=..., reason=...)` cleanly removes worktree and branch.

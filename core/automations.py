@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import calendar
+from collections.abc import Mapping
+from datetime import datetime, timedelta
+import fnmatch
 import json
 import logging
 import math
+import os
+from pathlib import Path
 import re
-from collections.abc import Mapping
-from datetime import datetime
+import time
 from typing import Any
 
 from core.bus import Event, Priority
@@ -18,6 +23,7 @@ _VALID_TRIGGER_TYPES: frozenset[str] = frozenset(
     {"cron", "file_created", "app_event", "system_threshold"}
 )
 _DIGITS_RE = re.compile(r"^\d+$")
+_GLOB_META_RE = re.compile(r"[*?[]")
 
 
 def _parse_automation_id(raw: Any) -> int | None:
@@ -78,12 +84,22 @@ def _parse_cron_part(part: str, min_val: int, max_val: int) -> tuple[int, int, i
     return (exact, exact, 1)
 
 
-def _validate_cron_field(field_expr: str, min_val: int, max_val: int) -> bool:
-    expr = field_expr.strip()
+def _expand_cron_field(field_expr: str, min_val: int, max_val: int) -> set[int] | None:
+    expr = str(field_expr or "").strip()
     if not expr:
-        return False
-    parts = expr.split(",")
-    return all(_parse_cron_part(part, min_val, max_val) is not None for part in parts)
+        return None
+    values: set[int] = set()
+    for part in expr.split(","):
+        parsed = _parse_cron_part(part, min_val, max_val)
+        if parsed is None:
+            return None
+        lo, hi, step = parsed
+        values.update(range(lo, hi + 1, step))
+    return values if values else None
+
+
+def _validate_cron_field(field_expr: str, min_val: int, max_val: int) -> bool:
+    return _expand_cron_field(field_expr, min_val, max_val) is not None
 
 
 def validate_cron_expr(expr: Any) -> tuple[bool, str]:
@@ -107,20 +123,8 @@ def validate_cron_expr(expr: Any) -> tuple[bool, str]:
 
 
 def _match_cron_field(field_expr: str, value: int, min_val: int, max_val: int) -> bool:
-    expr = str(field_expr or "").strip()
-    if not expr:
-        return False
-    if expr == "*":
-        return min_val <= value <= max_val
-    matched = False
-    for part in expr.split(","):
-        parsed = _parse_cron_part(part, min_val, max_val)
-        if parsed is None:
-            return False
-        lo, hi, step = parsed
-        if lo <= value <= hi and (value - lo) % step == 0:
-            matched = True
-    return matched
+    expanded = _expand_cron_field(field_expr, min_val, max_val)
+    return expanded is not None and value in expanded
 
 
 def cron_matches(expr: str, dt: datetime) -> bool:
@@ -129,7 +133,6 @@ def cron_matches(expr: str, dt: datetime) -> bool:
     if len(parts) != 5:
         return False
     minute_f, hour_f, dom_f, month_f, dow_f = parts
-    # Convert Python weekday (Mon=0..Sun=6) to standard cron dow (Sun=0..Sat=6)
     cron_dow = (dt.weekday() + 1) % 7
     return (
         _match_cron_field(minute_f, dt.minute, 0, 59)
@@ -140,21 +143,130 @@ def cron_matches(expr: str, dt: datetime) -> bool:
     )
 
 
-class AutomationEngine:
-    """Runs cron & EventBus-triggered automations backed by SQLite `automations` table."""
+def next_cron_datetime(expr: str, after_dt: datetime) -> datetime | None:
+    """Compute the exact next wall-clock datetime strictly after `after_dt`'s minute matching `expr` via field jumping."""
+    parts = str(expr or "").strip().split()
+    if len(parts) != 5:
+        return None
+    mins = _expand_cron_field(parts[0], 0, 59)
+    hours = _expand_cron_field(parts[1], 0, 23)
+    doms = _expand_cron_field(parts[2], 1, 31)
+    months = _expand_cron_field(parts[3], 1, 12)
+    raw_dows = _expand_cron_field(parts[4], 0, 7)
+    if not (mins and hours and doms and months and raw_dows):
+        return None
+    dows = {(0 if d == 7 else d) for d in raw_dows}
 
-    def __init__(self, *, memory: Any, bus: Any = None, tick_interval_s: float = 60.0) -> None:
+    cand = after_dt.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    max_year = cand.year + 5
+    sorted_months = sorted(months)
+    sorted_hours = sorted(hours)
+    sorted_mins = sorted(mins)
+
+    while cand.year <= max_year:
+        if cand.month not in months:
+            next_m = next((m for m in sorted_months if m > cand.month), None)
+            if next_m is None:
+                cand = cand.replace(year=cand.year + 1, month=sorted_months[0], day=1, hour=0, minute=0)
+            else:
+                cand = cand.replace(month=next_m, day=1, hour=0, minute=0)
+            continue
+
+        max_day = calendar.monthrange(cand.year, cand.month)[1]
+        cron_dow = (cand.weekday() + 1) % 7
+        if cand.day > max_day or cand.day not in doms or cron_dow not in dows:
+            cand = (cand.replace(hour=0, minute=0) + timedelta(days=1))
+            continue
+
+        if cand.hour not in hours:
+            next_h = next((h for h in sorted_hours if h > cand.hour), None)
+            if next_h is None:
+                cand = (cand.replace(hour=0, minute=0) + timedelta(days=1))
+            else:
+                cand = cand.replace(hour=next_h, minute=0)
+            continue
+
+        if cand.minute not in mins:
+            next_min = next((m for m in sorted_mins if m > cand.minute), None)
+            if next_min is None:
+                if cand.hour == 23:
+                    cand = (cand.replace(hour=0, minute=0) + timedelta(days=1))
+                else:
+                    cand = cand.replace(hour=cand.hour + 1, minute=0)
+            else:
+                cand = cand.replace(minute=next_min)
+            continue
+
+        return cand
+    return None
+
+
+def _resolve_file_watch_spec(cfg: Mapping[str, Any]) -> tuple[Path, str] | None:
+    """Resolve `(watch_dir, filename_glob)` from `trigger_config` (`path` + `pattern` or combined path-glob `pattern`)."""
+    raw_dir = str(cfg.get("path") or cfg.get("dir") or cfg.get("directory") or "").strip()
+    raw_pat = str(cfg.get("pattern") or "*").strip()
+    if raw_dir:
+        watch_dir = Path(os.path.expanduser(raw_dir)).resolve()
+        glob_pat = raw_pat or "*"
+        return watch_dir, glob_pat
+    if not raw_pat:
+        return None
+    expanded = os.path.expanduser(raw_pat)
+    p = Path(expanded)
+    if _GLOB_META_RE.search(p.name) and not _GLOB_META_RE.search(str(p.parent)):
+        base_parent = p.parent if str(p.parent) not in ("", ".") else Path.cwd()
+        return base_parent.resolve(), p.name
+    if p.is_dir():
+        return p.resolve(), "*"
+    return Path.cwd().resolve(), raw_pat
+
+
+class AutomationEngine:
+    """Zero-polling cron, file-watch, app-event, and system-threshold automation engine running on isolated worker lanes."""
+
+    def __init__(
+        self,
+        *,
+        memory: Any,
+        bus: Any = None,
+        worker: Any = None,
+        state: Any = None,
+        tick_interval_s: float = 60.0,
+        file_poll_interval_s: float = 2.5,
+    ) -> None:
         self._memory = memory
         self._bus = bus
-        self._tick_interval_s = max(5.0, float(tick_interval_s))
+        self._worker = worker
+        self._state = state
+        self._tick_interval_s = max(1.0, float(tick_interval_s))
+        self._file_poll_interval_s = max(0.5, float(file_poll_interval_s))
+        self._wake_event = asyncio.Event()
+        self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        self._file_task: asyncio.Task[None] | None = None
         self._unsubs: list[Any] = []
         self._last_minute_key: str = ""
+        self._cooldown_until: dict[int, float] = {}
+        self._seen_files: dict[int, set[str]] = {}
+
+    def wake(self) -> None:
+        """Wake cron and file-watcher loops immediately after automation CRUD changes."""
+        self._wake_event.set()
+
+    def _resolve_worker(self) -> Any:
+        if self._worker is not None:
+            return self._worker
+        if self._state is not None:
+            return getattr(self._state, "worker", None)
+        return None
 
     async def start(self) -> None:
         if self._task is not None and not self._task.done():
             return
+        self._stop_event.clear()
+        self._wake_event.clear()
         self._task = asyncio.create_task(self._cron_loop(), name="kiri_automation_cron")
+        self._file_task = asyncio.create_task(self._file_watch_loop(), name="kiri_automation_file_watch")
         if self._bus is not None and hasattr(self._bus, "subscribe"):
             self._unsubs.append(
                 self._bus.subscribe(
@@ -164,43 +276,165 @@ class AutomationEngine:
                     name="automations.app_event",
                 )
             )
+            for sys_topic in (
+                "sense.system.alert",
+                "sense.system.high_load",
+                "sense.power.low_battery",
+                "sense.power.ac_changed",
+                "sense.vitals.*",
+            ):
+                self._unsubs.append(
+                    self._bus.subscribe(
+                        sys_topic,
+                        self._on_system_event,
+                        priority=Priority.LOW,
+                        name=f"automations.sys:{sys_topic}",
+                    )
+                )
             self._unsubs.append(
                 self._bus.subscribe(
-                    "sense.system.alert",
-                    self._on_system_event,
+                    "worker.job.finished",
+                    self._on_worker_job_finished,
                     priority=Priority.LOW,
-                    name="automations.system_threshold",
+                    name="automations.worker_finished",
                 )
             )
 
     async def stop(self) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
         for unsub in self._unsubs:
             try:
                 unsub()
             except Exception:
                 pass
         self._unsubs.clear()
-        if self._task is not None and not self._task.done():
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+        for t in (self._task, self._file_task):
+            if t is not None and not t.done():
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
         self._task = None
+        self._file_task = None
+
+    def _check_and_arm_cooldown(self, aid: int, cooldown_s: float) -> bool:
+        now_m = time.monotonic()
+        until = self._cooldown_until.get(aid, 0.0)
+        if now_m < until:
+            return False
+        if cooldown_s > 0.0:
+            self._cooldown_until[aid] = now_m + cooldown_s
+        return True
+
+    async def _compute_next_cron_sleep_s(self, now: datetime) -> float:
+        if self._memory is None or not hasattr(self._memory, "list_automations"):
+            return self._tick_interval_s
+        autos = await asyncio.to_thread(self._memory.list_automations, enabled_only=True)
+        earliest: datetime | None = None
+        for a in autos:
+            if not isinstance(a, Mapping) or a.get("trigger_type") != "cron":
+                continue
+            cfg = a.get("trigger_config")
+            if not isinstance(cfg, Mapping):
+                continue
+            expr = str(cfg.get("expr") or "").strip()
+            if not expr:
+                continue
+            nxt = next_cron_datetime(expr, now)
+            if nxt is not None and (earliest is None or nxt < earliest):
+                earliest = nxt
+        if earliest is None:
+            return 300.0
+        delta = (earliest - datetime.now()).total_seconds()
+        return max(0.5, min(3600.0, delta))
 
     async def _cron_loop(self) -> None:
-        while True:
+        while not self._stop_event.is_set():
+            self._wake_event.clear()
+            sleep_s = self._tick_interval_s
             try:
                 now = datetime.now()
                 mkey = now.strftime("%Y-%m-%d %H:%M")
                 if mkey != self._last_minute_key:
                     self._last_minute_key = mkey
                     await self.evaluate_cron(now)
+                sleep_s = await self._compute_next_cron_sleep_s(datetime.now())
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.debug("Automation cron tick error", exc_info=True)
-            await asyncio.sleep(self._tick_interval_s)
+            if self._stop_event.is_set():
+                break
+            try:
+                await asyncio.wait_for(self._wake_event.wait(), timeout=sleep_s)
+            except TimeoutError:
+                pass
+
+    async def _file_watch_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                if self._memory is None or not hasattr(self._memory, "list_automations"):
+                    await asyncio.sleep(30.0)
+                    continue
+                autos = await asyncio.to_thread(self._memory.list_automations, enabled_only=True)
+                file_autos = [
+                    a for a in autos
+                    if isinstance(a, Mapping) and a.get("trigger_type") == "file_created"
+                ]
+                active_aids = {
+                    aid for a in file_autos if (aid := _parse_automation_id(a.get("id"))) is not None
+                }
+                for stale_id in list(self._seen_files.keys()):
+                    if stale_id not in active_aids:
+                        self._seen_files.pop(stale_id, None)
+
+                if not file_autos:
+                    await asyncio.sleep(10.0)
+                    continue
+
+                for a in file_autos:
+                    aid = _parse_automation_id(a.get("id"))
+                    cfg = a.get("trigger_config")
+                    if aid is None or not isinstance(cfg, Mapping):
+                        continue
+                    spec = _resolve_file_watch_spec(cfg)
+                    if spec is None:
+                        continue
+                    watch_dir, glob_pat = spec
+                    if not watch_dir.is_dir():
+                        continue
+                    try:
+                        entries = await asyncio.to_thread(
+                            lambda d=watch_dir, g=glob_pat: {
+                                str(entry.path)
+                                for entry in os.scandir(d)
+                                if entry.is_file() and fnmatch.fnmatch(entry.name, g)
+                            }
+                        )
+                    except OSError:
+                        continue
+                    if aid not in self._seen_files:
+                        # Baseline initial files so existing files on boot do not mass-fire.
+                        self._seen_files[aid] = entries
+                        continue
+                    known = self._seen_files[aid]
+                    created = sorted(entries - known)
+                    self._seen_files[aid] = entries
+                    if created:
+                        cd_s = max(0.0, float(cfg.get("cooldown_s", 5.0) or 0.0))
+                        if self._check_and_arm_cooldown(aid, cd_s):
+                            await self.run_now(
+                                aid,
+                                trigger_context={"trigger": "file_created", "files": created[:10]},
+                            )
+                await asyncio.sleep(self._file_poll_interval_s)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("Automation file watcher error", exc_info=True)
+                await asyncio.sleep(5.0)
 
     async def evaluate_cron(self, now: datetime) -> list[int]:
         if self._memory is None or not hasattr(self._memory, "list_automations"):
@@ -219,7 +453,7 @@ class AutomationEngine:
                 if aid is None:
                     continue
                 if expr and cron_matches(expr, now):
-                    await self.run_now(aid)
+                    await self.run_now(aid, trigger_context={"trigger": "cron", "expr": expr})
                     fired.append(aid)
             except Exception:
                 logger.warning("Automation cron evaluation failed for entry %r", a, exc_info=True)
@@ -243,14 +477,26 @@ class AutomationEngine:
                     continue
                 pat = str(cfg.get("pattern") or "").strip().lower()
                 if pat and (pat in proc or pat in title):
-                    await self.run_now(aid)
+                    cd_s = max(0.0, float(cfg.get("cooldown_s", 60.0) if cfg.get("cooldown_s") is not None else 60.0))
+                    if self._check_and_arm_cooldown(aid, cd_s):
+                        await self.run_now(
+                            aid,
+                            trigger_context={"trigger": "app_event", "process": proc, "title": title[:140]},
+                        )
             except Exception:
                 logger.warning("Automation app_event evaluation failed for entry %r", a, exc_info=True)
 
     async def _on_system_event(self, event: Event) -> None:
         if self._memory is None or not hasattr(self._memory, "list_automations"):
             return
-        kind = str((event.payload or {}).get("kind") or "").lower()
+        p = event.payload if isinstance(event.payload, Mapping) else {}
+        haystack = " ".join(
+            str(x).lower()
+            for x in (event.topic, p.get("kind", ""), p.get("reason", ""))
+            if x
+        )
+        # For periodic passive `sense.vitals.updated`, only match if an explicit numeric threshold or pattern matches
+        is_passive_vitals = event.topic.startswith("sense.vitals.")
         autos = await asyncio.to_thread(self._memory.list_automations, enabled_only=True)
         for a in autos:
             try:
@@ -259,16 +505,78 @@ class AutomationEngine:
                 cfg = a.get("trigger_config")
                 if cfg is not None and not isinstance(cfg, Mapping):
                     continue
+                cfg_map = cfg or {}
                 aid = _parse_automation_id(a.get("id"))
                 if aid is None:
                     continue
-                pat = str((cfg or {}).get("pattern") or "").strip().lower()
-                if not pat or pat in kind:
-                    await self.run_now(aid)
+
+                pat = str(cfg_map.get("pattern") or "").strip().lower()
+                cpu_thresh = cfg_map.get("cpu_percent")
+                ram_thresh = cfg_map.get("ram_percent")
+                bat_thresh = cfg_map.get("battery_percent")
+
+                matched = False
+                if cpu_thresh is not None and isinstance(p.get("cpu_percent"), (int, float)):
+                    if float(p["cpu_percent"]) >= float(cpu_thresh):
+                        matched = True
+                if ram_thresh is not None and isinstance(p.get("ram_percent"), (int, float)):
+                    if float(p["ram_percent"]) >= float(ram_thresh):
+                        matched = True
+                if bat_thresh is not None and isinstance(p.get("battery_percent"), (int, float)):
+                    if float(p["battery_percent"]) <= float(bat_thresh):
+                        matched = True
+                if not is_passive_vitals and not (cpu_thresh or ram_thresh or bat_thresh):
+                    if not pat or pat in haystack:
+                        matched = True
+                elif pat and pat in haystack and not is_passive_vitals:
+                    matched = True
+
+                if matched:
+                    cd_s = max(0.0, float(cfg_map.get("cooldown_s", 300.0) if cfg_map.get("cooldown_s") is not None else 300.0))
+                    if self._check_and_arm_cooldown(aid, cd_s):
+                        await self.run_now(
+                            aid,
+                            trigger_context={"trigger": event.topic, "payload": dict(p)},
+                        )
             except Exception:
                 logger.warning("Automation system_threshold evaluation failed for entry %r", a, exc_info=True)
 
-    async def run_now(self, automation_id: int) -> dict[str, Any]:
+    async def _on_worker_job_finished(self, event: Event) -> None:
+        if self._memory is None or not hasattr(self._memory, "record_automation_run"):
+            return
+        p = event.payload if isinstance(event.payload, Mapping) else {}
+        aid = _parse_automation_id(p.get("automation_id"))
+        if aid is None:
+            return
+        status = str(p.get("status") or "completed").strip().lower()
+        out = str(p.get("result_markdown") or p.get("result_summary") or p.get("error") or status).strip()
+        try:
+            await asyncio.to_thread(self._memory.record_automation_run, aid, status=status, output=out[:8000])
+        except Exception:
+            logger.debug("Failed recording completed automation #%d output", aid, exc_info=True)
+        if self._bus is not None and hasattr(self._bus, "emit_nowait"):
+            self._bus.emit_nowait(
+                Event(
+                    topic="automation.run.finished",
+                    payload={
+                        "automation_id": aid,
+                        "job_id": p.get("job_id"),
+                        "status": status,
+                        "output": out[:4000],
+                        "thread_id": f"auto_{aid}",
+                    },
+                    source="automations",
+                    priority=Priority.NORMAL,
+                )
+            )
+
+    async def run_now(
+        self,
+        automation_id: int,
+        *,
+        trigger_context: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Execute an automation on its own isolated `auto_<id>` background lane (NEVER spoofing user chat)."""
         if self._memory is None or not hasattr(self._memory, "get_automation"):
             return {"ok": False, "error": "Memory store unavailable"}
         aid = _parse_automation_id(automation_id)
@@ -277,23 +585,48 @@ class AutomationEngine:
         auto = await asyncio.to_thread(self._memory.get_automation, aid)
         if auto is None:
             return {"ok": False, "error": f"Automation #{aid} not found"}
+
         prompt = str(auto.get("action_prompt") or "").strip()
-        if self._bus is not None and prompt:
+        auto_thread_id = f"auto_{aid}"
+        ctx_suffix = f"\nTrigger Context: {json.dumps(dict(trigger_context), ensure_ascii=False)}" if trigger_context else ""
+        full_prompt = f"[Automation #{aid}: {auto['name']}]\n{prompt}{ctx_suffix}".strip()
+
+        job_id: int | None = None
+        if prompt and hasattr(self._memory, "enqueue_job"):
+            job = await asyncio.to_thread(
+                self._memory.enqueue_job,
+                "agent_task",
+                payload={
+                    "title": f"Automation: {auto['name']}",
+                    "prompt": full_prompt,
+                    "thread_id": auto_thread_id,
+                    "automation_id": aid,
+                },
+                priority="now",
+            )
+            if isinstance(job, Mapping) and job.get("id") is not None:
+                job_id = int(job["id"])
+            worker = self._resolve_worker()
+            if worker is not None and hasattr(worker, "wake"):
+                worker.wake()
+
+        if self._bus is not None and hasattr(self._bus, "publish"):
             await self._bus.publish(
                 Event(
-                    topic="user.quick_reply",
+                    topic="automation.run.started",
                     payload={
-                        "text": f"[Automation: {auto['name']}] {prompt}",
-                        "provenance": "user_explicit",
-                        "surface": "chat_window",
-                        "stream_mode": True,
+                        "automation_id": aid,
+                        "name": auto["name"],
+                        "thread_id": auto_thread_id,
+                        "job_id": job_id,
                     },
                     source="automations",
                     priority=Priority.NORMAL,
                 )
             )
-        await asyncio.to_thread(self._memory.record_automation_run, aid, status="triggered", output="Dispatched to Kiri")
-        return {"ok": True, "id": aid, "name": auto["name"]}
+        status_note = f"Queued background job #{job_id} on {auto_thread_id}" if job_id is not None else "Triggered"
+        await asyncio.to_thread(self._memory.record_automation_run, aid, status="running" if job_id else "triggered", output=status_note)
+        return {"ok": True, "id": aid, "name": auto["name"], "thread_id": auto_thread_id, "job_id": job_id}
 
 
 async def _handle_automation_create(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -333,15 +666,28 @@ async def _handle_automation_create(args: dict[str, Any], ctx: ToolContext) -> T
         if not ok_cron:
             return ToolResult(ok=False, output=json.dumps({"ok": False, "error": cron_err}), summary="invalid cron")
         trigger_config["expr"] = str(trigger_config["expr"]).strip()
-    elif trigger_type in ("app_event", "file_created"):
+    elif trigger_type == "app_event":
         pat = trigger_config.get("pattern")
         if not isinstance(pat, str) or not pat.strip():
             return ToolResult(
                 ok=False,
-                output=json.dumps({"ok": False, "error": f"{trigger_type} requires a non-empty trigger_config.pattern."}),
+                output=json.dumps({"ok": False, "error": "app_event requires a non-empty trigger_config.pattern."}),
                 summary="invalid pattern",
             )
         trigger_config["pattern"] = pat.strip()
+    elif trigger_type == "file_created":
+        pat = trigger_config.get("pattern")
+        watch_path = trigger_config.get("path")
+        if not ((isinstance(pat, str) and pat.strip()) or (isinstance(watch_path, str) and watch_path.strip())):
+            return ToolResult(
+                ok=False,
+                output=json.dumps({"ok": False, "error": "file_created requires trigger_config.pattern or trigger_config.path."}),
+                summary="invalid file_created config",
+            )
+        if isinstance(pat, str):
+            trigger_config["pattern"] = pat.strip()
+        if isinstance(watch_path, str):
+            trigger_config["path"] = watch_path.strip()
     elif trigger_type == "system_threshold":
         pat = trigger_config.get("pattern")
         if pat is not None and not isinstance(pat, str):
@@ -369,6 +715,9 @@ async def _handle_automation_create(args: dict[str, Any], ctx: ToolContext) -> T
         action_prompt=action_prompt,
         enabled=enabled,
     )
+    eng = getattr(ctx, "automation_engine", None)
+    if eng is not None and hasattr(eng, "wake"):
+        eng.wake()
     return ToolResult(ok=True, output=json.dumps({"ok": True, "automation": item}, ensure_ascii=False), summary=f"created automation #{item['id']}")
 
 
@@ -395,6 +744,9 @@ async def _handle_automation_toggle(args: dict[str, Any], ctx: ToolContext) -> T
     updated = await asyncio.to_thread(ctx.memory.update_automation, aid, enabled=enabled)
     if updated is None:
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Automation #{aid} not found"}), summary="not found")
+    eng = getattr(ctx, "automation_engine", None)
+    if eng is not None and hasattr(eng, "wake"):
+        eng.wake()
     return ToolResult(ok=True, output=json.dumps({"ok": True, "automation": updated}, ensure_ascii=False), summary=f"automation #{aid} enabled={enabled}")
 
 
@@ -405,6 +757,9 @@ async def _handle_automation_delete(args: dict[str, Any], ctx: ToolContext) -> T
     if aid is None:
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Invalid automation_id."}), summary="invalid id")
     ok = await asyncio.to_thread(ctx.memory.delete_automation, aid)
+    eng = getattr(ctx, "automation_engine", None)
+    if eng is not None and hasattr(eng, "wake"):
+        eng.wake()
     return ToolResult(ok=ok, output=json.dumps({"ok": ok, "automation_id": aid}), summary=f"deleted automation #{aid}" if ok else "not found")
 
 
@@ -414,26 +769,35 @@ async def _handle_automation_run_now(args: dict[str, Any], ctx: ToolContext) -> 
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Invalid automation_id."}), summary="invalid id")
     eng = getattr(ctx, "automation_engine", None)
     if eng is None:
-        eng = AutomationEngine(memory=ctx.memory, bus=ctx.bus)
+        eng = AutomationEngine(memory=ctx.memory, bus=ctx.bus, worker=ctx.worker, state=ctx.state)
     res = await eng.run_now(aid)
     return ToolResult(ok=bool(res.get("ok")), output=json.dumps(res, ensure_ascii=False), summary=f"ran automation #{aid}")
 
 
 def register_automation_tools(registry: ToolRegistry) -> None:
-    """Register Pack 5 event & cron automation tools."""
+    """Register event, file-watch & cron automation tools."""
     registry.register(
         ToolSpec(
             name="automation_create",
-            description="Create a persistent cron or event-driven automation (cron, file_created, app_event, system_threshold).",
+            description="Create a persistent cron or event-driven background automation (cron, file_created, app_event, system_threshold).",
             parameters={
                 "type": "object",
                 "properties": {
                     "name": {"type": "string"},
                     "trigger_type": {"type": "string", "enum": ["cron", "file_created", "app_event", "system_threshold"]},
-                    "trigger_config": {"type": "object", "properties": {"expr": {"type": ["string", "null"]}, "pattern": {"type": ["string", "null"]}}},
+                    "trigger_config": {
+                        "type": "object",
+                        "properties": {
+                            "expr": {"type": ["string", "null"], "description": "5-field cron expression when trigger_type='cron'."},
+                            "path": {"type": ["string", "null"], "description": "Directory path to watch when trigger_type='file_created'."},
+                            "pattern": {"type": ["string", "null"], "description": "Glob or app/window/event substring pattern."},
+                            "cooldown_s": {"type": ["number", "null"], "description": "Minimum seconds between event firings."},
+                        },
+                    },
                     "action_prompt": {"type": "string"},
                     "enabled": {"type": ["boolean", "null"]},
                 },
+                "required": ["name", "trigger_type", "action_prompt"],
             },
             tier=ToolTier.SAFE_WRITE,
             handler=_handle_automation_create,
@@ -464,6 +828,7 @@ def register_automation_tools(registry: ToolRegistry) -> None:
                     "automation_id": {"type": "integer"},
                     "enabled": {"type": "boolean"},
                 },
+                "required": ["automation_id", "enabled"],
             },
             tier=ToolTier.SAFE_WRITE,
             handler=_handle_automation_toggle,
@@ -476,7 +841,7 @@ def register_automation_tools(registry: ToolRegistry) -> None:
         ToolSpec(
             name="automation_delete",
             description="Delete an automation by ID.",
-            parameters={"type": "object", "properties": {"automation_id": {"type": "integer"}}},
+            parameters={"type": "object", "properties": {"automation_id": {"type": "integer"}}, "required": ["automation_id"]},
             tier=ToolTier.SAFE_WRITE,
             handler=_handle_automation_delete,
             mutating=True,
@@ -487,8 +852,8 @@ def register_automation_tools(registry: ToolRegistry) -> None:
     registry.register(
         ToolSpec(
             name="automation_run_now",
-            description="Trigger an existing automation immediately.",
-            parameters={"type": "object", "properties": {"automation_id": {"type": "integer"}}},
+            description="Trigger an existing automation immediately on an isolated background worker lane.",
+            parameters={"type": "object", "properties": {"automation_id": {"type": "integer"}}, "required": ["automation_id"]},
             tier=ToolTier.SAFE_WRITE,
             handler=_handle_automation_run_now,
             mutating=True,

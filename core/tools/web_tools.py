@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import html
 import json
 import logging
@@ -20,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 DEFAULT_MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
-HARD_MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
+HARD_MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -29,7 +28,6 @@ class _DownloadSizeLimitExceeded(ValueError):
 
 
 def _validate_http_url(raw_url: Any) -> tuple[str | None, str | None]:
-    """Validate an HTTP/HTTPS URL strictly before any network or disk I/O."""
     if not isinstance(raw_url, str):
         return None, "url must be a non-empty http:// or https:// URL."
     if _CONTROL_CHAR_RE.search(raw_url):
@@ -65,16 +63,37 @@ def _parse_max_download_bytes(raw_value: Any) -> tuple[int | None, str | None]:
     return min(parsed, HARD_MAX_DOWNLOAD_BYTES), None
 
 
-class _CleanTextHTMLParser(HTMLParser):
-    _SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "head"})
+class _MarkdownHTMLParser(HTMLParser):
+    """Converts HTML into readable Markdown preserving headings, links, lists, tables, and code."""
 
-    def __init__(self) -> None:
+    _SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "head", "iframe"})
+    _HEADINGS = {"h1": "#", "h2": "##", "h3": "###", "h4": "####", "h5": "#####", "h6": "######"}
+
+    def __init__(self, *, base_url: str = "") -> None:
         super().__init__()
+        self._base_url = base_url
         self._skip_depth = 0
-        self.chunks: list[str] = []
-        self.links: list[dict[str, str]] = []
+        self._in_pre = False
+        self._in_code = False
+        self._in_table = False
+        self._table_rows: list[list[str]] = []
+        self._cur_row: list[str] | None = None
+        self._cur_cell: list[str] | None = None
         self._cur_href: str | None = None
         self._cur_link_text: list[str] = []
+        self.chunks: list[str] = []
+        self.links: list[dict[str, str]] = []
+
+    def _emit(self, text: str) -> None:
+        if self._cur_cell is not None:
+            self._cur_cell.append(text)
+        else:
+            self.chunks.append(text)
+
+    def _resolve_url(self, href: str) -> str:
+        if self._base_url and href and not href.startswith(("http://", "https://", "mailto:", "javascript:", "#")):
+            return urllib.parse.urljoin(self._base_url, href)
+        return href
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
@@ -83,12 +102,35 @@ class _CleanTextHTMLParser(HTMLParser):
             return
         if self._skip_depth > 0:
             return
-        if t in ("p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article"):
-            self.chunks.append("\n")
-        if t == "a":
-            href = dict(attrs).get("href")
-            if href:
-                self._cur_href = str(href).strip()
+        attr_map = dict(attrs)
+        if t in self._HEADINGS:
+            self._emit(f"\n\n{self._HEADINGS[t]} ")
+        elif t == "pre":
+            self._in_pre = True
+            self._emit("\n\n```\n")
+        elif t == "code" and not self._in_pre:
+            self._in_code = True
+            self._emit("`")
+        elif t == "li":
+            self._emit("\n- ")
+        elif t in ("p", "div", "section", "article", "blockquote", "header", "footer"):
+            self._emit("\n")
+        elif t == "br":
+            self._emit("\n")
+        elif t == "hr":
+            self._emit("\n---\n")
+        elif t == "table":
+            self._in_table = True
+            self._table_rows = []
+        elif t == "tr" and self._in_table:
+            self._cur_row = []
+        elif t in ("th", "td") and self._cur_row is not None:
+            self._cur_cell = []
+        elif t == "a":
+            href = (attr_map.get("href") or "").strip()
+            if href and not href.startswith(("javascript:", "#")):
+                resolved = self._resolve_url(href)
+                self._cur_href = resolved
                 self._cur_link_text = []
 
     def handle_endtag(self, tag: str) -> None:
@@ -96,57 +138,142 @@ class _CleanTextHTMLParser(HTMLParser):
         if t in self._SKIP_TAGS:
             self._skip_depth = max(0, self._skip_depth - 1)
             return
-        if t == "a" and self._cur_href is not None:
+        if self._skip_depth > 0:
+            return
+        if t == "pre" and self._in_pre:
+            self._in_pre = False
+            self._emit("\n```\n\n")
+        elif t == "code" and self._in_code:
+            self._in_code = False
+            self._emit("`")
+        elif t in self._HEADINGS:
+            self._emit("\n")
+        elif t in ("th", "td") and self._cur_cell is not None and self._cur_row is not None:
+            cell_txt = " ".join("".join(self._cur_cell).split()).replace("|", "\\|").strip()
+            self._cur_row.append(cell_txt)
+            self._cur_cell = None
+        elif t == "tr" and self._cur_row is not None:
+            if any(c for c in self._cur_row):
+                self._table_rows.append(self._cur_row)
+            self._cur_row = None
+        elif t == "table" and self._in_table:
+            self._in_table = False
+            if self._table_rows:
+                cols = max(len(r) for r in self._table_rows)
+                lines: list[str] = ["\n"]
+                for i, row in enumerate(self._table_rows):
+                    padded = row + [""] * (cols - len(row))
+                    lines.append("| " + " | ".join(padded) + " |")
+                    if i == 0:
+                        lines.append("| " + " | ".join("---" for _ in range(cols)) + " |")
+                lines.append("\n")
+                self.chunks.append("\n".join(lines))
+            self._table_rows = []
+        elif t == "a" and self._cur_href is not None:
             txt = " ".join("".join(self._cur_link_text).split()).strip()
-            if txt and self._cur_href.startswith(("http://", "https://")):
-                self.links.append({"text": txt[:120], "url": self._cur_href})
+            href = self._cur_href
             self._cur_href = None
             self._cur_link_text = []
+            if txt and href.startswith(("http://", "https://")):
+                self.links.append({"text": txt[:120], "url": href})
+                if not self._in_pre and self._cur_cell is None:
+                    self._emit(f" ({href})" if txt.lower() == href.lower() else "")
 
     def handle_data(self, data: str) -> None:
         if self._skip_depth > 0:
             return
         if self._cur_href is not None:
             self._cur_link_text.append(data)
-        self.chunks.append(data)
+        self._emit(data)
 
 
-def extract_readable_html(raw_html: str, *, max_chars: int = 24_000) -> tuple[str, list[dict[str, str]]]:
-    parser = _CleanTextHTMLParser()
+def extract_readable_html(
+    raw_html: str,
+    *,
+    max_chars: int = 24_000,
+    base_url: str = "",
+) -> tuple[str, list[dict[str, str]]]:
+    parser = _MarkdownHTMLParser(base_url=base_url)
     parser.feed(raw_html)
     raw_text = html.unescape("".join(parser.chunks))
-    lines = [" ".join(ln.split()) for ln in raw_text.splitlines()]
-    cleaned = "\n".join(ln for ln in lines if ln)
+    out_lines: list[str] = []
+    in_fence = False
+    for ln in raw_text.splitlines():
+        if ln.strip().startswith("```"):
+            in_fence = not in_fence
+            out_lines.append(ln.strip())
+            continue
+        if in_fence:
+            out_lines.append(ln.rstrip())
+        else:
+            collapsed = " ".join(ln.split())
+            if collapsed:
+                out_lines.append(collapsed)
+            elif out_lines and out_lines[-1] != "":
+                out_lines.append("")
+    cleaned = "\n".join(out_lines).strip()
     if len(cleaned) > max_chars:
         cleaned = cleaned[:max_chars].rstrip() + "\n... [truncated]"
-    return cleaned, parser.links[:80]
+    return cleaned, parser.links[:100]
+
+
+def _is_ddg_challenge(status_code: int, body: str) -> bool:
+    if status_code in (202, 403, 429):
+        return True
+    low = body[:4000].lower()
+    return any(tok in low for tok in ("anomaly-modal", "challenge-form", "cc=botnet", "unusual traffic", "captcha"))
+
+
+def _unwrap_ddg_url(raw_url: str) -> str:
+    url = html.unescape(raw_url).strip()
+    if "uddg=" in url:
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        if qs.get("uddg"):
+            return qs["uddg"][0]
+    return url
 
 
 def _parse_ddg_html(raw_html: str, *, max_results: int = 8) -> list[dict[str, str]]:
     results: list[dict[str, str]] = []
-    # Match result links in DuckDuckGo HTML/Lite responses
     for match in re.finditer(
-        r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)</a>',
+        r'<a[^>]+class="[^"]*(?:result__a|result-link)[^"]*"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)</a>',
         raw_html,
         flags=re.IGNORECASE,
     ):
-        raw_url = html.unescape(match.group(1)).strip()
-        # Unwrap DDG redirect uddg=
-        if "uddg=" in raw_url:
-            parsed = urllib.parse.urlparse(raw_url)
-            qs = urllib.parse.parse_qs(parsed.query)
-            if qs.get("uddg"):
-                raw_url = qs["uddg"][0]
+        raw_url = _unwrap_ddg_url(match.group(1))
         title = " ".join(re.sub(r"<[^>]+>", " ", html.unescape(match.group(2))).split()).strip()
         if not title or not raw_url.startswith(("http://", "https://")):
             continue
-        # Look ahead briefly for snippet
-        tail = raw_html[match.end() : match.end() + 1200]
-        snip_m = re.search(r'class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)</(?:a|div|span)>', tail, flags=re.IGNORECASE)
+        tail = raw_html[match.end() : match.end() + 1400]
+        snip_m = re.search(
+            r'class="[^"]*(?:result__snippet|result-snippet)[^"]*"[^>]*>([\s\S]*?)</(?:a|div|span|td)>',
+            tail,
+            flags=re.IGNORECASE,
+        )
         snippet = ""
         if snip_m:
             snippet = " ".join(re.sub(r"<[^>]+>", " ", html.unescape(snip_m.group(1))).split()).strip()
-        results.append({"title": title[:200], "url": raw_url, "snippet": snippet[:320]})
+        results.append({"title": title[:200], "url": raw_url, "snippet": snippet[:360]})
+        if len(results) >= max_results:
+            break
+    return results
+
+
+def _parse_bing_html(raw_html: str, *, max_results: int = 8) -> list[dict[str, str]]:
+    results: list[dict[str, str]] = []
+    for block in re.findall(r'<li[^>]+class="[^"]*b_algo[^"]*"[^>]*>([\s\S]*?)</li>', raw_html, flags=re.IGNORECASE):
+        link_m = re.search(r'<h2[^>]*>[\s\S]*?<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)</a>', block, flags=re.IGNORECASE)
+        if not link_m:
+            continue
+        raw_url = html.unescape(link_m.group(1)).strip()
+        title = " ".join(re.sub(r"<[^>]+>", " ", html.unescape(link_m.group(2))).split()).strip()
+        if not title or not raw_url.startswith(("http://", "https://")):
+            continue
+        snip_m = re.search(r'<div[^>]+class="[^"]*b_caption[^"]*"[^>]*>[\s\S]*?<p[^>]*>([\s\S]*?)</p>', block, flags=re.IGNORECASE)
+        snippet = ""
+        if snip_m:
+            snippet = " ".join(re.sub(r"<[^>]+>", " ", html.unescape(snip_m.group(1))).split()).strip()
+        results.append({"title": title[:200], "url": raw_url, "snippet": snippet[:360]})
         if len(results) >= max_results:
             break
     return results
@@ -161,18 +288,68 @@ async def _handle_web_search(args: dict[str, Any], _ctx: ToolContext) -> ToolRes
     except (TypeError, ValueError):
         max_results = 8
 
+    items: list[dict[str, str]] = []
+    engine_used = "duckduckgo_html"
+    notes: list[str] = []
+    headers = {"User-Agent": _UA, "Accept-Language": "en-US,en;q=0.9"}
+
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, headers={"User-Agent": _UA}) as client:
-            resp = await client.post("https://html.duckduckgo.com/html/", data={"q": query})
-            resp.raise_for_status()
-            items = _parse_ddg_html(resp.text, max_results=max_results)
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, headers=headers) as client:
+            # 1) DuckDuckGo HTML
+            try:
+                resp = await client.post("https://html.duckduckgo.com/html/", data={"q": query})
+                if _is_ddg_challenge(resp.status_code, resp.text):
+                    notes.append(f"ddg_html challenge (HTTP {resp.status_code})")
+                elif resp.status_code == 200:
+                    items = _parse_ddg_html(resp.text, max_results=max_results)
+            except Exception as exc:
+                notes.append(f"ddg_html error: {exc}")
+
+            # 2) DuckDuckGo Lite fallback
+            if not items:
+                try:
+                    resp2 = await client.post("https://lite.duckduckgo.com/lite/", data={"q": query})
+                    if _is_ddg_challenge(resp2.status_code, resp2.text):
+                        notes.append(f"ddg_lite challenge (HTTP {resp2.status_code})")
+                    elif resp2.status_code == 200:
+                        items = _parse_ddg_html(resp2.text, max_results=max_results)
+                        if items:
+                            engine_used = "duckduckgo_lite"
+                except Exception as exc:
+                    notes.append(f"ddg_lite error: {exc}")
+
+            # 3) Bing HTML fallback
+            if not items:
+                try:
+                    resp3 = await client.get(
+                        "https://www.bing.com/search",
+                        params={"q": query, "count": str(max_results + 2)},
+                    )
+                    if resp3.status_code == 200 and not _is_ddg_challenge(resp3.status_code, resp3.text):
+                        items = _parse_bing_html(resp3.text, max_results=max_results)
+                        if items:
+                            engine_used = "bing_html"
+                    else:
+                        notes.append(f"bing status {resp3.status_code}")
+                except Exception as exc:
+                    notes.append(f"bing error: {exc}")
     except Exception as exc:
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Web search failed: {exc}"}), summary="web_search failed")
 
+    payload: dict[str, Any] = {
+        "ok": True,
+        "query": query,
+        "engine": engine_used if items else "none",
+        "count": len(items),
+        "results": items,
+    }
+    if notes and not items:
+        payload["notes"] = notes
+        payload["hint"] = "Search engines returned bot challenges; try browser_navigate/browser_inspect on a search URL or documentation site."
     return ToolResult(
         ok=True,
-        output=json.dumps({"ok": True, "query": query, "count": len(items), "results": items}, ensure_ascii=False),
-        summary=f"web_search '{query[:40]}' ({len(items)} results)",
+        output=json.dumps(payload, ensure_ascii=False),
+        summary=f"web_search '{query[:40]}' ({len(items)} results via {payload['engine']})",
     )
 
 
@@ -181,10 +358,40 @@ async def _handle_web_fetch(args: dict[str, Any], _ctx: ToolContext) -> ToolResu
     if url_err or not url:
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": url_err or "Invalid url."}), summary="invalid url")
     try:
-        max_chars = max(500, min(60_000, int(args.get("max_chars") or 24_000)))
+        max_chars = max(500, min(80_000, int(args.get("max_chars") or 24_000)))
     except (TypeError, ValueError):
         max_chars = 24_000
     extract_links = bool(args.get("extract_links", False))
+    render_js = bool(args.get("render_js", False))
+
+    if render_js:
+        try:
+            from core.tools.browser_playwright import get_playwright_controller
+
+            pw = get_playwright_controller()
+            await pw.navigate(url)
+            res = await pw.get_page_text(max_chars=max_chars)
+            payload: dict[str, Any] = {
+                "ok": True,
+                "status_code": 200,
+                "url": res.get("url", url),
+                "title": res.get("title", ""),
+                "rendered_js": True,
+                "text": res.get("text", ""),
+            }
+            if extract_links:
+                payload["links"] = [
+                    {"text": e.get("text", ""), "url": e["href"]}
+                    for e in (res.get("elements") or [])
+                    if e.get("href")
+                ][:100]
+            return ToolResult(
+                ok=True,
+                output=json.dumps(payload, ensure_ascii=False),
+                summary=f"fetched (JS) ({len(payload['text'])} chars)",
+            )
+        except Exception as exc:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"web_fetch render_js failed: {exc}"}), summary="web_fetch JS failed")
 
     try:
         async with httpx.AsyncClient(timeout=20.0, follow_redirects=True, headers={"User-Agent": _UA}) as client:
@@ -192,11 +399,11 @@ async def _handle_web_fetch(args: dict[str, Any], _ctx: ToolContext) -> ToolResu
             ctype = str(resp.headers.get("content-type", "")).lower()
             raw_text = resp.text
             if "html" in ctype or "<html" in raw_text[:400].lower():
-                text, links = extract_readable_html(raw_text, max_chars=max_chars)
+                text, links = extract_readable_html(raw_text, max_chars=max_chars, base_url=str(resp.url))
             else:
                 text = raw_text[:max_chars]
                 links = []
-            payload: dict[str, Any] = {
+            payload = {
                 "ok": resp.status_code < 400,
                 "status_code": resp.status_code,
                 "url": str(resp.url),
@@ -300,76 +507,175 @@ async def _handle_web_download(args: dict[str, Any], _ctx: ToolContext) -> ToolR
                 pass
 
 
+def _resolve_browser_bridge(ctx: ToolContext) -> Any | None:
+    bridge = getattr(ctx, "browser_bridge", None)
+    if bridge is None and isinstance(ctx.loaded_plugins, dict):
+        entry = ctx.loaded_plugins.get("sense.browser_bridge")
+        bridge = getattr(entry, "instance", entry) if entry is not None else None
+    if bridge is not None and hasattr(bridge, "send_rpc") and bool(getattr(bridge, "is_connected", False)):
+        return bridge
+    return None
+
+
 async def _call_playwright_fallback(action: str, params: dict[str, Any]) -> ToolResult:
     from core.tools.browser_playwright import get_playwright_controller
 
     pw = get_playwright_controller()
+    tab_id = params.get("tab_id")
     try:
         if action == "list_tabs":
             res = await pw.list_tabs()
-        elif action in ("open_tab", "navigate"):
-            res = await pw.navigate(str(params.get("url") or "about:blank"))
+        elif action == "open_tab":
+            res = await pw.open_tab(str(params.get("url") or "about:blank"), active=bool(params.get("active", True)))
+        elif action == "close_tab":
+            res = await pw.close_tab(tab_id=tab_id)
+        elif action == "focus_tab":
+            res = await pw.focus_tab(int(tab_id or 0))
+        elif action == "navigate":
+            res = await pw.navigate(str(params.get("url") or "about:blank"), tab_id=tab_id, wait_for=params.get("wait_for"))
+        elif action == "back":
+            res = await pw.go_back(tab_id=tab_id)
+        elif action == "forward":
+            res = await pw.go_forward(tab_id=tab_id)
+        elif action == "reload":
+            res = await pw.reload(tab_id=tab_id)
         elif action == "read_page":
-            res = await pw.get_page_text(max_chars=int(params.get("max_chars") or 12_000))
+            res = await pw.get_page_text(tab_id=tab_id, max_chars=int(params.get("max_chars") or 16_000))
         elif action == "click":
-            sel = str(params.get("selector") or "").strip()
-            if not sel and params.get("text"):
-                sel = f"text={params['text']}"
-            res = await pw.click(sel or "body")
+            res = await pw.click(
+                selector=params.get("selector"),
+                kiri_id=params.get("kiri_id"),
+                text=params.get("text"),
+                tab_id=tab_id,
+            )
+        elif action == "hover":
+            res = await pw.hover(
+                selector=params.get("selector"),
+                kiri_id=params.get("kiri_id"),
+                text=params.get("text"),
+                tab_id=tab_id,
+            )
         elif action == "type":
-            sel = str(params.get("selector") or "input,textarea")
-            res = await pw.type_text(sel, str(params.get("text") or ""), submit=bool(params.get("submit", False)))
+            res = await pw.type_text(
+                selector=params.get("selector"),
+                text=str(params.get("text") or ""),
+                kiri_id=params.get("kiri_id"),
+                tab_id=tab_id,
+                clear=bool(params.get("clear", True)),
+                submit=bool(params.get("submit", False)),
+            )
+        elif action == "select":
+            res = await pw.select_option(
+                str(params.get("value") if params.get("value") is not None else params.get("text") or ""),
+                kiri_id=params.get("kiri_id"),
+                selector=params.get("selector"),
+                tab_id=tab_id,
+            )
+        elif action == "press_key":
+            res = await pw.press_key(
+                str(params.get("key") or "Enter"),
+                kiri_id=params.get("kiri_id"),
+                selector=params.get("selector"),
+                tab_id=tab_id,
+            )
+        elif action == "upload":
+            raw_files = params.get("files") or []
+            if isinstance(raw_files, str):
+                raw_files = [raw_files]
+            res = await pw.upload_files(
+                list(raw_files),
+                kiri_id=params.get("kiri_id"),
+                selector=params.get("selector"),
+                tab_id=tab_id,
+            )
         elif action == "eval":
-            res = await pw.eval_js(str(params.get("code") or ""))
+            res = await pw.eval_js(str(params.get("code") or ""), tab_id=tab_id)
         elif action == "scroll":
-            res = await pw.scroll(dy=int(params.get("dy") or 600), dx=int(params.get("dx") or 0))
+            res = await pw.scroll(dy=int(params.get("dy") or 600), dx=int(params.get("dx") or 0), tab_id=tab_id)
         elif action == "screenshot":
-            res = await pw.screenshot(full_page=bool(params.get("full_page", False)))
+            res = await pw.screenshot(full_page=bool(params.get("full_page", False)), tab_id=tab_id)
             img_b64 = res.pop("image_b64", None)
             return ToolResult(ok=True, output=json.dumps(res, ensure_ascii=False), summary="browser.screenshot (playwright)", image_b64=img_b64)
         elif action == "wait":
-            res = await pw.wait_for(selector=params.get("selector"), timeout_ms=int(params.get("timeout_ms") or 10_000))
+            res = await pw.wait_for(selector=params.get("selector"), tab_id=tab_id, timeout_ms=int(params.get("timeout_ms") or 10_000))
+        elif action == "console":
+            res = await pw.get_console_errors(clear=bool(params.get("clear", False)), level=str(params.get("level") or "all"))
+        elif action == "network":
+            res = await pw.get_network_errors(clear=bool(params.get("clear", False)))
         else:
-            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Unsupported Playwright fallback action: {action}"}), summary=f"unsupported {action}")
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Unsupported browser action: {action}"}), summary=f"unsupported {action}")
         return ToolResult(ok=bool(res.get("ok", True)), output=json.dumps(res, ensure_ascii=False), summary=f"browser.{action} (playwright)")
     except Exception as exc:
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc), "backend": "playwright"}), summary=f"playwright {action} failed")
 
 
-async def _call_browser_rpc(ctx: ToolContext, action: str, params: dict[str, Any] | None = None, *, timeout_s: float = 15.0) -> ToolResult:
-    p = params or {}
-    bridge = getattr(ctx, "browser_bridge", None)
-    if bridge is None and isinstance(ctx.loaded_plugins, dict):
-        entry = ctx.loaded_plugins.get("sense.browser_bridge")
-        bridge = getattr(entry, "instance", entry) if entry is not None else None
-    bridge_ready = bridge is not None and hasattr(bridge, "send_rpc") and bool(getattr(bridge, "is_connected", True))
-    if bridge_ready and action not in ("scroll", "screenshot", "wait"):
+_PLAYWRIGHT_ONLY_ACTIONS = frozenset({"console", "network", "upload", "hover", "back", "forward", "reload"})
+
+
+async def _call_browser_rpc(
+    ctx: ToolContext,
+    action: str,
+    params: dict[str, Any] | None = None,
+    *,
+    timeout_s: float = 18.0,
+    backend: str = "auto",
+) -> ToolResult:
+    p = {k: v for k, v in (params or {}).items() if k != "backend"}
+    mode = str(backend or (params or {}).get("backend") or "auto").strip().lower()
+
+    if mode == "playwright":
+        return await _call_playwright_fallback(action, p)
+
+    bridge = _resolve_browser_bridge(ctx)
+    if bridge is not None and (mode == "extension" or action not in _PLAYWRIGHT_ONLY_ACTIONS):
         try:
             res = await bridge.send_rpc(action, p, timeout_s=timeout_s)
-            ok = bool(res.get("ok", True))
-            if ok or "not connected" not in str(res.get("error", "")).lower():
+            if isinstance(res, dict):
+                ok = bool(res.get("ok", True))
+                err_low = str(res.get("error", "")).lower()
+                # Fall back to Playwright when extension doesn't support the action or isn't connected.
+                if not ok and mode == "auto" and any(
+                    tok in err_low for tok in ("not connected", "unknown action", "unsupported")
+                ):
+                    return await _call_playwright_fallback(action, p)
+                img_b64 = res.pop("image_b64", None)
+                res.setdefault("backend", "extension")
                 return ToolResult(
                     ok=ok,
                     output=json.dumps(res, ensure_ascii=False),
-                    summary=f"browser.{action} {'ok' if ok else 'err'}",
+                    summary=f"browser.{action} ({'ok' if ok else 'err'}, ext)",
+                    image_b64=img_b64,
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            if mode == "extension":
+                return ToolResult(
+                    ok=False,
+                    output=json.dumps({"ok": False, "error": f"Browser Bridge RPC failed: {exc}", "backend": "extension"}),
+                    summary=f"browser.{action} ext err",
+                )
+
+    if mode == "extension":
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": "Browser Bridge extension is not connected.", "backend": "extension"}),
+            summary="bridge disconnected",
+        )
     return await _call_playwright_fallback(action, p)
 
 
 def register_web_and_browser_tools(registry: ToolRegistry) -> None:
-    """Register built-in web lookup tools + two-way live Chrome/Edge browser control tools."""
+    """Register web lookup tools and consolidated live Chrome/Edge + Playwright browser tools."""
     registry.register(
         ToolSpec(
             name="web_search",
-            description="Search the web quickly and return top titles, URLs, and snippets without opening a browser window.",
+            description="Search the web quickly (DuckDuckGo HTML/Lite with Bing fallback) returning titles, URLs, and snippets.",
             parameters={
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
                     "max_results": {"type": ["integer", "null"]},
                 },
+                "required": ["query"],
             },
             tier=ToolTier.READ_ONLY,
             handler=_handle_web_search,
@@ -381,14 +687,16 @@ def register_web_and_browser_tools(registry: ToolRegistry) -> None:
     registry.register(
         ToolSpec(
             name="web_fetch",
-            description="Fetch a web page or API URL and return clean readable text (and optional extracted links).",
+            description="Fetch a web page or API URL as clean Markdown (headings, tables, links, code). Set render_js=true for SPAs.",
             parameters={
                 "type": "object",
                 "properties": {
                     "url": {"type": "string"},
                     "max_chars": {"type": ["integer", "null"]},
                     "extract_links": {"type": ["boolean", "null"]},
+                    "render_js": {"type": ["boolean", "null"]},
                 },
+                "required": ["url"],
             },
             tier=ToolTier.READ_ONLY,
             handler=_handle_web_fetch,
@@ -400,7 +708,7 @@ def register_web_and_browser_tools(registry: ToolRegistry) -> None:
     registry.register(
         ToolSpec(
             name="web_download",
-            description="Download a file from an HTTP/HTTPS URL directly to any path on disk.",
+            description="Stream-download a file from an HTTP/HTTPS URL directly to disk.",
             parameters={
                 "type": "object",
                 "properties": {
@@ -408,6 +716,7 @@ def register_web_and_browser_tools(registry: ToolRegistry) -> None:
                     "save_path": {"type": "string"},
                     "max_bytes": {"type": ["integer", "null"]},
                 },
+                "required": ["url", "save_path"],
             },
             tier=ToolTier.SAFE_WRITE,
             handler=_handle_web_download,
@@ -417,7 +726,157 @@ def register_web_and_browser_tools(registry: ToolRegistry) -> None:
         )
     )
 
-    # Live two-way Chrome/Edge MV3 Browser Bridge tools
+    # ── Consolidated 4 LLM-visible browser tools ──────────────────────────────
+    async def _browser_tabs(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        action = str(args.get("action") or "list").strip().lower()
+        backend = str(args.get("backend") or "auto")
+        if action == "open":
+            return await _call_browser_rpc(ctx, "open_tab", {"url": str(args.get("url") or "about:blank"), "active": bool(args.get("active", True))}, backend=backend)
+        if action == "close":
+            return await _call_browser_rpc(ctx, "close_tab", {"tab_id": args.get("tab_id")}, backend=backend)
+        if action == "focus":
+            return await _call_browser_rpc(ctx, "focus_tab", {"tab_id": args.get("tab_id")}, backend=backend)
+        return await _call_browser_rpc(ctx, "list_tabs", {}, backend=backend)
+
+    async def _browser_navigate(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        action = str(args.get("action") or "goto").strip().lower()
+        backend = str(args.get("backend") or "auto")
+        tab_id = args.get("tab_id")
+        if action in ("back", "forward", "reload"):
+            return await _call_browser_rpc(ctx, action, {"tab_id": tab_id}, backend=backend)
+        return await _call_browser_rpc(
+            ctx,
+            "navigate",
+            {"tab_id": tab_id, "url": str(args.get("url") or ""), "wait_for": args.get("wait_for")},
+            backend=backend,
+        )
+
+    async def _browser_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        mode = str(args.get("mode") or "dom").strip().lower()
+        backend = str(args.get("backend") or "auto")
+        tab_id = args.get("tab_id")
+        if mode == "screenshot":
+            return await _call_browser_rpc(ctx, "screenshot", {"tab_id": tab_id, "full_page": bool(args.get("full_page", False))}, backend=backend)
+        if mode == "console":
+            return await _call_browser_rpc(ctx, "console", {"clear": bool(args.get("clear", False)), "level": str(args.get("level") or "all")}, backend="playwright" if backend == "auto" else backend)
+        if mode == "network":
+            return await _call_browser_rpc(ctx, "network", {"clear": bool(args.get("clear", False))}, backend="playwright" if backend == "auto" else backend)
+        if mode == "wait":
+            return await _call_browser_rpc(ctx, "wait", {"tab_id": tab_id, "selector": args.get("selector"), "timeout_ms": int(args.get("timeout_ms") or 10_000)}, backend=backend)
+        return await _call_browser_rpc(ctx, "read_page", {"tab_id": tab_id, "max_chars": int(args.get("max_chars") or 16_000)}, backend=backend)
+
+    async def _browser_act(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        action = str(args.get("action") or "").strip().lower()
+        backend = str(args.get("backend") or "auto")
+        if action not in ("click", "type", "select", "press", "press_key", "hover", "scroll", "eval", "upload"):
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Unknown browser_act action: {action}"}), summary="invalid action")
+        rpc_action = "press_key" if action == "press" else action
+        params = dict(args)
+        params.pop("action", None)
+        return await _call_browser_rpc(ctx, rpc_action, params, backend=backend)
+
+    registry.register(
+        ToolSpec(
+            name="browser_tabs",
+            description="List, open, focus, or close browser tabs (routes to live Chrome/Edge extension first, then persistent Playwright).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "open", "close", "focus"]},
+                    "tab_id": {"type": ["integer", "null"]},
+                    "url": {"type": ["string", "null"]},
+                    "active": {"type": ["boolean", "null"]},
+                    "backend": {"type": ["string", "null"], "enum": ["auto", "extension", "playwright", None]},
+                },
+                "required": ["action"],
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_browser_tabs,
+            mutating=True,
+            worker_allowed=False,
+            source="browser",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="browser_navigate",
+            description="Navigate a browser tab to a URL, or go back/forward/reload.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "url": {"type": ["string", "null"]},
+                    "action": {"type": ["string", "null"], "enum": ["goto", "back", "forward", "reload", None]},
+                    "tab_id": {"type": ["integer", "null"]},
+                    "wait_for": {"type": ["string", "null"], "description": "Optional CSS selector or networkidle/load"},
+                    "backend": {"type": ["string", "null"], "enum": ["auto", "extension", "playwright", None]},
+                },
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_browser_navigate,
+            mutating=True,
+            worker_allowed=False,
+            source="browser",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="browser_inspect",
+            description="Inspect a browser tab: 'dom' (text + numbered [kiri_id] interactive elements), 'screenshot', 'console' errors/logs, 'network' failed HTTP requests, or 'wait'.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "enum": ["dom", "screenshot", "console", "network", "wait"]},
+                    "tab_id": {"type": ["integer", "null"]},
+                    "max_chars": {"type": ["integer", "null"]},
+                    "full_page": {"type": ["boolean", "null"]},
+                    "selector": {"type": ["string", "null"]},
+                    "timeout_ms": {"type": ["integer", "null"]},
+                    "level": {"type": ["string", "null"], "enum": ["all", "warning", "error", None]},
+                    "clear": {"type": ["boolean", "null"]},
+                    "backend": {"type": ["string", "null"], "enum": ["auto", "extension", "playwright", None]},
+                },
+                "required": ["mode"],
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_browser_inspect,
+            mutating=False,
+            worker_allowed=False,
+            source="browser",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="browser_act",
+            description="Act inside a browser tab: click, type, select, press (key), hover, scroll, eval (JavaScript), or upload files.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["click", "type", "select", "press", "hover", "scroll", "eval", "upload"]},
+                    "tab_id": {"type": ["integer", "null"]},
+                    "kiri_id": {"type": ["integer", "null"]},
+                    "selector": {"type": ["string", "null"]},
+                    "text": {"type": ["string", "null"]},
+                    "value": {"type": ["string", "null"]},
+                    "key": {"type": ["string", "null"]},
+                    "submit": {"type": ["boolean", "null"]},
+                    "clear": {"type": ["boolean", "null"]},
+                    "dx": {"type": ["integer", "null"]},
+                    "dy": {"type": ["integer", "null"]},
+                    "code": {"type": ["string", "null"]},
+                    "files": {"type": ["array", "null"], "items": {"type": "string"}},
+                    "backend": {"type": ["string", "null"], "enum": ["auto", "extension", "playwright", None]},
+                },
+                "required": ["action"],
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_browser_act,
+            mutating=True,
+            worker_allowed=False,
+            source="browser",
+        )
+    )
+
+    # ── Backward-compatible hidden aliases ────────────────────────────────────
     async def _list_tabs(_args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         return await _call_browser_rpc(ctx, "list_tabs", {})
 
@@ -430,66 +889,50 @@ def register_web_and_browser_tools(registry: ToolRegistry) -> None:
     async def _focus_tab(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         return await _call_browser_rpc(ctx, "focus_tab", {"tab_id": args.get("tab_id")})
 
-    async def _navigate(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        return await _call_browser_rpc(ctx, "navigate", {"tab_id": args.get("tab_id"), "url": str(args.get("url") or "")})
-
     async def _read_page(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        return await _call_browser_rpc(
-            ctx,
-            "read_page",
-            {"tab_id": args.get("tab_id"), "max_chars": int(args.get("max_chars") or 16_000)},
-        )
+        return await _call_browser_rpc(ctx, "read_page", {"tab_id": args.get("tab_id"), "max_chars": int(args.get("max_chars") or 16_000)})
 
     async def _click(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        return await _call_browser_rpc(
-            ctx,
-            "click",
-            {
-                "tab_id": args.get("tab_id"),
-                "kiri_id": args.get("kiri_id"),
-                "selector": args.get("selector"),
-                "text": args.get("text"),
-            },
-        )
+        return await _call_browser_rpc(ctx, "click", {"tab_id": args.get("tab_id"), "kiri_id": args.get("kiri_id"), "selector": args.get("selector"), "text": args.get("text")})
 
     async def _type(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        return await _call_browser_rpc(
-            ctx,
-            "type",
-            {
-                "tab_id": args.get("tab_id"),
-                "kiri_id": args.get("kiri_id"),
-                "selector": args.get("selector"),
-                "text": str(args.get("text") or ""),
-                "submit": bool(args.get("submit", False)),
-            },
-        )
+        return await _call_browser_rpc(ctx, "type", {"tab_id": args.get("tab_id"), "kiri_id": args.get("kiri_id"), "selector": args.get("selector"), "text": str(args.get("text") or ""), "submit": bool(args.get("submit", False))})
 
     async def _eval(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        return await _call_browser_rpc(
-            ctx,
-            "eval",
-            {"tab_id": args.get("tab_id"), "code": str(args.get("code") or "")},
-        )
+        return await _call_browser_rpc(ctx, "eval", {"tab_id": args.get("tab_id"), "code": str(args.get("code") or "")})
 
-    registry.register(ToolSpec(name="browser_list_tabs", description="List all open tabs in the user's live Chrome/Edge browser via Browser Bridge.", parameters={"type": "object", "properties": {}}, tier=ToolTier.READ_ONLY, handler=_list_tabs, mutating=False, worker_allowed=False, source="browser"))
-    registry.register(ToolSpec(name="browser_open_tab", description="Open a new tab in the user's live Chrome/Edge browser.", parameters={"type": "object", "properties": {"url": {"type": "string"}, "active": {"type": ["boolean", "null"]}}}, tier=ToolTier.SAFE_WRITE, handler=_open_tab, mutating=True, worker_allowed=False, source="browser"))
-    registry.register(ToolSpec(name="browser_close_tab", description="Close a tab by tab_id in the user's live browser.", parameters={"type": "object", "properties": {"tab_id": {"type": "integer"}}}, tier=ToolTier.SAFE_WRITE, handler=_close_tab, mutating=True, worker_allowed=False, source="browser"))
-    registry.register(ToolSpec(name="browser_focus_tab", description="Switch focus to a tab by tab_id in the user's live browser.", parameters={"type": "object", "properties": {"tab_id": {"type": "integer"}}}, tier=ToolTier.SAFE_WRITE, handler=_focus_tab, mutating=True, worker_allowed=False, source="browser"))
-    registry.register(ToolSpec(name="browser_navigate", description="Navigate an existing tab (or active tab when tab_id is null) to a URL.", parameters={"type": "object", "properties": {"tab_id": {"type": ["integer", "null"]}, "url": {"type": "string"}}}, tier=ToolTier.SAFE_WRITE, handler=_navigate, mutating=True, worker_allowed=False, source="browser"))
-    registry.register(ToolSpec(name="browser_read_page", description="Extract clean visible text and numbered interactive elements ([kiri_id]) from a live signed-in browser tab.", parameters={"type": "object", "properties": {"tab_id": {"type": ["integer", "null"]}, "max_chars": {"type": ["integer", "null"]}}}, tier=ToolTier.READ_ONLY, handler=_read_page, mutating=False, worker_allowed=False, source="browser"))
-    registry.register(ToolSpec(name="browser_click", description="Click an element inside a live browser tab by kiri_id (from browser_read_page), CSS selector, or visible text.", parameters={"type": "object", "properties": {"tab_id": {"type": ["integer", "null"]}, "kiri_id": {"type": ["integer", "null"]}, "selector": {"type": ["string", "null"]}, "text": {"type": ["string", "null"]}}}, tier=ToolTier.SAFE_WRITE, handler=_click, mutating=True, worker_allowed=False, source="browser"))
-    registry.register(ToolSpec(name="browser_type", description="Type/fill text into an input inside a live browser tab by kiri_id or CSS selector, with optional Enter submit.", parameters={"type": "object", "properties": {"tab_id": {"type": ["integer", "null"]}, "kiri_id": {"type": ["integer", "null"]}, "selector": {"type": ["string", "null"]}, "text": {"type": "string"}, "submit": {"type": ["boolean", "null"]}}}, tier=ToolTier.SAFE_WRITE, handler=_type, mutating=True, worker_allowed=False, source="browser"))
     async def _scroll(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        return await _call_browser_rpc(ctx, "scroll", {"dx": int(args.get("dx") or 0), "dy": int(args.get("dy") or 600)})
+        return await _call_browser_rpc(ctx, "scroll", {"tab_id": args.get("tab_id"), "dx": int(args.get("dx") or 0), "dy": int(args.get("dy") or 600)})
 
     async def _screenshot(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        return await _call_browser_rpc(ctx, "screenshot", {"full_page": bool(args.get("full_page", False))})
+        return await _call_browser_rpc(ctx, "screenshot", {"tab_id": args.get("tab_id"), "full_page": bool(args.get("full_page", False))})
 
     async def _wait(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        return await _call_browser_rpc(ctx, "wait", {"selector": args.get("selector"), "timeout_ms": int(args.get("timeout_ms") or 10_000)})
+        return await _call_browser_rpc(ctx, "wait", {"tab_id": args.get("tab_id"), "selector": args.get("selector"), "timeout_ms": int(args.get("timeout_ms") or 10_000)})
 
-    registry.register(ToolSpec(name="browser_eval", description="Evaluate a JavaScript expression inside a live browser tab and return its JSON-serializable result.", parameters={"type": "object", "properties": {"tab_id": {"type": ["integer", "null"]}, "code": {"type": "string"}}}, tier=ToolTier.SAFE_WRITE, handler=_eval, mutating=True, worker_allowed=False, source="browser"))
-    registry.register(ToolSpec(name="browser_scroll", description="Scroll the active Playwright/CDP browser viewport vertically or horizontally.", parameters={"type": "object", "properties": {"dy": {"type": ["integer", "null"]}, "dx": {"type": ["integer", "null"]}}}, tier=ToolTier.SAFE_WRITE, handler=_scroll, mutating=True, worker_allowed=False, source="browser"))
-    registry.register(ToolSpec(name="browser_screenshot", description="Capture a visual screenshot of the active Playwright/CDP browser page.", parameters={"type": "object", "properties": {"full_page": {"type": ["boolean", "null"]}}}, tier=ToolTier.READ_ONLY, handler=_screenshot, mutating=False, worker_allowed=False, source="browser"))
-    registry.register(ToolSpec(name="browser_wait", description="Wait for a CSS selector or network idle state in the active browser page.", parameters={"type": "object", "properties": {"selector": {"type": ["string", "null"]}, "timeout_ms": {"type": ["integer", "null"]}}}, tier=ToolTier.READ_ONLY, handler=_wait, mutating=False, worker_allowed=False, source="browser"))
+    for alias_name, fn, tier, mut in (
+        ("browser_list_tabs", _list_tabs, ToolTier.READ_ONLY, False),
+        ("browser_open_tab", _open_tab, ToolTier.SAFE_WRITE, True),
+        ("browser_close_tab", _close_tab, ToolTier.SAFE_WRITE, True),
+        ("browser_focus_tab", _focus_tab, ToolTier.SAFE_WRITE, True),
+        ("browser_read_page", _read_page, ToolTier.READ_ONLY, False),
+        ("browser_click", _click, ToolTier.SAFE_WRITE, True),
+        ("browser_type", _type, ToolTier.SAFE_WRITE, True),
+        ("browser_eval", _eval, ToolTier.SAFE_WRITE, True),
+        ("browser_scroll", _scroll, ToolTier.SAFE_WRITE, True),
+        ("browser_screenshot", _screenshot, ToolTier.READ_ONLY, False),
+        ("browser_wait", _wait, ToolTier.READ_ONLY, False),
+    ):
+        registry.register(
+            ToolSpec(
+                name=alias_name,
+                description=f"Legacy alias for {alias_name}.",
+                parameters={"type": "object", "properties": {}},
+                tier=tier,
+                handler=fn,
+                mutating=mut,
+                worker_allowed=False,
+                source="browser",
+                hidden_from_llm=True,
+            )
+        )

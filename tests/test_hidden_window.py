@@ -106,10 +106,10 @@ def test_sync_rsi_subprocess_run_forwards_hidden_window_flags(
     monkeypatch.setattr(subprocess, "run", _fake_run)
 
     rsi_config.assert_git_repo_root(tmp_path)
-    deployer._git_sync(tmp_path, ["status"])
-    merge_queue._git_sync(tmp_path, ["status"])
-    orchestrator._git_sync(tmp_path, ["status"])
-    verifier._run_git_sync(tmp_path, ["status"])
+    deployer.run_git_sync(tmp_path, ["status"])
+    merge_queue.run_git_sync(tmp_path, ["status"])
+    orchestrator.run_git_sync(tmp_path, ["status"])
+    verifier.run_git_sync(tmp_path, ["status"])
 
     assert len(captured) == 5
     for kwargs in captured:
@@ -208,10 +208,10 @@ def _has_hidden_window_kwarg_unpack(node: ast.Call) -> bool:
 def test_all_targeted_modules_unpack_hidden_window_creationflags_in_ast() -> None:
     expected_counts = {
         "core/rsi/config.py": 1,
-        "core/rsi/deployer.py": 1,
-        "core/rsi/merge_queue.py": 1,
-        "core/rsi/orchestrator.py": 1,
-        "core/rsi/verifier.py": 2,
+        "core/rsi/deployer.py": 0,
+        "core/rsi/merge_queue.py": 0,
+        "core/rsi/orchestrator.py": 0,
+        "core/rsi/verifier.py": 1,
         "core/rsi/native_builder.py": 1,
         "core/rsi/agy_session.py": 2,
         "core/tools/code_intel_tools.py": 3,

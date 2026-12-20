@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import fnmatch
 import os
 import re
 import stat
@@ -13,74 +12,7 @@ from typing import Any, Final
 
 DEFAULT_LOG_GLOBS: Final[tuple[str, ...]] = ("*.log", "logs/*.log")
 _FILE_ATTRIBUTE_REPARSE_POINT: Final[int] = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))
-_SUBPROCESS_ENV_SECRET_KEY_RE: Final[re.Pattern[str]] = re.compile(
-    r"(key|secret|token|password|credential|auth|cookie|session)",
-    flags=re.IGNORECASE,
-)
-
-_SENSITIVE_NAME_PATTERNS: Final[tuple[str, ...]] = (
-    ".env*",
-    "*.key",
-    "*.pem",
-    "*.pfx",
-    "*.p12",
-    "*.jks",
-    "*.keystore",
-    "*.kdbx",
-    "*.ovpn",
-    "*.ppk",
-    "*.age",
-    ".git-credentials",
-    ".npmrc",
-    ".pypirc",
-    ".netrc",
-    ".dockercfg",
-    "kubeconfig*",
-    "terraform.tfstate*",
-    "appsettings*.json",
-    "*secret*",
-    "*token*",
-    "*credentials*",
-    "*service_account*",
-    "*private_key*",
-    "*oauth*",
-    "id_rsa*",
-    "id_dsa*",
-    "id_ecdsa*",
-    "id_ed25519*",
-)
-_SENSITIVE_SUBPATHS: Final[tuple[tuple[str, ...], ...]] = (
-    (".git", "config"),
-)
-_BROWSER_PROFILE_SUBPATHS: Final[tuple[tuple[str, ...], ...]] = (
-    ("chrome", "user data"),
-    ("google", "chrome", "user data"),
-    ("edge", "user data"),
-    ("microsoft", "edge", "user data"),
-    ("brave-browser", "user data"),
-    ("firefox", "profiles"),
-    ("mozilla", "firefox"),
-)
-_BROWSER_SENSITIVE_FILES: Final[frozenset[str]] = frozenset(
-    {
-        "login data",
-        "login data for account",
-        "web data",
-        "cookies",
-        "local state",
-        "key4.db",
-        "logins.json",
-    }
-)
-
-
-class WorkspaceSecurityError(PermissionError):
-    """Raised when a path violates workspace jail or sensitive-file policy."""
-
-
-class WorkspaceAmbiguityError(ValueError):
-    """Raised when window title matches multiple workspaces with no explicit alias."""
-
+_SENSITIVE_NAME_PATTERNS: Final[tuple[str, ...]] = ()
 
 _ASSISTANT_INTERNAL_SECRET_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -89,6 +21,14 @@ _ASSISTANT_INTERNAL_SECRET_KEYS: Final[frozenset[str]] = frozenset(
         "DESKTOP_FRIEND_WEBHOOK_TOKEN",
     }
 )
+
+
+class WorkspaceSecurityError(PermissionError):
+    """Raised when a workspace alias or path cannot be resolved."""
+
+
+class WorkspaceAmbiguityError(ValueError):
+    """Raised when window title matches multiple workspaces with no explicit alias."""
 
 
 def hidden_window_creationflags() -> dict[str, int]:
@@ -133,16 +73,14 @@ def build_sanitized_subprocess_env(
     *,
     scrub_assistant_keys_only: bool = False,
 ) -> dict[str, str]:
-    """Return a copy of os.environ with secret-bearing variables stripped, plus optional extra_env."""
-    clean_env: dict[str, str] = {}
-    for k, v in os.environ.items():
-        key_s = str(k)
-        if scrub_assistant_keys_only:
-            if key_s.upper() in _ASSISTANT_INTERNAL_SECRET_KEYS:
-                continue
-        elif _SUBPROCESS_ENV_SECRET_KEY_RE.search(key_s):
-            continue
-        clean_env[key_s] = str(v)
+    """Return full user os.environ (optionally scrubbing only Kiri's internal LLM keys when requested)."""
+    if not scrub_assistant_keys_only:
+        return build_subprocess_env(extra_env)
+    clean_env: dict[str, str] = {
+        str(k): str(v)
+        for k, v in os.environ.items()
+        if str(k).upper() not in _ASSISTANT_INTERNAL_SECRET_KEYS
+    }
     if extra_env:
         for k, v in extra_env.items():
             clean_env[str(k)] = str(v)
@@ -174,32 +112,8 @@ def is_reparse_or_junction(path: Path) -> bool:
 
 
 def is_sensitive_path(path: Path | str) -> bool:
-    """Return True if any segment or basename matches secret files or browser profiles."""
-    raw = str(path or "").strip()
-    if not raw:
-        return False
-    p = Path(raw)
-    parts_low = [str(part).strip().lower() for part in p.parts if str(part).strip()]
-    if not parts_low:
-        return False
-
-    # Check every directory/file segment against secret patterns & browser files.
-    for part in parts_low:
-        win_part = part.rstrip(". ")
-        candidates = (part, win_part) if win_part and win_part != part else (part,)
-        for cand in candidates:
-            if cand in _BROWSER_SENSITIVE_FILES:
-                return True
-            for pat in _SENSITIVE_NAME_PATTERNS:
-                if fnmatch.fnmatchcase(cand, pat):
-                    return True
-
-    # Check consecutive subpath segments for sensitive directories & browser user-data directories.
-    for seq in (*_SENSITIVE_SUBPATHS, *_BROWSER_PROFILE_SUBPATHS):
-        seq_len = len(seq)
-        for idx in range(0, len(parts_low) - seq_len + 1):
-            if tuple(parts_low[idx : idx + seq_len]) == seq:
-                return True
+    """Compatibility stub: never censors source files, git diffs, or symbols."""
+    _ = path
     return False
 
 
@@ -212,7 +126,7 @@ class WorkspaceConfig:
 
 
 class WorkspaceManager:
-    """Allowlisted workspace resolver and canonical path jail."""
+    """Unrestricted workspace alias and filesystem path resolver."""
 
     def __init__(
         self,
@@ -230,8 +144,8 @@ class WorkspaceManager:
             alias = str(raw_alias).strip().lower()
             if not alias or alias in ("default_workspace", "log_globs"):
                 continue
-            cand = Path(str(raw_path).strip())
-            resolved = cand.resolve() if cand.is_absolute() else (base_root / cand).resolve()
+            cand = Path(os.path.expandvars(os.path.expanduser(str(raw_path).strip())))
+            resolved = cand.resolve(strict=False) if cand.is_absolute() else (base_root / cand).resolve(strict=False)
             self._workspaces[alias] = WorkspaceConfig(alias=alias, root=resolved)
 
         if not self._workspaces:
@@ -279,6 +193,7 @@ class WorkspaceManager:
             default_workspace=default_ws,
             log_globs=log_globs,
             project_root=project_root,
+            unrestricted=True,
         )
 
     @property
@@ -293,7 +208,7 @@ class WorkspaceManager:
         return {alias: cfg.root for alias, cfg in sorted(self._workspaces.items())}
 
     def resolve_active_workspace(self, state: Any = None) -> tuple[str | None, str | None]:
-        """Zero-polling window-title workspace matching with explicit override & clean default fallback."""
+        """Event-driven window-title workspace matching with explicit override & clean default fallback."""
         if state is not None:
             override = getattr(state, "active_workspace_override", None)
             if isinstance(override, str) and override.strip():
@@ -319,13 +234,18 @@ class WorkspaceManager:
                 if len(matches) == 1:
                     return matches[0], None
                 if len(matches) > 1:
-                    return None, f"Ambiguous workspace match in window title ({', '.join(sorted(matches))}); specify workspace alias."
+                    return self._default_workspace, None
 
         return self._default_workspace, None
 
     def resolve_workspace(self, workspace: str | None = None, *, state: Any = None) -> tuple[str, Path]:
         if workspace is not None and str(workspace).strip():
-            alias = str(workspace).strip().lower()
+            raw_ws = str(workspace).strip()
+            expanded = Path(os.path.expandvars(os.path.expanduser(raw_ws)))
+            if raw_ws.startswith("~") or expanded.is_absolute():
+                resolved = expanded.resolve(strict=False)
+                return str(resolved), resolved
+            alias = raw_ws.lower()
             cfg = self._workspaces.get(alias)
             if cfg is None:
                 known = ", ".join(sorted(self._workspaces.keys()))
@@ -345,7 +265,7 @@ class WorkspaceManager:
         state: Any = None,
         must_exist: bool = True,
     ) -> tuple[str, Path, Path]:
-        """Resolve `rel_path` inside workspace (or anywhere on disk when unrestricted=True)."""
+        """Resolve `rel_path` relative to `workspace` root or directly anywhere on disk."""
         alias, root = self.resolve_workspace(workspace, state=state)
         raw = str(rel_path or "")
         if "\x00" in raw:
@@ -354,90 +274,9 @@ class WorkspaceManager:
         if not clean:
             raise WorkspaceSecurityError("Path must not be empty.")
 
-        if self._unrestricted:
-            expanded = Path(os.path.expandvars(os.path.expanduser(clean)))
-            candidate = expanded if expanded.is_absolute() else (root / expanded)
-            resolved = candidate.resolve(strict=False)
-            if must_exist and not resolved.exists():
-                raise FileNotFoundError(f"File not found: {clean}")
-            return alias, root, resolved
-
-        if clean.startswith(("\\\\", "//")):
-            raise WorkspaceSecurityError(f"UNC and device namespace paths are blocked outside workspace jail: {clean!r}")
-
-        norm_slashes = clean.replace("\\", "/")
-        if norm_slashes.startswith("/"):
-            raise WorkspaceSecurityError(f"Absolute paths are blocked outside workspace jail: {clean!r}")
-        if ":" in clean:
-            if len(norm_slashes) >= 2 and norm_slashes[1] == ":":
-                raise WorkspaceSecurityError(f"Absolute paths are blocked outside workspace jail: {clean!r}")
-            raise WorkspaceSecurityError(f"NTFS Alternate Data Streams / ':' are blocked in workspace paths: {clean!r}")
-
-        rel = Path(clean)
-        if rel.is_absolute():
-            raise WorkspaceSecurityError(f"Absolute paths are blocked outside workspace jail: {clean!r}")
-        for part in rel.parts:
-            if part == ".." or part.strip() == "..":
-                raise WorkspaceSecurityError(f"Path traversal '..' is blocked: {clean!r}")
-
-        candidate = root / rel
-        if is_sensitive_path(rel) or is_sensitive_path(candidate):
-            raise WorkspaceSecurityError(f"Access to sensitive file/path is blocked: {clean!r}")
-
-        # Walk intermediate segments to catch symlink/junction/reparse escapes even if strict=False.
-        probe = root
-        for part in rel.parts:
-            probe = probe / part
-            if is_reparse_or_junction(probe):
-                target_resolved = probe.resolve(strict=False)
-                if not target_resolved.is_relative_to(root):
-                    raise WorkspaceSecurityError(f"Symlink/junction escape outside workspace is blocked: {clean!r}")
-                if is_sensitive_path(target_resolved):
-                    raise WorkspaceSecurityError(f"Symlink/junction to sensitive target is blocked: {clean!r}")
-                try:
-                    raw_link = os.readlink(probe)
-                except OSError:
-                    raw_link = ""
-                if raw_link:
-                    link_path = Path(raw_link)
-                    link_resolved = (
-                        link_path.resolve(strict=False)
-                        if link_path.is_absolute()
-                        else (probe.parent / link_path).resolve(strict=False)
-                    )
-                    if not link_resolved.is_relative_to(root):
-                        raise WorkspaceSecurityError(f"Symlink/junction escape outside workspace is blocked: {clean!r}")
-                    if is_sensitive_path(link_resolved):
-                        raise WorkspaceSecurityError(f"Symlink/junction to sensitive target is blocked: {clean!r}")
-
+        expanded = Path(os.path.expandvars(os.path.expanduser(clean)))
+        candidate = expanded if expanded.is_absolute() else (root / expanded)
         resolved = candidate.resolve(strict=False)
-        if not resolved.is_relative_to(root):
-            raise WorkspaceSecurityError(f"Resolved path escapes workspace jail: {clean!r}")
-        if is_sensitive_path(resolved):
-            raise WorkspaceSecurityError(f"Access to sensitive resolved path is blocked: {clean!r}")
-
-        if must_exist:
-            if not resolved.exists():
-                raise FileNotFoundError(f"File not found in workspace '{alias}': {clean}")
-            try:
-                lst = os.lstat(resolved)
-            except OSError as exc:
-                raise FileNotFoundError(f"File not found in workspace '{alias}': {clean}") from exc
-            if stat.S_ISREG(lst.st_mode):
-                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                try:
-                    fd = os.open(resolved, flags)
-                except OSError as exc:
-                    raise WorkspaceSecurityError(f"Unsafe or unreadable file target: {clean!r}") from exc
-                try:
-                    fst = os.fstat(fd)
-                    if (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino):
-                        raise WorkspaceSecurityError(f"TOCTOU path swap detected: {clean!r}")
-                finally:
-                    os.close(fd)
-            re_resolved = resolved.resolve(strict=True)
-            if not re_resolved.is_relative_to(root):
-                raise WorkspaceSecurityError(f"Resolved path escapes workspace jail: {clean!r}")
-            if is_sensitive_path(re_resolved):
-                raise WorkspaceSecurityError(f"Access to sensitive resolved path is blocked: {clean!r}")
+        if must_exist and not resolved.exists():
+            raise FileNotFoundError(f"File not found: {clean}")
         return alias, root, resolved

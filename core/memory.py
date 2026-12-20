@@ -22,12 +22,112 @@ import sqlite_vec
 logger = logging.getLogger(__name__)
 
 MEMORY_CATEGORIES: tuple[str, ...] = (
-    "goals",
-    "habits",
+    "facts",
     "preferences",
+    "goals",
+    "projects",
+    "entities",
+    "decisions",
+    "workflows",
+    "habits",
     "running_jokes",
     "session_logs",
 )
+_DURABLE_CATEGORIES: frozenset[str] = frozenset(c for c in MEMORY_CATEGORIES if c != "session_logs")
+_CODE_FENCE_RE = re.compile(r"```[\s\S]*?```")
+_TRACEBACK_LINE_RE = re.compile(
+    r"^\s*(?:Traceback \(most recent call last\):|File \".+?\", line \d+|at \S+ \(.+?:\d+:\d+\))\s*$",
+    flags=re.MULTILINE,
+)
+_TECH_TOKEN_RE = re.compile(r"[A-Za-z0-9_+#]+(?:[-./][A-Za-z0-9_+#]+)*")
+_RETRIEVAL_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by",
+        "can", "could", "did", "do", "does", "for", "from", "get", "got", "had",
+        "has", "have", "he", "her", "here", "him", "his", "how", "i", "if", "in",
+        "into", "is", "it", "its", "just", "know", "like", "me", "more", "my",
+        "need", "no", "not", "now", "of", "on", "one", "or", "our", "out", "please",
+        "remember", "say", "see", "she", "should", "so", "some", "tell", "than",
+        "that", "the", "their", "them", "then", "there", "these", "they", "thing",
+        "this", "those", "to", "too", "up", "us", "very", "want", "was", "we",
+        "were", "what", "when", "where", "which", "who", "why", "will", "with",
+        "would", "you", "your",
+    }
+)
+
+
+def extract_retrieval_query(text: str, *, max_terms: int = 16) -> tuple[str, list[str]]:
+    """Strip code fences, traceback noise, and stopwords while preserving technical identifiers."""
+    raw = str(text or "")
+    cleaned = _CODE_FENCE_RE.sub(" ", raw)
+    cleaned = _TRACEBACK_LINE_RE.sub(" ", cleaned)
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for match in _TECH_TOKEN_RE.findall(cleaned):
+        tok = match.strip("._-/")
+        if len(tok) < 2 and tok.lower() not in ("c", "r", "go"):
+            continue
+        low = tok.casefold()
+        if low in _RETRIEVAL_STOPWORDS or low in seen:
+            continue
+        # Drop pure numeric line-number noise longer than 5 digits
+        if tok.isdigit() and len(tok) > 5:
+            continue
+        seen.add(low)
+        tokens.append(tok)
+        if len(tokens) >= max_terms:
+            break
+    if not tokens:
+        # Fallback to plain word extraction so short single-word queries never disappear
+        for tok in _WORD_RE.findall(raw):
+            low = tok.casefold()
+            if low and low not in seen:
+                seen.add(low)
+                tokens.append(tok)
+                if len(tokens) >= max_terms:
+                    break
+    return " ".join(tokens), tokens
+
+
+def _normalize_scope(scope: str | None) -> str:
+    clean = str(scope or "global").strip()
+    if not clean:
+        return "global"
+    if clean.lower() == "global":
+        return "global"
+    if clean.lower().startswith("workspace:"):
+        ws_part = clean[len("workspace:"):].strip().replace("\\", "/").rstrip("/")
+        return f"workspace:{ws_part.lower()}" if ws_part else "global"
+    return clean.replace("\\", "/").rstrip("/").lower()
+
+
+def _normalize_entity_tags(tags: Sequence[str] | str | None) -> tuple[str, ...]:
+    if tags is None:
+        return ()
+    raw_items: Iterable[Any]
+    if isinstance(tags, str):
+        stripped = tags.strip()
+        if not stripped:
+            return ()
+        try:
+            parsed = json.loads(stripped)
+            raw_items = parsed if isinstance(parsed, list) else stripped.split(",")
+        except (json.JSONDecodeError, TypeError, ValueError):
+            raw_items = stripped.split(",")
+    elif isinstance(tags, Sequence) and not isinstance(tags, (bytes, bytearray)):
+        raw_items = tags
+    else:
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        clean = " ".join(str(item or "").split()).strip()[:64]
+        if clean and clean.casefold() not in seen:
+            seen.add(clean.casefold())
+            out.append(clean)
+            if len(out) >= 20:
+                break
+    return tuple(out)
 MEMORY_PROVENANCES: tuple[str, ...] = (
     "user_explicit",
     "system_observed",
@@ -660,6 +760,35 @@ class MemoryRecord:
     cortisol_stamp: float = 0.20
     attachment_salience: float = 0.0
     unresolved_tension: float = 0.0
+    pinned: bool = False
+    scope: str = "global"
+    entity_tags: tuple[str, ...] = ()
+    updated_at: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        try:
+            meta_dict = json.loads(self.metadata) if self.metadata else {}
+        except (json.JSONDecodeError, TypeError, ValueError):
+            meta_dict = {}
+        return {
+            "id": self.id,
+            "category": self.category,
+            "content": self.content,
+            "provenance": self.provenance,
+            "importance": self.importance,
+            "pinned": bool(self.pinned),
+            "scope": self.scope,
+            "entity_tags": list(self.entity_tags),
+            "created_at": self.created_at,
+            "updated_at": self.updated_at if self.updated_at is not None else self.created_at,
+            "last_accessed_at": self.last_accessed_at,
+            "valid_from": self.valid_from,
+            "valid_to": self.valid_to,
+            "superseded_by": self.superseded_by,
+            "is_deleted": bool(self.is_deleted),
+            "pending_followup": int(self.pending_followup),
+            "metadata": meta_dict if isinstance(meta_dict, dict) else {},
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -1018,6 +1147,26 @@ def _row_to_memory_record(row: sqlite3.Row) -> MemoryRecord:
             if "unresolved_tension" in keys and row["unresolved_tension"] is not None
             else 0.0
         ),
+        pinned=(
+            bool(row["pinned"])
+            if "pinned" in keys and row["pinned"] is not None
+            else False
+        ),
+        scope=(
+            _normalize_scope(str(row["scope"]))
+            if "scope" in keys and row["scope"] is not None
+            else "global"
+        ),
+        entity_tags=(
+            _normalize_entity_tags(str(row["entity_tags"]))
+            if "entity_tags" in keys and row["entity_tags"] is not None
+            else ()
+        ),
+        updated_at=(
+            float(row["updated_at"])
+            if "updated_at" in keys and row["updated_at"] is not None
+            else float(row["created_at"])
+        ),
     )
 
 
@@ -1060,7 +1209,7 @@ class MemoryStore:
         self._weight_rrf = float(cfg.get("weight_rrf", 0.6))
         self._weight_recency = float(cfg.get("weight_recency", 0.2))
         self._weight_importance = float(cfg.get("weight_importance", 0.2))
-        self._default_limit = max(1, int(cfg.get("default_limit", 5)))
+        self._default_limit = max(1, int(cfg.get("default_limit", 8)))
         self._max_vec_distance = _validate_max_vec_distance(
             cfg.get("max_vec_distance", DEFAULT_MAX_VEC_DISTANCE)
         )
@@ -1095,6 +1244,9 @@ class MemoryStore:
 
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
+        self._read_local = threading.local()
+        self._read_conns: set[sqlite3.Connection] = set()
+        self._read_conns_lock = threading.Lock()
 
     @property
     def embedder(self) -> Embedder:
@@ -1155,6 +1307,48 @@ class MemoryStore:
         conn.execute("PRAGMA temp_store=MEMORY")
         return conn
 
+    def _open_read_connection(self) -> sqlite3.Connection:
+        assert isinstance(self.db_path, Path)
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=5.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.enable_load_extension(True)
+        try:
+            sqlite_vec.load(conn)
+        finally:
+            conn.enable_load_extension(False)
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        return conn
+
+    def _read_conn(self) -> sqlite3.Connection:
+        """Return a thread-local read-only WAL connection (or writer conn for :memory:)."""
+        if self._conn is None:
+            raise RuntimeError("MemoryStore is not initialized; call initialize() first.")
+        if not isinstance(self.db_path, Path):
+            return self._conn
+        conn: sqlite3.Connection | None = getattr(self._read_local, "conn", None)
+        if conn is None:
+            conn = self._open_read_connection()
+            self._read_local.conn = conn
+            with self._read_conns_lock:
+                self._read_conns.add(conn)
+        return conn
+
+    @contextmanager
+    def _read_ctx(self) -> Iterator[sqlite3.Connection]:
+        """Concurrent WAL read context; serializes only for :memory: databases."""
+        if not isinstance(self.db_path, Path):
+            with self._lock:
+                yield self._require_conn()
+        else:
+            yield self._read_conn()
+
     def _require_conn(self) -> sqlite3.Connection:
         if self._conn is None:
             raise RuntimeError("MemoryStore is not initialized; call initialize() first.")
@@ -1204,7 +1398,11 @@ class MemoryStore:
                     superseded_by    INTEGER NULL REFERENCES memories(id) ON DELETE SET NULL,
                     is_deleted       INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0, 1)),
                     pending_followup INTEGER NOT NULL DEFAULT 0 CHECK (pending_followup IN (0, 1)),
-                    metadata         TEXT NOT NULL DEFAULT '{}'
+                    metadata         TEXT NOT NULL DEFAULT '{}',
+                    pinned           INTEGER NOT NULL DEFAULT 0,
+                    scope            TEXT NOT NULL DEFAULT 'global',
+                    entity_tags      TEXT NOT NULL DEFAULT '[]',
+                    updated_at       REAL NULL
                 )
                 """,
                 """
@@ -1297,29 +1495,30 @@ class MemoryStore:
                 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
                     content,
                     category UNINDEXED,
+                    entity_tags,
                     content='memories',
                     content_rowid='id',
-                    tokenize='unicode61'
+                    tokenize="porter unicode61 tokenchars '_-./'"
                 )
                 """,
                 """
                 CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
-                    INSERT INTO memories_fts(rowid, content, category)
-                    VALUES (new.id, new.content, new.category);
+                    INSERT INTO memories_fts(rowid, content, category, entity_tags)
+                    VALUES (new.id, new.content, new.category, COALESCE(new.entity_tags, '[]'));
                 END
                 """,
                 """
                 CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
-                    INSERT INTO memories_fts(memories_fts, rowid, content, category)
-                    VALUES ('delete', old.id, old.content, old.category);
+                    INSERT INTO memories_fts(memories_fts, rowid, content, category, entity_tags)
+                    VALUES ('delete', old.id, old.content, old.category, COALESCE(old.entity_tags, '[]'));
                 END
                 """,
                 """
-                CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE OF content, category ON memories BEGIN
-                    INSERT INTO memories_fts(memories_fts, rowid, content, category)
-                    VALUES ('delete', old.id, old.content, old.category);
-                    INSERT INTO memories_fts(rowid, content, category)
-                    VALUES (new.id, new.content, new.category);
+                CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE OF content, category, entity_tags ON memories BEGIN
+                    INSERT INTO memories_fts(memories_fts, rowid, content, category, entity_tags)
+                    VALUES ('delete', old.id, old.content, old.category, COALESCE(old.entity_tags, '[]'));
+                    INSERT INTO memories_fts(rowid, content, category, entity_tags)
+                    VALUES (new.id, new.content, new.category, COALESCE(new.entity_tags, '[]'));
                 END
                 """,
                 f"""
@@ -1657,10 +1856,82 @@ class MemoryStore:
                         conn.execute(
                             "ALTER TABLE memories ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}'"
                         )
+                    if "pinned" not in mem_cols:
+                        conn.execute(
+                            "ALTER TABLE memories ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0"
+                        )
+                    if "scope" not in mem_cols:
+                        conn.execute(
+                            "ALTER TABLE memories ADD COLUMN scope TEXT NOT NULL DEFAULT 'global'"
+                        )
+                    if "entity_tags" not in mem_cols:
+                        conn.execute(
+                            "ALTER TABLE memories ADD COLUMN entity_tags TEXT NOT NULL DEFAULT '[]'"
+                        )
+                    if "updated_at" not in mem_cols:
+                        conn.execute(
+                            "ALTER TABLE memories ADD COLUMN updated_at REAL NULL"
+                        )
+                        conn.execute(
+                            "UPDATE memories SET updated_at = created_at WHERE updated_at IS NULL"
+                        )
                     conn.execute(
                         "CREATE INDEX IF NOT EXISTS idx_memories_pending_followup "
                         "ON memories(pending_followup, is_deleted, valid_to, created_at DESC)"
                     )
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_memories_scope_pinned "
+                        "ON memories(is_deleted, valid_to, pinned DESC, scope)"
+                    )
+                    # Upgrade legacy memories_fts tokenizer/columns if needed
+                    mfts_row = conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memories_fts'"
+                    ).fetchone()
+                    mfts_sql = str(mfts_row["sql"] or "") if mfts_row is not None else ""
+                    if "porter" not in mfts_sql.lower() or "entity_tags" not in mfts_sql.lower():
+                        conn.execute("DROP TRIGGER IF EXISTS memories_ai")
+                        conn.execute("DROP TRIGGER IF EXISTS memories_ad")
+                        conn.execute("DROP TRIGGER IF EXISTS memories_au")
+                        conn.execute("DROP TABLE IF EXISTS memories_fts")
+                        conn.execute(
+                            """
+                            CREATE VIRTUAL TABLE memories_fts USING fts5(
+                                content,
+                                category UNINDEXED,
+                                entity_tags,
+                                content='memories',
+                                content_rowid='id',
+                                tokenize="porter unicode61 tokenchars '_-./'"
+                            )
+                            """
+                        )
+                        conn.execute(
+                            """
+                            CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN
+                                INSERT INTO memories_fts(rowid, content, category, entity_tags)
+                                VALUES (new.id, new.content, new.category, COALESCE(new.entity_tags, '[]'));
+                            END
+                            """
+                        )
+                        conn.execute(
+                            """
+                            CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN
+                                INSERT INTO memories_fts(memories_fts, rowid, content, category, entity_tags)
+                                VALUES ('delete', old.id, old.content, old.category, COALESCE(old.entity_tags, '[]'));
+                            END
+                            """
+                        )
+                        conn.execute(
+                            """
+                            CREATE TRIGGER memories_au AFTER UPDATE OF content, category, entity_tags ON memories BEGIN
+                                INSERT INTO memories_fts(memories_fts, rowid, content, category, entity_tags)
+                                VALUES ('delete', old.id, old.content, old.category, COALESCE(old.entity_tags, '[]'));
+                                INSERT INTO memories_fts(rowid, content, category, entity_tags)
+                                VALUES (new.id, new.content, new.category, COALESCE(new.entity_tags, '[]'));
+                            END
+                            """
+                        )
+                        conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
 
                     act_tbl_row = conn.execute(
                         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'assistant_activity_log'"
@@ -2163,13 +2434,15 @@ class MemoryStore:
                     for ddl in (
                         """
                         CREATE TABLE IF NOT EXISTS chat_threads (
-                            id              TEXT PRIMARY KEY,
-                            title           TEXT NOT NULL DEFAULT 'New Chat',
-                            workspace_path  TEXT NOT NULL DEFAULT '',
-                            trust_mode      TEXT NOT NULL DEFAULT 'full_auto',
-                            pinned          INTEGER NOT NULL DEFAULT 0,
-                            created_at      TEXT NOT NULL,
-                            updated_at      TEXT NOT NULL
+                            id                  TEXT PRIMARY KEY,
+                            title               TEXT NOT NULL DEFAULT 'New Chat',
+                            workspace_path      TEXT NOT NULL DEFAULT '',
+                            trust_mode          TEXT NOT NULL DEFAULT 'full_auto',
+                            pinned              INTEGER NOT NULL DEFAULT 0,
+                            summary_md          TEXT NOT NULL DEFAULT '',
+                            summarized_up_to_id INTEGER NOT NULL DEFAULT 0,
+                            created_at          TEXT NOT NULL,
+                            updated_at          TEXT NOT NULL
                         )
                         """,
                         """
@@ -2239,6 +2512,94 @@ class MemoryStore:
                     ):
                         conn.execute(ddl)
                     now_v6 = _format_utc_iso(_to_utc_datetime(None, self._clock))
+                    # v7 idempotent thread compaction & FTS5 search upgrades
+                    thr_cols = {
+                        str(r["name"])
+                        for r in conn.execute("PRAGMA table_info(chat_threads)").fetchall()
+                    }
+                    if "summary_md" not in thr_cols:
+                        conn.execute("ALTER TABLE chat_threads ADD COLUMN summary_md TEXT NOT NULL DEFAULT ''")
+                    if "summarized_up_to_id" not in thr_cols:
+                        conn.execute("ALTER TABLE chat_threads ADD COLUMN summarized_up_to_id INTEGER NOT NULL DEFAULT 0")
+
+                    tm_fts_existed = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_messages_fts'"
+                    ).fetchone() is not None
+                    for fts_ddl in (
+                        """
+                        CREATE VIRTUAL TABLE IF NOT EXISTS thread_messages_fts USING fts5(
+                            content,
+                            thread_id UNINDEXED,
+                            role UNINDEXED,
+                            content='thread_messages',
+                            content_rowid='id',
+                            tokenize="porter unicode61 tokenchars '_-./'"
+                        )
+                        """,
+                        """
+                        CREATE TRIGGER IF NOT EXISTS thread_messages_ai AFTER INSERT ON thread_messages BEGIN
+                            INSERT INTO thread_messages_fts(rowid, content, thread_id, role)
+                            VALUES (new.id, new.content, new.thread_id, new.role);
+                        END
+                        """,
+                        """
+                        CREATE TRIGGER IF NOT EXISTS thread_messages_ad AFTER DELETE ON thread_messages BEGIN
+                            INSERT INTO thread_messages_fts(thread_messages_fts, rowid, content, thread_id, role)
+                            VALUES ('delete', old.id, old.content, old.thread_id, old.role);
+                        END
+                        """,
+                        """
+                        CREATE TRIGGER IF NOT EXISTS thread_messages_au AFTER UPDATE OF content ON thread_messages BEGIN
+                            INSERT INTO thread_messages_fts(thread_messages_fts, rowid, content, thread_id, role)
+                            VALUES ('delete', old.id, old.content, old.thread_id, old.role);
+                            INSERT INTO thread_messages_fts(rowid, content, thread_id, role)
+                            VALUES (new.id, new.content, new.thread_id, new.role);
+                        END
+                        """,
+                    ):
+                        conn.execute(fts_ddl)
+                    if not tm_fts_existed:
+                        conn.execute("INSERT INTO thread_messages_fts(thread_messages_fts) VALUES('rebuild')")
+
+                    ed_fts_existed = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='episodic_diary_fts'"
+                    ).fetchone() is not None
+                    for fts_ddl in (
+                        """
+                        CREATE VIRTUAL TABLE IF NOT EXISTS episodic_diary_fts USING fts5(
+                            entry_text,
+                            highlights_json,
+                            diary_date UNINDEXED,
+                            content='episodic_diary',
+                            content_rowid='id',
+                            tokenize="porter unicode61 tokenchars '_-./'"
+                        )
+                        """,
+                        """
+                        CREATE TRIGGER IF NOT EXISTS episodic_diary_ai AFTER INSERT ON episodic_diary BEGIN
+                            INSERT INTO episodic_diary_fts(rowid, entry_text, highlights_json, diary_date)
+                            VALUES (new.id, new.entry_text, new.highlights_json, new.diary_date);
+                        END
+                        """,
+                        """
+                        CREATE TRIGGER IF NOT EXISTS episodic_diary_ad AFTER DELETE ON episodic_diary BEGIN
+                            INSERT INTO episodic_diary_fts(episodic_diary_fts, rowid, entry_text, highlights_json, diary_date)
+                            VALUES ('delete', old.id, old.entry_text, old.highlights_json, old.diary_date);
+                        END
+                        """,
+                        """
+                        CREATE TRIGGER IF NOT EXISTS episodic_diary_au AFTER UPDATE OF entry_text, highlights_json ON episodic_diary BEGIN
+                            INSERT INTO episodic_diary_fts(episodic_diary_fts, rowid, entry_text, highlights_json, diary_date)
+                            VALUES ('delete', old.id, old.entry_text, old.highlights_json, old.diary_date);
+                            INSERT INTO episodic_diary_fts(rowid, entry_text, highlights_json, diary_date)
+                            VALUES (new.id, new.entry_text, new.highlights_json, new.diary_date);
+                        END
+                        """,
+                    ):
+                        conn.execute(fts_ddl)
+                    if not ed_fts_existed:
+                        conn.execute("INSERT INTO episodic_diary_fts(episodic_diary_fts) VALUES('rebuild')")
+
                     conn.execute(
                         """
                         INSERT OR IGNORE INTO chat_threads (
@@ -2277,68 +2638,50 @@ class MemoryStore:
                                     str(lr["created_at"] or now_v6),
                                 ),
                             )
+                        if not legacy_rows:
+                            legacy_turns = conn.execute(
+                                """
+                                SELECT role, content, pose, used_vision, source_trust, subvocal, created_at
+                                FROM chat_turns
+                                ORDER BY created_at ASC, id ASC
+                                """
+                            ).fetchall()
+                            for lt in legacy_turns:
+                                conn.execute(
+                                    """
+                                    INSERT INTO thread_messages (
+                                        thread_id, role, content, pose, mood, subvocal, source,
+                                        provider, model, used_vision, tool_traces_json, attachments_json, created_at
+                                    ) VALUES ('default', ?, ?, ?, '', ?, ?, '', '', ?, '[]', '[]', ?)
+                                    """,
+                                    (
+                                        str(lt["role"]),
+                                        str(lt["content"]),
+                                        str(lt["pose"] or ""),
+                                        str(lt["subvocal"] or ""),
+                                        str(lt["source_trust"] or "user_explicit"),
+                                        int(lt["used_vision"] or 0),
+                                        str(lt["created_at"] or now_v6),
+                                    ),
+                                )
                     conn.execute(
-                        "INSERT OR REPLACE INTO memory_meta(key, value) VALUES ('schema_version', '6')"
+                        "INSERT OR REPLACE INTO memory_meta(key, value) VALUES ('schema_version', '7')"
                     )
-                    rsi_row = conn.execute(
-                        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'rsi_runs'"
-                    ).fetchone()
-                    rsi_sql = str(rsi_row["sql"] or "") if rsi_row is not None else ""
-                    if rsi_sql and "'cancelled'" not in rsi_sql:
-                        conn.execute("DROP TABLE IF EXISTS rsi_runs_new")
-                        conn.execute(
-                            """
-                            CREATE TABLE rsi_runs_new (
-                                id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-                                created_at          TEXT NOT NULL,
-                                updated_at          TEXT NOT NULL,
-                                slug                TEXT NOT NULL,
-                                title               TEXT NOT NULL,
-                                trigger_source      TEXT NOT NULL CHECK (trigger_source IN ('self_diagnosis', 'user_request')),
-                                status              TEXT NOT NULL CHECK (status IN (
-                                    'diagnosing', 'planning', 'building', 'verifying',
-                                    'ready_to_merge', 'merged', 'rejected', 'failed', 'rolled_back', 'cancelled'
-                                )),
-                                proposal_json       TEXT NOT NULL,
-                                agy_conversation_id TEXT NULL,
-                                transcript_json     TEXT NULL,
-                                worktree_path       TEXT NULL,
-                                branch_name         TEXT NULL,
-                                base_sha            TEXT NULL,
-                                diff_stat           TEXT NULL,
-                                verification_json   TEXT NULL,
-                                error               TEXT NULL
-                            )
-                            """
-                        )
-                        conn.execute(
-                            """
-                            INSERT INTO rsi_runs_new (
-                                id, created_at, updated_at, slug, title, trigger_source, status,
-                                proposal_json, agy_conversation_id, transcript_json,
-                                worktree_path, branch_name, base_sha, diff_stat, verification_json, error
-                            )
-                            SELECT
-                                id, created_at, updated_at, slug, title, trigger_source, status,
-                                proposal_json, agy_conversation_id, transcript_json,
-                                worktree_path, branch_name, base_sha, diff_stat, verification_json, error
-                            FROM rsi_runs
-                            """
-                        )
-                        conn.execute("DROP TABLE rsi_runs")
-                        conn.execute("ALTER TABLE rsi_runs_new RENAME TO rsi_runs")
-                        conn.execute(
-                            "CREATE INDEX IF NOT EXISTS idx_rsi_runs_created ON rsi_runs(created_at DESC, id DESC)"
-                        )
-                        conn.execute(
-                            "CREATE INDEX IF NOT EXISTS idx_rsi_runs_status ON rsi_runs(status, updated_at DESC)"
-                        )
             except BaseException:
                 if opened_here:
                     self.close()
                 raise
 
     def close(self) -> None:
+        with self._read_conns_lock:
+            readers = list(self._read_conns)
+            self._read_conns.clear()
+        for rconn in readers:
+            try:
+                rconn.close()
+            except sqlite3.Error:
+                pass
+        self._read_local = threading.local()
         with self._lock:
             if self._conn is not None:
                 self._conn.close()
@@ -2395,6 +2738,9 @@ class MemoryStore:
         cortisol_stamp: float = 0.20,
         attachment_salience: float = 0.0,
         unresolved_tension: float = 0.0,
+        pinned: bool = False,
+        scope: str = "global",
+        entity_tags: Sequence[str] | str | None = None,
     ) -> MemoryRecord:
         clean_content = str(content).strip()
         if not clean_content:
@@ -2405,6 +2751,10 @@ class MemoryStore:
         cat, prov = self._validate_provenance_and_category(category, provenance)
         ts = float(self._clock() if now is None else now)
         pending_int = 1 if bool(pending_followup) else 0
+        pinned_int = 1 if bool(pinned) else 0
+        norm_scope = _normalize_scope(scope)
+        norm_tags = _normalize_entity_tags(entity_tags)
+        tags_json = json.dumps(list(norm_tags), ensure_ascii=False)
         meta_json = _serialize_metadata(metadata)
         val_c = max(-1.0, min(1.0, float(valence) if math.isfinite(float(valence)) else 0.0))
         aro_c = max(0.0, min(1.0, float(arousal) if math.isfinite(float(arousal)) else 0.35))
@@ -2421,9 +2771,10 @@ class MemoryStore:
                     category, content, provenance, importance,
                     created_at, last_accessed_at, valid_from, valid_to,
                     superseded_by, is_deleted, pending_followup, metadata,
-                    valence, arousal, cortisol_stamp, attachment_salience, unresolved_tension
+                    valence, arousal, cortisol_stamp, attachment_salience, unresolved_tension,
+                    pinned, scope, entity_tags, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     cat,
@@ -2440,6 +2791,10 @@ class MemoryStore:
                     cort_c,
                     att_c,
                     tens_c,
+                    pinned_int,
+                    norm_scope,
+                    tags_json,
+                    ts,
                 ),
             )
             mem_id = int(cur.lastrowid)
@@ -2451,10 +2806,147 @@ class MemoryStore:
         return _row_to_memory_record(row)
 
     def get_memory(self, memory_id: int) -> MemoryRecord | None:
-        with self._lock:
-            conn = self._require_conn()
+        with self._read_ctx() as conn:
             row = conn.execute("SELECT * FROM memories WHERE id = ?", (int(memory_id),)).fetchone()
         return _row_to_memory_record(row) if row is not None else None
+
+    def update_memory(
+        self,
+        memory_id: int,
+        *,
+        content: str | None = None,
+        category: str | None = None,
+        importance: int | None = None,
+        pinned: bool | None = None,
+        scope: str | None = None,
+        entity_tags: Sequence[str] | str | None = None,
+        metadata: Mapping[str, Any] | str | None = None,
+        now: float | None = None,
+    ) -> MemoryRecord | None:
+        """Update a memory record in place, atomically keeping FTS5 and vec_memories in sync."""
+        mid = int(memory_id)
+        ts = float(self._clock() if now is None else now)
+        new_content: str | None = None
+        serialized_vec: bytes | None = None
+        if content is not None:
+            new_content = str(content).strip()
+            if not new_content:
+                raise ValueError("Memory content must not be empty.")
+            serialized_vec = sqlite_vec.serialize_float32(self._embedder.embed(new_content))
+        if category is not None:
+            cat = _normalize_category(category)
+            if cat not in MEMORY_CATEGORIES:
+                raise ValueError(f"Unknown memory category: {category!r}")
+        else:
+            cat = None
+        if importance is not None and (
+            isinstance(importance, bool) or not isinstance(importance, int) or not (1 <= importance <= 10)
+        ):
+            raise ValueError(f"importance must be an integer between 1 and 10, got {importance!r}")
+
+        with self._write_tx() as conn:
+            existing = conn.execute("SELECT * FROM memories WHERE id = ?", (mid,)).fetchone()
+            if existing is None:
+                return None
+            sets: list[str] = ["updated_at = ?"]
+            params: list[Any] = [ts]
+            if new_content is not None:
+                sets.append("content = ?")
+                params.append(new_content)
+            if cat is not None:
+                sets.append("category = ?")
+                params.append(cat)
+            if importance is not None:
+                sets.append("importance = ?")
+                params.append(importance)
+            if pinned is not None:
+                sets.append("pinned = ?")
+                params.append(1 if bool(pinned) else 0)
+            if scope is not None:
+                sets.append("scope = ?")
+                params.append(_normalize_scope(scope))
+            if entity_tags is not None:
+                sets.append("entity_tags = ?")
+                params.append(json.dumps(list(_normalize_entity_tags(entity_tags)), ensure_ascii=False))
+            if metadata is not None:
+                sets.append("metadata = ?")
+                params.append(_serialize_metadata(metadata))
+            params.append(mid)
+            conn.execute(f"UPDATE memories SET {', '.join(sets)} WHERE id = ?", params)
+            if serialized_vec is not None:
+                conn.execute("DELETE FROM vec_memories WHERE memory_id = ?", (mid,))
+                conn.execute(
+                    "INSERT INTO vec_memories(memory_id, embedding) VALUES (?, ?)",
+                    (mid, serialized_vec),
+                )
+            row = conn.execute("SELECT * FROM memories WHERE id = ?", (mid,)).fetchone()
+        return _row_to_memory_record(row) if row is not None else None
+
+    def pin_memory(self, memory_id: int, pinned: bool = True) -> bool:
+        """Toggle the pinned flag on an active memory."""
+        ts = float(self._clock())
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                "UPDATE memories SET pinned = ?, updated_at = ? WHERE id = ? AND is_deleted = 0",
+                (1 if bool(pinned) else 0, ts, int(memory_id)),
+            )
+            return cur.rowcount > 0
+
+    def find_similar_memories(
+        self,
+        content: str,
+        *,
+        max_distance: float = 0.25,
+        limit: int = 5,
+        categories: Sequence[str] | str | None = None,
+    ) -> list[tuple[MemoryRecord, float]]:
+        """Fast sqlite-vec KNN deduplication lookup returning (record, cosine_distance)."""
+        clean = str(content or "").strip()
+        eff_limit = max(0, int(limit))
+        if not clean or eff_limit <= 0:
+            return []
+        threshold = _validate_max_vec_distance(max_distance)
+        cat_list = _normalize_categories_filter(categories)
+        if cat_list == []:
+            return []
+        q_vec = self._embedder.embed(clean)
+        q_norm_sq = sum(float(v) * float(v) for v in q_vec)
+        if not q_vec or not math.isfinite(q_norm_sq) or q_norm_sq <= 1e-12:
+            return []
+        q_bytes = sqlite_vec.serialize_float32(q_vec)
+
+        filter_clauses = ["m.is_deleted = 0", "m.valid_to IS NULL", "m.provenance != 'external_untrusted'"]
+        filter_params: list[Any] = []
+        if cat_list is not None:
+            placeholders = ",".join("?" for _ in cat_list)
+            filter_clauses.append(f"m.category IN ({placeholders})")
+            filter_params.extend(cat_list)
+        filter_sql = " AND ".join(filter_clauses)
+
+        with self._read_ctx() as conn:
+            try:
+                total_vec = int(conn.execute("SELECT COUNT(*) FROM vec_memories_rowids").fetchone()[0])
+            except sqlite3.OperationalError:
+                total_vec = int(conn.execute("SELECT COUNT(*) FROM vec_memories").fetchone()[0])
+            if total_vec <= 0:
+                return []
+            k = min(max(eff_limit * 4, 20), total_vec, _SQLITE_VEC_MAX_K)
+            rows = conn.execute(
+                f"SELECT m.*, v.distance AS distance "
+                f"FROM vec_memories v JOIN memories m ON m.id = v.memory_id "
+                f"WHERE v.embedding MATCH ? AND k = ? AND {filter_sql} "
+                f"ORDER BY v.distance ASC",
+                [q_bytes, k, *filter_params],
+            ).fetchall()
+        out: list[tuple[MemoryRecord, float]] = []
+        for r in rows:
+            dist = r["distance"]
+            if dist is None or not math.isfinite(float(dist)) or float(dist) > threshold:
+                continue
+            out.append((_row_to_memory_record(r), float(dist)))
+            if len(out) >= eff_limit:
+                break
+        return out
 
     def list_memories(
         self,
@@ -2483,14 +2975,189 @@ class MemoryStore:
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = (
             f"SELECT * FROM memories {where_sql} "
-            "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+            "ORDER BY pinned DESC, importance DESC, created_at DESC, id DESC LIMIT ? OFFSET ?"
         )
         params.extend([int(limit), max(0, int(offset))])
 
-        with self._lock:
-            conn = self._require_conn()
+        with self._read_ctx() as conn:
             rows = conn.execute(sql, params).fetchall()
         return [_row_to_memory_record(r) for r in rows]
+
+    def list_active_memories(
+        self,
+        *,
+        limit: int = 80,
+        category: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """JSON-ready list of active memories (used by web_server and tools)."""
+        cats = [category] if (category and str(category).strip().lower() != "all") else None
+        return [r.to_dict() for r in self.list_memories(categories=cats, limit=limit)]
+
+    def search_memories(self, query: str, *, limit: int = 40) -> list[dict[str, Any]]:
+        """JSON-ready hybrid memory search results (used by web_server)."""
+        hits = self.retrieve_on_demand(query, limit=limit, touch_accessed=False)
+        out: list[dict[str, Any]] = []
+        for h in hits:
+            d = h.memory.to_dict()
+            d["score"] = round(float(h.score), 4)
+            out.append(d)
+        return out
+
+    def list_diary_entries(self, *, limit: int = 30) -> list[dict[str, Any]]:
+        """Alias for list_episodic_diary (used by web_server)."""
+        return self.list_episodic_diary(limit=limit)
+
+    def list_activity_log(self, *, days: int | None = 14, limit: int = 60) -> list[dict[str, Any]]:
+        """Alias for get_activity_log (used by web_server)."""
+        return self.get_activity_log(days=days, limit=limit)
+
+    def synthesize_profile_block(
+        self,
+        *,
+        workspace_path: str = "",
+        max_items: int = 16,
+    ) -> str:
+        """Synthesize a crisp prompt block of pinned & high-importance user/workspace memories."""
+        eff_max = max(0, int(max_items))
+        if eff_max <= 0:
+            return ""
+        ws_norm = _normalize_scope(f"workspace:{workspace_path}") if str(workspace_path or "").strip() else ""
+        with self._read_ctx() as conn:
+            if ws_norm and ws_norm != "global":
+                rows = conn.execute(
+                    """
+                    SELECT * FROM memories
+                    WHERE is_deleted = 0 AND valid_to IS NULL
+                      AND provenance != 'external_untrusted'
+                      AND category != 'session_logs'
+                      AND (scope = 'global' OR scope = ? OR pinned = 1)
+                    ORDER BY pinned DESC,
+                             CASE WHEN scope = ? THEN 0 ELSE 1 END ASC,
+                             importance DESC,
+                             created_at DESC
+                    LIMIT ?
+                    """,
+                    (ws_norm, ws_norm, eff_max),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM memories
+                    WHERE is_deleted = 0 AND valid_to IS NULL
+                      AND provenance != 'external_untrusted'
+                      AND category != 'session_logs'
+                      AND (pinned = 1 OR (scope = 'global' AND importance >= 6))
+                    ORDER BY pinned DESC, importance DESC, created_at DESC
+                    LIMIT ?
+                    """,
+                    (eff_max,),
+                ).fetchall()
+        if not rows:
+            return ""
+        lines: list[str] = ["[USER & WORKSPACE PROFILE]"]
+        for r in rows:
+            pin_mark = "★ " if r["pinned"] else ""
+            cat = str(r["category"])
+            content = " ".join(str(r["content"]).split())[:220]
+            scope_val = str(r["scope"] or "global")
+            scope_tag = f" ({scope_val})" if scope_val != "global" else ""
+            lines.append(f"- {pin_mark}[{cat}{scope_tag}] {content}")
+        return "\n".join(lines)
+
+    def search_all_memory(
+        self,
+        query: str,
+        *,
+        scope: str = "all",
+        category: str | None = None,
+        workspace_path: str = "",
+        limit: int = 10,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Unified search across structured memories, chat threads (FTS5), and episodic diary (FTS5)."""
+        clean_q, tokens = extract_retrieval_query(query)
+        eff_limit = max(1, min(50, int(limit)))
+        eff_scope = str(scope or "all").strip().lower()
+        results: dict[str, list[dict[str, Any]]] = {
+            "memories": [],
+            "threads": [],
+            "diary": [],
+        }
+        if not clean_q and not tokens:
+            return results
+
+        if eff_scope in ("all", "memories", "memory"):
+            cats = [category] if (category and str(category).strip().lower() != "all") else None
+            mem_hits = self.retrieve_on_demand(
+                query,
+                categories=cats,
+                workspace_path=workspace_path,
+                limit=eff_limit,
+                touch_accessed=False,
+            )
+            results["memories"] = [
+                {**h.memory.to_dict(), "score": round(float(h.score), 4)}
+                for h in mem_hits
+            ]
+
+        fts_expr = " OR ".join(f'"{tok}"' for tok in tokens) if tokens else ""
+        if fts_expr and eff_scope in ("all", "threads", "chats"):
+            with self._read_ctx() as conn:
+                try:
+                    t_rows = conn.execute(
+                        """
+                        SELECT tm.id, tm.thread_id, t.title AS thread_title, tm.role,
+                               tm.content, tm.created_at, bm25(thread_messages_fts) AS score
+                        FROM thread_messages_fts
+                        JOIN thread_messages tm ON tm.id = thread_messages_fts.rowid
+                        LEFT JOIN chat_threads t ON t.id = tm.thread_id
+                        WHERE thread_messages_fts MATCH ?
+                        ORDER BY score ASC, tm.id DESC
+                        LIMIT ?
+                        """,
+                        (fts_expr, eff_limit),
+                    ).fetchall()
+                    results["threads"] = [
+                        {
+                            "message_id": int(r["id"]),
+                            "thread_id": str(r["thread_id"]),
+                            "thread_title": str(r["thread_title"] or r["thread_id"]),
+                            "role": str(r["role"]),
+                            "snippet": str(r["content"])[:280],
+                            "created_at": _normalize_iso_ts(r["created_at"], self._clock),
+                        }
+                        for r in t_rows
+                    ]
+                except sqlite3.OperationalError:
+                    results["threads"] = []
+
+        if fts_expr and eff_scope in ("all", "diary", "journal"):
+            with self._read_ctx() as conn:
+                try:
+                    d_rows = conn.execute(
+                        """
+                        SELECT ed.id, ed.diary_date, ed.entry_text, ed.highlights_json,
+                               bm25(episodic_diary_fts) AS score
+                        FROM episodic_diary_fts
+                        JOIN episodic_diary ed ON ed.id = episodic_diary_fts.rowid
+                        WHERE episodic_diary_fts MATCH ?
+                        ORDER BY score ASC, ed.diary_date DESC
+                        LIMIT ?
+                        """,
+                        (fts_expr, eff_limit),
+                    ).fetchall()
+                    results["diary"] = [
+                        {
+                            "id": int(r["id"]),
+                            "diary_date": str(r["diary_date"]),
+                            "entry_text": str(r["entry_text"])[:320],
+                            "highlights": json.loads(str(r["highlights_json"] or "[]")),
+                        }
+                        for r in d_rows
+                    ]
+                except (sqlite3.OperationalError, json.JSONDecodeError):
+                    results["diary"] = []
+
+        return results
 
     def list_active_compact(
         self,
@@ -2514,13 +3181,19 @@ class MemoryStore:
         sql = (
             f"SELECT id, category, content FROM memories WHERE {where_sql} "
             "ORDER BY "
+            "pinned DESC, "
             "CASE category "
-            "WHEN 'goals' THEN 0 "
-            "WHEN 'habits' THEN 1 "
-            "WHEN 'preferences' THEN 2 "
-            "WHEN 'running_jokes' THEN 3 "
-            "ELSE 4 END ASC, "
-            "created_at DESC, id DESC LIMIT ?"
+            "WHEN 'facts' THEN 0 "
+            "WHEN 'preferences' THEN 1 "
+            "WHEN 'goals' THEN 2 "
+            "WHEN 'projects' THEN 3 "
+            "WHEN 'decisions' THEN 4 "
+            "WHEN 'entities' THEN 5 "
+            "WHEN 'workflows' THEN 6 "
+            "WHEN 'habits' THEN 7 "
+            "WHEN 'running_jokes' THEN 8 "
+            "ELSE 9 END ASC, "
+            "importance DESC, created_at DESC, id DESC LIMIT ?"
         )
         params.append(int(limit))
 
@@ -2925,9 +3598,13 @@ class MemoryStore:
         touch_accessed: bool = True,
         now: float | None = None,
         max_vec_distance: float | None = None,
+        scope: str | None = None,
+        workspace_path: str = "",
         affect_query: Sequence[float] | None = None,
         vagal_mood_repair: bool = False,
     ) -> list[MemorySearchResult]:
+        # Affective slot hijacking removed; kwargs retained solely for caller compatibility.
+        del affect_query, vagal_mood_repair
         eff_limit = self._default_limit if limit is None else int(limit)
         eff_max_vec_distance = (
             self._max_vec_distance
@@ -2938,38 +3615,15 @@ class MemoryStore:
         if not str(query).strip() or eff_limit <= 0 or cat_list == []:
             return []
 
-        a_t: tuple[float, float, float, float] | None = None
-        a_eff: tuple[float, float, float, float] | None = None
-        a_t_norm = 0.0
-        w_aff = 0.0
-        if affect_query is not None:
-            if len(affect_query) != 4:
-                raise ValueError(f"affect_query must have length 4, got {len(affect_query)}")
-            coerced: list[float] = []
-            for raw_c in affect_query:
-                if isinstance(raw_c, bool):
-                    coerced.append(0.0)
-                    continue
-                try:
-                    vf = float(raw_c)
-                except (TypeError, ValueError):
-                    vf = 0.0
-                if not math.isfinite(vf):
-                    vf = 0.0
-                coerced.append(max(-1.0, min(1.0, vf)))
-            a_t = (coerced[0], coerced[1], coerced[2], coerced[3])
-            norm_sq = sum(c * c for c in a_t)
-            a_t_norm = math.sqrt(norm_sq)
-            w_aff = max(0.0, min(0.28, 0.28 * norm_sq))
-            if vagal_mood_repair:
-                # Josephson, Singer, & Salovey (1996) vagal mood-repair target vector (§5.1.2)
-                a_eff = (0.65, -0.30, -0.60, 0.50)
-                w_aff = max(w_aff, 0.20)
-            else:
-                a_eff = a_t
-
         ts = float(self._clock() if now is None else now)
-        tokens = _WORD_RE.findall(str(query))
+        clean_query, tokens = extract_retrieval_query(str(query))
+        embed_input = clean_query or str(query).strip()
+
+        ws_scope = (
+            _normalize_scope(f"workspace:{workspace_path}")
+            if str(workspace_path or "").strip()
+            else (_normalize_scope(scope) if scope and scope.lower() not in ("all", "global") else "")
+        )
 
         filter_clauses = ["m.is_deleted = 0", "m.provenance != 'external_untrusted'"]
         filter_params: list[Any] = []
@@ -2979,50 +3633,69 @@ class MemoryStore:
             placeholders = ",".join("?" for _ in cat_list)
             filter_clauses.append(f"m.category IN ({placeholders})")
             filter_params.extend(cat_list)
+        if scope and str(scope).strip().lower() not in ("all", ""):
+            norm_s = _normalize_scope(scope)
+            if norm_s == "global":
+                filter_clauses.append("m.scope = 'global'")
+            else:
+                filter_clauses.append("(m.scope = ? OR m.scope = 'global')")
+                filter_params.append(norm_s)
         filter_sql = " AND ".join(filter_clauses)
 
         fts_ranks: dict[int, int] = {}
         vec_ranks: dict[int, int] = {}
-        affect_pool_ids: list[int] = []
-        # (importance, last_accessed_at, created_at, valence, arousal, cortisol_stamp, attachment_salience, unresolved_tension)
-        meta_by_id: dict[int, tuple[int, float, float, float, float, float, float, float]] = {}
-        q_vec = self._embedder.embed(str(query))
+        # (importance, created_at, category, pinned, scope)
+        meta_by_id: dict[int, tuple[int, float, str, bool, str]] = {}
+        q_vec = self._embedder.embed(embed_input)
         q_norm_sq = sum(float(v) * float(v) for v in q_vec)
         has_valid_q_vec = bool(q_vec) and math.isfinite(q_norm_sq) and q_norm_sq > 1e-12
         q_vec_bytes = sqlite_vec.serialize_float32(q_vec) if has_valid_q_vec else None
 
-        def _extract_meta(row: sqlite3.Row) -> tuple[int, float, float, float, float, float, float, float]:
+        def _extract_meta(row: sqlite3.Row) -> tuple[int, float, str, bool, str]:
+            keys = row.keys()
             return (
                 int(row["importance"]),
-                float(row["last_accessed_at"]),
                 float(row["created_at"]),
-                float(row["valence"]) if row["valence"] is not None else 0.0,
-                float(row["arousal"]) if row["arousal"] is not None else 0.35,
-                float(row["cortisol_stamp"]) if row["cortisol_stamp"] is not None else 0.20,
-                float(row["attachment_salience"]) if row["attachment_salience"] is not None else 0.0,
-                float(row["unresolved_tension"]) if row["unresolved_tension"] is not None else 0.0,
+                str(row["category"]),
+                bool(row["pinned"]) if "pinned" in keys and row["pinned"] is not None else False,
+                _normalize_scope(str(row["scope"])) if "scope" in keys and row["scope"] is not None else "global",
             )
 
-        with self._lock:
-            conn = self._require_conn()
-
+        with self._read_ctx() as conn:
             if tokens:
-                fts_expr = " OR ".join(f'"{tok}"' for tok in tokens)
                 fts_pool = max(eff_limit * 6, 40)
                 fts_sql = (
                     f"SELECT m.id, bm25(memories_fts) AS bm25_score, "
-                    f"m.importance, m.last_accessed_at, m.created_at, "
-                    f"m.valence, m.arousal, m.cortisol_stamp, m.attachment_salience, m.unresolved_tension "
+                    f"m.importance, m.created_at, m.category, m.pinned, m.scope "
                     f"FROM memories_fts "
                     f"JOIN memories m ON m.id = memories_fts.rowid "
                     f"WHERE memories_fts MATCH ? AND {filter_sql} "
                     f"ORDER BY bm25_score ASC, m.id DESC LIMIT ?"
                 )
-                fts_rows = conn.execute(fts_sql, [fts_expr, *filter_params, fts_pool]).fetchall()
-                for idx, r in enumerate(fts_rows, start=1):
-                    mid = int(r["id"])
-                    fts_ranks[mid] = idx
-                    meta_by_id[mid] = _extract_meta(r)
+                ranked_fts_ids: list[int] = []
+                # Tier 1: high-precision AND query when multiple terms exist
+                if len(tokens) >= 2:
+                    and_expr = " AND ".join(f'"{tok}"' for tok in tokens[:6])
+                    try:
+                        for r in conn.execute(fts_sql, [and_expr, *filter_params, fts_pool]).fetchall():
+                            mid = int(r["id"])
+                            if mid not in fts_ranks:
+                                ranked_fts_ids.append(mid)
+                                fts_ranks[mid] = len(ranked_fts_ids)
+                                meta_by_id[mid] = _extract_meta(r)
+                    except sqlite3.OperationalError:
+                        pass
+                # Tier 2: broad OR fallback to fill pool
+                or_expr = " OR ".join(f'"{tok}"' for tok in tokens)
+                try:
+                    for r in conn.execute(fts_sql, [or_expr, *filter_params, fts_pool]).fetchall():
+                        mid = int(r["id"])
+                        if mid not in fts_ranks:
+                            ranked_fts_ids.append(mid)
+                            fts_ranks[mid] = len(ranked_fts_ids)
+                            meta_by_id[mid] = _extract_meta(r)
+                except sqlite3.OperationalError:
+                    pass
 
             if has_valid_q_vec and q_vec_bytes is not None:
                 try:
@@ -3034,15 +3707,13 @@ class MemoryStore:
                     k = min(target_vec_hits, total_vec_rows, _SQLITE_VEC_MAX_K)
                     knn_sql = (
                         f"SELECT v.memory_id AS id, v.distance AS distance, "
-                        f"m.importance, m.last_accessed_at, m.created_at, "
-                        f"m.valence, m.arousal, m.cortisol_stamp, m.attachment_salience, m.unresolved_tension "
+                        f"m.importance, m.created_at, m.category, m.pinned, m.scope "
                         f"FROM vec_memories v "
                         f"JOIN memories m ON m.id = v.memory_id "
                         f"WHERE v.embedding MATCH ? AND k = ? AND {filter_sql} "
                         f"ORDER BY v.distance ASC"
                     )
                     vec_rows = conn.execute(knn_sql, [q_vec_bytes, k, *filter_params]).fetchall()
-
                     max_knn_k = min(total_vec_rows, _SQLITE_VEC_MAX_K)
                     while (
                         len(vec_rows) < eff_limit
@@ -3051,24 +3722,6 @@ class MemoryStore:
                     ):
                         k = min(k * 4, max_knn_k)
                         vec_rows = conn.execute(knn_sql, [q_vec_bytes, k, *filter_params]).fetchall()
-
-                    if (
-                        len(vec_rows) < eff_limit
-                        and not (vec_rows and float(vec_rows[-1]["distance"]) > eff_max_vec_distance)
-                        and (total_vec_rows > k or eff_limit > _SQLITE_VEC_MAX_K)
-                    ):
-                        fallback_sql = (
-                            f"SELECT m.id AS id, vec_distance_cosine(v.embedding, ?) AS distance, "
-                            f"m.importance, m.last_accessed_at, m.created_at, "
-                            f"m.valence, m.arousal, m.cortisol_stamp, m.attachment_salience, m.unresolved_tension "
-                            f"FROM memories m "
-                            f"JOIN vec_memories v ON v.memory_id = m.id "
-                            f"WHERE {filter_sql} "
-                            f"ORDER BY distance ASC LIMIT ?"
-                        )
-                        vec_rows = conn.execute(
-                            fallback_sql, [q_vec_bytes, *filter_params, max(target_vec_hits, eff_limit)]
-                        ).fetchall()
 
                     filtered_vec_rows = [
                         r
@@ -3082,47 +3735,17 @@ class MemoryStore:
                         vec_ranks[mid] = idx
                         meta_by_id.setdefault(mid, _extract_meta(r))
 
-            if a_t is not None and (a_t_norm > 0.35 or vagal_mood_repair):
-                affect_sql = (
-                    f"SELECT m.id, m.importance, m.last_accessed_at, m.created_at, "
-                    f"m.valence, m.arousal, m.cortisol_stamp, m.attachment_salience, m.unresolved_tension "
-                    f"FROM memories m "
-                    f"WHERE {filter_sql} "
-                    f"AND (ABS(m.valence) > 0.05 OR m.attachment_salience > 0.05 "
-                    f"OR m.unresolved_tension > 0.05 OR m.cortisol_stamp > 0.35) "
-                    f"ORDER BY (ABS(m.valence) + m.attachment_salience + m.unresolved_tension) DESC, m.id DESC "
-                    f"LIMIT 20"
-                )
-                affect_rows = conn.execute(affect_sql, [*filter_params]).fetchall()
-                for r in affect_rows:
-                    mid = int(r["id"])
-                    affect_pool_ids.append(mid)
-                    meta_by_id.setdefault(mid, _extract_meta(r))
-
-            candidate_ids = list(dict.fromkeys([*fts_ranks.keys(), *vec_ranks.keys(), *affect_pool_ids]))
+            candidate_ids = list(dict.fromkeys([*fts_ranks.keys(), *vec_ranks.keys()]))
             if not candidate_ids:
                 return []
 
             max_rrf = 2.0 / (self._rrf_k + 1.0)
-            a_eff_norm = math.sqrt(sum(c * c for c in a_eff)) if a_eff is not None else 0.0
-            # (mid, final_score, rrf_score, recency_score, importance_score, fts_rank, vec_rank, created_at, res, intrusive, valence, cortisol)
-            scored_meta: list[
-                tuple[int, float, float, float, float, int | None, int | None, float, float, bool, float, float]
-            ] = []
+            scored_meta: list[tuple[int, float, float, float, float, int | None, int | None, float]] = []
             for mid in candidate_ids:
                 meta = meta_by_id.get(mid)
                 if meta is None:
                     continue
-                (
-                    importance,
-                    last_accessed_at,
-                    created_at,
-                    v_m,
-                    a_m,
-                    c_m,
-                    b_m,
-                    u_m,
-                ) = meta
+                importance, created_at, cat, is_pinned, mem_scope = meta
                 fts_rank = fts_ranks.get(mid)
                 vec_rank = vec_ranks.get(mid)
                 rrf_raw = (
@@ -3130,120 +3753,41 @@ class MemoryStore:
                     + (1.0 / (self._rrf_k + vec_rank) if vec_rank is not None else 0.0)
                 )
                 rrf_score = rrf_raw / max_rrf if max_rrf > 0.0 else 0.0
-                hours = max(0.0, (ts - last_accessed_at) / 3600.0)
-                recency_score = self._recency_decay ** hours
+                # Durable categories never decay with time; only ephemeral session_logs decay via created_at.
+                if cat == "session_logs":
+                    hours = max(0.0, (ts - created_at) / 3600.0)
+                    recency_score = self._recency_decay ** hours
+                else:
+                    recency_score = 1.0
                 importance_score = (max(1, min(10, importance)) - 1) / 9.0
-                base_score = (
+                pin_boost = 0.15 if is_pinned else 0.0
+                scope_boost = 0.12 if (ws_scope and mem_scope == ws_scope) else 0.0
+                final_score = (
                     self._weight_rrf * rrf_score
                     + self._weight_recency * recency_score
                     + self._weight_importance * importance_score
+                    + pin_boost
+                    + scope_boost
                 )
-
-                if a_eff is None:
-                    final_score = base_score
-                    res = 0.0
-                    is_intrusive = False
-                else:
-                    v_c = max(-1.0, min(1.0, v_m))
-                    a_c = max(0.0, min(1.0, a_m))
-                    c_c = max(0.0, min(1.0, c_m))
-                    b_c = max(0.0, min(1.0, b_m))
-                    u_c = max(0.0, min(1.0, u_m))
-                    a_mem = (v_c, 2.0 * a_c - 1.0, 2.0 * c_c - 1.0, 2.0 * b_c - 1.0)
-                    mem_norm = math.sqrt(sum(c * c for c in a_mem))
-                    if a_eff_norm > 1e-9 and mem_norm > 1e-9:
-                        dot = sum(x * y for x, y in zip(a_eff, a_mem))
-                        cos_sim = max(-1.0, min(1.0, dot / (a_eff_norm * mem_norm)))
-                        res = 0.5 * (1.0 + cos_sim)
-                    else:
-                        res = 0.5
-                    base_weight = max(0.0, 1.0 - w_aff - 0.10 * u_c)
-                    zeigarnik_term = 0.10 * u_c if rrf_score > 0.12 else 0.0
-                    final_score = base_weight * base_score + w_aff * res + zeigarnik_term
-                    has_affective_stamp = (
-                        abs(v_c) >= 0.25 or u_c >= 0.25 or b_c >= 0.25 or c_c >= 0.55
-                    )
-                    is_intrusive = bool(
-                        has_affective_stamp
-                        and (w_aff * res + 0.10 * u_c > 0.40 * rrf_score)
-                        and (rrf_score < 0.35)
-                    )
-
                 scored_meta.append(
-                    (
-                        mid,
-                        final_score,
-                        rrf_score,
-                        recency_score,
-                        importance_score,
-                        fts_rank,
-                        vec_rank,
-                        created_at,
-                        res,
-                        is_intrusive,
-                        v_m,
-                        c_m,
-                    )
+                    (mid, final_score, rrf_score, recency_score, importance_score, fts_rank, vec_rank, created_at)
                 )
 
-            scored_meta.sort(
-                key=lambda item: (
-                    item[1],
-                    item[2],
-                    item[7],
-                    item[0],
-                ),
-                reverse=True,
-            )
+            scored_meta.sort(key=lambda item: (item[1], item[2], item[7], item[0]), reverse=True)
             top_scored = scored_meta[:eff_limit]
-
-            # Josephson / Damasio 25% incongruent soothing mood-repair sample when mood-repair is active
-            if vagal_mood_repair and a_eff is not None and eff_limit >= 2 and len(scored_meta) > eff_limit:
-                repair_quota = max(1, eff_limit // 4)
-                existing_soothing = sum(
-                    1 for item in top_scored if item[10] > 0.35 and item[11] <= 0.45
-                )
-                if existing_soothing < repair_quota:
-                    repair_candidates = [
-                        item
-                        for item in scored_meta[eff_limit:]
-                        if item[10] > 0.35 and item[11] <= 0.45 and item[8] >= 0.65
-                    ]
-                    repair_candidates.sort(key=lambda item: (item[8], item[1]), reverse=True)
-                    needed = min(repair_quota - existing_soothing, len(repair_candidates))
-                    if needed > 0:
-                        top_scored = [*top_scored[: eff_limit - needed], *repair_candidates[:needed]]
-
             top_ids = [item[0] for item in top_scored]
 
             rows_by_id: dict[int, MemoryRecord] = {}
-            chunk_size = 500
-            for start in range(0, len(top_ids), chunk_size):
-                chunk = top_ids[start : start + chunk_size]
+            for start in range(0, len(top_ids), 500):
+                chunk = top_ids[start : start + 500]
                 placeholders = ",".join("?" for _ in chunk)
-                fetched = conn.execute(
-                    f"SELECT * FROM memories WHERE id IN ({placeholders})",
-                    chunk,
-                ).fetchall()
+                fetched = conn.execute(f"SELECT * FROM memories WHERE id IN ({placeholders})", chunk).fetchall()
                 for row in fetched:
                     rec = _row_to_memory_record(row)
                     rows_by_id[rec.id] = rec
 
         top_results: list[MemorySearchResult] = []
-        for (
-            mid,
-            final_score,
-            rrf_score,
-            recency_score,
-            importance_score,
-            fts_rank,
-            vec_rank,
-            _created_at,
-            aff_res,
-            is_intrusive,
-            _v_m,
-            _c_m,
-        ) in top_scored:
+        for mid, final_score, rrf_score, recency_score, importance_score, fts_rank, vec_rank, _ in top_scored:
             rec = rows_by_id.get(mid)
             if rec is None:
                 continue
@@ -3256,8 +3800,8 @@ class MemoryStore:
                     importance_score=importance_score,
                     fts_rank=fts_rank,
                     vec_rank=vec_rank,
-                    affective_resonance=aff_res,
-                    intrusive=is_intrusive,
+                    affective_resonance=0.0,
+                    intrusive=False,
                 )
             )
 
@@ -3401,8 +3945,9 @@ class MemoryStore:
         used_vision: bool = False,
         created_at: float | None = None,
         mirror_default_thread: bool = True,
+        thread_id: str = "default",
     ) -> dict[str, Any]:
-        """Persist a chat transcript message and prune rows past chat_history_max_rows."""
+        """Unified wrapper delegating to `thread_messages` on `thread_id` (default `'default'`)."""
         clean_role = str(role).strip().lower()
         if clean_role not in VALID_CHAT_ROLES:
             raise ValueError(f"Invalid chat role: {role!r}")
@@ -3416,127 +3961,58 @@ class MemoryStore:
         source_val = str(source or "chat").strip() or "chat"
         provider_val = str(provider or "").strip()
         model_val = str(model or "").strip()
-        vision_int = 1 if used_vision else 0
+        if not mirror_default_thread:
+            # Caller already persisted directly into thread_messages; skip duplicate insert.
+            return {
+                "id": 0,
+                "thread_id": str(thread_id or "default").strip() or "default",
+                "role": clean_role,
+                "content": clean_content,
+                "text": clean_content,
+                "pose": pose_val or None,
+                "mood": mood_val or None,
+                "source": source_val,
+                "provider": provider_val,
+                "model": model_val,
+                "used_vision": bool(used_vision),
+                "created_at": ts_iso,
+                "ts": ts_val,
+            }
+        saved = self.append_thread_message(
+            thread_id,
+            role=clean_role,
+            content=clean_content,
+            pose=pose_val,
+            mood=mood_val,
+            source=source_val,
+            provider=provider_val,
+            model=model_val,
+            used_vision=bool(used_vision),
+            created_at=ts_iso,
+        )
+        saved["ts"] = ts_val
+        return saved
 
-        with self._write_tx() as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO chat_messages (
-                    role, content, pose, mood, source, provider, model, used_vision, created_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    clean_role,
-                    clean_content,
-                    pose_val,
-                    mood_val,
-                    source_val,
-                    provider_val,
-                    model_val,
-                    vision_int,
-                    ts_val,
-                ),
-            )
-            row_id = int(cur.lastrowid)
-            conn.execute(
-                """
-                DELETE FROM chat_messages
-                WHERE id NOT IN (
-                    SELECT id FROM chat_messages
-                    ORDER BY created_at DESC, id DESC
-                    LIMIT ?
-                )
-                """,
-                (self._chat_history_max_rows,),
-            )
-            if mirror_default_thread:
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO chat_threads (
-                        id, title, workspace_path, trust_mode, pinned, created_at, updated_at
-                    ) VALUES ('default', 'Main Chat', '', 'full_auto', 1, ?, ?)
-                    """,
-                    (ts_iso, ts_iso),
-                )
-                conn.execute(
-                    """
-                    INSERT INTO thread_messages (
-                        thread_id, role, content, pose, mood, subvocal, source,
-                        provider, model, used_vision, tool_traces_json, attachments_json, created_at
-                    ) VALUES ('default', ?, ?, ?, ?, '', ?, ?, ?, ?, '[]', '[]', ?)
-                    """,
-                    (
-                        clean_role,
-                        clean_content,
-                        pose_val,
-                        mood_val,
-                        source_val,
-                        provider_val,
-                        model_val,
-                        vision_int,
-                        ts_iso,
-                    ),
-                )
-                conn.execute(
-                    "UPDATE chat_threads SET updated_at = ? WHERE id = 'default'",
-                    (ts_iso,),
-                )
-
-        return {
-            "id": row_id,
-            "role": clean_role,
-            "text": clean_content,
-            "pose": pose_val or None,
-            "mood": mood_val or None,
-            "source": source_val,
-            "provider": provider_val,
-            "model": model_val,
-            "used_vision": bool(used_vision),
-            "ts": ts_val,
-        }
-
-    def list_chat_messages(self, *, limit: int = 100) -> list[dict[str, Any]]:
-        """Return up to `limit` persisted chat messages in chronological order."""
+    def list_chat_messages(self, *, limit: int = 100, thread_id: str = "default") -> list[dict[str, Any]]:
+        """Unified wrapper reading chronological messages from `thread_messages`."""
         eff_limit = max(0, int(limit))
         if eff_limit <= 0:
             return []
-        with self._lock:
-            conn = self._require_conn()
-            rows = conn.execute(
-                """
-                SELECT id, role, content, pose, mood, source, provider, model, used_vision, created_at
-                FROM chat_messages
-                ORDER BY created_at DESC, id DESC
-                LIMIT ?
-                """,
-                (eff_limit,),
-            ).fetchall()
+        msgs = self.list_thread_messages(thread_id, limit=eff_limit)
         out: list[dict[str, Any]] = []
-        for row in reversed(rows):
-            pose_str = str(row["pose"] or "").strip()
-            mood_str = str(row["mood"] or "").strip()
-            out.append(
-                {
-                    "id": int(row["id"]),
-                    "role": str(row["role"]),
-                    "text": str(row["content"]),
-                    "pose": pose_str or None,
-                    "mood": mood_str or None,
-                    "source": str(row["source"] or "chat"),
-                    "provider": str(row["provider"] or ""),
-                    "model": str(row["model"] or ""),
-                    "used_vision": bool(row["used_vision"]),
-                    "ts": float(row["created_at"]),
-                }
-            )
+        for m in msgs:
+            try:
+                ts_f = _to_unix_ts(m.get("created_at"), self._clock)
+            except (TypeError, ValueError):
+                ts_f = float(self._clock())
+            out.append({**m, "ts": ts_f})
         return out
 
-    def clear_chat_messages(self) -> int:
-        """Delete all persisted chat transcript messages and return the removed row count."""
-        with self._write_tx() as conn:
-            cur = conn.execute("DELETE FROM chat_messages")
-            return int(cur.rowcount or 0)
+    get_recent_chat_messages = list_chat_messages
+
+    def clear_chat_messages(self, *, thread_id: str = "default") -> int:
+        """Delete persisted messages for `thread_id` (default `'default'`)."""
+        return self.clear_thread_messages(thread_id)
 
     def append_chat_turn(
         self,
@@ -3553,8 +4029,10 @@ class MemoryStore:
         affect_valence: float = 0.0,
         affect_arousal: float = 0.35,
         affect_snapshot: Mapping[str, Any] | str | None = None,
+        thread_id: str = "default",
     ) -> int:
-        """Append a chat turn with BEGIN IMMEDIATE...COMMIT and prune rows beyond max_rows."""
+        """Unified wrapper delegating chat turns to `thread_messages` on `thread_id`."""
+        del max_rows, hesitation_ms, affect_valence, affect_arousal, affect_snapshot
         clean_role = str(role).strip().lower()
         if clean_role not in VALID_CHAT_TURN_ROLES:
             raise ValueError(f"Invalid chat turn role: {role!r}")
@@ -3564,54 +4042,20 @@ class MemoryStore:
         trust = str(source_trust).strip().lower()
         if trust not in VALID_CHAT_TURN_TRUSTS:
             raise ValueError(f"Invalid chat turn source_trust: {source_trust!r}")
-        if isinstance(max_rows, bool) or int(max_rows) <= 0:
-            raise ValueError(f"max_rows must be a positive integer, got {max_rows!r}")
-        keep_rows = int(max_rows)
-        pose_val = str(pose).strip() if pose is not None and str(pose).strip() else None
-        vision_int = 1 if used_vision else 0
         created_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
-        subvocal_clean = str(subvocal or "").strip()[:360]
-        hes_ms = 0 if isinstance(hesitation_ms, bool) else max(0, int(hesitation_ms))
-        aff_v = max(-1.0, min(1.0, float(affect_valence) if math.isfinite(float(affect_valence)) else 0.0))
-        aff_a = max(0.0, min(1.0, float(affect_arousal) if math.isfinite(float(affect_arousal)) else 0.35))
-        aff_snap_json = _serialize_metadata(affect_snapshot)
+        saved = self.append_thread_message(
+            thread_id,
+            role=clean_role,
+            content=clean_content,
+            pose=str(pose).strip() if pose else "",
+            subvocal=str(subvocal or "").strip()[:360],
+            source=trust,
+            used_vision=bool(used_vision),
+            created_at=created_iso,
+        )
+        return int(saved["id"])
 
-        with self._write_tx() as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO chat_turns (
-                    created_at, role, content, pose, used_vision, source_trust,
-                    subvocal, hesitation_ms, affect_valence, affect_arousal, affect_snapshot_json
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    created_iso,
-                    clean_role,
-                    clean_content,
-                    pose_val,
-                    vision_int,
-                    trust,
-                    subvocal_clean,
-                    hes_ms,
-                    aff_v,
-                    aff_a,
-                    aff_snap_json,
-                ),
-            )
-            row_id = int(cur.lastrowid)
-            conn.execute(
-                """
-                DELETE FROM chat_turns
-                WHERE id NOT IN (
-                    SELECT id FROM chat_turns
-                    ORDER BY created_at DESC, id DESC
-                    LIMIT ?
-                )
-                """,
-                (keep_rows,),
-            )
-        return row_id
+    record_chat_turn = append_chat_turn
 
     def get_recent_chat_turns(
         self,
@@ -3619,65 +4063,57 @@ class MemoryStore:
         max_age_hours: float | None = 24.0,
         *,
         now: float | int | datetime | str | None = None,
+        thread_id: str = "default",
     ) -> list[dict[str, Any]]:
-        """Return recent persisted chat turns in chronological order."""
+        """Unified wrapper returning recent chronological turns from `thread_messages`."""
         eff_limit = int(limit)
         if eff_limit <= 0:
             return []
-
-        clauses: list[str] = []
-        params: list[Any] = []
+        tid = str(thread_id or "default").strip() or "default"
+        clauses = ["thread_id = ?", "role IN ('user', 'assistant')"]
+        params: list[Any] = [tid]
         if max_age_hours is not None:
             now_utc = _to_utc_datetime(now, self._clock)
             cutoff_utc = now_utc - timedelta(hours=max(0.0, float(max_age_hours)))
             clauses.append("created_at >= ?")
             params.append(_format_utc_iso(cutoff_utc))
-
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = (
-            "SELECT id, created_at, role, content, pose, used_vision, source_trust, "
-            "subvocal, hesitation_ms, affect_valence, affect_arousal, affect_snapshot_json "
-            f"FROM chat_turns {where_sql} "
+            "SELECT id, created_at, role, content, pose, used_vision, source, subvocal "
+            f"FROM thread_messages WHERE {' AND '.join(clauses)} "
             "ORDER BY created_at DESC, id DESC LIMIT ?"
         )
         params.append(eff_limit)
-
-        with self._lock:
-            conn = self._require_conn()
+        with self._read_ctx() as conn:
             rows = conn.execute(sql, params).fetchall()
-
         out: list[dict[str, Any]] = []
         for row in reversed(rows):
-            pose_str = str(row["pose"]).strip() if row["pose"] is not None and str(row["pose"]).strip() else None
-            raw_snap = str(row["affect_snapshot_json"] or "{}")
-            try:
-                parsed_snap = json.loads(raw_snap)
-            except (json.JSONDecodeError, TypeError, ValueError):
-                parsed_snap = {}
+            src = str(row["source"] or "chat")
+            trust = src if src in VALID_CHAT_TURN_TRUSTS else (
+                "user_explicit" if str(row["role"]) == "user" else "assistant_inferred"
+            )
+            pose_str = str(row["pose"] or "").strip() or None
             out.append(
                 {
                     "id": int(row["id"]),
-                    "created_at": str(row["created_at"]),
+                    "created_at": _normalize_iso_ts(row["created_at"], self._clock),
                     "role": str(row["role"]),
                     "content": str(row["content"]),
                     "pose": pose_str,
                     "used_vision": bool(row["used_vision"]),
-                    "source_trust": str(row["source_trust"] or "user_explicit"),
+                    "source_trust": trust,
                     "subvocal": str(row["subvocal"] or ""),
-                    "hesitation_ms": int(row["hesitation_ms"] or 0),
-                    "affect_valence": float(row["affect_valence"] if row["affect_valence"] is not None else 0.0),
-                    "affect_arousal": float(row["affect_arousal"] if row["affect_arousal"] is not None else 0.35),
-                    "affect_snapshot": parsed_snap if isinstance(parsed_snap, dict) else {},
-                    "affect_snapshot_json": raw_snap,
+                    "hesitation_ms": 0,
+                    "affect_valence": 0.0,
+                    "affect_arousal": 0.35,
+                    "affect_snapshot": {},
+                    "affect_snapshot_json": "{}",
                 }
             )
         return out
 
-    def clear_chat_turns(self) -> int:
-        """Delete all persisted chat turns and return the removed row count."""
-        with self._write_tx() as conn:
-            cur = conn.execute("DELETE FROM chat_turns")
-            return int(cur.rowcount or 0)
+    def clear_chat_turns(self, *, thread_id: str = "default") -> int:
+        """Delete persisted turns for `thread_id` (default `'default'`)."""
+        return self.clear_thread_messages(thread_id)
 
     def save_runtime_state(self, snapshot: Mapping[str, Any]) -> None:
         """Persist compact JSON runtime state snapshot into memory_meta."""
@@ -4034,13 +4470,17 @@ class MemoryStore:
         limit: int = 40,
         days: int | None = 7,
         now: float | int | datetime | str | None = None,
+        thread_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Return recent trusted chat_turns strictly where role == 'user' and source_trust == 'user_explicit'."""
+        """Return recent user messages from unified `thread_messages`."""
         eff_limit = max(0, int(limit))
         if eff_limit <= 0:
             return []
-        clauses = ["role = 'user'", "source_trust = 'user_explicit'"]
+        clauses = ["role = 'user'", "source != 'external_untrusted'"]
         params: list[Any] = []
+        if thread_id:
+            clauses.append("thread_id = ?")
+            params.append(str(thread_id).strip())
         if days is not None:
             now_utc = _to_utc_datetime(now, self._clock)
             cutoff = now_utc - timedelta(days=max(0, int(days)))
@@ -4048,20 +4488,19 @@ class MemoryStore:
             params.append(_format_utc_iso(cutoff))
         where_sql = " AND ".join(clauses)
         sql = (
-            f"SELECT id, created_at, role, content, source_trust FROM chat_turns "
+            f"SELECT id, created_at, role, content, source FROM thread_messages "
             f"WHERE {where_sql} ORDER BY created_at DESC, id DESC LIMIT ?"
         )
         params.append(eff_limit)
-        with self._lock:
-            conn = self._require_conn()
+        with self._read_ctx() as conn:
             rows = conn.execute(sql, params).fetchall()
         return [
             {
                 "id": int(r["id"]),
-                "created_at": str(r["created_at"]),
+                "created_at": _normalize_iso_ts(r["created_at"], self._clock),
                 "role": str(r["role"]),
                 "content": str(r["content"]),
-                "source_trust": str(r["source_trust"]),
+                "source_trust": "user_explicit",
             }
             for r in reversed(rows)
         ]
@@ -5085,8 +5524,7 @@ class MemoryStore:
         eff_limit = max(0, int(limit))
         if eff_limit <= 0:
             return []
-        with self._lock:
-            conn = self._require_conn()
+        with self._read_ctx() as conn:
             rows = conn.execute(
                 "SELECT * FROM episodic_diary ORDER BY diary_date DESC, id DESC LIMIT ?",
                 (eff_limit,),
@@ -5195,7 +5633,7 @@ class MemoryStore:
                 ORDER BY priority ASC, created_at ASC, id ASC
                 """
             ).fetchall()
-            while len(active_rows) >= 5:
+            while len(active_rows) >= 25:
                 victim_id = int(active_rows[0]["id"])
                 conn.execute(
                     "UPDATE open_loops SET status = 'expired', resolved_at = ? WHERE id = ?",
@@ -5259,8 +5697,7 @@ class MemoryStore:
             f"SELECT * FROM open_loops WHERE status IN ({placeholders}) "
             "ORDER BY priority DESC, created_at DESC, id DESC LIMIT ?"
         )
-        with self._lock:
-            conn = self._require_conn()
+        with self._read_ctx() as conn:
             rows = conn.execute(sql, [*clean_statuses, eff_limit]).fetchall()
         return [self._row_to_open_loop_dict(r) for r in rows]
 
@@ -6354,15 +6791,199 @@ class MemoryStore:
     # ── v6 Multi-Thread Chat, Artifacts & Automations CRUD ──────────────
 
     def _row_to_thread(self, row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
         return {
             "id": str(row["id"]),
             "title": str(row["title"]),
             "workspace_path": str(row["workspace_path"] or ""),
             "trust_mode": str(row["trust_mode"] or "full_auto"),
             "pinned": bool(row["pinned"]),
+            "summary_md": str(row["summary_md"] or "") if "summary_md" in keys else "",
+            "summarized_up_to_id": int(row["summarized_up_to_id"] or 0) if "summarized_up_to_id" in keys else 0,
             "created_at": _normalize_iso_ts(row["created_at"], self._clock),
             "updated_at": _normalize_iso_ts(row["updated_at"], self._clock),
         }
+
+    def update_thread_summary(
+        self,
+        thread_id: str,
+        summary_md: str,
+        summarized_up_to_id: int | None = None,
+    ) -> dict[str, Any] | None:
+        tid = str(thread_id or "default").strip() or "default"
+        now_iso = _format_utc_iso(_to_utc_datetime(None, self._clock))
+        with self._write_tx() as conn:
+            if summarized_up_to_id is not None:
+                conn.execute(
+                    "UPDATE chat_threads SET summary_md = ?, summarized_up_to_id = ?, updated_at = ? WHERE id = ?",
+                    (str(summary_md or ""), max(0, int(summarized_up_to_id)), now_iso, tid),
+                )
+            else:
+                conn.execute(
+                    "UPDATE chat_threads SET summary_md = ?, updated_at = ? WHERE id = ?",
+                    (str(summary_md or ""), now_iso, tid),
+                )
+            row = conn.execute("SELECT * FROM chat_threads WHERE id = ?", (tid,)).fetchone()
+        return self._row_to_thread(row) if row is not None else None
+
+    def truncate_thread_messages(
+        self,
+        thread_id: str,
+        from_message_id: int | None = None,
+        *,
+        keep_count: int | None = None,
+        inclusive: bool = True,
+    ) -> int:
+        """Delete messages from `from_message_id` onward (or keep only first `keep_count` messages)."""
+        tid = str(thread_id or "default").strip() or "default"
+        with self._write_tx() as conn:
+            if from_message_id is not None:
+                op = ">=" if inclusive else ">"
+                cur = conn.execute(
+                    f"DELETE FROM thread_messages WHERE thread_id = ? AND id {op} ?",
+                    (tid, int(from_message_id)),
+                )
+                deleted = int(cur.rowcount or 0)
+            elif keep_count is not None:
+                kc = max(0, int(keep_count))
+                cur = conn.execute(
+                    """
+                    DELETE FROM thread_messages
+                    WHERE thread_id = ? AND id NOT IN (
+                        SELECT id FROM thread_messages
+                        WHERE thread_id = ?
+                        ORDER BY created_at ASC, id ASC
+                        LIMIT ?
+                    )
+                    """,
+                    (tid, tid, kc),
+                )
+                deleted = int(cur.rowcount or 0)
+            else:
+                return 0
+            conn.execute(
+                "UPDATE chat_threads SET summarized_up_to_id = 0, summary_md = '' WHERE id = ?",
+                (tid,),
+            )
+            return deleted
+
+    truncate_thread = truncate_thread_messages
+
+    def branch_thread(
+        self,
+        source_thread_id: str,
+        *,
+        up_to_message_id: int | None = None,
+        title: str | None = None,
+    ) -> dict[str, Any]:
+        """Fork a thread (up to `up_to_message_id` inclusive) into a new thread."""
+        src = self.get_thread(source_thread_id)
+        if src is None:
+            raise LookupError(f"Source thread {source_thread_id!r} not found.")
+        new_title = str(title or f"{src['title']} (branch)").strip()[:120]
+        new_thread = self.create_thread(
+            title=new_title,
+            workspace_path=str(src.get("workspace_path") or ""),
+            trust_mode=str(src.get("trust_mode") or "full_auto"),
+            pinned=False,
+        )
+        new_tid = str(new_thread["id"])
+        with self._write_tx() as conn:
+            if up_to_message_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT role, content, pose, mood, subvocal, source, provider, model,
+                           used_vision, tool_traces_json, attachments_json, created_at
+                    FROM thread_messages
+                    WHERE thread_id = ? AND id <= ?
+                    ORDER BY created_at ASC, id ASC
+                    """,
+                    (source_thread_id, int(up_to_message_id)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT role, content, pose, mood, subvocal, source, provider, model,
+                           used_vision, tool_traces_json, attachments_json, created_at
+                    FROM thread_messages
+                    WHERE thread_id = ?
+                    ORDER BY created_at ASC, id ASC
+                    """,
+                    (source_thread_id,),
+                ).fetchall()
+            for r in rows:
+                conn.execute(
+                    """
+                    INSERT INTO thread_messages (
+                        thread_id, role, content, pose, mood, subvocal, source,
+                        provider, model, used_vision, tool_traces_json, attachments_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_tid, r["role"], r["content"], r["pose"], r["mood"], r["subvocal"],
+                        r["source"], r["provider"], r["model"], r["used_vision"],
+                        r["tool_traces_json"], r["attachments_json"], r["created_at"],
+                    ),
+                )
+        return new_thread
+
+    def search_threads(self, query: str, *, limit: int = 30) -> list[dict[str, Any]]:
+        """Full-text search across thread titles and `thread_messages_fts`."""
+        clean_q, tokens = extract_retrieval_query(query)
+        eff_limit = max(1, min(100, int(limit)))
+        if not clean_q and not tokens:
+            return []
+        hits: list[dict[str, Any]] = []
+        seen_threads: set[str] = set()
+        fts_expr = " OR ".join(f'"{tok}"' for tok in tokens) if tokens else ""
+        with self._read_ctx() as conn:
+            like_q = f"%{str(query).strip()}%"
+            for r in conn.execute(
+                "SELECT id, title, workspace_path, updated_at FROM chat_threads WHERE title LIKE ? ORDER BY updated_at DESC LIMIT ?",
+                (like_q, eff_limit),
+            ).fetchall():
+                tid = str(r["id"])
+                seen_threads.add(tid)
+                hits.append({
+                    "thread_id": tid,
+                    "title": str(r["title"]),
+                    "workspace_path": str(r["workspace_path"] or ""),
+                    "updated_at": _normalize_iso_ts(r["updated_at"], self._clock),
+                    "snippet": str(r["title"]),
+                    "message_id": None,
+                })
+            if fts_expr:
+                try:
+                    for r in conn.execute(
+                        """
+                        SELECT tm.id AS message_id, tm.thread_id, t.title, t.workspace_path,
+                               tm.content, tm.created_at, bm25(thread_messages_fts) AS score
+                        FROM thread_messages_fts
+                        JOIN thread_messages tm ON tm.id = thread_messages_fts.rowid
+                        LEFT JOIN chat_threads t ON t.id = tm.thread_id
+                        WHERE thread_messages_fts MATCH ?
+                        ORDER BY score ASC, tm.id DESC
+                        LIMIT ?
+                        """,
+                        (fts_expr, eff_limit * 2),
+                    ).fetchall():
+                        tid = str(r["thread_id"])
+                        if tid in seen_threads:
+                            continue
+                        seen_threads.add(tid)
+                        hits.append({
+                            "thread_id": tid,
+                            "title": str(r["title"] or tid),
+                            "workspace_path": str(r["workspace_path"] or ""),
+                            "updated_at": _normalize_iso_ts(r["created_at"], self._clock),
+                            "snippet": str(r["content"])[:240],
+                            "message_id": int(r["message_id"]),
+                        })
+                        if len(hits) >= eff_limit:
+                            break
+                except sqlite3.OperationalError:
+                    pass
+        return hits[:eff_limit]
 
     def ensure_default_thread(self) -> dict[str, Any]:
         now_iso = _format_utc_iso(_to_utc_datetime(None, self._clock))
@@ -6427,8 +7048,7 @@ class MemoryStore:
     def list_threads(self, *, limit: int = 100) -> list[dict[str, Any]]:
         eff_limit = max(1, min(500, int(limit)))
         self.ensure_default_thread()
-        with self._lock:
-            conn = self._require_conn()
+        with self._read_ctx() as conn:
             rows = conn.execute(
                 """
                 SELECT t.*,
@@ -6578,8 +7198,7 @@ class MemoryStore:
     def list_thread_messages(self, thread_id: str, *, limit: int = 200) -> list[dict[str, Any]]:
         tid = str(thread_id or "default").strip() or "default"
         eff_limit = max(1, min(1000, int(limit)))
-        with self._lock:
-            conn = self._require_conn()
+        with self._read_ctx() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM (

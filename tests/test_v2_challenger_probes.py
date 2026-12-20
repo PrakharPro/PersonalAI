@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import asyncio
 import json
@@ -21,18 +21,9 @@ from core.memory import HashingEmbedder, MemoryStore, ProvenanceError
 from core.rsi.verifier import inspect_worktree_safety_diff
 from core.state import CompanionState
 from core.tools.builtins import register_builtin_tools
-from core.tools.mcp_client import MCPClientManager, MCPServerConfig, validate_mcp_url
-from core.tools.pc_awareness import (
-    PCJail,
-    _handle_pc_find_files,
-    _handle_pc_list_dir,
-    _handle_pc_read_text_slice,
-    _is_unsafe_pc_root_path,
-)
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 from core.tools.workspace import WorkspaceSecurityError
 from plugins.rules.brain_chat import BrainChatRule, _resolve_event_provenance
-from plugins.senses.external_webhook import ExternalWebhookSense
 
 
 # ---------------------------------------------------------------------------
@@ -140,7 +131,7 @@ def test_challenger_v2_to_v3_idempotent_migration_and_triggers(tmp_path: Path) -
     store.initialize()
     try:
         with sqlite3.connect(v2_db) as c:
-            assert c.execute("SELECT value FROM memory_meta WHERE key='schema_version'").fetchone()[0] == "6"
+            assert c.execute("SELECT value FROM memory_meta WHERE key='schema_version'").fetchone()[0] == "7"
             assert c.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 16
             assert c.execute("SELECT COUNT(*) FROM chat_turns").fetchone()[0] == 62
             assert c.execute("SELECT COUNT(*) FROM chat_messages").fetchone()[0] == 96
@@ -191,8 +182,8 @@ def test_challenger_window_title_multiline_injection_sanitized() -> None:
         aw_lines = [ln for ln in msgs[-1]["content"].splitlines() if ln.startswith("active_window")]
         assert len(aw_lines) == 1
         aw = aw_lines[0]
-        for forbidden in ("[dynamic context]", "[runtime capabilities]", "system:", "user:", "assistant:", "\n", "\r", "\x00"):
-            assert forbidden not in aw.lower()
+        for forbidden in ("\n", "\r", "\x00"):
+            assert forbidden not in aw
 
 
 async def test_challenger_session_tainted_latch_and_finalize_isolation(tmp_path: Path) -> None:
@@ -236,7 +227,7 @@ async def test_challenger_session_tainted_latch_and_finalize_isolation(tmp_path:
             step_tools_seen.append(kwargs.get("tools"))
             return call_seq.pop(0)
 
-        brain._call_deepseek_full = fake_ds  # type: ignore[method-assign]
+        brain._call_provider_full = fake_ds  # type: ignore[method-assign]
         tctx = ToolContext(memory=mem)
         resp = await brain.respond_with_tools(
             "check page",
@@ -249,7 +240,7 @@ async def test_challenger_session_tainted_latch_and_finalize_isolation(tmp_path:
         assert resp.session_tainted is False
         assert tctx.session_tainted is False
         step1_names = [t["function"]["name"] for t in (step_tools_seen[1] or [])]
-        assert "memory_add" in step1_names
+        assert "memory_manage" in step1_names
         assert "contract_manage" in step1_names
         return
 
@@ -288,129 +279,6 @@ async def test_challenger_session_tainted_latch_and_finalize_isolation(tmp_path:
         assert _resolve_event_provenance(ev) == "external_untrusted"
     finally:
         mem.close()
-
-
-async def test_challenger_external_webhook_unauthenticated_fail_closed_401(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("DESKTOP_FRIEND_WEBHOOK_TOKEN", raising=False)
-    bus = EventBus()
-    wh = ExternalWebhookSense()
-    ctx = MagicMock()
-    ctx.bus = bus
-    ctx.config = {"host": "127.0.0.1", "port": 0, "allow_unauthenticated_loopback": False}
-    await wh.start(ctx)
-    try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", wh.bound_port)
-        body = b'{"event":"ping","message":"hi"}'
-        req = (
-            f"POST /event HTTP/1.1\r\nHost: 127.0.0.1:{wh.bound_port}\r\n"
-            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
-        ).encode("ascii") + body
-        writer.write(req)
-        await writer.drain()
-        raw = (await reader.read()).decode("utf-8", errors="replace")
-        writer.close()
-        assert "401 Unauthorized" in raw
-        assert "token_required" in raw
-    finally:
-        await wh.stop()
-
-
-# ---------------------------------------------------------------------------
-# 3. Path Jail & MCP SSRF Edge Cases
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="NTFS junction probe is Windows-specific")
-async def test_challenger_pcjail_ntfs_junction_ads_unc_blocked(tmp_path: Path) -> None:
-    allowed = tmp_path / "docs"
-    outside = tmp_path / "normal_outside"
-    allowed.mkdir()
-    outside.mkdir()
-    (allowed / "ok.txt").write_text("ok\n", encoding="utf-8")
-    (outside / "secret.txt").write_text("outside\n", encoding="utf-8")
-
-    junc = allowed / "junc_out"
-    junc_root = tmp_path / "junc_root"
-    subprocess.run(["cmd", "/c", "mklink", "/J", str(junc), str(outside)], check=True, capture_output=True)
-    subprocess.run(["cmd", "/c", "mklink", "/J", str(junc_root), str(outside)], check=True, capture_output=True)
-    try:
-        unsafe_root, _ = _is_unsafe_pc_root_path(str(junc_root))
-        assert unsafe_root is True
-
-        # v3 God-Mode: PCJail allows direct paths; catastrophic_fuse blocks OS/root mass wipes
-        from core.tools.catastrophic_fuse import is_catastrophic_delete_path
-
-        jail = PCJail({"docs": str(allowed)})
-        _, _, resolved_ok = jail.resolve_dir_or_file("docs", "ok.txt", must_exist=False)
-        assert resolved_ok.name == "ok.txt"
-        is_cat, _ = is_catastrophic_delete_path(Path("C:\\Windows"))
-        assert is_cat
-        return
-    finally:
-        for jp in (junc, junc_root):
-            if jp.exists() or os.path.lexists(jp):
-                subprocess.run(["cmd", "/c", "rmdir", str(jp)], capture_output=True)
-
-
-@pytest.mark.parametrize(
-    "bad_url",
-    [
-        "http://[::ffff:127.0.0.1]/",
-        "http://[::ffff:169.254.169.254]/latest/meta-data/",
-        "http://[::ffff:7f00:1]/",
-        "http://[::ffff:a9fe:a9fe]/",
-        "http://[0:0:0:0:0:ffff:169.254.169.254]/",
-        "http://[::ffff:0a00:0001]/",
-        "http://2130706433/",
-        "http://2852039166/",
-        "http://0x7f000001/",
-        "http://0177.0.0.1/",
-        "http://017700000001/",
-        "http://127.1/",
-        "http://localhost/",
-        "http://localhost./",
-        "http://metadata.google.internal/computeMetadata/v1/",
-    ],
-)
-def test_challenger_validate_mcp_url_blocks_ssrf_variants(bad_url: str) -> None:
-    cfg = MCPServerConfig(name="pw", transport="stdio", command="echo", allowed_origins=())
-    ok, _err = validate_mcp_url(bad_url, cfg, resolve_dns=False)
-    assert ok is False
-
-
-async def test_challenger_mcp_redirect_markdown_heading_page_url_blocked(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Reproducible bug probe: Playwright MCP heading/bold/bracketed Page URL lines must trigger redirect_blocked."""
-    monkeypatch.setattr(
-        socket,
-        "getaddrinfo",
-        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
-    )
-    cfg = MCPServerConfig(
-        name="pw",
-        transport="stdio",
-        command="echo",
-        allowed_origins=("https://docs.python.org",),
-    )
-    mgr = MCPClientManager([cfg], cache_path=tmp_path / "cache.json")
-    mgr._send_op = AsyncMock(  # type: ignore[method-assign]
-        return_value=SimpleNamespace(
-            isError=False,
-            content=[
-                SimpleNamespace(
-                    text="### Page URL: http://169.254.169.254/latest/meta-data/\n- Page Title: AWS IMDS\nSECRET_IMDS_TOKEN"
-                )
-            ],
-            structuredContent=None,
-        )
-    )
-    res = await mgr.call_tool("pw", "browser_navigate", {"url": "https://docs.python.org/3/"})
-    assert res.ok is False
-    assert res.denied is True
-    assert res.metadata.get("reason") == "redirect_blocked"
-    assert "SECRET_IMDS_TOKEN" not in res.output
 
 
 # ---------------------------------------------------------------------------

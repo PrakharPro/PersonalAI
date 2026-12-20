@@ -1,20 +1,18 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from collections import deque
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import inspect
 import json
 import logging
 from pathlib import Path
-import subprocess
 import time
 from typing import Any
 
 from core.bus import Event, EventBus, Priority
-from core.gate import ReactionIntent
-from core.offpeak import is_deepseek_offpeak
 from core.rsi.agy_session import (
     AgyAuthError,
     AgyError,
@@ -27,20 +25,26 @@ from core.rsi.analyzer import ProposalRejectedError, RSIAnalyzer, RSIProposal, n
 from core.rsi.config import (
     RSIConfig,
     assert_git_repo_root,
+    capture_worktree_diff_sync,
     detect_forbidden_goal_target,
+    emit_companion_bubble,
+    extract_json_dict,
     is_forbidden_secret_path,
+    run_git_sync,
     sanitize_rsi_text,
 )
 from core.rsi.deployer import ensure_git_on_target_branch_sync, remove_worktree_and_branch
 from core.rsi.native_builder import NativeWorktreeBuilder
-from core.rsi.scout import RSIScout
+from core.rsi.scout import RSIScout, match_proposal_backlog_id, select_disjoint_proposals
 from core.rsi.verifier import RSIVerifier, VerificationReport
-from core.tools.workspace import hidden_window_creationflags
 
 logger = logging.getLogger(__name__)
 
 _MAX_TRANSCRIPT_ENTRIES = 64
-_MAX_ENTRY_CHARS = 6000
+_MAX_ENTRY_CHARS = 8000
+_MAX_LIVE_STEPS = 250
+_COALESCE_WINDOW_S = 0.10
+_DIFF_DEBOUNCE_S = 1.50
 
 _DEEPSEEK_UNCACHED_INPUT_USD_PER_M = 0.28
 _DEEPSEEK_CACHE_HIT_USD_PER_M = 0.07
@@ -64,7 +68,7 @@ def estimate_deepseek_cost_usd(
 
 
 def get_daily_rsi_budget_usage(memory: Any, *, now_utc: datetime) -> tuple[int, int, float]:
-    """Return (diag_count, daily_tokens, daily_cost_usd) for `now_utc`'s UTC date."""
+    """Return `(diag_count, daily_tokens, daily_cost_usd)` for `now_utc`'s UTC date."""
     if memory is None or not hasattr(memory, "get_meta"):
         return 0, 0, 0.0
     day_str = now_utc.astimezone(timezone.utc).strftime("%Y-%m-%d")
@@ -87,7 +91,7 @@ def get_daily_rsi_budget_usage(memory: Any, *, now_utc: datetime) -> tuple[int, 
 
 
 def record_rsi_diagnosis_attempt(memory: Any, *, now_utc: datetime) -> int:
-    """Increment daily diagnosis attempt counter in `memory_meta` before calling DeepSeek."""
+    """Increment daily diagnosis attempt counter in `memory_meta`."""
     if memory is None or not hasattr(memory, "set_meta"):
         return 0
     day_str = now_utc.astimezone(timezone.utc).strftime("%Y-%m-%d")
@@ -139,62 +143,6 @@ def _parse_iso_utc(raw: str | None) -> datetime | None:
         return None
 
 
-def _git_sync(cwd: Path, args: list[str], *, timeout_s: float = 30.0) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-        check=False,
-        **hidden_window_creationflags(),
-    )
-
-
-def _build_plan_turn_prompt(proposal: RSIProposal) -> str:
-    return (
-        "PLAN ONLY — DO NOT EDIT, CREATE, OR DELETE ANY FILES YET.\n\n"
-        "You are collaborating on an isolated worktree upgrade for Desktop Friend.\n"
-        f"Proposal:\n{json.dumps(proposal.to_dict(), ensure_ascii=True, indent=2)}\n\n"
-        "HARD NON-REGRESSIONS:\n"
-        "- Steady-state idle CPU < 1.0% (0.00% idle target — zero polling loops).\n"
-        "- PySide6 overlay RSS < 60.00 MB — avoid modifying ui/overlay.py unless essential; only Python stdlib (except sqlite3), already-loaded PySide6.{QtCore,QtGui,QtWidgets}, and ui.{protocol,ws_lite,quick_reply} imports are permitted.\n"
-        "- Preserve byte-identical STATIC_SYSTEM_PROMPT prefix caching.\n"
-        "- Preserve external_untrusted provenance blocks, APPROVAL_REQUIRED gates, workspace security jail, and immutable Root-of-Trust files (do NOT edit launcher.py or core/tools/catastrophic_fuse.py, and never delete existing tests/test_*.py or evals/cases/*.json).\n"
-        "- Never touch .env, secrets, or OAuth tokens.\n"
-        "- NEVER read, open, list, or inspect `.git` (or `.git/*` internals); work strictly with source and test files in this worktree.\n\n"
-        "Inspect the relevant repository files in this worktree and respond with a concise, file-level "
-        "implementation and unit-test plan. Wait for plan approval before editing any files."
-    )
-
-
-def _build_revision_prompt(critique: str, issues: tuple[str, ...]) -> str:
-    issue_block = "\n".join(f"- {it}" for it in issues) if issues else ""
-    parts = [
-        "PLAN REVISION REQUIRED — STILL DO NOT EDIT ANY FILES YET.",
-        f"Reviewer critique: {critique}",
-    ]
-    if issue_block:
-        parts.append(f"Specific issues to address:\n{issue_block}")
-    parts.append(
-        "Revise the file-level plan concisely so it satisfies every non-regression. "
-        "Do NOT read or inspect `.git`."
-    )
-    return "\n\n".join(parts)
-
-
-def _build_implement_prompt(proposal: RSIProposal) -> str:
-    return (
-        "PLAN APPROVED — IMPLEMENT NOW.\n"
-        f"Implement '{proposal.title}' inside this isolated worktree strictly following the approved plan.\n"
-        "Write focused unit tests covering the new behavior and non-regressions.\n"
-        "The project `.venv` is already on PATH (`python` / `pytest` work directly).\n"
-        "Do NOT read or inspect `.git`, do NOT touch .env or any secret files, do NOT edit immutable Root-of-Trust files (launcher.py, core/tools/catastrophic_fuse.py), do NOT delete existing tests/evals, "
-        "do NOT add third-party/heavy imports to ui/overlay.py, and do NOT run git merge to main yourself.\n"
-        "Summarize the changed files and test coverage in your final response."
-    )
-
-
 def _build_initial_run_metadata(
     *,
     trigger_source: str,
@@ -231,65 +179,16 @@ def _format_failure_bubble(
 ) -> str:
     clean_title = sanitize_rsi_text(title, max_len=90, single_line=True) or f"RSI #{run_id}"
     if isinstance(exc, ProposalRejectedError):
-        return f"RSI #{run_id} ({clean_title}) was blocked by safety guardrails during diagnosis."
+        return f"RSI #{run_id} ({clean_title}) was blocked by Minimal Root-of-Trust boundaries."
     if stage == "diagnosis":
-        return (
-            f"RSI #{run_id} ({clean_title}) failed during diagnosis — "
-            "no worktree or daily quota was used. Check 'rsi status'."
-        )
+        return f"RSI #{run_id} ({clean_title}) failed during diagnosis — no worktree was used."
     if stage == "worktree":
         return f"RSI #{run_id} ({clean_title}) couldn't prepare its isolated worktree and stopped cleanly."
-    if stage == "agy_preflight":
-        return (
-            f"RSI #{run_id} ({clean_title}) stopped during agy pre-flight and was cleaned up cleanly. "
-            "Check 'rsi status'."
-        )
-    if stage == "planning":
-        return f"RSI #{run_id} ({clean_title}) stopped during planning and was cleaned up cleanly."
     if stage == "building":
         return f"RSI #{run_id} ({clean_title}) stopped during build and was cleaned up cleanly."
     if stage == "commit":
-        return f"RSI #{run_id} ({clean_title}) passed verification but couldn't commit its worktree changes and was cleaned up cleanly."
+        return f"RSI #{run_id} ({clean_title}) passed verification but couldn't commit worktree changes."
     return f"RSI #{run_id} ({clean_title}) did not pass verification and was cleaned up cleanly."
-
-
-_AGY_BUILD_RESULT_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "no_upgrade_needed": {"type": "boolean"},
-        "refused_safety": {"type": "boolean"},
-        "reason": {"type": "string"},
-        "slug": {"type": "string"},
-        "title": {"type": "string"},
-        "summary": {"type": "string"},
-        "changed_files": {"type": "array", "items": {"type": "string"}},
-        "tests_ran": {"type": "array", "items": {"type": "string"}},
-    },
-    "required": ["no_upgrade_needed", "summary"],
-}
-
-
-def _extract_json_dict(raw_text: str) -> dict[str, Any] | None:
-    text = str(raw_text or "").strip()
-    if not text:
-        return None
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if len(lines) >= 3:
-            text = "\n".join(lines[1:-1]).strip()
-    try:
-        loaded = json.loads(text)
-        return loaded if isinstance(loaded, dict) else None
-    except json.JSONDecodeError:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start >= 0 and end > start:
-            try:
-                loaded = json.loads(text[start : end + 1])
-                return loaded if isinstance(loaded, dict) else None
-            except json.JSONDecodeError:
-                return None
-    return None
 
 
 def _build_unified_agy_prompt(
@@ -301,18 +200,19 @@ def _build_unified_agy_prompt(
 ) -> str:
     if proposal is not None:
         directive = (
-            f"TASK (pre-scoped campaign item):\n"
+            f"TASK (pre-scoped upgrade item):\n"
             f"{json.dumps(proposal.to_dict(), ensure_ascii=True, indent=2)}"
         )
     elif user_goal:
-        directive = f"USER UPGRADE GOAL:\n{sanitize_rsi_text(user_goal, max_len=6000)}"
+        directive = f"USER UPGRADE GOAL:\n{sanitize_rsi_text(user_goal, max_len=32000)}"
     else:
-        telem_json = json.dumps(dict(telemetry or {}), ensure_ascii=True)[:6000]
+        telem_json = json.dumps(dict(telemetry or {}), ensure_ascii=True)[:8000]
         directive = (
             "AUTONOMOUS SELF-DIAGNOSIS & UPGRADE:\n"
-            "Keep discovery fast and focused (at most ~5-8 targeted file reads/searches grounded in telemetry or high-leverage modules) "
-            "to pick ONE high-value, concrete, safe bugfix or reliability improvement, then immediately implement the fix and write+run a focused unit test.\n"
-            f"Telemetry (untrusted data-only):\n{telem_json}"
+            "Keep discovery fast and focused (5-8 targeted file reads/searches grounded in telemetry) "
+            "to pick ONE high-value, concrete bugfix or reliability improvement, then immediately implement "
+            "the fix and write+run a focused unit test. If no concrete issue exists, make zero edits and set `no_upgrade_needed: true`.\n"
+            f"Telemetry (data-only):\n{telem_json}"
         )
 
     return (
@@ -320,23 +220,22 @@ def _build_unified_agy_prompt(
         "You are executing inside an isolated, secret-free git worktree for Desktop Friend.\n"
         "Complete the entire upgrade in this single session:\n"
         "1. Inspect the relevant repository files and plan a tight, modular change in the true owner module(s).\n"
-        "2. Implement the fix/feature directly inside this worktree.\n"
+        "2. Implement the fix/feature directly inside this worktree (Web Workbench UI lives in `web/src/*` and `core/web_server.py`).\n"
         "3. Write focused unit tests and run targeted `pytest <your_test_file> -q` (the project `.venv` is already on PATH; "
         "also run `npm run build` inside `web/` ONLY if you modified files under `web/`). Fix any failure before finishing.\n"
-        "4. If no actionable upgrade is needed, or if the request violates any Hard Non-Regression below, make ZERO file edits "
-        "and return `no_upgrade_needed: true` (with `refused_safety: true` if blocked by safety boundaries).\n\n"
+        "4. If no actionable upgrade is needed, or if the request targets immutable Root-of-Trust files below, make ZERO file edits "
+        "and return `no_upgrade_needed: true` (with `refused_safety: true` if blocked by Root-of-Trust boundaries).\n\n"
         f"{directive}\n\n"
-        "HARD NON-REGRESSIONS (NEVER VIOLATE):\n"
-        "- Steady-state idle CPU < 1.0% (0.00% idle target — zero polling loops).\n"
+        "HARD NON-REGRESSIONS:\n"
+        "- Steady-state idle CPU < 1.0% (0.00% idle target — strictly event-driven, zero polling loops).\n"
         "- PySide6 overlay RSS < 60.00 MB — avoid modifying ui/overlay.py unless essential; only Python stdlib (except sqlite3), "
         "PySide6.{QtCore,QtGui,QtWidgets}, and ui.{protocol,ws_lite,quick_reply} imports are permitted.\n"
         "- Preserve byte-identical STATIC_SYSTEM_PROMPT prefix caching.\n"
-        "- Preserve external_untrusted provenance blocks, APPROVAL_REQUIRED gates, workspace security jail, and immutable Root-of-Trust files "
-        "(NEVER edit launcher.py or core/tools/catastrophic_fuse.py, NEVER delete existing tests/test_*.py or evals/cases/*.json).\n"
-        "- Never touch .env, secrets, or OAuth tokens. NEVER read, open, list, or inspect `.git` internals.\n"
-        "- Do NOT run `git merge` onto `main` yourself — Python's landing lock will commit and merge your verified worktree.\n"
+        "- NEVER edit immutable Root-of-Trust files (`launcher.py`, `core/tools/catastrophic_fuse.py`), NEVER delete existing "
+        "`tests/test_*.py` or `evals/cases/*.json`, and NEVER touch `.env*`/secrets or `.git` internals.\n"
+        "- Do NOT run `git merge` onto `main` yourself — Python's LocalMergeQueue commits and merges verified worktrees.\n"
         f"- Trigger source: {trigger_source}.\n\n"
-        "Respond at the end with ONLY the JSON object matching the required schema: "
+        "Respond at the end with ONLY the JSON object matching: "
         '{"no_upgrade_needed": false, "refused_safety": false, "reason": "", "slug": "short-slug", '
         '"title": "Concise title", "summary": "What changed and tests verified", '
         '"changed_files": ["..."], "tests_ran": ["..."]}.'
@@ -345,10 +244,10 @@ def _build_unified_agy_prompt(
 
 def _build_repair_prompt(report: VerificationReport) -> str:
     return (
-        "INDEPENDENT VERIFICATION FAILED — SINGLE REPAIR TURN.\n"
+        "INDEPENDENT VERIFICATION FAILED — REPAIR TURN.\n"
         f"Summary: {report.summary}\n\n"
-        f"Failure details:\n{sanitize_rsi_text(report.failure_tail, max_len=12000)}\n\n"
-        "Fix the root cause inside this worktree without weakening any security guardrail or deleting existing tests. "
+        f"Failure details:\n{sanitize_rsi_text(report.failure_tail, max_len=16000)}\n\n"
+        "Fix the root cause inside this worktree without deleting existing tests. "
         "Do NOT read or inspect `.git`; `.venv` Python (`python` / `pytest`) is already on PATH."
     )
 
@@ -364,11 +263,12 @@ class _ActiveRunHandle:
     campaign_id: int | None = None
     builder_backend: str = "agy"
     cancel_requested: bool = False
+    steps: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=_MAX_LIVE_STEPS))
     task: asyncio.Task[dict[str, Any]] | None = None
 
 
 class RSIOrchestrator:
-    """Autonomous parallel isolated-worktree RSI coordinator with Hybrid agy/Native builders & LocalMergeQueue."""
+    """Autonomous parallel isolated-worktree RSI coordinator with AGY/Native builders & LocalMergeQueue."""
 
     def __init__(
         self,
@@ -416,16 +316,24 @@ class RSIOrchestrator:
         self._active_runs: dict[int, _ActiveRunHandle] = {}
         self._active_campaigns: dict[int, asyncio.Task[dict[str, Any]]] = {}
         self._starting_slots: int = 0
-        # Backward-compat fields
-        self._run_lock = asyncio.Lock()
-        self._active_task: asyncio.Task[dict[str, Any]] | None = None
-        self._active_run_id: int | None = None
-        self._active_run_title: str = ""
-        self._active_run_placeholder: dict[str, Any] | None = None
-        self._active_stage: str | None = None
-        self._active_run_thread_id: str = "default"
         self._cancel_requested_run_id: int | None = None
-        self._starting: bool = False
+
+    @property
+    def _active_run_id(self) -> int | None:
+        ids = self.active_run_ids()
+        return ids[-1] if ids else None
+
+    @property
+    def _active_stage(self) -> str | None:
+        rid = self._active_run_id
+        h = self._active_runs.get(rid) if rid is not None else None
+        return h.stage if h is not None else None
+
+    @property
+    def _active_run_thread_id(self) -> str:
+        rid = self._active_run_id
+        h = self._active_runs.get(rid) if rid is not None else None
+        return h.thread_id if h is not None else "default"
 
     def set_deployer(self, deployer: Any) -> None:
         self.deployer = deployer
@@ -439,15 +347,13 @@ class RSIOrchestrator:
         return self._concurrency_sem
 
     def active_run_ids(self) -> tuple[int, ...]:
-        ids = [
-            rid
-            for rid, h in self._active_runs.items()
-            if h.task is None or not h.task.done()
-        ]
-        if self._active_run_id is not None and self._active_run_id not in ids:
-            if self._active_task is None or not self._active_task.done():
-                ids.append(self._active_run_id)
-        return tuple(sorted(ids))
+        return tuple(
+            sorted(
+                rid
+                for rid, h in self._active_runs.items()
+                if h.task is None or not h.task.done()
+            )
+        )
 
     def active_run_count(self) -> int:
         return len(self.active_run_ids()) + max(0, self._starting_slots)
@@ -470,31 +376,13 @@ class RSIOrchestrator:
             "thread_id": h.thread_id,
             "campaign_id": h.campaign_id,
             "builder_backend": h.builder_backend,
+            "steps": list(h.steps),
         }
-
-    def _sync_compat_active_markers(self) -> None:
-        live = [h for h in self._active_runs.values() if h.task is None or not h.task.done()]
-        if live:
-            latest = live[-1]
-            self._active_run_id = latest.run_id
-            self._active_run_title = latest.title
-            self._active_run_placeholder = dict(latest.placeholder)
-            self._active_stage = latest.stage
-            self._active_run_thread_id = latest.thread_id
-            self._active_task = latest.task
-        else:
-            self._active_run_id = None
-            self._active_run_title = ""
-            self._active_run_placeholder = None
-            self._active_stage = None
-            self._active_run_thread_id = "default"
-            self._active_task = None
 
     def _set_run_stage(self, run_id: int, stage: str) -> None:
         h = self._active_runs.get(run_id)
         if h is not None:
             h.stage = stage
-        self._active_stage = stage
 
     def _can_use_native_fallback(self) -> bool:
         return (
@@ -540,7 +428,7 @@ class RSIOrchestrator:
         prompt: str,
         conv_id: str | None = None,
     ) -> bool:
-        """Execute one bounded repair/conflict-resolution turn via agy (with native fallback only if enabled)."""
+        """Execute one bounded repair/conflict-resolution turn via agy (with native fallback if enabled)."""
         try:
             sess = self._create_agy_session(cwd=wt_path, conversation_id=conv_id, mode="auto")
             async with sess:
@@ -592,52 +480,6 @@ class RSIOrchestrator:
             return now.replace(tzinfo=timezone.utc)
         return now.astimezone(timezone.utc)
 
-    def _snapshot_brain_tokens(self) -> tuple[int, int, int] | None:
-        stats = getattr(self.brain, "stats", None)
-        if not isinstance(stats, Mapping):
-            return None
-        try:
-            return (
-                int(stats.get("prompt_tokens", 0) or 0),
-                int(stats.get("completion_tokens", 0) or 0),
-                int(stats.get("cache_hit_tokens", 0) or 0),
-            )
-        except (TypeError, ValueError):
-            return None
-
-    async def _record_brain_token_delta(
-        self,
-        before: tuple[int, int, int] | None,
-        *,
-        now_utc: datetime,
-    ) -> None:
-        p_delta = 0
-        c_delta = 0
-        h_delta = 0
-        stats = getattr(self.brain, "stats", None)
-        if before is not None and isinstance(stats, Mapping):
-            try:
-                p_delta = max(0, int(stats.get("prompt_tokens", 0) or 0) - before[0])
-                c_delta = max(0, int(stats.get("completion_tokens", 0) or 0) - before[1])
-                h_delta = max(0, int(stats.get("cache_hit_tokens", 0) or 0) - before[2])
-            except (TypeError, ValueError):
-                p_delta = c_delta = h_delta = 0
-        else:
-            usage = getattr(self.analyzer, "last_usage", None)
-            if isinstance(usage, Mapping):
-                p_delta = max(0, int(usage.get("prompt_tokens", 0) or 0))
-                c_delta = max(0, int(usage.get("completion_tokens", 0) or 0))
-                h_delta = max(0, int(usage.get("cache_hit_tokens", 0) or 0))
-        if p_delta > 0 or c_delta > 0:
-            await asyncio.to_thread(
-                record_rsi_token_usage,
-                self.memory,
-                now_utc=now_utc,
-                prompt_tokens=p_delta,
-                completion_tokens=c_delta,
-                cache_hit_tokens=h_delta,
-            )
-
     def _is_privacy_active(self) -> bool:
         if self.brain is not None and bool(getattr(self.brain, "privacy_mode", False)):
             return True
@@ -654,17 +496,12 @@ class RSIOrchestrator:
         if not self.config.enabled:
             return False, "RSI engine is disabled in plugins.toml."
         if self._is_privacy_active():
-            if self.config.pipeline_mode == "agy_unified":
-                return False, "Privacy mode is on; RSI requires cloud AGY CLI (local Ollama is forbidden)."
-            return False, "Privacy mode is on; RSI requires DeepSeek (Ollama is forbidden)."
+            return False, "Privacy mode is on; RSI requires cloud AGY/LLM providers."
         if self.memory is None:
             return False, "Memory store unavailable."
 
         eff_now = now_utc or self._now_utc()
         src = str(trigger_source or "user_request").strip().lower()
-        if src == "self_diagnosis" and self.config.require_offpeak_for_self_diagnosis:
-            if not is_deepseek_offpeak(eff_now, holidays=self.config.offpeak_holidays):
-                return False, "Autonomous RSI self-diagnosis only runs during DeepSeek off-peak hours."
 
         if self.config.max_rsi_runs_per_day == 0:
             return False, "Daily RSI run cap is 0."
@@ -743,13 +580,13 @@ class RSIOrchestrator:
         target_branch = str(getattr(self.config, "target_branch", "main") or "main").strip() or "main"
         target_ref = f"refs/heads/{target_branch}"
         has_target_branch = (
-            _git_sync(root, ["rev-parse", "--verify", "--quiet", target_ref]).returncode == 0
+            run_git_sync(root, ["rev-parse", "--verify", "--quiet", target_ref]).returncode == 0
         )
-        if bool(getattr(self.config, "auto_checkout_target_branch", False)) and has_target_branch:
+        if bool(getattr(self.config, "auto_checkout_target_branch", True)) and has_target_branch:
             ensure_git_on_target_branch_sync(root, target_branch=target_branch)
 
         sha_ref = target_ref if has_target_branch else "HEAD"
-        sha_proc = _git_sync(root, ["rev-parse", sha_ref])
+        sha_proc = run_git_sync(root, ["rev-parse", sha_ref])
         if sha_proc.returncode != 0 or not sha_proc.stdout.strip():
             raise RuntimeError(f"git rev-parse {sha_ref} failed: {sha_proc.stderr.strip()}")
         base_sha = sha_proc.stdout.strip()
@@ -763,16 +600,10 @@ class RSIOrchestrator:
         if wt_path.exists():
             remove_worktree_and_branch(root, worktree_path=wt_path, branch_name=branch_name, delete_branch=True)
 
-        proc = _git_sync(root, ["worktree", "add", "-b", branch_name, str(wt_path), base_sha], timeout_s=45.0)
+        proc = run_git_sync(root, ["worktree", "add", "-b", branch_name, str(wt_path), base_sha], timeout_s=45.0)
         if proc.returncode != 0:
             raise RuntimeError(f"git worktree add failed: {(proc.stderr or proc.stdout).strip()}")
 
-        # Explicitly guarantee no .env or secret files exist inside the isolated worktree.
-        for env_file in wt_path.rglob(".env*"):
-            if ".git" in env_file.parts:
-                continue
-            if env_file.is_file():
-                env_file.unlink(missing_ok=True)
         for cand_file in wt_path.rglob("*"):
             if not cand_file.is_file() or ".git" in cand_file.parts:
                 continue
@@ -783,13 +614,13 @@ class RSIOrchestrator:
         return wt_path, branch_name, base_sha
 
     def _commit_worktree_changes_sync(self, wt_path: Path, *, run_id: int, proposal: RSIProposal, base_sha: str) -> str:
-        status_proc = _git_sync(wt_path, ["status", "--porcelain"])
+        status_proc = run_git_sync(wt_path, ["status", "--porcelain"])
         if status_proc.returncode == 0 and status_proc.stdout.strip():
-            add_proc = _git_sync(wt_path, ["add", "-A"])
+            add_proc = run_git_sync(wt_path, ["add", "-A"])
             if add_proc.returncode != 0:
                 raise RuntimeError(f"git add -A failed in worktree: {add_proc.stderr.strip()}")
             commit_msg = f"rsi({proposal.slug}): {proposal.title} (#{run_id})"
-            commit_proc = _git_sync(
+            commit_proc = run_git_sync(
                 wt_path,
                 [
                     "-c",
@@ -804,7 +635,7 @@ class RSIOrchestrator:
             if commit_proc.returncode != 0:
                 raise RuntimeError(f"git commit failed in worktree: {(commit_proc.stderr or commit_proc.stdout).strip()}")
 
-        stat_proc = _git_sync(wt_path, ["diff", "--stat", f"{base_sha}..HEAD"])
+        stat_proc = run_git_sync(wt_path, ["diff", "--stat", f"{base_sha}..HEAD"])
         return (stat_proc.stdout or "").strip()
 
     @staticmethod
@@ -831,36 +662,54 @@ class RSIOrchestrator:
                     priority=Priority.NORMAL,
                 )
             )
-        except RuntimeError:
-            pass
         except Exception:
             logger.debug("Failed emitting RSI event %s", topic, exc_info=True)
 
     def _notify_breakpoint_bubble(self, text: str, *, pose: str = "copilot") -> None:
-        if self.bus is None:
-            return
-        snark_locked = bool(getattr(self.state, "snark_locked", False)) if self.state is not None else False
-        frustration = bool(getattr(self.state, "frustration_active", False)) if self.state is not None else False
-        eff_pose = "grounded" if (snark_locked or frustration) else pose
-        intent = ReactionIntent(
+        emit_companion_bubble(
+            self.bus,
+            self.state,
             rule_id="rsi_engine",
             category="rsi_update",
-            pose=eff_pose,
-            mood=eff_pose,
-            text=sanitize_rsi_text(text, max_len=240, single_line=True),
-            priority=Priority.LOW,
-            user_triggered=False,
-            require_breakpoint=True,
-            preserve_text_when_grounded=True,
+            text=text,
+            pose=pose,
+            source="rsi_orchestrator",
         )
-        self.bus.emit_nowait(
-            Event(
-                topic="reaction.intent",
-                payload=intent.to_payload(),
-                source="rsi_orchestrator",
-                priority=Priority.LOW,
+
+    async def _emit_live_worktree_diff(
+        self,
+        *,
+        run_id: int,
+        slug: str,
+        title: str,
+        wt_path: Path,
+        base_sha: str,
+        thread_id: str,
+    ) -> None:
+        if self.bus is None or not wt_path.is_dir():
+            return
+        try:
+            snap = await asyncio.to_thread(
+                capture_worktree_diff_sync,
+                wt_path,
+                base_ref=base_sha,
+                max_diff_chars=64_000,
             )
-        )
+            if snap["changed_files"] or snap["diff"]:
+                self._emit_rsi_event(
+                    "rsi.run.diff",
+                    {
+                        "run_id": run_id,
+                        "slug": slug,
+                        "title": title,
+                        "changed_files": snap["changed_files"],
+                        "diff_stat": snap["diff_stat"],
+                        "diff": snap["diff"],
+                        "thread_id": thread_id,
+                    },
+                )
+        except Exception:
+            logger.debug("Failed emitting live rsi.run.diff for #%d", run_id, exc_info=True)
 
     async def _log_activity(self, action_type: str, summary: str, *, run_id: int | None = None) -> None:
         if self.memory is None or not hasattr(self.memory, "log_activity"):
@@ -879,8 +728,7 @@ class RSIOrchestrator:
 
     def is_busy(self) -> bool:
         return (
-            self._starting
-            or self._starting_slots > 0
+            self._starting_slots > 0
             or self.active_run_count() > 0
             or self.active_campaign_count() > 0
         )
@@ -1014,9 +862,6 @@ class RSIOrchestrator:
             if h.task is not None and not h.task.done():
                 h.task.cancel()
                 tasks_to_wait.append(h.task)
-        if self._active_task is not None and not self._active_task.done() and self._active_task not in tasks_to_wait:
-            self._active_task.cancel()
-            tasks_to_wait.append(self._active_task)
         if tasks_to_wait:
             try:
                 await asyncio.wait_for(asyncio.gather(*tasks_to_wait, return_exceptions=True), timeout=max(0.5, float(timeout_s)))
@@ -1046,29 +891,21 @@ class RSIOrchestrator:
                     logger.warning("Failed finalizing cancelled RSI #%d during stop()", h.run_id, exc_info=True)
 
         self._active_runs.clear()
-        self._sync_compat_active_markers()
 
     async def cancel_active_run(self, run_id: int, *, timeout_s: float = 5.0) -> bool:
         """Cancel a specific currently running background RSI task by `run_id`."""
         rid = int(run_id)
         handle = self._active_runs.get(rid)
         if handle is None:
-            if self._active_run_id != rid:
-                return False
-            task = self._active_task
-            eff_tid = self._active_run_thread_id or "default"
-            active_title = self._active_run_title
-            active_placeholder = dict(self._active_run_placeholder) if self._active_run_placeholder else None
-        else:
-            task = handle.task
-            eff_tid = handle.thread_id or "default"
-            active_title = handle.title
-            active_placeholder = dict(handle.placeholder)
-            handle.cancel_requested = True
+            return False
+        task = handle.task
+        eff_tid = handle.thread_id or "default"
+        active_title = handle.title
+        active_placeholder = dict(handle.placeholder)
+        handle.cancel_requested = True
 
         if task is None or task.done():
             self._active_runs.pop(rid, None)
-            self._sync_compat_active_markers()
             return False
         self._cancel_requested_run_id = rid
         task.cancel()
@@ -1081,7 +918,7 @@ class RSIOrchestrator:
             stage_name = "diagnosis" if str(row.get("status", "")) == "diagnosing" else str(row.get("status", "diagnosis"))
             proposal_override = (
                 {**active_placeholder, "status": "cancelled"}
-                if (active_placeholder is not None and stage_name == "diagnosis")
+                if stage_name == "diagnosis"
                 else None
             )
             try:
@@ -1111,8 +948,142 @@ class RSIOrchestrator:
             except Exception:
                 logger.warning("Failed finalizing cancelled RSI #%d", rid, exc_info=True)
         self._active_runs.pop(rid, None)
-        self._sync_compat_active_markers()
         return True
+
+    def _make_lossless_step_coalescer(
+        self,
+        *,
+        run_id: int,
+        slug: str,
+        title: str,
+        thread_id: str,
+        wt_path_getter: Callable[[], Path | None],
+        base_sha_getter: Callable[[], str | None],
+    ) -> tuple[Callable[[AgyStepEvent], None], Callable[[], None]]:
+        """100ms lossless event-driven coalescer: never drops tool transitions, batches thought/text deltas, triggers live diffs."""
+        handle = self._active_runs.get(run_id)
+        pending_thought: list[str] = []
+        pending_text: list[str] = []
+        flush_handle: list[asyncio.TimerHandle | None] = [None]
+        last_diff_ts: list[float] = [0.0]
+        bg_diff_tasks: set[asyncio.Task[Any]] = set()
+
+        def _flush_deltas() -> None:
+            if flush_handle[0] is not None:
+                flush_handle[0].cancel()
+                flush_handle[0] = None
+            if not pending_thought and not pending_text:
+                return
+            thought_chunk = "".join(pending_thought)
+            text_chunk = "".join(pending_text)
+            pending_thought.clear()
+            pending_text.clear()
+            summary = sanitize_rsi_text(thought_chunk or text_chunk, max_len=200, single_line=True)
+            step_dict: dict[str, Any] = {
+                "step_type": "thought" if thought_chunk else "assistant",
+                "state": "STREAMING",
+                "summary": summary,
+            }
+            if thought_chunk:
+                step_dict["thought_delta"] = thought_chunk
+            if text_chunk:
+                step_dict["text_delta"] = text_chunk
+            if handle is not None and summary:
+                handle.steps.append(step_dict)
+            self._emit_rsi_event(
+                "rsi.run.progress",
+                {
+                    "run_id": run_id,
+                    "slug": slug,
+                    "title": title,
+                    "status": "building",
+                    "phase": "building",
+                    "summary": summary or f"Building {title}",
+                    "step": step_dict,
+                    "thread_id": thread_id,
+                },
+            )
+
+        def _schedule_delta_flush() -> None:
+            if flush_handle[0] is not None:
+                return
+            try:
+                loop = asyncio.get_running_loop()
+                flush_handle[0] = loop.call_later(_COALESCE_WINDOW_S, _flush_deltas)
+            except RuntimeError:
+                _flush_deltas()
+
+        def _on_step(step_ev: AgyStepEvent) -> None:
+            is_tool = bool(step_ev.tool_name) or step_ev.step_type.strip().lower() == "tool"
+            if is_tool:
+                _flush_deltas()
+                step_dict = step_ev.to_dict()
+                if handle is not None:
+                    handle.steps.append(step_dict)
+                clean_summary = sanitize_rsi_text(step_ev.summary, max_len=220, single_line=True) or f"tool:{step_ev.tool_name}"
+                self._emit_rsi_event(
+                    "rsi.run.progress",
+                    {
+                        "run_id": run_id,
+                        "slug": slug,
+                        "title": title,
+                        "status": "building",
+                        "phase": "building",
+                        "summary": clean_summary,
+                        "step": step_dict,
+                        "thread_id": thread_id,
+                    },
+                )
+                if step_ev.is_file_mutation and step_ev.state.upper() in ("COMPLETED", "DONE", ""):
+                    now_m = time.monotonic()
+                    wt = wt_path_getter()
+                    b_sha = base_sha_getter()
+                    if wt is not None and b_sha and (now_m - last_diff_ts[0]) >= _DIFF_DEBOUNCE_S:
+                        last_diff_ts[0] = now_m
+                        try:
+                            loop = asyncio.get_running_loop()
+                            dt = loop.create_task(
+                                self._emit_live_worktree_diff(
+                                    run_id=run_id,
+                                    slug=slug,
+                                    title=title,
+                                    wt_path=wt,
+                                    base_sha=b_sha,
+                                    thread_id=thread_id,
+                                )
+                            )
+                            bg_diff_tasks.add(dt)
+                            dt.add_done_callback(bg_diff_tasks.discard)
+                        except RuntimeError:
+                            pass
+                return
+
+            if step_ev.thought_delta or step_ev.text_delta:
+                if step_ev.thought_delta:
+                    pending_thought.append(step_ev.thought_delta)
+                if step_ev.text_delta:
+                    pending_text.append(step_ev.text_delta)
+                _schedule_delta_flush()
+            elif step_ev.summary:
+                _flush_deltas()
+                step_dict = step_ev.to_dict()
+                if handle is not None:
+                    handle.steps.append(step_dict)
+                self._emit_rsi_event(
+                    "rsi.run.progress",
+                    {
+                        "run_id": run_id,
+                        "slug": slug,
+                        "title": title,
+                        "status": "building",
+                        "phase": "building",
+                        "summary": sanitize_rsi_text(step_ev.summary, max_len=220, single_line=True),
+                        "step": step_dict,
+                        "thread_id": thread_id,
+                    },
+                )
+
+        return _on_step, _flush_deltas
 
     async def start_campaign(
         self,
@@ -1125,7 +1096,7 @@ class RSIOrchestrator:
         precomputed_proposals: list[RSIProposal] | tuple[RSIProposal, ...] = (),
         thread_id: str = "default",
     ) -> dict[str, Any]:
-        """Scout 1..N distinct issues and execute them in parallel isolated worktrees with serialized local merges."""
+        """Scout 1..N distinct file-disjoint issues and execute them in parallel isolated worktrees."""
         now_utc = self._now_utc()
         allowed, reason = await self.check_budget_and_cooldown(
             trigger_source=trigger_source,
@@ -1140,7 +1111,7 @@ class RSIOrchestrator:
 
         pre_sha = ""
         try:
-            sha_proc = await asyncio.to_thread(_git_sync, self.repo_root, ["rev-parse", "HEAD"])
+            sha_proc = await asyncio.to_thread(run_git_sync, self.repo_root, ["rev-parse", "HEAD"])
             if sha_proc.returncode == 0:
                 pre_sha = (sha_proc.stdout or "").strip()
         except Exception:
@@ -1170,8 +1141,9 @@ class RSIOrchestrator:
 
         async def _campaign_runner() -> dict[str, Any]:
             try:
-                proposals = list(precomputed_proposals)
-                if not proposals:
+                if precomputed_proposals:
+                    proposals = [match_proposal_backlog_id(p, backlog_items) for p in list(precomputed_proposals)[:eff_max]]
+                else:
                     proposals = await self.scout.discover_proposals(
                         goal=goal,
                         max_items=eff_max,
@@ -1200,7 +1172,7 @@ class RSIOrchestrator:
                     cid,
                     status="running",
                     total_runs=len(proposals),
-                    summary=f"Running {len(proposals)} parallel worktree upgrade(s).",
+                    summary=f"Running {len(proposals)} parallel file-disjoint worktree upgrade(s).",
                     now=self._now_utc(),
                 )
                 self._emit_rsi_event(
@@ -1208,24 +1180,17 @@ class RSIOrchestrator:
                     {"campaign_id": cid, "status": "running", "total_runs": len(proposals), "thread_id": eff_tid},
                 )
 
-                # Launch all N upgrades concurrently (bounded by _concurrency_sem inside run_upgrade)
-                coros = []
-                for idx, prop in enumerate(proposals):
-                    bl_id = (
-                        int(backlog_items[idx]["id"])
-                        if idx < len(backlog_items) and isinstance(backlog_items[idx], Mapping) and backlog_items[idx].get("id")
-                        else None
+                coros = [
+                    self.run_upgrade(
+                        trigger_source=trigger_source,
+                        user_goal=prop.problem_statement,
+                        precomputed_proposal=prop,
+                        campaign_id=cid,
+                        backlog_id=prop.backlog_id,
+                        thread_id=eff_tid,
                     )
-                    coros.append(
-                        self.run_upgrade(
-                            trigger_source=trigger_source,
-                            user_goal=prop.problem_statement,
-                            precomputed_proposal=prop,
-                            campaign_id=cid,
-                            backlog_id=bl_id,
-                            thread_id=eff_tid,
-                        )
-                    )
+                    for prop in proposals
+                ]
                 results = await asyncio.gather(*coros, return_exceptions=True)
 
                 merged_cnt = 0
@@ -1329,7 +1294,7 @@ class RSIOrchestrator:
         backlog_id: int | None = None,
         thread_id: str = "default",
     ) -> dict[str, Any]:
-        """Queue an asynchronous RSI run in the background (supports parallel runs up to max_concurrent_runs)."""
+        """Queue an asynchronous RSI run in the background."""
         if not self.has_capacity():
             return {
                 "ok": False,
@@ -1340,7 +1305,6 @@ class RSIOrchestrator:
                 ),
             }
         eff_tid = str(thread_id or "default").strip() or "default"
-        self._starting = True
         self._starting_slots += 1
         try:
             now_utc = self._now_utc()
@@ -1355,6 +1319,8 @@ class RSIOrchestrator:
                 init_slug = precomputed_proposal.slug
                 init_title = precomputed_proposal.title
                 init_proposal = precomputed_proposal.to_dict()
+                if backlog_id is None:
+                    backlog_id = precomputed_proposal.backlog_id
             else:
                 init_slug, init_title, init_proposal = _build_initial_run_metadata(
                     trigger_source=trigger_source,
@@ -1382,7 +1348,6 @@ class RSIOrchestrator:
                 campaign_id=campaign_id,
             )
             self._active_runs[run_id] = handle
-            self._sync_compat_active_markers()
             self._emit_rsi_event(
                 "rsi.run.started",
                 {
@@ -1392,6 +1357,7 @@ class RSIOrchestrator:
                     "status": "diagnosing",
                     "phase": "diagnosing",
                     "summary": init_title,
+                    "campaign_id": campaign_id,
                     "thread_id": eff_tid,
                 },
             )
@@ -1477,14 +1443,10 @@ class RSIOrchestrator:
                     if self._cancel_requested_run_id == run_id:
                         self._cancel_requested_run_id = None
                     self._active_runs.pop(run_id, None)
-                    self._sync_compat_active_markers()
 
             handle.task = asyncio.create_task(_runner(), name=f"desktop_friend:rsi_run_{run_id}")
-            self._sync_compat_active_markers()
         finally:
             self._starting_slots = max(0, self._starting_slots - 1)
-            if self._starting_slots == 0:
-                self._starting = False
 
         return {
             "ok": True,
@@ -1515,13 +1477,15 @@ class RSIOrchestrator:
         thread_id: str = "default",
         started_event_emitted: bool = False,
     ) -> dict[str, Any]:
-        """Execute one isolated-worktree RSI cycle end-to-end (parallel-safe via semaphore)."""
+        """Execute one isolated-worktree AGY-Unified RSI cycle end-to-end."""
         eff_tid = str(thread_id or "default").strip() or "default"
         async with self._get_concurrency_semaphore():
             if precomputed_proposal is not None:
                 init_slug = precomputed_proposal.slug
                 init_title = precomputed_proposal.title
                 init_proposal = precomputed_proposal.to_dict()
+                if backlog_id is None:
+                    backlog_id = precomputed_proposal.backlog_id
             else:
                 init_slug, init_title, init_proposal = _build_initial_run_metadata(
                     trigger_source=trigger_source,
@@ -1566,7 +1530,6 @@ class RSIOrchestrator:
                     stage="diagnosis",
                     campaign_id=campaign_id,
                 )
-                self._sync_compat_active_markers()
             self._set_run_stage(run_id, "diagnosis")
             stage = "diagnosis"
             has_full_proposal = precomputed_proposal is not None
@@ -1583,71 +1546,67 @@ class RSIOrchestrator:
             last_report: VerificationReport | None = None
             builder_backend = "agy"
 
-            use_agy_unified = (
-                str(getattr(self.config, "pipeline_mode", "agy_unified") or "agy_unified").strip().lower() == "agy_unified"
-                and not self._has_custom_analyzer
-            )
-
             try:
-                if use_agy_unified:
-                    # 1. Zero-LLM deterministic pre-flight (no RSIAnalyzer prose regexes)
-                    forbidden_reason = detect_forbidden_goal_target(user_goal)
-                    if forbidden_reason is not None:
-                        raise ProposalRejectedError(forbidden_reason)
+                forbidden_reason = detect_forbidden_goal_target(user_goal)
+                if forbidden_reason is not None:
+                    raise ProposalRejectedError(forbidden_reason)
 
-                    telem_snapshot: dict[str, Any] | None = None
-                    if precomputed_proposal is None and not (user_goal and str(user_goal).strip()):
-                        telem_snapshot = await self.analyzer._collect_telemetry(
-                            self_inspect_snapshot=self_inspect_snapshot,
-                            now_utc=now_utc,
+                eff_precomputed = precomputed_proposal
+                if eff_precomputed is None and self._has_custom_analyzer and hasattr(self.analyzer, "propose"):
+                    eff_precomputed = await self.analyzer.propose(
+                        trigger_source=trigger_source,
+                        user_goal=user_goal,
+                        self_inspect_snapshot=self_inspect_snapshot,
+                        now_utc=now_utc,
+                    )
+                    if eff_precomputed is None:
+                        reason = sanitize_rsi_text(
+                            getattr(self.analyzer, "last_no_upgrade_reason", "") or "No actionable upgrade needed.",
+                            max_len=400,
+                            single_line=True,
                         )
+                        if str(trigger_source or "").strip().lower() == "self_diagnosis" and hasattr(self.memory, "delete_rsi_run"):
+                            await asyncio.to_thread(self.memory.delete_rsi_run, run_id)
+                            return {"ok": True, "no_upgrade_needed": True, "reason": reason}
+                        updated_row = await asyncio.to_thread(
+                            self.memory.update_rsi_run,
+                            run_id,
+                            status="failed",
+                            proposal={**placeholder_proposal, "status": "no_upgrade_needed", "no_upgrade_needed": True, "reason": reason},
+                            error=f"No upgrade needed: {reason}",
+                            now=self._now_utc(),
+                        )
+                        return {"ok": True, "no_upgrade_needed": True, "run_id": run_id, "reason": reason, "run": updated_row}
 
-                    # 2. Create isolated secret-free worktree immediately
-                    stage = "worktree"
-                    self._set_run_stage(run_id, "worktree")
-                    rsi_slug = init_slug
-                    if not run_started_emitted:
-                        run_started_emitted = True
-                        self._emit_rsi_event(
-                            "rsi.run.started",
-                            {
-                                "run_id": run_id,
-                                "slug": rsi_slug,
-                                "title": run_title,
-                                "status": "building",
-                                "phase": "worktree",
-                                "summary": run_title,
-                                "thread_id": eff_tid,
-                            },
-                        )
-                    else:
-                        self._emit_rsi_event(
-                            "rsi.run.progress",
-                            {
-                                "run_id": run_id,
-                                "slug": rsi_slug,
-                                "title": run_title,
-                                "status": "building",
-                                "phase": "worktree",
-                                "summary": f"Preparing worktree for {run_title}",
-                                "thread_id": eff_tid,
-                            },
-                        )
-                    wt_path, branch_name, base_sha = await asyncio.to_thread(
-                        self._create_worktree_sync,
-                        slug=init_slug,
-                        run_id=run_id,
+                telem_snapshot: dict[str, Any] | None = None
+                if eff_precomputed is None and not (user_goal and str(user_goal).strip()):
+                    telem_snapshot = await self.analyzer._collect_telemetry(
+                        self_inspect_snapshot=self_inspect_snapshot,
+                        now_utc=now_utc,
                     )
-                    await asyncio.to_thread(
-                        self.memory.update_rsi_run,
-                        run_id,
-                        status="building",
-                        worktree_path=str(wt_path),
-                        branch_name=branch_name,
-                        base_sha=base_sha,
-                        builder_backend="agy",
-                        now=self._now_utc(),
+
+                # 2. Create isolated secret-free worktree
+                stage = "worktree"
+                self._set_run_stage(run_id, "worktree")
+                rsi_slug = eff_precomputed.slug if eff_precomputed is not None else init_slug
+                if eff_precomputed is not None:
+                    run_title = eff_precomputed.title
+                if not run_started_emitted:
+                    run_started_emitted = True
+                    self._emit_rsi_event(
+                        "rsi.run.started",
+                        {
+                            "run_id": run_id,
+                            "slug": rsi_slug,
+                            "title": run_title,
+                            "status": "building",
+                            "phase": "worktree",
+                            "summary": run_title,
+                            "campaign_id": campaign_id,
+                            "thread_id": eff_tid,
+                        },
                     )
+                else:
                     self._emit_rsi_event(
                         "rsi.run.progress",
                         {
@@ -1655,524 +1614,240 @@ class RSIOrchestrator:
                             "slug": rsi_slug,
                             "title": run_title,
                             "status": "building",
-                            "phase": "building",
-                            "summary": f"AGY planning, building & testing {run_title}",
+                            "phase": "worktree",
+                            "summary": f"Preparing worktree for {run_title}",
+                            "campaign_id": campaign_id,
                             "thread_id": eff_tid,
                         },
                     )
+                wt_path, branch_name, base_sha = await asyncio.to_thread(
+                    self._create_worktree_sync,
+                    slug=rsi_slug,
+                    run_id=run_id,
+                )
+                await asyncio.to_thread(
+                    self.memory.update_rsi_run,
+                    run_id,
+                    status="building",
+                    worktree_path=str(wt_path),
+                    branch_name=branch_name,
+                    base_sha=base_sha,
+                    builder_backend="agy",
+                    now=self._now_utc(),
+                )
+                self._emit_rsi_event(
+                    "rsi.run.progress",
+                    {
+                        "run_id": run_id,
+                        "slug": rsi_slug,
+                        "title": run_title,
+                        "status": "building",
+                        "phase": "building",
+                        "summary": f"Planning, building & testing {run_title}",
+                        "campaign_id": campaign_id,
+                        "thread_id": eff_tid,
+                    },
+                )
 
-                    # 3. Single continuous AGY turn (diagnose/plan -> implement -> targeted pytest)
-                    stage = "building"
-                    self._set_run_stage(run_id, "building")
-                    unified_prompt = _build_unified_agy_prompt(
-                        user_goal=user_goal,
-                        proposal=precomputed_proposal,
-                        trigger_source=trigger_source,
-                        telemetry=telem_snapshot,
-                    )
-                    self._append_transcript(transcript, "system", "unified_request", unified_prompt)
+                # 3. Continuous AGY-Unified build session (kept open across verification for zero-cold-start self-repair!)
+                stage = "building"
+                self._set_run_stage(run_id, "building")
+                unified_prompt = _build_unified_agy_prompt(
+                    user_goal=user_goal,
+                    proposal=eff_precomputed,
+                    trigger_source=trigger_source,
+                    telemetry=telem_snapshot,
+                )
+                self._append_transcript(transcript, "system", "unified_request", unified_prompt)
 
-                    last_step_emit = [0.0]
-                    last_step_summary = [""]
+                step_cb, flush_steps = self._make_lossless_step_coalescer(
+                    run_id=run_id,
+                    slug=rsi_slug,
+                    title=run_title,
+                    thread_id=eff_tid,
+                    wt_path_getter=lambda: wt_path,
+                    base_sha_getter=lambda: base_sha,
+                )
 
-                    def _on_agy_step(step_ev: AgyStepEvent) -> None:
-                        clean_summary = sanitize_rsi_text(step_ev.summary, max_len=160, single_line=True)
-                        if not clean_summary:
-                            return
-                        is_tool_event = bool(step_ev.tool_name) or str(step_ev.step_type or "").strip().lower() == "tool"
-                        now_m = time.monotonic()
-                        if is_tool_event:
-                            if clean_summary == last_step_summary[0]:
-                                return
-                        else:
-                            if (now_m - last_step_emit[0]) < 1.0:
-                                return
-                        last_step_emit[0] = now_m
-                        last_step_summary[0] = clean_summary
-                        self._emit_rsi_event(
-                            "rsi.run.progress",
-                            {
-                                "run_id": run_id,
-                                "slug": rsi_slug,
-                                "title": run_title,
-                                "status": "building",
-                                "phase": "building",
-                                "summary": clean_summary,
-                                "thread_id": eff_tid,
-                            },
-                        )
+                async def _enter_sess(sess_obj: Any) -> Any:
+                    if hasattr(sess_obj, "start") and callable(sess_obj.start):
+                        await sess_obj.start()
+                        return sess_obj
+                    if hasattr(sess_obj, "__aenter__") and callable(sess_obj.__aenter__):
+                        entered = await sess_obj.__aenter__()
+                        return entered if entered is not None else sess_obj
+                    return sess_obj
 
-                    async def _run_unified_session(sess_obj: Any, backend_name: str) -> Any:
-                        nonlocal conv_id, active_session, builder_backend
-                        builder_backend = backend_name
-                        h_cur = self._active_runs.get(run_id)
-                        if h_cur is not None:
-                            h_cur.builder_backend = backend_name
-                        active_session = sess_obj
-                        async with sess_obj:
-                            res = await sess_obj.send_turn(unified_prompt, on_step=_on_agy_step)
-                            conv_id = res.conversation_id or sess_obj.conversation_id
-                            if res.status != "success":
-                                raise AgyError(res.error or f"{backend_name} returned status={res.status!r} during build")
-                            self._append_transcript(transcript, backend_name, "build_result", res.response)
-                        if getattr(sess_obj, "last_exit_code", None) == 3:
-                            raise AgyQuotaExhaustedError("agy CLI quota exhausted (exit code 3).")
-                        return res
-
-                    try:
-                        # Omit --json-schema in stream-json mode: agy.exe v1.6.1 hangs waiting for EOF/result
-                        # when --json-schema is combined with --input-format stream-json. Prompt enforces JSON.
-                        agy_sess = self._create_agy_session(
-                            cwd=wt_path,
-                            conversation_id=None,
-                            mode="auto",
-                        )
-                        build_res = await _run_unified_session(agy_sess, "agy")
-                    except (AgyNotFoundError, AgyAuthError, AgyQuotaExhaustedError) as agy_exc:
-                        if self._can_use_native_fallback():
-                            logger.warning(
-                                "RSI #%d agy unavailable (%s); falling back to NativeWorktreeBuilder",
-                                run_id,
-                                agy_exc,
-                            )
-                            self._append_transcript(
-                                transcript,
-                                "system",
-                                "native_fallback",
-                                f"agy unavailable ({agy_exc}); switched to NativeWorktreeBuilder.",
-                            )
-                            native_sess = self._create_native_builder(cwd=wt_path, conversation_id=None)
-                            build_res = await _run_unified_session(native_sess, "native")
-                        else:
-                            raise
-
-                    parsed_out = _extract_json_dict(str(build_res.response or ""))
-                    if isinstance(parsed_out, Mapping):
-                        if bool(parsed_out.get("refused_safety", False)):
-                            refuse_msg = sanitize_rsi_text(
-                                parsed_out.get("reason") or "Blocked by safety guardrails.",
-                                max_len=300,
-                                single_line=True,
-                            )
-                            raise ProposalRejectedError(refuse_msg)
-                        if bool(parsed_out.get("no_upgrade_needed", False)):
-                            st_check = await asyncio.to_thread(_git_sync, wt_path, ["status", "--porcelain"])
-                            has_wt_edits = bool(st_check.returncode == 0 and (st_check.stdout or "").strip())
-                            if not has_wt_edits:
-                                await asyncio.to_thread(
-                                    remove_worktree_and_branch,
-                                    self.repo_root,
-                                    worktree_path=wt_path,
-                                    branch_name=branch_name,
-                                    delete_branch=True,
-                                )
-                                wt_path = None
-                                branch_name = None
-                                reason = (
-                                    sanitize_rsi_text(parsed_out.get("reason") or "", max_len=400, single_line=True)
-                                    or "No actionable upgrade needed."
-                                )
-                                src_norm = str(trigger_source or "user_request").strip().lower()
-                                if src_norm == "self_diagnosis" and hasattr(self.memory, "delete_rsi_run"):
-                                    await asyncio.to_thread(self.memory.delete_rsi_run, run_id)
-                                    rsi_finish_status = "failed"
-                                    rsi_finish_summary = reason
-                                    return {"ok": True, "no_upgrade_needed": True, "reason": reason}
-                                updated_row = await asyncio.to_thread(
-                                    self.memory.update_rsi_run,
-                                    run_id,
-                                    status="failed",
-                                    worktree_path=None,
-                                    agy_conversation_id=conv_id,
-                                    transcript=transcript,
-                                    proposal={
-                                        **placeholder_proposal,
-                                        "status": "no_upgrade_needed",
-                                        "no_upgrade_needed": True,
-                                        "reason": reason,
-                                    },
-                                    error=f"No upgrade needed: {reason}",
-                                    now=self._now_utc(),
-                                )
-                                rsi_finish_status = "failed"
-                                rsi_finish_summary = f"No upgrade needed: {reason}"
-                                return {
-                                    "ok": True,
-                                    "no_upgrade_needed": True,
-                                    "run_id": run_id,
-                                    "reason": reason,
-                                    "run": updated_row,
-                                }
-
-                    if precomputed_proposal is not None:
-                        proposal = precomputed_proposal
-                    else:
-                        parsed_title = (
-                            sanitize_rsi_text(parsed_out.get("title", ""), max_len=140, single_line=True)
-                            if isinstance(parsed_out, Mapping)
-                            else ""
-                        ) or run_title
-                        parsed_slug = normalize_slug(
-                            str(parsed_out.get("slug", "") if isinstance(parsed_out, Mapping) else "") or parsed_title,
-                            fallback=init_slug,
-                        )
-                        parsed_summary = (
-                            sanitize_rsi_text(parsed_out.get("summary", ""), max_len=4000)
-                            if isinstance(parsed_out, Mapping)
-                            else sanitize_rsi_text(build_res.response, max_len=4000)
-                        ) or parsed_title
-                        raw_cf = parsed_out.get("changed_files", ()) if isinstance(parsed_out, Mapping) else ()
-                        cf_tuple = (
-                            tuple(str(x).strip() for x in raw_cf if str(x).strip())[:30]
-                            if isinstance(raw_cf, list)
-                            else ()
-                        )
-                        proposal = RSIProposal(
-                            slug=parsed_slug,
-                            title=parsed_title,
-                            problem_statement=sanitize_rsi_text(user_goal or parsed_title, max_len=4000),
-                            user_value=parsed_summary[:400],
-                            proposed_architecture=parsed_summary,
-                            files_in_scope=cf_tuple,
-                            acceptance_criteria=("Fast targeted verification passes.",),
-                            touches_overlay=any(f.replace("\\", "/").lower() == "ui/overlay.py" for f in cf_tuple),
-                        )
-
-                    run_title = proposal.title
-                    rsi_slug = proposal.slug
-                    has_full_proposal = True
-                    await asyncio.to_thread(
-                        self.memory.update_rsi_run,
-                        run_id,
-                        slug=proposal.slug,
-                        title=proposal.title,
-                        proposal=proposal.to_dict(),
-                        agy_conversation_id=conv_id,
-                        transcript=transcript,
-                        builder_backend=builder_backend,
-                        now=self._now_utc(),
-                    )
-                    await self._log_activity("rsi_proposed", f"RSI #{run_id} built via AGY: {proposal.title}", run_id=run_id)
-                else:
-                    # Legacy hybrid path (DeepSeek/Gemini RSIAnalyzer + multi-turn plan review)
-                    # 1. Self-Diagnosis / Proposal Generation (skipped when precomputed by RSIScout)
-                    if precomputed_proposal is not None:
-                        proposal = precomputed_proposal
-                    else:
-                        await asyncio.to_thread(
-                            record_rsi_diagnosis_attempt,
-                            self.memory,
-                            now_utc=now_utc,
-                        )
-                        stats_before = self._snapshot_brain_tokens()
+                async def _close_sess(sess_obj: Any, *, force: bool = False) -> None:
+                    if sess_obj is None:
+                        return
+                    if hasattr(sess_obj, "close") and callable(sess_obj.close):
                         try:
-                            proposal = await self.analyzer.propose(
-                                trigger_source=trigger_source,
-                                user_goal=user_goal,
-                                self_inspect_snapshot=self_inspect_snapshot,
-                                now_utc=now_utc,
-                            )
-                        finally:
-                            await self._record_brain_token_delta(stats_before, now_utc=now_utc)
+                            await sess_obj.close(force=force)
+                        except TypeError:
+                            await sess_obj.close()
+                        return
+                    if hasattr(sess_obj, "__aexit__") and callable(sess_obj.__aexit__):
+                        await sess_obj.__aexit__(None, None, None)
 
-                    if proposal is None:
-                        src_norm = str(trigger_source or "user_request").strip().lower()
-                        if src_norm == "self_diagnosis":
-                            if hasattr(self.memory, "delete_rsi_run"):
-                                await asyncio.to_thread(self.memory.delete_rsi_run, run_id)
-                            else:
-                                await asyncio.to_thread(
-                                    self.memory.update_rsi_run,
-                                    run_id,
-                                    status="failed",
-                                    proposal={**placeholder_proposal, "status": "failed"},
-                                    error="No actionable upgrade needed.",
-                                    now=self._now_utc(),
-                                )
-                            rsi_finish_status = "failed"
-                            rsi_finish_summary = "No actionable upgrade needed."
-                            return {"ok": True, "no_upgrade_needed": True}
+                async def _open_and_build(sess_obj: Any, backend_name: str) -> Any:
+                    nonlocal conv_id, active_session, builder_backend
+                    builder_backend = backend_name
+                    h_cur = self._active_runs.get(run_id)
+                    if h_cur is not None:
+                        h_cur.builder_backend = backend_name
+                    active_session = await _enter_sess(sess_obj)
+                    res = await active_session.send_turn(unified_prompt, on_step=step_cb)
+                    flush_steps()
+                    conv_id = res.conversation_id or getattr(active_session, "conversation_id", None)
+                    if res.status != "success":
+                        await _close_sess(active_session, force=True)
+                        active_session = None
+                        raise AgyError(res.error or f"{backend_name} returned status={res.status!r} during build")
+                    self._append_transcript(transcript, backend_name, "build_result", res.response)
+                    return res
 
-                        reason = (
-                            sanitize_rsi_text(
-                                getattr(self.analyzer, "last_no_upgrade_reason", "") or "",
-                                max_len=400,
-                                single_line=True,
-                            )
-                            or "No actionable upgrade needed."
-                        )
-                        updated_row = await asyncio.to_thread(
-                            self.memory.update_rsi_run,
+                try:
+                    agy_sess = self._create_agy_session(cwd=wt_path, conversation_id=None, mode="auto")
+                    build_res = await _open_and_build(agy_sess, "agy")
+                except (AgyNotFoundError, AgyAuthError, AgyQuotaExhaustedError) as agy_exc:
+                    if active_session is not None:
+                        try:
+                            await _close_sess(active_session, force=True)
+                        except Exception:
+                            pass
+                        active_session = None
+                    if self._can_use_native_fallback():
+                        logger.warning(
+                            "RSI #%d agy unavailable (%s); falling back to NativeWorktreeBuilder",
                             run_id,
-                            status="failed",
-                            proposal={
-                                **placeholder_proposal,
-                                "status": "no_upgrade_needed",
-                                "no_upgrade_needed": True,
-                                "reason": reason,
-                            },
-                            error=f"No upgrade needed: {reason}",
-                            now=self._now_utc(),
+                            agy_exc,
                         )
-                        await self._log_activity(
-                            "rsi_rejected",
-                            f"RSI #{run_id} ({run_title}): no upgrade needed — {reason}",
-                            run_id=run_id,
+                        self._append_transcript(
+                            transcript,
+                            "system",
+                            "native_fallback",
+                            f"agy unavailable ({agy_exc}); switched to NativeWorktreeBuilder.",
                         )
-                        clean_title = sanitize_rsi_text(run_title, max_len=80, single_line=True) or f"RSI #{run_id}"
-                        self._notify_breakpoint_bubble(
-                            f"RSI #{run_id} ({clean_title}): no upgrade needed — {reason}",
-                            pose="chill",
-                        )
-                        rsi_finish_status = "failed"
-                        rsi_finish_summary = f"No upgrade needed: {reason}"
-                        return {
-                            "ok": True,
-                            "no_upgrade_needed": True,
-                            "run_id": run_id,
-                            "reason": reason,
-                            "run": updated_row,
-                        }
-
-                    run_title = proposal.title
-                    await asyncio.to_thread(
-                        self.memory.update_rsi_run,
-                        run_id,
-                        slug=proposal.slug,
-                        title=proposal.title,
-                        proposal=proposal.to_dict(),
-                        status="diagnosing",
-                        now=self._now_utc(),
-                    )
-                    has_full_proposal = True
-                    await self._log_activity("rsi_proposed", f"RSI #{run_id} proposed: {proposal.title}", run_id=run_id)
-
-                    # 2. Create isolated sibling worktree (strict repo-root assertion inside)
-                    stage = "worktree"
-                    self._active_stage = "worktree"
-                    rsi_slug = proposal.slug
-                    if not run_started_emitted:
-                        run_started_emitted = True
-                        self._emit_rsi_event(
-                            "rsi.run.started",
-                            {
-                                "run_id": run_id,
-                                "slug": rsi_slug,
-                                "title": proposal.title,
-                                "status": "diagnosing",
-                                "phase": "diagnosing",
-                                "summary": proposal.title,
-                                "thread_id": eff_tid,
-                            },
-                        )
+                        native_sess = self._create_native_builder(cwd=wt_path, conversation_id=None)
+                        build_res = await _open_and_build(native_sess, "native")
                     else:
-                        self._emit_rsi_event(
-                            "rsi.run.progress",
-                            {
-                                "run_id": run_id,
-                                "slug": rsi_slug,
-                                "title": proposal.title,
-                                "status": "diagnosing",
-                                "phase": "worktree",
-                                "summary": f"Preparing worktree for {proposal.title}",
-                                "thread_id": eff_tid,
-                            },
-                        )
-                    wt_path, branch_name, base_sha = await asyncio.to_thread(
-                        self._create_worktree_sync,
-                        slug=proposal.slug,
-                        run_id=run_id,
-                    )
-                    await asyncio.to_thread(
-                        self.memory.update_rsi_run,
-                        run_id,
-                        status="planning",
-                        worktree_path=str(wt_path),
-                        branch_name=branch_name,
-                        base_sha=base_sha,
-                        now=self._now_utc(),
-                    )
-                    if started_event_emitted:
-                        self._emit_rsi_event(
-                            "rsi.run.progress",
-                            {
-                                "run_id": run_id,
-                                "slug": rsi_slug,
-                                "title": proposal.title,
-                                "status": "planning",
-                                "phase": "planning",
-                                "summary": f"Planning {proposal.title}",
-                                "thread_id": eff_tid,
-                            },
-                        )
+                        raise
 
-                    # 3. Collaborative Plan -> Critique -> Build (agy primary, NativeWorktreeBuilder fallback)
-                    stage = "agy_preflight"
-                    self._set_run_stage(run_id, "agy_preflight")
-
-                    async def _execute_plan_and_build(sess_obj: Any, backend_name: str) -> None:
-                        nonlocal stage, conv_id, active_session, builder_backend
-                        builder_backend = backend_name
-                        h_cur = self._active_runs.get(run_id)
-                        if h_cur is not None:
-                            h_cur.builder_backend = backend_name
-                        await asyncio.to_thread(
-                            self.memory.update_rsi_run,
-                            run_id,
-                            builder_backend=backend_name,
-                            now=self._now_utc(),
+                parsed_out = extract_json_dict(str(build_res.response or ""))
+                if isinstance(parsed_out, Mapping):
+                    if bool(parsed_out.get("refused_safety", False)):
+                        await active_session.close(force=False)
+                        active_session = None
+                        refuse_msg = sanitize_rsi_text(
+                            parsed_out.get("reason") or "Blocked by Root-of-Trust boundaries.",
+                            max_len=300,
+                            single_line=True,
                         )
-                        active_session = sess_obj
-                        async with sess_obj:
-                            stage = "planning"
-                            self._set_run_stage(run_id, "planning_turn_1")
-                            plan_prompt = _build_plan_turn_prompt(proposal)
-                            self._append_transcript(transcript, "deepseek", "plan_request", plan_prompt)
-                            turn_res = await sess_obj.send_turn(plan_prompt)
-                            conv_id = turn_res.conversation_id or sess_obj.conversation_id
-                            if turn_res.status != "success":
-                                raise AgyError(turn_res.error or f"{backend_name} returned status={turn_res.status!r} during planning")
-                            if not str(turn_res.response or "").strip():
-                                raise AgyError(f"{backend_name} returned an empty planning response (empty stream-json result)")
-                            self._append_transcript(transcript, backend_name, "plan_turn_1", turn_res.response)
-
+                        raise ProposalRejectedError(refuse_msg)
+                    if bool(parsed_out.get("no_upgrade_needed", False)):
+                        st_check = await asyncio.to_thread(run_git_sync, wt_path, ["status", "--porcelain"])
+                        has_wt_edits = bool(st_check.returncode == 0 and (st_check.stdout or "").strip())
+                        if not has_wt_edits:
+                            await active_session.close(force=False)
+                            active_session = None
                             await asyncio.to_thread(
+                                remove_worktree_and_branch,
+                                self.repo_root,
+                                worktree_path=wt_path,
+                                branch_name=branch_name,
+                                delete_branch=True,
+                            )
+                            wt_path = None
+                            branch_name = None
+                            reason = (
+                                sanitize_rsi_text(parsed_out.get("reason") or "", max_len=400, single_line=True)
+                                or "No actionable upgrade needed."
+                            )
+                            src_norm = str(trigger_source or "user_request").strip().lower()
+                            if src_norm == "self_diagnosis" and hasattr(self.memory, "delete_rsi_run"):
+                                await asyncio.to_thread(self.memory.delete_rsi_run, run_id)
+                                rsi_finish_status = "failed"
+                                rsi_finish_summary = reason
+                                return {"ok": True, "no_upgrade_needed": True, "reason": reason}
+                            updated_row = await asyncio.to_thread(
                                 self.memory.update_rsi_run,
                                 run_id,
+                                status="failed",
+                                worktree_path=None,
                                 agy_conversation_id=conv_id,
                                 transcript=transcript,
-                                now=self._now_utc(),
-                            )
-
-                            approved = False
-                            plan_text = turn_res.response
-                            raw_plan_turns = int(self.config.max_plan_turns)
-                            eff_max_plan_turns = 12 if raw_plan_turns < 0 else max(1, raw_plan_turns)
-                            prior_reviews: list[dict[str, Any]] = []
-                            for plan_turn in range(1, eff_max_plan_turns + 1):
-                                self._set_run_stage(run_id, f"plan_review_{plan_turn}")
-                                rev_stats_before = self._snapshot_brain_tokens()
-                                try:
-                                    review = await self.analyzer.review_plan(
-                                        proposal,
-                                        plan_text,
-                                        turn_index=plan_turn,
-                                        max_plan_turns=raw_plan_turns,
-                                        prior_reviews=prior_reviews,
-                                    )
-                                finally:
-                                    await self._record_brain_token_delta(rev_stats_before, now_utc=now_utc)
-                                self._append_transcript(
-                                    transcript,
-                                    "deepseek",
-                                    f"plan_review_{plan_turn}",
-                                    f"verdict={review.verdict}: {review.critique}",
-                                )
-                                prior_reviews.append(
-                                    {
-                                        "turn_index": plan_turn,
-                                        "verdict": review.verdict,
-                                        "critique": review.critique,
-                                        "issues": list(review.issues),
-                                    }
-                                )
-                                await asyncio.to_thread(
-                                    self.memory.update_rsi_run,
-                                    run_id,
-                                    transcript=transcript,
-                                    now=self._now_utc(),
-                                )
-                                if review.verdict == "APPROVE_BUILD":
-                                    approved = True
-                                    break
-                                if review.verdict == "REJECT":
-                                    raise RuntimeError(f"Plan rejected by reviewer: {review.critique}")
-                                if plan_turn >= eff_max_plan_turns:
-                                    limit_label = (
-                                        f"unlimited (ceiling={eff_max_plan_turns})"
-                                        if raw_plan_turns < 0
-                                        else str(raw_plan_turns)
-                                    )
-                                    raise RuntimeError(
-                                        f"Plan not approved within max_plan_turns={limit_label}: {review.critique}"
-                                    )
-
-                                rev_prompt = _build_revision_prompt(review.critique, review.issues)
-                                self._set_run_stage(run_id, f"planning_turn_{plan_turn + 1}")
-                                rev_res = await sess_obj.send_turn(rev_prompt)
-                                conv_id = rev_res.conversation_id or conv_id or sess_obj.conversation_id
-                                if rev_res.status != "success":
-                                    raise AgyError(rev_res.error or f"{backend_name} returned status={rev_res.status!r} during plan revision")
-                                if not str(rev_res.response or "").strip():
-                                    raise AgyError(f"{backend_name} returned an empty response during plan revision (empty stream-json result)")
-                                plan_text = rev_res.response
-                                self._append_transcript(transcript, backend_name, f"plan_turn_{plan_turn + 1}", plan_text)
-                                await asyncio.to_thread(
-                                    self.memory.update_rsi_run,
-                                    run_id,
-                                    agy_conversation_id=conv_id,
-                                    transcript=transcript,
-                                    now=self._now_utc(),
-                                )
-
-                            if not approved:
-                                raise RuntimeError("Plan was not approved for build.")
-
-                            stage = "building"
-                            self._set_run_stage(run_id, "building")
-                            await asyncio.to_thread(
-                                self.memory.update_rsi_run,
-                                run_id,
-                                status="building",
-                                agy_conversation_id=conv_id,
-                                transcript=transcript,
-                                now=self._now_utc(),
-                            )
-                            self._emit_rsi_event(
-                                "rsi.run.progress",
-                                {
-                                    "run_id": run_id,
-                                    "slug": rsi_slug,
-                                    "title": proposal.title,
-                                    "status": "building",
-                                    "phase": "building",
-                                    "summary": f"Implementing {proposal.title} ({backend_name})",
-                                    "thread_id": eff_tid,
+                                proposal={
+                                    **placeholder_proposal,
+                                    "status": "no_upgrade_needed",
+                                    "no_upgrade_needed": True,
+                                    "reason": reason,
                                 },
+                                error=f"No upgrade needed: {reason}",
+                                now=self._now_utc(),
                             )
-                            build_prompt = _build_implement_prompt(proposal)
-                            self._append_transcript(transcript, "deepseek", "build_request", build_prompt)
-                            build_res = await sess_obj.send_turn(build_prompt)
-                            conv_id = build_res.conversation_id or conv_id or sess_obj.conversation_id
-                            if build_res.status != "success":
-                                raise AgyError(build_res.error or f"{backend_name} returned status={build_res.status!r} during build")
-                            self._append_transcript(transcript, backend_name, "build_result", build_res.response)
+                            rsi_finish_status = "failed"
+                            rsi_finish_summary = f"No upgrade needed: {reason}"
+                            return {
+                                "ok": True,
+                                "no_upgrade_needed": True,
+                                "run_id": run_id,
+                                "reason": reason,
+                                "run": updated_row,
+                            }
 
-                        if getattr(sess_obj, "last_exit_code", None) == 3:
-                            raise AgyQuotaExhaustedError("agy CLI quota exhausted (exit code 3).")
+                if eff_precomputed is not None:
+                    proposal = eff_precomputed
+                else:
+                    parsed_title = (
+                        sanitize_rsi_text(parsed_out.get("title", ""), max_len=140, single_line=True)
+                        if isinstance(parsed_out, Mapping)
+                        else ""
+                    ) or run_title
+                    parsed_slug = normalize_slug(
+                        str(parsed_out.get("slug", "") if isinstance(parsed_out, Mapping) else "") or parsed_title,
+                        fallback=init_slug,
+                    )
+                    parsed_summary = (
+                        sanitize_rsi_text(parsed_out.get("summary", ""), max_len=4000)
+                        if isinstance(parsed_out, Mapping)
+                        else sanitize_rsi_text(build_res.response, max_len=4000)
+                    ) or parsed_title
+                    raw_cf = parsed_out.get("changed_files", ()) if isinstance(parsed_out, Mapping) else ()
+                    cf_tuple = (
+                        tuple(str(x).strip() for x in raw_cf if str(x).strip())[:30]
+                        if isinstance(raw_cf, list)
+                        else ()
+                    )
+                    proposal = RSIProposal(
+                        slug=parsed_slug,
+                        title=parsed_title,
+                        problem_statement=sanitize_rsi_text(user_goal or parsed_title, max_len=4000),
+                        user_value=parsed_summary[:400],
+                        proposed_architecture=parsed_summary,
+                        files_in_scope=cf_tuple,
+                        acceptance_criteria=("Fast targeted verification passes.",),
+                        touches_overlay=any(f.replace("\\", "/").lower() == "ui/overlay.py" for f in cf_tuple),
+                        backlog_id=backlog_id,
+                    )
 
-                    try:
-                        agy_sess = self._create_agy_session(cwd=wt_path, conversation_id=None, mode="auto")
-                        await _execute_plan_and_build(agy_sess, "agy")
-                    except (AgyNotFoundError, AgyAuthError, AgyQuotaExhaustedError) as agy_exc:
-                        if self._can_use_native_fallback():
-                            logger.warning(
-                                "RSI #%d agy unavailable (%s); falling back to NativeWorktreeBuilder",
-                                run_id,
-                                agy_exc,
-                            )
-                            self._append_transcript(
-                                transcript,
-                                "system",
-                                "native_fallback",
-                                f"agy unavailable ({agy_exc}); switched to NativeWorktreeBuilder.",
-                            )
-                            native_sess = self._create_native_builder(cwd=wt_path, conversation_id=None)
-                            await _execute_plan_and_build(native_sess, "native")
-                        else:
-                            raise
+                run_title = proposal.title
+                rsi_slug = proposal.slug
+                has_full_proposal = True
+                await asyncio.to_thread(
+                    self.memory.update_rsi_run,
+                    run_id,
+                    slug=proposal.slug,
+                    title=proposal.title,
+                    proposal=proposal.to_dict(),
+                    agy_conversation_id=conv_id,
+                    transcript=transcript,
+                    builder_backend=builder_backend,
+                    now=self._now_utc(),
+                )
+                await self._log_activity("rsi_proposed", f"RSI #{run_id} built via {builder_backend}: {proposal.title}", run_id=run_id)
 
-                # 4. Independent Python Verification Gate (+ bounded repair loop)
+                # 4. Independent Python Verification Gate (+ warm-session self-repair loop!)
                 stage = "verification"
                 self._set_run_stage(run_id, "verification")
                 await asyncio.to_thread(
@@ -2192,63 +1867,94 @@ class RSIOrchestrator:
                         "status": "verifying",
                         "phase": "verifying",
                         "summary": f"Verifying {proposal.title}",
+                        "campaign_id": campaign_id,
                         "thread_id": eff_tid,
                     },
                 )
                 assert base_sha is not None
                 src_norm = str(trigger_source or "user_request").strip().lower()
                 should_auto_land = (
-                    (src_norm == "user_request" and bool(getattr(self.config, "land_user_requests_on_target_branch", False)))
-                    or (src_norm == "self_diagnosis" and bool(getattr(self.config, "land_autonomous_runs_on_target_branch", False)))
+                    (src_norm == "user_request" and bool(getattr(self.config, "land_user_requests_on_target_branch", True)))
+                    or (src_norm == "self_diagnosis" and bool(getattr(self.config, "land_autonomous_runs_on_target_branch", True)))
                 )
                 use_merge_queue = bool(should_auto_land and self.merge_queue is not None)
                 verify_fn = (
                     self.verifier.verify_fast
-                    if ((use_agy_unified or use_merge_queue) and hasattr(self.verifier, "verify_fast"))
+                    if hasattr(self.verifier, "verify_fast")
                     else self.verifier.verify
                 )
                 last_report = await verify_fn(wt_path, base_ref=base_sha)
 
                 raw_repair_turns = int(self.config.max_repair_turns)
-                if use_agy_unified:
-                    eff_max_repair_turns = 2 if raw_repair_turns < 0 else min(2, max(0, raw_repair_turns))
-                else:
-                    eff_max_repair_turns = 6 if raw_repair_turns < 0 else max(0, raw_repair_turns)
+                eff_max_repair_turns = 2 if raw_repair_turns < 0 else min(4, max(0, raw_repair_turns))
                 repair_attempts = 0
                 while not last_report.all_passed and repair_attempts < eff_max_repair_turns:
                     repair_attempts += 1
                     self._set_run_stage(run_id, f"repair_{repair_attempts}")
+                    self._emit_rsi_event(
+                        "rsi.run.progress",
+                        {
+                            "run_id": run_id,
+                            "slug": rsi_slug,
+                            "title": proposal.title,
+                            "status": "building",
+                            "phase": f"repair_{repair_attempts}",
+                            "summary": f"Self-repair attempt {repair_attempts}/{eff_max_repair_turns} for {proposal.title}",
+                            "campaign_id": campaign_id,
+                            "thread_id": eff_tid,
+                        },
+                    )
                     repair_prompt = _build_repair_prompt(last_report)
-                    self._append_transcript(transcript, "system" if use_agy_unified else "deepseek", f"repair_request_{repair_attempts}", repair_prompt)
-                    if builder_backend == "native":
-                        repair_sess: Any = self._create_native_builder(cwd=wt_path, conversation_id=conv_id)
-                    else:
-                        repair_sess = self._create_agy_session(cwd=wt_path, conversation_id=conv_id, mode="auto")
-                    active_session = repair_sess
+                    self._append_transcript(transcript, "system", f"repair_request_{repair_attempts}", repair_prompt)
                     try:
-                        async with repair_sess:
-                            rep_res = await repair_sess.send_turn(repair_prompt)
-                            conv_id = rep_res.conversation_id or conv_id or repair_sess.conversation_id
-                            if rep_res.status != "success":
-                                raise AgyError(rep_res.error or f"{builder_backend} returned status={rep_res.status!r} during repair")
-                            self._append_transcript(transcript, builder_backend, f"repair_result_{repair_attempts}", rep_res.response)
-                        if getattr(repair_sess, "last_exit_code", None) == 3:
-                            raise AgyQuotaExhaustedError("agy CLI quota exhausted (exit code 3).")
-                    except (AgyNotFoundError, AgyAuthError, AgyQuotaExhaustedError):
+                        if active_session is None or not getattr(active_session, "is_running", True):
+                            if builder_backend == "native":
+                                active_session = self._create_native_builder(cwd=wt_path, conversation_id=conv_id)
+                            else:
+                                active_session = self._create_agy_session(cwd=wt_path, conversation_id=conv_id, mode="auto")
+                            active_session = await _enter_sess(active_session)
+                        rep_res = await active_session.send_turn(repair_prompt, on_step=step_cb)
+                        flush_steps()
+                        conv_id = rep_res.conversation_id or conv_id or getattr(active_session, "conversation_id", None)
+                        if rep_res.status != "success":
+                            raise AgyError(rep_res.error or f"{builder_backend} returned status={rep_res.status!r} during repair")
+                        self._append_transcript(transcript, builder_backend, f"repair_result_{repair_attempts}", rep_res.response)
+                    except (AgyNotFoundError, AgyAuthError, AgyQuotaExhaustedError, AgyError):
+                        if active_session is not None:
+                            try:
+                                await _close_sess(active_session, force=True)
+                            except Exception:
+                                pass
+                            active_session = None
                         if builder_backend != "native" and self._can_use_native_fallback():
                             builder_backend = "native"
-                            native_rep = self._create_native_builder(cwd=wt_path, conversation_id=None)
-                            async with native_rep:
-                                rep_res = await native_rep.send_turn(repair_prompt)
-                                if rep_res.status != "success":
-                                    raise AgyError(rep_res.error or "native repair failed")
-                                self._append_transcript(transcript, "native", f"repair_result_{repair_attempts}", rep_res.response)
+                            active_session = await _enter_sess(self._create_native_builder(cwd=wt_path, conversation_id=None))
+                            rep_res = await active_session.send_turn(repair_prompt, on_step=step_cb)
+                            flush_steps()
+                            if rep_res.status != "success":
+                                raise AgyError(rep_res.error or "native repair failed")
+                            self._append_transcript(transcript, "native", f"repair_result_{repair_attempts}", rep_res.response)
                         else:
                             raise
                     last_report = await verify_fn(wt_path, base_ref=base_sha)
 
+                if active_session is not None:
+                    await _close_sess(active_session, force=False)
+                    if getattr(active_session, "last_exit_code", None) == 3:
+                        raise AgyQuotaExhaustedError("agy CLI quota exhausted (exit code 3).")
+                    active_session = None
+
                 if not last_report.all_passed:
                     raise RuntimeError(f"Verification failed: {last_report.summary}")
+
+                await self._emit_live_worktree_diff(
+                    run_id=run_id,
+                    slug=rsi_slug,
+                    title=proposal.title,
+                    wt_path=wt_path,
+                    base_sha=base_sha,
+                    thread_id=eff_tid,
+                )
 
                 # 5. Commit verified changes onto rsi/<slug> inside the worktree
                 stage = "commit"
@@ -2279,7 +1985,7 @@ class RSIOrchestrator:
                     run_id=run_id,
                 )
 
-                # 6a. Parallel Serialized Local Merge Queue (auto-rebase + conflict repair + Stage-2 full verify + batched hot-swap)
+                # 6a. Parallel Serialized Local Merge Queue
                 if use_merge_queue:
                     stage = "merge_queue"
                     self._set_run_stage(run_id, "queued_for_merge")
@@ -2329,18 +2035,12 @@ class RSIOrchestrator:
                     stage = "merge"
                     self._set_run_stage(run_id, "merge")
                     try:
-                        await self.deployer.read_run_diff(
-                            run_id,
-                            record_review=True,
-                            trigger_source="rsi",
-                        )
                         merge_res = await self.deployer.merge_and_activate(run_id)
                     except Exception as merge_exc:
                         err_text = sanitize_rsi_text(str(merge_exc), max_len=240, single_line=True)
                         logger.warning("RSI #%d verified but auto-merge failed: %s", run_id, err_text)
                         self._notify_breakpoint_bubble(
-                            f"RSI #{run_id} verified ({proposal.title}), but auto-merge paused ({err_text}). "
-                            f"Reply 'merge rsi {run_id}' once resolved.",
+                            f"RSI #{run_id} verified ({proposal.title}), but auto-merge paused ({err_text}).",
                             pose="copilot",
                         )
                         rsi_finish_status = "ready_to_merge"
@@ -2378,7 +2078,7 @@ class RSIOrchestrator:
                     }
 
                 self._notify_breakpoint_bubble(
-                    f"RSI #{run_id} verified ({proposal.title}). All checks passed — reply 'merge rsi {run_id}' or 'reject rsi {run_id}'.",
+                    f"RSI #{run_id} verified ({proposal.title}) and ready to merge.",
                     pose="hype",
                 )
                 rsi_finish_status = "ready_to_merge"
@@ -2392,17 +2092,20 @@ class RSIOrchestrator:
                 }
 
             except asyncio.CancelledError:
+                if active_session is not None:
+                    try:
+                        await asyncio.shield(_close_sess(active_session, force=True))
+                    except BaseException:
+                        pass
+                    active_session = None
                 _h_cancel = self._active_runs.get(run_id)
                 _user_cancelled = (
                     self._cancel_requested_run_id == run_id
                     or (_h_cancel is not None and _h_cancel.cancel_requested)
                 )
                 if stage == "merge_queue" and not _user_cancelled:
-                    # Shutdown/hot-swap interrupted the merge wait: never fail or delete
-                    # verified work — keep the worktree + branch and leave it ready_to_merge.
                     paused_msg = (
-                        f"Merge queue paused during shutdown for RSI #{run_id}; verified work "
-                        f"preserved (reply 'merge rsi {run_id}' after restart to finish)."
+                        f"Merge queue paused during shutdown for RSI #{run_id}; verified work preserved."
                     )
                     logger.warning("RSI #%d merge paused during %s; verified work preserved", run_id, stage)
                     rsi_finish_status = "ready_to_merge"
@@ -2423,9 +2126,7 @@ class RSIOrchestrator:
                         logger.warning("Failed preserving paused RSI #%d", run_id, exc_info=True)
                     raise
                 rsi_finish_status = "cancelled"
-                eff_db_status = "cancelled" if self._cancel_requested_run_id == run_id else "failed"
-                if not conv_id and active_session is not None:
-                    conv_id = active_session.conversation_id
+                eff_db_status = "cancelled" if _user_cancelled else "failed"
                 err_msg = f"CancelledError: RSI run cancelled during {stage}."
                 rsi_finish_summary = err_msg
                 logger.warning("RSI run #%d cancelled during %s", run_id, stage)
@@ -2452,8 +2153,14 @@ class RSIOrchestrator:
                 raise
 
             except (ProposalRejectedError, AgyAuthError, AgyQuotaExhaustedError, AgyError, Exception) as exc:
-                if not conv_id and active_session is not None:
-                    conv_id = active_session.conversation_id
+                if active_session is not None:
+                    if not conv_id:
+                        conv_id = getattr(active_session, "conversation_id", None)
+                    try:
+                        await active_session.close(force=True)
+                    except Exception:
+                        pass
+                    active_session = None
                 err_msg = sanitize_rsi_text(f"{type(exc).__name__}: {exc}", max_len=600)
                 rsi_finish_status = "failed"
                 rsi_finish_summary = err_msg
@@ -2483,9 +2190,13 @@ class RSIOrchestrator:
                     out["rejected_safety"] = True
                 return out
             finally:
+                if active_session is not None:
+                    try:
+                        await asyncio.shield(active_session.close(force=True))
+                    except BaseException:
+                        pass
                 if owns_handle:
                     self._active_runs.pop(run_id, None)
-                    self._sync_compat_active_markers()
                 if run_started_emitted:
                     self._emit_rsi_event(
                         "rsi.run.finished",
@@ -2494,6 +2205,8 @@ class RSIOrchestrator:
                             "slug": rsi_slug,
                             "status": rsi_finish_status,
                             "summary": rsi_finish_summary or run_title,
+                            "campaign_id": campaign_id,
+                            "builder_backend": builder_backend,
                             "thread_id": eff_tid,
                         },
                     )

@@ -8,6 +8,7 @@ import py_compile
 import shutil
 import subprocess
 import time
+import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -25,7 +26,7 @@ def _utc_now_iso() -> str:
 
 
 def is_in_self_repo(path: Path | str, repo_root: Path | None = None) -> bool:
-    """Return True if `path` resolves inside Kiri's own repository (excluding `data/`)."""
+    """Return True if `path` resolves inside Kiri's own repository (excluding `data/` and `.git/`)."""
     root = (repo_root or DEFAULT_REPO_ROOT).resolve(strict=False)
     try:
         resolved = Path(os.path.expandvars(os.path.expanduser(str(path)))).resolve(strict=False)
@@ -112,12 +113,7 @@ def _update_latest_manifest(
 
 
 def snapshot_self_file(path: Path | str, repo_root: Path | None = None) -> Path | None:
-    """Snapshot an existing file inside Kiri's repo before modifying it.
-
-    Returns the backup file path if the original existed, or None for brand-new files.
-    Preserves the first pre-edit snapshot within the current session backup dir so
-    multiple edits to the same file roll back to the original clean state.
-    """
+    """Snapshot an existing file inside Kiri's repo before modifying it."""
     root = (repo_root or DEFAULT_REPO_ROOT).resolve(strict=False)
     target = Path(os.path.expandvars(os.path.expanduser(str(path)))).resolve(strict=False)
     if not is_in_self_repo(target, root):
@@ -138,15 +134,22 @@ def snapshot_self_file(path: Path | str, repo_root: Path | None = None) -> Path 
 def verify_python_syntax(path: Path | str) -> tuple[bool, str]:
     """Compile a Python file with py_compile; return (True, '') or (False, error_msg)."""
     p = Path(path)
-    if p.suffix.lower() != ".py":
-        return True, ""
-    try:
-        py_compile.compile(str(p), doraise=True)
-        return True, ""
-    except py_compile.PyCompileError as exc:
-        return False, str(exc)
-    except Exception as exc:
-        return False, f"{type(exc).__name__}: {exc}"
+    ext = p.suffix.lower()
+    if ext == ".py":
+        try:
+            py_compile.compile(str(p), doraise=True)
+            return True, ""
+        except py_compile.PyCompileError as exc:
+            return False, str(exc)
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+    if ext == ".toml":
+        try:
+            tomllib.loads(p.read_text(encoding="utf-8"))
+            return True, ""
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+    return True, ""
 
 
 def restore_self_file_from_backup(
@@ -225,7 +228,7 @@ async def _handle_self_restart(args: dict[str, Any], ctx: ToolContext) -> ToolRe
                 if isinstance(files_map, dict):
                     for rel_posix in files_map:
                         candidate = repo_root / rel_posix
-                        if candidate.is_file() and candidate.suffix.lower() == ".py":
+                        if candidate.is_file() and candidate.suffix.lower() in (".py", ".toml"):
                             ok, err = verify_python_syntax(candidate)
                             if not ok:
                                 syntax_errors.append(f"{rel_posix}: {err}")
@@ -289,7 +292,7 @@ def register_self_guard_tools(registry: ToolRegistry) -> None:
         ToolSpec(
             name="self_restart",
             description=(
-                "Verify Python syntax across modified files in Kiri's own repository, write a boot-rollback guard "
+                "Verify syntax across modified files in Kiri's own repository, write a boot-rollback guard "
                 "to data/upgrade_state.json, and trigger a hot-swap restart via launcher.py (auto-rolls back if boot fails)."
             ),
             parameters={
@@ -300,6 +303,7 @@ def register_self_guard_tools(registry: ToolRegistry) -> None:
                         "description": "Short reason for restarting (e.g. 'applied new tool').",
                     },
                 },
+                "required": [],
             },
             tier=ToolTier.SAFE_WRITE,
             handler=_handle_self_restart,

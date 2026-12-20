@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import asyncio
 import sys
@@ -25,13 +25,8 @@ from plugins.senses._win32 import (
     WinEventHookThread,
     WindowInfo,
 )
-from plugins.senses.fullscreen_guard import (
-    FullscreenGuardSense,
-    FullscreenSnapshot,
-    evaluate_fullscreen_state,
-)
 from plugins.senses.idle_hook import IdleHookSense
-from plugins.senses.win32_window import Win32WindowSense
+from plugins.senses.win32_window import FullscreenSnapshot, Win32WindowSense, evaluate_fullscreen_state
 from ui.protocol import OVERLAY_WINDOW_TITLE
 
 
@@ -198,17 +193,30 @@ async def test_fullscreen_guard_scopes_location_hook_and_tracks_edges() -> None:
     events: list[Event] = []
     bus.subscribe("sense.fullscreen.*", lambda ev: events.append(ev))
 
-    current_snap = _snapshot(hwnd=500, tid=7001, process="chrome.exe", title="YouTube")
+    monitor = Rect(0, 0, 1920, 1080)
+    windows = {
+        500: WindowInfo(500, 5000, 7001, "chrome.exe", "YouTube", "Chrome_WidgetWin_1"),
+        600: WindowInfo(600, 6000, 8002, "Code.exe", "Editor", "Chrome_WidgetWin_1"),
+    }
+    rects = {500: Rect(100, 100, 1000, 700), 600: Rect(100, 100, 1000, 700)}
+    fg = [500]
 
-    sense = FullscreenGuardSense(
+    sense = Win32WindowSense(
         hook_factory=_FakeHookThread,
-        snapshot_provider=lambda _own: current_snap,
-        foreground_hwnd_provider=lambda: current_snap.hwnd,
+        window_info_provider=lambda hwnd: windows.get(hwnd),
+        foreground_hwnd_provider=lambda: fg[0],
+        rect_provider=lambda hwnd: rects.get(hwnd),
+        raw_rect_provider=lambda hwnd: rects.get(hwnd),
+        monitor_info_provider=lambda _hwnd: (monitor, monitor, True),
+        maximized_provider=lambda _hwnd: False,
+        visible_provider=lambda _hwnd: True,
+        quns_provider=lambda: QUNS_ACCEPTS_NOTIFICATIONS,
+        shell_checker=lambda _hwnd, _cls: False,
     )
     await sense.start(
         _make_ctx(
             bus,
-            {"location_coalesce_ms": 20, "hidden_watchdog_s": 0.2},
+            {"location_coalesce_ms": 20, "debounce_ms": 10, "hidden_watchdog_s": 0.2},
         )
     )
     await bus.drain()
@@ -221,13 +229,7 @@ async def test_fullscreen_guard_scopes_location_hook_and_tracks_edges() -> None:
     assert events == []
 
     # User presses F11 -> LOCATIONCHANGE on foreground window triggers fullscreen entered & unhooks location hook (tid=0)
-    current_snap = _snapshot(
-        hwnd=500,
-        tid=7001,
-        process="chrome.exe",
-        title="YouTube",
-        window_rect=Rect(0, 0, 1920, 1080),
-    )
+    rects[500] = Rect(0, 0, 1920, 1080)
     hook.location_callback(0x800B, 500, OBJID_WINDOW, CHILDID_SELF, 7001, 10)
     await asyncio.sleep(0.05)
     await bus.drain()
@@ -243,7 +245,7 @@ async def test_fullscreen_guard_scopes_location_hook_and_tracks_edges() -> None:
     assert len(events) == 1
 
     # Game/video exits fullscreen via MINIMIZEEND or foreground switch -> re-hooks location to new window tid
-    current_snap = _snapshot(hwnd=600, tid=8002, process="Code.exe", title="Editor")
+    fg[0] = 600
     hook.callback(EVENT_SYSTEM_MINIMIZEEND, 600, 0, 0, 8002, 12)
     await asyncio.sleep(0)
     await bus.drain()

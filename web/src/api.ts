@@ -1,7 +1,9 @@
 import type {
   AttachmentMeta,
   AutomationItem,
+  MemoryRecordItem,
   MergeQueueState,
+  OpenLoopItem,
   ProjectRunInfo,
   RsiBacklogItem,
   RsiCampaignInfo,
@@ -9,19 +11,31 @@ import type {
   ShellJobInfo,
   SkillItem,
   SubagentInfo,
+  ThreadSearchHit,
   ThreadSummary,
   TrustMode,
   WorkerJobInfo,
 } from "./types";
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (init?.body !== undefined && !(init.body instanceof FormData)) {
+    headers["Content-Type"] = "application/json";
+  }
   const res = await fetch(path, {
-    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
     ...init,
+    headers: { ...headers, ...((init?.headers as Record<string, string>) || {}) },
   });
   if (!res.ok) {
     const txt = await res.text().catch(() => "");
-    throw new Error(`HTTP ${res.status}: ${txt || res.statusText}`);
+    let msg = txt || res.statusText;
+    try {
+      const parsed = JSON.parse(txt) as { error?: string };
+      if (parsed?.error) msg = parsed.error;
+    } catch {
+      // keep raw message
+    }
+    throw new Error(`HTTP ${res.status}: ${msg}`);
   }
   return (await res.json()) as T;
 }
@@ -58,8 +72,31 @@ export interface ShellLogsResponse {
   stderr: string;
 }
 
+export interface ProjectRunLogsResponse {
+  ok: boolean;
+  run_id: number;
+  slug?: string;
+  status?: string;
+  steps?: string[];
+  response?: string;
+  error?: string;
+  changed_files?: string[];
+  duration_s?: number;
+}
+
+export interface RunDiffResponse {
+  ok: boolean;
+  run_id: number;
+  status?: string;
+  diff?: string;
+  diff_stat?: string;
+  changed_files?: string[];
+  transcript?: Array<Record<string, unknown>>;
+}
+
 export interface GitStatusResponse {
   ok: boolean;
+  workspace?: string;
   branch: string;
   target_branch: string;
   on_target_branch: boolean;
@@ -71,6 +108,15 @@ export interface GitStatusResponse {
   ahead_count: number;
   behind_count: number;
   can_push: boolean;
+  error?: string;
+}
+
+export interface GitDiffResponse {
+  ok: boolean;
+  workspace?: string;
+  branch?: string;
+  file?: string;
+  diff: string;
   error?: string;
 }
 
@@ -90,14 +136,32 @@ export interface GitPushResponse {
   error?: string;
 }
 
+export interface WorkspaceFileResponse {
+  ok: boolean;
+  exists: boolean;
+  workspace: string;
+  path: string;
+  rel_path: string;
+  content: string;
+  error?: string;
+}
+
 export const api = {
   bootstrap: () => req<Record<string, unknown>>("/api/bootstrap"),
+
   listThreads: () => req<{ ok: boolean; threads: ThreadSummary[] }>("/api/threads"),
+  searchThreads: (q: string) =>
+    req<{ ok: boolean; results: ThreadSearchHit[] }>(`/api/threads/search?q=${encodeURIComponent(q)}`),
   createThread: (payload: { title?: string; workspace_path?: string; trust_mode?: TrustMode }) =>
     req<{ ok: boolean; thread: ThreadSummary }>("/api/threads", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  activateThread: (id: string) =>
+    req<{ ok: boolean; thread_id: string; thread?: ThreadSummary | null }>(
+      `/api/threads/${encodeURIComponent(id)}/activate`,
+      { method: "POST", body: JSON.stringify({}) }
+    ),
   updateThread: (id: string, patch: Partial<ThreadSummary>) =>
     req<{ ok: boolean; thread: ThreadSummary }>(`/api/threads/${encodeURIComponent(id)}`, {
       method: "PATCH",
@@ -105,6 +169,16 @@ export const api = {
     }),
   deleteThread: (id: string) =>
     req<{ ok: boolean }>(`/api/threads/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  truncateThread: (id: string, keep_count: number) =>
+    req<{ ok: boolean; thread_id: string; kept: number; messages: unknown[] }>(
+      `/api/threads/${encodeURIComponent(id)}/truncate`,
+      { method: "POST", body: JSON.stringify({ keep_count }) }
+    ),
+  branchThread: (id: string, payload: { up_to_count?: number; title?: string } = {}) =>
+    req<{ ok: boolean; thread: ThreadSummary; messages: unknown[] }>(
+      `/api/threads/${encodeURIComponent(id)}/branch`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
   clearThread: (id: string) =>
     req<{ ok: boolean; thread_id?: string; deleted?: number }>(
       `/api/threads/${encodeURIComponent(id)}/clear`,
@@ -114,6 +188,7 @@ export const api = {
     req<{ ok: boolean; messages: unknown[] }>(`/api/threads/${encodeURIComponent(id)}/messages`),
   threadArtifacts: (id: string) =>
     req<{ ok: boolean; artifacts: unknown[] }>(`/api/threads/${encodeURIComponent(id)}/artifacts`),
+
   sendChat: (payload: Record<string, unknown>) =>
     req<{ ok: boolean; thread_id: string }>("/api/chat/send", {
       method: "POST",
@@ -150,15 +225,31 @@ export const api = {
     }
     return (await res.json()) as { ok: boolean; attachments: AttachmentMeta[]; error?: string };
   },
+  visionCapture: (thread_id: string, scope: "screen" | "window" = "screen") =>
+    req<{ ok: boolean; thread_id: string; attachment: AttachmentMeta }>("/api/vision/capture", {
+      method: "POST",
+      body: JSON.stringify({ thread_id, scope }),
+    }),
+
+  workspaceFile: (path: string, workspace = "") =>
+    req<WorkspaceFileResponse>(
+      `/api/workspace/file?path=${encodeURIComponent(path)}${workspace ? `&workspace=${encodeURIComponent(workspace)}` : ""}`
+    ),
+  workspaceApply: (payload: { path: string; content: string; workspace?: string }) =>
+    req<{ ok: boolean; path: string; rel_path: string; bytes_written: number }>("/api/workspace/apply", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
   sendApproval: (approval_id: string, decision: "approve" | "deny", thread_id?: string) =>
     req<{ ok: boolean; decision?: string }>("/api/chat/approval", {
       method: "POST",
       body: JSON.stringify({ approval_id, decision, ...(thread_id ? { thread_id } : {}) }),
     }),
-  setTrustMode: (trust_mode: TrustMode) =>
+  setTrustMode: (trust_mode: TrustMode, thread_id?: string) =>
     req<{ ok: boolean; trust_mode: TrustMode }>("/api/trust", {
       method: "POST",
-      body: JSON.stringify({ trust_mode }),
+      body: JSON.stringify({ trust_mode, ...(thread_id ? { thread_id } : {}) }),
     }),
   setDndMode: (enabled: boolean) =>
     req<{ ok: boolean; enabled: boolean }>("/api/dnd", {
@@ -185,12 +276,39 @@ export const api = {
       method: "POST",
       body: JSON.stringify({}),
     }),
+
   getMemory: (q = "") =>
-    req<{ ok: boolean; memories: unknown[]; diary: unknown[]; open_loops: unknown[]; activity: unknown[] }>(
-      `/api/memory${q ? `?q=${encodeURIComponent(q)}` : ""}`
-    ),
+    req<{
+      ok: boolean;
+      memories: MemoryRecordItem[];
+      diary: Array<Record<string, unknown>>;
+      open_loops: OpenLoopItem[];
+      activity: Array<Record<string, unknown>>;
+    }>(`/api/memory${q ? `?q=${encodeURIComponent(q)}` : ""}`),
+  createMemory: (payload: { category: string; content: string; importance?: number; pinned?: boolean }) =>
+    req<{ ok: boolean; memory: MemoryRecordItem }>("/api/memory", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateMemory: (id: number, patch: { category?: string; content?: string; importance?: number; pinned?: boolean }) =>
+    req<{ ok: boolean; memory: MemoryRecordItem }>(`/api/memory/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
   deleteMemory: (id: number) => req<{ ok: boolean }>(`/api/memory/${id}`, { method: "DELETE" }),
+  restoreMemory: (id: number) =>
+    req<{ ok: boolean; id: number }>(`/api/memory/${id}/restore`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  resolveOpenLoop: (id: number, status: "resolved" | "dismissed" = "resolved") =>
+    req<{ ok: boolean; id: number; status: string }>(`/api/open-loops/${id}/resolve`, {
+      method: "POST",
+      body: JSON.stringify({ status }),
+    }),
+
   getRuns: () => req<RunsResponse>("/api/runs"),
+  getRsiOverview: () => req<Record<string, unknown>>("/api/rsi/overview"),
   cancelRun: async (id: string): Promise<CancelRunResponse> => {
     const res = await fetch(`/api/runs/${encodeURIComponent(id)}/cancel`, {
       method: "POST",
@@ -215,6 +333,23 @@ export const api = {
   },
   getShellLogs: (taskId: string) =>
     req<ShellLogsResponse>(`/api/runs/shell/${encodeURIComponent(taskId)}/logs`),
+  getProjectRunLogs: (runId: number | string) =>
+    req<ProjectRunLogsResponse>(`/api/projects/runs/${encodeURIComponent(String(runId))}/logs`),
+  getProjectRunDiff: (runId: number | string) =>
+    req<RunDiffResponse>(`/api/projects/runs/${encodeURIComponent(String(runId))}/diff`),
+  getRsiRunDiff: (runId: number | string) =>
+    req<RunDiffResponse>(`/api/rsi/runs/${encodeURIComponent(String(runId))}/diff`),
+  mergeRsiRun: (runId: number | string) =>
+    req<{ ok: boolean; run_id: number; error?: string }>(`/api/rsi/runs/${encodeURIComponent(String(runId))}/merge`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  rejectRsiRun: (runId: number | string, reason?: string) =>
+    req<{ ok: boolean; run_id: number; error?: string }>(`/api/rsi/runs/${encodeURIComponent(String(runId))}/reject`, {
+      method: "POST",
+      body: JSON.stringify(reason ? { reason } : {}),
+    }),
+
   listAutomations: () => req<{ ok: boolean; automations: AutomationItem[] }>("/api/automations"),
   createAutomation: (payload: Record<string, unknown>) =>
     req<{ ok: boolean; automation: AutomationItem }>("/api/automations", {
@@ -229,40 +364,64 @@ export const api = {
   deleteAutomation: (id: number) =>
     req<{ ok: boolean }>(`/api/automations/${id}`, { method: "DELETE" }),
   runAutomation: (id: number) =>
-    req<{ ok: boolean }>(`/api/automations/${id}/run`, { method: "POST" }),
+    req<{ ok: boolean }>(`/api/automations/${id}/run`, { method: "POST", body: JSON.stringify({}) }),
+
   listSkills: () => req<{ ok: boolean; skills: SkillItem[] }>("/api/skills"),
   createSkill: (payload: Record<string, unknown>) =>
     req<{ ok: boolean; skill: SkillItem }>("/api/skills", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  updateSkill: (slug: string, patch: Record<string, unknown>) =>
+    req<{ ok: boolean; skill: SkillItem }>(`/api/skills/${encodeURIComponent(slug)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
   deleteSkill: (slug: string) =>
     req<{ ok: boolean }>(`/api/skills/${encodeURIComponent(slug)}`, { method: "DELETE" }),
+
   getMcp: () => req<{ ok: boolean; servers: unknown[]; presets: unknown[] }>("/api/mcp"),
-  installMcpPreset: (preset_id: string, env?: Record<string, string>) =>
+  installMcpPreset: (preset_id: string, env?: Record<string, string>, args?: string[]) =>
     req<{ ok: boolean }>("/api/mcp/install", {
       method: "POST",
-      body: JSON.stringify({ preset_id, env }),
+      body: JSON.stringify({ preset_id, ...(env ? { env } : {}), ...(args ? { args } : {}) }),
+    }),
+  addMcpServer: (payload: { name: string; command: string; args?: string[]; env?: Record<string, string> }) =>
+    req<{ ok: boolean }>("/api/mcp/servers", {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
   deleteMcp: (name: string) =>
     req<{ ok: boolean }>(`/api/mcp/${encodeURIComponent(name)}`, { method: "DELETE" }),
+
+  getSettings: () => req<Record<string, unknown>>("/api/settings"),
   updateSettings: (payload: Record<string, unknown>) =>
     req<{ ok: boolean }>("/api/settings", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+
   contextWindows: () => req<{ ok: boolean; windows: Array<{ process: string; title: string }> }>("/api/context/windows"),
   contextTabs: () => req<{ ok: boolean; tabs: Array<{ id?: string; title?: string; url?: string }> }>("/api/context/tabs"),
   contextFiles: (dir = "", q = "") =>
-    req<{ ok: boolean; dir: string; files: Array<{ name: string; path: string; is_dir: boolean }> }>(
+    req<{ ok: boolean; dir: string; files: Array<{ name: string; rel_path?: string; path: string; is_dir: boolean }> }>(
       `/api/context/files?dir=${encodeURIComponent(dir)}&q=${encodeURIComponent(q)}`
     ),
-  gitStatus: () => req<GitStatusResponse>("/api/git/status"),
-  gitPush: async (message?: string): Promise<GitPushResponse> => {
+
+  gitStatus: (workspace = "") =>
+    req<GitStatusResponse>(`/api/git/status${workspace ? `?workspace=${encodeURIComponent(workspace)}` : ""}`),
+  gitDiff: (workspace = "", file = "") => {
+    const params = new URLSearchParams();
+    if (workspace) params.set("workspace", workspace);
+    if (file) params.set("file", file);
+    const qs = params.toString();
+    return req<GitDiffResponse>(`/api/git/diff${qs ? `?${qs}` : ""}`);
+  },
+  gitPush: async (payload: { message?: string; workspace?: string; files?: string[] } = {}): Promise<GitPushResponse> => {
     const res = await fetch("/api/git/push", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(message ? { message } : {}),
+      body: JSON.stringify(payload),
     });
     const data = (await res.json().catch(() => ({}))) as GitPushResponse;
     if (!res.ok) {

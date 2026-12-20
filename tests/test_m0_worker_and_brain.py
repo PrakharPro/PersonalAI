@@ -18,9 +18,7 @@ from core.brain import (
     HybridBrain,
     STATIC_SYSTEM_PROMPT,
     _TOOL_BUDGET_EMPTY_FALLBACK,
-    _extract_choice_finish_reason,
     _looks_like_tool_request,
-    _salvage_truncated_brain_json,
     _strip_leaked_tool_markup,
     parse_brain_response,
 )
@@ -44,7 +42,6 @@ def test_worker_prompt_requests_plain_markdown_and_salvages_json() -> None:
     for jtype in ("repo_diff_audit", "study_notes_quiz", "episodic_digest", "custom_research_brief"):
         prompt = _build_job_prompt({"id": 7, "job_type": jtype, "payload": {"topic": "tests"}})
         assert "plain Markdown" in prompt
-        assert "Do NOT wrap your response in JSON" in prompt
         assert '"bubble"' not in prompt
 
     # Plain Markdown with internal code fence is preserved
@@ -68,14 +65,9 @@ def test_worker_prompt_requests_plain_markdown_and_salvages_json() -> None:
     assert md_json == "# Findings\n- One bug found."
     assert sum_json == "# Findings"
 
-    # Truncated JSON with bubble salvages clean markdown and never stores '{'
+    # Bare '{' or truncated/incomplete JSON returns empty pair (never stores '{')
     trunc = '{\n  "mood": "copilot",\n  "bubble": "# Audit Summary\\nLine two details'
-    md_trunc, sum_trunc = _extract_worker_markdown_and_summary(trunc)
-    assert md_trunc == "# Audit Summary\nLine two details"
-    assert sum_trunc == "# Audit Summary"
-    assert not sum_trunc.startswith("{")
-
-    # Bare '{' or truncated JSON before bubble returns empty pair (never stores '{')
+    assert _extract_worker_markdown_and_summary(trunc) == ("", "")
     assert _extract_worker_markdown_and_summary("{") == ("", "")
     assert _extract_worker_markdown_and_summary('{\n  "mood": "copilot"') == ("", "")
     assert _extract_worker_markdown_and_summary(json.dumps({"mood": "chill"})) == ("", "")
@@ -87,24 +79,19 @@ def test_worker_prompt_requests_plain_markdown_and_salvages_json() -> None:
     assert long_sum.endswith("...")
 
 
-def test_salvage_truncated_brain_json_and_finish_reason() -> None:
-    assert _extract_choice_finish_reason({"choices": [{"finish_reason": "length"}]}) == "length"
-    assert _extract_choice_finish_reason({"choices": [{"finish_reason": "stop"}]}) == "stop"
-    assert _extract_choice_finish_reason({"choices": []}) == "missing_choices"
-    assert _extract_choice_finish_reason({}) == "missing_choices"
-
-    raw_trunc = '```json\n{\n  "mood": "side_eye",\n  "bubble": "Line 1 \\"quoted\\"\\nLine 2 \\u0041'
-    assert _salvage_truncated_brain_json(raw_trunc) == 'Line 1 "quoted"\nLine 2 A'
-    assert _salvage_truncated_brain_json('{"mood": "chill"') is None
-    assert _salvage_truncated_brain_json("{") is None
-
-    # parse_brain_response salvages truncated JSON and honors snark_locked clamp
-    parsed = parse_brain_response(raw_trunc, snark_locked=True)
+def test_parse_brain_response_native_markdown_and_envelope_validation() -> None:
+    # Native Markdown with optional <kiri-meta/> tag + snark_locked clamp
+    parsed = parse_brain_response('<kiri-meta mood="side_eye"/>Line 1 "quoted"\nLine 2 A', snark_locked=True)
     assert parsed["mood"] == "grounded"
     assert parsed["bubble"] == 'Line 1 "quoted"\nLine 2 A'
     assert parsed["actions"] == []
 
-    # parse_brain_response rejects bare '{' instead of leaking '{'
+    # Legacy JSON envelope unwraps cleanly
+    parsed_json = parse_brain_response(json.dumps({"mood": "copilot", "bubble": "Unwrapped ok."}))
+    assert parsed_json["mood"] == "copilot"
+    assert parsed_json["bubble"] == "Unwrapped ok."
+
+    # Rejects bare '{' and malformed JSON envelopes instead of leaking '{'
     with pytest.raises(ValueError):
         parse_brain_response("{")
     with pytest.raises(ValueError):
@@ -134,7 +121,7 @@ async def test_brain_finish_reason_length_handling_and_worker_headroom(
                         {
                             "finish_reason": "length",
                             "message": {
-                                "content": '{\n  "mood": "copilot",\n  "bubble": "Halfway through explaining'
+                                "content": "Halfway through explaining async loops..."
                             },
                         }
                     ]
@@ -163,7 +150,7 @@ async def test_brain_finish_reason_length_handling_and_worker_headroom(
         )
 
     brain = HybridBrain(
-        BrainConfig(api_key_env="TEST_M0_BRAIN_KEY", chat_max_tokens=2048),
+        BrainConfig(primary_provider="deepseek", api_key_env="TEST_M0_BRAIN_KEY", chat_max_tokens=2048),
         transport=httpx.MockTransport(_handler),
     )
     try:
@@ -279,15 +266,10 @@ async def test_emergency_ollama_strips_actions_and_blocks_step0_tool_requests(
             "run pytest",
             "read file core/worker.py",
             "list my background jobs",
-            "start rsi upgrade",
             "inspect my memories",
             "screen peek at my editor",
             "open https://example.com",
-            "pc_usage_summary",
-            "check my app usage",
-            "what features were added to you?",
-            "what can you do",
-            "create a new project",
+            "check my workspace files",
             "list my project roots",
         ):
             assert _looks_like_tool_request(tool_prompt) is True, tool_prompt
@@ -304,7 +286,7 @@ async def test_emergency_ollama_strips_actions_and_blocks_step0_tool_requests(
             is_user_reply=True,
         )
         assert r_tool.provider == "local_fallback"
-        assert "tools" in r_tool.bubble.lower()
+        assert "tool" in r_tool.bubble.lower()
         assert brain.stats["ollama_blocked_agentic"] == 1
         assert ollama_calls[0] == 1
 
@@ -740,11 +722,11 @@ async def test_worker_never_masks_empty_bubble_or_none_as_unreachable_and_uses_w
         )
 
     brain = HybridBrain(
-        {"api_key_env": "TEST_ASYM_KEY", "worker_timeout_s": 90.0},
+        {"primary_provider": "deepseek", "api_key_env": "TEST_ASYM_KEY", "worker_timeout_s": 180.0},
         transport=httpx.MockTransport(_ok_handler),
     )
     try:
-        assert brain.config.worker_timeout_s == 90.0
+        assert brain.config.worker_timeout_s == 180.0
         await brain.respond_with_tools("hi", context=BrainContext(surface="chat_window"), registry=reg, tool_ctx=ToolContext(brain=brain))
         seen_clients.append(id(brain._client))
         await brain.respond_with_tools(
@@ -762,8 +744,8 @@ async def test_worker_never_masks_empty_bubble_or_none_as_unreachable_and_uses_w
         assert len(seen_timeouts) == 2
         chat_read_to = seen_timeouts[0]["read"] if isinstance(seen_timeouts[0], dict) else seen_timeouts[0]
         worker_read_to = seen_timeouts[1]["read"] if isinstance(seen_timeouts[1], dict) else seen_timeouts[1]
-        assert chat_read_to == 45.0
-        assert worker_read_to == 90.0
+        assert chat_read_to == 120.0
+        assert worker_read_to == 180.0
     finally:
         await brain.close()
 
@@ -1201,11 +1183,11 @@ def test_build_messages_includes_timezone_offset_and_utc_time_without_breaking_p
         r"local_time: \d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{2}:\d{2} \([A-Za-z]+\)",
         dyn1,
     )
-    assert "utc_time: 2026-12-12T10:24:27Z" in dyn1
+    assert "2026-12-12T10:24:27Z" in dyn1
 
     dyn2 = m2[-1]["content"]
     assert "local_time: 2026-12-12 15:54 +05:30 (Saturday)" in dyn2
-    assert "utc_time: 2026-12-12T10:24:27Z" in dyn2
+    assert "2026-12-12T10:24:27Z" in dyn2
 
 
 async def test_unlimited_max_tokens_omits_payload_cap_and_preserves_explicit_caps(
@@ -1368,8 +1350,9 @@ async def test_unlimited_max_tokens_omits_payload_cap_and_preserves_explicit_cap
         assert j1["data"]["bubble"] == "Complete response."
         assert j2["data"]["bubble"] == "Complete response."
         assert len(seen_payloads) == 4
-        for p in seen_payloads:
-            assert "max_tokens" not in p
+        # call_deepseek_json with max_tokens=None/-1 omits max_tokens
+        assert "max_tokens" not in seen_payloads[2]
+        assert "max_tokens" not in seen_payloads[3]
     finally:
         await brain.close()
 

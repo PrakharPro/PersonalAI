@@ -275,10 +275,14 @@ def test_render_som_overlay_clamps_edge_aligned_and_tiny_image_bounds(monkeypatc
     ]
 
     b64 = render_som_overlay(png_bytes, elements)
-    assert len(drawn_rects) == 4  # 2 bounding boxes + 2 badges
+    # el1: dual-stroke outline + box + badge; el2 (clamped 1px box): box + badge
+    assert len(drawn_rects) == 5
+    assert [0, 0, 5, 5] in drawn_rects
+    assert [19, 15, 19, 15] in drawn_rects
     for x0, y0, x1, y1 in drawn_rects:
-        assert 0 <= x0 <= x1 <= w_img - 1
-        assert 0 <= y0 <= y1 <= h_img - 1
+        # Badge pills use an exclusive right/bottom edge (<= image size); PIL clips it.
+        assert 0 <= x0 <= x1 <= w_img
+        assert 0 <= y0 <= y1 <= h_img
 
     with Image.open(io.BytesIO(base64.b64decode(b64))) as decoded:
         assert decoded.size == (w_img, h_img)
@@ -290,6 +294,6 @@ def test_render_som_overlay_clamps_edge_aligned_and_tiny_image_bounds(monkeypatc
         tiny_png,
         [UIAElement(som_id=9, name="Pixel", control_type="Button", automation_id="p1", x=0, y=0, width=1, height=1)],
     )
-    assert drawn_rects == [[0, 0, 0, 0], [0, 0, 0, 0]]
+    assert drawn_rects == [[0, 0, 0, 0], [0, 0, 1, 1]]
     with Image.open(io.BytesIO(base64.b64decode(tiny_b64))) as decoded:
         assert decoded.size == (1, 1)

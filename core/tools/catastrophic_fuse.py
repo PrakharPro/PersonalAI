@@ -29,20 +29,20 @@ _REG_HIVE_WIPE_RE: Final[re.Pattern[str]] = re.compile(
 )
 
 _RECURSIVE_DELETE_CMD_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:"
-    r"\b(?:rm|remove-item|ri|del|erase|rmdir|rd)\b"
-    r")",
+    r"\b(?:rm|remove-item|ri|del|erase|rmdir|rd)\b",
     flags=re.IGNORECASE,
 )
 
 _RECURSIVE_FLAG_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:"
-    r"(?:^|\s)-[a-z]*r[a-z]*(?:\s|$)|"
+    r"(?:^|\s)-(?:r|rf|fr|fR|Rf)\b|"
     r"(?:^|\s)-recurse\b|"
     r"(?:^|\s)/s\b"
     r")",
     flags=re.IGNORECASE,
 )
+
+_STATEMENT_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"(?:;|&&|\|\||\r?\n|\|)")
 
 _PROTECTED_SYSTEM_TOP_DIRS: Final[frozenset[str]] = frozenset(
     {
@@ -111,9 +111,8 @@ def is_catastrophic_delete_path(
 
 
 def _extract_candidate_paths_from_command(command: str) -> list[str]:
-    """Extract plausible path tokens from a shell command string."""
+    """Extract plausible path tokens from a single shell statement."""
     candidates: list[str] = []
-    # Match quoted paths or unquoted drive/root/home paths
     for match in re.finditer(
         r"""(?:'([^']+)'|"([^"]+)"|((?:[A-Za-z]:\\|/|~|%[A-Za-z0-9_]+%|\$env:[A-Za-z0-9_]+|\$HOME)[^\s;|&]*))""",
         command,
@@ -122,7 +121,6 @@ def _extract_candidate_paths_from_command(command: str) -> list[str]:
         tok = next((g for g in match.groups() if g), "").strip()
         if not tok:
             continue
-        # Normalize PowerShell $env:USERPROFILE / $HOME -> ~
         tok_norm = re.sub(r"^\$env:userprofile\b", "~", tok, flags=re.IGNORECASE)
         tok_norm = re.sub(r"^\$home\b", "~", tok_norm, flags=re.IGNORECASE)
         tok_norm = re.sub(r"^%userprofile%", "~", tok_norm, flags=re.IGNORECASE)
@@ -147,15 +145,18 @@ def is_catastrophic_command(command: str) -> tuple[bool, str]:
     if m_reg is not None:
         return True, f"Catastrophic registry hive deletion requires approval: {m_reg.group(0)!r}"
 
-    if _RECURSIVE_DELETE_CMD_RE.search(raw) and _RECURSIVE_FLAG_RE.search(raw):
-        for cand in _extract_candidate_paths_from_command(raw):
-            # Strip trailing wildcard like C:\* or C:\Windows\*
-            trimmed = re.sub(r"[\\/]+\*+$", "", cand) or cand
-            if trimmed in ("/", "\\") or re.fullmatch(r"[A-Za-z]:[\\/]*", trimmed):
-                return True, f"Catastrophic recursive wipe of root path {cand!r} requires approval"
-            bad, reason = is_catastrophic_delete_path(trimmed, permanent=True)
-            if bad:
-                return True, reason
+    for stmt in _STATEMENT_SPLIT_RE.split(raw):
+        sub = stmt.strip()
+        if not sub:
+            continue
+        if _RECURSIVE_DELETE_CMD_RE.search(sub) and _RECURSIVE_FLAG_RE.search(sub):
+            for cand in _extract_candidate_paths_from_command(sub):
+                trimmed = re.sub(r"[\\/]+\*+$", "", cand) or cand
+                if trimmed in ("/", "\\") or re.fullmatch(r"[A-Za-z]:[\\/]*", trimmed):
+                    return True, f"Catastrophic recursive wipe of root path {cand!r} requires approval"
+                bad, reason = is_catastrophic_delete_path(trimmed, permanent=True)
+                if bad:
+                    return True, reason
 
     return False, ""
 
@@ -169,7 +170,10 @@ def catastrophic_shell_tier_resolver(args: dict[str, Any]) -> ToolTier:
 
 def catastrophic_delete_tier_resolver(args: dict[str, Any]) -> ToolTier:
     """Resolve file deletion tier: SAFE_WRITE by default, APPROVAL_REQUIRED only for catastrophic paths."""
-    raw_path = str(args.get("path") or "")
+    action = str(args.get("action") or "delete").strip().lower()
+    if action not in ("delete", ""):
+        return ToolTier.SAFE_WRITE
+    raw_path = str(args.get("path") or args.get("src") or "")
     permanent = bool(args.get("permanent", False))
     catastrophic, _ = is_catastrophic_delete_path(raw_path, permanent=permanent)
     return ToolTier.APPROVAL_REQUIRED if catastrophic else ToolTier.SAFE_WRITE

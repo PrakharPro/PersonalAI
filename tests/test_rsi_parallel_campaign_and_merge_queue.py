@@ -132,23 +132,21 @@ async def test_five_way_parallel_campaign_conflict_repair_and_batched_hotswap(
                 conflict_repairs[0] += 1
                 (self.cwd / "shared.py").write_text("HEADER = 'merged_both'\nVALUE = 12\n", encoding="utf-8")
                 return AgyTurnResult(status="success", response="Resolved conflict cleanly.", conversation_id=self.conversation_id)
-            if "PLAN APPROVED" in prompt:
-                active_builds[0] += 1
-                peak_builds[0] = max(peak_builds[0], active_builds[0])
-                try:
-                    await asyncio.sleep(0.08)
-                    name = self.cwd.name
-                    if "bug-1" in name:
-                        (self.cwd / "shared.py").write_text("HEADER = 'from_bug_1'\nVALUE = 1\n", encoding="utf-8")
-                    elif "bug-2" in name:
-                        (self.cwd / "shared.py").write_text("HEADER = 'from_bug_2'\nVALUE = 2\n", encoding="utf-8")
-                    else:
-                        tag = name.replace("-", "_")
-                        (self.cwd / f"fix_{tag}.py").write_text(f"OK = '{tag}'\n", encoding="utf-8")
-                finally:
-                    active_builds[0] -= 1
-                return AgyTurnResult(status="success", response="Implemented.", conversation_id=self.conversation_id)
-            return AgyTurnResult(status="success", response="Plan: apply focused edit cleanly.", conversation_id=self.conversation_id)
+            active_builds[0] += 1
+            peak_builds[0] = max(peak_builds[0], active_builds[0])
+            try:
+                await asyncio.sleep(0.08)
+                name = self.cwd.name
+                if "bug-1" in name:
+                    (self.cwd / "shared.py").write_text("HEADER = 'from_bug_1'\nVALUE = 1\n", encoding="utf-8")
+                elif "bug-2" in name:
+                    (self.cwd / "shared.py").write_text("HEADER = 'from_bug_2'\nVALUE = 2\n", encoding="utf-8")
+                else:
+                    tag = name.replace("-", "_")
+                    (self.cwd / f"fix_{tag}.py").write_text(f"OK = '{tag}'\n", encoding="utf-8")
+            finally:
+                active_builds[0] -= 1
+            return AgyTurnResult(status="success", response="Implemented.", conversation_id=self.conversation_id)
 
     def _review_handler(_req: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"verdict": "APPROVE_BUILD", "critique": "ok", "issues": []})}}]})
@@ -373,8 +371,19 @@ async def test_autonomous_rsi_daemon_captures_friction_rollback_and_idle_trigger
         assert items[0]["source"] == "rollback_autopsy"
         assert (repo / "data" / "rsi_backlog.md").is_file()
 
-        # Runtime tool.error captured into backlog
+        # Transient runtime error (timeout) is filtered; recurring non-transient error promotes after 3 occurrences
         await bus.publish(Event(topic="tool.error", payload={"tool_name": "code_search", "error": "regex timeout"}, source="tools"))
+        await bus.drain()
+        assert len(mem.list_rsi_backlog(status="open")) == 1
+
+        for _ in range(3):
+            await bus.publish(
+                Event(
+                    topic="tool.error",
+                    payload={"tool_name": "code_search", "error": "ValueError: malformed json line in rg output"},
+                    source="tools",
+                )
+            )
         await bus.drain()
         items2 = mem.list_rsi_backlog(status="open")
         assert len(items2) == 2

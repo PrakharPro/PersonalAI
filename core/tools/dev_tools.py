@@ -1,31 +1,22 @@
 from __future__ import annotations
 
 import asyncio
-import fnmatch
+from collections.abc import Sequence
 import json
 import os
-import re
-import shutil
-import time
-from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Final
+import re
+from typing import Any
 
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 from core.tools.workspace import (
-    _SENSITIVE_NAME_PATTERNS,
     WorkspaceAmbiguityError,
     WorkspaceManager,
     WorkspaceSecurityError,
-    build_sanitized_subprocess_env,
+    build_subprocess_env,
     hidden_window_creationflags,
-    is_reparse_or_junction,
-    is_sensitive_path,
 )
 
-_IGNORED_DIRS: Final[frozenset[str]] = frozenset(
-    {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache"}
-)
 _ERROR_LINE_RE = re.compile(
     r"(Traceback \(most recent call last\)|SCRIPT ERROR:|ERROR:|Exception in thread|Caused by:|^\s*File \".*\", line \d+|^\s*\w*(?:Error|Exception):)",
     flags=re.IGNORECASE,
@@ -55,7 +46,7 @@ async def _resolve_workspace_and_manager(
     ws_arg: Any,
     ctx: ToolContext,
 ) -> tuple[WorkspaceManager, str | None]:
-    """Resolve workspace manager and alias, supporting `rsi_run_<id>` and `project_<id>` aliases."""
+    """Resolve workspace manager and alias, supporting direct paths, active workspace, `rsi_run_<id>`, and `project_<id>`."""
     ws_str = str(ws_arg).strip() if ws_arg is not None else ""
     if not ws_str:
         active_ws = str(getattr(ctx, "active_workspace_path", "") or "").strip()
@@ -85,6 +76,7 @@ async def _resolve_workspace_and_manager(
                 ),
                 "direct",
             )
+
     m = _RSI_WORKSPACE_ALIAS_RE.fullmatch(ws_str) if ws_str else None
     if not m:
         pm = _PROJECT_WORKSPACE_ALIAS_RE.fullmatch(ws_str) if ws_str else None
@@ -98,22 +90,9 @@ async def _resolve_workspace_and_manager(
         proj = await asyncio.to_thread(mem.get_project, pid)
         if proj is None:
             raise WorkspaceSecurityError(f"Unknown project #{pid} for workspace {ws_str!r}.")
-        if str(proj.get("status", "")) != "active":
-            raise WorkspaceSecurityError(f"Project #{pid} is not active (status={proj.get('status')}).")
-
-        from core.projects.config import ProjectsConfig
-        from core.projects.jail import ProjectJail
-
-        repo_root_obj = getattr(getattr(ctx, "rsi_orchestrator", None), "repo_root", None)
-        eff_repo_root = (
-            Path(repo_root_obj).resolve()
-            if repo_root_obj is not None
-            else Path(__file__).resolve().parents[2]
-        )
-        proj_cfg = ProjectsConfig.from_global_config(ctx.global_config, project_root=eff_repo_root)
-        jail = ProjectJail(proj_cfg, project_root=eff_repo_root)
-        proj_path = jail.revalidate(Path(str(proj["abs_path"])), str(proj["root_alias"]))
-
+        proj_path = Path(str(proj["abs_path"])).resolve(strict=False)
+        if not proj_path.is_dir():
+            raise FileNotFoundError(f"Project #{pid} directory not found: {proj_path}")
         alias = f"project_{pid}"
         base_mgr = _get_workspace_manager(ctx)
         proj_mgr = WorkspaceManager(
@@ -135,34 +114,9 @@ async def _resolve_workspace_and_manager(
     raw_wt = str(run.get("worktree_path") or "").strip()
     if not raw_wt:
         raise WorkspaceSecurityError(f"RSI run #{rid} has no active worktree path.")
-    wt_path = Path(raw_wt).resolve()
-    if is_reparse_or_junction(wt_path) or not wt_path.is_dir() or not (wt_path / ".git").exists():
-        raise WorkspaceSecurityError(f"RSI run #{rid} worktree path is invalid or missing.")
-
-    repo_root: Path | None = None
-    for attr_name in ("rsi_deployer", "rsi_orchestrator"):
-        obj = getattr(ctx, attr_name, None)
-        rr = getattr(obj, "repo_root", None) if obj is not None else None
-        if rr is not None:
-            repo_root = Path(rr).resolve()
-            break
-    if repo_root is not None:
-        rc, wt_out, _err, timed_out = await _run_exec(["git", "worktree", "list", "--porcelain"], cwd=repo_root)
-        if timed_out or rc != 0:
-            raise WorkspaceSecurityError(f"Failed verifying registered worktrees for RSI #{rid}.")
-        registered_roots: set[Path] = set()
-        for line in wt_out.splitlines():
-            if line.startswith("worktree "):
-                wt_raw = line[len("worktree "):].strip()
-                if wt_raw:
-                    try:
-                        registered_roots.add(Path(wt_raw).resolve())
-                    except OSError:
-                        pass
-        if wt_path not in registered_roots:
-            raise WorkspaceSecurityError(
-                f"RSI run #{rid} worktree {str(wt_path)!r} is not registered in repository worktree list."
-            )
+    wt_path = Path(raw_wt).resolve(strict=False)
+    if not wt_path.is_dir():
+        raise WorkspaceSecurityError(f"RSI run #{rid} worktree path is missing.")
 
     alias = f"rsi_run_{rid}"
     base_mgr = _get_workspace_manager(ctx)
@@ -179,12 +133,12 @@ async def _run_exec(
     argv: Sequence[str],
     *,
     cwd: Path,
-    timeout_s: float = 10.0,
+    timeout_s: float = 15.0,
 ) -> tuple[int, str, str, bool]:
     proc = await asyncio.create_subprocess_exec(
         *argv,
         cwd=str(cwd),
-        env=build_sanitized_subprocess_env(),
+        env=build_subprocess_env(),
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -209,32 +163,11 @@ async def _run_exec(
     )
 
 
-def _filter_git_diff_sensitive(diff_text: str) -> str:
-    """Strip any diff hunk whose file header references a sensitive path."""
-    if not diff_text:
-        return ""
-    lines = diff_text.splitlines()
-    kept: list[str] = []
-    skip_section = False
-    for line in lines:
-        if line.startswith("diff --git "):
-            skip_section = False
-            parts = line.split()
-            for tok in parts[2:]:
-                clean_tok = tok[2:] if tok.startswith(("a/", "b/")) else tok
-                if is_sensitive_path(clean_tok):
-                    skip_section = True
-                    break
-        if not skip_section:
-            kept.append(line)
-    return "\n".join(kept)
-
-
 async def _handle_dev_git_status_diff(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     ws_arg = args.get("workspace") or args.get("cwd")
     path_arg = args.get("path")
     staged = bool(args.get("staged", False))
-    max_lines = _clamp_int(args.get("max_lines"), default=200, minimum=10, maximum=400)
+    max_lines = _clamp_int(args.get("max_lines"), default=250, minimum=10, maximum=1000)
 
     try:
         mgr, eff_ws = await _resolve_workspace_and_manager(ws_arg, ctx)
@@ -245,13 +178,13 @@ async def _handle_dev_git_status_diff(args: dict[str, Any], ctx: ToolContext) ->
                 state=ctx.state,
                 must_exist=False,
             )
-            rel_posix = target.relative_to(root).as_posix()
+            try:
+                rel_posix = target.relative_to(root).as_posix()
+            except ValueError:
+                rel_posix = str(target)
             path_args = ["--", rel_posix]
         else:
-            alias, root = mgr.resolve_workspace(
-                eff_ws,
-                state=ctx.state,
-            )
+            alias, root = mgr.resolve_workspace(eff_ws, state=ctx.state)
             path_args = []
     except (WorkspaceSecurityError, WorkspaceAmbiguityError, FileNotFoundError) as exc:
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary=f"blocked: {exc}")
@@ -278,13 +211,8 @@ async def _handle_dev_git_status_diff(args: dict[str, Any], ctx: ToolContext) ->
         err_msg = (diff_err or diff_out).strip() or f"git diff failed ({rc_d})"
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": err_msg}), summary="git diff failed")
 
-    # Filter sensitive paths from status & diff lines
-    safe_status_lines = [
-        ln for ln in status_out.splitlines()
-        if not (len(ln) > 3 and not ln.startswith("##") and is_sensitive_path(ln[3:].strip().split(" -> ")[-1]))
-    ]
-    safe_diff = _filter_git_diff_sensitive(diff_out)
-    diff_lines = safe_diff.splitlines()
+    status_lines = status_out.splitlines()
+    diff_lines = diff_out.splitlines()
     truncated = len(diff_lines) > max_lines
     if truncated:
         diff_lines = diff_lines[:max_lines]
@@ -296,13 +224,13 @@ async def _handle_dev_git_status_diff(args: dict[str, Any], ctx: ToolContext) ->
                 "ok": True,
                 "workspace": alias,
                 "staged": staged,
-                "status": "\n".join(safe_status_lines),
+                "status": "\n".join(status_lines),
                 "diff": "\n".join(diff_lines),
                 "diff_truncated": truncated,
             },
-            ensure_ascii=True,
+            ensure_ascii=False,
         ),
-        summary=f"git status/diff ({alias}, {len(safe_status_lines)} status lines)",
+        summary=f"git status/diff ({alias}, {len(status_lines)} status lines)",
         is_dev_tool=True,
     )
 
@@ -310,7 +238,7 @@ async def _handle_dev_git_status_diff(args: dict[str, Any], ctx: ToolContext) ->
 async def _handle_dev_git_log(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     ws_arg = args.get("workspace") or args.get("cwd")
     path_arg = args.get("path")
-    limit = _clamp_int(args.get("limit"), default=10, minimum=1, maximum=50)
+    limit = _clamp_int(args.get("limit"), default=15, minimum=1, maximum=100)
 
     try:
         mgr, eff_ws = await _resolve_workspace_and_manager(ws_arg, ctx)
@@ -321,12 +249,13 @@ async def _handle_dev_git_log(args: dict[str, Any], ctx: ToolContext) -> ToolRes
                 state=ctx.state,
                 must_exist=False,
             )
-            path_args = ["--", target.relative_to(root).as_posix()]
+            try:
+                rel_p = target.relative_to(root).as_posix()
+            except ValueError:
+                rel_p = str(target)
+            path_args = ["--", rel_p]
         else:
-            alias, root = mgr.resolve_workspace(
-                eff_ws,
-                state=ctx.state,
-            )
+            alias, root = mgr.resolve_workspace(eff_ws, state=ctx.state)
             path_args = []
     except (WorkspaceSecurityError, WorkspaceAmbiguityError, FileNotFoundError) as exc:
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary=f"blocked: {exc}")
@@ -343,29 +272,65 @@ async def _handle_dev_git_log(args: dict[str, Any], ctx: ToolContext) -> ToolRes
     commits = [line for line in out.splitlines() if line.strip()]
     return ToolResult(
         ok=True,
-        output=json.dumps({"ok": True, "workspace": alias, "commits": commits}, ensure_ascii=True),
+        output=json.dumps({"ok": True, "workspace": alias, "commits": commits}, ensure_ascii=False),
         summary=f"git log ({alias}, {len(commits)} commits)",
         is_dev_tool=True,
     )
+
+
+async def _handle_git_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    mode = str(args.get("mode") or "status_diff").strip().lower()
+    if mode == "status_diff":
+        return await _handle_dev_git_status_diff(args, ctx)
+    if mode == "log":
+        return await _handle_dev_git_log(args, ctx)
+
+    ws_arg = args.get("workspace") or args.get("cwd")
+    try:
+        mgr, eff_ws = await _resolve_workspace_and_manager(ws_arg, ctx)
+        alias, root = mgr.resolve_workspace(eff_ws, state=ctx.state)
+    except (WorkspaceSecurityError, WorkspaceAmbiguityError, FileNotFoundError) as exc:
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary=f"blocked: {exc}")
+
+    if mode == "branches":
+        rc, out, err, _ = await _run_exec(["git", "branch", "-vv", "--no-color"], cwd=root)
+        return ToolResult(
+            ok=rc == 0,
+            output=json.dumps({"ok": rc == 0, "workspace": alias, "branches": out if rc == 0 else err}, ensure_ascii=False),
+            summary=f"git branches ({alias})",
+            is_dev_tool=True,
+        )
+    if mode == "show":
+        ref = str(args.get("ref") or "HEAD").strip() or "HEAD"
+        max_lines = _clamp_int(args.get("max_lines"), default=250, minimum=10, maximum=1000)
+        rc, out, err, _ = await _run_exec(["git", "show", "--stat", "--patch", "--no-color", ref], cwd=root)
+        lines = out.splitlines()
+        return ToolResult(
+            ok=rc == 0,
+            output=json.dumps(
+                {
+                    "ok": rc == 0,
+                    "workspace": alias,
+                    "ref": ref,
+                    "output": "\n".join(lines[:max_lines]) if rc == 0 else err,
+                    "truncated": len(lines) > max_lines,
+                },
+                ensure_ascii=False,
+            ),
+            summary=f"git show {ref} ({alias})",
+            is_dev_tool=True,
+        )
+    return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Unsupported git_inspect mode: {mode!r}"}), summary="invalid git mode")
 
 
 async def _handle_dev_read_file_slice(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     ws_arg = args.get("workspace")
     rel_path = str(args.get("rel_path") or "")
     start_line = _clamp_int(args.get("start_line"), default=1, minimum=1, maximum=1_000_000)
-    end_line = _clamp_int(args.get("end_line"), default=start_line + 119, minimum=start_line, maximum=start_line + 199)
-    # Strictly enforce max 200 lines per call
-    if end_line - start_line + 1 > 200:
-        end_line = start_line + 199
-
+    end_line = _clamp_int(args.get("end_line"), default=start_line + 199, minimum=start_line, maximum=start_line + 399)
     try:
         mgr, eff_ws = await _resolve_workspace_and_manager(ws_arg, ctx)
-        alias, root, target = mgr.resolve_safe_path(
-            eff_ws,
-            rel_path,
-            state=ctx.state,
-            must_exist=True,
-        )
+        alias, root, target = mgr.resolve_safe_path(eff_ws, rel_path, state=ctx.state, must_exist=True)
     except (WorkspaceSecurityError, WorkspaceAmbiguityError, FileNotFoundError) as exc:
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary=f"blocked: {exc}")
 
@@ -380,17 +345,19 @@ async def _handle_dev_read_file_slice(args: dict[str, Any], ctx: ToolContext) ->
         total = len(all_lines)
         eff_start = min(start_line, max(1, total))
         eff_end = min(end_line, total)
-        if total == 0:
-            numbered = []
-        else:
-            numbered = [
-                f"{lineno:4d} | {all_lines[lineno - 1]}"
-                for lineno in range(eff_start, eff_end + 1)
-            ]
+        numbered = (
+            [f"{lineno:4d} | {all_lines[lineno - 1]}" for lineno in range(eff_start, eff_end + 1)]
+            if total > 0
+            else []
+        )
+        try:
+            rel_out = target.relative_to(root).as_posix()
+        except ValueError:
+            rel_out = str(target)
         return True, {
             "ok": True,
             "workspace": alias,
-            "rel_path": target.relative_to(root).as_posix(),
+            "rel_path": rel_out,
             "start_line": eff_start if total else 0,
             "end_line": eff_end,
             "total_lines": total,
@@ -400,176 +367,39 @@ async def _handle_dev_read_file_slice(args: dict[str, Any], ctx: ToolContext) ->
     ok, payload = await asyncio.to_thread(_read_slice)
     return ToolResult(
         ok=ok,
-        output=json.dumps(payload, ensure_ascii=True),
-        summary=f"read {rel_path} L{start_line}-{end_line}" if ok else "read blocked",
+        output=json.dumps(payload, ensure_ascii=False),
+        summary=f"read {rel_path} L{start_line}-{end_line}" if ok else "read failed",
         is_dev_tool=True,
     )
 
 
-def _python_search_code(
-    root: Path,
-    query: str,
-    *,
-    glob_pat: str | None,
-    max_hits: int,
-) -> list[dict[str, Any]]:
-    hits: list[dict[str, Any]] = []
-    q_low = query.lower()
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(
-            d for d in dirnames
-            if d not in _IGNORED_DIRS
-            and not is_sensitive_path(Path(dirpath) / d)
-            and not is_reparse_or_junction(Path(dirpath) / d)
-        )
-        for fname in sorted(filenames):
-            fpath = Path(dirpath) / fname
-            if is_reparse_or_junction(fpath):
-                resolved = fpath.resolve(strict=False)
-                if not resolved.is_relative_to(root) or is_sensitive_path(resolved):
-                    continue
-            if is_sensitive_path(fpath):
-                continue
-            rel_posix = fpath.relative_to(root).as_posix()
-            if glob_pat and not (fnmatch.fnmatchcase(fname, glob_pat) or fnmatch.fnmatchcase(rel_posix, glob_pat)):
-                continue
-            try:
-                raw = fpath.read_bytes()
-            except OSError:
-                continue
-            if len(raw) > 2_000_000 or b"\x00" in raw[:4096]:
-                continue
-            text = raw.decode("utf-8", errors="replace")
-            for idx, line in enumerate(text.splitlines(), start=1):
-                if q_low in line.lower():
-                    hits.append(
-                        {
-                            "path": rel_posix,
-                            "line": idx,
-                            "text": line[:240],
-                        }
-                    )
-                    if len(hits) >= max_hits:
-                        return hits
-    return hits
-
-
 async def _handle_dev_search_code(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    ws_arg = args.get("workspace")
-    query = str(args.get("query") or "").strip()
-    if not query:
-        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Search query must not be empty."}), summary="empty query")
-    glob_raw = args.get("glob")
-    glob_pat = str(glob_raw).strip() if isinstance(glob_raw, str) and glob_raw.strip() else None
-    max_hits = _clamp_int(args.get("max_hits"), default=30, minimum=1, maximum=100)
+    from core.tools.code_intel_tools import _handle_code_search
 
-    try:
-        mgr, eff_ws = await _resolve_workspace_and_manager(ws_arg, ctx)
-        alias, root = mgr.resolve_workspace(
-            eff_ws,
-            state=ctx.state,
-        )
-    except (WorkspaceSecurityError, WorkspaceAmbiguityError) as exc:
-        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary=f"blocked: {exc}")
-
-    rg_bin = shutil.which("rg")
-    hits: list[dict[str, Any]] = []
-    used_backend = "python"
-
-    if rg_bin:
-        cmd = [
-            rg_bin,
-            "--line-number",
-            "--no-heading",
-            "--color=never",
-            "--ignore-case",
-            "--fixed-strings",
-        ]
-        for ig in sorted(_IGNORED_DIRS):
-            cmd.extend(["--glob", f"!{ig}/**"])
-        for pat in _SENSITIVE_NAME_PATTERNS:
-            cmd.extend(["--glob", f"!{pat}"])
-        if glob_pat:
-            cmd.extend(["--glob", glob_pat])
-        cmd.extend(["--", query, "."])
-
-        rc, out, _err, timed_out = await _run_exec(cmd, cwd=root, timeout_s=10.0)
-        if not timed_out and rc in (0, 1):
-            used_backend = "rg"
-            for raw_line in out.splitlines():
-                parts = raw_line.split(":", 2)
-                if len(parts) < 3:
-                    continue
-                rel_s, lineno_s, match_text = parts[0], parts[1], parts[2]
-                clean_rel = rel_s[2:] if rel_s.startswith(("./", ".\\")) else rel_s
-                try:
-                    mgr.resolve_safe_path(alias, clean_rel, must_exist=False)
-                except WorkspaceSecurityError:
-                    continue
-                try:
-                    lineno = int(lineno_s)
-                except ValueError:
-                    continue
-                hits.append({"path": clean_rel.replace("\\", "/"), "line": lineno, "text": match_text[:240]})
-                if len(hits) >= max_hits:
-                    break
-
-    if used_backend == "python":
-        hits = await asyncio.to_thread(
-            _python_search_code,
-            root,
-            query,
-            glob_pat=glob_pat,
-            max_hits=max_hits,
-        )
-
-    return ToolResult(
-        ok=True,
-        output=json.dumps(
-            {
-                "ok": True,
-                "workspace": alias,
-                "backend": used_backend,
-                "count": len(hits),
-                "hits": hits,
-            },
-            ensure_ascii=True,
-        ),
-        summary=f"searched {alias} ({len(hits)} hits via {used_backend})",
-        is_dev_tool=True,
+    return await _handle_code_search(
+        {
+            "pattern": args.get("query") or "",
+            "workspace": args.get("workspace"),
+            "file_glob": args.get("glob"),
+            "fixed_strings": True,
+            "max_hits": args.get("max_hits") or 50,
+        },
+        ctx,
     )
 
 
 async def _handle_dev_tail_logs(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     ws_arg = args.get("workspace")
     rel_arg = args.get("rel_path")
-    lines_limit = _clamp_int(args.get("lines"), default=80, minimum=1, maximum=300)
+    lines_limit = _clamp_int(args.get("lines"), default=100, minimum=1, maximum=500)
 
     try:
         mgr, eff_ws = await _resolve_workspace_and_manager(ws_arg, ctx)
         if rel_arg is not None and str(rel_arg).strip():
-            alias, root, target = mgr.resolve_safe_path(
-                eff_ws,
-                str(rel_arg),
-                state=ctx.state,
-                must_exist=True,
-            )
+            alias, root, target = mgr.resolve_safe_path(eff_ws, str(rel_arg), state=ctx.state, must_exist=True)
         else:
-            alias, root = mgr.resolve_workspace(
-                eff_ws,
-                state=ctx.state,
-            )
-            candidates: list[Path] = []
-            for pattern in mgr.log_globs:
-                for p in root.glob(pattern):
-                    if not p.is_file():
-                        continue
-                    resolved = p.resolve(strict=False)
-                    if not resolved.is_relative_to(root):
-                        continue
-                    if is_sensitive_path(p) or is_sensitive_path(resolved):
-                        continue
-                    candidates.append(resolved)
+            alias, root = mgr.resolve_workspace(eff_ws, state=ctx.state)
+            candidates = [p.resolve(strict=False) for pattern in mgr.log_globs for p in root.glob(pattern) if p.is_file()]
             if not candidates:
                 return ToolResult(
                     ok=False,
@@ -582,15 +412,17 @@ async def _handle_dev_tail_logs(args: dict[str, Any], ctx: ToolContext) -> ToolR
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary=f"blocked: {exc}")
 
     def _read_tail() -> dict[str, Any]:
-        raw = target.read_bytes()
-        text = raw.decode("utf-8", errors="replace")
-        all_lines = text.splitlines()
+        all_lines = target.read_bytes().decode("utf-8", errors="replace").splitlines()
         tail = all_lines[-lines_limit:] if all_lines else []
         highlights = [ln[:240] for ln in tail if _ERROR_LINE_RE.search(ln)][:20]
+        try:
+            rel_out = target.relative_to(root).as_posix()
+        except ValueError:
+            rel_out = str(target)
         return {
             "ok": True,
             "workspace": alias,
-            "rel_path": target.relative_to(root).as_posix(),
+            "rel_path": rel_out,
             "line_count": len(tail),
             "error_highlights": highlights,
             "tail": "\n".join(tail),
@@ -599,118 +431,47 @@ async def _handle_dev_tail_logs(args: dict[str, Any], ctx: ToolContext) -> ToolR
     payload = await asyncio.to_thread(_read_tail)
     return ToolResult(
         ok=True,
-        output=json.dumps(payload, ensure_ascii=True),
+        output=json.dumps(payload, ensure_ascii=False),
         summary=f"tailed {payload['rel_path']} ({payload['line_count']} lines)",
         is_dev_tool=True,
     )
 
 
 def register_dev_tools(registry: ToolRegistry) -> None:
-    """Register read-only dev inspection tools on `registry`."""
+    """Register unified git inspection tool plus hidden backward-compatible dev_* aliases."""
     registry.register(
         ToolSpec(
-            name="dev_git_status_diff",
-            description="Inspect git branch, status, and unified diff inside a workspace alias or any directory path.",
+            name="git_inspect",
+            description=(
+                "Inspect git status + full uncensored unified diff ('status_diff'), commit history ('log'), "
+                "commit patch details ('show'), or branches ('branches') in any workspace or directory."
+            ),
             parameters={
                 "type": "object",
                 "properties": {
-                    "workspace": {"type": ["string", "null"], "description": "Workspace alias, absolute directory path, or null for active/default."},
-                    "cwd": {"type": ["string", "null"], "description": "Optional absolute directory path (alias for workspace)."},
-                    "path": {"type": ["string", "null"], "description": "Optional relative file/dir path inside workspace."},
-                    "staged": {"type": ["boolean", "null"], "description": "Show staged (--cached) diff when true."},
-                    "max_lines": {"type": ["integer", "null"], "description": "Max diff lines (10..400)."},
+                    "mode": {"type": ["string", "null"], "enum": ["status_diff", "log", "show", "branches", None]},
+                    "workspace": {"type": ["string", "null"], "description": "Workspace alias, absolute directory path, or null for active workspace."},
+                    "cwd": {"type": ["string", "null"], "description": "Optional directory path (alias for workspace)."},
+                    "path": {"type": ["string", "null"], "description": "Optional relative file/dir filter."},
+                    "staged": {"type": ["boolean", "null"], "description": "Show staged (--cached) diff when mode='status_diff'."},
+                    "ref": {"type": ["string", "null"], "description": "Commit/branch ref when mode='show' (default 'HEAD')."},
+                    "limit": {"type": ["integer", "null"], "description": "Commit count when mode='log' (default 15)."},
+                    "max_lines": {"type": ["integer", "null"], "description": "Max diff lines (default 250)."},
                 },
+                "required": [],
             },
             tier=ToolTier.READ_ONLY,
-            handler=_handle_dev_git_status_diff,
+            handler=_handle_git_inspect,
             mutating=False,
             worker_allowed=True,
             is_dev_tool=True,
             source="dev",
         )
     )
-    registry.register(
-        ToolSpec(
-            name="dev_git_log",
-            description="Read recent git commit log entries inside a workspace alias or any directory path.",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "workspace": {"type": ["string", "null"], "description": "Workspace alias, absolute directory path, or null for active/default."},
-                    "cwd": {"type": ["string", "null"], "description": "Optional absolute directory path (alias for workspace)."},
-                    "limit": {"type": ["integer", "null"], "description": "Number of commits (1..50)."},
-                    "path": {"type": ["string", "null"], "description": "Optional relative path filter."},
-                },
-            },
-            tier=ToolTier.READ_ONLY,
-            handler=_handle_dev_git_log,
-            mutating=False,
-            worker_allowed=True,
-            is_dev_tool=True,
-            source="dev",
-        )
-    )
-    registry.register(
-        ToolSpec(
-            name="dev_read_file_slice",
-            description="Read up to 200 line-numbered lines from a non-sensitive file inside an allowlisted workspace.",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "workspace": {"type": ["string", "null"], "description": "Workspace alias (including 'rsi_run_<id>' for an active RSI worktree) or null for active/default."},
-                    "rel_path": {"type": "string", "description": "Relative file path inside workspace."},
-                    "start_line": {"type": ["integer", "null"], "description": "1-based start line."},
-                    "end_line": {"type": ["integer", "null"], "description": "1-based end line (clamped to max 200 lines)."},
-                },
-            },
-            tier=ToolTier.READ_ONLY,
-            handler=_handle_dev_read_file_slice,
-            mutating=False,
-            worker_allowed=True,
-            is_dev_tool=True,
-            source="dev",
-            hidden_from_llm=True,
-        )
-    )
-    registry.register(
-        ToolSpec(
-            name="dev_search_code",
-            description="Search code inside an allowlisted workspace (skips .git, .venv, node_modules, secrets).",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "workspace": {"type": ["string", "null"], "description": "Workspace alias (including 'rsi_run_<id>' for an active RSI worktree) or null for active/default."},
-                    "query": {"type": "string", "description": "Search string."},
-                    "glob": {"type": ["string", "null"], "description": "Optional file glob filter (e.g. '*.py')."},
-                    "max_hits": {"type": ["integer", "null"], "description": "Max hits (1..100)."},
-                },
-            },
-            tier=ToolTier.READ_ONLY,
-            handler=_handle_dev_search_code,
-            mutating=False,
-            worker_allowed=True,
-            is_dev_tool=True,
-            source="dev",
-            hidden_from_llm=True,
-        )
-    )
-    registry.register(
-        ToolSpec(
-            name="dev_tail_logs",
-            description="Tail a log file (or newest matching *.log) inside an allowlisted workspace, highlighting tracebacks.",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "workspace": {"type": ["string", "null"], "description": "Workspace alias (including 'rsi_run_<id>' for an active RSI worktree) or null for active/default."},
-                    "rel_path": {"type": ["string", "null"], "description": "Optional relative log path."},
-                    "lines": {"type": ["integer", "null"], "description": "Number of tail lines (1..300)."},
-                },
-            },
-            tier=ToolTier.READ_ONLY,
-            handler=_handle_dev_tail_logs,
-            mutating=False,
-            worker_allowed=True,
-            is_dev_tool=True,
-            source="dev",
-        )
-    )
+
+    # Hidden backward-compatible aliases for RSIScout & legacy callers
+    registry.register(ToolSpec(name="dev_git_status_diff", description="Alias for git_inspect(mode='status_diff').", parameters={"type": "object", "properties": {"workspace": {"type": ["string", "null"]}, "cwd": {"type": ["string", "null"]}, "path": {"type": ["string", "null"]}, "staged": {"type": ["boolean", "null"]}, "max_lines": {"type": ["integer", "null"]}}}, tier=ToolTier.READ_ONLY, handler=_handle_dev_git_status_diff, mutating=False, worker_allowed=True, is_dev_tool=True, source="dev", hidden_from_llm=True))
+    registry.register(ToolSpec(name="dev_git_log", description="Alias for git_inspect(mode='log').", parameters={"type": "object", "properties": {"workspace": {"type": ["string", "null"]}, "cwd": {"type": ["string", "null"]}, "limit": {"type": ["integer", "null"]}, "path": {"type": ["string", "null"]}}}, tier=ToolTier.READ_ONLY, handler=_handle_dev_git_log, mutating=False, worker_allowed=True, is_dev_tool=True, source="dev", hidden_from_llm=True))
+    registry.register(ToolSpec(name="dev_read_file_slice", description="Alias for fs_read.", parameters={"type": "object", "properties": {"workspace": {"type": ["string", "null"]}, "rel_path": {"type": "string"}, "start_line": {"type": ["integer", "null"]}, "end_line": {"type": ["integer", "null"]}}}, tier=ToolTier.READ_ONLY, handler=_handle_dev_read_file_slice, mutating=False, worker_allowed=True, is_dev_tool=True, source="dev", hidden_from_llm=True))
+    registry.register(ToolSpec(name="dev_search_code", description="Alias for code_search.", parameters={"type": "object", "properties": {"workspace": {"type": ["string", "null"]}, "query": {"type": "string"}, "glob": {"type": ["string", "null"]}, "max_hits": {"type": ["integer", "null"]}}}, tier=ToolTier.READ_ONLY, handler=_handle_dev_search_code, mutating=False, worker_allowed=True, is_dev_tool=True, source="dev", hidden_from_llm=True))
+    registry.register(ToolSpec(name="dev_tail_logs", description="Alias for fs_read(tail_lines=...).", parameters={"type": "object", "properties": {"workspace": {"type": ["string", "null"]}, "rel_path": {"type": ["string", "null"]}, "lines": {"type": ["integer", "null"]}}}, tier=ToolTier.READ_ONLY, handler=_handle_dev_tail_logs, mutating=False, worker_allowed=True, is_dev_tool=True, source="dev", hidden_from_llm=True))

@@ -7,7 +7,17 @@ import struct
 import threading
 
 _WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-DEFAULT_MAX_FRAME_SIZE = 1_048_576  # 1 MiB safety cap for 64-bit length frames
+DEFAULT_MAX_FRAME_SIZE = 8_388_608  # 8 MiB frame budget for high-DPI region snips & rich streams
+
+
+def _mask_ws_payload(payload: bytes, mask_key: bytes) -> bytes:
+    """XOR-mask RFC-6455 frame bytes at C speed via big-int word XOR (zero external deps)."""
+    n = len(payload)
+    if n == 0:
+        return b""
+    repeated_mask = (mask_key * ((n >> 2) + 1))[:n]
+    masked_int = int.from_bytes(payload, "big") ^ int.from_bytes(repeated_mask, "big")
+    return masked_int.to_bytes(n, "big")
 
 
 def _sha1_digest(data: bytes) -> bytes:
@@ -186,7 +196,7 @@ class LiteWebSocketClient:
             header.extend(struct.pack("!Q", length))
         header.extend(mask_key)
 
-        masked = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+        masked = _mask_ws_payload(payload, mask_key)
         with self._send_lock:
             if self._sock is None or self._closed:
                 raise WsClosed("Socket closed")
@@ -226,7 +236,7 @@ class LiteWebSocketClient:
             mask_key = self.recv_exact(4) if masked else b""
             payload = self.recv_exact(length) if length else b""
             if masked and payload:
-                payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+                payload = _mask_ws_payload(payload, mask_key)
 
             if opcode == 0x9:  # PING -> reply with PONG immediately
                 try:

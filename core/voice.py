@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import deque
 import ctypes
 import ctypes.wintypes as wt
 import html
@@ -9,6 +10,7 @@ import io
 import logging
 import math
 import os
+import queue
 import re
 import struct
 import sys
@@ -30,6 +32,8 @@ _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n{2,}")
 # Per-personality voice style profiles (Edge-TTS neural voice + SAPI XML rate/pitch offsets)
 PERSONALITY_VOICE_STYLES: Final[dict[str, dict[str, Any]]] = {
     "normal": {"edge_voice": "en-US-AriaNeural", "rate": 0, "pitch": 0},
+    "warm": {"edge_voice": "en-US-JennyNeural", "rate": -3, "pitch": 2},
+    "concise": {"edge_voice": "en-US-AriaNeural", "rate": 8, "pitch": 0},
     "sweet": {"edge_voice": "en-US-JennyNeural", "rate": -5, "pitch": 4},
     "boring": {"edge_voice": "en-US-MichelleNeural", "rate": -18, "pitch": -6},
     "energetic": {"edge_voice": "en-US-AnaNeural", "rate": 16, "pitch": 8},
@@ -41,15 +45,20 @@ PERSONALITY_VOICE_STYLES: Final[dict[str, dict[str, Any]]] = {
 }
 
 _SAMPLE_RATE = 16000
+_TTS_PCM_RATE = 24000
 _CHUNK_FRAMES = 1600  # 100ms at 16kHz
 _CHUNK_BYTES = _CHUNK_FRAMES * 2  # 16-bit mono
 _SILENCE_RMS_FLOOR = 0.008
-_VAD_SPEECH_RMS = 0.025
-_VAD_BARGE_IN_RMS = 0.08
+_VAD_MIN_SPEECH_RMS = 0.015
+_VAD_MAX_SPEECH_RMS = 0.065
+_VAD_BARGE_IN_RMS = 0.085
+_VAD_PREROLL_CHUNKS = 3    # 300ms circular pre-roll so initial consonants are never clipped
 _VAD_ONSET_CHUNKS = 2
-_VAD_SILENCE_CHUNKS = 11  # ~1.1s trailing silence
-_VAD_MAX_CHUNKS = 150  # 15s max utterance
-_VAD_MIN_SPEECH_CHUNKS = 4  # ~0.4s minimum speech
+_VAD_SILENCE_CHUNKS = 10   # ~1.0s trailing silence
+_VAD_MAX_CHUNKS = 900      # 90s max utterance (was 15s!)
+_VAD_MIN_SPEECH_CHUNKS = 4
+_HOLD_PTT_THRESHOLD_S = 0.35
+_MOD_NOREPEAT = 0x4000
 
 
 def sanitize_for_speech(text: str) -> str:
@@ -161,16 +170,9 @@ def _mci_send(cmd: str) -> int:
     return int(ctypes.windll.winmm.mciSendStringW(cmd, None, 0, None))
 
 
-def _mci_query(cmd: str) -> str:
-    if sys.platform != "win32":
-        return ""
-    buf = ctypes.create_unicode_buffer(128)
-    rc = int(ctypes.windll.winmm.mciSendStringW(cmd, buf, len(buf), None))
-    return buf.value.strip().lower() if rc == 0 else ""
-
-
-# Pure-stdlib WinMM waveIn PCM recorder structs
+# Pure-stdlib WinMM / ACM audio structs
 class _WAVEFORMATEX(ctypes.Structure):
+    _pack_ = 1
     _fields_ = [
         ("wFormatTag", wt.WORD),
         ("nChannels", wt.WORD),
@@ -179,6 +181,42 @@ class _WAVEFORMATEX(ctypes.Structure):
         ("nBlockAlign", wt.WORD),
         ("wBitsPerSample", wt.WORD),
         ("cbSize", wt.WORD),
+    ]
+
+
+class _MPEGLAYER3WAVEFORMAT(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("wFormatTag", wt.WORD),
+        ("nChannels", wt.WORD),
+        ("nSamplesPerSec", wt.DWORD),
+        ("nAvgBytesPerSec", wt.DWORD),
+        ("nBlockAlign", wt.WORD),
+        ("wBitsPerSample", wt.WORD),
+        ("cbSize", wt.WORD),
+        ("wID", wt.WORD),
+        ("fdwFlags", wt.DWORD),
+        ("nBlockSize", wt.WORD),
+        ("nFramesPerBlock", wt.WORD),
+        ("nCodecDelay", wt.WORD),
+    ]
+
+
+class _ACMSTREAMHEADER(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("cbStruct", wt.DWORD),
+        ("fdwStatus", wt.DWORD),
+        ("dwUser", ctypes.c_size_t),
+        ("pbSrc", ctypes.c_void_p),
+        ("cbSrcLength", wt.DWORD),
+        ("cbSrcLengthUsed", wt.DWORD),
+        ("dwSrcUser", ctypes.c_size_t),
+        ("pbDst", ctypes.c_void_p),
+        ("cbDstLength", wt.DWORD),
+        ("cbDstLengthUsed", wt.DWORD),
+        ("dwDstUser", ctypes.c_size_t),
+        ("dwReservedDriver", wt.DWORD * 10),
     ]
 
 
@@ -197,13 +235,210 @@ class _WAVEHDR(ctypes.Structure):
 
 _WHDR_DONE = 0x00000001
 _WAVE_FORMAT_PCM = 1
+_WAVE_FORMAT_MPEGLAYER3 = 0x0055
 _WAVE_MAPPER = 0xFFFFFFFF
+_ACM_STREAMCONVERTF_BLOCKALIGN = 0x00000004
+
+
+def _decode_mp3_to_pcm24k_mono(mp3_bytes: bytes) -> bytes:
+    """Decode in-memory Edge-TTS MP3 (24kHz 48kbps mono) directly to 16-bit PCM via Windows msacm32."""
+    if sys.platform != "win32" or not mp3_bytes:
+        return b""
+    msacm = ctypes.windll.msacm32
+    src_fmt = _MPEGLAYER3WAVEFORMAT(
+        wFormatTag=_WAVE_FORMAT_MPEGLAYER3,
+        nChannels=1,
+        nSamplesPerSec=_TTS_PCM_RATE,
+        nAvgBytesPerSec=6000,  # 48 kbps
+        nBlockAlign=1,
+        wBitsPerSample=0,
+        cbSize=12,
+        wID=1,
+        fdwFlags=2,
+        nBlockSize=144,
+        nFramesPerBlock=1,
+        nCodecDelay=0,
+    )
+    dst_fmt = _WAVEFORMATEX(
+        wFormatTag=_WAVE_FORMAT_PCM,
+        nChannels=1,
+        nSamplesPerSec=_TTS_PCM_RATE,
+        nAvgBytesPerSec=_TTS_PCM_RATE * 2,
+        nBlockAlign=2,
+        wBitsPerSample=16,
+        cbSize=0,
+    )
+    has = wt.HANDLE()
+    rc = int(msacm.acmStreamOpen(ctypes.byref(has), None, ctypes.byref(src_fmt), ctypes.byref(dst_fmt), None, 0, 0, 0))
+    if rc != 0:
+        return b""
+
+    try:
+        src_len = len(mp3_bytes)
+        src_buf = ctypes.create_string_buffer(mp3_bytes, src_len)
+        # 48kbps -> 384kbps PCM16 = 8x ratio; allocate 12x + 32KB headroom
+        dst_cap = max(65536, src_len * 12 + 32768)
+        dst_buf = ctypes.create_string_buffer(dst_cap)
+
+        ash = _ACMSTREAMHEADER()
+        ash.cbStruct = ctypes.sizeof(_ACMSTREAMHEADER)
+        ash.pbSrc = ctypes.cast(src_buf, ctypes.c_void_p).value
+        ash.cbSrcLength = src_len
+        ash.pbDst = ctypes.cast(dst_buf, ctypes.c_void_p).value
+        ash.cbDstLength = dst_cap
+
+        if int(msacm.acmStreamPrepareHeader(has, ctypes.byref(ash), 0)) != 0:
+            return b""
+        try:
+            rc_conv = int(msacm.acmStreamConvert(has, ctypes.byref(ash), 0))
+            if rc_conv != 0 or ash.cbDstLengthUsed == 0:
+                return b""
+            return dst_buf.raw[: int(ash.cbDstLengthUsed)]
+        finally:
+            msacm.acmStreamUnprepareHeader(has, ctypes.byref(ash), 0)
+    finally:
+        msacm.acmStreamClose(has, 0)
+
+
+class _WinMMWaveOutPlayer:
+    """Direct hardware PCM player via WinMM waveOutWrite with <10ms cross-thread waveOutReset barge-in."""
+
+    def __init__(self, sample_rate: int = _TTS_PCM_RATE) -> None:
+        self.sample_rate = int(sample_rate)
+        self._lock = threading.Lock()
+        self._hwo: wt.HANDLE | None = None
+        self._winmm: Any = None
+
+    def _ensure_open_locked(self) -> tuple[Any, wt.HANDLE] | None:
+        if sys.platform != "win32":
+            return None
+        if self._hwo is not None and self._winmm is not None:
+            return self._winmm, self._hwo
+        try:
+            winmm = ctypes.windll.winmm
+            if int(winmm.waveOutGetNumDevs()) <= 0:
+                return None
+            wfx = _WAVEFORMATEX(
+                wFormatTag=_WAVE_FORMAT_PCM,
+                nChannels=1,
+                nSamplesPerSec=self.sample_rate,
+                nAvgBytesPerSec=self.sample_rate * 2,
+                nBlockAlign=2,
+                wBitsPerSample=16,
+                cbSize=0,
+            )
+            hwo = wt.HANDLE()
+            rc = int(winmm.waveOutOpen(ctypes.byref(hwo), _WAVE_MAPPER, ctypes.byref(wfx), 0, 0, 0))
+            if rc != 0:
+                return None
+            self._winmm = winmm
+            self._hwo = hwo
+            return winmm, hwo
+        except Exception:
+            return None
+
+    def play_pcm_blocking(
+        self,
+        pcm_bytes: bytes,
+        *,
+        is_cancelled: Callable[[], bool],
+        on_level: Callable[[float], None] | None = None,
+    ) -> bool:
+        """Stream PCM in 80ms sub-blocks so barge-in & RMS waveform updates happen at ~12.5Hz."""
+        if not pcm_bytes or is_cancelled():
+            return False
+        with self._lock:
+            opened = self._ensure_open_locked()
+        if opened is None:
+            return False
+        winmm, hwo = opened
+
+        block_bytes = (self.sample_rate // 12) * 2  # ~83ms chunks
+        in_flight: list[tuple[Any, _WAVEHDR]] = []
+
+        def _reap_done() -> None:
+            still_active: list[tuple[Any, _WAVEHDR]] = []
+            for raw_b, hdr in in_flight:
+                if hdr.dwFlags & _WHDR_DONE:
+                    with self._lock:
+                        if self._hwo is not None:
+                            winmm.waveOutUnprepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(_WAVEHDR))
+                else:
+                    still_active.append((raw_b, hdr))
+            in_flight[:] = still_active
+
+        try:
+            offset = 0
+            total = len(pcm_bytes)
+            while offset < total and not is_cancelled():
+                _reap_done()
+                while len(in_flight) >= 4 and not is_cancelled():
+                    time.sleep(0.015)
+                    _reap_done()
+                if is_cancelled():
+                    break
+                chunk = pcm_bytes[offset : offset + block_bytes]
+                offset += len(chunk)
+                if callable(on_level):
+                    on_level(min(1.0, _pcm_rms_normalized(chunk) * 4.5))
+                raw_buf = ctypes.create_string_buffer(chunk, len(chunk))
+                hdr = _WAVEHDR(
+                    lpData=ctypes.cast(raw_buf, ctypes.c_void_p).value,
+                    dwBufferLength=len(chunk),
+                )
+                with self._lock:
+                    if self._hwo is None or is_cancelled():
+                        break
+                    if int(winmm.waveOutPrepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(_WAVEHDR))) != 0:
+                        break
+                    if int(winmm.waveOutWrite(hwo, ctypes.byref(hdr), ctypes.sizeof(_WAVEHDR))) != 0:
+                        winmm.waveOutUnprepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(_WAVEHDR))
+                        break
+                in_flight.append((raw_buf, hdr))
+
+            while in_flight and not is_cancelled():
+                _reap_done()
+                if in_flight:
+                    time.sleep(0.015)
+            return True
+        finally:
+            if is_cancelled():
+                self.reset_now()
+            for _raw_b, hdr in in_flight:
+                with self._lock:
+                    if self._hwo is not None:
+                        try:
+                            winmm.waveOutUnprepareHeader(hwo, ctypes.byref(hdr), ctypes.sizeof(_WAVEHDR))
+                        except Exception:
+                            pass
+            in_flight.clear()
+
+    def reset_now(self) -> None:
+        """Halt hardware audio playback in <10ms from any thread."""
+        with self._lock:
+            if self._winmm is not None and self._hwo is not None:
+                try:
+                    self._winmm.waveOutReset(self._hwo)
+                except Exception:
+                    pass
+
+    def close(self) -> None:
+        with self._lock:
+            winmm = self._winmm
+            hwo = self._hwo
+            self._hwo = None
+            if winmm is not None and hwo is not None:
+                try:
+                    winmm.waveOutReset(hwo)
+                    winmm.waveOutClose(hwo)
+                except Exception:
+                    pass
 
 
 class _WinMMRecorder:
     """Streaming 16kHz 16-bit mono PCM microphone capture via ctypes WinMM waveIn."""
 
-    def __init__(self, *, sample_rate: int = _SAMPLE_RATE, chunk_bytes: int = _CHUNK_BYTES, num_buffers: int = 4) -> None:
+    def __init__(self, *, sample_rate: int = _SAMPLE_RATE, chunk_bytes: int = _CHUNK_BYTES, num_buffers: int = 6) -> None:
         self.sample_rate = int(sample_rate)
         self.chunk_bytes = int(chunk_bytes)
         self.num_buffers = max(2, int(num_buffers))
@@ -295,25 +530,34 @@ class _WinMMRecorder:
 
 
 class VoiceEngine:
-    """Optional persona-matched neural TTS, WinMM PTT capture & hands-free VAD (0 extra RAM when disabled)."""
+    """2-stage pipelined neural TTS -> waveOut PCM engine, hybrid hold/tap PTT & adaptive 90s VAD."""
 
     def __init__(self) -> None:
         self._enabled: bool = False
-        self._speak_lock = threading.Lock()
-        self._speak_cancel = threading.Event()
         self._speaking: bool = False
-        self._tts_seq: int = 0
+        self._speech_gen: int = 0
+        self._synth_queue: queue.Queue[tuple[int, str, dict[str, Any]] | None] = queue.Queue()
+        self._play_queue: queue.Queue[tuple[int, bytes, str, dict[str, Any]] | None] = queue.Queue()
+        self._synth_thread: threading.Thread | None = None
+        self._play_thread: threading.Thread | None = None
+        self._pipeline_lock = threading.Lock()
+        self._wave_player = _WinMMWaveOutPlayer(sample_rate=_TTS_PCM_RATE)
         self._sapi_voice: Any = None
+
         self._recording: bool = False
         self._ptt_recorder: _WinMMRecorder | None = None
         self._ptt_chunks: list[bytes] = []
         self._ptt_rec_thread: threading.Thread | None = None
         self._ptt_rec_stop = threading.Event()
         self._record_path: Path | None = None
+
         self._ptt_thread: threading.Thread | None = None
         self._ptt_stop = threading.Event()
         self._ptt_tid: int = 0
         self._active_hotkey: str = ""
+        self._ptt_callback: Callable[[], None] | None = None
+        self._on_barge_in_callback: Callable[[], None] | None = None
+
         self._live_mode: bool = False
         self._live_stop = threading.Event()
         self._live_thread: threading.Thread | None = None
@@ -338,12 +582,149 @@ class VoiceEngine:
     def set_state_callback(self, cb: Callable[[str, float, bool], None] | None) -> None:
         self._on_state_change = cb
 
+    def set_ptt_callback(self, cb: Callable[[], None] | None) -> None:
+        self._ptt_callback = cb
+
+    def set_barge_in_callback(self, cb: Callable[[], None] | None) -> None:
+        """Register callback invoked on barge-in (e.g. emitting chat.cancel on active voice turns)."""
+        self._on_barge_in_callback = cb
+
     def _notify_state(self, state: str, level: float = 0.0) -> None:
         if callable(self._on_state_change):
             try:
                 self._on_state_change(state, max(0.0, min(1.0, float(level))), self._live_mode)
             except Exception:
                 pass
+
+    def _ensure_pipeline_threads(self) -> None:
+        with self._pipeline_lock:
+            if self._synth_thread is None or not self._synth_thread.is_alive():
+                self._synth_thread = threading.Thread(
+                    target=self._synth_worker_loop,
+                    name="kiri-voice-synth",
+                    daemon=True,
+                )
+                self._synth_thread.start()
+            if self._play_thread is None or not self._play_thread.is_alive():
+                self._play_thread = threading.Thread(
+                    target=self._play_worker_loop,
+                    name="kiri-voice-waveout",
+                    daemon=True,
+                )
+                self._play_thread.start()
+
+    @staticmethod
+    def _drain_queue(q: queue.Queue[Any]) -> None:
+        while True:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                break
+
+    def _synth_worker_loop(self) -> None:
+        """Stage 1: Persistent event loop streaming Edge-TTS MP3 chunks in memory & decoding to PCM while Stage 2 plays."""
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            while True:
+                item = self._synth_queue.get()
+                if item is None:
+                    break
+                gen, text, style = item
+                if not self._enabled or gen != self._speech_gen:
+                    continue
+                pcm = loop.run_until_complete(self._synthesize_edge_pcm(gen, text, style))
+                if gen != self._speech_gen or not self._enabled:
+                    continue
+                # Push PCM (or b"" to trigger SAPI fallback in playback worker) in strict FIFO order
+                self._play_queue.put((gen, pcm, text, style))
+        finally:
+            loop.close()
+
+    async def _synthesize_edge_pcm(self, gen: int, text: str, style: dict[str, Any]) -> bytes:
+        try:
+            import edge_tts  # type: ignore[import-not-found]
+        except ImportError:
+            return b""
+        rate_str = f"{style['rate']:+d}%"
+        pitch_str = f"{style['pitch']:+d}Hz"
+        mp3_chunks: list[bytes] = []
+        try:
+            comm = edge_tts.Communicate(text, voice=style["edge_voice"], rate=rate_str, pitch=pitch_str)
+            async for chunk in comm.stream():
+                if gen != self._speech_gen or not self._enabled:
+                    return b""
+                if chunk.get("type") == "audio":
+                    data = chunk.get("data")
+                    if isinstance(data, (bytes, bytearray)) and data:
+                        mp3_chunks.append(bytes(data))
+            if not mp3_chunks or gen != self._speech_gen:
+                return b""
+            return await asyncio.to_thread(_decode_mp3_to_pcm24k_mono, b"".join(mp3_chunks))
+        except Exception as exc:
+            logger.debug("In-memory edge-tts stream failed, falling back to SAPI: %s", exc)
+            return b""
+
+    def _play_worker_loop(self) -> None:
+        """Stage 2: Zero-gap PCM hardware playback over WinMM waveOut (with SAPI fallback)."""
+        while True:
+            item = self._play_queue.get()
+            if item is None:
+                break
+            gen, pcm, text, style = item
+            if not self._enabled or gen != self._speech_gen:
+                continue
+            self._speaking = True
+            self._notify_state("speaking", 0.72)
+            try:
+                if pcm:
+                    last_emit = [0.0]
+
+                    def _on_lvl(lvl: float) -> None:
+                        now = time.monotonic()
+                        if (now - last_emit[0]) >= 0.12:
+                            last_emit[0] = now
+                            self._notify_state("speaking", max(0.18, lvl))
+
+                    self._wave_player.play_pcm_blocking(
+                        pcm,
+                        is_cancelled=lambda g=gen: (not self._enabled or g != self._speech_gen),
+                        on_level=_on_lvl,
+                    )
+                elif gen == self._speech_gen and self._enabled:
+                    self._try_sapi_tts(gen, text, style)
+            finally:
+                if self._play_queue.empty() and self._synth_queue.empty():
+                    self._speaking = False
+                    self._notify_state("listening" if self._live_mode else "idle", 0.0)
+
+    def _try_sapi_tts(self, gen: int, text: str, style: dict[str, Any]) -> bool:
+        if sys.platform != "win32":
+            return False
+        try:
+            import pythoncom
+            import win32com.client
+
+            pythoncom.CoInitialize()
+            try:
+                voice = win32com.client.Dispatch("SAPI.SpVoice")
+                self._sapi_voice = voice
+                sapi_rate = max(-10, min(10, int(round(style["rate"] / 5.0))))
+                sapi_pitch = max(-10, min(10, int(round(style["pitch"] / 2.0))))
+                escaped = html.escape(text)
+                xml = f'<rate absspeed="{sapi_rate}"><pitch absmiddle="{sapi_pitch}">{escaped}</pitch></rate>'
+                voice.Speak(xml, 1 | 2 | 8)
+                deadline = time.monotonic() + 90.0
+                while gen == self._speech_gen and self._enabled and time.monotonic() < deadline:
+                    if int(voice.Status.RunningState) != 2:  # SRSEIsSpeaking
+                        break
+                    time.sleep(0.03)
+                return True
+            finally:
+                pythoncom.CoUninitialize()
+        except Exception as exc:
+            logger.debug("SAPI TTS failed: %s", exc)
+            return False
 
     def set_live_mode(
         self,
@@ -380,18 +761,20 @@ class VoiceEngine:
             self._notify_state("idle", 0.0)
             return
 
+        preroll: deque[bytes] = deque(maxlen=_VAD_PREROLL_CHUNKS)
         utterance: list[bytes] = []
         in_speech = False
         onset_count = 0
         speech_chunks = 0
         silence_chunks = 0
+        noise_floor_ema = 0.007
         last_level_emit = 0.0
 
         try:
             while not self._live_stop.is_set() and self._live_mode:
                 chunks = rec.poll_chunks()
                 if not chunks:
-                    time.sleep(0.04)
+                    time.sleep(0.03)
                     continue
                 for pcm in chunks:
                     if self._live_stop.is_set() or not self._live_mode:
@@ -399,30 +782,36 @@ class VoiceEngine:
                     rms = _pcm_rms_normalized(pcm)
                     now = time.monotonic()
                     if self._speaking:
-                        # Avoid speaker echo loop; only louder voice triggers barge-in
-                        if rms >= _VAD_BARGE_IN_RMS:
+                        barge_thresh = max(_VAD_BARGE_IN_RMS, noise_floor_ema * 5.0)
+                        if rms >= barge_thresh:
                             self.barge_in()
                         else:
                             continue
 
-                    if (now - last_level_emit) >= 0.18:
+                    speech_thresh = max(_VAD_MIN_SPEECH_RMS, min(_VAD_MAX_SPEECH_RMS, noise_floor_ema * 3.2))
+
+                    if (now - last_level_emit) >= 0.12:
                         last_level_emit = now
-                        self._notify_state("recording" if in_speech else "listening", min(1.0, rms * 8.0))
+                        self._notify_state("recording" if in_speech else "listening", min(1.0, rms * 8.5))
 
                     if not in_speech:
-                        if rms >= _VAD_SPEECH_RMS:
+                        if rms >= speech_thresh:
                             onset_count += 1
+                            if onset_count == 1:
+                                utterance.extend(preroll)
                             utterance.append(pcm)
                             if onset_count >= _VAD_ONSET_CHUNKS:
                                 in_speech = True
                                 speech_chunks = onset_count
                                 silence_chunks = 0
                         else:
+                            noise_floor_ema = 0.94 * noise_floor_ema + 0.06 * rms
                             onset_count = 0
                             utterance.clear()
+                            preroll.append(pcm)
                     else:
                         utterance.append(pcm)
-                        if rms >= _VAD_SPEECH_RMS:
+                        if rms >= speech_thresh * 0.85:
                             speech_chunks += 1
                             silence_chunks = 0
                         else:
@@ -437,6 +826,7 @@ class VoiceEngine:
                                 except Exception:
                                     logger.debug("Live VAD utterance callback failed", exc_info=True)
                             utterance.clear()
+                            preroll.clear()
                             in_speech = False
                             onset_count = 0
                             speech_chunks = 0
@@ -445,9 +835,15 @@ class VoiceEngine:
             rec.close()
 
     def barge_in(self) -> None:
-        """Immediately stop any active speech playback so the user can interrupt Kiri."""
+        """Immediately halt active speech in <10ms and cancel active voice LLM streaming."""
+        was_speaking = self._speaking or not self._synth_queue.empty() or not self._play_queue.empty()
         self.stop_speaking()
         self._notify_state("listening" if self._live_mode else "idle", 0.0)
+        if was_speaking and callable(self._on_barge_in_callback):
+            try:
+                self._on_barge_in_callback()
+            except Exception:
+                pass
 
     def set_enabled(
         self,
@@ -456,26 +852,28 @@ class VoiceEngine:
         hotkey: str = "ctrl+alt+v",
         on_ptt_toggle: Callable[[], None] | None = None,
     ) -> None:
+        if callable(on_ptt_toggle):
+            self._ptt_callback = on_ptt_toggle
         want = bool(enabled)
         self._enabled = want
         if not want:
             self.set_live_mode(False)
             self.stop_speaking()
             self.unregister_ptt_hotkey()
+            self._wave_player.close()
             self._sapi_voice = None
             return
-        if callable(on_ptt_toggle) and hotkey:
-            self.register_ptt_hotkey(hotkey, on_ptt_toggle)
+        eff_cb = on_ptt_toggle or self._ptt_callback
+        eff_hk = str(hotkey or self._active_hotkey or "ctrl+alt+v").strip()
+        if callable(eff_cb) and eff_hk:
+            self.register_ptt_hotkey(eff_hk, eff_cb)
 
     def stop_speaking(self) -> None:
-        self._speak_cancel.set()
+        self._speech_gen += 1
         self._speaking = False
-        if sys.platform == "win32":
-            try:
-                _mci_send("stop kiri_tts")
-                _mci_send("close kiri_tts")
-            except Exception:
-                pass
+        self._drain_queue(self._synth_queue)
+        self._drain_queue(self._play_queue)
+        self._wave_player.reset_now()
         if self._sapi_voice is not None:
             try:
                 self._sapi_voice.Speak("", 2)  # SVSFPurgeBeforeSpeak
@@ -490,106 +888,15 @@ class VoiceEngine:
         rate_delta: int = 0,
         pitch_delta: int = 0,
     ) -> None:
-        """Speak text non-blockingly in a daemon thread when enabled; no-op when disabled."""
+        """Enqueue a sentence/utterance into the zero-gap pipelined TTS queue without spawning ad-hoc threads."""
         if not self._enabled:
             return
         clean = sanitize_for_speech(text)
         if not clean:
             return
-        self._speak_cancel.clear()
         style = get_voice_style(personality, rate_delta=rate_delta, pitch_delta=pitch_delta)
-        t = threading.Thread(
-            target=self._speak_sync,
-            args=(clean, style),
-            name="kiri-voice-tts",
-            daemon=True,
-        )
-        t.start()
-
-    def _speak_sync(self, text: str, style: dict[str, Any]) -> None:
-        with self._speak_lock:
-            if not self._enabled or self._speak_cancel.is_set():
-                return
-            self._speaking = True
-            self._notify_state("speaking", 0.75)
-            try:
-                if self._try_edge_tts(text, style):
-                    return
-                if not self._speak_cancel.is_set():
-                    self._try_sapi_tts(text, style)
-            finally:
-                self._speaking = False
-                self._notify_state("listening" if self._live_mode else "idle", 0.0)
-
-    def _try_edge_tts(self, text: str, style: dict[str, Any]) -> bool:
-        try:
-            import edge_tts  # type: ignore[import-not-found]
-        except ImportError:
-            return False
-        self._tts_seq += 1
-        tmp_mp3 = Path(tempfile.gettempdir()) / f"kiri_tts_{os.getpid()}_{self._tts_seq}.mp3"
-        rate_str = f"{style['rate']:+d}%"
-        pitch_str = f"{style['pitch']:+d}Hz"
-        try:
-            async def _gen() -> None:
-                comm = edge_tts.Communicate(text, voice=style["edge_voice"], rate=rate_str, pitch=pitch_str)
-                await comm.save(str(tmp_mp3))
-
-            asyncio.run(_gen())
-            if self._speak_cancel.is_set() or not self._enabled:
-                return True
-            if sys.platform == "win32" and tmp_mp3.is_file():
-                _mci_send("stop kiri_tts")
-                _mci_send("close kiri_tts")
-                rc_open = _mci_send(f'open "{tmp_mp3}" type mpegvideo alias kiri_tts')
-                if rc_open != 0:
-                    return False
-                _mci_send("play kiri_tts")
-                deadline = time.monotonic() + 60.0
-                while not self._speak_cancel.is_set() and self._enabled and time.monotonic() < deadline:
-                    mode = _mci_query("status kiri_tts mode")
-                    if mode in ("stopped", ""):
-                        break
-                    time.sleep(0.05)
-                _mci_send("stop kiri_tts")
-                _mci_send("close kiri_tts")
-            return True
-        except Exception as exc:
-            logger.debug("edge-tts failed, falling back to SAPI: %s", exc)
-            return False
-        finally:
-            try:
-                tmp_mp3.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-    def _try_sapi_tts(self, text: str, style: dict[str, Any]) -> bool:
-        if sys.platform != "win32":
-            return False
-        try:
-            import pythoncom
-            import win32com.client
-
-            pythoncom.CoInitialize()
-            try:
-                voice = win32com.client.Dispatch("SAPI.SpVoice")
-                self._sapi_voice = voice
-                sapi_rate = max(-10, min(10, int(round(style["rate"] / 5.0))))
-                sapi_pitch = max(-10, min(10, int(round(style["pitch"] / 2.0))))
-                escaped = html.escape(text)
-                xml = f'<rate absspeed="{sapi_rate}"><pitch absmiddle="{sapi_pitch}">{escaped}</pitch></rate>'
-                voice.Speak(xml, 1 | 2 | 8)
-                deadline = time.monotonic() + 60.0
-                while not self._speak_cancel.is_set() and self._enabled and time.monotonic() < deadline:
-                    if int(voice.Status.RunningState) != 2:  # SRSEIsSpeaking
-                        break
-                    time.sleep(0.05)
-                return True
-            finally:
-                pythoncom.CoUninitialize()
-        except Exception as exc:
-            logger.debug("SAPI TTS failed: %s", exc)
-            return False
+        self._ensure_pipeline_threads()
+        self._synth_queue.put((self._speech_gen, clean, style))
 
     def start_recording(self) -> bool:
         if sys.platform != "win32" or self._recording:
@@ -606,14 +913,14 @@ class VoiceEngine:
                 while not self._ptt_rec_stop.is_set():
                     chunks = rec.poll_chunks()
                     if not chunks:
-                        time.sleep(0.04)
+                        time.sleep(0.03)
                         continue
                     for pcm in chunks:
                         self._ptt_chunks.append(pcm)
                         now = time.monotonic()
-                        if (now - last_emit) >= 0.15:
+                        if (now - last_emit) >= 0.12:
                             last_emit = now
-                            self._notify_state("recording", min(1.0, _pcm_rms_normalized(pcm) * 8.0))
+                            self._notify_state("recording", min(1.0, _pcm_rms_normalized(pcm) * 8.5))
 
             self._ptt_rec_thread = threading.Thread(target=_drain, name="kiri-ptt-rec", daemon=True)
             self._ptt_rec_thread.start()
@@ -680,10 +987,11 @@ class VoiceEngine:
     def register_ptt_hotkey(self, hotkey: str, callback: Callable[[], None]) -> None:
         if sys.platform != "win32":
             return
+        self._ptt_callback = callback
         norm = str(hotkey or "ctrl+alt+v").strip().lower()
         if self._active_hotkey == norm and self._ptt_thread is not None and self._ptt_thread.is_alive():
             return
-        self.unregister_ptt_hotkey()
+        self.unregister_ptt_hotkey(keep_callback=True)
         parts = [p.strip() for p in norm.split("+") if p.strip()]
         mods = 0
         vk = ord("V")
@@ -694,6 +1002,8 @@ class VoiceEngine:
                 mods |= 0x0001
             elif p == "shift":
                 mods |= 0x0004
+            elif p == "space":
+                vk = 0x20
             elif len(p) == 1 and p.isalnum():
                 vk = ord(p.upper())
         self._active_hotkey = norm
@@ -705,8 +1015,9 @@ class VoiceEngine:
             self._ptt_tid = int(kernel32.GetCurrentThreadId())
             HOTKEY_ID = 0xDF02
             WM_HOTKEY = 0x0312
-            if not user32.RegisterHotKey(None, HOTKEY_ID, mods, vk):
-                return
+            if not user32.RegisterHotKey(None, HOTKEY_ID, mods | _MOD_NOREPEAT, vk):
+                if not user32.RegisterHotKey(None, HOTKEY_ID, mods, vk):
+                    return
             try:
                 msg = wt.MSG()
                 while not self._ptt_stop.is_set():
@@ -714,17 +1025,47 @@ class VoiceEngine:
                     if ret <= 0:
                         break
                     if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
+                        was_rec_before = self._recording
+                        press_t0 = time.monotonic()
                         try:
                             callback()
                         except Exception:
-                            pass
+                            continue
+                        # Hybrid Hold-or-Tap PTT: if press started recording and user holds >350ms,
+                        # automatically stop & transcribe upon physical key release!
+                        if not was_rec_before:
+                            threading.Thread(
+                                target=self._watch_ptt_hold_release,
+                                args=(vk, press_t0, callback),
+                                name="kiri-ptt-hold",
+                                daemon=True,
+                            ).start()
             finally:
                 user32.UnregisterHotKey(None, HOTKEY_ID)
 
         self._ptt_thread = threading.Thread(target=_runner, name="kiri-voice-ptt", daemon=True)
         self._ptt_thread.start()
 
-    def unregister_ptt_hotkey(self) -> None:
+    def _watch_ptt_hold_release(self, vk: int, press_t0: float, callback: Callable[[], None]) -> None:
+        if sys.platform != "win32":
+            return
+        user32 = ctypes.windll.user32
+        time.sleep(0.06)
+        while not self._ptt_stop.is_set():
+            down = bool(int(user32.GetAsyncKeyState(vk)) & 0x8000)
+            if not down:
+                held_s = time.monotonic() - press_t0
+                if held_s >= _HOLD_PTT_THRESHOLD_S and self._recording:
+                    try:
+                        callback()
+                    except Exception:
+                        pass
+                return
+            time.sleep(0.025)
+
+    def unregister_ptt_hotkey(self, *, keep_callback: bool = True) -> None:
+        if not keep_callback:
+            self._ptt_callback = None
         self._ptt_stop.set()
         if sys.platform == "win32" and self._ptt_tid:
             try:

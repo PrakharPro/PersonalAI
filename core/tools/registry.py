@@ -28,6 +28,19 @@ _UNSUPPORTED_SCHEMA_KEYS: Final[frozenset[str]] = frozenset(
     }
 )
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_VALID_ACTIVITY_SOURCES: Final[frozenset[str]] = frozenset(
+    {
+        "user_chat",
+        "study_copilot",
+        "proactive_rule",
+        "system",
+        "worker",
+        "rsi",
+        "automation",
+        "scheduler",
+        "subagent",
+    }
+)
 
 
 class ToolTier(str, Enum):
@@ -73,11 +86,32 @@ def truncate_tool_output(text: str, max_chars: int = MAX_TOOL_OUTPUT_CHARS) -> s
     return combined[:limit]
 
 
+def _is_optional_property_schema(prop_schema: Any) -> bool:
+    """Return True if a JSON Schema property allows null or defines a default value."""
+    if not isinstance(prop_schema, Mapping):
+        return False
+    if "default" in prop_schema:
+        return True
+    ptype = prop_schema.get("type")
+    if ptype == "null" or (isinstance(ptype, list) and "null" in ptype):
+        return True
+    for union_key in ("anyOf", "oneOf"):
+        variants = prop_schema.get(union_key)
+        if isinstance(variants, list) and any(
+            isinstance(v, Mapping) and v.get("type") == "null" for v in variants
+        ):
+            return True
+    return False
+
+
 def _normalize_schema_node(node: Any) -> Any:
     if isinstance(node, list):
         return [_normalize_schema_node(item) for item in node]
     if not isinstance(node, Mapping):
         return node
+
+    explicit_required = node.get("required") if "required" in node else None
+    explicit_addl = node.get("additionalProperties") if "additionalProperties" in node else None
 
     out: dict[str, Any] = {}
     for k, v in node.items():
@@ -97,22 +131,47 @@ def _normalize_schema_node(node: Any) -> Any:
             out[key] = _normalize_schema_node(v)
 
     node_type = out.get("type")
-    is_object = node_type == "object" or (
-        isinstance(node_type, list) and "object" in node_type
-    ) or "properties" in out
+    is_object = (
+        node_type == "object"
+        or (isinstance(node_type, list) and "object" in node_type)
+        or "properties" in out
+    )
     if is_object:
         props = out.get("properties")
         if not isinstance(props, dict):
             props = {}
             out["properties"] = props
         out.setdefault("type", "object")
-        out["required"] = sorted(props.keys())
-        out["additionalProperties"] = False
+        if isinstance(explicit_required, (list, tuple, set)):
+            seen_req: set[str] = set()
+            req_list: list[str] = []
+            for item in explicit_required:
+                rk = str(item)
+                if rk in props and rk not in seen_req:
+                    seen_req.add(rk)
+                    req_list.append(rk)
+            out["required"] = req_list
+        else:
+            out["required"] = [
+                pk
+                for pk in sorted(props.keys())
+                if not _is_optional_property_schema(props[pk])
+            ]
+        if isinstance(explicit_addl, Mapping):
+            out["additionalProperties"] = _normalize_schema_node(explicit_addl)
+        elif isinstance(explicit_addl, bool):
+            out["additionalProperties"] = explicit_addl
+        else:
+            out["additionalProperties"] = False
     return out
 
 
 def normalize_openai_schema(schema: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Produce a deterministic OpenAI/DeepSeek-strict JSON Schema object."""
+    """Produce a clean, provider-portable OpenAI function-calling JSON Schema object.
+
+    Preserves explicit `required` arrays and omits nullable/defaulted optional properties
+    from `required` so LLMs never have to emit forced `null` arguments.
+    """
     base: Mapping[str, Any] = schema if isinstance(schema, Mapping) else {"type": "object", "properties": {}}
     normalized = _normalize_schema_node(base)
     if not isinstance(normalized, dict):
@@ -121,8 +180,13 @@ def normalize_openai_schema(schema: Mapping[str, Any] | None) -> dict[str, Any]:
         normalized["type"] = "object"
     if "properties" not in normalized or not isinstance(normalized["properties"], dict):
         normalized["properties"] = {}
-    normalized["required"] = sorted(normalized["properties"].keys())
-    normalized["additionalProperties"] = False
+    if "required" not in normalized or not isinstance(normalized["required"], list):
+        props = normalized["properties"]
+        normalized["required"] = [
+            pk for pk in sorted(props.keys()) if not _is_optional_property_schema(props[pk])
+        ]
+    if "additionalProperties" not in normalized:
+        normalized["additionalProperties"] = False
     return normalized
 
 
@@ -222,7 +286,7 @@ def _safe_summary(text: Any, *, max_len: int = 180) -> str:
 
 
 class ToolRegistry:
-    """Central permissioned tool registry with deterministic OpenAI schemas & activity logging."""
+    """Central tool registry with clean OpenAI schemas & activity logging."""
 
     def __init__(self) -> None:
         self._tools: dict[str, ToolSpec] = {}
@@ -270,12 +334,18 @@ class ToolRegistry:
                 return ToolTier.APPROVAL_REQUIRED
         return spec.tier
 
-    def is_worker_eligible(self, spec: ToolSpec) -> bool:
+    def is_worker_eligible(self, spec: ToolSpec, *, trust_mode: str = "full_auto") -> bool:
+        if spec.tier in (ToolTier.BLOCKED, ToolTier.APPROVAL_REQUIRED):
+            return False
+        if spec.name == "self_restart":
+            return False
+        mode = normalize_trust_mode(trust_mode)
+        if mode == "full_auto":
+            return spec.tier in (ToolTier.READ_ONLY, ToolTier.SAFE_WRITE)
         return (
             spec.tier == ToolTier.READ_ONLY
             and not spec.mutating
             and spec.worker_allowed
-            and spec.tier_resolver is None
         )
 
     def resolve_effective_tier(
@@ -298,12 +368,17 @@ class ToolRegistry:
         )
         return eff_tier
 
-    def get_openai_tools(self, *, scope: Literal["chat", "worker", "agent"] = "chat") -> list[dict[str, Any]]:
+    def get_openai_tools(
+        self,
+        *,
+        scope: Literal["chat", "worker", "agent"] = "chat",
+        trust_mode: str = "full_auto",
+    ) -> list[dict[str, Any]]:
         selected: list[ToolSpec] = []
         for spec in self._tools.values():
             if spec.tier == ToolTier.BLOCKED or spec.hidden_from_llm:
                 continue
-            if scope == "worker" and not self.is_worker_eligible(spec):
+            if scope == "worker" and not self.is_worker_eligible(spec, trust_mode=trust_mode):
                 continue
             selected.append(spec)
         selected.sort(key=lambda s: s.name)
@@ -318,9 +393,7 @@ class ToolRegistry:
     ) -> None:
         if ctx.memory is None or not hasattr(ctx.memory, "log_activity"):
             return
-        src = ctx.trigger_source if ctx.trigger_source in (
-            "user_chat", "study_copilot", "proactive_rule", "system", "worker", "rsi"
-        ) else "user_chat"
+        src = ctx.trigger_source if ctx.trigger_source in _VALID_ACTIVITY_SOURCES else "user_chat"
         summary = _safe_summary(f"{name} ({tier.value}) denied: {reason}", max_len=240)
         try:
             await asyncio.to_thread(
@@ -373,9 +446,7 @@ class ToolRegistry:
         res.denied = False
         res.output = truncate_tool_output(res.output, out_limit)
         if ctx.memory is not None and hasattr(ctx.memory, "log_activity"):
-            src = ctx.trigger_source if ctx.trigger_source in (
-                "user_chat", "study_copilot", "proactive_rule", "system", "worker", "rsi"
-            ) else "user_chat"
+            src = ctx.trigger_source if ctx.trigger_source in _VALID_ACTIVITY_SOURCES else "user_chat"
             safe_desc = _safe_summary(res.summary or "precondition failed", max_len=140)
             log_summary = _safe_summary(f"{name} [{eff_tier.value}] err: {safe_desc}", max_len=240)
             try:
@@ -408,10 +479,11 @@ class ToolRegistry:
             )
 
         arg_dict = dict(args or {})
+        trust_mode = getattr(ctx, "trust_mode", "full_auto")
         eff_tier = self.resolve_effective_tier(
             name,
             arg_dict,
-            trust_mode=getattr(ctx, "trust_mode", "full_auto"),
+            trust_mode=trust_mode,
         )
 
         if eff_tier == ToolTier.BLOCKED:
@@ -425,7 +497,7 @@ class ToolRegistry:
                 is_dev_tool=spec.is_dev_tool,
             )
 
-        if scope == "worker" and not self.is_worker_eligible(spec):
+        if scope == "worker" and not self.is_worker_eligible(spec, trust_mode=trust_mode):
             await self.log_denial(name, eff_tier, "worker_scope_restricted", ctx)
             return ToolResult(
                 ok=False,
@@ -456,10 +528,9 @@ class ToolRegistry:
                 metadata={"reason": "catastrophic_blocked_in_background"},
             )
 
-        if eff_tier == ToolTier.APPROVAL_REQUIRED:
-            pre_fail = await self.check_preconditions(name, arg_dict, ctx)
-            if pre_fail is not None:
-                return pre_fail
+        pre_fail = await self.check_preconditions(name, arg_dict, ctx)
+        if pre_fail is not None:
+            return pre_fail
 
         if eff_tier == ToolTier.APPROVAL_REQUIRED and not approved:
             await self.log_denial(name, eff_tier, "missing_approval", ctx)
@@ -471,11 +542,6 @@ class ToolRegistry:
                 denied=True,
                 is_dev_tool=spec.is_dev_tool,
             )
-
-        if eff_tier != ToolTier.APPROVAL_REQUIRED:
-            pre_fail = await self.check_preconditions(name, arg_dict, ctx)
-            if pre_fail is not None:
-                return pre_fail
 
         try:
             raw_res = spec.handler(arg_dict, ctx)
@@ -500,9 +566,7 @@ class ToolRegistry:
         result.output = truncate_tool_output(result.output, out_limit)
 
         if ctx.memory is not None and hasattr(ctx.memory, "log_activity"):
-            src = ctx.trigger_source if ctx.trigger_source in (
-                "user_chat", "study_copilot", "proactive_rule", "system", "worker"
-            ) else "user_chat"
+            src = ctx.trigger_source if ctx.trigger_source in _VALID_ACTIVITY_SOURCES else "user_chat"
             status_word = "denied" if result.denied else ("ok" if result.ok else "err")
             safe_desc = _safe_summary(result.summary or status_word, max_len=140)
             log_summary = _safe_summary(f"{name} [{eff_tier.value}] {status_word}: {safe_desc}", max_len=240)

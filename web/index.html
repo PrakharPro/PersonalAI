@@ -4,8 +4,18 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Kiri Workbench</title>
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem("kiri_theme");
+          var map = { obsidian: "obsidian", midnight: "midnight", daylight: "daylight", paper: "daylight", sakura: "obsidian" };
+          var resolved = (saved && map[saved]) || "obsidian";
+          document.documentElement.setAttribute("data-theme", resolved);
+        } catch (e) {}
+      })();
+    </script>
   </head>
-  <body class="overflow-hidden antialiased">
+  <body class="overflow-hidden antialiased selection:bg-[var(--accent-soft)] selection:text-[var(--text-primary)]">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

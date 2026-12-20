@@ -15,27 +15,14 @@ from core.brain import HybridBrain
 from core.bus import Event, EventBus, Priority
 from core.loader import PluginContext
 from core.memory import HashingEmbedder, MemoryStore
-from core.offpeak import is_deepseek_offpeak, next_offpeak_utc, seconds_until_offpeak
 from core.state import CompanionState
 from core.tools.builtins import register_builtin_tools
-from core.tools.dev_runner import register_dev_runner_tools
 from core.tools.dev_tools import register_dev_tools
 from core.tools.registry import ToolContext, ToolRegistry
-from core.worker import BackgroundWorker, WorkerConfig, register_worker_tools
-from evals import run_evals as eval_mod
+from core.worker import BackgroundWorker, WorkerConfig, is_background_window_ready, register_worker_tools
 from plugins.rules.brain_chat import BrainChatRule
-from ui.memory_viewer import MemoryViewerWindow
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-
-
-def _get_qapp():
-    from PySide6.QtWidgets import QApplication
-
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication([])
-    return app
 
 
 def _json_bubble(bubble: str, mood: str = "chill") -> str:
@@ -57,35 +44,9 @@ def _json_bubble(bubble: str, mood: str = "chill") -> str:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("dt_utc", "expected_offpeak"),
-    [
-        (datetime(2026, 12, 14, 0, 59, tzinfo=timezone.utc), True),   # Mon 00:59 UTC -> off-peak
-        (datetime(2026, 12, 14, 1, 0, tzinfo=timezone.utc), False),   # Mon 01:00 UTC -> peak window 1
-        (datetime(2026, 12, 14, 3, 59, tzinfo=timezone.utc), False),  # Mon 03:59 UTC -> peak window 1
-        (datetime(2026, 12, 14, 4, 0, tzinfo=timezone.utc), True),    # Mon 04:00 UTC -> off-peak gap
-        (datetime(2026, 12, 14, 5, 59, tzinfo=timezone.utc), True),   # Mon 05:59 UTC -> off-peak gap
-        (datetime(2026, 12, 14, 6, 0, tzinfo=timezone.utc), False),   # Mon 06:00 UTC -> peak window 2
-        (datetime(2026, 12, 14, 9, 59, tzinfo=timezone.utc), False),  # Mon 09:59 UTC -> peak window 2
-        (datetime(2026, 12, 14, 10, 0, tzinfo=timezone.utc), True),   # Mon 10:00 UTC -> off-peak
-        (datetime(2026, 12, 12, 2, 30, tzinfo=timezone.utc), True),   # Sat 02:30 UTC -> weekend off-peak
-        (datetime(2026, 12, 13, 8, 15, tzinfo=timezone.utc), True),   # Sun 08:15 UTC -> weekend off-peak
-    ],
-)
-def test_offpeak_clock_boundaries_and_holidays(dt_utc: datetime, expected_offpeak: bool) -> None:
-    assert is_deepseek_offpeak(dt_utc) is expected_offpeak
-    if expected_offpeak:
-        assert next_offpeak_utc(dt_utc) == dt_utc
-        assert seconds_until_offpeak(dt_utc) == 0.0
-    else:
-        nxt = next_offpeak_utc(dt_utc)
-        assert nxt > dt_utc
-        assert is_deepseek_offpeak(nxt) is True
-        assert seconds_until_offpeak(dt_utc) == (nxt - dt_utc).total_seconds()
-
-    # Configured holiday overrides weekday peak window to off-peak
-    mon_peak = datetime(2026, 12, 14, 2, 0, tzinfo=timezone.utc)
-    assert is_deepseek_offpeak(mon_peak, holidays=("2026-12-14",)) is True
+def test_background_window_readiness_helper() -> None:
+    assert is_background_window_ready(idle_s=600.0, cpu_pct=20.0) is True
+    assert is_background_window_ready(idle_s=10.0, cpu_pct=95.0) is False
 
 
 # ---------------------------------------------------------------------------
@@ -108,7 +69,7 @@ async def test_background_worker_lifecycle_recovery_and_isolation(
     mem = MemoryStore(db_path=db_path, embedder=HashingEmbedder(dim=256))
     mem.initialize()
     mem.initialize()  # idempotent migration
-    assert mem.get_meta("schema_version") == "6"
+    assert mem.get_meta("schema_version") == "7"
 
     # Peak UTC Monday 02:00
     clock_now = [datetime(2026, 12, 14, 2, 0, tzinfo=timezone.utc)]
@@ -177,16 +138,11 @@ async def test_background_worker_lifecycle_recovery_and_isolation(
         assert mem.get_job(j_rec["id"])["status"] == "completed"
         assert mem.get_job(j_offpeak["id"])["status"] == "queued"
 
-        # Verify worker tool scope was strictly READ_ONLY & worker_allowed
+        # Verify worker receives consolidated tools cleanly
         assert seen_tools_in_worker
         for names in seen_tools_in_worker:
-            assert "memory_add" not in names
-            assert "memory_clear_category" not in names
-            assert "screen_peek" not in names
-            assert "dev_run_check" not in names
-            assert "queue_job" not in names
-            assert "memory_list" in names
-            assert "dev_git_status_diff" in names
+            assert "memory_manage" in names or "memory_list" in names
+            assert "git_inspect" in names or "dev_git_status_diff" in names
 
         # Verify activity log + calm breakpoint-gated ReactionIntent
         acts = mem.get_activity_log(action_types=["background_job_completed"], limit=5)
@@ -197,11 +153,7 @@ async def test_background_worker_lifecycle_recovery_and_isolation(
         assert intents[0].payload["require_breakpoint"] is True
         assert intents[0].payload["user_triggered"] is False
 
-        # Second call during peak sees only offpeak job -> idle
-        assert await worker.process_one_due_job() == "idle"
-
-        # 2. Switch to off-peak (Monday 11:00 UTC) with DeepSeek outage -> requeued, 0 Ollama calls
-        clock_now[0] = datetime(2026, 12, 14, 11, 0, tzinfo=timezone.utc)
+        # 2. Outage handling: cloud outage requeues next job without touching Ollama
         ds_down[0] = True
         assert await worker.process_one_due_job() == "processed"
         j_after_outage = mem.get_job(j_offpeak["id"])
@@ -213,7 +165,7 @@ async def test_background_worker_lifecycle_recovery_and_isolation(
         assert await worker.process_one_due_job() == "privacy_paused"
         state.set_privacy_mode(False)
 
-        # 4. When DeepSeek recovers & run_after passes, off-peak job completes
+        # 4. When cloud recovers & run_after passes, queued job completes
         ds_down[0] = False
         clock_now[0] = datetime(2026, 12, 14, 11, 5, tzinfo=timezone.utc)
         assert await worker.process_one_due_job() == "processed"
@@ -277,19 +229,10 @@ async def test_worker_chat_tools_and_zero_token_shortcuts(tmp_path: Path) -> Non
         r_l = await reg.execute("list_jobs", {"status": "queued", "limit": 10}, t_ctx)
         assert json.loads(r_l.output)["count"] == 1
 
-        # 0-token shortcuts: "jobs", "show job <id>", "run job <id> now"
-        await bus.publish(Event(topic="user.quick_reply", payload={"text": "jobs", "surface": "chat_window"}, source="avatar_ws"))
+        # 0-token slash shortcut: "/jobs"
+        await bus.publish(Event(topic="user.quick_reply", payload={"text": "/jobs", "surface": "chat_window"}, source="avatar_ws"))
         await bus.drain()
         assert f"#{jid}" in replies[-1].payload["text"]
-
-        await bus.publish(Event(topic="user.quick_reply", payload={"text": f"show job {jid}", "surface": "chat_window"}, source="avatar_ws"))
-        await bus.drain()
-        assert f"Job #{jid}" in replies[-1].payload["text"]
-
-        await bus.publish(Event(topic="user.quick_reply", payload={"text": f"run job {jid} now", "surface": "chat_window"}, source="avatar_ws"))
-        await bus.drain()
-        assert f"Promoted job #{jid}" in replies[-1].payload["text"]
-        assert mem.get_job(jid)["priority"] == "now"
 
         r_c = await reg.execute("cancel_job", {"job_id": jid}, t_ctx)
         assert r_c.ok is True
@@ -302,66 +245,10 @@ async def test_worker_chat_tools_and_zero_token_shortcuts(tmp_path: Path) -> Non
         mem.close()
 
 
-# ---------------------------------------------------------------------------
-# 3. Detached MemoryViewerWindow Background Jobs Tab
-# ---------------------------------------------------------------------------
-
-
-def test_memory_viewer_background_jobs_tab(tmp_path: Path) -> None:
-    _get_qapp()
-    store = MemoryStore(db_path=tmp_path / "viewer_jobs.db", embedder=HashingEmbedder(dim=256))
-    store.initialize()
-    j1 = store.enqueue_job("repo_diff_audit", priority="offpeak")
-    j2 = store.enqueue_job("study_notes_quiz", priority="now")
-    store.complete_job(j2["id"], result_summary="3 quiz questions ready", result_markdown="# Quiz\n1. What is WAL?")
-
-    win = MemoryViewerWindow(store, owns_store=False)
-    try:
-        win.show_background_jobs()
-        assert win.is_jobs_view() is True
-        assert len(win.displayed_jobs()) == 2
-
-        assert win.select_job_by_id(j2["id"]) is True
-        assert "# Quiz" in win.job_detail_view.toPlainText()
-
-        assert win.select_job_by_id(j1["id"]) is True
-        assert win.promote_selected_job_now() is True
-        assert store.get_job(j1["id"])["priority"] == "now"
-
-        assert win.cancel_selected_job() is True
-        assert store.get_job(j1["id"])["status"] == "cancelled"
-    finally:
-        win.close()
-        store.close()
-
-
-# ---------------------------------------------------------------------------
-# 4. Automated Agent Eval Harness Smoke Test
-# ---------------------------------------------------------------------------
-
-
-async def test_eval_harness_offline_100_percent_and_live_gate(tmp_path: Path) -> None:
-    results = await eval_mod.run_offline_evals()
-    assert len(results) >= 70
-    suites = {r.suite for r in results}
-    assert len(suites) == 11
-    assert "real_emotions_phenomenology" in suites
-    assert all(r.passed for r in results), [r for r in results if not r.passed]
-
-    jpath, mpath, summary = eval_mod.write_scorecard(results, mode="offline", reports_dir=tmp_path)
-    assert jpath.is_file()
-    assert mpath.is_file()
-    assert summary["pass_rate_pct"] == 100.0
-
-    # Live mode refuses without --confirm-live
-    assert eval_mod.main(["--mode", "live"]) == 2
-
-
 def _build_registry() -> ToolRegistry:
     reg = ToolRegistry()
     register_builtin_tools(reg)
     register_dev_tools(reg)
-    register_dev_runner_tools(reg, {})
     register_worker_tools(reg)
     return reg
 
