@@ -68,3 +68,15 @@ Only these boundaries are hard-blocked (both `validate_proposal_safety` and `RSI
 - **Warm-Session Self-Repair**: If `verify_fast` fails after the build turn, the orchestrator sends the verification failure right back into the same open `AgyStreamSession` / `NativeWorktreeBuilder` for up to `max_repair_turns = 2` repair turns (zero cold-start).
 - **Direct Diff Inspection**: `rsi_inspect(action="diff", run_id=...)` works on live active worktrees, unmerged branches, and already-merged commits (`merge_commit_sha`) without ceremony or `DIFF_UNREVIEWED` gates.
 - **Decisions**: `rsi_decide(action="merge", run_id=...)` merges verified runs (`ToolTier.SAFE_WRITE`); `rsi_decide(action="reject", run_id=..., reason=...)` cleanly removes worktree and branch.
+
+---
+
+## 5. Modern Architecture Map (v6–v10 Core Modules)
+
+When scoping RSI proposals or audits, target the true owning module directly:
+- **v6 Agency & Knowledge**: `core/indexer.py` (semantic RAG `@codebase`/`@docs`), `core/team.py` (multi-agent teams), `core/workflows.py` (visual DAG workflows), `core/research.py` (deep research), `core/computer_use.py` (closed-loop UIA/vision desktop agent), `core/voice.py` (voice orb).
+- **v7 APEX**: `core/learning.py` (ExperienceEngine knowledge graph & playbooks), `core/tool_forge.py` (runtime Python Tool Forge), `core/snapshots.py` (CheckpointManager), `core/missions.py` (MissionEngine autonomous OS), `core/council.py` (3-seat Cognitive Council).
+- **v8 SINGULARITY**: `core/recall.py` (TemporalRecallEngine), `core/miniapps.py` (AppStudioEngine), `core/planner.py` (GoalPlannerEngine), `core/router_intel.py` (RoutingTelemetryEngine), `core/remote_bridge.py` (Mobile `/mobile` PWA, Telegram, Discord).
+- **v9 CELESTIA**: `core/celestia_reasoner.py` (Tree-of-Thought Best-of-N), `core/celestia_arena.py` (Red/Blue Adversarial Arena), `core/foresight.py` (Neural Foresight), `core/prompt_evolver.py` (PromptEvolverEngine).
+- **v10 OUROBOROS**: `core/immune_system.py` (ImmuneSystem self-healing), `core/ouroboros.py` (OuroborosEngine 4-phase metabolism daemon), `core/governor.py` (ComputeGovernor budget/rate-limit/offline survival shield), `core/sentinel.py` (CapabilitySentinel 6-probe benchmark suite).
+- **Unified Gateway & Frontend**: `core/web_server.py` (`WorkbenchContext` + REST/WS API) and `web/src/` (React/Vite/Tailwind Workbench views & components).

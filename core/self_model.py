@@ -88,10 +88,9 @@ def build_static_capability_manifest(
 
     return (
         "[CAPABILITIES]\n"
-        f"- Environment: Full Windows desktop agency ({tool_note}) — stateful Python interpreter, persistent PowerShell, "
-        f"filesystem/code editing, Git, live Canvas artifacts, Win32/UIA GUI control, vision/OCR, and Browser Bridge + Playwright{ws_label}{mcp_label}.\n"
-        "- Continuity & Autonomy: Hybrid vector+BM25 memory, open loops, episodic journal, background workers, "
-        "scheduled automations, parallel git-worktree coding projects, and self-improvement (RSI). Use `self_inspect` for live status."
+        f"- Agency ({tool_note}): IDE/FS/Git/Shell/Python, Canvas, Checkpoints, UIA Computer-Use, Browser, Remote{ws_label}{mcp_label}.\n"
+        "- Cognition: Hybrid Memory, @codebase RAG, Recall, Experience Graph, Celestia ToT/Council/Arena, Research, Foresight, Prompt Evolver.\n"
+        "- Autonomy & Ouroboros: Teams, Workflows, Planner, Missions, App Studio, live Tool Forge, Projects/RSI, Immune Self-Heal, Compute Governor & Sentinel. Call `self_inspect` for live status."
     )
 
 
@@ -235,6 +234,120 @@ def build_capabilities_catalog(
             "installed": True,
             "configured": bool(active_senses),
             "summary": f"Active plugins: {', '.join(active_senses)}." if active_senses else "No sense/rule plugins loaded.",
+        },
+        "knowledge_rag": {
+            "status": "ready" if _has_any_tool("knowledge_search", "knowledge_manage") else "installed_unconfigured",
+            "installed": _has_any_tool("knowledge_search", "knowledge_manage"),
+            "configured": _has_any_tool("knowledge_search", "knowledge_manage"),
+            "summary": "Hybrid semantic + FTS5 RAG index for @codebase and @docs (`knowledge_search`, `knowledge_manage`).",
+        },
+        "multi_agent_teams": {
+            "status": "ready" if _has_any_tool("team_run", "team_inspect") else "installed_unconfigured",
+            "installed": _has_any_tool("team_run", "team_inspect"),
+            "configured": _has_any_tool("team_run", "team_inspect"),
+            "summary": "Multi-agent specialist teams with parallel role orchestration (`team_run`, `team_inspect`).",
+        },
+        "visual_workflows": {
+            "status": "ready" if _has_any_tool("workflow_manage") else "installed_unconfigured",
+            "installed": _has_any_tool("workflow_manage"),
+            "configured": _has_any_tool("workflow_manage"),
+            "summary": "Persistent visual DAG automation pipelines with live run tracing (`workflow_manage`).",
+        },
+        "deep_research": {
+            "status": "ready" if _has_any_tool("deep_research") else "installed_unconfigured",
+            "installed": _has_any_tool("deep_research"),
+            "configured": _has_any_tool("deep_research"),
+            "summary": "Multi-source web research synthesis with inline citations and Canvas export (`deep_research`).",
+        },
+        "computer_use": {
+            "status": "ready" if _has_any_tool("desktop_agent_run", "gui_act") else "installed_unconfigured",
+            "installed": _has_any_tool("desktop_agent_run", "gui_act"),
+            "configured": _has_any_tool("desktop_agent_run", "gui_act"),
+            "summary": "Closed-loop Set-of-Mark UIA + vision + SendInput desktop automation (`desktop_agent_run`, `gui_inspect`, `gui_act`).",
+        },
+        "tool_forge": {
+            "status": "ready" if _has_any_tool("forge_tool", "forge_manage") else "installed_unconfigured",
+            "installed": _has_any_tool("forge_tool", "forge_manage"),
+            "configured": _has_any_tool("forge_tool", "forge_manage"),
+            "summary": "Runtime Tool Forge to author, sandbox-test, persist, and hot-load permanent Python tools (`forge_tool`, `forge_manage`).",
+        },
+        "experience_graph": {
+            "status": "ready" if _has_any_tool("experience_query", "experience_record") else "installed_unconfigured",
+            "installed": _has_any_tool("experience_query", "experience_record"),
+            "configured": _has_any_tool("experience_query", "experience_record"),
+            "summary": "Self-learning Knowledge Graph of entities, relations, learned error fixes, and reusable SOP playbooks (`experience_query`, `experience_record`).",
+        },
+        "autonomous_missions": {
+            "status": "ready" if _has_any_tool("mission_manage") else "installed_unconfigured",
+            "installed": _has_any_tool("mission_manage"),
+            "configured": _has_any_tool("mission_manage"),
+            "summary": "Autonomous Missions OS for scheduled/continuous multi-step goals with run telemetry (`mission_manage`).",
+        },
+        "cognitive_council": {
+            "status": "ready" if _has_any_tool("council_deliberate") else "installed_unconfigured",
+            "installed": _has_any_tool("council_deliberate"),
+            "configured": _has_any_tool("council_deliberate"),
+            "summary": "3-seat Multi-Model Cognitive Council (Architect, Skeptic, Pragmatist) with consensus synthesis (`council_deliberate`).",
+        },
+        "workspace_checkpoints": {
+            "status": "ready" if _has_any_tool("checkpoint_manage") else "installed_unconfigured",
+            "installed": _has_any_tool("checkpoint_manage"),
+            "configured": _has_any_tool("checkpoint_manage"),
+            "summary": "Instant time-travel workspace snapshots and one-click rollback (`checkpoint_manage`).",
+        },
+        "photographic_recall": {
+            "status": "ready" if _has_any_tool("recall_search", "recall_timeline", "recall_clipboard") else "installed_unconfigured",
+            "installed": _has_any_tool("recall_search", "recall_timeline", "recall_clipboard"),
+            "configured": _has_any_tool("recall_search", "recall_timeline", "recall_clipboard"),
+            "summary": "Local temporal activity timeline, window/browser/OCR recall, and clipboard history (`recall_search`, `recall_timeline`, `recall_clipboard`).",
+        },
+        "app_studio": {
+            "status": "ready" if _has_any_tool("app_studio_publish", "app_studio_manage") else "installed_unconfigured",
+            "installed": _has_any_tool("app_studio_publish", "app_studio_manage"),
+            "configured": _has_any_tool("app_studio_publish", "app_studio_manage"),
+            "summary": "Generative App Studio publishing persistent interactive HTML/JS mini-apps (`app_studio_publish`, `app_studio_manage`).",
+        },
+        "goal_planner": {
+            "status": "ready" if _has_any_tool("goal_plan_create", "goal_plan_manage") else "installed_unconfigured",
+            "installed": _has_any_tool("goal_plan_create", "goal_plan_manage"),
+            "configured": _has_any_tool("goal_plan_create", "goal_plan_manage"),
+            "summary": "Hierarchical DAG Goal Planner decomposing large objectives into executable milestones (`goal_plan_create`, `goal_plan_manage`).",
+        },
+        "routing_telemetry": {
+            "status": "ready" if _has_any_tool("routing_analytics") else "installed_unconfigured",
+            "installed": _has_any_tool("routing_analytics"),
+            "configured": _has_any_tool("routing_analytics"),
+            "summary": "Adaptive provider/model latency, cost, and win-rate telemetry (`routing_analytics`).",
+        },
+        "remote_bridge": {
+            "status": "ready" if _has_any_tool("remote_notify", "remote_status") else "installed_unconfigured",
+            "installed": _has_any_tool("remote_notify", "remote_status"),
+            "configured": _has_any_tool("remote_notify", "remote_status"),
+            "summary": "Mobile /mobile PWA, Telegram, and Discord remote control & notifications (`remote_notify`, `remote_status`).",
+        },
+        "celestia_reasoning": {
+            "status": "ready" if _has_any_tool("celestia_reason", "arena_stress_test") else "installed_unconfigured",
+            "installed": _has_any_tool("celestia_reason", "arena_stress_test"),
+            "configured": _has_any_tool("celestia_reason", "arena_stress_test"),
+            "summary": "Tree-of-Thought Best-of-N verified reasoning and Red/Blue Adversarial Verification Arena (`celestia_reason`, `arena_stress_test`).",
+        },
+        "neural_foresight": {
+            "status": "ready" if _has_any_tool("foresight_predict", "foresight_feedback") else "installed_unconfigured",
+            "installed": _has_any_tool("foresight_predict", "foresight_feedback"),
+            "configured": _has_any_tool("foresight_predict", "foresight_feedback"),
+            "summary": "Proactive next-action & context prediction engine with feedback learning (`foresight_predict`, `foresight_feedback`).",
+        },
+        "prompt_evolver": {
+            "status": "ready" if _has_any_tool("evolver_status", "evolver_run") else "installed_unconfigured",
+            "installed": _has_any_tool("evolver_status", "evolver_run"),
+            "configured": _has_any_tool("evolver_status", "evolver_run"),
+            "summary": "Self-optimizing evolutionary prompt genome lab with champion tracking & rollback (`evolver_status`, `evolver_run`).",
+        },
+        "ouroboros_vitality": {
+            "status": "ready" if _has_any_tool("ouroboros_status", "immune_status", "governor_status", "sentinel_run") else "installed_unconfigured",
+            "installed": _has_any_tool("ouroboros_status", "immune_status", "governor_status", "sentinel_run"),
+            "configured": _has_any_tool("ouroboros_status", "immune_status", "governor_status", "sentinel_run"),
+            "summary": "Self-sustaining Immune System, 4-phase Ouroboros metabolism daemon, Compute Governor survival shield, and 6-probe Capability Sentinel (`ouroboros_*`, `immune_*`, `governor_*`, `sentinel_*`).",
         },
     }
 

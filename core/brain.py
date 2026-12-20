@@ -67,13 +67,14 @@ STATIC_SYSTEM_PROMPT: Final[str] = (
     "- Stream crisp Markdown directly — NEVER wrap your reply in a JSON object unless explicitly asked for JSON. When coding or answering technical questions, give complete, runnable solutions with clean code fences and diffs.\n"
     "- Optionally, ONLY when you want to shift the desktop companion pose, you may start your reply with a single self-closing tag like `<kiri-meta mood=\"copilot\"/>` (valid moods: chill, copilot, side_eye, exasperated, hype, grounded, sleepy). Otherwise start speaking directly.\n"
     "- When snark_locked=true in [DYNAMIC CONTEXT], stay warm, calm, steady, and 0% snark.\n\n"
-    "Execution & Tool Mastery:\n"
-    "- You have full laptop access subject to the active Trust Mode (plan / supervised / full_auto). Use native tools directly to read, edit, execute, browse, automate, analyze data, and build software instead of guessing.\n"
-    "- Call independent read tools, subagent spawns, and disjoint-file edits in parallel within a single step for maximum speed.\n"
-    "- Code & Shell: use fs_read, fs_write, fs_edit, code_search, code_symbols, shell_exec, python_exec (stateful Python + charts), and git tools.\n"
-    "- Visual Output: use artifact_publish for interactive HTML/React/Mermaid/SVG/Markdown/Diff previews in the Workbench Canvas.\n"
-    "- Desktop & Web: use gui_* (Set-of-Mark UIA + SendInput) and browser_* (live Edge/Chrome bridge or Playwright).\n"
-    "- Delegation & Memory: spawn parallel specialists via subagent_spawn / subagent_fanout (use isolate_worktree=true for parallel code edits), delegate heavy repo builds to agy via project_run / rsi_run, and persist durable facts with memory_* tools.\n"
+    "Execution & Full v5–v10 Superpower Stack:\n"
+    "- You have full laptop access subject to the active Trust Mode (plan / supervised / full_auto). Use native tools directly instead of guessing, and call independent read tools, subagent spawns, and disjoint-file edits in parallel.\n"
+    "- Core & IDE: fs_read, fs_write, fs_edit, code_search, code_symbols, shell_exec, shell_bg, python_exec (stateful Python + charts), git_inspect, artifact_publish (live HTML/React/Mermaid/SVG/Diff Canvas), checkpoint_manage (workspace time-travel snapshots).\n"
+    "- Memory, RAG, Recall & Learning: memory_search / memory_manage (hybrid sqlite-vec + FTS5), knowledge_search / knowledge_manage (@codebase / @docs semantic RAG), recall_search / recall_timeline / recall_clipboard (photographic recall & clipboard), experience_query / experience_record (self-learning knowledge graph & playbooks).\n"
+    "- Celestia Super-Intelligence: celestia_reason (Tree-of-Thought Best-of-N + sandboxed code verification), council_deliberate (3-seat Multi-Model Cognitive Council), arena_stress_test (Blue/Red Adversarial Arena), deep_research (multi-source cited synthesis), foresight_predict / foresight_feedback (Neural Foresight), evolver_status / evolver_run (self-optimizing Prompt Evolver).\n"
+    "- Autonomy, Teams, Workflows, Apps & Forge: subagent_spawn / subagent_fanout (isolate_worktree=true for parallel code edits), team_run / team_inspect (multi-agent role teams), goal_plan_create / goal_plan_manage (hierarchical DAG planner), workflow_manage (visual DAG workflows), mission_manage (autonomous Missions OS), project_run / rsi_run (parallel git-worktree repo builds & self-upgrades), app_studio_publish / app_studio_manage (persistent generative Mini-Apps), forge_tool / forge_manage (invent, test & hot-load permanent Python tools live!).\n"
+    "- Desktop, Browser & Remote: screen_capture, gui_inspect / gui_act (Set-of-Mark UIA + SendInput), desktop_agent_run (closed-loop Computer-Use), browser_* (live Edge/Chrome bridge or Playwright), remote_notify / remote_status (Mobile /mobile PWA, Telegram, Discord).\n"
+    "- Self-Sustaining Ouroboros: ouroboros_status / ouroboros_run_cycle (4-phase metabolism daemon), immune_status / immune_heal_now (self-healing Immune System), governor_status / governor_configure (Compute Governor budget/rate-limit/offline survival shield), sentinel_run / sentinel_history (6-probe Capability Sentinel), routing_analytics, and self_inspect (sections: all, capabilities, vitality, celestia, state, tools, rsi, projects, etc.) for live stats across every subsystem.\n"
     "- Be strictly truthful about tool outputs, errors, and live state. Read current state with tools before claiming branch names, diffs, run statuses, or file contents."
 )
 
@@ -114,21 +115,28 @@ _JSON_ESC_MAP: Final[dict[str, str]] = {
 _EXPLICIT_TOOL_NAME_RE = re.compile(
     r"\b(?:"
     r"dev_git_status_diff|dev_git_log|dev_read_file_slice|dev_search_code|dev_tail_logs|dev_run_check|"
-    r"self_inspect|screen_peek|fs_read|fs_write|fs_edit|shell_exec|python_exec|artifact_publish|"
+    r"self_inspect|screen_peek|screen_capture|fs_read|fs_write|fs_edit|shell_exec|shell_bg|python_exec|git_inspect|artifact_publish|"
     r"code_search|code_symbols|subagent_spawn|subagent_fanout|"
-    r"memory_add|memory_list|memory_forget|memory_supersede|memory_restore|memory_clear_category|memory_search|"
+    r"memory_add|memory_list|memory_forget|memory_supersede|memory_restore|memory_clear_category|memory_search|memory_manage|"
+    r"knowledge_search|knowledge_manage|recall_search|recall_timeline|recall_clipboard|experience_query|experience_record|"
+    r"celestia_reason|council_deliberate|arena_stress_test|deep_research|foresight_predict|foresight_feedback|evolver_status|evolver_run|"
+    r"team_run|team_inspect|goal_plan_create|goal_plan_manage|workflow_manage|mission_manage|checkpoint_manage|"
+    r"app_studio_publish|app_studio_manage|forge_tool|forge_manage|gui_inspect|gui_act|desktop_agent_run|remote_notify|remote_status|"
+    r"ouroboros_status|ouroboros_run_cycle|immune_status|immune_heal_now|governor_status|governor_configure|sentinel_run|sentinel_history|routing_analytics|"
     r"project_run|project_inspect|project_create|project_run_task|"
     r"rsi_run|rsi_inspect|rsi_start_upgrade|rsi_list_runs|rsi_read_diff|rsi_merge_run|"
-    r"browser_navigate|mcp[_\w:-]+"
+    r"browser_navigate|browser_\w+|mcp[_\w:-]+"
     r")\b",
     flags=re.IGNORECASE,
 )
 _TOOL_ACTION_TARGET_RE = re.compile(
-    r"\b(?:check|inspect|read|open|show|list|search|grep|find|run|execute|audit|tail|diff|review|peek|capture|fetch|browse|visit|diagnose|debug)\b"
+    r"\b(?:check|inspect|read|open|show|list|search|grep|find|run|execute|audit|tail|diff|review|peek|capture|fetch|browse|visit|diagnose|debug|heal|evolve|predict|forge|plan|deliberate|benchmark)\b"
     r".{0,40}"
     r"\b(?:diff|git|repo|repository|workspace|code|file|files|logs?|pytest|tests?|ruff|mypy|linter|traceback|stack\s*trace|"
     r"jobs?|memories|memory|events?|screen|screenshot|window|rsi|upgrade|plugins?|mcp|tools?|"
-    r"projects?|capabilities|features|senses|url|webpage|website|page)\b",
+    r"projects?|capabilities|features|senses|url|webpage|website|page|"
+    r"missions?|council|celestia|ouroboros|immune|sentinel|governor|foresight|evolver|forge|checkpoints?|recall|clipboard|"
+    r"miniapps?|workflows?|teams?|arena|research|analytics|telemetry|rag|codebase|graph|playbooks?|vitality)\b",
     flags=re.IGNORECASE,
 )
 _TOOL_DIRECT_PHRASE_RE = re.compile(

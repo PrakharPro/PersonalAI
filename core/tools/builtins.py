@@ -45,6 +45,8 @@ _VALID_CLEAR_CATEGORIES: tuple[str, ...] = (*_VALID_MEMORY_CATEGORIES, "all")
 _VALID_SELF_INSPECT_SECTIONS: tuple[str, ...] = (
     "all",
     "capabilities",
+    "vitality",
+    "celestia",
     "state",
     "affect",
     "tools",
@@ -889,6 +891,211 @@ async def _inspect_rsi_section(ctx: ToolContext, now_utc: datetime) -> dict[str,
     }
 
 
+def _inspect_vitality_section(ctx: ToolContext) -> dict[str, Any]:
+    """Collect safe, live non-fatal status snapshots from v6–v10 engines attached to ctx.state."""
+    state = ctx.state
+    if state is None:
+        return {"attached_engines": [], "engines": {}}
+
+    engines: dict[str, Any] = {}
+    attached: list[str] = []
+
+    def _safe_call(name: str, fn: Any) -> None:
+        try:
+            res = fn()
+            if res is not None:
+                engines[name] = res
+        except Exception as exc:
+            engines[name] = {"ok": False, "error": _clean_text(str(exc), max_len=140)}
+
+    def _get(attr: str) -> Any:
+        obj = getattr(state, attr, None)
+        if obj is not None:
+            attached.append(attr)
+        return obj
+
+    immune = _get("immune_system")
+    if immune is not None and hasattr(immune, "get_status"):
+        def _immune_snap() -> dict[str, Any]:
+            st = immune.get_status()
+            return {
+                "health_score": st.get("health_score"),
+                "status": st.get("status"),
+                "total_healed": st.get("total_healed"),
+                "active_clusters": len(st.get("error_clusters") or ()),
+                "recent_incidents": len(st.get("healed_incidents") or ()),
+            }
+        _safe_call("immune_system", _immune_snap)
+
+    ouro = _get("ouroboros_engine")
+    if ouro is not None and hasattr(ouro, "get_status"):
+        def _ouro_snap() -> dict[str, Any]:
+            st = ouro.get_status()
+            last = st.get("last_cycle") if isinstance(st.get("last_cycle"), Mapping) else None
+            return {
+                "enabled": st.get("enabled"),
+                "running": st.get("running"),
+                "cadence_s": st.get("cadence_s"),
+                "total_cycles": st.get("total_cycles"),
+                "cumulative": st.get("cumulative"),
+                "last_cycle_id": last.get("cycle_id") if last else None,
+                "last_sentinel_score": last.get("sentinel_score") if last else None,
+            }
+        _safe_call("ouroboros_engine", _ouro_snap)
+
+    gov = _get("compute_governor")
+    if gov is not None and hasattr(gov, "get_status"):
+        def _gov_snap() -> dict[str, Any]:
+            telem = getattr(state, "telemetry_engine", None)
+            st = gov.get_status(telemetry_engine=telem)
+            return {
+                "mode": st.get("mode"),
+                "daily_budget_usd": st.get("daily_budget_usd"),
+                "daily_spend_usd": st.get("daily_spend_usd"),
+                "survival_active": st.get("survival_active"),
+                "cache_hits": (st.get("cache") or {}).get("hits") if isinstance(st.get("cache"), Mapping) else st.get("cache_hits"),
+            }
+        _safe_call("compute_governor", _gov_snap)
+
+    sent = _get("capability_sentinel")
+    if sent is not None and hasattr(sent, "get_history"):
+        def _sent_snap() -> dict[str, Any]:
+            h = sent.get_history(limit=5)
+            latest = h.get("latest") if isinstance(h.get("latest"), Mapping) else None
+            return {
+                "runs_count": len(h.get("runs") or ()),
+                "latest_score": latest.get("score") if latest else None,
+                "latest_passed": latest.get("passed") if latest else None,
+                "latest_total": latest.get("total") if latest else None,
+                "regression_detected": latest.get("regression_detected") if latest else False,
+            }
+        _safe_call("capability_sentinel", _sent_snap)
+
+    evolver = _get("prompt_evolver")
+    if evolver is not None and hasattr(evolver, "get_status"):
+        def _ev_snap() -> dict[str, Any]:
+            st = evolver.get_status()
+            champs = st.get("champions") or []
+            return {
+                "domains": [c.get("domain") for c in champs if isinstance(c, Mapping)],
+                "champion_count": len(champs),
+                "total_generations": st.get("total_generations"),
+            }
+        _safe_call("prompt_evolver", _ev_snap)
+
+    foresight = _get("foresight_engine")
+    if foresight is not None:
+        def _fs_snap() -> dict[str, Any]:
+            if hasattr(foresight, "list_predictions"):
+                preds = foresight.list_predictions(limit=5)
+                return {"active_predictions": len(preds)}
+            if hasattr(foresight, "get_status"):
+                return dict(foresight.get_status())
+            return {"attached": True}
+        _safe_call("foresight_engine", _fs_snap)
+
+    exp = _get("experience_engine")
+    if exp is not None:
+        def _exp_snap() -> dict[str, Any]:
+            snap = exp.get_graph_snapshot(limit=25) if hasattr(exp, "get_graph_snapshot") else {}
+            fixes = exp.list_fixes(limit=20) if hasattr(exp, "list_fixes") else []
+            pbs = exp.list_playbooks(limit=20) if hasattr(exp, "list_playbooks") else []
+            return {
+                "graph_nodes": len(snap.get("nodes") or ()) if isinstance(snap, Mapping) else 0,
+                "graph_edges": len(snap.get("edges") or ()) if isinstance(snap, Mapping) else 0,
+                "learned_fixes": len(fixes),
+                "playbooks": len(pbs),
+            }
+        _safe_call("experience_engine", _exp_snap)
+
+    forge = _get("tool_forge")
+    if forge is not None and hasattr(forge, "list_tools"):
+        def _forge_snap() -> dict[str, Any]:
+            items = forge.list_tools()
+            return {
+                "total_forged": len(items),
+                "enabled_tools": [t.get("name") for t in items if isinstance(t, Mapping) and t.get("enabled", True)],
+            }
+        _safe_call("tool_forge", _forge_snap)
+
+    missions = _get("mission_engine")
+    if missions is not None and hasattr(missions, "list_missions"):
+        def _mis_snap() -> dict[str, Any]:
+            items = missions.list_missions(limit=30)
+            enabled = sum(1 for m in items if isinstance(m, Mapping) and m.get("enabled"))
+            return {"total_missions": len(items), "enabled_missions": enabled}
+        _safe_call("mission_engine", _mis_snap)
+
+    recall = _get("recall_engine")
+    if recall is not None:
+        def _rec_snap() -> dict[str, Any]:
+            if hasattr(recall, "summarize_activity"):
+                s = recall.summarize_activity(hours=24.0)
+                return {
+                    "snapshots_24h": s.get("total_snapshots", s.get("count")),
+                    "top_apps": [a.get("app") if isinstance(a, Mapping) else str(a) for a in (s.get("top_apps") or ())[:5]],
+                }
+            return {"attached": True}
+        _safe_call("recall_engine", _rec_snap)
+
+    apps = _get("app_studio")
+    if apps is not None and hasattr(apps, "list_apps"):
+        _safe_call("app_studio", lambda: {"total_apps": len(apps.list_apps())})
+
+    planner = _get("goal_planner")
+    if planner is not None and hasattr(planner, "list_plans"):
+        _safe_call("goal_planner", lambda: {"total_plans": len(planner.list_plans())})
+
+    telem = _get("telemetry_engine")
+    if telem is not None and hasattr(telem, "get_analytics"):
+        def _tel_snap() -> dict[str, Any]:
+            an = telem.get_analytics(hours=24.0)
+            return {
+                "calls_24h": an.get("total_calls"),
+                "cost_24h_usd": an.get("total_cost_usd"),
+                "avg_latency_ms": an.get("avg_latency_ms"),
+            }
+        _safe_call("telemetry_engine", _tel_snap)
+
+    idx = _get("indexer")
+    if idx is not None and hasattr(idx, "stats"):
+        def _idx_snap() -> dict[str, Any]:
+            st = idx.stats()
+            return {
+                "chunks": st.get("chunks", st.get("total_chunks")),
+                "files": st.get("files", st.get("total_files")),
+            }
+        _safe_call("indexer", _idx_snap)
+
+    teams = _get("team_coordinator")
+    if teams is not None:
+        _safe_call("team_coordinator", lambda: {"runs": len(teams.list_runs()) if hasattr(teams, "list_runs") else 0})
+
+    wfs = _get("workflow_engine")
+    if wfs is not None and hasattr(wfs, "list_workflows"):
+        _safe_call("workflow_engine", lambda: {"total_workflows": len(wfs.list_workflows())})
+
+    ckpts = _get("checkpoint_manager")
+    if ckpts is not None and hasattr(ckpts, "list_checkpoints"):
+        _safe_call("checkpoint_manager", lambda: {"total_checkpoints": len(ckpts.list_checkpoints())})
+
+    remote = _get("remote_bridge")
+    if remote is not None and hasattr(remote, "get_status"):
+        def _rem_snap() -> dict[str, Any]:
+            st = remote.get_status()
+            return {
+                "mobile_enabled": st.get("mobile_enabled"),
+                "telegram_configured": st.get("telegram_configured"),
+                "discord_configured": st.get("discord_configured"),
+            }
+        _safe_call("remote_bridge", _rem_snap)
+
+    return {
+        "attached_engines": sorted(set(attached)),
+        "engines": engines,
+    }
+
+
 async def _handle_self_inspect(
     args: dict[str, Any],
     ctx: ToolContext,
@@ -993,6 +1200,12 @@ async def _handle_self_inspect(
     if section == "events":
         ev_res = await _handle_recent_events_read({"limit": 20}, ctx)
         payload["events"] = json.loads(ev_res.output)
+
+    if want_all or section in ("vitality", "celestia"):
+        vit = await asyncio.to_thread(_inspect_vitality_section, ctx)
+        payload["vitality"] = vit
+        if section == "celestia":
+            payload["celestia"] = vit
 
     if want_all or section == "capabilities":
         cat_fn = getattr(_self_model_mod, "build_capabilities_catalog", None)
