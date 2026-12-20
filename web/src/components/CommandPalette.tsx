@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AudioWaveform,
+  BarChart3,
   BellOff,
   Brain,
+  Clock,
   Cpu,
   Database,
   FolderGit2,
@@ -11,6 +13,8 @@ import {
   Hammer,
   History,
   Home,
+  LayoutGrid,
+  ListChecks,
   MessageSquare,
   Network,
   Orbit,
@@ -20,6 +24,7 @@ import {
   Search,
   Settings,
   Shield,
+  Smartphone,
   Sparkles,
   Terminal,
   Users,
@@ -227,6 +232,57 @@ export function CommandPalette() {
         onSelect: () => {
           close();
           setNav("memory");
+        },
+      },
+      {
+        id: "act:app-studio",
+        group: "Actions",
+        label: "Open App Studio (Live Mini-Apps)",
+        icon: LayoutGrid,
+        onSelect: () => {
+          close();
+          setCapabilitiesTab("apps");
+          setNav("capabilities");
+        },
+      },
+      {
+        id: "act:photographic-recall",
+        group: "Actions",
+        label: "Open Photographic Recall & Clipboard Vault",
+        icon: Clock,
+        onSelect: () => {
+          close();
+          setNav("memory");
+        },
+      },
+      {
+        id: "act:goal-planner",
+        group: "Actions",
+        label: "Open Hierarchical Goal Planner",
+        icon: ListChecks,
+        onSelect: () => {
+          close();
+          setNav("runs");
+        },
+      },
+      {
+        id: "act:cost-analytics",
+        group: "Actions",
+        label: "Open Cost & Speed Routing Analytics",
+        icon: BarChart3,
+        onSelect: () => {
+          close();
+          setNav("runs");
+        },
+      },
+      {
+        id: "act:remote-mobile",
+        group: "Actions",
+        label: "Open Phone / Remote Bridge (QR & Telegram)",
+        icon: Smartphone,
+        onSelect: () => {
+          close();
+          openSettingsModal("remote");
         },
       },
       {

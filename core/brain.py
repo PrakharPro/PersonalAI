@@ -3739,6 +3739,7 @@ class HybridBrain:
             isinstance(a, Mapping) and (str(a.get("kind") or "").lower() == "image" or str(a.get("mime") or "").lower().startswith("image/"))
             for a in (getattr(ctx, "attachments", ()) or ())
         )
+        _turn_t0 = time.monotonic()
         resp = await self._run_tool_loop(
             messages=messages,
             user_text=user_text,
@@ -3772,6 +3773,27 @@ class HybridBrain:
                     list(resp.tool_traces),
                     str(resp.bubble or ""),
                     workspace_scope=exp_ws_scope,
+                )
+            except Exception:
+                pass
+        # Post-turn routing & cost telemetry recording (non-fatal)
+        tel_engine = getattr(getattr(tool_ctx, "state", None), "telemetry_engine", None) if tool_ctx is not None else None
+        if tel_engine is not None and hasattr(tel_engine, "record_turn"):
+            try:
+                from core.router_intel import classify_task_kind
+
+                elapsed_ms = (time.monotonic() - _turn_t0) * 1000.0
+                tel_engine.record_turn(
+                    str(getattr(resp, "raw_provider", "") or getattr(resp, "provider", "") or "unknown"),
+                    str(getattr(resp, "raw_model", "") or getattr(resp, "model", "") or ""),
+                    task_kind=classify_task_kind(user_text),
+                    ttft_ms=elapsed_ms * 0.25,
+                    total_ms=elapsed_ms,
+                    input_tokens=int(getattr(resp, "prompt_tokens", 0) or 0),
+                    cached_tokens=int(getattr(resp, "cache_hit_tokens", 0) or 0),
+                    output_tokens=int(getattr(resp, "completion_tokens", 0) or 0),
+                    ok=not bool(getattr(resp, "error", "") or getattr(resp, "error_kind", "")),
+                    error_kind=str(getattr(resp, "error_kind", "") or ""),
                 )
             except Exception:
                 pass

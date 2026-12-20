@@ -1,10 +1,10 @@
 export type TrustMode = "plan" | "supervised" | "full_auto";
 export type ThemeId = "obsidian" | "midnight" | "daylight";
 export type NavSection = "command" | "chat" | "runs" | "capabilities" | "memory";
-export type CapabilitiesTab = "skills" | "mcp" | "automations" | "workflows" | "forge";
-export type SettingsTab = "general" | "providers" | "voice" | "companion";
+export type CapabilitiesTab = "skills" | "mcp" | "automations" | "workflows" | "forge" | "apps";
+export type SettingsTab = "general" | "providers" | "voice" | "companion" | "remote";
 export type CanvasMode = "preview" | "code" | "edit" | "diff";
-export type RunFilterKind = "all" | "active" | "missions" | "teams" | "subagents" | "project_runs" | "shell_jobs" | "worker_jobs" | "rsi_runs";
+export type RunFilterKind = "all" | "active" | "missions" | "plans" | "analytics" | "teams" | "subagents" | "project_runs" | "shell_jobs" | "worker_jobs" | "rsi_runs";
 
 export interface PyWebViewWindowState {
   frameless?: boolean;
@@ -687,4 +687,108 @@ export interface CouncilResult {
   dissent_and_risks?: string[];
   seat_outputs?: Array<Record<string, unknown>>;
   html_report?: string;
+}
+
+export interface RecallSnapshot {
+  id: number;
+  kind: "window" | "browser" | "clipboard" | "terminal" | "ocr" | "note" | string;
+  app_name?: string;
+  window_title?: string;
+  url?: string;
+  content: string;
+  created_at?: string | number;
+}
+
+export interface RecallSummary {
+  total_snapshots?: number;
+  by_kind?: Record<string, number>;
+  top_apps?: Array<{ app?: string; app_name?: string; count?: number } | [string, number]>;
+  top_domains?: Array<{ domain?: string; count?: number } | [string, number]>;
+  recent_highlights?: string[];
+}
+
+export interface MiniAppInfo {
+  slug: string;
+  title: string;
+  description?: string;
+  icon?: string;
+  category?: string;
+  html?: string;
+  state?: Record<string, unknown>;
+  updated_at?: string;
+}
+
+export interface PlanTask {
+  id: string;
+  title: string;
+  prompt?: string;
+  depends_on?: string[];
+  status: "pending" | "running" | "completed" | "failed" | "skipped" | string;
+  attempts?: number;
+  max_retries?: number;
+  output_preview?: string;
+  error?: string;
+  duration_ms?: number;
+}
+
+export interface PlanMilestone {
+  id: string;
+  title: string;
+  acceptance_criteria?: string;
+  status?: string;
+  tasks: PlanTask[];
+}
+
+export interface GoalPlan {
+  id: string;
+  title: string;
+  goal: string;
+  workspace_path?: string;
+  status: string;
+  milestones: PlanMilestone[];
+  replan_count?: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface TelemetryAnalytics {
+  total_turns: number;
+  total_cost_usd: number;
+  total_input_tokens: number;
+  total_cached_tokens: number;
+  total_output_tokens: number;
+  cache_hit_rate: number;
+  avg_ttft_ms: number;
+  avg_total_ms: number;
+  success_rate: number;
+  by_provider: Array<{
+    provider: string;
+    turns: number;
+    avg_ttft_ms: number;
+    avg_total_ms?: number;
+    cost_usd?: number;
+    total_cost_usd?: number;
+    success_rate?: number;
+  }>;
+  by_task_kind: Array<{
+    task_kind: string;
+    turns: number;
+    avg_ttft_ms?: number;
+    cost_usd?: number;
+    total_cost_usd?: number;
+  }>;
+  recent_turns?: Array<Record<string, unknown>>;
+}
+
+export interface RemoteBridgeInfo {
+  mobile_url?: string;
+  lan_ip?: string;
+  port?: number;
+  pairing_token?: string;
+  qr_svg?: string;
+  telegram_configured?: boolean;
+  discord_configured?: boolean;
+  polling_active?: boolean;
+  allowed_chats_count?: number;
+  enabled?: boolean;
 }

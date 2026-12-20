@@ -25,7 +25,9 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import { DiffLinesView } from "../components/CodeBlock";
+import { GoalPlannerPanel } from "../components/GoalPlannerPanel";
 import { MarkdownRenderer } from "../components/MarkdownRenderer";
+import { TelemetryDashboard } from "../components/TelemetryDashboard";
 import {
   isProjectRunActive,
   isRsiRunActive,
@@ -84,6 +86,8 @@ export function RunsView() {
   const missions = useWorkbenchStore((s) => s.missions);
   const missionFindings = useWorkbenchStore((s) => s.missionFindings);
   const refreshMissions = useWorkbenchStore((s) => s.refreshMissions);
+  const goalPlans = useWorkbenchStore((s) => s.goalPlans);
+  const refreshGoalPlans = useWorkbenchStore((s) => s.refreshGoalPlans);
   const activeWorkspace = useWorkbenchStore((s) => s.runtime.active_workspace_path);
   const activeThreadId = useWorkbenchStore((s) => s.runtime.active_thread_id);
 
@@ -117,7 +121,8 @@ export function RunsView() {
     void refreshRuns();
     void refreshTeams();
     void refreshMissions();
-  }, [refreshRuns, refreshTeams, refreshMissions]);
+    void refreshGoalPlans();
+  }, [refreshRuns, refreshTeams, refreshMissions, refreshGoalPlans]);
 
   const createNewMission = async () => {
     if (!missionName.trim() || !missionGoal.trim()) return;
@@ -369,6 +374,8 @@ export function RunsView() {
     { id: "all", label: "All", count: allRuns.length },
     { id: "active", label: "Active", count: allRuns.filter((r) => r.active).length },
     { id: "missions", label: "Missions", count: missions.length },
+    { id: "plans", label: "Goal Plans", count: goalPlans.length },
+    { id: "analytics", label: "Analytics", count: 0 },
     { id: "teams", label: "Teams & Swarm", count: teamRuns.length },
     { id: "subagents", label: "Subagents", count: subagents.length },
     { id: "project_runs", label: "Projects", count: projectRuns.length },
@@ -481,7 +488,11 @@ export function RunsView() {
       </div>
 
       {/* Master-Detail Split */}
-      {filter === "missions" ? (
+      {filter === "plans" ? (
+        <GoalPlannerPanel />
+      ) : filter === "analytics" ? (
+        <TelemetryDashboard />
+      ) : filter === "missions" ? (
         <div className="flex-1 overflow-y-auto p-5 space-y-5 text-xs">
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
             {missions.length === 0 ? (

@@ -322,8 +322,13 @@ async def run_backend(
     from core.council import CouncilEngine, register_council_tools
     from core.indexer import KnowledgeIndexer
     from core.learning import ExperienceEngine, register_learning_tools
+    from core.miniapps import AppStudioEngine, register_miniapp_tools
     from core.missions import MissionEngine, register_mission_tools
+    from core.planner import GoalPlannerEngine, register_planner_tools
+    from core.recall import TemporalRecallEngine, register_recall_tools
+    from core.remote_bridge import RemoteBridgeEngine, register_remote_tools
     from core.research import DeepResearchEngine, register_research_tools
+    from core.router_intel import RoutingTelemetryEngine, register_telemetry_tools
     from core.scheduler import TaskScheduler, register_scheduler_tools
     from core.skills import SkillManager, register_skill_tools
     from core.snapshots import CheckpointManager, register_snapshot_tools
@@ -449,6 +454,36 @@ async def run_backend(
     council_engine = CouncilEngine(brain=brain, bus=bus)
     setattr(state, "council_engine", council_engine)
     register_council_tools(tool_registry, council_engine)
+
+    # Kiri v8 SINGULARITY engines (Photographic Recall, App Studio, Goal Planner, Routing Telemetry, Remote Bridge)
+    recall_engine = TemporalRecallEngine(db_path=PROJECT_ROOT / "data" / "temporal_recall.db", bus=bus)
+    recall_engine.initialize()
+    recall_engine.attach_bus(bus)
+    setattr(state, "recall_engine", recall_engine)
+    register_recall_tools(tool_registry, recall_engine)
+
+    app_studio = AppStudioEngine(apps_dir=PROJECT_ROOT / "skills" / "miniapps", bus=bus)
+    setattr(state, "app_studio", app_studio)
+    register_miniapp_tools(tool_registry, app_studio)
+
+    goal_planner = GoalPlannerEngine(
+        plans_path=PROJECT_ROOT / "data" / "goal_plans.json",
+        bus=bus,
+        brain=brain,
+        registry=tool_registry,
+        state=state,
+    )
+    setattr(state, "goal_planner", goal_planner)
+    register_planner_tools(tool_registry, goal_planner)
+
+    telemetry_engine = RoutingTelemetryEngine(db_path=PROJECT_ROOT / "data" / "telemetry.db", bus=bus)
+    telemetry_engine.initialize()
+    setattr(state, "telemetry_engine", telemetry_engine)
+    register_telemetry_tools(tool_registry, telemetry_engine)
+
+    remote_bridge = RemoteBridgeEngine(config_path=PROJECT_ROOT / "data" / "remote_bridge.json", bus=bus)
+    setattr(state, "remote_bridge", remote_bridge)
+    register_remote_tools(tool_registry, remote_bridge)
 
     rsi_config = RSIConfig.from_mapping(rsi_cfg_raw, worker_cfg=worker_cfg)
     rsi_orchestrator: RSIOrchestrator | None = None
@@ -732,6 +767,11 @@ async def run_backend(
                     checkpoint_manager=checkpoint_manager,
                     mission_engine=mission_engine,
                     council_engine=council_engine,
+                    recall_engine=recall_engine,
+                    app_studio=app_studio,
+                    goal_planner=goal_planner,
+                    telemetry_engine=telemetry_engine,
+                    remote_bridge=remote_bridge,
                     ws_url=f"ws://{ws_host_eff}:{bound_ws_port}",
                 )
                 workbench_server = WorkbenchServer(
@@ -870,6 +910,7 @@ async def run_backend(
         if automation_engine is not None:
             await automation_engine.stop()
         await mission_engine.stop()
+        await remote_bridge.stop()
         try:
             await asyncio.to_thread(mission_engine.close)
         except Exception:
@@ -878,6 +919,14 @@ async def run_backend(
             await asyncio.to_thread(experience_engine.close)
         except Exception:
             logger.warning("Failed closing ExperienceEngine on shutdown", exc_info=True)
+        try:
+            await asyncio.to_thread(recall_engine.close)
+        except Exception:
+            logger.warning("Failed closing TemporalRecallEngine on shutdown", exc_info=True)
+        try:
+            await asyncio.to_thread(telemetry_engine.close)
+        except Exception:
+            logger.warning("Failed closing RoutingTelemetryEngine on shutdown", exc_info=True)
         if scheduler is not None:
             await scheduler.stop()
         try:

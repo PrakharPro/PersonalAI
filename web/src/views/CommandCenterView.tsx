@@ -1,17 +1,21 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   Activity,
+  BarChart3,
   Camera,
   Check,
+  Clock,
   Database,
   Globe,
   Hammer,
   History,
+  LayoutGrid,
   Loader2,
   Network,
   Orbit,
   RefreshCw,
   Scale,
+  Smartphone,
   Sparkles,
   Users,
   Wrench,
@@ -24,6 +28,7 @@ export function CommandCenterView() {
   const setNav = useWorkbenchStore((s) => s.setNav);
   const setCapabilitiesTab = useWorkbenchStore((s) => s.setCapabilitiesTab);
   const setCouncilMode = useWorkbenchStore((s) => s.setCouncilMode);
+  const openSettingsModal = useWorkbenchStore((s) => s.openSettingsModal);
   const injectComposerPrompt = useWorkbenchStore((s) => s.injectComposerPrompt);
   const openArtifact = useWorkbenchStore((s) => s.openArtifact);
   const refreshCheckpoints = useWorkbenchStore((s) => s.refreshCheckpoints);
@@ -185,6 +190,33 @@ export function CommandCenterView() {
       desc: "Capture an instant content-addressed checkpoint for 1-click rollback.",
       icon: Camera,
       onClick: () => void createQuickSnapshot(),
+    },
+    {
+      title: "App Studio",
+      desc: "Launch persistent interactive Mini-Apps built by Kiri with saved state.",
+      icon: LayoutGrid,
+      onClick: () => {
+        setCapabilitiesTab("apps");
+        setNav("capabilities");
+      },
+    },
+    {
+      title: "Photographic Recall",
+      desc: "Search past windows, browser tabs, terminal logs, and clipboard vault.",
+      icon: Clock,
+      onClick: () => setNav("memory"),
+    },
+    {
+      title: "Goal Planner & Analytics",
+      desc: "Decompose milestone DAG plans and track LLM cost, TTFT & cache hit rate.",
+      icon: BarChart3,
+      onClick: () => setNav("runs"),
+    },
+    {
+      title: "Phone / Remote Bridge",
+      desc: "Scan LAN QR code for Kiri Mobile PWA or pair Telegram & Discord alerts.",
+      icon: Smartphone,
+      onClick: () => openSettingsModal("remote"),
     },
   ];
 

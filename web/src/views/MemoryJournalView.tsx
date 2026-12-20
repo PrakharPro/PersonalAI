@@ -16,10 +16,11 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import { KnowledgeGraphView } from "../components/KnowledgeGraphView";
+import { RecallTimelineView } from "../components/RecallTimelineView";
 import { useWorkbenchStore } from "../store";
 import type { KnowledgeFolder, KnowledgeSearchHit, KnowledgeStatus, MemoryRecordItem, OpenLoopItem } from "../types";
 
-type MemoryTab = "facts" | "loops" | "diary" | "activity" | "knowledge" | "graph";
+type MemoryTab = "facts" | "loops" | "diary" | "activity" | "knowledge" | "graph" | "recall";
 
 const CATEGORIES = ["facts", "preferences", "goals", "projects", "decisions", "workflows", "habits", "entities"];
 
@@ -149,6 +150,7 @@ export function MemoryJournalView() {
 
   const tabs: Array<{ id: MemoryTab; label: string; count: number }> = [
     { id: "facts", label: "Facts & Preferences", count: memories.length },
+    { id: "recall", label: "Photographic Recall", count: 0 },
     { id: "graph", label: "Graph & Learning", count: 0 },
     { id: "knowledge", label: "Knowledge & Codebase RAG", count: Number(ragStatus.chunks ?? ragStatus.chunk_count ?? 0) },
     { id: "loops", label: "Open Loops", count: openLoops.length },
@@ -386,6 +388,9 @@ export function MemoryJournalView() {
             )}
           </div>
         )}
+
+        {/* PHOTOGRAPHIC RECALL */}
+        {tab === "recall" && <RecallTimelineView />}
 
         {/* GRAPH & LEARNING */}
         {tab === "graph" && <KnowledgeGraphView />}

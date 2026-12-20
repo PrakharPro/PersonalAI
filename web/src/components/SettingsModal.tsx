@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import { Check, Cpu, Mic, Palette, Sparkles, X } from "lucide-react";
+import { Check, Cpu, Mic, Palette, Smartphone, Sparkles, X } from "lucide-react";
 import { api } from "../api";
 import { useWorkbenchStore } from "../store";
 import type { SettingsTab, ThemeId } from "../types";
+import { RemoteBridgeTab } from "./RemoteBridgeTab";
 
 const CORE_PERSONALITIES = ["normal", "warm", "concise", "energetic", "sweet", "angry", "scary", "yandere", "dangerous"];
 const OUTFITS = ["casual", "office", "home", "school", "maid", "furry"];
@@ -97,6 +98,7 @@ export function SettingsModal() {
     { id: "providers", label: "Models & Providers", icon: Cpu },
     { id: "voice", label: "Voice & Audio", icon: Mic },
     { id: "companion", label: "Companion & Persona", icon: Sparkles },
+    { id: "remote", label: "Remote & Mobile", icon: Smartphone },
   ];
 
   return (
@@ -456,6 +458,8 @@ export function SettingsModal() {
                 </label>
               </div>
             )}
+
+            {tab === "remote" && <RemoteBridgeTab />}
           </div>
 
           <div className="h-14 px-5 border-t border-[var(--border-subtle)] flex items-center justify-end gap-2 shrink-0 bg-[var(--bg-elevated)]">

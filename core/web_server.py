@@ -24,7 +24,7 @@ from python_multipart.multipart import MultipartParser, parse_options_header
 from starlette.applications import Starlette
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse, Response
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
@@ -241,6 +241,11 @@ class WorkbenchContext:
     checkpoint_manager: Any = None
     mission_engine: Any = None
     council_engine: Any = None
+    recall_engine: Any = None
+    app_studio: Any = None
+    goal_planner: Any = None
+    telemetry_engine: Any = None
+    remote_bridge: Any = None
     ws_url: str = "ws://127.0.0.1:8765"
     web_dist_dir: Path | None = None
     repo_root: Path | None = None
@@ -548,6 +553,242 @@ def _resolve_council_engine(wctx: WorkbenchContext) -> Any:
     except Exception:
         logger.debug("CouncilEngine unavailable", exc_info=True)
         return None
+
+
+def _resolve_recall_engine(wctx: WorkbenchContext) -> Any:
+    if wctx.recall_engine is not None:
+        return wctx.recall_engine
+    if wctx.state is not None and getattr(wctx.state, "recall_engine", None) is not None:
+        return getattr(wctx.state, "recall_engine")
+    try:
+        from core.recall import TemporalRecallEngine
+
+        sig = inspect.signature(TemporalRecallEngine.__init__)
+        kwargs: dict[str, Any] = {}
+        if "db_path" in sig.parameters:
+            kwargs["db_path"] = _v7_data_dir(wctx) / "temporal_recall.db"
+        if "bus" in sig.parameters:
+            kwargs["bus"] = wctx.bus
+        inst = TemporalRecallEngine(**kwargs)
+        if hasattr(inst, "initialize"):
+            inst.initialize()
+        wctx.recall_engine = inst
+        return inst
+    except Exception:
+        logger.debug("TemporalRecallEngine unavailable", exc_info=True)
+        return None
+
+
+def _resolve_app_studio(wctx: WorkbenchContext) -> Any:
+    if wctx.app_studio is not None:
+        return wctx.app_studio
+    if wctx.state is not None and getattr(wctx.state, "app_studio", None) is not None:
+        return getattr(wctx.state, "app_studio")
+    try:
+        from core.miniapps import AppStudioEngine
+
+        sig = inspect.signature(AppStudioEngine.__init__)
+        kwargs: dict[str, Any] = {}
+        if "apps_dir" in sig.parameters:
+            kwargs["apps_dir"] = _v7_data_dir(wctx) / "miniapps"
+        if "bus" in sig.parameters:
+            kwargs["bus"] = wctx.bus
+        inst = AppStudioEngine(**kwargs)
+        wctx.app_studio = inst
+        return inst
+    except Exception:
+        logger.debug("AppStudioEngine unavailable", exc_info=True)
+        return None
+
+
+def _resolve_goal_planner(wctx: WorkbenchContext) -> Any:
+    if wctx.goal_planner is not None:
+        return wctx.goal_planner
+    if wctx.state is not None and getattr(wctx.state, "goal_planner", None) is not None:
+        return getattr(wctx.state, "goal_planner")
+    try:
+        from core.planner import GoalPlannerEngine
+
+        sig = inspect.signature(GoalPlannerEngine.__init__)
+        kwargs: dict[str, Any] = {}
+        if "plans_path" in sig.parameters:
+            kwargs["plans_path"] = _v7_data_dir(wctx) / "goal_plans.json"
+        if "bus" in sig.parameters:
+            kwargs["bus"] = wctx.bus
+        if "brain" in sig.parameters:
+            kwargs["brain"] = wctx.brain
+        inst = GoalPlannerEngine(**kwargs)
+        wctx.goal_planner = inst
+        return inst
+    except Exception:
+        logger.debug("GoalPlannerEngine unavailable", exc_info=True)
+        return None
+
+
+def _resolve_telemetry_engine(wctx: WorkbenchContext) -> Any:
+    if wctx.telemetry_engine is not None:
+        return wctx.telemetry_engine
+    if wctx.state is not None and getattr(wctx.state, "telemetry_engine", None) is not None:
+        return getattr(wctx.state, "telemetry_engine")
+    try:
+        from core.router_intel import RoutingTelemetryEngine
+
+        sig = inspect.signature(RoutingTelemetryEngine.__init__)
+        kwargs: dict[str, Any] = {}
+        if "db_path" in sig.parameters:
+            kwargs["db_path"] = _v7_data_dir(wctx) / "telemetry.db"
+        if "bus" in sig.parameters:
+            kwargs["bus"] = wctx.bus
+        inst = RoutingTelemetryEngine(**kwargs)
+        if hasattr(inst, "initialize"):
+            inst.initialize()
+        wctx.telemetry_engine = inst
+        return inst
+    except Exception:
+        logger.debug("RoutingTelemetryEngine unavailable", exc_info=True)
+        return None
+
+
+def _resolve_remote_bridge(wctx: WorkbenchContext) -> Any:
+    if wctx.remote_bridge is not None:
+        return wctx.remote_bridge
+    if wctx.state is not None and getattr(wctx.state, "remote_bridge", None) is not None:
+        return getattr(wctx.state, "remote_bridge")
+    try:
+        from core.remote_bridge import RemoteBridgeEngine
+
+        sig = inspect.signature(RemoteBridgeEngine.__init__)
+        kwargs: dict[str, Any] = {}
+        if "config_path" in sig.parameters:
+            kwargs["config_path"] = _v7_data_dir(wctx) / "remote_bridge.json"
+        if "bus" in sig.parameters:
+            kwargs["bus"] = wctx.bus
+        inst = RemoteBridgeEngine(**kwargs)
+        wctx.remote_bridge = inst
+        return inst
+    except Exception:
+        logger.debug("RemoteBridgeEngine unavailable", exc_info=True)
+        return None
+
+
+_MOBILE_REMOTE_PWA_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover" />
+<meta name="theme-color" content="#090a0f" />
+<title>Kiri Mobile Remote</title>
+<style>
+  :root{--bg:#090a0f;--panel:#131622;--border:rgba(255,255,255,.1);--text:#f3f5fa;--muted:#9aa4ba;--accent:#7c6cff;--ok:#34d399;--warn:#fbbf24;}
+  *{box-sizing:border-box;}
+  body{margin:0;background:var(--bg);color:var(--text);font-family:Inter,-apple-system,BlinkMacSystemFont,sans-serif;min-height:100dvh;display:flex;flex-direction:column;}
+  header{padding:14px 16px;background:var(--panel);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:10;}
+  h1{margin:0;font-size:15px;font-weight:700;letter-spacing:-.02em;display:flex;align-items:center;gap:8px;}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--ok);}
+  main{flex:1;padding:14px;display:flex;flex-direction:column;gap:12px;max-width:640px;width:100%;margin:0 auto;}
+  .card{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:12px 14px;}
+  .row{display:flex;gap:8px;flex-wrap:wrap;}
+  button{border:1px solid var(--border);background:rgba(124,108,255,.18);color:var(--text);padding:8px 12px;border-radius:10px;font-size:12px;font-weight:600;cursor:pointer;}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff;}
+  input,textarea{width:100%;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:10px 12px;font-size:13px;outline:none;}
+  input:focus,textarea:focus{border-color:var(--accent);}
+  .msgs{display:flex;flex-direction:column;gap:8px;max-height:42dvh;overflow-y:auto;}
+  .msg{padding:9px 11px;border-radius:12px;font-size:13px;line-height:1.45;white-space:pre-wrap;}
+  .msg.user{background:rgba(124,108,255,.2);align-self:flex-end;max-width:86%;}
+  .msg.assistant{background:var(--bg);border:1px solid var(--border);align-self:flex-start;max-width:92%;}
+  .muted{font-size:11.5px;color:var(--muted);}
+  pre{margin:0;font-size:11px;color:var(--muted);white-space:pre-wrap;font-family:ui-monospace,Consolas,monospace;}
+</style>
+</head>
+<body>
+  <header>
+    <h1><span class="dot"></span>Kiri Mobile Remote</h1>
+    <span id="status" class="muted">Ready</span>
+  </header>
+  <main>
+    <div id="pairCard" class="card">
+      <div class="muted" style="margin-bottom:8px;">Pairing Token (auto-filled from QR code)</div>
+      <div class="row">
+        <input id="tok" placeholder="Enter pairing token" style="flex:1;" />
+        <button class="primary" onclick="saveToken()">Connect</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="row" style="margin-bottom:8px;">
+        <button onclick="loadPanel('missions')">Active Missions</button>
+        <button onclick="loadPanel('recall')">Recall Summary</button>
+        <button onclick="loadPanel('vitals')">System Vitals</button>
+      </div>
+      <pre id="panelOut">Tap a Quick Action to inspect Kiri live from your phone.</pre>
+    </div>
+    <div class="card" style="flex:1;display:flex;flex-direction:column;gap:10px;">
+      <div class="muted">Live Chat (Default Thread)</div>
+      <div id="msgs" class="msgs"></div>
+      <div class="row">
+        <input id="chatIn" placeholder="Ask Kiri anything..." style="flex:1;" onkeydown="if(event.key==='Enter')sendChat()" />
+        <button class="primary" onclick="sendChat()">Send</button>
+      </div>
+    </div>
+  </main>
+<script>
+const qs = new URLSearchParams(location.search);
+let token = qs.get('token') || localStorage.getItem('kiri_mobile_token') || '';
+document.getElementById('tok').value = token;
+if (token) { localStorage.setItem('kiri_mobile_token', token); document.getElementById('status').textContent = 'Paired'; }
+function saveToken(){
+  token = document.getElementById('tok').value.trim();
+  localStorage.setItem('kiri_mobile_token', token);
+  document.getElementById('status').textContent = token ? 'Paired' : 'Unpaired';
+  loadMessages();
+}
+function hdrs(){ const h={'Content-Type':'application/json'}; if(token) h['X-Kiri-Token']=token; return h; }
+async function loadMessages(){
+  try{
+    const r = await fetch('/api/threads/default/messages', {headers: hdrs()});
+    const d = await r.json();
+    const box = document.getElementById('msgs');
+    box.innerHTML = '';
+    (d.messages || []).slice(-12).forEach(m => {
+      const div = document.createElement('div');
+      div.className = 'msg ' + (m.role === 'user' ? 'user' : 'assistant');
+      div.textContent = m.content || m.text || '';
+      box.appendChild(div);
+    });
+    box.scrollTop = box.scrollHeight;
+  }catch(e){}
+}
+async function sendChat(){
+  const inp = document.getElementById('chatIn');
+  const txt = inp.value.trim();
+  if(!txt) return;
+  inp.value = '';
+  document.getElementById('status').textContent = 'Sending...';
+  try{
+    await fetch('/api/chat/send', {method:'POST', headers:hdrs(), body:JSON.stringify({text:txt, thread_id:'default'})});
+    document.getElementById('status').textContent = 'Sent';
+    setTimeout(loadMessages, 600);
+  }catch(e){ document.getElementById('status').textContent = 'Error'; }
+}
+async function loadPanel(kind){
+  const out = document.getElementById('panelOut');
+  out.textContent = 'Loading...';
+  try{
+    if(kind === 'missions'){
+      const d = await (await fetch('/api/missions', {headers:hdrs()})).json();
+      out.textContent = (d.missions||[]).map(m => '• ['+m.status+'] '+m.name+': '+m.goal).join('\\n') || 'No missions yet.';
+    } else if(kind === 'recall'){
+      const d = await (await fetch('/api/recall/summary', {headers:hdrs()})).json();
+      out.textContent = JSON.stringify(d.summary || d, null, 2);
+    } else {
+      const d = await (await fetch('/api/command-center/overview', {headers:hdrs()})).json();
+      out.textContent = JSON.stringify({vitals: d.vitals, missions: (d.missions||[]).length, forged_tools: (d.forged_tools||[]).length, checkpoints: (d.checkpoints||[]).length}, null, 2);
+    }
+  }catch(e){ out.textContent = String(e); }
+}
+loadMessages();
+</script>
+</body>
+</html>"""
 
 
 def _get_repo_root(wctx: WorkbenchContext) -> Path:
@@ -3598,6 +3839,11 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             "experience.graph.updated",
             "checkpoint.created",
             "checkpoint.restored",
+            "recall.snapshot.recorded",
+            "miniapp.published",
+            "planner.plan.updated",
+            "telemetry.turn.recorded",
+            "remote.notification.sent",
         )
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
         unsubs: list[Any] = []
@@ -4356,6 +4602,272 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         deleted = await asyncio.to_thread(cm.delete_checkpoint, ckpt_id)
         return JSONResponse({"ok": bool(deleted), "checkpoint_id": ckpt_id})
 
+    # --- v8 SINGULARITY: Photographic Recall, App Studio, Goal Planner, Telemetry & Remote Mobile PWA ---
+    async def api_recall_timeline(request: Request) -> JSONResponse:
+        re_eng = _resolve_recall_engine(wctx)
+        if re_eng is None:
+            return JSONResponse({"ok": True, "available": False, "snapshots": []})
+        kind = str(request.query_params.get("kind") or "").strip() or None
+        since_hours = max(0.5, min(24.0 * 365, float(request.query_params.get("since_hours") or 24.0)))
+        limit = max(1, min(200, int(request.query_params.get("limit") or 60)))
+        items = await asyncio.to_thread(re_eng.get_timeline, kind=kind, since_hours=since_hours, limit=limit)
+        return JSONResponse({"ok": True, "available": True, "snapshots": _to_jsonable(items)})
+
+    async def api_recall_search(request: Request) -> JSONResponse:
+        re_eng = _resolve_recall_engine(wctx)
+        if re_eng is None:
+            return JSONResponse({"ok": True, "results": []})
+        q = str(request.query_params.get("q") or request.query_params.get("query") or "").strip()
+        kind = str(request.query_params.get("kind") or "").strip() or None
+        since_hours = max(0.5, min(24.0 * 365, float(request.query_params.get("since_hours") or 168.0)))
+        limit = max(1, min(100, int(request.query_params.get("limit") or 20)))
+        if not q:
+            items = await asyncio.to_thread(re_eng.get_timeline, kind=kind, since_hours=since_hours, limit=limit)
+            return JSONResponse({"ok": True, "query": "", "results": _to_jsonable(items)})
+        items = await asyncio.to_thread(re_eng.search, q, kind=kind, since_hours=since_hours, limit=limit)
+        return JSONResponse({"ok": True, "query": q, "results": _to_jsonable(items)})
+
+    async def api_recall_clipboard(request: Request) -> JSONResponse:
+        re_eng = _resolve_recall_engine(wctx)
+        if re_eng is None:
+            return JSONResponse({"ok": True, "items": []})
+        limit = max(1, min(100, int(request.query_params.get("limit") or 30)))
+        items = await asyncio.to_thread(re_eng.get_clipboard_history, limit=limit)
+        return JSONResponse({"ok": True, "items": _to_jsonable(items)})
+
+    async def api_recall_summary(request: Request) -> JSONResponse:
+        re_eng = _resolve_recall_engine(wctx)
+        if re_eng is None:
+            return JSONResponse({"ok": True, "summary": {"total_snapshots": 0, "by_kind": {}, "top_apps": [], "top_domains": [], "recent_highlights": []}})
+        hours = max(0.5, min(24.0 * 365, float(request.query_params.get("hours") or 24.0)))
+        summary = await asyncio.to_thread(re_eng.summarize_activity, hours=hours)
+        return JSONResponse({"ok": True, "summary": _to_jsonable(summary)})
+
+    async def api_recall_snapshot(request: Request) -> JSONResponse:
+        re_eng = _resolve_recall_engine(wctx)
+        if re_eng is None:
+            return JSONResponse({"ok": False, "error": "TemporalRecallEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        kind = str(body.get("kind") or "note").strip()
+        content = str(body.get("content") or "").strip()
+        if not content:
+            return JSONResponse({"ok": False, "error": "Missing snapshot content"}, status_code=400)
+        row = await asyncio.to_thread(
+            re_eng.record_snapshot,
+            kind,
+            content,
+            app_name=str(body.get("app_name") or ""),
+            window_title=str(body.get("window_title") or ""),
+            url=str(body.get("url") or ""),
+        )
+        return JSONResponse({"ok": True, "snapshot": _to_jsonable(row)})
+
+    # --- App Studio ---
+    async def api_apps(request: Request) -> JSONResponse:
+        studio = _resolve_app_studio(wctx)
+        if studio is None:
+            if request.method == "GET":
+                return JSONResponse({"ok": True, "available": False, "apps": []})
+            return JSONResponse({"ok": False, "error": "AppStudioEngine unavailable"}, status_code=503)
+        if request.method == "GET":
+            apps = await asyncio.to_thread(studio.list_apps)
+            return JSONResponse({"ok": True, "available": True, "apps": _to_jsonable(apps)})
+        body = await _json_body(request)
+        slug = str(body.get("slug") or "").strip()
+        title = str(body.get("title") or "").strip()
+        html_code = str(body.get("html") or body.get("html_code") or "")
+        if not slug or not title or not html_code.strip():
+            return JSONResponse({"ok": False, "error": "Missing slug, title, or html_code"}, status_code=400)
+        try:
+            pub = await asyncio.to_thread(
+                studio.publish_app,
+                slug,
+                title,
+                html_code,
+                description=str(body.get("description") or ""),
+                icon=str(body.get("icon") or "sparkles"),
+                category=str(body.get("category") or "Utility"),
+                initial_state=body.get("initial_state") if isinstance(body.get("initial_state"), Mapping) else None,
+            )
+            return JSONResponse({"ok": True, "app": _to_jsonable(pub)})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def api_app_item(request: Request) -> JSONResponse:
+        studio = _resolve_app_studio(wctx)
+        if studio is None:
+            return JSONResponse({"ok": False, "error": "AppStudioEngine unavailable"}, status_code=503)
+        slug = str(request.path_params.get("slug") or "").strip()
+        if request.method == "DELETE":
+            deleted = await asyncio.to_thread(studio.delete_app, slug)
+            return JSONResponse({"ok": bool(deleted), "slug": slug})
+        app_obj = await asyncio.to_thread(studio.get_app, slug)
+        if app_obj is None:
+            return JSONResponse({"ok": False, "error": f"App not found: {slug}"}, status_code=404)
+        return JSONResponse({"ok": True, "app": _to_jsonable(app_obj)})
+
+    async def api_app_state(request: Request) -> JSONResponse:
+        studio = _resolve_app_studio(wctx)
+        if studio is None:
+            return JSONResponse({"ok": False, "error": "AppStudioEngine unavailable"}, status_code=503)
+        slug = str(request.path_params.get("slug") or "").strip()
+        if request.method == "GET":
+            st_data = await asyncio.to_thread(studio.get_state, slug)
+            return JSONResponse({"ok": True, "slug": slug, "state": _to_jsonable(st_data)})
+        body = await _json_body(request)
+        next_state = body.get("state") if isinstance(body.get("state"), Mapping) else body
+        saved = await asyncio.to_thread(studio.set_state, slug, dict(next_state))
+        return JSONResponse({"ok": True, "slug": slug, "state": _to_jsonable(saved)})
+
+    # --- Goal Planner ---
+    async def api_plans(request: Request) -> JSONResponse:
+        planner = _resolve_goal_planner(wctx)
+        if planner is None:
+            if request.method == "GET":
+                return JSONResponse({"ok": True, "available": False, "plans": []})
+            return JSONResponse({"ok": False, "error": "GoalPlannerEngine unavailable"}, status_code=503)
+        if request.method == "GET":
+            plans = planner.list_plans()
+            return JSONResponse({"ok": True, "available": True, "plans": _to_jsonable(plans)})
+        body = await _json_body(request)
+        goal = str(body.get("goal") or "").strip()
+        if not goal:
+            return JSONResponse({"ok": False, "error": "Missing plan goal"}, status_code=400)
+        ws_raw = str(body.get("workspace_path") or body.get("workspace") or "").strip()
+        if not ws_raw and wctx.state is not None:
+            ws_raw = str(getattr(wctx.state, "active_workspace_path", "") or "")
+        created = planner.create_plan(
+            goal,
+            title=str(body.get("title") or ""),
+            workspace_path=ws_raw,
+            milestones=body.get("milestones") if isinstance(body.get("milestones"), list) else None,
+            brain=wctx.brain,
+        )
+        if inspect.isawaitable(created):
+            created = await created
+        return JSONResponse({"ok": True, "plan": _to_jsonable(created)})
+
+    async def api_plan_item(request: Request) -> JSONResponse:
+        planner = _resolve_goal_planner(wctx)
+        if planner is None:
+            return JSONResponse({"ok": False, "error": "GoalPlannerEngine unavailable"}, status_code=503)
+        pid = str(request.path_params.get("plan_id") or "").strip()
+        if request.method == "DELETE":
+            deleted = planner.delete_plan(pid)
+            return JSONResponse({"ok": bool(deleted), "id": pid})
+        plan = planner.get_plan(pid)
+        if plan is None:
+            return JSONResponse({"ok": False, "error": f"Plan not found: {pid}"}, status_code=404)
+        return JSONResponse({"ok": True, "plan": _to_jsonable(plan)})
+
+    async def api_plan_execute(request: Request) -> JSONResponse:
+        planner = _resolve_goal_planner(wctx)
+        if planner is None:
+            return JSONResponse({"ok": False, "error": "GoalPlannerEngine unavailable"}, status_code=503)
+        pid = str(request.path_params.get("plan_id") or "").strip()
+        body = await _json_body(request)
+        max_parallel = max(1, min(6, int(body.get("max_parallel") or 3)))
+        try:
+            res = planner.execute_plan(pid, max_parallel=max_parallel)
+            if inspect.isawaitable(res):
+                res = await res
+            return JSONResponse({"ok": True, "plan": _to_jsonable(res)})
+        except KeyError:
+            return JSONResponse({"ok": False, "error": f"Plan not found: {pid}"}, status_code=404)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def api_plan_task_action(request: Request) -> JSONResponse:
+        planner = _resolve_goal_planner(wctx)
+        if planner is None:
+            return JSONResponse({"ok": False, "error": "GoalPlannerEngine unavailable"}, status_code=503)
+        pid = str(request.path_params.get("plan_id") or "").strip()
+        tid = str(request.path_params.get("task_id") or "").strip()
+        body = await _json_body(request)
+        action = str(body.get("action") or "complete").strip().lower()
+        try:
+            res = planner.task_action(pid, tid, action=action)
+            return JSONResponse({"ok": True, "plan": _to_jsonable(res)})
+        except KeyError:
+            return JSONResponse({"ok": False, "error": f"Plan or task not found: {pid}/{tid}"}, status_code=404)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    # --- Routing & Cost Telemetry ---
+    async def api_telemetry_analytics(request: Request) -> JSONResponse:
+        tel = _resolve_telemetry_engine(wctx)
+        if tel is None:
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "available": False,
+                    "analytics": {
+                        "total_turns": 0,
+                        "total_cost_usd": 0.0,
+                        "total_input_tokens": 0,
+                        "total_cached_tokens": 0,
+                        "total_output_tokens": 0,
+                        "cache_hit_rate": 0.0,
+                        "avg_ttft_ms": 0.0,
+                        "avg_total_ms": 0.0,
+                        "success_rate": 1.0,
+                        "by_provider": [],
+                        "by_task_kind": [],
+                        "recent_turns": [],
+                    },
+                }
+            )
+        hours = max(1.0, min(24.0 * 365, float(request.query_params.get("hours") or 168.0)))
+        analytics = await asyncio.to_thread(tel.get_analytics, hours=hours)
+        return JSONResponse({"ok": True, "available": True, "analytics": _to_jsonable(analytics)})
+
+    async def api_telemetry_recommend(request: Request) -> JSONResponse:
+        tel = _resolve_telemetry_engine(wctx)
+        if tel is None:
+            return JSONResponse({"ok": False, "error": "RoutingTelemetryEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        text = str(body.get("text") or body.get("prompt") or "").strip()
+        avail = body.get("available_providers") if isinstance(body.get("available_providers"), list) else None
+        rec = await asyncio.to_thread(tel.recommend_route, text, available_providers=avail)
+        return JSONResponse({"ok": True, "recommendation": _to_jsonable(rec)})
+
+    # --- Remote Bridge & Mobile Companion PWA ---
+    async def api_remote_info(request: Request) -> JSONResponse:
+        rb = _resolve_remote_bridge(wctx)
+        if rb is None:
+            return JSONResponse({"ok": True, "available": False, "info": {}})
+        port = int(request.url.port or 8768)
+        info = await asyncio.to_thread(rb.get_remote_info, port=port)
+        return JSONResponse({"ok": True, "available": True, "info": _to_jsonable(info)})
+
+    async def api_remote_config(request: Request) -> JSONResponse:
+        rb = _resolve_remote_bridge(wctx)
+        if rb is None:
+            return JSONResponse({"ok": False, "error": "RemoteBridgeEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        sig = inspect.signature(rb.configure)
+        kw = {k: v for k, v in body.items() if k in sig.parameters}
+        await asyncio.to_thread(rb.configure, **kw)
+        port = int(request.url.port or 8768)
+        info = await asyncio.to_thread(rb.get_remote_info, port=port)
+        return JSONResponse({"ok": True, "info": _to_jsonable(info)})
+
+    async def api_remote_notify(request: Request) -> JSONResponse:
+        rb = _resolve_remote_bridge(wctx)
+        if rb is None:
+            return JSONResponse({"ok": False, "error": "RemoteBridgeEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        title = str(body.get("title") or "Kiri Alert").strip()
+        message = str(body.get("message") or "Test notification from Kiri Workbench.").strip()
+        level = str(body.get("level") or "info").strip()
+        res = rb.notify_all(title, message, level=level)
+        if inspect.isawaitable(res):
+            res = await res
+        return JSONResponse({"ok": True, "result": _to_jsonable(res)})
+
+    async def mobile_pwa(_request: Request) -> HTMLResponse:
+        return HTMLResponse(_MOBILE_REMOTE_PWA_HTML)
+
     async def spa_fallback(request: Request) -> Response:
         if request.url.path.startswith("/api/"):
             return JSONResponse({"ok": False, "error": "Not found"}, status_code=404)
@@ -4429,6 +4941,24 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/checkpoints/{ckpt_id}/diff", api_checkpoint_diff, methods=["GET"]),
         Route("/api/checkpoints/{ckpt_id}/restore", api_checkpoint_restore, methods=["POST"]),
         Route("/api/checkpoints/{ckpt_id}", api_checkpoint_delete, methods=["DELETE"]),
+        Route("/api/recall/timeline", api_recall_timeline, methods=["GET"]),
+        Route("/api/recall/search", api_recall_search, methods=["GET"]),
+        Route("/api/recall/clipboard", api_recall_clipboard, methods=["GET"]),
+        Route("/api/recall/summary", api_recall_summary, methods=["GET"]),
+        Route("/api/recall/snapshot", api_recall_snapshot, methods=["POST"]),
+        Route("/api/apps", api_apps, methods=["GET", "POST"]),
+        Route("/api/apps/{slug}", api_app_item, methods=["GET", "DELETE"]),
+        Route("/api/apps/{slug}/state", api_app_state, methods=["GET", "PUT"]),
+        Route("/api/plans", api_plans, methods=["GET", "POST"]),
+        Route("/api/plans/{plan_id}", api_plan_item, methods=["GET", "DELETE"]),
+        Route("/api/plans/{plan_id}/execute", api_plan_execute, methods=["POST"]),
+        Route("/api/plans/{plan_id}/tasks/{task_id}/action", api_plan_task_action, methods=["POST"]),
+        Route("/api/telemetry/analytics", api_telemetry_analytics, methods=["GET"]),
+        Route("/api/telemetry/recommend", api_telemetry_recommend, methods=["POST"]),
+        Route("/api/remote/info", api_remote_info, methods=["GET"]),
+        Route("/api/remote/config", api_remote_config, methods=["POST"]),
+        Route("/api/remote/notify", api_remote_notify, methods=["POST"]),
+        Route("/mobile", mobile_pwa, methods=["GET"]),
         Route("/api/chat/approval", api_chat_approval, methods=["POST"]),
         Route("/api/trust", api_trust, methods=["GET", "POST"]),
         Route("/api/dnd", api_dnd, methods=["GET", "POST"]),

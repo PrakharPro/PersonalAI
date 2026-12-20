@@ -7,16 +7,21 @@ import type {
   ExperienceFix,
   ExperiencePlaybook,
   ForgedToolInfo,
+  GoalPlan,
   GraphSnapshot,
   KnowledgeFolder,
   KnowledgeSearchHit,
   KnowledgeStatus,
   MemoryRecordItem,
   MergeQueueState,
+  MiniAppInfo,
   MissionFinding,
   MissionInfo,
   OpenLoopItem,
   ProjectRunInfo,
+  RecallSnapshot,
+  RecallSummary,
+  RemoteBridgeInfo,
   RsiBacklogItem,
   RsiCampaignInfo,
   RsiRunInfo,
@@ -25,6 +30,7 @@ import type {
   SubagentInfo,
   TeamBoardMessage,
   TeamRunInfo,
+  TelemetryAnalytics,
   ThreadSearchHit,
   ThreadSummary,
   TrustMode,
@@ -456,6 +462,68 @@ export const api = {
     ),
   deleteCheckpoint: (id: string) =>
     req<{ ok: boolean }>(`/api/checkpoints/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  // v8 SINGULARITY: Photographic Recall, App Studio, Goal Planner, Telemetry & Remote Bridge
+  recallTimeline: (kind = "", sinceHours = 24, limit = 60) => {
+    const p = new URLSearchParams({ since_hours: String(sinceHours), limit: String(limit) });
+    if (kind) p.set("kind", kind);
+    return req<{ ok: boolean; snapshots: RecallSnapshot[] }>(`/api/recall/timeline?${p.toString()}`);
+  },
+  recallSearch: (q: string, kind = "", sinceHours = 168) => {
+    const p = new URLSearchParams({ q, since_hours: String(sinceHours) });
+    if (kind) p.set("kind", kind);
+    return req<{ ok: boolean; results: RecallSnapshot[] }>(`/api/recall/search?${p.toString()}`);
+  },
+  recallClipboard: (limit = 30) =>
+    req<{ ok: boolean; items: RecallSnapshot[] }>(`/api/recall/clipboard?limit=${limit}`),
+  recallSummary: (hours = 24) =>
+    req<{ ok: boolean; summary: RecallSummary }>(`/api/recall/summary?hours=${hours}`),
+  recallSnapshot: (payload: { kind: string; content: string; app_name?: string; window_title?: string; url?: string }) =>
+    req<{ ok: boolean; snapshot: RecallSnapshot }>("/api/recall/snapshot", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  listApps: () => req<{ ok: boolean; apps: MiniAppInfo[] }>("/api/apps"),
+  getApp: (slug: string) => req<{ ok: boolean; app: MiniAppInfo }>(`/api/apps/${encodeURIComponent(slug)}`),
+  publishApp: (payload: { slug: string; title: string; html_code: string; description?: string; category?: string }) =>
+    req<{ ok: boolean; app: MiniAppInfo }>("/api/apps", { method: "POST", body: JSON.stringify(payload) }),
+  deleteApp: (slug: string) => req<{ ok: boolean }>(`/api/apps/${encodeURIComponent(slug)}`, { method: "DELETE" }),
+
+  listPlans: () => req<{ ok: boolean; plans: GoalPlan[] }>("/api/plans"),
+  createPlan: (payload: { goal: string; title?: string; workspace_path?: string }) =>
+    req<{ ok: boolean; plan: GoalPlan }>("/api/plans", { method: "POST", body: JSON.stringify(payload) }),
+  executePlan: (planId: string, maxParallel = 3) =>
+    req<{ ok: boolean; plan: GoalPlan }>(`/api/plans/${encodeURIComponent(planId)}/execute`, {
+      method: "POST",
+      body: JSON.stringify({ max_parallel: maxParallel }),
+    }),
+  planTaskAction: (planId: string, taskId: string, action: "skip" | "retry" | "complete") =>
+    req<{ ok: boolean; plan: GoalPlan }>(
+      `/api/plans/${encodeURIComponent(planId)}/tasks/${encodeURIComponent(taskId)}/action`,
+      { method: "POST", body: JSON.stringify({ action }) }
+    ),
+  deletePlan: (planId: string) => req<{ ok: boolean }>(`/api/plans/${encodeURIComponent(planId)}`, { method: "DELETE" }),
+
+  telemetryAnalytics: (hours = 168) =>
+    req<{ ok: boolean; analytics: TelemetryAnalytics }>(`/api/telemetry/analytics?hours=${hours}`),
+  telemetryRecommend: (text: string) =>
+    req<{ ok: boolean; recommendation: Record<string, unknown> }>("/api/telemetry/recommend", {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    }),
+
+  remoteInfo: () => req<{ ok: boolean; available?: boolean; info: RemoteBridgeInfo }>("/api/remote/info"),
+  remoteConfig: (payload: Record<string, unknown>) =>
+    req<{ ok: boolean; info: RemoteBridgeInfo }>("/api/remote/config", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  remoteNotify: (payload: { title?: string; message?: string; level?: string }) =>
+    req<{ ok: boolean; result?: Record<string, unknown> }>("/api/remote/notify", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   sendApproval: (approval_id: string, decision: "approve" | "deny", thread_id?: string) =>
     req<{ ok: boolean; decision?: string }>("/api/chat/approval", {

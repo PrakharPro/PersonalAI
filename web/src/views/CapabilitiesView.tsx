@@ -7,6 +7,7 @@ import {
   Download,
   GitBranch,
   Hammer,
+  LayoutGrid,
   Loader2,
   Pause,
   Play,
@@ -19,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { AppStudioPanel } from "../components/AppStudioPanel";
 import { useWorkbenchStore } from "../store";
 import type { CapabilitiesTab, ForgedToolInfo, McpPreset, SkillItem, WorkflowDef, WorkflowNodeDef, WorkflowNodeKind, WorkflowRunInfo } from "../types";
 
@@ -58,6 +60,8 @@ export function CapabilitiesView() {
   const refreshWorkflows = useWorkbenchStore((s) => s.refreshWorkflows);
   const forgedTools = useWorkbenchStore((s) => s.forgedTools);
   const refreshForgedTools = useWorkbenchStore((s) => s.refreshForgedTools);
+  const miniApps = useWorkbenchStore((s) => s.miniApps);
+  const refreshMiniApps = useWorkbenchStore((s) => s.refreshMiniApps);
   const activeWorkspace = useWorkbenchStore((s) => s.runtime.active_workspace_path);
   const activeThreadId = useWorkbenchStore((s) => s.runtime.active_thread_id);
 
@@ -116,7 +120,8 @@ export function CapabilitiesView() {
     void refreshMcp();
     void refreshWorkflows();
     void refreshForgedTools();
-  }, [refreshAutomationsAndSkills, refreshMcp, refreshWorkflows, refreshForgedTools]);
+    void refreshMiniApps();
+  }, [refreshAutomationsAndSkills, refreshMcp, refreshWorkflows, refreshForgedTools, refreshMiniApps]);
 
   useEffect(() => {
     if (tab !== "forge") return;
@@ -374,6 +379,7 @@ export function CapabilitiesView() {
     { id: "automations", label: "Automations", count: automations.length, icon: Workflow },
     { id: "workflows", label: "Workflows", count: workflows.length, icon: GitBranch },
     { id: "forge", label: "Forged Tools", count: forgedTools.length, icon: Hammer },
+    { id: "apps", label: "App Studio", count: miniApps.length, icon: LayoutGrid },
   ];
 
   const filteredMcpPresets =
@@ -981,6 +987,9 @@ export function CapabilitiesView() {
           </div>
         </div>
       )}
+
+      {/* APP STUDIO (PERSISTENT GENERATIVE MINI-APPS) */}
+      {tab === "apps" && <AppStudioPanel />}
 
       {/* FORGED TOOLS (LIVE HOT-LOADED PYTHON TOOLS) */}
       {tab === "forge" && (

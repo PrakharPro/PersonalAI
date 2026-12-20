@@ -12,9 +12,11 @@ import type {
   CheckpointInfo,
   CompanionRuntimeState,
   ForgedToolInfo,
+  GoalPlan,
   McpPreset,
   McpServerInfo,
   MergeQueueState,
+  MiniAppInfo,
   MissionFinding,
   MissionInfo,
   NavSection,
@@ -596,6 +598,12 @@ export interface WorkbenchStore {
   checkpoints: CheckpointInfo[];
   refreshCheckpoints: () => Promise<void>;
   appendLocalMessages: (msgs: ChatMessage[], threadId?: string) => void;
+
+  // v8 SINGULARITY state
+  miniApps: MiniAppInfo[];
+  refreshMiniApps: () => Promise<void>;
+  goalPlans: GoalPlan[];
+  refreshGoalPlans: () => Promise<void>;
 }
 
 function withSyncedActive<T extends WorkbenchStore>(next: T): T {
@@ -733,6 +741,8 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
     missionFindings: [],
     forgedTools: [],
     checkpoints: [],
+    miniApps: [],
+    goalPlans: [],
     commandPaletteOpen: false,
     settingsModalOpen: false,
     settingsTab: "general",
@@ -2405,6 +2415,10 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
         void get().refreshForgedTools();
       } else if (topic.startsWith("checkpoint.")) {
         void get().refreshCheckpoints();
+      } else if (topic.startsWith("miniapp.")) {
+        void get().refreshMiniApps();
+      } else if (topic.startsWith("planner.")) {
+        void get().refreshGoalPlans();
       }
     },
 
@@ -2453,5 +2467,23 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
           },
         });
       }),
+
+    refreshMiniApps: async () => {
+      try {
+        const res = await api.listApps();
+        set({ miniApps: Array.isArray(res.apps) ? res.apps : [] });
+      } catch {
+        // ignore
+      }
+    },
+
+    refreshGoalPlans: async () => {
+      try {
+        const res = await api.listPlans();
+        set({ goalPlans: Array.isArray(res.plans) ? res.plans : [] });
+      } catch {
+        // ignore
+      }
+    },
   };
 });
