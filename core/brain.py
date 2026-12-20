@@ -3728,6 +3728,19 @@ class HybridBrain:
             except Exception:
                 pass
 
+        # Turn-0 Celestia Prompt Evolver Champion Directive injection (non-fatal)
+        evolver = getattr(getattr(tool_ctx, "state", None), "prompt_evolver", None) if tool_ctx is not None else None
+        if evolver is not None and not is_worker and hasattr(evolver, "get_active_directive"):
+            try:
+                from core.router_intel import classify_task_kind
+
+                t_kind = classify_task_kind(user_text)
+                directive = str(evolver.get_active_directive(t_kind) or "").strip()
+                if directive:
+                    ctx = replace(ctx, context_refs=(*ctx.context_refs, f"[ACTIVE CHAMPION DIRECTIVE ({t_kind})]\n{directive}"))
+            except Exception:
+                pass
+
         messages = self.build_messages(user_text, context=ctx, mode=eff_mode, image_b64=image_b64, include_history=not is_worker)
         self.stats["requests"] += 1
         openai_tools = registry.get_openai_tools(scope=scope) if (allow_tools and registry is not None) else None  # type: ignore[arg-type]

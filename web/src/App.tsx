@@ -10,6 +10,7 @@ import { TopBar } from "./components/TopBar";
 import { VoiceOrbOverlay } from "./components/VoiceOrbOverlay";
 import { useWorkbenchStore } from "./store";
 import { CapabilitiesView } from "./views/CapabilitiesView";
+import { CelestiaView } from "./views/CelestiaView";
 import { CommandCenterView } from "./views/CommandCenterView";
 import { MemoryJournalView } from "./views/MemoryJournalView";
 import { RunsView } from "./views/RunsView";
@@ -125,6 +126,11 @@ export function App() {
         setNav("memory");
         return;
       }
+      if (mod && !e.altKey && k === "5") {
+        e.preventDefault();
+        setNav("celestia");
+        return;
+      }
       if (e.key === "Escape") {
         if (commandPaletteOpen) setCommandPaletteOpen(false);
         else if (voiceOrbOpen) setVoiceOrbOpen(false);
@@ -190,6 +196,7 @@ export function App() {
               {nav === "runs" && <RunsView />}
               {nav === "capabilities" && <CapabilitiesView />}
               {nav === "memory" && <MemoryJournalView />}
+              {nav === "celestia" && <CelestiaView />}
             </main>
             {nav === "chat" && <CanvasPane />}
           </div>

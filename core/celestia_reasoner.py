@@ -1,0 +1,575 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+import html
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+import uuid
+
+from core.bus import Event, Priority
+from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
+
+logger = logging.getLogger("desktop_friend.celestia_reasoner")
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_TREES_PATH = PROJECT_ROOT / "data" / "celestia_trees.json"
+
+_STRATEGIES: tuple[tuple[str, str], ...] = (
+    ("First-Principles Systems", "Decompose from fundamental invariants, data flow, and failure boundaries."),
+    ("Minimal Pragmatic", "Find the cleanest, lowest-complexity solution with maximum reliability and zero bloat."),
+    ("Edge-Case Hardened", "Optimize for concurrency, malformed inputs, scale cliffs, and graceful degradation."),
+    ("Performance & Caching", "Minimize latency, allocations, I/O round-trips, and redundant work."),
+)
+
+_PY_FENCE_RE = re.compile(r"```(?:python|py)\s*\n([\s\S]*?)```", re.I)
+
+BranchRunnerFn = Callable[[str, str, str, int], Awaitable[dict[str, Any]]]
+
+
+def _write_json_atomic(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _hidden_flags() -> dict[str, Any]:
+    if sys.platform == "win32":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
+def _run_python_snippet_sync(code: str, *, timeout_s: float = 6.0) -> tuple[bool, str]:
+    clean = str(code or "").strip()
+    if not clean:
+        return False, "Empty snippet"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".py", encoding="utf-8", delete=False) as tf:
+            tf.write(clean + "\n")
+            tmp_path = Path(tf.name)
+        proc = subprocess.run(
+            [sys.executable, str(tmp_path)],
+            capture_output=True,
+            text=True,
+            timeout=max(1.0, float(timeout_s)),
+            check=False,
+            **_hidden_flags(),
+        )
+        out = "\n".join(p for p in ((proc.stdout or "").strip(), (proc.stderr or "").strip()) if p).strip()
+        return proc.returncode == 0, (out[:1200] or f"exit={proc.returncode}")
+    except subprocess.TimeoutExpired:
+        return False, f"Verification timed out after {timeout_s:.1f}s"
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _extract_python_snippet(proposal: str, explicit_code: str = "") -> str:
+    if str(explicit_code or "").strip():
+        return str(explicit_code).strip()
+    m = _PY_FENCE_RE.search(str(proposal or ""))
+    return m.group(1).strip() if m else ""
+
+
+def _render_reasoning_tree_html(
+    *,
+    problem: str,
+    winner_id: str,
+    confidence: int,
+    synthesis_md: str,
+    nodes: Sequence[Mapping[str, Any]],
+) -> str:
+    esc = html.escape
+    cards = []
+    for n in nodes:
+        nid = str(n.get("id", ""))
+        is_win = nid == winner_id
+        pruned = bool(n.get("pruned", False))
+        cls = "node winner" if is_win else ("node pruned" if pruned else "node")
+        badge = "WINNER" if is_win else ("PRUNED" if pruned else f"DEPTH {n.get('depth', 1)}")
+        v_ok = n.get("verification_ok")
+        v_badge = (
+            '<span class="v-ok">VERIFIED PASS</span>'
+            if v_ok is True
+            else ('<span class="v-fail">VERIFY FAIL</span>' if v_ok is False else "")
+        )
+        sc = n.get("scores") if isinstance(n.get("scores"), Mapping) else {}
+        cards.append(
+            f"""
+            <div class="{cls}">
+              <div class="node-head">
+                <div>
+                  <div class="node-title">{esc(str(n.get('title') or nid))}</div>
+                  <div class="node-strat">{esc(str(n.get('strategy', '')))}</div>
+                </div>
+                <div class="badges">
+                  <span class="score">{float(n.get('score', 0)):.1f}</span>
+                  <span class="pill">{esc(badge)}</span>
+                  {v_badge}
+                </div>
+              </div>
+              <div class="axes">
+                <span>Correctness: {sc.get('correctness', '-')}</span>
+                <span>Completeness: {sc.get('completeness', '-')}</span>
+                <span>Elegance: {sc.get('elegance', '-')}</span>
+                <span>Edge Cases: {sc.get('edge_cases', '-')}</span>
+              </div>
+              <pre>{esc(str(n.get('proposal', '')))}</pre>
+            </div>
+            """
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Celestia Reasoning Tree Visualizer</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  body {{
+    margin: 0; padding: 28px; font-family: 'Inter', system-ui, sans-serif;
+    background: #08090e; color: #e5e7eb; line-height: 1.55;
+  }}
+  .wrap {{ max-width: 1140px; margin: 0 auto; }}
+  .hero {{
+    background: linear-gradient(135deg, rgba(245,196,81,0.16), rgba(124,108,255,0.14));
+    border: 1px solid rgba(245,196,81,0.32); border-radius: 16px; padding: 22px 24px;
+    display: flex; justify-content: space-between; align-items: center; gap: 18px; margin-bottom: 20px;
+  }}
+  .kicker {{ font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; color: #f5c451; font-weight: 700; }}
+  h1 {{ margin: 6px 0 0; font-size: 20px; color: #fff; }}
+  .conf {{
+    min-width: 120px; text-align: center; padding: 12px 16px; border-radius: 14px;
+    background: rgba(0,0,0,0.4); border: 1px solid rgba(245,196,81,0.35);
+  }}
+  .conf-val {{ font-size: 30px; font-weight: 800; color: #f5c451; }}
+  .conf-lbl {{ font-size: 11px; color: #9ca3af; text-transform: uppercase; }}
+  .synth {{
+    background: #10121c; border: 1px solid rgba(245,196,81,0.22); border-radius: 14px;
+    padding: 18px; margin-bottom: 20px;
+  }}
+  .synth h2 {{ margin: 0 0 10px; font-size: 13px; color: #f5c451; text-transform: uppercase; letter-spacing: 0.08em; }}
+  .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }}
+  .node {{
+    background: #10121c; border: 1px solid rgba(255,255,255,0.09); border-radius: 14px; padding: 16px;
+  }}
+  .node.winner {{ border-color: rgba(245,196,81,0.65); box-shadow: 0 0 24px rgba(245,196,81,0.12); }}
+  .node.pruned {{ opacity: 0.58; border-style: dashed; }}
+  .node-head {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 8px; }}
+  .node-title {{ font-weight: 700; font-size: 15px; color: #fff; }}
+  .node-strat {{ font-size: 12px; color: #9ca3af; }}
+  .badges {{ display: flex; gap: 6px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }}
+  .score {{ font-weight: 800; font-size: 14px; color: #f5c451; }}
+  .pill {{ font-size: 10px; padding: 2px 8px; border-radius: 999px; background: rgba(124,108,255,0.2); color: #c4b5fd; font-weight: 700; }}
+  .v-ok {{ font-size: 10px; padding: 2px 8px; border-radius: 999px; background: rgba(16,185,129,0.2); color: #34d399; font-weight: 700; }}
+  .v-fail {{ font-size: 10px; padding: 2px 8px; border-radius: 999px; background: rgba(239,68,68,0.2); color: #f87171; font-weight: 700; }}
+  .axes {{ display: flex; gap: 10px; flex-wrap: wrap; font-size: 11px; color: #9ca3af; margin-bottom: 10px; }}
+  pre {{ white-space: pre-wrap; word-break: break-word; font-family: inherit; margin: 0; font-size: 13px; color: #d1d5db; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hero">
+    <div>
+      <div class="kicker">Celestia Tree-of-Thought Best-of-N Reasoner</div>
+      <h1>{esc(problem)}</h1>
+    </div>
+    <div class="conf">
+      <div class="conf-val">{int(confidence)}%</div>
+      <div class="conf-lbl">Confidence</div>
+    </div>
+  </div>
+
+  <div class="synth">
+    <h2>Winning Synthesis ({esc(winner_id)})</h2>
+    <pre>{esc(synthesis_md)}</pre>
+  </div>
+
+  <div class="grid">
+    {''.join(cards)}
+  </div>
+</div>
+</body>
+</html>"""
+
+
+class CelestiaReasoner:
+    """Tree-of-Thought Best-of-N parallel reasoner with subprocess code verification, pruning, and HTML tree export."""
+
+    def __init__(
+        self,
+        *,
+        trees_path: Path | str = DEFAULT_TREES_PATH,
+        brain: Any = None,
+        bus: Any = None,
+        max_history: int = 30,
+    ) -> None:
+        self._trees_path = Path(trees_path)
+        self._brain = brain
+        self._bus = bus
+        self._max_history = max(5, int(max_history))
+        self._runs: list[dict[str, Any]] = []
+        self._load()
+
+    def _load(self) -> None:
+        if not self._trees_path.is_file():
+            return
+        try:
+            raw = json.loads(self._trees_path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                self._runs = [dict(r) for r in raw if isinstance(r, Mapping)][-self._max_history :]
+        except Exception:
+            self._runs = []
+
+    def _persist(self) -> None:
+        compact = [{k: v for k, v in r.items() if k != "html_report"} for r in self._runs[-self._max_history :]]
+        _write_json_atomic(self._trees_path, compact)
+
+    @staticmethod
+    def _emit(bus: Any, topic: str, payload: dict[str, Any], priority: Priority = Priority.NORMAL) -> None:
+        if bus is None:
+            return
+        ev = Event(topic=topic, payload=payload, source="celestia_reasoner", priority=priority)
+        if hasattr(bus, "emit_nowait"):
+            try:
+                bus.emit_nowait(ev)
+                return
+            except Exception:
+                pass
+        if hasattr(bus, "publish"):
+            try:
+                asyncio.get_running_loop().create_task(bus.publish(ev))
+            except Exception:
+                pass
+
+    def list_runs(self, limit: int = 20) -> list[dict[str, Any]]:
+        return list(reversed(self._runs[-max(1, int(limit)) :]))
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        rid = str(run_id or "").strip()
+        for r in reversed(self._runs):
+            if r.get("run_id") == rid:
+                return dict(r)
+        return None
+
+    async def _run_branch(
+        self,
+        problem: str,
+        strategy_name: str,
+        strategy_hint: str,
+        depth: int,
+        *,
+        parent_context: str = "",
+        brain: Any = None,
+        branch_runner: BranchRunnerFn | None = None,
+        workspace_path: str = "",
+        run_id: str = "",
+    ) -> dict[str, Any]:
+        if branch_runner is not None:
+            res = await branch_runner(problem, strategy_name, parent_context, depth)
+            return dict(res)
+
+        if brain is not None and hasattr(brain, "respond"):
+            from core.brain import BrainContext
+
+            refine_block = f"\n\nRefine & strengthen this leading hypothesis:\n{parent_context}" if parent_context else ""
+            prompt = (
+                f"[CELESTIA TREE-OF-THOUGHT — Strategy: {strategy_name} | Depth {depth}]\n"
+                f"Guidance: {strategy_hint}\n"
+                f"Problem: {problem}{refine_block}\n\n"
+                "Respond with JSON: "
+                '{"title": "short title", "proposal": "detailed solution", "code_snippet": "optional runnable python assert check", '
+                '"scores": {"correctness": 0-100, "completeness": 0-100, "elegance": 0-100, "edge_cases": 0-100}}'
+            )
+            resp = await brain.respond(
+                prompt,
+                context=BrainContext(
+                    surface="chat_window",
+                    thread_id=f"celestia_{run_id}_{depth}",
+                    workspace_path=workspace_path,
+                    effort_override="high",
+                ),
+                mode="tutor",
+                is_user_reply=False,
+            )
+            raw = str(getattr(resp, "bubble", "") or getattr(resp, "raw_text", "")).strip()
+            parsed: dict[str, Any] | None = None
+            try:
+                from core.brain import _parse_json_object
+
+                parsed = _parse_json_object(raw)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, Mapping):
+                return dict(parsed)
+            return {"title": strategy_name, "proposal": raw}
+
+        return {
+            "title": f"{strategy_name} (Depth {depth})",
+            "proposal": f"[{strategy_name}] {strategy_hint} Applied to: {problem}",
+            "scores": {"correctness": 78, "completeness": 76, "elegance": 80, "edge_cases": 75},
+        }
+
+    @staticmethod
+    def _score_branch(raw_scores: Any, verification_ok: bool | None) -> tuple[float, dict[str, int]]:
+        sc_map = raw_scores if isinstance(raw_scores, Mapping) else {}
+        axes = {
+            "correctness": max(0, min(100, int(sc_map.get("correctness", 75) or 75))),
+            "completeness": max(0, min(100, int(sc_map.get("completeness", 74) or 74))),
+            "elegance": max(0, min(100, int(sc_map.get("elegance", 76) or 76))),
+            "edge_cases": max(0, min(100, int(sc_map.get("edge_cases", 72) or 72))),
+        }
+        base = (axes["correctness"] * 0.35) + (axes["completeness"] * 0.25) + (axes["elegance"] * 0.15) + (axes["edge_cases"] * 0.25)
+        if verification_ok is True:
+            base = min(100.0, base + 12.0)
+        elif verification_ok is False:
+            base = max(0.0, base - 20.0)
+        return round(base, 2), axes
+
+    async def reason(
+        self,
+        problem: str,
+        *,
+        branches: int = 3,
+        depth: int = 2,
+        verify_code: bool = True,
+        workspace_path: str | None = None,
+        brain: Any = None,
+        branch_runner: BranchRunnerFn | None = None,
+        bus: Any = None,
+        on_artifact: Callable[[dict[str, Any]], Any] | None = None,
+        thread_id: str = "default",
+    ) -> dict[str, Any]:
+        clean_problem = str(problem or "").strip()
+        if not clean_problem:
+            raise ValueError("Problem must not be empty.")
+        n_branches = max(2, min(4, int(branches or 3)))
+        n_depth = max(1, min(3, int(depth or 2)))
+        eff_brain = brain if brain is not None else self._brain
+        eff_bus = bus if bus is not None else self._bus
+        eff_ws = str(workspace_path or "").strip()
+        run_id = f"tot_{uuid.uuid4().hex[:8]}"
+        t0 = time.monotonic()
+
+        nodes: list[dict[str, Any]] = []
+        edges: list[dict[str, str]] = []
+
+        # Depth 1: Expand N orthogonal hypotheses in parallel
+        selected_strats = _STRATEGIES[:n_branches]
+        self._emit(
+            eff_bus,
+            "celestia.tree.update",
+            {"run_id": run_id, "phase": "expand", "depth": 1, "branches": n_branches},
+        )
+
+        async def _eval_one(idx: int, s_name: str, s_hint: str, d: int, parent_id: str | None = None, parent_ctx: str = "") -> dict[str, Any]:
+            nid = f"d{d}_b{idx + 1}"
+            raw = await self._run_branch(
+                clean_problem,
+                s_name,
+                s_hint,
+                d,
+                parent_context=parent_ctx,
+                brain=eff_brain,
+                branch_runner=branch_runner,
+                workspace_path=eff_ws,
+                run_id=run_id,
+            )
+            proposal = str(raw.get("proposal") or "").strip()
+            snippet = _extract_python_snippet(proposal, str(raw.get("code_snippet") or ""))
+            ver_ok: bool | None = None
+            ver_out = ""
+            if verify_code and snippet:
+                ver_ok, ver_out = await asyncio.to_thread(_run_python_snippet_sync, snippet)
+            score, axes = self._score_branch(raw.get("scores"), ver_ok)
+            return {
+                "id": nid,
+                "parent_id": parent_id,
+                "depth": d,
+                "title": str(raw.get("title") or s_name).strip(),
+                "strategy": s_name,
+                "proposal": proposal,
+                "code_snippet": snippet,
+                "score": score,
+                "scores": axes,
+                "pruned": False,
+                "verification_ok": ver_ok,
+                "verification_output": ver_out,
+            }
+
+        d1_nodes = list(
+            await asyncio.gather(
+                *(_eval_one(i, name, hint, 1, None, "") for i, (name, hint) in enumerate(selected_strats))
+            )
+        )
+        # Prune lowest-scoring branch(es), keeping top candidate(s)
+        ranked_d1 = sorted(d1_nodes, key=lambda x: x["score"], reverse=True)
+        for weak in ranked_d1[max(1, len(ranked_d1) - 1) :]:
+            weak["pruned"] = True
+        nodes.extend(d1_nodes)
+        for n in d1_nodes:
+            edges.append({"source": "root", "target": n["id"]})
+
+        self._emit(
+            eff_bus,
+            "celestia.tree.update",
+            {"run_id": run_id, "phase": "scored", "depth": 1, "nodes": list(nodes)},
+        )
+
+        # Deeper refinement iterations on the top candidate
+        best_node = ranked_d1[0]
+        for cur_d in range(2, n_depth + 1):
+            refined = await _eval_one(
+                0,
+                f"{best_node['strategy']} (Refined)",
+                "Address weaknesses from previous depth and maximize verified correctness & clarity.",
+                cur_d,
+                parent_id=best_node["id"],
+                parent_ctx=best_node["proposal"],
+            )
+            nodes.append(refined)
+            edges.append({"source": best_node["id"], "target": refined["id"]})
+            if refined["score"] >= best_node["score"]:
+                best_node = refined
+            else:
+                refined["pruned"] = True
+            self._emit(
+                eff_bus,
+                "celestia.tree.update",
+                {"run_id": run_id, "phase": "refined", "depth": cur_d, "winner_id": best_node["id"]},
+            )
+
+        confidence = max(10, min(100, int(round(best_node["score"]))))
+        synthesis_md = (
+            f"### Winning Branch: {best_node['title']} (`{best_node['id']}`, score {best_node['score']}/100)\n\n"
+            f"{best_node['proposal']}"
+        )
+        if best_node["verification_ok"] is True:
+            synthesis_md += f"\n\n**Verified Python Probe:** Passed (`{best_node['verification_output'][:200]}`)"
+
+        html_report = _render_reasoning_tree_html(
+            problem=clean_problem,
+            winner_id=best_node["id"],
+            confidence=confidence,
+            synthesis_md=synthesis_md,
+            nodes=nodes,
+        )
+
+        artifact_payload = {
+            "id": f"totart_{uuid.uuid4().hex[:8]}",
+            "thread_id": str(thread_id or "default"),
+            "kind": "html",
+            "title": f"Celestia Reasoning Tree: {clean_problem[:56]}",
+            "content": html_report,
+            "language": "html",
+        }
+        if callable(on_artifact):
+            try:
+                maybe = on_artifact(artifact_payload)
+                if asyncio.iscoroutine(maybe):
+                    await maybe
+            except Exception:
+                logger.warning("CelestiaReasoner on_artifact callback failed", exc_info=True)
+        elif eff_bus is not None:
+            self._emit(eff_bus, "chat.artifact", artifact_payload, priority=Priority.HIGH)
+
+        result = {
+            "ok": True,
+            "run_id": run_id,
+            "problem": clean_problem,
+            "winner_id": best_node["id"],
+            "confidence": confidence,
+            "synthesis_md": synthesis_md,
+            "nodes": nodes,
+            "edges": edges,
+            "html_report": html_report,
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+            "created_at": time.time(),
+        }
+        self._runs.append(result)
+        self._runs = self._runs[-self._max_history :]
+        self._persist()
+        self._emit(
+            eff_bus,
+            "celestia.tree.finished",
+            {k: v for k, v in result.items() if k != "html_report"},
+            priority=Priority.HIGH,
+        )
+        return result
+
+
+def register_celestia_reasoner_tools(registry: ToolRegistry, reasoner: CelestiaReasoner | None = None) -> None:
+    """Register `celestia_reason` (`ToolTier.READ_ONLY`) on `ToolRegistry`."""
+
+    def _resolve(ctx: ToolContext) -> CelestiaReasoner:
+        if reasoner is not None:
+            return reasoner
+        if ctx.state is not None:
+            cand = getattr(ctx.state, "celestia_reasoner", None)
+            if isinstance(cand, CelestiaReasoner):
+                return cand
+        return CelestiaReasoner(brain=ctx.brain, bus=ctx.bus)
+
+    async def _handle(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        problem = str(args.get("problem") or "").strip()
+        if not problem:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "problem is required."}), summary="empty problem")
+        eng = _resolve(ctx)
+        res = await eng.reason(
+            problem,
+            branches=int(args.get("branches") or 3),
+            depth=int(args.get("depth") or 2),
+            verify_code=bool(args.get("verify_code", True)),
+            workspace_path=ctx.active_workspace_path,
+            brain=ctx.brain,
+            bus=ctx.bus,
+            on_artifact=ctx.on_artifact,
+            thread_id=ctx.thread_id,
+        )
+        compact = {k: v for k, v in res.items() if k != "html_report"}
+        compact["html_published"] = True
+        return ToolResult(
+            ok=True,
+            output=json.dumps(compact, ensure_ascii=False),
+            summary=f"celestia_reason winner={res['winner_id']} conf={res['confidence']}%",
+        )
+
+    registry.register(
+        ToolSpec(
+            name="celestia_reason",
+            description=(
+                "Run Celestia's Tree-of-Thought Best-of-N Reasoner: expands orthogonal hypotheses in parallel, "
+                "verifies Python snippets in subprocess isolation, prunes weak branches, refines the winner, "
+                "and publishes an interactive Reasoning Tree Visualizer HTML Canvas."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "problem": {"type": "string", "description": "Complex engineering, algorithmic, or architectural problem."},
+                    "branches": {"type": "integer", "description": "Parallel hypothesis branches (2-4, default 3)."},
+                    "depth": {"type": "integer", "description": "Refinement depth (1-3, default 2)."},
+                    "verify_code": {"type": "boolean", "description": "Execute extracted Python snippets to verify correctness (default true)."},
+                },
+                "required": ["problem"],
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle,
+            source="builtin",
+            worker_allowed=True,
+        )
+    )

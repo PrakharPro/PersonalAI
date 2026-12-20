@@ -3,6 +3,7 @@ import {
   Brain,
   Check,
   Cpu,
+  Crown,
   Download,
   FolderGit2,
   GitBranch,
@@ -29,6 +30,7 @@ const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof MessageSqua
   { id: "runs", label: "Runs", icon: Cpu, shortcut: "Ctrl+2" },
   { id: "capabilities", label: "Caps", icon: Workflow, shortcut: "Ctrl+3" },
   { id: "memory", label: "Memory", icon: Brain, shortcut: "Ctrl+4" },
+  { id: "celestia", label: "Celestia", icon: Crown, shortcut: "Ctrl+5" },
 ];
 
 function groupThreadsByDate(threads: ThreadSummary[]): Array<{ label: string; items: ThreadSummary[] }> {
@@ -155,7 +157,7 @@ export function LeftRail() {
           </button>
         </div>
 
-        <div className="grid grid-cols-5 gap-1">
+        <div className="grid grid-cols-3 gap-1">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = nav === item.id;
@@ -164,7 +166,7 @@ export function LeftRail() {
                 key={item.id}
                 type="button"
                 onClick={() => setNav(item.id)}
-                title={`${item.id === "capabilities" ? "Capabilities" : item.id === "command" ? "APEX Command Center" : item.label} (${item.shortcut})`}
+                title={`${item.id === "capabilities" ? "Capabilities" : item.id === "command" ? "APEX Command Center" : item.id === "celestia" ? "Celestia Neural Cockpit" : item.label} (${item.shortcut})`}
                 aria-label={item.id === "capabilities" ? "Capabilities" : item.id === "command" ? "Command Center" : item.label}
                 aria-current={active ? "page" : undefined}
                 className={`relative flex flex-col items-center justify-center gap-1 py-2 rounded-lg text-[10.5px] font-medium transition ${

@@ -246,6 +246,10 @@ class WorkbenchContext:
     goal_planner: Any = None
     telemetry_engine: Any = None
     remote_bridge: Any = None
+    celestia_reasoner: Any = None
+    simulation_arena: Any = None
+    foresight_engine: Any = None
+    prompt_evolver: Any = None
     ws_url: str = "ws://127.0.0.1:8765"
     web_dist_dir: Path | None = None
     repo_root: Path | None = None
@@ -668,6 +672,106 @@ def _resolve_remote_bridge(wctx: WorkbenchContext) -> Any:
         return inst
     except Exception:
         logger.debug("RemoteBridgeEngine unavailable", exc_info=True)
+        return None
+
+
+def _resolve_celestia_reasoner(wctx: WorkbenchContext) -> Any:
+    if wctx.celestia_reasoner is not None:
+        return wctx.celestia_reasoner
+    if wctx.state is not None and getattr(wctx.state, "celestia_reasoner", None) is not None:
+        return getattr(wctx.state, "celestia_reasoner")
+    try:
+        from core.celestia_reasoner import CelestiaReasoner
+
+        sig = inspect.signature(CelestiaReasoner.__init__)
+        kwargs: dict[str, Any] = {}
+        if "trees_path" in sig.parameters:
+            kwargs["trees_path"] = _v7_data_dir(wctx) / "celestia_trees.json"
+        elif "store_path" in sig.parameters:
+            kwargs["store_path"] = _v7_data_dir(wctx) / "celestia_trees.json"
+        if "brain" in sig.parameters:
+            kwargs["brain"] = wctx.brain
+        if "bus" in sig.parameters:
+            kwargs["bus"] = wctx.bus
+        inst = CelestiaReasoner(**kwargs)
+        wctx.celestia_reasoner = inst
+        return inst
+    except Exception:
+        logger.debug("CelestiaReasoner unavailable", exc_info=True)
+        return None
+
+
+def _resolve_simulation_arena(wctx: WorkbenchContext) -> Any:
+    if wctx.simulation_arena is not None:
+        return wctx.simulation_arena
+    if wctx.state is not None and getattr(wctx.state, "simulation_arena", None) is not None:
+        return getattr(wctx.state, "simulation_arena")
+    try:
+        from core.celestia_arena import SimulationArena
+
+        sig = inspect.signature(SimulationArena.__init__)
+        kwargs: dict[str, Any] = {}
+        if "arena_path" in sig.parameters:
+            kwargs["arena_path"] = _v7_data_dir(wctx) / "celestia_arena.json"
+        elif "store_path" in sig.parameters:
+            kwargs["store_path"] = _v7_data_dir(wctx) / "celestia_arena.json"
+        if "brain" in sig.parameters:
+            kwargs["brain"] = wctx.brain
+        if "bus" in sig.parameters:
+            kwargs["bus"] = wctx.bus
+        inst = SimulationArena(**kwargs)
+        wctx.simulation_arena = inst
+        return inst
+    except Exception:
+        logger.debug("SimulationArena unavailable", exc_info=True)
+        return None
+
+
+def _resolve_foresight_engine(wctx: WorkbenchContext) -> Any:
+    if wctx.foresight_engine is not None:
+        return wctx.foresight_engine
+    if wctx.state is not None and getattr(wctx.state, "foresight_engine", None) is not None:
+        return getattr(wctx.state, "foresight_engine")
+    try:
+        from core.foresight import ForesightEngine
+
+        sig = inspect.signature(ForesightEngine.__init__)
+        kwargs: dict[str, Any] = {}
+        if "db_path" in sig.parameters:
+            kwargs["db_path"] = _v7_data_dir(wctx) / "foresight.db"
+        if "bus" in sig.parameters:
+            kwargs["bus"] = wctx.bus
+        inst = ForesightEngine(**kwargs)
+        if hasattr(inst, "initialize"):
+            inst.initialize()
+        wctx.foresight_engine = inst
+        return inst
+    except Exception:
+        logger.debug("ForesightEngine unavailable", exc_info=True)
+        return None
+
+
+def _resolve_prompt_evolver(wctx: WorkbenchContext) -> Any:
+    if wctx.prompt_evolver is not None:
+        return wctx.prompt_evolver
+    if wctx.state is not None and getattr(wctx.state, "prompt_evolver", None) is not None:
+        return getattr(wctx.state, "prompt_evolver")
+    try:
+        from core.prompt_evolver import PromptEvolverEngine
+
+        sig = inspect.signature(PromptEvolverEngine.__init__)
+        kwargs: dict[str, Any] = {}
+        if "db_path" in sig.parameters:
+            kwargs["db_path"] = _v7_data_dir(wctx) / "prompt_evolution.db"
+        if "bus" in sig.parameters:
+            kwargs["bus"] = wctx.bus
+        inst = PromptEvolverEngine(**kwargs)
+        if hasattr(inst, "initialize"):
+            inst.initialize()
+        wctx.prompt_evolver = inst
+        return inst
+    except Exception:
+        logger.debug("PromptEvolverEngine unavailable", exc_info=True)
         return None
 
 
@@ -3844,6 +3948,12 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             "planner.plan.updated",
             "telemetry.turn.recorded",
             "remote.notification.sent",
+            "celestia.tree.update",
+            "celestia.tree.finished",
+            "arena.round.update",
+            "arena.finished",
+            "foresight.predictions.updated",
+            "evolver.domain.evolved",
         )
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
         unsubs: list[Any] = []
@@ -4865,6 +4975,249 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             res = await res
         return JSONResponse({"ok": True, "result": _to_jsonable(res)})
 
+    # --- v9 CELESTIA: Tree-of-Thought Reasoner, Red/Blue Arena, Neural Foresight & Prompt Evolver ---
+    async def api_celestia_reason(request: Request) -> JSONResponse:
+        eng = _resolve_celestia_reasoner(wctx)
+        if eng is None:
+            return JSONResponse({"ok": False, "error": "CelestiaReasoner unavailable"}, status_code=503)
+        body = await _json_body(request)
+        problem = str(body.get("problem") or body.get("question") or body.get("prompt") or "").strip()
+        if not problem:
+            return JSONResponse({"ok": False, "error": "Missing reasoning problem"}, status_code=400)
+        branches = max(2, min(5, int(body.get("branches") or 3)))
+        depth = max(1, min(3, int(body.get("depth") or 2)))
+        verify_code = bool(body.get("verify_code", True))
+        raw_ws = str(body.get("workspace") or "").strip() or None
+        ws_root = str(_resolve_workspace_root(wctx, raw_ws))
+        tid = str(body.get("thread_id") or (getattr(wctx.state, "active_thread_id", "default") if wctx.state else "default"))
+
+        published_art: dict[str, Any] = {}
+
+        async def _on_art(art: Mapping[str, Any]) -> None:
+            nonlocal published_art
+            published_art = dict(art)
+            if wctx.memory is not None and hasattr(wctx.memory, "add_thread_artifact"):
+                try:
+                    await asyncio.to_thread(
+                        wctx.memory.add_thread_artifact,
+                        tid,
+                        kind=str(art.get("kind") or "html"),
+                        title=str(art.get("title") or f"Celestia Tree: {problem[:36]}"),
+                        content=str(art.get("content") or ""),
+                        language=str(art.get("language") or "html"),
+                        file_path=str(art.get("file_path") or ""),
+                    )
+                except Exception:
+                    pass
+            if wctx.bus is not None and hasattr(wctx.bus, "publish"):
+                await wctx.bus.publish(
+                    Event(
+                        topic="chat.artifact",
+                        payload={"thread_id": tid, **dict(art)},
+                        source="web_server.celestia",
+                        priority=Priority.NORMAL,
+                    )
+                )
+
+        try:
+            sig = inspect.signature(eng.reason)
+            kw: dict[str, Any] = {}
+            if "branches" in sig.parameters:
+                kw["branches"] = branches
+            if "depth" in sig.parameters:
+                kw["depth"] = depth
+            if "verify_code" in sig.parameters:
+                kw["verify_code"] = verify_code
+            if "workspace_path" in sig.parameters:
+                kw["workspace_path"] = ws_root
+            if "brain" in sig.parameters and wctx.brain is not None:
+                kw["brain"] = wctx.brain
+            if "bus" in sig.parameters and wctx.bus is not None:
+                kw["bus"] = wctx.bus
+            if "on_artifact" in sig.parameters:
+                kw["on_artifact"] = _on_art
+            res = eng.reason(problem, **kw)
+            if inspect.isawaitable(res):
+                res = await res
+            res_json = _to_jsonable(res)
+            if not published_art and isinstance(res_json, Mapping) and res_json.get("html_report"):
+                published_art = {
+                    "kind": "html",
+                    "title": f"Celestia Reasoning Tree: {problem[:36]}",
+                    "language": "html",
+                    "file_path": "",
+                    "content": str(res_json.get("html_report") or ""),
+                }
+            return JSONResponse({"ok": True, "result": res_json, "artifact": published_art or None})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def api_celestia_history(request: Request) -> JSONResponse:
+        eng = _resolve_celestia_reasoner(wctx)
+        if eng is None:
+            return JSONResponse({"ok": True, "available": False, "runs": []})
+        limit = max(1, min(50, int(request.query_params.get("limit") or 20)))
+        runs = eng.list_runs(limit=limit) if hasattr(eng, "list_runs") else []
+        return JSONResponse({"ok": True, "available": True, "runs": _to_jsonable(runs)})
+
+    async def api_celestia_arena_run(request: Request) -> JSONResponse:
+        arena = _resolve_simulation_arena(wctx)
+        if arena is None:
+            return JSONResponse({"ok": False, "error": "SimulationArena unavailable"}, status_code=503)
+        body = await _json_body(request)
+        target = str(body.get("target") or body.get("claim") or "").strip()
+        if not target:
+            return JSONResponse({"ok": False, "error": "Missing arena target"}, status_code=400)
+        kind = str(body.get("kind") or "architecture").strip().lower()
+        if kind not in ("code", "architecture", "claim"):
+            kind = "architecture"
+        test_code = str(body.get("test_code") or "")
+        tid = str(body.get("thread_id") or (getattr(wctx.state, "active_thread_id", "default") if wctx.state else "default"))
+
+        published_art: dict[str, Any] = {}
+
+        async def _on_art(art: Mapping[str, Any]) -> None:
+            nonlocal published_art
+            published_art = dict(art)
+            if wctx.bus is not None and hasattr(wctx.bus, "publish"):
+                await wctx.bus.publish(
+                    Event(
+                        topic="chat.artifact",
+                        payload={"thread_id": tid, **dict(art)},
+                        source="web_server.arena",
+                        priority=Priority.NORMAL,
+                    )
+                )
+
+        try:
+            sig = inspect.signature(arena.stress_test)
+            kw: dict[str, Any] = {}
+            if "kind" in sig.parameters:
+                kw["kind"] = kind
+            if "test_code" in sig.parameters:
+                kw["test_code"] = test_code
+            if "brain" in sig.parameters and wctx.brain is not None:
+                kw["brain"] = wctx.brain
+            if "bus" in sig.parameters and wctx.bus is not None:
+                kw["bus"] = wctx.bus
+            if "on_artifact" in sig.parameters:
+                kw["on_artifact"] = _on_art
+            res = arena.stress_test(target, **kw)
+            if inspect.isawaitable(res):
+                res = await res
+            res_json = _to_jsonable(res)
+            if not published_art and isinstance(res_json, Mapping) and res_json.get("html_report"):
+                published_art = {
+                    "kind": "html",
+                    "title": f"Arena Proof: {target[:36]}",
+                    "language": "html",
+                    "file_path": "",
+                    "content": str(res_json.get("html_report") or ""),
+                }
+            return JSONResponse({"ok": True, "result": res_json, "artifact": published_art or None})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def api_celestia_arena_history(request: Request) -> JSONResponse:
+        arena = _resolve_simulation_arena(wctx)
+        if arena is None:
+            return JSONResponse({"ok": True, "available": False, "runs": []})
+        limit = max(1, min(50, int(request.query_params.get("limit") or 20)))
+        runs = arena.list_runs(limit=limit) if hasattr(arena, "list_runs") else []
+        return JSONResponse({"ok": True, "available": True, "runs": _to_jsonable(runs)})
+
+    async def api_celestia_foresight(request: Request) -> JSONResponse:
+        fe = _resolve_foresight_engine(wctx)
+        if fe is None:
+            return JSONResponse({"ok": True, "available": False, "predictions": [], "weights": []})
+        raw_ws = str(request.query_params.get("workspace") or "").strip() or None
+        ws_root = str(_resolve_workspace_root(wctx, raw_ws))
+        limit = max(1, min(12, int(request.query_params.get("limit") or 6)))
+        try:
+            sig = inspect.signature(fe.predict)
+            kw: dict[str, Any] = {}
+            if "recall_engine" in sig.parameters:
+                kw["recall_engine"] = _resolve_recall_engine(wctx)
+            if "experience_engine" in sig.parameters:
+                kw["experience_engine"] = _resolve_experience_engine(wctx)
+            if "mission_engine" in sig.parameters:
+                kw["mission_engine"] = _resolve_mission_engine(wctx)
+            if "memory_store" in sig.parameters:
+                kw["memory_store"] = wctx.memory
+            if "indexer" in sig.parameters:
+                kw["indexer"] = _resolve_indexer(wctx)
+            if "state" in sig.parameters:
+                kw["state"] = wctx.state
+            if "limit" in sig.parameters:
+                kw["limit"] = limit
+            res = await asyncio.to_thread(fe.predict, ws_root, **kw)
+            weights = await asyncio.to_thread(fe.get_weights) if hasattr(fe, "get_weights") else []
+            res_d = _to_jsonable(res) if isinstance(res, Mapping) else {"predictions": _to_jsonable(res)}
+            return JSONResponse({"ok": True, "available": True, **res_d, "weights": _to_jsonable(weights)})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def api_celestia_foresight_feedback(request: Request) -> JSONResponse:
+        fe = _resolve_foresight_engine(wctx)
+        if fe is None:
+            return JSONResponse({"ok": False, "error": "ForesightEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        pred_id = str(body.get("prediction_id") or "")
+        action_kind = str(body.get("action_kind") or "").strip()
+        accepted = bool(body.get("accepted", True))
+        if not action_kind:
+            return JSONResponse({"ok": False, "error": "Missing action_kind"}, status_code=400)
+        res = await asyncio.to_thread(fe.record_feedback, pred_id, action_kind, accepted)
+        weights = await asyncio.to_thread(fe.get_weights) if hasattr(fe, "get_weights") else []
+        return JSONResponse({"ok": True, "result": _to_jsonable(res), "weights": _to_jsonable(weights)})
+
+    async def api_celestia_evolver_status(_request: Request) -> JSONResponse:
+        ev = _resolve_prompt_evolver(wctx)
+        if ev is None:
+            return JSONResponse({"ok": True, "available": False, "champions": [], "lineage_by_domain": {}, "recent_runs": [], "total_generations": 0})
+        st = await asyncio.to_thread(ev.get_status)
+        st_d = _to_jsonable(st) if isinstance(st, Mapping) else {}
+        return JSONResponse({"ok": True, "available": True, **st_d})
+
+    async def api_celestia_evolver_evolve(request: Request) -> JSONResponse:
+        ev = _resolve_prompt_evolver(wctx)
+        if ev is None:
+            return JSONResponse({"ok": False, "error": "PromptEvolverEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        domain = str(body.get("domain") or "coding").strip().lower()
+        try:
+            sig = inspect.signature(ev.evolve_domain)
+            kw: dict[str, Any] = {}
+            if "experience_engine" in sig.parameters:
+                kw["experience_engine"] = _resolve_experience_engine(wctx)
+            if "telemetry_engine" in sig.parameters:
+                kw["telemetry_engine"] = _resolve_telemetry_engine(wctx)
+            if "brain" in sig.parameters and wctx.brain is not None:
+                kw["brain"] = wctx.brain
+            if "bus" in sig.parameters and wctx.bus is not None:
+                kw["bus"] = wctx.bus
+            res = ev.evolve_domain(domain, **kw)
+            if inspect.isawaitable(res):
+                res = await res
+            st = await asyncio.to_thread(ev.get_status)
+            return JSONResponse({"ok": True, "evolution": _to_jsonable(res), "status": _to_jsonable(st)})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def api_celestia_evolver_rollback(request: Request) -> JSONResponse:
+        ev = _resolve_prompt_evolver(wctx)
+        if ev is None:
+            return JSONResponse({"ok": False, "error": "PromptEvolverEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        domain = str(body.get("domain") or "coding").strip().lower()
+        target_gid = body.get("target_genome_id")
+        try:
+            res = await asyncio.to_thread(ev.rollback_domain, domain, target_genome_id=target_gid)
+            st = await asyncio.to_thread(ev.get_status)
+            return JSONResponse({"ok": True, "rollback": _to_jsonable(res), "status": _to_jsonable(st)})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
     async def mobile_pwa(_request: Request) -> HTMLResponse:
         return HTMLResponse(_MOBILE_REMOTE_PWA_HTML)
 
@@ -4958,6 +5311,15 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/remote/info", api_remote_info, methods=["GET"]),
         Route("/api/remote/config", api_remote_config, methods=["POST"]),
         Route("/api/remote/notify", api_remote_notify, methods=["POST"]),
+        Route("/api/celestia/reason", api_celestia_reason, methods=["POST"]),
+        Route("/api/celestia/history", api_celestia_history, methods=["GET"]),
+        Route("/api/celestia/arena/run", api_celestia_arena_run, methods=["POST"]),
+        Route("/api/celestia/arena/history", api_celestia_arena_history, methods=["GET"]),
+        Route("/api/celestia/foresight", api_celestia_foresight, methods=["GET"]),
+        Route("/api/celestia/foresight/feedback", api_celestia_foresight_feedback, methods=["POST"]),
+        Route("/api/celestia/evolver/status", api_celestia_evolver_status, methods=["GET"]),
+        Route("/api/celestia/evolver/evolve", api_celestia_evolver_evolve, methods=["POST"]),
+        Route("/api/celestia/evolver/rollback", api_celestia_evolver_rollback, methods=["POST"]),
         Route("/mobile", mobile_pwa, methods=["GET"]),
         Route("/api/chat/approval", api_chat_approval, methods=["POST"]),
         Route("/api/trust", api_trust, methods=["GET", "POST"]),

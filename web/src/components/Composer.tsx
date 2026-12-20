@@ -139,8 +139,11 @@ export function Composer() {
   const composerInjectedRef = useWorkbenchStore((s) => s.composerInjectedRef);
   const councilMode = useWorkbenchStore((s) => s.councilMode);
   const setCouncilMode = useWorkbenchStore((s) => s.setCouncilMode);
+  const celestiaMode = useWorkbenchStore((s) => s.celestiaMode);
+  const setCelestiaMode = useWorkbenchStore((s) => s.setCelestiaMode);
   const appendLocalMessages = useWorkbenchStore((s) => s.appendLocalMessages);
   const [councilBusy, setCouncilBusy] = useState(false);
+  const [celestiaBusy, setCelestiaBusy] = useState(false);
 
   const activeTid = runtime.active_thread_id || "default";
 
@@ -496,6 +499,59 @@ export function Composer() {
     setContextRefs([]);
     setSuggestions([]);
     setUploadError(null);
+
+    if (celestiaMode && payload.text) {
+      setCelestiaBusy(true);
+      appendLocalMessages(
+        [{ id: `local_celestia_u_${Date.now()}`, role: "user", content: `[Celestia] ${payload.text}`, created_at: new Date().toISOString() }],
+        activeTid
+      );
+      try {
+        const res = await api.celestiaReason({
+          problem: payload.text,
+          branches: 3,
+          depth: 2,
+          verify_code: true,
+          workspace: runtime.active_workspace_path || undefined,
+          thread_id: activeTid,
+        });
+        const r = res.result || {};
+        const conf = typeof r.confidence === "number" ? ` (**Confidence: ${r.confidence}%**)` : "";
+        const md = r.synthesis_md || "Celestia Tree-of-Thought completed. Inspect the Reasoning Tree in Canvas.";
+        appendLocalMessages(
+          [
+            {
+              id: `local_celestia_a_${Date.now()}`,
+              role: "assistant",
+              content: `### Celestia Tree-of-Thought Synthesis${conf}\n\n${md}`,
+              provider: "celestia",
+              model: "tree-of-thought",
+              created_at: new Date().toISOString(),
+            },
+          ],
+          activeTid
+        );
+        const htmlContent = String((res.artifact as Record<string, unknown> | null)?.content || r.html_report || "");
+        if (htmlContent) {
+          openArtifact(
+            {
+              id: `celestia:${Date.now()}`,
+              kind: "html",
+              title: String((res.artifact as Record<string, unknown> | null)?.title || "Celestia Reasoning Tree"),
+              language: "html",
+              file_path: "",
+              content: htmlContent,
+            },
+            "preview"
+          );
+        }
+      } catch (err) {
+        setUploadError(err instanceof Error ? err.message : "Celestia reasoning failed");
+      } finally {
+        setCelestiaBusy(false);
+      }
+      return;
+    }
 
     if (councilMode && payload.text) {
       setCouncilBusy(true);
@@ -855,6 +911,22 @@ export function Composer() {
               >
                 <Scale className="w-3 h-3" />
                 {councilBusy ? "Council..." : "Council"}
+              </button>
+
+              {/* Celestia Tree-of-Thought Toggle */}
+              <button
+                type="button"
+                onClick={() => setCelestiaMode(!celestiaMode)}
+                aria-pressed={celestiaMode}
+                title="Toggle Celestia Tree-of-Thought Reasoner (Best-of-N branching + verification)"
+                className={`h-7 px-2 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1 transition ${
+                  celestiaMode
+                    ? "bg-amber-500/15 border-amber-400 text-amber-300 shadow-[0_0_14px_rgba(251,191,36,0.35)]"
+                    : "border-[var(--border-subtle)] bg-[var(--bg-panel)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <Sparkles className="w-3 h-3" />
+                {celestiaBusy ? "Celestia..." : "Celestia"}
               </button>
 
               {/* Grouped Model Switcher Popover */}

@@ -8,6 +8,7 @@ import type {
   AutomationItem,
   CanvasMode,
   CapabilitiesTab,
+  CelestiaTab,
   ChatMessage,
   CheckpointInfo,
   CompanionRuntimeState,
@@ -604,6 +605,12 @@ export interface WorkbenchStore {
   refreshMiniApps: () => Promise<void>;
   goalPlans: GoalPlan[];
   refreshGoalPlans: () => Promise<void>;
+
+  // v9 CELESTIA state
+  celestiaMode: boolean;
+  setCelestiaMode: (enabled: boolean) => void;
+  celestiaTab: CelestiaTab;
+  setCelestiaTab: (t: CelestiaTab) => void;
 }
 
 function withSyncedActive<T extends WorkbenchStore>(next: T): T {
@@ -743,6 +750,8 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
     checkpoints: [],
     miniApps: [],
     goalPlans: [],
+    celestiaMode: false,
+    celestiaTab: "tot",
     commandPaletteOpen: false,
     settingsModalOpen: false,
     settingsTab: "general",
@@ -2422,7 +2431,9 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
       }
     },
 
-    setCouncilMode: (enabled) => set({ councilMode: enabled }),
+    setCouncilMode: (enabled) => set({ councilMode: enabled, ...(enabled ? { celestiaMode: false } : {}) }),
+    setCelestiaMode: (enabled) => set({ celestiaMode: enabled, ...(enabled ? { councilMode: false } : {}) }),
+    setCelestiaTab: (t) => set({ celestiaTab: t }),
 
     refreshMissions: async () => {
       try {

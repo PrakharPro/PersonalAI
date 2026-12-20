@@ -1,0 +1,496 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+import html
+import json
+import logging
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+import uuid
+
+from core.bus import Event, Priority
+from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
+
+logger = logging.getLogger("desktop_friend.celestia_arena")
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_ARENA_PATH = PROJECT_ROOT / "data" / "celestia_arena.json"
+
+VALID_ARENA_KINDS: tuple[str, ...] = ("code", "architecture", "claim")
+VALID_VERDICTS: tuple[str, ...] = ("HARDENED", "CONDITIONAL", "VULNERABLE")
+
+ArenaAgentRunnerFn = Callable[[str, str], Awaitable[str]]
+
+
+def _write_json_atomic(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _hidden_flags() -> dict[str, Any]:
+    if sys.platform == "win32":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
+def _run_probe_sync(test_code: str, *, timeout_s: float = 8.0) -> tuple[bool, str]:
+    clean = str(test_code or "").strip()
+    if not clean:
+        return True, ""
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".py", encoding="utf-8", delete=False) as tf:
+            tf.write(clean + "\n")
+            tmp_path = Path(tf.name)
+        proc = subprocess.run(
+            [sys.executable, str(tmp_path)],
+            capture_output=True,
+            text=True,
+            timeout=max(1.0, float(timeout_s)),
+            check=False,
+            **_hidden_flags(),
+        )
+        out = "\n".join(p for p in ((proc.stdout or "").strip(), (proc.stderr or "").strip()) if p).strip()
+        return proc.returncode == 0, (out[:1500] or f"exit={proc.returncode}")
+    except subprocess.TimeoutExpired:
+        return False, f"Proof probe timed out after {timeout_s:.1f}s"
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _render_arena_report_html(
+    *,
+    target: str,
+    kind: str,
+    verdict: str,
+    confidence: int,
+    blue_defense: str,
+    red_attack: str,
+    probe_passed: bool | None,
+    probe_output: str,
+    vulnerabilities: Sequence[str],
+    hardening_patches: Sequence[str],
+    summary_md: str,
+) -> str:
+    esc = html.escape
+    v_color = "#34d399" if verdict == "HARDENED" else ("#fbbf24" if verdict == "CONDITIONAL" else "#f87171")
+    vuln_li = "".join(f"<li>{esc(v)}</li>" for v in vulnerabilities) or "<li>No critical vulnerabilities identified.</li>"
+    patch_li = "".join(f"<li>{esc(p)}</li>" for p in hardening_patches) or "<li>No mandatory patches required.</li>"
+    probe_html = ""
+    if probe_passed is not None:
+        p_cls = "probe-pass" if probe_passed else "probe-fail"
+        p_lbl = "PROOF PROBE PASSED" if probe_passed else "PROOF PROBE FAILED"
+        probe_html = f"""
+        <div class="card {p_cls}" style="margin-bottom:16px;">
+          <h2>Automated Proof Probe — {p_lbl}</h2>
+          <pre>{esc(probe_output or '(no output)')}</pre>
+        </div>"""
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Celestia Simulation Arena Proof Report</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  body {{
+    margin: 0; padding: 28px; font-family: 'Inter', system-ui, sans-serif;
+    background: #08090f; color: #e5e7eb; line-height: 1.55;
+  }}
+  .wrap {{ max-width: 1120px; margin: 0 auto; }}
+  .hero {{
+    background: linear-gradient(135deg, rgba(59,130,246,0.16), rgba(239,68,68,0.14));
+    border: 1px solid rgba(255,255,255,0.12); border-radius: 16px; padding: 22px 24px;
+    display: flex; justify-content: space-between; align-items: center; gap: 18px; margin-bottom: 20px;
+  }}
+  .kicker {{ font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; color: #93c5fd; font-weight: 700; }}
+  h1 {{ margin: 6px 0 0; font-size: 19px; color: #fff; }}
+  .verdict-box {{
+    min-width: 150px; text-align: center; padding: 12px 16px; border-radius: 14px;
+    background: rgba(0,0,0,0.4); border: 1px solid {v_color};
+  }}
+  .verdict-lbl {{ font-size: 18px; font-weight: 800; color: {v_color}; }}
+  .verdict-sub {{ font-size: 11px; color: #9ca3af; margin-top: 2px; }}
+  .grid-2 {{ display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }}
+  .card {{
+    background: #10121c; border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 14px; padding: 16px 18px;
+  }}
+  .card.blue {{ border-color: rgba(59,130,246,0.35); }}
+  .card.red {{ border-color: rgba(239,68,68,0.35); }}
+  .card.probe-pass {{ border-color: rgba(52,211,153,0.45); }}
+  .card.probe-fail {{ border-color: rgba(248,113,113,0.55); }}
+  h2 {{ margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: 0.08em; color: #c7d2fe; }}
+  pre {{ white-space: pre-wrap; word-break: break-word; font-family: inherit; margin: 0; font-size: 13px; color: #d1d5db; }}
+  ul {{ margin: 0; padding-left: 18px; font-size: 13px; color: #d1d5db; }}
+  li {{ margin-bottom: 6px; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hero">
+    <div>
+      <div class="kicker">Celestia Adversarial Verification Arena · {esc(kind.upper())}</div>
+      <h1>{esc(target[:160])}</h1>
+    </div>
+    <div class="verdict-box">
+      <div class="verdict-lbl">{esc(verdict)}</div>
+      <div class="verdict-sub">Confidence {int(confidence)}%</div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:16px;">
+    <h2>Chief Judge Verdict</h2>
+    <pre>{esc(summary_md)}</pre>
+  </div>
+
+  {probe_html}
+
+  <div class="grid-2">
+    <div class="card blue">
+      <h2>Blue-Team Advocate</h2>
+      <pre>{esc(blue_defense)}</pre>
+    </div>
+    <div class="card red">
+      <h2>Red-Team Stress-Tester</h2>
+      <pre>{esc(red_attack)}</pre>
+    </div>
+  </div>
+
+  <div class="grid-2">
+    <div class="card">
+      <h2>Identified Vulnerabilities</h2>
+      <ul>{vuln_li}</ul>
+    </div>
+    <div class="card">
+      <h2>Hardening Patches</h2>
+      <ul>{patch_li}</ul>
+    </div>
+  </div>
+</div>
+</body>
+</html>"""
+
+
+class SimulationArena:
+    """Adversarial Red/Blue Verification Arena with automated proof probe execution and calibrated Judge verdicts."""
+
+    def __init__(
+        self,
+        *,
+        arena_path: Path | str = DEFAULT_ARENA_PATH,
+        brain: Any = None,
+        bus: Any = None,
+        max_history: int = 30,
+    ) -> None:
+        self._arena_path = Path(arena_path)
+        self._brain = brain
+        self._bus = bus
+        self._max_history = max(5, int(max_history))
+        self._runs: list[dict[str, Any]] = []
+        self._load()
+
+    def _load(self) -> None:
+        if not self._arena_path.is_file():
+            return
+        try:
+            raw = json.loads(self._arena_path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                self._runs = [dict(r) for r in raw if isinstance(r, Mapping)][-self._max_history :]
+        except Exception:
+            self._runs = []
+
+    def _persist(self) -> None:
+        compact = [{k: v for k, v in r.items() if k != "html_report"} for r in self._runs[-self._max_history :]]
+        _write_json_atomic(self._arena_path, compact)
+
+    @staticmethod
+    def _emit(bus: Any, topic: str, payload: dict[str, Any], priority: Priority = Priority.NORMAL) -> None:
+        if bus is None:
+            return
+        ev = Event(topic=topic, payload=payload, source="celestia_arena", priority=priority)
+        if hasattr(bus, "emit_nowait"):
+            try:
+                bus.emit_nowait(ev)
+                return
+            except Exception:
+                pass
+        if hasattr(bus, "publish"):
+            try:
+                asyncio.get_running_loop().create_task(bus.publish(ev))
+            except Exception:
+                pass
+
+    def list_runs(self, limit: int = 20) -> list[dict[str, Any]]:
+        return list(reversed(self._runs[-max(1, int(limit)) :]))
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        rid = str(run_id or "").strip()
+        for r in reversed(self._runs):
+            if r.get("run_id") == rid:
+                return dict(r)
+        return None
+
+    async def _invoke_role(
+        self,
+        role: str,
+        prompt: str,
+        *,
+        brain: Any,
+        agent_runner: ArenaAgentRunnerFn | None,
+        run_id: str,
+    ) -> str:
+        if agent_runner is not None:
+            return str(await agent_runner(role, prompt) or "").strip()
+        if brain is not None and hasattr(brain, "respond"):
+            from core.brain import BrainContext
+
+            resp = await brain.respond(
+                prompt,
+                context=BrainContext(
+                    surface="chat_window",
+                    thread_id=f"arena_{run_id}_{role}",
+                    effort_override="high",
+                ),
+                mode="tutor",
+                is_user_reply=False,
+            )
+            return str(getattr(resp, "bubble", "") or getattr(resp, "raw_text", "")).strip()
+        return f"[{role.upper()}] Analysis complete for target."
+
+    async def stress_test(
+        self,
+        target: str,
+        *,
+        kind: str = "code",
+        test_code: str = "",
+        brain: Any = None,
+        agent_runner: ArenaAgentRunnerFn | None = None,
+        bus: Any = None,
+        on_artifact: Callable[[dict[str, Any]], Any] | None = None,
+        thread_id: str = "default",
+    ) -> dict[str, Any]:
+        clean_target = str(target or "").strip()
+        if not clean_target:
+            raise ValueError("Arena stress_test target must not be empty.")
+        eff_kind = str(kind or "code").strip().lower()
+        if eff_kind not in VALID_ARENA_KINDS:
+            eff_kind = "code"
+
+        eff_brain = brain if brain is not None else self._brain
+        eff_bus = bus if bus is not None else self._bus
+        run_id = f"arena_{uuid.uuid4().hex[:8]}"
+        t0 = time.monotonic()
+
+        # Round 1: Blue-Team Advocate & Red-Team Stress-Tester in parallel
+        self._emit(eff_bus, "arena.round.update", {"run_id": run_id, "round": "blue_vs_red", "kind": eff_kind})
+
+        blue_prompt = (
+            f"[ARENA BLUE-TEAM ADVOCATE | {eff_kind.upper()}]\n"
+            f"Target:\n{clean_target}\n\n"
+            "Defend this design/claim. Enumerate guarantees, invariants, and why it holds under expected load."
+        )
+        red_prompt = (
+            f"[ARENA RED-TEAM ADVERSARIAL STRESS-TESTER | {eff_kind.upper()}]\n"
+            f"Target:\n{clean_target}\n\n"
+            "Attack this ruthlessly. Find race conditions, edge cases, injection/security flaws, scale cliffs, and broken assumptions."
+        )
+        blue_defense, red_attack = await asyncio.gather(
+            self._invoke_role("blue", blue_prompt, brain=eff_brain, agent_runner=agent_runner, run_id=run_id),
+            self._invoke_role("red", red_prompt, brain=eff_brain, agent_runner=agent_runner, run_id=run_id),
+        )
+
+        # Optional executable proof probe
+        probe_passed: bool | None = None
+        probe_output = ""
+        if str(test_code or "").strip():
+            self._emit(eff_bus, "arena.round.update", {"run_id": run_id, "round": "probe"})
+            probe_passed, probe_output = await asyncio.to_thread(_run_probe_sync, test_code)
+
+        # Round 2: Chief Judge Verdict
+        self._emit(eff_bus, "arena.round.update", {"run_id": run_id, "round": "judge"})
+        probe_note = (
+            f"\n\nAutomated Proof Probe: {'PASSED' if probe_passed else 'FAILED'}\nOutput:\n{probe_output}"
+            if probe_passed is not None
+            else ""
+        )
+        judge_prompt = (
+            f"[ARENA CHIEF JUDGE | {eff_kind.upper()}]\n"
+            f"Target:\n{clean_target}\n\n"
+            f"Blue-Team Defense:\n{blue_defense}\n\n"
+            f"Red-Team Attack:\n{red_attack}{probe_note}\n\n"
+            "Issue a calibrated JSON verdict:\n"
+            '{"verdict": "HARDENED|CONDITIONAL|VULNERABLE", "confidence": 0-100, '
+            '"vulnerabilities": ["..."], "hardening_patches": ["..."], "summary_md": "..."}'
+        )
+        judge_raw = await self._invoke_role("judge", judge_prompt, brain=eff_brain, agent_runner=agent_runner, run_id=run_id)
+
+        parsed_j: dict[str, Any] | None = None
+        try:
+            from core.brain import _parse_json_object
+
+            parsed_j = _parse_json_object(judge_raw)
+        except Exception:
+            parsed_j = None
+
+        if isinstance(parsed_j, Mapping):
+            raw_v = str(parsed_j.get("verdict") or "CONDITIONAL").strip().upper()
+            verdict = raw_v if raw_v in VALID_VERDICTS else "CONDITIONAL"
+            try:
+                confidence = max(0, min(100, int(parsed_j.get("confidence", 70))))
+            except (TypeError, ValueError):
+                confidence = 70
+            vulnerabilities = [str(x).strip() for x in (parsed_j.get("vulnerabilities") or []) if str(x).strip()]
+            hardening_patches = [str(x).strip() for x in (parsed_j.get("hardening_patches") or []) if str(x).strip()]
+            summary_md = str(parsed_j.get("summary_md") or judge_raw).strip()
+        else:
+            verdict = "CONDITIONAL"
+            confidence = 72
+            vulnerabilities = [red_attack[:220]] if red_attack else []
+            hardening_patches = []
+            summary_md = judge_raw or f"Arena evaluation complete for {eff_kind}."
+
+        # Calibrate verdict & confidence firmly against real executable probe outcome
+        if probe_passed is False:
+            confidence = min(confidence, 42)
+            verdict = "VULNERABLE"
+            if not any("probe" in v.lower() for v in vulnerabilities):
+                vulnerabilities.insert(0, f"Automated proof probe failed: {probe_output[:200]}")
+        elif probe_passed is True:
+            confidence = min(100, max(confidence, 82))
+            if verdict == "VULNERABLE":
+                verdict = "CONDITIONAL"
+
+        html_report = _render_arena_report_html(
+            target=clean_target,
+            kind=eff_kind,
+            verdict=verdict,
+            confidence=confidence,
+            blue_defense=blue_defense,
+            red_attack=red_attack,
+            probe_passed=probe_passed,
+            probe_output=probe_output,
+            vulnerabilities=vulnerabilities,
+            hardening_patches=hardening_patches,
+            summary_md=summary_md,
+        )
+
+        artifact_payload = {
+            "id": f"arenaart_{uuid.uuid4().hex[:8]}",
+            "thread_id": str(thread_id or "default"),
+            "kind": "html",
+            "title": f"Arena Proof Report ({verdict}): {clean_target[:48]}",
+            "content": html_report,
+            "language": "html",
+        }
+        if callable(on_artifact):
+            try:
+                maybe = on_artifact(artifact_payload)
+                if asyncio.iscoroutine(maybe):
+                    await maybe
+            except Exception:
+                logger.warning("SimulationArena on_artifact callback failed", exc_info=True)
+        elif eff_bus is not None:
+            self._emit(eff_bus, "chat.artifact", artifact_payload, priority=Priority.HIGH)
+
+        result = {
+            "ok": True,
+            "run_id": run_id,
+            "target": clean_target,
+            "kind": eff_kind,
+            "verdict": verdict,
+            "confidence": confidence,
+            "blue_defense": blue_defense,
+            "red_attack": red_attack,
+            "probe_passed": probe_passed,
+            "probe_output": probe_output,
+            "vulnerabilities": vulnerabilities,
+            "hardening_patches": hardening_patches,
+            "summary_md": summary_md,
+            "html_report": html_report,
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+            "created_at": time.time(),
+        }
+        self._runs.append(result)
+        self._runs = self._runs[-self._max_history :]
+        self._persist()
+        self._emit(
+            eff_bus,
+            "arena.finished",
+            {k: v for k, v in result.items() if k != "html_report"},
+            priority=Priority.HIGH,
+        )
+        return result
+
+
+def register_arena_tools(registry: ToolRegistry, arena: SimulationArena | None = None) -> None:
+    """Register `arena_stress_test` (`ToolTier.READ_ONLY`) on `ToolRegistry`."""
+
+    def _resolve(ctx: ToolContext) -> SimulationArena:
+        if arena is not None:
+            return arena
+        if ctx.state is not None:
+            cand = getattr(ctx.state, "simulation_arena", None)
+            if isinstance(cand, SimulationArena):
+                return cand
+        return SimulationArena(brain=ctx.brain, bus=ctx.bus)
+
+    async def _handle(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        target = str(args.get("target") or "").strip()
+        if not target:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "target is required."}), summary="empty target")
+        eng = _resolve(ctx)
+        res = await eng.stress_test(
+            target,
+            kind=str(args.get("kind") or "code"),
+            test_code=str(args.get("test_code") or ""),
+            brain=ctx.brain,
+            bus=ctx.bus,
+            on_artifact=ctx.on_artifact,
+            thread_id=ctx.thread_id,
+        )
+        compact = {k: v for k, v in res.items() if k != "html_report"}
+        compact["html_published"] = True
+        return ToolResult(
+            ok=True,
+            output=json.dumps(compact, ensure_ascii=False),
+            summary=f"arena {res['verdict']} ({res['confidence']}%)",
+        )
+
+    registry.register(
+        ToolSpec(
+            name="arena_stress_test",
+            description=(
+                "Run Celestia's Adversarial Red/Blue Verification Arena on code, architecture, or a claim: "
+                "Blue-Team Advocate vs Red-Team Stress-Tester + optional executable Python proof probe + Chief Judge verdict "
+                "(HARDENED/CONDITIONAL/VULNERABLE) and interactive HTML Proof Report."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Code snippet, architecture design, or claim to stress-test."},
+                    "kind": {"type": "string", "enum": list(VALID_ARENA_KINDS), "description": "Target type (code|architecture|claim)."},
+                    "test_code": {"type": "string", "description": "Optional executable Python assertion/stress probe."},
+                },
+                "required": ["target"],
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle,
+            source="builtin",
+            worker_allowed=True,
+        )
+    )

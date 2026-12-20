@@ -318,13 +318,17 @@ async def run_backend(
     from core.tools.project_tools import register_project_tools
     from core.tools.registry import ToolRegistry
     from core.automations import AutomationEngine, register_automation_tools
+    from core.celestia_arena import SimulationArena, register_arena_tools
+    from core.celestia_reasoner import CelestiaReasoner, register_celestia_reasoner_tools
     from core.computer_use import ComputerUseAgent, register_computer_use_tools
     from core.council import CouncilEngine, register_council_tools
+    from core.foresight import ForesightEngine, register_foresight_tools
     from core.indexer import KnowledgeIndexer
     from core.learning import ExperienceEngine, register_learning_tools
     from core.miniapps import AppStudioEngine, register_miniapp_tools
     from core.missions import MissionEngine, register_mission_tools
     from core.planner import GoalPlannerEngine, register_planner_tools
+    from core.prompt_evolver import PromptEvolverEngine, register_evolver_tools
     from core.recall import TemporalRecallEngine, register_recall_tools
     from core.remote_bridge import RemoteBridgeEngine, register_remote_tools
     from core.research import DeepResearchEngine, register_research_tools
@@ -484,6 +488,41 @@ async def run_backend(
     remote_bridge = RemoteBridgeEngine(config_path=PROJECT_ROOT / "data" / "remote_bridge.json", bus=bus)
     setattr(state, "remote_bridge", remote_bridge)
     register_remote_tools(tool_registry, remote_bridge)
+
+    # Kiri v9 CELESTIA engines (Tree-of-Thought Reasoner, Red/Blue Arena, Neural Foresight, Prompt Evolver)
+    celestia_reasoner = CelestiaReasoner(
+        trees_path=PROJECT_ROOT / "data" / "celestia_trees.json",
+        brain=brain,
+        bus=bus,
+    )
+    setattr(state, "celestia_reasoner", celestia_reasoner)
+    register_celestia_reasoner_tools(tool_registry, celestia_reasoner)
+
+    simulation_arena = SimulationArena(
+        arena_path=PROJECT_ROOT / "data" / "celestia_arena.json",
+        brain=brain,
+        bus=bus,
+    )
+    setattr(state, "simulation_arena", simulation_arena)
+    register_arena_tools(tool_registry, simulation_arena)
+
+    foresight_engine = ForesightEngine(db_path=PROJECT_ROOT / "data" / "foresight.db", bus=bus)
+    foresight_engine.initialize()
+    setattr(state, "foresight_engine", foresight_engine)
+    register_foresight_tools(
+        tool_registry,
+        foresight_engine,
+        recall_engine=recall_engine,
+        experience_engine=experience_engine,
+        mission_engine=mission_engine,
+        memory_store=memory_store,
+        indexer=knowledge_indexer,
+    )
+
+    prompt_evolver = PromptEvolverEngine(db_path=PROJECT_ROOT / "data" / "prompt_evolution.db", bus=bus)
+    prompt_evolver.initialize()
+    setattr(state, "prompt_evolver", prompt_evolver)
+    register_evolver_tools(tool_registry, prompt_evolver)
 
     rsi_config = RSIConfig.from_mapping(rsi_cfg_raw, worker_cfg=worker_cfg)
     rsi_orchestrator: RSIOrchestrator | None = None
@@ -772,6 +811,10 @@ async def run_backend(
                     goal_planner=goal_planner,
                     telemetry_engine=telemetry_engine,
                     remote_bridge=remote_bridge,
+                    celestia_reasoner=celestia_reasoner,
+                    simulation_arena=simulation_arena,
+                    foresight_engine=foresight_engine,
+                    prompt_evolver=prompt_evolver,
                     ws_url=f"ws://{ws_host_eff}:{bound_ws_port}",
                 )
                 workbench_server = WorkbenchServer(
@@ -927,6 +970,14 @@ async def run_backend(
             await asyncio.to_thread(telemetry_engine.close)
         except Exception:
             logger.warning("Failed closing RoutingTelemetryEngine on shutdown", exc_info=True)
+        try:
+            await asyncio.to_thread(foresight_engine.close)
+        except Exception:
+            logger.warning("Failed closing ForesightEngine on shutdown", exc_info=True)
+        try:
+            await asyncio.to_thread(prompt_evolver.close)
+        except Exception:
+            logger.warning("Failed closing PromptEvolverEngine on shutdown", exc_info=True)
         if scheduler is not None:
             await scheduler.stop()
         try:

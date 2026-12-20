@@ -5,7 +5,9 @@ import {
   Camera,
   Check,
   Clock,
+  Crown,
   Database,
+  Eye,
   Globe,
   Hammer,
   History,
@@ -13,16 +15,18 @@ import {
   Loader2,
   Network,
   Orbit,
+  Play,
   RefreshCw,
   Scale,
   Smartphone,
   Sparkles,
   Users,
   Wrench,
+  X,
 } from "lucide-react";
 import { api } from "../api";
 import { useWorkbenchStore } from "../store";
-import type { CommandCenterOverview, MissionFinding } from "../types";
+import type { CommandCenterOverview, ForesightPrediction, MissionFinding } from "../types";
 
 export function CommandCenterView() {
   const setNav = useWorkbenchStore((s) => s.setNav);
@@ -35,6 +39,7 @@ export function CommandCenterView() {
   const activeWorkspace = useWorkbenchStore((s) => s.runtime.active_workspace_path);
 
   const [data, setData] = useState<CommandCenterOverview | null>(null);
+  const [foresight, setForesight] = useState<ForesightPrediction[]>([]);
   const [loading, setLoading] = useState(true);
   const [snapBusy, setSnapBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -42,14 +47,30 @@ export function CommandCenterView() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await api.commandCenterOverview();
+      const [res, fRes] = await Promise.all([
+        api.commandCenterOverview(),
+        api.celestiaForesight(activeWorkspace, 3).catch(() => ({ predictions: [] })),
+      ]);
       setData(res);
+      setForesight(fRes.predictions || []);
     } catch {
       // ignore
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [activeWorkspace]);
+
+  const actForesight = async (pred: ForesightPrediction, accepted: boolean) => {
+    void api
+      .celestiaForesightFeedback({ prediction_id: pred.id, action_kind: pred.action_kind, accepted })
+      .catch(() => {});
+    if (accepted) {
+      if (pred.prompt_payload) injectComposerPrompt(pred.prompt_payload);
+      else setNav("celestia");
+    } else {
+      setForesight((prev) => prev.filter((p) => p.id !== pred.id));
+    }
+  };
 
   useEffect(() => {
     void load();
@@ -273,6 +294,71 @@ export function CommandCenterView() {
               </button>
             );
           })}
+        </section>
+
+        {/* Celestia Neural Foresight Strip + Cockpit Banner */}
+        <section
+          aria-label="Celestia Neural Foresight Strip"
+          className="p-4 rounded-2xl glass-card border-amber-400/25 space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+              <Eye className="w-4 h-4 text-amber-400" />
+              Celestia Neural Foresight
+              <span className="px-1.5 py-0.5 rounded-full font-mono text-[10px] bg-amber-500/15 text-amber-300">
+                ANTICIPATED NEXT
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setNav("celestia")}
+              className="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-300 border border-amber-400/30 text-[11px] font-semibold inline-flex items-center gap-1 hover:brightness-110"
+            >
+              <Crown className="w-3 h-3" />
+              Open Celestia Cockpit (Ctrl+5)
+            </button>
+          </div>
+          {foresight.length === 0 ? (
+            <div className="text-[11.5px] text-[var(--text-secondary)]">
+              Launch Celestia Cockpit for Tree-of-Thought reasoning, Evolution Lab, and Red/Blue Adversarial Arena.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              {foresight.slice(0, 3).map((pred) => (
+                <div
+                  key={pred.id}
+                  className="p-3 rounded-xl bg-[var(--bg-base)] border border-[var(--border-subtle)] flex flex-col justify-between gap-2 text-xs"
+                >
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-[var(--text-primary)] truncate">{pred.title}</span>
+                      <span className="font-mono text-[10px] text-amber-300 shrink-0">
+                        {Math.round(pred.confidence * 100)}%
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-[var(--text-secondary)] line-clamp-2">{pred.rationale}</div>
+                  </div>
+                  <div className="flex items-center justify-end gap-1">
+                    <button
+                      type="button"
+                      onClick={() => void actForesight(pred, false)}
+                      className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-muted)]"
+                      title="Dismiss"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void actForesight(pred, true)}
+                      className="px-2 py-0.5 rounded bg-[var(--accent)] text-white text-[10.5px] font-semibold inline-flex items-center gap-1"
+                    >
+                      <Play className="w-2.5 h-2.5" /> Execute
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
 
         {/* 6 Quick-Launch Superpower Cards */}

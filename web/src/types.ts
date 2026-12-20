@@ -1,6 +1,7 @@
 export type TrustMode = "plan" | "supervised" | "full_auto";
 export type ThemeId = "obsidian" | "midnight" | "daylight";
-export type NavSection = "command" | "chat" | "runs" | "capabilities" | "memory";
+export type NavSection = "command" | "chat" | "runs" | "capabilities" | "memory" | "celestia";
+export type CelestiaTab = "tot" | "foresight" | "evolver" | "arena";
 export type CapabilitiesTab = "skills" | "mcp" | "automations" | "workflows" | "forge" | "apps";
 export type SettingsTab = "general" | "providers" | "voice" | "companion" | "remote";
 export type CanvasMode = "preview" | "code" | "edit" | "diff";
@@ -791,4 +792,89 @@ export interface RemoteBridgeInfo {
   polling_active?: boolean;
   allowed_chats_count?: number;
   enabled?: boolean;
+}
+
+export interface CelestiaTreeNode {
+  id: string;
+  title: string;
+  strategy?: string;
+  proposal?: string;
+  code_snippet?: string;
+  score: number;
+  scores?: Record<string, number>;
+  pruned?: boolean;
+  verification_ok?: boolean | null;
+  verification_output?: string;
+  depth?: number;
+  parent_id?: string | null;
+}
+
+export interface CelestiaTreeRun {
+  run_id: string;
+  problem: string;
+  winner_id?: string;
+  confidence?: number;
+  synthesis_md?: string;
+  nodes?: CelestiaTreeNode[];
+  edges?: Array<{ from?: string; to?: string; source?: string; target?: string }>;
+  html_report?: string;
+  created_at?: string;
+}
+
+export interface ArenaRunResult {
+  run_id: string;
+  target: string;
+  kind?: string;
+  confidence?: number;
+  verdict: "HARDENED" | "CONDITIONAL" | "VULNERABLE" | string;
+  blue_summary?: string;
+  red_summary?: string;
+  blue_team?: Record<string, unknown> | string;
+  red_team?: Record<string, unknown> | string;
+  vulnerabilities?: string[];
+  hardening_patches?: string[];
+  summary_md?: string;
+  probe_passed?: boolean | null;
+  probe_output?: string;
+  html_report?: string;
+  created_at?: string;
+}
+
+export interface ForesightPrediction {
+  id: string;
+  action_kind: string;
+  title: string;
+  rationale: string;
+  confidence: number;
+  signals?: string[];
+  prompt_payload?: string;
+  route_hint?: string;
+}
+
+export interface ForesightWeight {
+  action_kind: string;
+  weight: number;
+  accepted: number;
+  dismissed: number;
+}
+
+export interface PromptGenome {
+  id: number;
+  domain: string;
+  generation: number;
+  parent_id?: number | null;
+  prompt_text: string;
+  mutation_notes?: string;
+  fitness_score: number;
+  win_rate?: number;
+  avg_tokens?: number;
+  is_champion?: boolean | number;
+  created_at?: string;
+}
+
+export interface EvolverStatus {
+  champions: PromptGenome[];
+  lineage_by_domain: Record<string, PromptGenome[]>;
+  recent_runs: Array<Record<string, unknown>>;
+  total_generations: number;
 }

@@ -1,11 +1,16 @@
 import type {
+  ArenaRunResult,
   AttachmentMeta,
   AutomationItem,
+  CelestiaTreeRun,
   CheckpointInfo,
   CommandCenterOverview,
   CouncilResult,
+  EvolverStatus,
   ExperienceFix,
   ExperiencePlaybook,
+  ForesightPrediction,
+  ForesightWeight,
   ForgedToolInfo,
   GoalPlan,
   GraphSnapshot,
@@ -524,6 +529,60 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+
+  // v9 CELESTIA: Tree-of-Thought, Arena, Neural Foresight & Prompt Evolver
+  celestiaReason: (payload: {
+    problem: string;
+    branches?: number;
+    depth?: number;
+    verify_code?: boolean;
+    workspace?: string;
+    thread_id?: string;
+  }) =>
+    req<{ ok: boolean; result: CelestiaTreeRun; artifact?: Record<string, unknown> | null }>(
+      "/api/celestia/reason",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  celestiaHistory: (limit = 20) =>
+    req<{ ok: boolean; runs: CelestiaTreeRun[] }>(`/api/celestia/history?limit=${limit}`),
+
+  celestiaArenaRun: (payload: {
+    target: string;
+    kind?: "code" | "architecture" | "claim";
+    test_code?: string;
+    thread_id?: string;
+  }) =>
+    req<{ ok: boolean; result: ArenaRunResult; artifact?: Record<string, unknown> | null }>(
+      "/api/celestia/arena/run",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  celestiaArenaHistory: (limit = 20) =>
+    req<{ ok: boolean; runs: ArenaRunResult[] }>(`/api/celestia/arena/history?limit=${limit}`),
+
+  celestiaForesight: (workspace = "", limit = 6) => {
+    const p = new URLSearchParams({ limit: String(limit) });
+    if (workspace) p.set("workspace", workspace);
+    return req<{ ok: boolean; predictions: ForesightPrediction[]; weights: ForesightWeight[] }>(
+      `/api/celestia/foresight?${p.toString()}`
+    );
+  },
+  celestiaForesightFeedback: (payload: { prediction_id: string; action_kind: string; accepted: boolean }) =>
+    req<{ ok: boolean; weights: ForesightWeight[] }>("/api/celestia/foresight/feedback", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  celestiaEvolverStatus: () => req<{ ok: boolean } & EvolverStatus>("/api/celestia/evolver/status"),
+  celestiaEvolverEvolve: (domain: string) =>
+    req<{ ok: boolean; evolution?: Record<string, unknown>; status?: EvolverStatus }>(
+      "/api/celestia/evolver/evolve",
+      { method: "POST", body: JSON.stringify({ domain }) }
+    ),
+  celestiaEvolverRollback: (domain: string, target_genome_id?: number) =>
+    req<{ ok: boolean; rollback?: Record<string, unknown>; status?: EvolverStatus }>(
+      "/api/celestia/evolver/rollback",
+      { method: "POST", body: JSON.stringify({ domain, ...(target_genome_id ? { target_genome_id } : {}) }) }
+    ),
 
   sendApproval: (approval_id: string, decision: "approve" | "deny", thread_id?: string) =>
     req<{ ok: boolean; decision?: string }>("/api/chat/approval", {

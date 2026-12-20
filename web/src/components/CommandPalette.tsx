@@ -6,7 +6,10 @@ import {
   Brain,
   Clock,
   Cpu,
+  Crown,
   Database,
+  Dna,
+  Eye,
   FolderGit2,
   GitBranch,
   Globe,
@@ -26,6 +29,7 @@ import {
   Shield,
   Smartphone,
   Sparkles,
+  Swords,
   Terminal,
   Users,
   Workflow,
@@ -69,6 +73,9 @@ export function CommandPalette() {
   const setCapabilitiesTab = useWorkbenchStore((s) => s.setCapabilitiesTab);
   const councilMode = useWorkbenchStore((s) => s.councilMode);
   const setCouncilMode = useWorkbenchStore((s) => s.setCouncilMode);
+  const celestiaMode = useWorkbenchStore((s) => s.celestiaMode);
+  const setCelestiaMode = useWorkbenchStore((s) => s.setCelestiaMode);
+  const setCelestiaTab = useWorkbenchStore((s) => s.setCelestiaTab);
   const refreshCheckpoints = useWorkbenchStore((s) => s.refreshCheckpoints);
 
   const [query, setQuery] = useState("");
@@ -283,6 +290,62 @@ export function CommandPalette() {
         onSelect: () => {
           close();
           openSettingsModal("remote");
+        },
+      },
+      {
+        id: "act:celestia-cockpit",
+        group: "Actions",
+        label: "Open Celestia Neural Cockpit (Tree of Thought)",
+        hint: "Ctrl+5",
+        icon: Crown,
+        onSelect: () => {
+          close();
+          setCelestiaTab("tot");
+          setNav("celestia");
+        },
+      },
+      {
+        id: "act:celestia-mode",
+        group: "Actions",
+        label: celestiaMode ? "Disable Celestia Reasoner Mode" : "Toggle Celestia Tree-of-Thought Mode",
+        icon: Sparkles,
+        onSelect: () => {
+          close();
+          setCelestiaMode(!celestiaMode);
+          setNav("chat");
+        },
+      },
+      {
+        id: "act:celestia-foresight",
+        group: "Actions",
+        label: "Open Celestia Neural Foresight",
+        icon: Eye,
+        onSelect: () => {
+          close();
+          setCelestiaTab("foresight");
+          setNav("celestia");
+        },
+      },
+      {
+        id: "act:celestia-evolver",
+        group: "Actions",
+        label: "Open Celestia Prompt Evolution Lab",
+        icon: Dna,
+        onSelect: () => {
+          close();
+          setCelestiaTab("evolver");
+          setNav("celestia");
+        },
+      },
+      {
+        id: "act:celestia-arena",
+        group: "Actions",
+        label: "Open Celestia Red/Blue Verification Arena",
+        icon: Swords,
+        onSelect: () => {
+          close();
+          setCelestiaTab("arena");
+          setNav("celestia");
         },
       },
       {
