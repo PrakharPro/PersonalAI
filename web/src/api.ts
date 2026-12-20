@@ -951,6 +951,7 @@ export const api = {
     topic: string;
     supervised?: boolean;
     max_rounds?: number;
+    auto_approve?: boolean;
   }) =>
     req<{ ok: boolean; meeting: MeetingRecord }>("/api/shades/meetings/call", {
       method: "POST",
@@ -961,6 +962,7 @@ export const api = {
     purpose?: string;
     agenda: string;
     reward_or_discipline?: Record<string, unknown>;
+    auto_approve?: boolean;
   }) =>
     req<{ ok: boolean; meeting: MeetingRecord }>("/api/shades/meetings/audience", {
       method: "POST",
@@ -970,7 +972,7 @@ export const api = {
     meetingId: string,
     body: {
       action: string;
-      actor?: "user" | "heavenly_principles";
+      actor?: string;
       target_shade_id?: string;
       authority?: string;
       transfer_to?: string;
@@ -985,11 +987,91 @@ export const api = {
       reaction_turn?: Record<string, unknown>;
       accord_result?: Record<string, unknown>;
       blocked_plan_mode?: boolean;
+      decision?: string;
+      rationale?: string;
       error?: string;
     }>(`/api/shades/meetings/${encodeURIComponent(meetingId)}/intervene`, {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  celestiaAutonomyStatus: () =>
+    req<{ ok: boolean; status: import("./types").CelestiaAutonomyStatus }>("/api/celestia/autonomy/status"),
+  celestiaAutonomyConfig: (patch: {
+    enabled?: boolean;
+    oversight_cadence_s?: number;
+    shade_pulse_cadence_s?: number;
+    conclave_cadence_s?: number;
+    auto_approve_accords?: boolean;
+    auto_remediate?: boolean;
+  }) =>
+    req<{ ok: boolean; status: import("./types").CelestiaAutonomyStatus }>("/api/celestia/autonomy/config", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  celestiaRunOversight: (body: { trigger?: string; workspace_path?: string } = {}) =>
+    req<{
+      ok: boolean;
+      report: import("./types").OversightReport;
+      status: import("./types").CelestiaAutonomyStatus;
+    }>("/api/celestia/autonomy/oversight", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  celestiaTriggerPulse: (body: {
+    kind: "shade" | "conclave";
+    shade_id?: string;
+    caller_id?: string;
+    invitee_ids?: string[];
+    summary?: string;
+  }) =>
+    req<{
+      ok: boolean;
+      result: Record<string, unknown>;
+      status: import("./types").CelestiaAutonomyStatus;
+    }>("/api/celestia/autonomy/pulse", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  celestiaBlackboardList: (params?: { status?: string; target_shade_id?: string; kind?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set("status", params.status);
+    if (params?.target_shade_id) qs.set("target_shade_id", params.target_shade_id);
+    if (params?.kind) qs.set("kind", params.kind);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    const q = qs.toString();
+    return req<{ ok: boolean; items: import("./types").BlackboardItem[] }>(
+      `/api/celestia/blackboard${q ? `?${q}` : ""}`
+    );
+  },
+  celestiaBlackboardAction: (body: {
+    action: "post" | "claim" | "resolve";
+    item_id?: string;
+    author_id?: string;
+    title?: string;
+    body?: string;
+    kind?: string;
+    target_shade_id?: string;
+    priority?: string;
+    resolution?: string;
+  }) =>
+    req<{ ok: boolean; item: import("./types").BlackboardItem }>("/api/celestia/blackboard", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  celestiaAuditList: (params?: { shade_id?: string; unaudited_only?: boolean; flagged_only?: boolean; limit?: number; reports_limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.shade_id) qs.set("shade_id", params.shade_id);
+    if (params?.unaudited_only) qs.set("unaudited_only", "1");
+    if (params?.flagged_only) qs.set("flagged_only", "1");
+    if (params?.limit) qs.set("limit", String(params.limit));
+    if (params?.reports_limit) qs.set("reports_limit", String(params.reports_limit));
+    const q = qs.toString();
+    return req<{
+      ok: boolean;
+      entries: import("./types").AuditLedgerEntry[];
+      reports: import("./types").OversightReport[];
+    }>(`/api/celestia/audit${q ? `?${q}` : ""}`);
+  },
   tokenSavingsStatus: () => req<{ ok: boolean; stats: TokenSavingsStats }>("/api/telemetry/token-savings"),
   updateTokenSavings: (patch: {
     enabled?: boolean;

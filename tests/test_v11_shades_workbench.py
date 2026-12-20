@@ -287,9 +287,13 @@ async def test_v11_playwright_shades_e2e(tmp_path: Path) -> None:
             await page.get_by_role("button", name="Issue 5-Shade Decree").click()
             await page.wait_for_selector("text=Sovereign Decree Theatre", timeout=8000)
 
-            # 4. Conclaves & Logs tab
+            # 4. Conclaves & Logs tab (unified v12 Convene UI)
             await page.get_by_role("button", name="Conclaves & Logs").click()
-            await page.wait_for_selector("text=Call Shade Conclave", timeout=5000)
+            convene_btn = page.get_by_role("button", name="Convene", exact=True)
+            await convene_btn.wait_for(timeout=5000)
+            await convene_btn.click()
+            await page.wait_for_selector("text=Convene Session", timeout=5000)
+            await page.get_by_role("button", name="Close convene modal").click()
 
             # 5. Runs -> Analytics Token Efficiency Optimizer panel
             await page.keyboard.press("Control+2")

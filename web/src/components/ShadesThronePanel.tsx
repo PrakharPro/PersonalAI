@@ -21,7 +21,16 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import { useWorkbenchStore } from "../store";
-import type { ChamberTurn, ShadeInfo, ShadesStatusResponse, TribunalEdict } from "../types";
+import type {
+  AuditLedgerEntry,
+  BlackboardItem,
+  CelestiaAutonomyStatus,
+  ChamberTurn,
+  OversightReport,
+  ShadeInfo,
+  ShadesStatusResponse,
+  TribunalEdict,
+} from "../types";
 import { EntityMedallion, EntitySigil, resolveEntityVisual } from "./EntityVisuals";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 
@@ -52,8 +61,15 @@ export function ShadesThronePanel() {
   const openCelestiaTab = useWorkbenchStore((s) => s.openCelestiaTab);
   const injectComposerPrompt = useWorkbenchStore((s) => s.injectComposerPrompt);
   const activeDecree = useWorkbenchStore((s) => s.activeDecree);
+  const celestiaVersion = useWorkbenchStore((s) => s.celestiaVersion);
 
   const [status, setStatus] = useState<ShadesStatusResponse | null>(null);
+  const [autonomy, setAutonomy] = useState<CelestiaAutonomyStatus | null>(null);
+  const [showBlackboard, setShowBlackboard] = useState(false);
+  const [bbItems, setBbItems] = useState<BlackboardItem[]>([]);
+  const [auditReports, setAuditReports] = useState<OversightReport[]>([]);
+  const [auditEntries, setAuditEntries] = useState<AuditLedgerEntry[]>([]);
+  const [autoBusy, setAutoBusy] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [latestEdict, setLatestEdict] = useState<TribunalEdict | null>(null);
@@ -94,6 +110,7 @@ export function ShadesThronePanel() {
     try {
       const res = await api.shadesStatus();
       setStatus(res);
+      if (res.autonomy) setAutonomy(res.autonomy);
       if (res.edicts?.length) setLatestEdict(res.edicts[0]);
     } catch {
       // ignore
@@ -102,9 +119,56 @@ export function ShadesThronePanel() {
     }
   }, []);
 
+  const loadAutonomyDrawer = useCallback(async () => {
+    try {
+      const [bbRes, audRes, stRes] = await Promise.all([
+        api.celestiaBlackboardList({ limit: 25 }),
+        api.celestiaAuditList({ limit: 20, reports_limit: 8 } as Parameters<typeof api.celestiaAuditList>[0]),
+        api.celestiaAutonomyStatus(),
+      ]);
+      setBbItems(bbRes.items || []);
+      setAuditEntries(audRes.entries || []);
+      setAuditReports(audRes.reports || []);
+      if (stRes.status) setAutonomy(stRes.status);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   useEffect(() => {
     void load();
-  }, [load]);
+    if (showBlackboard) void loadAutonomyDrawer();
+  }, [load, loadAutonomyDrawer, showBlackboard, celestiaVersion]);
+
+  const toggleAutonomy = async () => {
+    setAutoBusy("toggle");
+    try {
+      const res = await api.celestiaAutonomyConfig({ enabled: !(autonomy?.enabled ?? true) });
+      setAutonomy(res.status);
+    } finally {
+      setAutoBusy(null);
+    }
+  };
+
+  const runOversightNow = async () => {
+    setAutoBusy("audit");
+    try {
+      await api.celestiaRunOversight({ trigger: "manual" });
+      await Promise.all([load(), loadAutonomyDrawer()]);
+    } finally {
+      setAutoBusy(null);
+    }
+  };
+
+  const triggerAutoPulse = async (kind: "shade" | "conclave") => {
+    setAutoBusy(kind);
+    try {
+      await api.celestiaTriggerPulse({ kind });
+      await Promise.all([load(), loadAutonomyDrawer()]);
+    } finally {
+      setAutoBusy(null);
+    }
+  };
 
   const openChamber = useCallback(async (entityId: string) => {
     setChamberEntity(entityId);
@@ -343,6 +407,165 @@ export function ShadesThronePanel() {
             Issue 5-Shade Decree
           </button>
         </div>
+      </div>
+
+      {/* 1b. Live Autonomy & Sovereign Oversight Strip */}
+      <div className="rounded-2xl border border-white/10 bg-[#0b0c12] px-4 py-2.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={autoBusy === "toggle"}
+              onClick={() => void toggleAutonomy()}
+              className={`px-2.5 py-1 rounded-full border text-[10.5px] font-medium inline-flex items-center gap-1.5 transition ${
+                (autonomy?.enabled ?? true)
+                  ? "bg-emerald-500/15 border-emerald-400/40 text-emerald-200"
+                  : "bg-white/5 border-white/15 text-[var(--text-muted)]"
+              }`}
+            >
+              <span className={`w-1.5 h-1.5 rounded-full ${(autonomy?.enabled ?? true) ? "bg-emerald-400 animate-pulse" : "bg-zinc-500"}`} />
+              Autonomy: {(autonomy?.enabled ?? true) ? "LIVE" : "PAUSED"}
+            </button>
+
+            <span className="px-2.5 py-1 rounded-full bg-white/[0.04] border border-white/10 text-[10.5px] text-[var(--text-secondary)]">
+              Oversight:{" "}
+              <strong
+                className={
+                  autonomy?.last_oversight?.status === "remediated"
+                    ? "text-amber-300"
+                    : autonomy?.last_oversight?.status === "disciplined"
+                    ? "text-rose-300"
+                    : "text-emerald-300"
+                }
+              >
+                {autonomy?.last_oversight
+                  ? autonomy.last_oversight.findings_count > 0
+                    ? `${autonomy.last_oversight.findings_count} caught`
+                    : "Clean"
+                  : "Standby"}
+              </strong>
+              {(autonomy?.unaudited_actions ?? 0) > 0 && (
+                <span className="text-[var(--text-muted)]"> · {autonomy?.unaudited_actions} unaudited</span>
+              )}
+            </span>
+
+            {(autonomy?.pending_hp_accords ?? 0) > 0 && (
+              <span className="px-2 py-1 rounded-full bg-amber-500/15 border border-amber-400/35 text-amber-200 text-[10px]">
+                {autonomy?.pending_hp_accords} pending approval
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              disabled={autoBusy !== null}
+              onClick={() => void runOversightNow()}
+              className="px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 text-amber-200 text-[10.5px] font-medium inline-flex items-center gap-1 disabled:opacity-40"
+            >
+              {autoBusy === "audit" ? <Loader2 className="w-3 h-3 animate-spin" /> : <Scale className="w-3 h-3" />}
+              Run Audit
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowBlackboard((v) => !v)}
+              className={`px-2.5 py-1 rounded-lg border text-[10.5px] inline-flex items-center gap-1 transition ${
+                showBlackboard
+                  ? "bg-white/15 border-white/25 text-[var(--text-primary)]"
+                  : "bg-white/[0.04] border-white/10 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              Blackboard ({autonomy?.open_blackboard_count ?? 0})
+              {showBlackboard ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+            </button>
+          </div>
+        </div>
+
+        {showBlackboard && (
+          <div className="pt-3 border-t border-white/10 space-y-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={autoBusy !== null}
+                onClick={() => void triggerAutoPulse("shade")}
+                className="px-2.5 py-1 rounded-lg bg-white/[0.05] hover:bg-white/10 border border-white/15 text-[10.5px] inline-flex items-center gap-1 disabled:opacity-40"
+              >
+                {autoBusy === "shade" ? <Loader2 className="w-3 h-3 animate-spin" /> : <Zap className="w-3 h-3" />}
+                Pulse Shade
+              </button>
+              <button
+                type="button"
+                disabled={autoBusy !== null}
+                onClick={() => void triggerAutoPulse("conclave")}
+                className="px-2.5 py-1 rounded-lg bg-white/[0.05] hover:bg-white/10 border border-white/15 text-[10.5px] inline-flex items-center gap-1 disabled:opacity-40"
+              >
+                {autoBusy === "conclave" ? <Loader2 className="w-3 h-3 animate-spin" /> : <MessageSquare className="w-3 h-3" />}
+                Trigger Private Conclave
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Shared Blackboard</div>
+                {bbItems.length === 0 ? (
+                  <div className="p-3 rounded-xl bg-white/[0.02] border border-white/5 text-[11px] text-[var(--text-muted)]">
+                    No coordination items posted yet.
+                  </div>
+                ) : (
+                  <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                    {bbItems.slice(0, 12).map((it) => (
+                      <div key={it.id} className="p-2 rounded-xl bg-white/[0.03] border border-white/10 space-y-0.5">
+                        <div className="flex items-center justify-between gap-2 text-[10px]">
+                          <span className="inline-flex items-center gap-1 font-semibold text-[var(--text-primary)] truncate">
+                            <EntitySigil entityId={it.author_id} size={11} />
+                            {it.title}
+                          </span>
+                          <span className="px-1.5 py-[1px] rounded bg-white/10 text-[9px] uppercase shrink-0">
+                            {it.kind} · {it.status}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-[var(--text-muted)] line-clamp-2">{it.body}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">Recent Oversight Reports & Audits</div>
+                {auditReports.length === 0 && auditEntries.length === 0 ? (
+                  <div className="p-3 rounded-xl bg-white/[0.02] border border-white/5 text-[11px] text-[var(--text-muted)]">
+                    No oversight audits recorded yet.
+                  </div>
+                ) : (
+                  <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                    {auditReports.slice(0, 6).map((rep) => (
+                      <div key={rep.audit_id} className="p-2 rounded-xl bg-white/[0.03] border border-white/10 flex items-center justify-between gap-2 text-[10px]">
+                        <div className="min-w-0">
+                          <div className="font-medium text-[var(--text-primary)] truncate">
+                            {rep.audit_id} · {rep.actions_audited} audited · {rep.findings_count} finding(s)
+                          </div>
+                          {rep.remediations?.length > 0 && (
+                            <div className="text-[9.5px] text-amber-300 truncate">
+                              Remediated by: {rep.remediations.flatMap((r) => r.remediation_shades).join(", ")}
+                            </div>
+                          )}
+                        </div>
+                        <span className={`px-1.5 py-[1px] rounded text-[9px] uppercase shrink-0 ${
+                          rep.status === "clean"
+                            ? "bg-emerald-500/15 text-emerald-300"
+                            : "bg-amber-500/15 text-amber-200"
+                        }`}>
+                          {rep.status}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* 2. Pantheon Conversation Chamber (1-on-1 with Sovereign or any Shade) */}

@@ -1030,6 +1030,95 @@ export interface TokenSavingsStats {
   available_packs?: string[];
 }
 
+export interface BlackboardItem {
+  id: string;
+  ts: string;
+  kind: "finding" | "handoff" | "directive" | "warning" | "remediation" | string;
+  author_id: string;
+  target_shade_id?: string | null;
+  title: string;
+  body: string;
+  priority: "low" | "normal" | "high" | "critical" | string;
+  status: "open" | "claimed" | "resolved" | "superseded" | string;
+  claimed_by?: string | null;
+  resolution?: string;
+  workspace_path?: string;
+  checkpoint_id?: string | null;
+  related_meeting_id?: string | null;
+}
+
+export interface AuditLedgerEntry {
+  id: string;
+  ts: string;
+  shade_id: string;
+  source: string;
+  tool_name: string;
+  authorities: string[];
+  mutating: boolean;
+  ok: boolean;
+  denied: boolean;
+  error?: string;
+  args_preview?: string;
+  summary?: string;
+  workspace_path?: string;
+  checkpoint_id?: string | null;
+  meeting_id?: string | null;
+  modified_paths?: string[];
+  audited: boolean;
+  audit_id?: string | null;
+  verdict?: "clean" | "minor_misuse" | "confirmed_damage" | string | null;
+}
+
+export interface OversightReport {
+  ok: boolean;
+  audit_id: string;
+  ts: string;
+  trigger: string;
+  actions_audited: number;
+  findings_count: number;
+  disciplined: Array<{
+    offending_shade_id: string;
+    severity: string;
+    discipline_action: string;
+    abused_authority?: string;
+    damage_summary: string;
+    checkpoint_id?: string | null;
+    edict_id?: string | null;
+  }>;
+  remediations: Array<{
+    offending_shade_id?: string | null;
+    remediation_shades: string[];
+    decree_id?: string;
+    verdict?: string;
+    ok: boolean;
+    checkpoint_id?: string | null;
+    macro_vitality?: boolean;
+  }>;
+  approved_accords: Array<{ meeting_id: string; decision?: string; rationale?: string }>;
+  redemption_trials: Array<{ shade_id: string; passed: boolean }>;
+  mediations: string[];
+  status: "clean" | "disciplined" | "remediated" | string;
+  duration_ms: number;
+}
+
+export interface CelestiaAutonomyStatus {
+  enabled: boolean;
+  daemon_active: boolean;
+  running_oversight: boolean;
+  running_pulse: boolean;
+  oversight_cadence_s: number;
+  shade_pulse_cadence_s: number;
+  conclave_cadence_s: number;
+  auto_approve_accords: boolean;
+  auto_remediate: boolean;
+  open_blackboard_count: number;
+  unaudited_actions: number;
+  pending_hp_accords: number;
+  last_oversight?: OversightReport | null;
+  last_shade_pulse?: Record<string, unknown> | null;
+  last_conclave_pulse?: Record<string, unknown> | null;
+}
+
 export interface ShadesStatusResponse {
   ok: boolean;
   sovereign: string;
@@ -1038,6 +1127,7 @@ export interface ShadesStatusResponse {
   shades: Record<string, ShadeInfo>;
   edicts: TribunalEdict[];
   token_optimizer?: TokenSavingsStats | null;
+  autonomy?: CelestiaAutonomyStatus | null;
 }
 
 export interface MeetingRsvp {
@@ -1075,12 +1165,18 @@ export interface MeetingAccord {
   id: string;
   summary: string;
   proposed_actions: string[];
+  steps?: Array<{ shade_id: string; task: string }>;
   dispatch: {
     kind: string;
     shade_id?: string;
     task?: string;
   };
+  approval_authority?: "heavenly_principles" | "initiator_shade" | string;
+  approver_id?: string;
+  approval_status?: "pending" | "approved" | "vetoed" | string;
   approved: boolean;
+  approved_by?: string | null;
+  approval_rationale?: string;
   approved_ts?: string | null;
   execution_result?: { ok: boolean; summary: string } | null;
 }
@@ -1097,6 +1193,8 @@ export interface MeetingRecord {
   invitee_ids: string[];
   attendees: string[];
   supervised: boolean;
+  approval_authority?: "heavenly_principles" | "initiator_shade" | string;
+  convene_approved_by?: string;
   purpose: string;
   topic: string;
   status: string;

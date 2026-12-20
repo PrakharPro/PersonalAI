@@ -625,6 +625,7 @@ export interface WorkbenchStore {
   celestiaShadeFilter: string;
   selectedMeetingId: string;
   unreadCelestiaCount: number;
+  celestiaVersion: number;
   celestiaToasts: CelestiaToast[];
   pendingShadeMetaByThread: Record<string, ShadeMessageMeta | null>;
   activeDecree: ActiveDecreeState | null;
@@ -779,6 +780,7 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
     celestiaShadeFilter: "",
     selectedMeetingId: "",
     unreadCelestiaCount: 0,
+    celestiaVersion: 0,
     celestiaToasts: [],
     pendingShadeMetaByThread: {},
     activeDecree: null,
@@ -2578,6 +2580,7 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
         const edict = (payload.edict || {}) as Record<string, unknown>;
         const tid = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
         set((s) => ({
+          celestiaVersion: s.celestiaVersion + 1,
           unreadCelestiaCount: s.nav === "celestia" ? 0 : s.unreadCelestiaCount + 1,
           celestiaToasts: [
             ...s.celestiaToasts.slice(-2),
@@ -2594,6 +2597,50 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
           ],
         }));
         window.setTimeout(() => get().dismissCelestiaToast(tid), 4500);
+      } else if (topic === "celestia.oversight.misuse_detected") {
+        const tid = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+        set((s) => ({
+          celestiaVersion: s.celestiaVersion + 1,
+          unreadCelestiaCount: s.nav === "celestia" ? 0 : s.unreadCelestiaCount + 1,
+          celestiaToasts: [
+            ...s.celestiaToasts.slice(-2),
+            {
+              id: tid,
+              title: "Sovereign Oversight Alert",
+              body: `${String(payload.offending_shade_id || "Shade")} disciplined (${String(payload.discipline_action || "audit")}) — peer remediation dispatched.`,
+              accent: "#f43f5e",
+              entity_id: "heavenly_principles",
+              action_label: "Inspect",
+              target_tab: "throne",
+              shade_id: payload.offending_shade_id ? String(payload.offending_shade_id) : undefined,
+            },
+          ],
+        }));
+        window.setTimeout(() => get().dismissCelestiaToast(tid), 5500);
+      } else if (topic === "celestia.oversight.remediation_completed") {
+        const tid = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+        set((s) => ({
+          celestiaVersion: s.celestiaVersion + 1,
+          celestiaToasts: [
+            ...s.celestiaToasts.slice(-2),
+            {
+              id: tid,
+              title: "Peer Remediation Complete",
+              body: String(payload.verdict || "Remediation directive finished.").slice(0, 120),
+              accent: "#34d399",
+              entity_id: "heavenly_principles",
+              action_label: "View Throne",
+              target_tab: "throne",
+            },
+          ],
+        }));
+        window.setTimeout(() => get().dismissCelestiaToast(tid), 4500);
+      } else if (
+        topic.startsWith("celestia.oversight.") ||
+        topic.startsWith("celestia.autonomy.") ||
+        topic.startsWith("celestia.blackboard.")
+      ) {
+        set((s) => ({ celestiaVersion: s.celestiaVersion + 1 }));
       } else if (topic === "celestia.meeting.turn") {
         const mid = String(payload.meeting_id || "");
         if (mid) {
@@ -2617,6 +2664,7 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
         const hasAccord = Boolean(payload.accord);
         const tid = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
         set((s) => ({
+          celestiaVersion: s.celestiaVersion + 1,
           unreadCelestiaCount: s.nav === "celestia" ? 0 : s.unreadCelestiaCount + 1,
           celestiaToasts: [
             ...s.celestiaToasts.slice(-2),

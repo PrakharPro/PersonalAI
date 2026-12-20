@@ -423,7 +423,18 @@ def test_all_preexisting_repo_toolspecs_mapped() -> None:
     import re
 
     mapped = {t for ts in AUTHORITY_TOOL_MAP.values() for t in ts}
-    v11_tools = {"heavenly_tribunal", "shade_invoke", "shade_meeting", "sovereign_audience", "sovereign_decree", "tool_expand"}
+    v11_tools = {
+        "heavenly_tribunal",
+        "sovereign_audit",
+        "shade_invoke",
+        "shade_meeting",
+        "shade_consult",
+        "shade_handoff",
+        "celestia_blackboard",
+        "sovereign_audience",
+        "sovereign_decree",
+        "tool_expand",
+    }
     root = Path(__file__).resolve().parent.parent
     found: set[str] = set()
     for p in list((root / "core").rglob("*.py")) + list((root / "plugins").rglob("*.py")):
@@ -759,7 +770,7 @@ async def test_shade_meeting_universal_access_and_exile_enforcement(tmp_path: Pa
     for sid in SHADE_IDS:
         allowed = hp.get_allowed_tools_for_shade(sid, reg)
         assert "shade_meeting" in allowed
-        for t_only in ["heavenly_tribunal", "sovereign_audience", "sovereign_decree", "shade_invoke"]:
+        for t_only in ["heavenly_tribunal", "sovereign_audience", "sovereign_decree", "shade_invoke", "sovereign_audit"]:
             assert t_only not in allowed
 
     # Logos (even with smart_routing tools) never gets throne-only tools
@@ -767,7 +778,7 @@ async def test_shade_meeting_universal_access_and_exile_enforcement(tmp_path: Pa
     logos_tools = logos_scoped.list_specs()
     tool_names = {sp.name for sp in logos_tools}
     assert "shade_meeting" in tool_names
-    for t_only in ["heavenly_tribunal", "sovereign_audience", "sovereign_decree", "shade_invoke"]:
+    for t_only in ["heavenly_tribunal", "sovereign_audience", "sovereign_decree", "shade_invoke", "sovereign_audit"]:
         assert t_only not in tool_names
 
     # b) ScopedToolRegistry pins caller_id and forces supervised=False

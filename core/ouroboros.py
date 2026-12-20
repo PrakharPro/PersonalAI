@@ -477,11 +477,15 @@ class OuroborosEngine:
                         f"Cycle {cycle_id}: healed={issues_healed}, skills={len(skills_synthesized)}, "
                         f"regression={regression_detected}, score={sentinel_score}"
                     )
-                    await conclave_eng.maybe_trigger_auto_conclave(
-                        "ouroboros_cycle",
-                        ev_summary,
+                    await _call_flexible(
+                        conclave_eng.maybe_trigger_auto_conclave,
+                        event_kind="ouroboros_cycle",
+                        summary=ev_summary,
                         caller_id="time",
                         invitee_ids=("reason", "death" if (regression_detected or issues_healed > 0) else "life"),
+                        brain=self._brain,
+                        registry=tool_registry,
+                        auto_approve=True,
                     )
                 except Exception:
                     logger.debug("Ouroboros auto-conclave skipped", exc_info=True)

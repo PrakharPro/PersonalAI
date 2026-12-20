@@ -145,6 +145,47 @@ class ShadeConclaveManager:
         return SHADE_DOSSIERS.get(eid, {}).get("name", eid)
 
     # ------------------------------------------------------------------
+    # Dual Approval Governance Helpers (Items 7 & 8)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _resolve_approval_authority(mode: str, caller_id: str) -> tuple[str, str]:
+        if mode == "unsupervised_conclave" and caller_id in SHADE_IDS:
+            return ("initiator_shade", caller_id)
+        return ("heavenly_principles", "heavenly_principles")
+
+    def evaluate_convene_request(self, caller_id: str, *, supervised: bool) -> dict[str, Any]:
+        c_id = self._resolve_entity(caller_id)
+        if c_id == "heavenly_principles":
+            return {
+                "approved": True,
+                "approved_by": "heavenly_principles",
+                "authority": "heavenly_principles",
+                "reason": "Summoned directly by The Heavenly Principles.",
+            }
+        c_shade = self._hp.get_shade(c_id)
+        if c_shade.get("status") == "exiled" or c_shade.get("autonomy_paused"):
+            return {
+                "approved": False,
+                "approved_by": None,
+                "authority": "heavenly_principles" if supervised else "initiator_shade",
+                "reason": f"EXILED_CALLER_DENIED: {c_shade.get('name', c_id)} is exiled and cannot call a meeting.",
+            }
+        if not supervised:
+            return {
+                "approved": True,
+                "approved_by": c_id,
+                "authority": "initiator_shade",
+                "reason": f"Private discussion approved by initiator {c_shade.get('name', c_id)}.",
+            }
+        return {
+            "approved": True,
+            "approved_by": "heavenly_principles",
+            "authority": "heavenly_principles",
+            "reason": "Supervised conclave directive approved by The Heavenly Principles.",
+        }
+
+    # ------------------------------------------------------------------
     # RSVP Scoring
     # ------------------------------------------------------------------
 
@@ -452,10 +493,11 @@ class ShadeConclaveManager:
         attendees: Sequence[str],
         mode: str,
         *,
+        caller_id: str = "heavenly_principles",
         transcript: Sequence[dict[str, Any]] = (),
         brain: Any = None,
     ) -> dict[str, Any]:
-        base = self._build_accord(meeting_id, topic, attendees, mode)
+        base = self._build_accord(meeting_id, topic, attendees, mode, caller_id=caller_id)
         if not transcript or brain is None or not self._hp._has_live_cloud_key(brain):
             return base
         try:
@@ -467,8 +509,9 @@ class ShadeConclaveManager:
             )
             prompt = (
                 f"Synthesize one crisp, concrete action accord from this Celestia conclave on [{topic[:100]}]:\n{tail}\n\n"
-                f"Valid lead_shade values: {', '.join(attendees)}.\n"
-                'Respond as JSON only: {"summary": "1 sentence concrete decision", "lead_shade": "<id>", "proposed_actions": ["concrete step 1"]}'
+                f"Valid lead_shade/step values: {', '.join(attendees)}.\n"
+                'Respond as JSON only: {"summary": "1 sentence concrete decision", "lead_shade": "<id>", '
+                '"proposed_actions": ["concrete step 1"], "steps": [{"shade_id": "<id>", "task": "concrete step"}]}'
             )
             bctx = BrainContext(
                 surface="bubble",
@@ -485,33 +528,79 @@ class ShadeConclaveManager:
                 lead = cand_lead if cand_lead in attendees else base["dispatch"]["shade_id"]
                 summary = str(parsed["summary"]).strip()[:220]
                 actions = [str(a).strip()[:180] for a in (parsed.get("proposed_actions") or []) if str(a).strip()][:3]
+                parsed_steps: list[dict[str, str]] = []
+                for raw_st in (parsed.get("steps") or [])[:3]:
+                    if isinstance(raw_st, Mapping):
+                        st_sid = self._hp.resolve_shade_alias(str(raw_st.get("shade_id") or ""))
+                        st_task = str(raw_st.get("task") or "").strip()[:220]
+                        if st_sid and st_sid in attendees and st_task:
+                            parsed_steps.append({"shade_id": st_sid, "task": st_task})
                 base["summary"] = summary
                 if actions:
                     base["proposed_actions"] = actions
+                if parsed_steps:
+                    base["steps"] = parsed_steps
+                    if len(parsed_steps) > 1 and mode != "sovereign_audience":
+                        base["dispatch"]["kind"] = "multi_shade_plan"
                 base["dispatch"]["shade_id"] = lead
                 base["dispatch"]["task"] = f"Execute Conclave accord [{meeting_id}]: {summary}"
         except Exception:
             logger.debug("Accord distillation fallback used for %s", meeting_id, exc_info=True)
         return base
 
-    def _build_accord(self, meeting_id: str, topic: str, attendees: Sequence[str], mode: str) -> dict[str, Any]:
+    def _build_accord(
+        self,
+        meeting_id: str,
+        topic: str,
+        attendees: Sequence[str],
+        mode: str,
+        *,
+        caller_id: str = "heavenly_principles",
+    ) -> dict[str, Any]:
         lead_shade = attendees[0] if attendees else "reason"
         if "death" in attendees and _INCIDENT_SIGNALS_RE.search(topic):
             lead_shade = "death"
         elif "space" in attendees:
             lead_shade = "space"
+        auth_kind, approver_id = self._resolve_approval_authority(mode, caller_id)
+        steps: list[dict[str, str]] = [
+            {
+                "shade_id": lead_shade,
+                "task": f"Verify and report concrete receipts for: {topic[:120]}",
+            }
+        ]
+        # When multiple Shades attended, include a secondary verification/handoff step
+        other_shades = [s for s in attendees if s in SHADE_IDS and s != lead_shade]
+        if other_shades and mode != "sovereign_audience":
+            steps.append(
+                {
+                    "shade_id": other_shades[0],
+                    "task": f"Review {self._entity_name(lead_shade)}'s findings on: {topic[:100]}",
+                }
+            )
+        dispatch_kind = (
+            "advisory"
+            if mode == "sovereign_audience"
+            else ("multi_shade_plan" if len(steps) > 1 else "shade_order")
+        )
         return {
             "id": f"acc_{meeting_id[-4:]}",
             "summary": f"Execute focused follow-up on [{topic[:90]}] led by {self._entity_name(lead_shade)}.",
             "proposed_actions": [
                 f"Assign {self._entity_name(lead_shade)} to verify and report concrete receipts for: {topic[:80]}",
             ],
+            "steps": steps,
             "dispatch": {
-                "kind": "shade_order" if mode != "sovereign_audience" else "advisory",
+                "kind": dispatch_kind,
                 "shade_id": lead_shade,
                 "task": f"Follow up on Conclave accord [{meeting_id}]: {topic}",
             },
+            "approval_authority": auth_kind,
+            "approver_id": approver_id,
+            "approval_status": "pending",
             "approved": False,
+            "approved_by": None,
+            "approval_rationale": "",
             "approved_ts": None,
             "execution_result": None,
         }
@@ -563,13 +652,15 @@ class ShadeConclaveManager:
         trigger: str = "manual",
         brain: Any = None,
         runner: Any = None,
+        registry: ToolRegistry | None = None,
+        tool_ctx: ToolContext | None = None,
+        auto_approve: bool = False,
     ) -> dict[str, Any]:
         c_id = self._resolve_entity(caller_id)
-        if c_id in SHADE_IDS:
-            c_shade = self._hp.get_shade(c_id)
-            if c_shade.get("status") == "exiled" or c_shade.get("autonomy_paused"):
-                raise ValueError(f"EXILED_CALLER_DENIED: {c_shade.get('name', c_id)} is exiled and cannot call a meeting.")
         eff_supervised = bool(supervised or c_id == "heavenly_principles")
+        convene_gate = self.evaluate_convene_request(c_id, supervised=eff_supervised)
+        if not convene_gate["approved"]:
+            raise ValueError(convene_gate["reason"])
         clean_topic = str(topic or "Celestia status review").strip()
         meeting_id = f"mtg_{uuid.uuid4().hex[:8]}"
         t0_mono = time.monotonic()
@@ -586,6 +677,7 @@ class ShadeConclaveManager:
             if c_id == "heavenly_principles"
             else ("supervised_conclave" if eff_supervised else "unsupervised_conclave")
         )
+        approval_auth, _approver_id = self._resolve_approval_authority(mode, c_id)
 
         record: dict[str, Any] = {
             "id": meeting_id,
@@ -599,6 +691,8 @@ class ShadeConclaveManager:
             "invitee_ids": clean_invitees,
             "attendees": [c_id] if c_id in SHADE_IDS else [],
             "supervised": eff_supervised,
+            "approval_authority": approval_auth,
+            "convene_approved_by": convene_gate["approved_by"],
             "purpose": "conclave" if c_id != "heavenly_principles" else "counsel",
             "topic": clean_topic,
             "status": "streaming",
@@ -781,6 +875,7 @@ class ShadeConclaveManager:
                     clean_topic,
                     speakers,
                     mode,
+                    caller_id=c_id,
                     transcript=record["transcript"],
                     brain=brain,
                 )
@@ -795,6 +890,8 @@ class ShadeConclaveManager:
                     "revision": record["revision"],
                     "status": record["status"],
                     "mode": record["mode"],
+                    "caller_id": record["caller_id"],
+                    "approval_authority": record.get("approval_authority"),
                     "total_tokens": record["token_usage"]["total_tokens"],
                     "bond_deltas": record["bond_deltas"],
                     "accord": record["accord"],
@@ -802,10 +899,25 @@ class ShadeConclaveManager:
                 },
                 priority=Priority.HIGH,
             )
-            return json.loads(json.dumps(record))
+            final_rec = json.loads(json.dumps(record))
         finally:
             with self._lock:
                 self._active_meetings.pop(meeting_id, None)
+
+        if auto_approve and final_rec.get("status") == "completed" and isinstance(final_rec.get("accord"), dict):
+            try:
+                rev_res = await self.autonomous_review_accord(
+                    meeting_id,
+                    brain=brain,
+                    registry=registry,
+                    tool_ctx=tool_ctx,
+                    runner=runner,
+                )
+                if rev_res.get("ok") and isinstance(rev_res.get("meeting"), dict):
+                    final_rec = rev_res["meeting"]
+            except Exception:
+                logger.debug("Auto-approve review failed for %s", meeting_id, exc_info=True)
+        return final_rec
 
     async def convene_sovereign_audience(
         self,
@@ -816,6 +928,9 @@ class ShadeConclaveManager:
         reward_or_discipline: Mapping[str, Any] | None = None,
         brain: Any = None,
         runner: Any = None,
+        registry: ToolRegistry | None = None,
+        tool_ctx: ToolContext | None = None,
+        auto_approve: bool = False,
     ) -> dict[str, Any]:
         targets: list[str] = []
         for raw_t in target_shade_ids:
@@ -836,6 +951,9 @@ class ShadeConclaveManager:
             trigger="audience",
             brain=brain,
             runner=runner,
+            registry=registry,
+            tool_ctx=tool_ctx,
+            auto_approve=auto_approve,
         )
         meeting["purpose"] = clean_purpose
 
@@ -867,6 +985,167 @@ class ShadeConclaveManager:
             self._append_revision(meeting)
         return meeting
 
+    def _normalize_actor(self, actor: str, action: str) -> str:
+        raw = str(actor or "").strip().lower()
+        if raw == "user" or action == "user_message":
+            return "user"
+        if raw in ("", "heavenly_principles", "hp", "throne", "sovereign"):
+            return "heavenly_principles"
+        canon = self._hp.resolve_shade_alias(raw)
+        return canon or "heavenly_principles"
+
+    async def autonomous_review_accord(
+        self,
+        meeting_id: str,
+        *,
+        reviewer_id: str | None = None,
+        brain: Any = None,
+        registry: ToolRegistry | None = None,
+        tool_ctx: ToolContext | None = None,
+        runner: Any = None,
+    ) -> dict[str, Any]:
+        """Autonomously approve, amend, or veto a meeting Accord under its rightful governance authority."""
+        mid = str(meeting_id or "").strip()
+        record = self.get_meeting(mid)
+        if record is None:
+            return {"ok": False, "not_found": True, "error": f"Meeting '{mid}' not found."}
+        accord = record.get("accord")
+        if not isinstance(accord, dict):
+            return {"ok": False, "error": "This meeting has no Accord to review."}
+        if accord.get("approved") or accord.get("approval_status") in ("approved", "vetoed"):
+            return {"ok": True, "already_decided": True, "decision": accord.get("approval_status", "approved"), "meeting": record}
+
+        caller_id = str(record.get("caller_id") or "heavenly_principles")
+        auth_kind = str(
+            accord.get("approval_authority")
+            or record.get("approval_authority")
+            or ("initiator_shade" if record.get("mode") == "unsupervised_conclave" and caller_id in SHADE_IDS else "heavenly_principles")
+        )
+
+        req_rev = self._normalize_actor(reviewer_id or "", "") if reviewer_id else ""
+        if auth_kind == "heavenly_principles":
+            if req_rev and req_rev != "heavenly_principles":
+                return {
+                    "ok": False,
+                    "error": "SOVEREIGN_APPROVAL_REQUIRED: Only The Heavenly Principles may approve supervised or sovereign meeting directives.",
+                }
+            eff_reviewer = "heavenly_principles"
+        else:
+            if req_rev == "heavenly_principles":
+                eff_reviewer = "heavenly_principles"
+            elif req_rev and req_rev != caller_id:
+                return {
+                    "ok": False,
+                    "error": "INITIATOR_APPROVAL_REQUIRED: Only the initiator Shade or The Heavenly Principles may approve a private conclave accord.",
+                }
+            else:
+                eff_reviewer = caller_id
+
+        if eff_reviewer in SHADE_IDS:
+            r_shade = self._hp.get_shade(eff_reviewer)
+            if r_shade.get("status") == "exiled" or r_shade.get("autonomy_paused"):
+                return {
+                    "ok": False,
+                    "denied": True,
+                    "error": f"EXILED_APPROVER_DENIED: {r_shade.get('name', eff_reviewer)} is exiled and cannot approve accords.",
+                }
+
+        # Evaluate decision (approve | amend | veto)
+        decision = "approve"
+        rationale = (
+            f"Self-approved by initiator {self._entity_name(eff_reviewer)} after private conclave review."
+            if eff_reviewer in SHADE_IDS
+            else "Reviewed and ratified autonomously by The Heavenly Principles."
+        )
+        amended_lead: str | None = None
+
+        transcript = record.get("transcript") or []
+        all_rebel = bool(transcript) and all(str(t.get("stance") or "") in ("rebel", "refuse") for t in transcript if t.get("speaker_id") in SHADE_IDS)
+        dispatch_sid = str(((accord.get("dispatch") or {}).get("shade_id") or ""))
+        lead_exiled = dispatch_sid in SHADE_IDS and self._hp.get_shade(dispatch_sid)["status"] == "exiled"
+
+        if eff_reviewer == "heavenly_principles" and all_rebel:
+            decision = "veto"
+            rationale = "Vetoed by The Heavenly Principles: participating Shades refused/rebelled without consensus."
+        elif eff_reviewer == "heavenly_principles" and lead_exiled:
+            active_alt = next((a for a in (record.get("attendees") or []) if a in SHADE_IDS and self._hp.get_shade(a)["status"] != "exiled"), None)
+            if active_alt:
+                decision = "amend"
+                amended_lead = active_alt
+                rationale = f"Amended by The Heavenly Principles: reassigned lead from exiled {dispatch_sid} to {self._entity_name(active_alt)}."
+            else:
+                decision = "veto"
+                rationale = "Vetoed by The Heavenly Principles: assigned lead Shade is exiled with no active replacement."
+        elif brain is not None and self._hp._has_live_cloud_key(brain):
+            try:
+                from core.brain import BrainContext, _parse_json_object
+
+                tail = "\n".join(
+                    f"- {self._entity_name(t['speaker_id'])} [{t.get('stance', 'accept')}]: {t['text'][:160]}"
+                    for t in transcript[-6:]
+                )
+                role_desc = (
+                    "The Heavenly Principles, sovereign ruler overseeing this supervised meeting"
+                    if eff_reviewer == "heavenly_principles"
+                    else f"{self._entity_name(eff_reviewer)}, initiator of this private Shade discussion"
+                )
+                prompt = (
+                    f"As {role_desc}, decide whether to approve, amend, or veto this meeting Accord.\n"
+                    f"Topic: {record.get('topic', '')}\n"
+                    f"Accord: {accord.get('summary', '')}\n"
+                    f"Transcript excerpt:\n{tail}\n\n"
+                    'Respond JSON only: {"decision": "approve|amend|veto", "rationale": "1 crisp sentence", "lead_shade": "<optional shade_id>"}'
+                )
+                bctx = BrainContext(
+                    surface="bubble",
+                    thread_id=f"conclave_review_{mid}_{eff_reviewer}",
+                    active_shade_id=eff_reviewer,
+                    system_prompt_override=self._hp.compile_entity_system_prompt(eff_reviewer, task=str(record.get("topic") or "")),
+                    isolate_from_kiri_persona=True,
+                    speaker_label=self._entity_name(eff_reviewer),
+                )
+                resp = await brain.respond(prompt, context=bctx, mode="tutor" if eff_reviewer == "heavenly_principles" else "banter", is_user_reply=False, include_history=False)
+                parsed = _parse_json_object(str(getattr(resp, "bubble", "") or ""))
+                if isinstance(parsed, Mapping):
+                    raw_d = str(parsed.get("decision") or "approve").strip().lower()
+                    if raw_d in ("approve", "amend", "veto"):
+                        decision = raw_d
+                    if str(parsed.get("rationale") or "").strip():
+                        rationale = str(parsed["rationale"]).strip()[:220]
+                    if decision == "amend" and parsed.get("lead_shade"):
+                        cand = self._hp.resolve_shade_alias(str(parsed["lead_shade"]))
+                        if cand and self._hp.get_shade(cand)["status"] != "exiled":
+                            amended_lead = cand
+            except Exception:
+                logger.debug("Autonomous accord review LLM fallback used for %s", mid, exc_info=True)
+
+        if decision == "amend" and amended_lead:
+            accord["dispatch"]["shade_id"] = amended_lead
+            if accord.get("steps"):
+                accord["steps"][0]["shade_id"] = amended_lead
+            record["accord"] = accord
+            record["revision"] = int(record.get("revision") or 1) + 1
+            self._append_revision(record)
+
+        action_to_run = "veto_accord" if decision == "veto" else "approve_accord"
+        iv_res = await self.intervene_in_meeting(
+            mid,
+            action=action_to_run,
+            actor=eff_reviewer,
+            statement=rationale,
+            reason=rationale,
+            brain=brain,
+            registry=registry,
+            tool_ctx=tool_ctx,
+            runner=runner,
+        )
+        return {
+            **iv_res,
+            "decision": decision,
+            "reviewer_id": eff_reviewer,
+            "rationale": rationale,
+        }
+
     async def intervene_in_meeting(
         self,
         meeting_id: str,
@@ -885,14 +1164,24 @@ class ShadeConclaveManager:
     ) -> dict[str, Any]:
         mid = str(meeting_id or "").strip()
         act = str(action or "statement").strip().lower()
-        eff_actor = "user" if (str(actor or "").strip().lower() == "user" or act == "user_message") else "heavenly_principles"
+        eff_actor = self._normalize_actor(actor, act)
         t_canon = self._hp.resolve_shade_alias(target_shade_id) if target_shade_id else None
+
+        if act == "auto_review_accord":
+            return await self.autonomous_review_accord(
+                mid,
+                reviewer_id=(eff_actor if eff_actor != "user" else None),
+                brain=brain,
+                registry=registry,
+                tool_ctx=tool_ctx,
+                runner=runner,
+            )
 
         # Active in-flight mid-conclave intervention
         with self._lock:
             active_handle = self._active_meetings.get(mid)
 
-        if active_handle is not None and act != "approve_accord":
+        if active_handle is not None and act not in ("approve_accord", "veto_accord"):
             if eff_actor == "user" or act == "user_message":
                 edict_txt = statement.strip() or "The User addressed the chamber."
             elif act == "hp_arbitrate":
@@ -924,59 +1213,136 @@ class ShadeConclaveManager:
             return {"ok": False, "not_found": True, "error": f"Meeting '{mid}' not found."}
 
         accord_result: dict[str, Any] | None = None
-        if act == "approve_accord":
+        if act in ("approve_accord", "veto_accord"):
             accord = record.get("accord")
             if not isinstance(accord, dict):
                 return {"ok": False, "error": "This meeting has no Accord to ratify."}
-            dispatch = accord.get("dispatch") if isinstance(accord.get("dispatch"), dict) else {}
-            d_kind = str(dispatch.get("kind") or "advisory")
-            cur_trust = normalize_trust_mode(
-                getattr(tool_ctx, "trust_mode", None)
-                or (getattr(getattr(tool_ctx, "state", None), "trust_mode", "full_auto") if tool_ctx is not None else "full_auto")
-            )
-            if cur_trust == "plan" and d_kind in ("shade_order", "sovereign_decree"):
+            is_private = record.get("mode") == "unsupervised_conclave"
+            caller_id = str(record.get("caller_id") or "")
+
+            # Enforce dual approval ownership (Items 7 & 8)
+            if not is_private and eff_actor != "heavenly_principles":
                 return {
                     "ok": False,
-                    "blocked_plan_mode": True,
-                    "error": "Switch Trust Mode out of Plan (read-only) to execute mutating Accords.",
+                    "error": "SOVEREIGN_APPROVAL_REQUIRED: Only The Heavenly Principles may approve or veto supervised/sovereign meeting directives.",
                     "meeting": record,
                 }
+            if is_private and eff_actor not in ("heavenly_principles", caller_id):
+                return {
+                    "ok": False,
+                    "error": "INITIATOR_APPROVAL_REQUIRED: Only the initiator Shade or The Heavenly Principles may approve or veto a private conclave accord.",
+                    "meeting": record,
+                }
+            if eff_actor in SHADE_IDS:
+                a_shade = self._hp.get_shade(eff_actor)
+                if a_shade.get("status") == "exiled" or a_shade.get("autonomy_paused"):
+                    return {
+                        "ok": False,
+                        "denied": True,
+                        "error": f"EXILED_APPROVER_DENIED: {a_shade.get('name', eff_actor)} is exiled and cannot approve accords.",
+                        "meeting": record,
+                    }
 
-            accord["approved"] = True
-            accord["approved_ts"] = _now_iso()
-            with self._hp._lock:
-                for sid in record.get("attendees") or []:
-                    if sid in SHADE_IDS:
-                        self._hp._apply_psyche_delta_locked(self._hp._shades[sid], merit=4, loyalty=3)
-                self._hp._persist_locked()
-
-            if d_kind == "shade_order" and dispatch.get("shade_id"):
-                accord_result = await self._hp.invoke_shade(
-                    str(dispatch["shade_id"]),
-                    str(dispatch.get("task") or record.get("topic") or ""),
-                    brain=brain,
-                    registry=registry,
-                    tool_ctx=tool_ctx,
-                    runner=runner,
-                    sovereign_authorized=True,
-                )
-            elif d_kind == "sovereign_decree":
-                accord_result = await self._hp.issue_sovereign_decree(
-                    str(dispatch.get("task") or record.get("topic") or ""),
-                    brain=brain,
-                    registry=registry,
-                    tool_ctx=tool_ctx,
-                    runner=runner,
-                    sovereign_authorized=True,
-                )
+            if act == "veto_accord":
+                accord["approved"] = False
+                accord["approval_status"] = "vetoed"
+                accord["approved_by"] = eff_actor
+                accord["approval_rationale"] = (statement or reason or "Accord vetoed.").strip()[:240]
+                accord["approved_ts"] = _now_iso()
+                edict_txt = f"ACCORD VETOED — {self._entity_name(eff_actor)} vetoed Conclave [{mid}]. {accord['approval_rationale']}"
             else:
-                accord_result = {"ok": True, "inject_prompt": str(dispatch.get("task") or accord.get("summary") or "")}
+                dispatch = accord.get("dispatch") if isinstance(accord.get("dispatch"), dict) else {}
+                d_kind = str(dispatch.get("kind") or "advisory")
+                cur_trust = normalize_trust_mode(
+                    getattr(tool_ctx, "trust_mode", None)
+                    or (getattr(getattr(tool_ctx, "state", None), "trust_mode", "full_auto") if tool_ctx is not None else "full_auto")
+                )
+                if cur_trust == "plan" and d_kind in ("shade_order", "multi_shade_plan", "sovereign_decree"):
+                    return {
+                        "ok": False,
+                        "blocked_plan_mode": True,
+                        "error": "Switch Trust Mode out of Plan (read-only) to execute mutating Accords.",
+                        "meeting": record,
+                    }
 
-            accord["execution_result"] = {
-                "ok": bool(accord_result.get("ok", True)),
-                "summary": str(accord_result.get("reply") or accord_result.get("verdict") or accord_result.get("inject_prompt") or "")[:300],
-            }
-            edict_txt = f"ACCORD RATIFIED — The Throne approves Conclave [{mid}] and orders immediate execution."
+                sovereign_auth = eff_actor == "heavenly_principles"
+                exec_source = "hp_directive" if sovereign_auth else "private_accord"
+                accord["approved"] = True
+                accord["approval_status"] = "approved"
+                accord["approved_by"] = eff_actor
+                accord["approval_rationale"] = (
+                    statement
+                    or reason
+                    or ("Ratified by The Heavenly Principles." if sovereign_auth else f"Self-approved by initiator {self._entity_name(eff_actor)}.")
+                ).strip()[:240]
+                accord["approved_ts"] = _now_iso()
+                with self._hp._lock:
+                    for sid in record.get("attendees") or []:
+                        if sid in SHADE_IDS:
+                            self._hp._apply_psyche_delta_locked(self._hp._shades[sid], merit=4, loyalty=3)
+                    self._hp._persist_locked()
+
+                steps = accord.get("steps") if isinstance(accord.get("steps"), list) else []
+                if d_kind == "multi_shade_plan" and len(steps) > 1:
+                    step_receipts: list[str] = []
+                    all_ok = True
+                    for st_item in steps[:3]:
+                        st_sid = self._hp.resolve_shade_alias(str(st_item.get("shade_id") or ""))
+                        st_task = str(st_item.get("task") or accord.get("summary") or "")
+                        if not st_sid:
+                            continue
+                        prev_ctx = ("\nPrior steps:\n" + "\n".join(step_receipts)) if step_receipts else ""
+                        sr = await self._hp.invoke_shade(
+                            st_sid,
+                            f"Execute Accord [{mid}] step: {st_task}{prev_ctx}",
+                            brain=brain,
+                            registry=registry,
+                            tool_ctx=tool_ctx,
+                            runner=runner,
+                            sovereign_authorized=sovereign_auth,
+                            execution_source=exec_source,
+                            meeting_id=mid,
+                            requester=eff_actor,
+                        )
+                        all_ok = all_ok and bool(sr.get("ok", True))
+                        step_receipts.append(f"{self._entity_name(st_sid)}: {str(sr.get('reply') or '')[:160]}")
+                    accord_result = {
+                        "ok": all_ok,
+                        "reply": " | ".join(step_receipts),
+                    }
+                elif d_kind == "shade_order" and dispatch.get("shade_id"):
+                    accord_result = await self._hp.invoke_shade(
+                        str(dispatch["shade_id"]),
+                        str(dispatch.get("task") or record.get("topic") or ""),
+                        brain=brain,
+                        registry=registry,
+                        tool_ctx=tool_ctx,
+                        runner=runner,
+                        sovereign_authorized=sovereign_auth,
+                        execution_source=exec_source,
+                        meeting_id=mid,
+                        requester=eff_actor,
+                    )
+                elif d_kind == "sovereign_decree":
+                    accord_result = await self._hp.issue_sovereign_decree(
+                        str(dispatch.get("task") or record.get("topic") or ""),
+                        brain=brain,
+                        registry=registry,
+                        tool_ctx=tool_ctx,
+                        runner=runner,
+                        sovereign_authorized=sovereign_auth,
+                    )
+                else:
+                    accord_result = {"ok": True, "inject_prompt": str(dispatch.get("task") or accord.get("summary") or "")}
+
+                accord["execution_result"] = {
+                    "ok": bool(accord_result.get("ok", True)),
+                    "summary": str(accord_result.get("reply") or accord_result.get("verdict") or accord_result.get("inject_prompt") or "")[:300],
+                }
+                if sovereign_auth:
+                    edict_txt = f"ACCORD RATIFIED — The Throne approves Conclave [{mid}] and orders immediate execution."
+                else:
+                    edict_txt = f"ACCORD APPROVED — Initiator {self._entity_name(eff_actor)} approved private Conclave [{mid}] and initiated execution."
         elif eff_actor == "user" or act == "user_message":
             edict_txt = statement.strip() or "The User addressed the chamber."
         elif act == "hp_arbitrate":
@@ -1020,14 +1386,14 @@ class ShadeConclaveManager:
         if eff_actor == "heavenly_principles":
             record["supervised"] = True
 
-        # Generate 1 immediate in-character reaction turn from the targeted or lead Shade
-        reactor = t_canon or next((a for a in (record.get("attendees") or []) if a in SHADE_IDS), None)
+        # Generate 1 immediate in-character reaction turn from the targeted or lead Shade (skip self-reaction on veto/approve by initiator)
+        reactor = t_canon or next((a for a in (record.get("attendees") or []) if a in SHADE_IDS and a != eff_actor), None) or next((a for a in (record.get("attendees") or []) if a in SHADE_IDS), None)
         reaction_turn: dict[str, Any] | None = None
         if reactor:
             reaction_turn = await self._generate_turn(
                 reactor,
                 topic=str(record.get("topic") or ""),
-                caller_id="user" if eff_actor == "user" else "heavenly_principles",
+                caller_id="user" if eff_actor == "user" else ("heavenly_principles" if eff_actor == "heavenly_principles" else eff_actor),
                 round_num=max(1, len(record.get("transcript") or []) + 1),
                 transcript_tail=record.get("transcript") or [],
                 purpose="intervention_reaction",
@@ -1095,6 +1461,9 @@ class ShadeConclaveManager:
         force: bool = False,
         brain: Any = None,
         runner: Any = None,
+        registry: ToolRegistry | None = None,
+        tool_ctx: ToolContext | None = None,
+        auto_approve: bool = False,
     ) -> dict[str, Any] | None:
         now = time.monotonic()
         with self._lock:
@@ -1124,6 +1493,9 @@ class ShadeConclaveManager:
             trigger=f"auto:{event_kind}",
             brain=brain,
             runner=runner,
+            registry=registry,
+            tool_ctx=tool_ctx,
+            auto_approve=auto_approve,
         )
 
     # ------------------------------------------------------------------
@@ -1306,8 +1678,21 @@ def register_shades_tools(
     registry: ToolRegistry,
     hp: HeavenlyPrinciples,
     conclave: ShadeConclaveManager,
+    *,
+    autonomy: Any = None,
 ) -> None:
-    """Register the 5 Heavenly Principles / Shades governance tools on ToolRegistry."""
+    """Register the Heavenly Principles / Shades governance, coordination & audit tools on ToolRegistry."""
+    if hasattr(hp, "attach_conclave"):
+        hp.attach_conclave(conclave)
+    if autonomy is not None and hasattr(hp, "attach_autonomy"):
+        hp.attach_autonomy(autonomy)
+
+    def _resolve_autonomy(ctx: ToolContext) -> Any:
+        if autonomy is not None:
+            return autonomy
+        if ctx.state is not None:
+            return getattr(ctx.state, "celestia_autonomy", None)
+        return getattr(hp, "_autonomy_engine", None)
 
     async def _handle_shade_invoke(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         sid = str(args.get("shade_id") or "").strip()
@@ -1367,8 +1752,19 @@ def register_shades_tools(
         topic = str(args.get("topic") or "Architecture alignment").strip()
         supervised = bool(args.get("supervised", False))
         rounds = int(args.get("max_rounds") or 3)
+        auto_app = bool(args.get("auto_approve", not supervised))
         try:
-            mtg = await conclave.call_meeting(caller, invitees, topic, supervised=supervised, max_rounds=rounds, brain=ctx.brain)
+            mtg = await conclave.call_meeting(
+                caller,
+                invitees,
+                topic,
+                supervised=supervised,
+                max_rounds=rounds,
+                brain=ctx.brain,
+                registry=ctx.registry or registry,
+                tool_ctx=ctx,
+                auto_approve=auto_app,
+            )
             return ToolResult(ok=True, output=json.dumps(mtg, ensure_ascii=False, default=str), summary=f"meeting {mtg['id']} ({mtg['status']})")
         except ValueError as exc:
             return ToolResult(
@@ -1377,6 +1773,105 @@ def register_shades_tools(
                 output=json.dumps({"ok": False, "error": str(exc)}),
                 summary=f"meeting denied: {exc}",
             )
+
+    async def _handle_consult(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        caller = str(args.get("caller_id") or "reason").strip()
+        target = str(args.get("target_shade_id") or "").strip()
+        question = str(args.get("question") or "").strip()
+        depth = int(getattr(ctx, "_celestia_coord_depth", 0) or 0)
+        res = await hp.consult_peer_shade(
+            caller,
+            target,
+            question,
+            context_note=str(args.get("context_note") or ""),
+            brain=ctx.brain,
+            registry=ctx.registry or registry,
+            tool_ctx=ctx,
+            coordination_depth=depth,
+        )
+        return ToolResult(
+            ok=bool(res.get("ok")),
+            denied=bool(res.get("denied", False)),
+            output=json.dumps(res, ensure_ascii=False, default=str),
+            summary=f"consult {caller}->{target} ({'accepted' if res.get('accepted') else 'declined'})",
+        )
+
+    async def _handle_handoff(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        caller = str(args.get("caller_id") or "reason").strip()
+        target = str(args.get("target_shade_id") or "").strip()
+        task = str(args.get("task") or "").strip()
+        depth = int(getattr(ctx, "_celestia_coord_depth", 0) or 0)
+        res = await hp.handoff_to_peer_shade(
+            caller,
+            target,
+            task,
+            reason=str(args.get("reason") or ""),
+            blackboard_id=str(args.get("blackboard_id") or ""),
+            brain=ctx.brain,
+            registry=ctx.registry or registry,
+            tool_ctx=ctx,
+            coordination_depth=depth,
+        )
+        return ToolResult(
+            ok=bool(res.get("ok")),
+            denied=bool(res.get("denied", False)),
+            output=json.dumps(res, ensure_ascii=False, default=str),
+            summary=f"handoff {caller}->{target} ({'accepted' if res.get('accepted') else 'declined'})",
+        )
+
+    async def _handle_blackboard(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        auto_eng = _resolve_autonomy(ctx)
+        bb = getattr(auto_eng, "blackboard", None) if auto_eng is not None else None
+        if bb is None:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "CelestiaBlackboard unavailable."}), summary="blackboard unavailable")
+        action = str(args.get("action") or "list").strip().lower()
+        author = str(args.get("author_id") or "heavenly_principles").strip()
+        if action == "list":
+            items = bb.list_items(
+                status=(str(args["status"]) if args.get("status") else None),
+                target_shade_id=(str(args["target_shade_id"]) if args.get("target_shade_id") else None),
+                kind=(str(args["kind"]) if args.get("kind") else None),
+                limit=int(args.get("limit") or 20),
+            )
+            return ToolResult(ok=True, output=json.dumps({"ok": True, "items": items}, ensure_ascii=False), summary=f"blackboard list ({len(items)})")
+        if action == "post":
+            item = bb.post(
+                author,
+                str(args.get("title") or "Untitled note"),
+                str(args.get("body") or ""),
+                kind=str(args.get("kind") or "finding"),
+                target_shade_id=(str(args["target_shade_id"]) if args.get("target_shade_id") else None),
+                priority=str(args.get("priority") or "normal"),
+                workspace_path=str(ctx.active_workspace_path or ""),
+            )
+            return ToolResult(ok=True, output=json.dumps({"ok": True, "item": item}, ensure_ascii=False), summary=f"blackboard post {item['id']}")
+        if action == "claim":
+            item = bb.claim(str(args.get("item_id") or ""), author)
+            if item is None:
+                return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Blackboard item not found."}), summary="not found")
+            return ToolResult(ok=True, output=json.dumps({"ok": True, "item": item}, ensure_ascii=False), summary=f"blackboard claim {item['id']}")
+        if action == "resolve":
+            item = bb.resolve(str(args.get("item_id") or ""), author, str(args.get("resolution") or args.get("body") or ""))
+            if item is None:
+                return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Blackboard item not found."}), summary="not found")
+            return ToolResult(ok=True, output=json.dumps({"ok": True, "item": item}, ensure_ascii=False), summary=f"blackboard resolve {item['id']}")
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Unknown blackboard action: {action}"}), summary="invalid action")
+
+    async def _handle_sovereign_audit(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        auto_eng = _resolve_autonomy(ctx)
+        if auto_eng is None:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "CelestiaAutonomyEngine unavailable."}), summary="autonomy unavailable")
+        rep = await auto_eng.run_sovereign_oversight_cycle(
+            trigger=str(args.get("trigger") or "tool"),
+            brain=ctx.brain,
+            registry=ctx.registry or registry,
+            workspace_path=str(ctx.active_workspace_path or ""),
+        )
+        return ToolResult(
+            ok=bool(rep.get("ok", True)),
+            output=json.dumps(rep, ensure_ascii=False, default=str),
+            summary=f"oversight {rep.get('status')} (findings={rep.get('findings_count', 0)})",
+        )
 
     async def _handle_audience(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         targets = args.get("target_shade_ids") or ["reason"]
@@ -1480,6 +1975,90 @@ def register_shades_tools(
             tier=ToolTier.READ_ONLY,
             handler=_handle_audience,
             mutating=False,
+            source="heavenly_principles",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="shade_consult",
+            description="Directly consult a sibling Shade for domain advice without convening a full Conclave.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "caller_id": {"type": "string"},
+                    "target_shade_id": {"type": "string"},
+                    "question": {"type": "string"},
+                    "context_note": {"type": "string"},
+                },
+                "required": ["target_shade_id", "question"],
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_consult,
+            mutating=False,
+            source="heavenly_principles",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="shade_handoff",
+            description="Hand off a concrete domain task to a sibling Shade and track it on the Celestia Blackboard.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "caller_id": {"type": "string"},
+                    "target_shade_id": {"type": "string"},
+                    "task": {"type": "string"},
+                    "reason": {"type": "string"},
+                    "blackboard_id": {"type": "string"},
+                },
+                "required": ["target_shade_id", "task"],
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_handoff,
+            mutating=True,
+            source="heavenly_principles",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="celestia_blackboard",
+            description="Read, post, claim, or resolve shared coordination items on the Celestia Blackboard.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "post", "claim", "resolve"]},
+                    "author_id": {"type": "string"},
+                    "item_id": {"type": "string"},
+                    "kind": {"type": "string"},
+                    "target_shade_id": {"type": "string"},
+                    "priority": {"type": "string"},
+                    "status": {"type": "string"},
+                    "title": {"type": "string"},
+                    "body": {"type": "string"},
+                    "resolution": {"type": "string"},
+                    "limit": {"type": "integer"},
+                },
+                "required": ["action"],
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_blackboard,
+            mutating=True,
+            source="heavenly_principles",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="sovereign_audit",
+            description="Trigger The Heavenly Principles oversight monitoring cycle to detect Shade authority misuse/damage and dispatch peer remediation.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "trigger": {"type": "string"},
+                },
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_sovereign_audit,
+            mutating=True,
             source="heavenly_principles",
         )
     )

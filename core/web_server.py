@@ -257,6 +257,7 @@ class WorkbenchContext:
     token_optimizer: Any = None
     heavenly_principles: Any = None
     shade_conclave: Any = None
+    celestia_autonomy: Any = None
     ws_url: str = "ws://127.0.0.1:8765"
     web_dist_dir: Path | None = None
     repo_root: Path | None = None
@@ -534,6 +535,47 @@ def _get_shade_conclave(wctx: WorkbenchContext) -> Any:
         return inst
     except Exception:
         logger.debug("ShadeConclaveManager unavailable", exc_info=True)
+        return None
+
+
+def _get_celestia_autonomy(wctx: WorkbenchContext) -> Any:
+    if wctx.celestia_autonomy is not None:
+        return wctx.celestia_autonomy
+    if wctx.state is not None and getattr(wctx.state, "celestia_autonomy", None) is not None:
+        return getattr(wctx.state, "celestia_autonomy")
+    hp = _get_heavenly_principles(wctx)
+    conclave = _get_shade_conclave(wctx)
+    if hp is None or conclave is None:
+        return None
+    try:
+        from core.celestia_autonomy import CelestiaAutonomyEngine
+
+        inst = CelestiaAutonomyEngine(
+            hp,
+            conclave,
+            state_dir=_v11_data_dir(wctx),
+            brain=wctx.brain,
+            tool_registry=wctx.tools,
+            bus=wctx.bus,
+            state=wctx.state,
+            checkpoint_manager=wctx.checkpoint_manager,
+            immune_system=wctx.immune_system,
+            sentinel=wctx.capability_sentinel,
+            compute_governor=wctx.compute_governor,
+            foresight_engine=wctx.foresight_engine,
+            experience_engine=wctx.experience_engine,
+            recall_engine=wctx.recall_engine,
+            ouroboros_engine=wctx.ouroboros_engine,
+        )
+        wctx.celestia_autonomy = inst
+        if wctx.state is not None:
+            try:
+                setattr(wctx.state, "celestia_autonomy", inst)
+            except Exception:
+                pass
+        return inst
+    except Exception:
+        logger.debug("CelestiaAutonomyEngine unavailable", exc_info=True)
         return None
 
 
@@ -4183,6 +4225,9 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             "celestia.shade.*",
             "celestia.edict.*",
             "celestia.meeting.*",
+            "celestia.autonomy.*",
+            "celestia.oversight.*",
+            "celestia.blackboard.*",
             "token_optimizer.*",
         )
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
@@ -5682,6 +5727,8 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         st = hp.get_status()
         opt = _get_token_optimizer(wctx)
         st["token_optimizer"] = opt.get_stats() if opt is not None else None
+        auto = _get_celestia_autonomy(wctx)
+        st["autonomy"] = auto.get_status() if auto is not None else None
         return JSONResponse(_to_jsonable(st))
 
     async def api_shades_invoke(request: Request) -> JSONResponse:
@@ -5856,6 +5903,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": False, "error": "ShadeConclaveManager unavailable"}, status_code=503)
         body = await _json_body(request)
         try:
+            tctx = _build_v11_tool_ctx()
             mtg = await conclave.call_meeting(
                 str(body.get("caller_id") or "reason"),
                 body.get("invitee_ids") or ["space", "time"],
@@ -5863,6 +5911,9 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 supervised=bool(body.get("supervised", False)),
                 max_rounds=int(body.get("max_rounds") or 3),
                 brain=wctx.brain,
+                registry=wctx.tools,
+                tool_ctx=tctx,
+                auto_approve=bool(body.get("auto_approve", False)),
             )
             return JSONResponse({"ok": True, "meeting": _to_jsonable(mtg)})
         except ValueError as exc:
@@ -5874,12 +5925,16 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": False, "error": "ShadeConclaveManager unavailable"}, status_code=503)
         body = await _json_body(request)
         try:
+            tctx = _build_v11_tool_ctx()
             mtg = await conclave.convene_sovereign_audience(
                 body.get("target_shade_ids") or ["reason"],
                 purpose=str(body.get("purpose") or "counsel"),
                 agenda=str(body.get("agenda") or "Sovereign review"),
                 reward_or_discipline=body.get("reward_or_discipline"),
                 brain=wctx.brain,
+                registry=wctx.tools,
+                tool_ctx=tctx,
+                auto_approve=bool(body.get("auto_approve", False)),
             )
             return JSONResponse({"ok": True, "meeting": _to_jsonable(mtg)})
         except ValueError as exc:
@@ -5945,6 +6000,118 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             shade_id=(qp.get("shade_id") or None),
         )
         return JSONResponse({"ok": True, "events": _to_jsonable(events)})
+
+    async def api_celestia_autonomy_status(_request: Request) -> JSONResponse:
+        auto = _get_celestia_autonomy(wctx)
+        if auto is None:
+            return JSONResponse({"ok": False, "error": "CelestiaAutonomyEngine unavailable"}, status_code=503)
+        return JSONResponse({"ok": True, "status": _to_jsonable(auto.get_status())})
+
+    async def api_celestia_autonomy_config(request: Request) -> JSONResponse:
+        auto = _get_celestia_autonomy(wctx)
+        if auto is None:
+            return JSONResponse({"ok": False, "error": "CelestiaAutonomyEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        st = auto.configure(
+            enabled=body.get("enabled") if "enabled" in body else None,
+            oversight_cadence_s=body.get("oversight_cadence_s") if "oversight_cadence_s" in body else None,
+            shade_pulse_cadence_s=body.get("shade_pulse_cadence_s") if "shade_pulse_cadence_s" in body else None,
+            conclave_cadence_s=body.get("conclave_cadence_s") if "conclave_cadence_s" in body else None,
+            auto_approve_accords=body.get("auto_approve_accords") if "auto_approve_accords" in body else None,
+            auto_remediate=body.get("auto_remediate") if "auto_remediate" in body else None,
+        )
+        return JSONResponse({"ok": True, "status": _to_jsonable(st)})
+
+    async def api_celestia_autonomy_oversight(request: Request) -> JSONResponse:
+        auto = _get_celestia_autonomy(wctx)
+        if auto is None:
+            return JSONResponse({"ok": False, "error": "CelestiaAutonomyEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        rep = await auto.run_sovereign_oversight_cycle(
+            trigger=str(body.get("trigger") or "manual"),
+            brain=wctx.brain,
+            registry=wctx.tools,
+            workspace_path=str(body.get("workspace_path") or ""),
+        )
+        return JSONResponse({"ok": bool(rep.get("ok", True)), "report": _to_jsonable(rep), "status": _to_jsonable(auto.get_status())})
+
+    async def api_celestia_autonomy_pulse(request: Request) -> JSONResponse:
+        auto = _get_celestia_autonomy(wctx)
+        if auto is None:
+            return JSONResponse({"ok": False, "error": "CelestiaAutonomyEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        kind = str(body.get("kind") or "shade").strip().lower()
+        if kind == "conclave":
+            res = await auto.run_autonomous_conclave_tick(
+                force=True,
+                trigger="manual",
+                event_kind=str(body.get("event_kind") or ""),
+                summary=str(body.get("summary") or ""),
+                caller_id=(str(body["caller_id"]) if body.get("caller_id") else None),
+                invitee_ids=(body.get("invitee_ids") if isinstance(body.get("invitee_ids"), list) else None),
+                brain=wctx.brain,
+                registry=wctx.tools,
+            )
+        else:
+            res = await auto.run_shade_autonomy_tick(
+                force=True,
+                shade_id=(str(body["shade_id"]) if body.get("shade_id") else None),
+                trigger="manual",
+                brain=wctx.brain,
+                registry=wctx.tools,
+            )
+        return JSONResponse({"ok": bool(res.get("ok", True)), "result": _to_jsonable(res), "status": _to_jsonable(auto.get_status())})
+
+    async def api_celestia_blackboard(request: Request) -> JSONResponse:
+        auto = _get_celestia_autonomy(wctx)
+        if auto is None:
+            return JSONResponse({"ok": False, "error": "CelestiaAutonomyEngine unavailable"}, status_code=503)
+        if request.method == "POST":
+            body = await _json_body(request)
+            action = str(body.get("action") or "post").strip().lower()
+            actor = str(body.get("author_id") or body.get("actor") or "heavenly_principles").strip()
+            if action == "claim":
+                it = auto.blackboard.claim(str(body.get("item_id") or ""), actor)
+                if it is None:
+                    return JSONResponse({"ok": False, "error": "Blackboard item not found"}, status_code=404)
+                return JSONResponse({"ok": True, "item": _to_jsonable(it)})
+            if action == "resolve":
+                it = auto.blackboard.resolve(str(body.get("item_id") or ""), actor, str(body.get("resolution") or ""))
+                if it is None:
+                    return JSONResponse({"ok": False, "error": "Blackboard item not found"}, status_code=404)
+                return JSONResponse({"ok": True, "item": _to_jsonable(it)})
+            it = auto.blackboard.post(
+                actor,
+                str(body.get("title") or "Untitled note"),
+                str(body.get("body") or ""),
+                kind=str(body.get("kind") or "finding"),
+                target_shade_id=(str(body["target_shade_id"]) if body.get("target_shade_id") else None),
+                priority=str(body.get("priority") or "normal"),
+                workspace_path=str(body.get("workspace_path") or ""),
+            )
+            return JSONResponse({"ok": True, "item": _to_jsonable(it)})
+        qp = request.query_params
+        items = auto.blackboard.list_items(
+            status=(qp.get("status") or None),
+            target_shade_id=(qp.get("target_shade_id") or None),
+            kind=(qp.get("kind") or None),
+            limit=int(qp.get("limit") or 40),
+        )
+        return JSONResponse({"ok": True, "items": _to_jsonable(items)})
+
+    async def api_celestia_audit(request: Request) -> JSONResponse:
+        auto = _get_celestia_autonomy(wctx)
+        if auto is None:
+            return JSONResponse({"ok": False, "error": "CelestiaAutonomyEngine unavailable"}, status_code=503)
+        qp = request.query_params
+        entries = auto.audit_ledger.list_entries(
+            shade_id=(qp.get("shade_id") or None),
+            unaudited_only=qp.get("unaudited_only") in ("1", "true", "yes"),
+            flagged_only=qp.get("flagged_only") in ("1", "true", "yes"),
+            limit=int(qp.get("limit") or 60),
+        )
+        reports = auto.audit_ledger.list_oversight_reports(limit=int(qp.get("reports_limit") or 20))
+        return JSONResponse({"ok": True, "entries": _to_jsonable(entries), "reports": _to_jsonable(reports)})
 
     async def api_token_savings_get(_request: Request) -> JSONResponse:
         opt = _get_token_optimizer(wctx)
@@ -6071,6 +6238,12 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/shades/meetings/{meeting_id}/intervene", api_shades_meeting_intervene, methods=["POST"]),
         Route("/api/shades/{shade_id}/conversation", api_shades_conversation, methods=["GET", "DELETE"]),
         Route("/api/shades/{shade_id}/invoke", api_shades_invoke, methods=["POST"]),
+        Route("/api/celestia/autonomy/status", api_celestia_autonomy_status, methods=["GET"]),
+        Route("/api/celestia/autonomy/config", api_celestia_autonomy_config, methods=["PATCH"]),
+        Route("/api/celestia/autonomy/oversight", api_celestia_autonomy_oversight, methods=["POST"]),
+        Route("/api/celestia/autonomy/pulse", api_celestia_autonomy_pulse, methods=["POST"]),
+        Route("/api/celestia/blackboard", api_celestia_blackboard, methods=["GET", "POST"]),
+        Route("/api/celestia/audit", api_celestia_audit, methods=["GET"]),
         Route("/api/telemetry/token-savings", api_token_savings_get, methods=["GET"]),
         Route("/api/telemetry/token-savings", api_token_savings_patch, methods=["PATCH"]),
         Route("/mobile", mobile_pwa, methods=["GET"]),

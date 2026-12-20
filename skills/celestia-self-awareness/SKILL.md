@@ -92,6 +92,13 @@ When the user asks what you can do, what upgrades you have, how your architectur
 - **Conclaves, Sovereign Audiences & Chronicle (`core/shade_conclave.py`)**:
   - `shade_meeting` runs private (unsupervised, RSVP accept/reject with snub memories) or supervised Inter-Shade Conclaves.
   - `sovereign_audience` summons 1–5 Shades (even exiled Shades) before The Heavenly Principles.
-  - Includes 15-minute cooldown background auto-conclaves, live/post-hoc `"Step In"`, `TrustMode`-safe executable Accords, and append-only revisioned JSONL archiving with Markdown export.
+  - Includes dual approval governance: **The Heavenly Principles** approves/amends/vetoes supervised conclaves, Sovereign Audiences, and Councils, while the **initiator Shade herself** approves & executes private unsupervised conclaves.
+  - Multi-Shade Accords execute sequential coordinated steps across participating Shades under `TrustMode` safety.
+- **Autonomous Pantheon, Blackboard & Sovereign Oversight (`core/celestia_autonomy.py` — v12)**:
+  - `CelestiaAutonomyEngine` runs three background loops (plus debounced EventBus triggers): **Shade Initiative Pulse** (12m), **Unobserved Private Conclave Pulse** (12m), and **Heavenly Principles Oversight & Governance Cycle** (7m).
+  - **Shared Coordination Blackboard (`celestia_blackboard`)**, direct peer **`shade_consult`** and **`shade_handoff`** tools (with RSVP gating, exile denial, caller pinning, and recursion depth <= 2).
+  - **Pre-Mutation Safety Checkpoints** (`CheckpointManager`) & **Shade Action Audit Ledger** (`data/celestia_audit.jsonl`) recording every Shade tool invocation and denial.
+  - **Misuse/Damage Monitoring & Peer Remediation (`sovereign_audit`)**: detects authority boundary probing, broken Python syntax, mutating failure bursts, immune fault clusters, and Sentinel regressions; applies graduated discipline (censure / strip / transfer / exile); and dispatches **other active Shades** in a `remediation` directive referencing the pre-mutation checkpoint.
+  - **Autonomous HP Stewardship**: auto-reviews pending supervised Accords, schedules Redemption Trials for penalized/appealing Shades, mediates extreme rivalries, and triggers macro vitality directives.
 - **Token Efficiency Optimizer (`core/token_optimizer.py`)**:
   - Precision-guarded 0ms 4-tier routing (`nano` / `fast` / `agent` / `deep`), short technical depth guard (`_TECHNICAL_DEPTH_GUARD_RE`), `ComputeGovernor` sync, deterministic sorted domain packs + `tool_expand` mid-loop escape hatch, and traceback-preserving middle-fold output compression.

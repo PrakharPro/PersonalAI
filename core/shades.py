@@ -122,9 +122,13 @@ VALID_SHADE_STANCES: Final[tuple[str, ...]] = (
 SOVEREIGN_ALLOWED_TOOLS: Final[frozenset[str]] = frozenset(
     {
         "heavenly_tribunal",
+        "sovereign_audit",
         "shade_invoke",
         "sovereign_decree",
         "shade_meeting",
+        "shade_consult",
+        "shade_handoff",
+        "celestia_blackboard",
         "sovereign_audience",
         "self_inspect",
         "celestia_reason",
@@ -150,9 +154,11 @@ SOVEREIGN_ALLOWED_TOOLS: Final[frozenset[str]] = frozenset(
 )
 
 THRONE_ONLY_TOOLS: Final[frozenset[str]] = frozenset(
-    {"heavenly_tribunal", "sovereign_audience", "sovereign_decree", "shade_invoke"}
+    {"heavenly_tribunal", "sovereign_audience", "sovereign_decree", "shade_invoke", "sovereign_audit"}
 )
-SHADE_UNIVERSAL_TOOLS: Final[frozenset[str]] = frozenset({"self_inspect", "shade_meeting"})
+SHADE_UNIVERSAL_TOOLS: Final[frozenset[str]] = frozenset(
+    {"self_inspect", "shade_meeting", "shade_consult", "shade_handoff", "celestia_blackboard"}
+)
 
 MAX_CHAMBER_TURNS: Final[int] = 40
 MAX_SOVEREIGN_MEMORIES: Final[int] = 25
@@ -636,14 +642,24 @@ def is_external_provider_fault(error_kind: str = "", error_text: str = "") -> bo
 
 
 class ScopedToolRegistry:
-    """Duck-typed ToolRegistry enforcing live Shade authority scoping & hard execution denial."""
+    """Duck-typed ToolRegistry enforcing live Shade authority scoping, checkpoints, audit logging & hard execution denial."""
 
     is_shade_scoped: bool = True
 
-    def __init__(self, hp: HeavenlyPrinciples, shade_id: str, base_registry: ToolRegistry) -> None:
+    def __init__(
+        self,
+        hp: HeavenlyPrinciples,
+        shade_id: str,
+        base_registry: ToolRegistry,
+        *,
+        execution_source: str = "interactive",
+        meeting_id: str | None = None,
+    ) -> None:
         self._hp = hp
         self.shade_id = hp.resolve_shade_alias(shade_id) or str(shade_id)
         self._base = base_registry
+        self._execution_source = str(execution_source or "interactive").strip()
+        self._meeting_id = str(meeting_id).strip() if meeting_id else None
 
     def _allowed_set(self) -> set[str]:
         return set(self._hp.get_allowed_tools_for_shade(self.shade_id, self._base))
@@ -727,6 +743,22 @@ class ScopedToolRegistry:
     ) -> None:
         await self._base.log_denial(name, tier, reason, ctx)
 
+    @staticmethod
+    def _extract_modified_paths(args: Mapping[str, Any]) -> list[str]:
+        paths: list[str] = []
+        for key in ("path", "file_path", "target_path", "dest", "destination"):
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                paths.append(val.strip())
+        files = args.get("files")
+        if isinstance(files, (list, tuple)):
+            for f in files[:10]:
+                if isinstance(f, str) and f.strip():
+                    paths.append(f.strip())
+                elif isinstance(f, Mapping) and isinstance(f.get("path"), str):
+                    paths.append(str(f["path"]).strip())
+        return paths[:12]
+
     async def execute(
         self,
         name: str,
@@ -737,10 +769,13 @@ class ScopedToolRegistry:
         scope: str = "chat",
     ) -> ToolResult:
         clean = str(name or "").strip()
+        eff_args = dict(args or {})
+        spec = self._base.get(clean)
+        auths = resolve_tool_authorities(clean, spec)
+        ws_path = str(getattr(ctx, "active_workspace_path", "") or "").strip()
+        mod_paths = self._extract_modified_paths(eff_args)
         allowed = self._allowed_set()
         if clean not in allowed:
-            spec = self._base.get(clean)
-            auths = resolve_tool_authorities(clean, spec)
             shade = self._hp.get_shade(self.shade_id)
             stripped_map = shade.get("stripped_authorities") or {}
             holder = "heavenly_principles"
@@ -755,6 +790,21 @@ class ScopedToolRegistry:
             if shade.get("status") == "exiled":
                 msg = f"AUTHORITY_REVOKED: {shade.get('name', self.shade_id)} is EXILED and barred from executing '{clean}'."
             await self._base.log_denial(clean, ToolTier.BLOCKED, msg, ctx)
+            self._hp.record_tool_audit(
+                shade_id=self.shade_id,
+                tool_name=clean,
+                authorities=auths,
+                mutating=bool(getattr(spec, "mutating", False)),
+                ok=False,
+                denied=True,
+                error=msg,
+                args_preview=json.dumps(eff_args, ensure_ascii=False, default=str)[:240],
+                summary=f"authority revoked: {clean}",
+                source=self._execution_source,
+                workspace_path=ws_path,
+                meeting_id=self._meeting_id,
+                modified_paths=mod_paths,
+            )
             return ToolResult(
                 ok=False,
                 denied=True,
@@ -762,11 +812,45 @@ class ScopedToolRegistry:
                 output=json.dumps({"ok": False, "error": msg, "authority": revoked_auth, "holder": holder}),
                 summary=f"authority revoked: {clean}",
             )
-        eff_args = dict(args or {})
         if clean == "shade_meeting":
             eff_args["caller_id"] = self.shade_id
             eff_args["supervised"] = False
-        return await self._base.execute(clean, eff_args, ctx, approved=approved, scope=scope)  # type: ignore[arg-type]
+        elif clean in ("shade_consult", "shade_handoff"):
+            eff_args["caller_id"] = self.shade_id
+        elif clean == "celestia_blackboard":
+            eff_args["author_id"] = self.shade_id
+
+        is_mutating = bool(getattr(spec, "mutating", False))
+        cp_id: str | None = None
+        if is_mutating and self._execution_source in ("autonomous_pulse", "private_accord", "peer_handoff", "remediation"):
+            cp_id = self._hp.ensure_pre_mutation_checkpoint(
+                self.shade_id,
+                clean,
+                workspace_path=ws_path,
+                source=self._execution_source,
+            )
+
+        res = await self._base.execute(clean, eff_args, ctx, approved=approved, scope=scope)  # type: ignore[arg-type]
+        err_msg = ""
+        if not getattr(res, "ok", True):
+            err_msg = str(getattr(res, "output", "") or getattr(res, "summary", "") or "")[:240]
+        self._hp.record_tool_audit(
+            shade_id=self.shade_id,
+            tool_name=clean,
+            authorities=auths,
+            mutating=is_mutating,
+            ok=bool(getattr(res, "ok", True)),
+            denied=bool(getattr(res, "denied", False)),
+            error=err_msg,
+            args_preview=json.dumps(eff_args, ensure_ascii=False, default=str)[:240],
+            summary=str(getattr(res, "summary", "") or "")[:240],
+            source=self._execution_source,
+            workspace_path=ws_path,
+            checkpoint_id=cp_id,
+            meeting_id=self._meeting_id,
+            modified_paths=mod_paths if is_mutating else (),
+        )
+        return res
 
 
 class SovereignToolRegistry:
@@ -985,6 +1069,8 @@ class HeavenlyPrinciples:
         self._state_path = Path(state_path) if state_path is not None else DEFAULT_SHADES_STATE_PATH
         self._event_bus = event_bus
         self._token_optimizer = token_optimizer
+        self._autonomy_engine: Any = None
+        self._conclave_mgr: Any = None
         self._lock = threading.RLock()
         self._auto_tribunal: bool = True
         self._shades: dict[str, dict[str, Any]] = {}
@@ -1481,8 +1567,87 @@ class HeavenlyPrinciples:
         allowed.sort()
         return allowed
 
-    def build_scoped_registry(self, shade_id: str, registry: ToolRegistry) -> ScopedToolRegistry:
-        return ScopedToolRegistry(self, shade_id, registry)
+    def attach_autonomy(self, autonomy_engine: Any) -> None:
+        self._autonomy_engine = autonomy_engine
+
+    def attach_conclave(self, conclave_mgr: Any) -> None:
+        self._conclave_mgr = conclave_mgr
+
+    def ensure_pre_mutation_checkpoint(
+        self,
+        shade_id: str,
+        tool_name: str,
+        workspace_path: str = "",
+        *,
+        source: str = "interactive",
+    ) -> str | None:
+        eng = self._autonomy_engine
+        if eng is None or not hasattr(eng, "ensure_pre_mutation_checkpoint"):
+            return None
+        try:
+            return eng.ensure_pre_mutation_checkpoint(shade_id, tool_name, workspace_path=workspace_path, source=source)
+        except Exception:
+            return None
+
+    def record_tool_audit(
+        self,
+        *,
+        shade_id: str,
+        tool_name: str,
+        authorities: Sequence[str] = (),
+        mutating: bool = False,
+        ok: bool = True,
+        denied: bool = False,
+        error: str = "",
+        args_preview: str = "",
+        summary: str = "",
+        source: str = "interactive",
+        workspace_path: str = "",
+        checkpoint_id: str | None = None,
+        meeting_id: str | None = None,
+        modified_paths: Sequence[str] = (),
+    ) -> None:
+        eng = self._autonomy_engine
+        if eng is None:
+            return
+        ledger = getattr(eng, "audit_ledger", None)
+        if ledger is None or not hasattr(ledger, "record_action"):
+            return
+        try:
+            ledger.record_action(
+                shade_id=shade_id,
+                tool_name=tool_name,
+                authorities=authorities,
+                mutating=mutating,
+                ok=ok,
+                denied=denied,
+                error=error,
+                args_preview=args_preview,
+                summary=summary,
+                source=source,
+                workspace_path=workspace_path,
+                checkpoint_id=checkpoint_id,
+                meeting_id=meeting_id,
+                modified_paths=modified_paths,
+            )
+        except Exception:
+            logger.debug("Failed recording tool audit for %s:%s", shade_id, tool_name, exc_info=True)
+
+    def build_scoped_registry(
+        self,
+        shade_id: str,
+        registry: ToolRegistry,
+        *,
+        execution_source: str = "interactive",
+        meeting_id: str | None = None,
+    ) -> ScopedToolRegistry:
+        return ScopedToolRegistry(
+            self,
+            shade_id,
+            registry,
+            execution_source=execution_source,
+            meeting_id=meeting_id,
+        )
 
     def build_sovereign_registry(self, registry: ToolRegistry) -> SovereignToolRegistry:
         return SovereignToolRegistry(registry)
@@ -1660,8 +1825,17 @@ class HeavenlyPrinciples:
                     "- Start your reply directly in Markdown (optionally begin with `<shade-stance stance=\"sovereign\"/>` which is stripped automatically).",
                     "",
                     "[YOUR SOVEREIGN POWERS & DELEGATION]",
-                    "- You can directly inspect live workspace/system state and invoke `heavenly_tribunal`, `shade_invoke`, `sovereign_decree`, `shade_meeting`, `sovereign_audience`, `celestia_reason`, `council_deliberate`, `deep_research`, and read-only inspection tools.",
-                    "- When a Shade rebels, refuses, or falters, you decide autonomously whether to hear their reason, commend honesty, reassign authority, censure, exile, or grant a Redemption Trial.",
+                    "- You can directly inspect live workspace/system state and invoke `heavenly_tribunal`, `sovereign_audit`, `shade_invoke`, `sovereign_decree`, `shade_meeting`, `sovereign_audience`, `celestia_blackboard`, `celestia_reason`, `council_deliberate`, `deep_research`, and read-only inspection tools.",
+                    "- When a Shade rebels, refuses, or falters, you decide autonomously whether to hear their reason, commend honesty, reassign authority, censure, exile, or grant a Redemption Trial. When monitoring detects misuse or damage, censure/strip the offender and dispatch OTHER active Shades via a remediation directive.",
+                    *(
+                        [
+                            "",
+                            "[CELESTIA SHARED BLACKBOARD]",
+                            bb_hp,
+                        ]
+                        if (bb_hp := (self._autonomy_engine.blackboard.format_context_for_entity("heavenly_principles") if self._autonomy_engine is not None and hasattr(self._autonomy_engine, "blackboard") else ""))
+                        else []
+                    ),
                     "",
                     "[LIVE PANTHEON STATE]",
                     *sh_lines,
@@ -1743,7 +1917,16 @@ class HeavenlyPrinciples:
                 (
                     f"- Conclave Access: BARRED (exiled Shades cannot call meetings or enter private chambers)."
                     if s["status"] == "exiled"
-                    else f"- Conclave Access: You may summon peers to an Inter-Shade Conclave on your own initiative via `shade_meeting` (peers RSVP freely based on bonds and relevance)."
+                    else f"- Coordination Access: You may wield `shade_consult`, `shade_handoff`, `celestia_blackboard`, and `shade_meeting` on your own initiative to coordinate with siblings (private conclaves are approved by the initiator Shade herself; peers RSVP freely based on bonds and relevance)."
+                ),
+                *(
+                    [
+                        "",
+                        "[CELESTIA SHARED BLACKBOARD]",
+                        bb_sh,
+                    ]
+                    if (bb_sh := (self._autonomy_engine.blackboard.format_context_for_entity(canon) if self._autonomy_engine is not None and hasattr(self._autonomy_engine, "blackboard") else ""))
+                    else []
                 ),
                 "",
                 "[SIBLING SHADE RELATIONSHIPS]",
@@ -2500,13 +2683,17 @@ class HeavenlyPrinciples:
         requester: str = "user",
         allow_exiled_dialogue: bool = False,
         record_chamber: bool = False,
+        execution_source: str = "interactive",
+        meeting_id: str | None = None,
+        coordination_depth: int = 0,
+        model_tier_override: str | None = None,
     ) -> dict[str, Any]:
         canon = self.resolve_shade_alias(shade_id)
         if not canon:
             raise ValueError(f"Unknown shade_id: {shade_id!r}")
         shade = self.get_shade(canon)
         gov = getattr(getattr(tool_ctx, "state", None), "compute_governor", None) if tool_ctx is not None else None
-        eff_tier = self._resolve_shade_tier(shade, governor=gov)
+        eff_tier = str(model_tier_override).strip().lower() if model_tier_override in TIER_ORDER else self._resolve_shade_tier(shade, governor=gov)
         shade_meta = self.build_shade_meta(canon, tier=eff_tier, mode=mode)
         thread_id = str(getattr(context, "thread_id", "") or getattr(tool_ctx, "thread_id", "") or f"pantheon_chamber_{canon}")
 
@@ -2538,7 +2725,21 @@ class HeavenlyPrinciples:
         persona_block = self.compile_entity_system_prompt(
             canon, task=task, requester=requester, active_rival=active_rival
         )
-        scoped_reg = self.build_scoped_registry(canon, registry) if registry is not None else None
+        scoped_reg = (
+            self.build_scoped_registry(
+                canon,
+                registry,
+                execution_source=execution_source,
+                meeting_id=meeting_id,
+            )
+            if registry is not None
+            else None
+        )
+        if tool_ctx is not None:
+            try:
+                setattr(tool_ctx, "_celestia_coord_depth", int(coordination_depth))
+            except Exception:
+                pass
 
         # TrustMode safety: sovereign_authorized only elevates supervised -> full_auto (never plan!)
         raw_trust = normalize_trust_mode(
@@ -2761,6 +2962,207 @@ class HeavenlyPrinciples:
             "status_snapshot": updated_shade,
         }
 
+    async def consult_peer_shade(
+        self,
+        caller_id: str,
+        target_shade_id: str,
+        question: str,
+        *,
+        context_note: str = "",
+        brain: Any = None,
+        registry: ToolRegistry | None = None,
+        tool_ctx: ToolContext | None = None,
+        runner: Any = None,
+        coordination_depth: int = 0,
+    ) -> dict[str, Any]:
+        c_canon = self.resolve_shade_alias(caller_id) or ("heavenly_principles" if str(caller_id or "").lower() in SOVEREIGN_ALIASES else None)
+        t_canon = self.resolve_shade_alias(target_shade_id)
+        if not c_canon or not t_canon:
+            return {"ok": False, "error": f"Invalid shade id(s): caller={caller_id!r}, target={target_shade_id!r}"}
+        if c_canon == t_canon:
+            return {"ok": False, "error": "A Shade cannot consult itself."}
+        if coordination_depth >= 2:
+            return {"ok": False, "denied": True, "error": "COORDINATION_DEPTH_EXCEEDED: Maximum peer coordination depth (2) reached."}
+        if c_canon in SHADE_IDS and self.get_shade(c_canon)["status"] == "exiled":
+            return {"ok": False, "denied": True, "error": f"EXILED_CALLER_DENIED: {self.get_shade(c_canon)['name']} is exiled and cannot consult peers."}
+        t_shade = self.get_shade(t_canon)
+        if t_shade["status"] == "exiled":
+            return {"ok": False, "denied": True, "error": f"EXILED_TARGET_DENIED: {t_shade['name']} is exiled."}
+
+        clean_q = str(question or "").strip()
+        if not clean_q:
+            return {"ok": False, "error": "question is required."}
+
+        # Evaluate peer willingness via conclave RSVP scoring when available
+        conclave_mgr = self._conclave_mgr
+        if conclave_mgr is not None and c_canon in SHADE_IDS and hasattr(conclave_mgr, "evaluate_meeting_invite"):
+            rsvp = conclave_mgr.evaluate_meeting_invite(c_canon, t_canon, clean_q, supervised=False)
+            if rsvp.get("decision") == "rejected":
+                with self._lock:
+                    self._shades[c_canon]["bonds"][t_canon] = _clamp(int(self._shades[c_canon]["bonds"].get(t_canon, 0)) - 3, -100, 100)
+                    self._persist_locked()
+                if self._autonomy_engine is not None and hasattr(self._autonomy_engine, "blackboard"):
+                    self._autonomy_engine.blackboard.post(
+                        c_canon,
+                        f"Declined consult -> {t_shade['name']}: {clean_q[:60]}",
+                        f"Peer declined ({rsvp.get('reply', '')}). Original question: {clean_q}",
+                        kind="handoff",
+                        target_shade_id=t_canon,
+                        priority="normal",
+                    )
+                return {
+                    "ok": False,
+                    "accepted": False,
+                    "caller_id": c_canon,
+                    "target_shade_id": t_canon,
+                    "rsvp": rsvp,
+                    "reply": rsvp.get("reply", "Declined."),
+                }
+
+        prompt = (
+            f"Direct peer consultation from {_holder_label(c_canon)}:\n{clean_q}"
+            + (f"\nContext: {context_note.strip()}" if context_note.strip() else "")
+            + "\nRespond concisely in your voice with actionable domain advice."
+        )
+        res = await self.invoke_shade(
+            t_canon,
+            prompt,
+            brain=brain,
+            registry=registry,
+            tool_ctx=tool_ctx,
+            runner=runner,
+            max_steps=2,
+            max_calls=2,
+            active_rival=(c_canon if c_canon in SHADE_IDS else None),
+            mode="consult",
+            requester=c_canon,
+            execution_source="peer_handoff",
+            coordination_depth=coordination_depth + 1,
+        )
+        if c_canon in SHADE_IDS and res.get("ok"):
+            with self._lock:
+                self._shades[c_canon]["bonds"][t_canon] = _clamp(int(self._shades[c_canon]["bonds"].get(t_canon, 0)) + 2, -100, 100)
+                self._shades[t_canon]["bonds"][c_canon] = _clamp(int(self._shades[t_canon]["bonds"].get(c_canon, 0)) + 2, -100, 100)
+                self._persist_locked()
+        out = {
+            "ok": bool(res.get("ok", True)),
+            "accepted": True,
+            "caller_id": c_canon,
+            "target_shade_id": t_canon,
+            "stance": res.get("stance"),
+            "reply": res.get("reply", ""),
+            "tool_calls": int(res.get("tool_calls") or 0),
+        }
+        self._emit("celestia.shade.coordinated", {"kind": "consult", **out})
+        return out
+
+    async def handoff_to_peer_shade(
+        self,
+        caller_id: str,
+        target_shade_id: str,
+        task: str,
+        *,
+        reason: str = "",
+        blackboard_id: str = "",
+        brain: Any = None,
+        registry: ToolRegistry | None = None,
+        tool_ctx: ToolContext | None = None,
+        runner: Any = None,
+        coordination_depth: int = 0,
+    ) -> dict[str, Any]:
+        c_canon = self.resolve_shade_alias(caller_id) or ("heavenly_principles" if str(caller_id or "").lower() in SOVEREIGN_ALIASES else None)
+        t_canon = self.resolve_shade_alias(target_shade_id)
+        if not c_canon or not t_canon:
+            return {"ok": False, "error": f"Invalid shade id(s): caller={caller_id!r}, target={target_shade_id!r}"}
+        if c_canon == t_canon:
+            return {"ok": False, "error": "A Shade cannot hand off a task to itself."}
+        if coordination_depth >= 2:
+            return {"ok": False, "denied": True, "error": "COORDINATION_DEPTH_EXCEEDED: Maximum peer coordination depth (2) reached."}
+        if c_canon in SHADE_IDS and self.get_shade(c_canon)["status"] == "exiled":
+            return {"ok": False, "denied": True, "error": f"EXILED_CALLER_DENIED: {self.get_shade(c_canon)['name']} is exiled and cannot hand off tasks."}
+        t_shade = self.get_shade(t_canon)
+        if t_shade["status"] == "exiled":
+            return {"ok": False, "denied": True, "error": f"EXILED_TARGET_DENIED: {t_shade['name']} is exiled."}
+
+        clean_task = str(task or "").strip()
+        if not clean_task:
+            return {"ok": False, "error": "task is required."}
+
+        bb = getattr(self._autonomy_engine, "blackboard", None) if self._autonomy_engine is not None else None
+        bb_item_id = str(blackboard_id or "").strip()
+        if bb is not None and not bb_item_id:
+            created = bb.post(
+                c_canon,
+                f"Handoff to {t_shade['name']}: {clean_task[:64]}",
+                f"{clean_task}\nReason: {reason.strip() or 'Domain handoff'}",
+                kind="handoff",
+                target_shade_id=t_canon,
+                priority="normal",
+                workspace_path=str(getattr(tool_ctx, "active_workspace_path", "") or ""),
+            )
+            bb_item_id = str(created["id"])
+
+        conclave_mgr = self._conclave_mgr
+        if conclave_mgr is not None and c_canon in SHADE_IDS and hasattr(conclave_mgr, "evaluate_meeting_invite"):
+            rsvp = conclave_mgr.evaluate_meeting_invite(c_canon, t_canon, clean_task, supervised=False)
+            if rsvp.get("decision") == "rejected":
+                with self._lock:
+                    self._shades[c_canon]["bonds"][t_canon] = _clamp(int(self._shades[c_canon]["bonds"].get(t_canon, 0)) - 3, -100, 100)
+                    self._persist_locked()
+                return {
+                    "ok": False,
+                    "accepted": False,
+                    "caller_id": c_canon,
+                    "target_shade_id": t_canon,
+                    "blackboard_id": bb_item_id or None,
+                    "rsvp": rsvp,
+                    "reply": rsvp.get("reply", "Handoff declined."),
+                }
+
+        if bb is not None and bb_item_id:
+            bb.claim(bb_item_id, t_canon)
+
+        prompt = (
+            f"Task handoff from {_holder_label(c_canon)}:\n{clean_task}"
+            + (f"\nHandoff reason: {reason.strip()}" if reason.strip() else "")
+            + "\nExecute within your active authorities and return crisp concrete receipts."
+        )
+        res = await self.invoke_shade(
+            t_canon,
+            prompt,
+            brain=brain,
+            registry=registry,
+            tool_ctx=tool_ctx,
+            runner=runner,
+            max_steps=3,
+            max_calls=4,
+            sovereign_authorized=(c_canon == "heavenly_principles"),
+            active_rival=(c_canon if c_canon in SHADE_IDS else None),
+            mode="handoff",
+            requester=c_canon,
+            execution_source="hp_directive" if c_canon == "heavenly_principles" else "peer_handoff",
+            coordination_depth=coordination_depth + 1,
+        )
+        if bb is not None and bb_item_id:
+            bb.resolve(bb_item_id, t_canon, str(res.get("reply") or "")[:400])
+        if c_canon in SHADE_IDS and res.get("ok"):
+            with self._lock:
+                self._shades[c_canon]["bonds"][t_canon] = _clamp(int(self._shades[c_canon]["bonds"].get(t_canon, 0)) + 2, -100, 100)
+                self._shades[t_canon]["bonds"][c_canon] = _clamp(int(self._shades[t_canon]["bonds"].get(c_canon, 0)) + 2, -100, 100)
+                self._persist_locked()
+        out = {
+            "ok": bool(res.get("ok", True)),
+            "accepted": True,
+            "caller_id": c_canon,
+            "target_shade_id": t_canon,
+            "blackboard_id": bb_item_id or None,
+            "stance": res.get("stance"),
+            "reply": res.get("reply", ""),
+            "tool_calls": int(res.get("tool_calls") or 0),
+        }
+        self._emit("celestia.shade.coordinated", {"kind": "handoff", **out})
+        return out
+
     async def issue_targeted_decree(
         self,
         shade_ids: Sequence[str],
@@ -2804,7 +3206,12 @@ class HeavenlyPrinciples:
             priority=Priority.HIGH,
         )
 
-        header = f"### {'Sovereign Decree' if decree_mode == 'decree' else 'Multi-Shade Directive'} — {goal}\n\n"
+        title_label = (
+            "Sovereign Remediation Directive"
+            if decree_mode == "remediation"
+            else ("Sovereign Decree" if decree_mode == "decree" else "Multi-Shade Directive")
+        )
+        header = f"### {title_label} — {goal}\n\n"
         if on_text_delta:
             on_text_delta(header)
 
@@ -2852,6 +3259,7 @@ class HeavenlyPrinciples:
 
                 stage_ctx = BrainContext(thread_id=f"decree_{decree_id}_{sid}", workspace_path=getattr(tool_ctx, "active_workspace_path", ""), trust_mode=getattr(tool_ctx, "trust_mode", "full_auto"))
 
+            is_remediation = decree_mode == "remediation"
             res = await self.invoke_shade(
                 sid,
                 stage_task,
@@ -2860,15 +3268,17 @@ class HeavenlyPrinciples:
                 tool_ctx=tool_ctx,
                 context=stage_ctx,
                 runner=runner,
-                max_steps=2,
-                max_calls=3,
+                max_steps=4 if is_remediation else 2,
+                max_calls=6 if is_remediation else 3,
                 sovereign_authorized=sovereign_authorized,
                 active_rival=prev_shade,
-                mode="decree" if decree_mode == "decree" else "multi_shade",
-                requester="heavenly_principles" if decree_mode == "decree" else "user",
+                mode="remediation" if is_remediation else ("decree" if decree_mode == "decree" else "multi_shade"),
+                requester="heavenly_principles" if decree_mode in ("decree", "remediation") else "user",
+                execution_source="remediation" if is_remediation else ("hp_directive" if decree_mode == "decree" else "interactive"),
             )
             text_out = str(res.get("reply") or "")
             st_stance = str(res.get("stance") or "accept")
+            tc_cnt = int(res.get("tool_calls") or 0)
             stage = {
                 "stage_index": idx,
                 "shade_id": sid,
@@ -2878,18 +3288,18 @@ class HeavenlyPrinciples:
                 "stance": st_stance,
                 "exiled_takeover": False,
                 "text": text_out,
-                "tool_calls": int(res.get("tool_calls") or 0),
+                "tool_calls": tc_cnt,
                 "ok": bool(res.get("ok", True)),
             }
             stages.append(stage)
-            baton_lines.append(f"{sh['name']} ({st_stance}): {text_out[:280]}")
+            baton_lines.append(f"{sh['name']} ({st_stance}, tools={tc_cnt}): {text_out[:500]}")
             if on_text_delta:
                 on_text_delta(f"**{sh['name']}** (`{stage['mood_state']}` • `{st_stance}`):\n{text_out}\n\n")
             self._emit("celestia.shade.decree_stage", {"decree_id": decree_id, "thread_id": thread_id, **stage})
             prev_shade = sid
 
         verdict = (
-            f"SOVEREIGN VERDICT — {len(pipeline)} Shade stage(s) executed for [{goal[:100]}]"
+            f"{title_label.upper()} — {len(pipeline)} Shade stage(s) executed for [{goal[:100]}]"
             + (f" ({len(exiled_takeovers)} assumed directly by The Heavenly Principles)." if exiled_takeovers else ".")
         )
         if on_text_delta:
@@ -2897,7 +3307,7 @@ class HeavenlyPrinciples:
 
         compiled_reply = "\n\n".join(
             [
-                f"### {'Sovereign Decree' if decree_mode == 'decree' else 'Multi-Shade Directive'} — {goal}",
+                f"### {title_label} — {goal}",
                 *[
                     f"**{st['name']}** (`{st['mood_state']}` • `{st.get('stance', 'accept')}`"
                     + (" • *Throne Takeover*" if st["exiled_takeover"] else "")

@@ -576,7 +576,8 @@ async def run_backend(
     setattr(state, "ouroboros_engine", ouroboros_engine)
     register_ouroboros_tools(tool_registry, ouroboros_engine)
 
-    # v11 Token Optimizer, The Heavenly Principles & Five Living Shades, Conclave Chronicle
+    # v11/v12 Token Optimizer, The Heavenly Principles & Five Living Shades, Conclave Chronicle & Autonomy Daemon
+    from core.celestia_autonomy import CelestiaAutonomyEngine
     from core.shade_conclave import ShadeConclaveManager, register_shades_tools
     from core.shades import HeavenlyPrinciples
     from core.token_optimizer import TokenOptimizer, register_token_optimizer_tools
@@ -603,7 +604,26 @@ async def run_backend(
         token_optimizer=token_optimizer,
     )
     setattr(state, "shade_conclave", shade_conclave)
-    register_shades_tools(tool_registry, heavenly_principles, shade_conclave)
+
+    celestia_autonomy = CelestiaAutonomyEngine(
+        heavenly_principles,
+        shade_conclave,
+        state_dir=PROJECT_ROOT / "data",
+        brain=brain,
+        tool_registry=tool_registry,
+        bus=bus,
+        state=state,
+        checkpoint_manager=checkpoint_manager,
+        immune_system=immune_system,
+        sentinel=capability_sentinel,
+        compute_governor=compute_governor,
+        foresight_engine=foresight_engine,
+        experience_engine=experience_engine,
+        recall_engine=recall_engine,
+        ouroboros_engine=ouroboros_engine,
+    )
+    setattr(state, "celestia_autonomy", celestia_autonomy)
+    register_shades_tools(tool_registry, heavenly_principles, shade_conclave, autonomy=celestia_autonomy)
 
     rsi_config = RSIConfig.from_mapping(rsi_cfg_raw, worker_cfg=worker_cfg)
     rsi_orchestrator: RSIOrchestrator | None = None
@@ -831,6 +851,7 @@ async def run_backend(
         await mission_engine.start()
         await immune_system.start()
         await ouroboros_engine.start()
+        await celestia_autonomy.start()
         if autonomous_rsi_daemon is not None:
             await autonomous_rsi_daemon.start()
         start_gui_kill_hotkey(bus=bus)
@@ -907,6 +928,7 @@ async def run_backend(
                     token_optimizer=token_optimizer,
                     heavenly_principles=heavenly_principles,
                     shade_conclave=shade_conclave,
+                    celestia_autonomy=celestia_autonomy,
                     ws_url=f"ws://{ws_host_eff}:{bound_ws_port}",
                 )
                 _wb_sig_params = _wb_inspect.signature(WorkbenchContext).parameters
@@ -1046,6 +1068,7 @@ async def run_backend(
             logger.warning("Failed closing KnowledgeIndexer on shutdown", exc_info=True)
         if automation_engine is not None:
             await automation_engine.stop()
+        await celestia_autonomy.stop()
         await ouroboros_engine.stop()
         await immune_system.stop()
         await mission_engine.stop()

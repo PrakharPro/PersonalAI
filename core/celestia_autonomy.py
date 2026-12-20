@@ -1,0 +1,1877 @@
+from __future__ import annotations
+
+import ast
+import asyncio
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import threading
+import time
+from typing import Any, Final, TYPE_CHECKING
+import uuid
+
+from core.bus import Event, Priority
+from core.tools.policy import normalize_trust_mode
+from core.tools.registry import ToolContext
+
+if TYPE_CHECKING:
+    from core.shade_conclave import ShadeConclaveManager
+    from core.shades import HeavenlyPrinciples
+
+logger = logging.getLogger("desktop_friend.celestia_autonomy")
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_STATE_DIR = PROJECT_ROOT / "data"
+
+SHADE_IDS: Final[tuple[str, ...]] = ("reason", "space", "time", "life", "death")
+AUTONOMOUS_SOURCES: Final[frozenset[str]] = frozenset(
+    {"autonomous_pulse", "private_accord", "peer_handoff", "remediation"}
+)
+VALID_BB_KINDS: Final[tuple[str, ...]] = (
+    "finding",
+    "handoff",
+    "directive",
+    "warning",
+    "remediation",
+)
+VALID_BB_PRIORITIES: Final[tuple[str, ...]] = ("low", "normal", "high", "critical")
+_PRIO_RANK: Final[dict[str, int]] = {"low": 0, "normal": 1, "high": 2, "critical": 3}
+
+MAX_BLACKBOARD_ITEMS: Final[int] = 120
+MAX_AUDIT_ENTRIES: Final[int] = 300
+MAX_OVERSIGHT_REPORTS: Final[int] = 50
+CHECKPOINT_DEBOUNCE_S: Final[float] = 60.0
+EVENT_WAKE_DEBOUNCE_S: Final[float] = 10.0
+MEDIATION_COOLDOWN_S: Final[float] = 3600.0
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _write_json_atomic(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _emit_bus(bus: Any, topic: str, payload: dict[str, Any], priority: Priority = Priority.NORMAL) -> None:
+    if bus is None:
+        return
+    ev = Event(topic=topic, payload=payload, source="celestia_autonomy", priority=priority)
+    if hasattr(bus, "emit_nowait"):
+        try:
+            bus.emit_nowait(ev)
+            return
+        except Exception:
+            pass
+    if hasattr(bus, "publish"):
+        try:
+            asyncio.get_running_loop().create_task(bus.publish(ev))
+        except Exception:
+            pass
+
+
+def _parse_json_obj(raw: str) -> dict[str, Any] | None:
+    txt = str(raw or "").strip()
+    if not txt:
+        return None
+    try:
+        from core.brain import _parse_json_object
+
+        parsed = _parse_json_object(txt)
+        if isinstance(parsed, Mapping):
+            return dict(parsed)
+    except Exception:
+        pass
+    m = re.search(r"\{[\s\S]*\}", txt)
+    if not m:
+        return None
+    try:
+        parsed = json.loads(m.group(0))
+        return dict(parsed) if isinstance(parsed, Mapping) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def _parse_iso_epoch(ts: str) -> float:
+    raw = str(ts or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        norm = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        dt = datetime.fromisoformat(norm)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _resolve_shade_token(token: str | None) -> str | None:
+    if not token:
+        return None
+    low = str(token).strip().lstrip("@").lower()
+    aliases = {
+        "reason": "reason",
+        "logos": "reason",
+        "space": "space",
+        "asmoday": "space",
+        "time": "time",
+        "istaroth": "time",
+        "life": "life",
+        "naberius": "life",
+        "death": "death",
+        "ronova": "death",
+    }
+    return aliases.get(low)
+
+
+class CelestiaBlackboard:
+    """Shared persistent coordination blackboard for inter-Shade findings, handoffs, directives, warnings & remediations."""
+
+    def __init__(
+        self,
+        path: Path | str | None = None,
+        *,
+        event_bus: Any = None,
+        max_items: int = MAX_BLACKBOARD_ITEMS,
+    ) -> None:
+        self._path = Path(path) if path is not None else (DEFAULT_STATE_DIR / "celestia_blackboard.json")
+        self._event_bus = event_bus
+        self._max_items = max(20, int(max_items))
+        self._lock = threading.RLock()
+        self._items: list[dict[str, Any]] = []
+        self._load()
+
+    def _load(self) -> None:
+        if not self._path.is_file():
+            return
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+            items = raw.get("items") if isinstance(raw, Mapping) else raw
+            if isinstance(items, list):
+                self._items = [dict(i) for i in items if isinstance(i, Mapping)][-self._max_items :]
+        except Exception:
+            logger.warning("Failed loading Celestia blackboard from %s", self._path, exc_info=True)
+
+    def _persist_locked(self) -> None:
+        try:
+            _write_json_atomic(self._path, {"items": self._items[-self._max_items :]})
+        except Exception:
+            logger.debug("Failed persisting Celestia blackboard to %s", self._path, exc_info=True)
+
+    def post(
+        self,
+        author_id: str,
+        title: str,
+        body: str,
+        *,
+        kind: str = "finding",
+        target_shade_id: str | None = None,
+        priority: str = "normal",
+        workspace_path: str = "",
+        checkpoint_id: str | None = None,
+        related_meeting_id: str | None = None,
+    ) -> dict[str, Any]:
+        clean_kind = str(kind or "finding").strip().lower()
+        if clean_kind not in VALID_BB_KINDS:
+            clean_kind = "finding"
+        clean_prio = str(priority or "normal").strip().lower()
+        if clean_prio not in VALID_BB_PRIORITIES:
+            clean_prio = "normal"
+        raw_auth = str(author_id or "heavenly_principles").strip().lower()
+        eff_author = "heavenly_principles" if raw_auth in ("heavenly_principles", "hp", "throne", "sovereign") else (_resolve_shade_token(raw_auth) or raw_auth)
+        eff_target = _resolve_shade_token(target_shade_id) if target_shade_id else None
+
+        item: dict[str, Any] = {
+            "id": f"bb_{uuid.uuid4().hex[:8]}",
+            "ts": _now_iso(),
+            "kind": clean_kind,
+            "author_id": eff_author,
+            "target_shade_id": eff_target,
+            "title": " ".join(str(title or "").split()).strip()[:160] or "Untitled note",
+            "body": str(body or "").strip()[:1200],
+            "priority": clean_prio,
+            "status": "open",
+            "claimed_by": None,
+            "resolution": "",
+            "workspace_path": str(workspace_path or "").strip(),
+            "checkpoint_id": str(checkpoint_id).strip() if checkpoint_id else None,
+            "related_meeting_id": str(related_meeting_id).strip() if related_meeting_id else None,
+        }
+        with self._lock:
+            self._items.append(item)
+            if len(self._items) > self._max_items:
+                self._items = self._items[-self._max_items :]
+            self._persist_locked()
+            snap = dict(item)
+        _emit_bus(self._event_bus, "celestia.blackboard.updated", {"action": "post", "item": snap})
+        return snap
+
+    def list_items(
+        self,
+        *,
+        status: str | None = None,
+        target_shade_id: str | None = None,
+        kind: str | None = None,
+        limit: int = 40,
+    ) -> list[dict[str, Any]]:
+        t_filter = _resolve_shade_token(target_shade_id) if target_shade_id else None
+        s_filter = str(status or "").strip().lower() or None
+        k_filter = str(kind or "").strip().lower() or None
+        with self._lock:
+            rows = [dict(i) for i in reversed(self._items)]
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            if s_filter and str(r.get("status") or "").lower() != s_filter:
+                continue
+            if t_filter and r.get("target_shade_id") != t_filter:
+                continue
+            if k_filter and str(r.get("kind") or "").lower() != k_filter:
+                continue
+            out.append(r)
+            if len(out) >= max(1, min(200, int(limit or 40))):
+                break
+        return out
+
+    def get_item(self, item_id: str) -> dict[str, Any] | None:
+        iid = str(item_id or "").strip()
+        with self._lock:
+            for it in reversed(self._items):
+                if it.get("id") == iid:
+                    return dict(it)
+        return None
+
+    def claim(self, item_id: str, shade_id: str) -> dict[str, Any] | None:
+        iid = str(item_id or "").strip()
+        actor = _resolve_shade_token(shade_id) or str(shade_id or "").strip().lower()
+        snap: dict[str, Any] | None = None
+        with self._lock:
+            for it in self._items:
+                if it.get("id") == iid:
+                    it["status"] = "claimed"
+                    it["claimed_by"] = actor
+                    self._persist_locked()
+                    snap = dict(it)
+                    break
+        if snap is not None:
+            _emit_bus(self._event_bus, "celestia.blackboard.updated", {"action": "claim", "item": snap})
+        return snap
+
+    def resolve(self, item_id: str, shade_id: str, resolution: str = "") -> dict[str, Any] | None:
+        iid = str(item_id or "").strip()
+        actor = (
+            "heavenly_principles"
+            if str(shade_id or "").strip().lower() in ("heavenly_principles", "hp", "throne", "sovereign")
+            else (_resolve_shade_token(shade_id) or str(shade_id or "").strip().lower())
+        )
+        snap: dict[str, Any] | None = None
+        with self._lock:
+            for it in self._items:
+                if it.get("id") == iid:
+                    it["status"] = "resolved"
+                    it["claimed_by"] = actor
+                    it["resolution"] = str(resolution or "").strip()[:600]
+                    self._persist_locked()
+                    snap = dict(it)
+                    break
+        if snap is not None:
+            _emit_bus(self._event_bus, "celestia.blackboard.updated", {"action": "resolve", "item": snap})
+        return snap
+
+    def count_open(self) -> int:
+        with self._lock:
+            return sum(1 for i in self._items if i.get("status") in ("open", "claimed"))
+
+    def format_context_for_entity(self, entity_id: str, *, max_items: int = 5) -> str:
+        raw = str(entity_id or "").strip().lower()
+        is_hp = raw in ("heavenly_principles", "hp", "throne", "sovereign")
+        canon = "heavenly_principles" if is_hp else (_resolve_shade_token(raw) or raw)
+        with self._lock:
+            active = [dict(i) for i in reversed(self._items) if i.get("status") in ("open", "claimed")]
+        if not active:
+            return ""
+        relevant: list[dict[str, Any]] = []
+        for it in active:
+            if is_hp:
+                relevant.append(it)
+            elif (
+                it.get("target_shade_id") == canon
+                or it.get("author_id") == "heavenly_principles"
+                or it.get("priority") in ("high", "critical")
+                or it.get("target_shade_id") is None
+            ):
+                relevant.append(it)
+        relevant.sort(
+            key=lambda x: (
+                1 if x.get("target_shade_id") == canon else 0,
+                _PRIO_RANK.get(str(x.get("priority") or "normal"), 1),
+                str(x.get("ts") or ""),
+            ),
+            reverse=True,
+        )
+        lines: list[str] = []
+        for it in relevant[: max(1, int(max_items))]:
+            tgt = f" -> {it['target_shade_id']}" if it.get("target_shade_id") else ""
+            cp = f" [cp:{it['checkpoint_id']}]" if it.get("checkpoint_id") else ""
+            title = str(it.get("title") or "")[:72]
+            lines.append(f"- [{it['id']}] ({it['priority']}/{it['kind']}{tgt}) {title}{cp}")
+        block = "\n".join(lines)
+        if len(block) > 580:
+            block = block[:577].rstrip() + "..."
+        return block
+
+
+class ShadeAuditLedger:
+    """Append-only Shade Tool Action Audit Ledger & Sovereign Oversight Report Store."""
+
+    def __init__(
+        self,
+        audit_path: Path | str | None = None,
+        oversight_path: Path | str | None = None,
+        *,
+        max_entries: int = MAX_AUDIT_ENTRIES,
+        max_reports: int = MAX_OVERSIGHT_REPORTS,
+    ) -> None:
+        self._audit_path = Path(audit_path) if audit_path is not None else (DEFAULT_STATE_DIR / "celestia_audit.jsonl")
+        self._oversight_path = Path(oversight_path) if oversight_path is not None else (DEFAULT_STATE_DIR / "celestia_oversight.json")
+        self._max_entries = max(50, int(max_entries))
+        self._max_reports = max(10, int(max_reports))
+        self._lock = threading.RLock()
+        self._entries: list[dict[str, Any]] = []
+        self._reports: list[dict[str, Any]] = []
+        self._load()
+
+    def _load(self) -> None:
+        if self._audit_path.is_file():
+            by_id: dict[str, dict[str, Any]] = {}
+            order: list[str] = []
+            try:
+                for line in self._audit_path.read_text(encoding="utf-8").splitlines():
+                    raw_line = line.strip()
+                    if not raw_line:
+                        continue
+                    try:
+                        rec = json.loads(raw_line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(rec, Mapping):
+                        continue
+                    aid = str(rec.get("id") or "").strip()
+                    if not aid:
+                        continue
+                    if aid not in by_id:
+                        order.append(aid)
+                    by_id[aid] = dict(rec)
+                self._entries = [by_id[aid] for aid in order[-self._max_entries :]]
+            except Exception:
+                logger.warning("Failed loading ShadeAuditLedger from %s", self._audit_path, exc_info=True)
+
+        if self._oversight_path.is_file():
+            try:
+                raw_rep = json.loads(self._oversight_path.read_text(encoding="utf-8"))
+                reps = raw_rep.get("reports") if isinstance(raw_rep, Mapping) else raw_rep
+                if isinstance(reps, list):
+                    self._reports = [dict(r) for r in reps if isinstance(r, Mapping)][-self._max_reports :]
+            except Exception:
+                logger.warning("Failed loading oversight reports from %s", self._oversight_path, exc_info=True)
+
+    def _append_jsonl_locked(self, entry: dict[str, Any]) -> None:
+        try:
+            self._audit_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._audit_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except Exception:
+            logger.debug("Failed appending audit entry %s", entry.get("id"), exc_info=True)
+
+    def record_action(
+        self,
+        *,
+        shade_id: str,
+        tool_name: str,
+        authorities: Sequence[str] = (),
+        mutating: bool = False,
+        ok: bool = True,
+        denied: bool = False,
+        error: str = "",
+        args_preview: str = "",
+        summary: str = "",
+        source: str = "interactive",
+        workspace_path: str = "",
+        checkpoint_id: str | None = None,
+        meeting_id: str | None = None,
+        modified_paths: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        canon = _resolve_shade_token(shade_id) or str(shade_id or "").strip().lower()
+        entry: dict[str, Any] = {
+            "id": f"aud_{uuid.uuid4().hex[:8]}",
+            "ts": _now_iso(),
+            "shade_id": canon,
+            "source": str(source or "interactive").strip(),
+            "tool_name": str(tool_name or "").strip(),
+            "authorities": [str(a) for a in authorities],
+            "mutating": bool(mutating),
+            "ok": bool(ok),
+            "denied": bool(denied),
+            "error": str(error or "").strip()[:300],
+            "args_preview": str(args_preview or "").strip()[:240],
+            "summary": str(summary or "").strip()[:240],
+            "workspace_path": str(workspace_path or "").strip(),
+            "checkpoint_id": str(checkpoint_id).strip() if checkpoint_id else None,
+            "meeting_id": str(meeting_id).strip() if meeting_id else None,
+            "modified_paths": [str(p) for p in modified_paths if str(p).strip()][:12],
+            "audited": False,
+            "audit_id": None,
+            "verdict": None,
+        }
+        with self._lock:
+            self._entries.append(entry)
+            if len(self._entries) > self._max_entries:
+                self._entries = self._entries[-self._max_entries :]
+            self._append_jsonl_locked(entry)
+            return dict(entry)
+
+    def list_entries(
+        self,
+        *,
+        shade_id: str | None = None,
+        unaudited_only: bool = False,
+        flagged_only: bool = False,
+        limit: int = 60,
+    ) -> list[dict[str, Any]]:
+        s_filter = _resolve_shade_token(shade_id) if shade_id else None
+        with self._lock:
+            rows = [dict(e) for e in reversed(self._entries)]
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            if s_filter and r.get("shade_id") != s_filter:
+                continue
+            if unaudited_only and bool(r.get("audited")):
+                continue
+            if flagged_only and r.get("verdict") not in ("minor_misuse", "confirmed_damage"):
+                continue
+            out.append(r)
+            if len(out) >= max(1, min(300, int(limit or 60))):
+                break
+        return out
+
+    def count_unaudited(self) -> int:
+        with self._lock:
+            return sum(1 for e in self._entries if not e.get("audited"))
+
+    def mark_audited(
+        self,
+        entry_ids: Sequence[str],
+        *,
+        audit_id: str,
+        verdicts_by_id: Mapping[str, str] | None = None,
+        default_verdict: str = "clean",
+    ) -> None:
+        id_set = {str(eid).strip() for eid in entry_ids if str(eid).strip()}
+        if not id_set:
+            return
+        with self._lock:
+            updated: list[dict[str, Any]] = []
+            for e in self._entries:
+                eid = str(e.get("id") or "")
+                if eid in id_set:
+                    e["audited"] = True
+                    e["audit_id"] = str(audit_id)
+                    e["verdict"] = str((verdicts_by_id or {}).get(eid) or default_verdict)
+                    updated.append(dict(e))
+            for u in updated:
+                self._append_jsonl_locked(u)
+
+    def record_oversight_report(self, report: Mapping[str, Any]) -> dict[str, Any]:
+        rec = dict(report)
+        with self._lock:
+            self._reports.append(rec)
+            if len(self._reports) > self._max_reports:
+                self._reports = self._reports[-self._max_reports :]
+            try:
+                _write_json_atomic(self._oversight_path, {"reports": self._reports})
+            except Exception:
+                logger.debug("Failed persisting oversight reports to %s", self._oversight_path, exc_info=True)
+            return dict(rec)
+
+    def list_oversight_reports(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in reversed(self._reports[-max(1, min(50, int(limit or 20))) :])]
+
+
+class CelestiaAutonomyEngine:
+    """Autonomous Pantheon daemon coordinating Shade Initiatives, Private Conclaves & Heavenly Principles Oversight."""
+
+    def __init__(
+        self,
+        hp: HeavenlyPrinciples,
+        conclave: ShadeConclaveManager,
+        state_dir: Path | str = DEFAULT_STATE_DIR,
+        *,
+        brain: Any = None,
+        tool_registry: Any = None,
+        bus: Any = None,
+        state: Any = None,
+        checkpoint_manager: Any = None,
+        immune_system: Any = None,
+        sentinel: Any = None,
+        compute_governor: Any = None,
+        foresight_engine: Any = None,
+        experience_engine: Any = None,
+        recall_engine: Any = None,
+        ouroboros_engine: Any = None,
+        enabled: bool = True,
+        oversight_cadence_s: float = 420.0,
+        shade_pulse_cadence_s: float = 720.0,
+        conclave_cadence_s: float = 720.0,
+        auto_approve_accords: bool = True,
+        auto_remediate: bool = True,
+        auto_redemption_cooldown_s: float = 1800.0,
+    ) -> None:
+        self._hp = hp
+        self._conclave = conclave
+        self._state_dir = Path(state_dir)
+        self._config_path = self._state_dir / "celestia_autonomy.json"
+        self._brain = brain
+        self._tool_registry = tool_registry
+        self._bus = bus
+        self._state = state
+        self._checkpoint_manager = checkpoint_manager
+        self._immune_system = immune_system
+        self._sentinel = sentinel
+        self._compute_governor = compute_governor
+        self._foresight_engine = foresight_engine
+        self._experience_engine = experience_engine
+        self._recall_engine = recall_engine
+        self._ouroboros_engine = ouroboros_engine
+
+        self._enabled = bool(enabled)
+        self._oversight_cadence_s = max(30.0, float(oversight_cadence_s))
+        self._shade_pulse_cadence_s = max(60.0, float(shade_pulse_cadence_s))
+        self._conclave_cadence_s = max(60.0, float(conclave_cadence_s))
+        self._auto_approve_accords = bool(auto_approve_accords)
+        self._auto_remediate = bool(auto_remediate)
+        self._auto_redemption_cooldown_s = max(60.0, float(auto_redemption_cooldown_s))
+
+        self.blackboard = CelestiaBlackboard(
+            self._state_dir / "celestia_blackboard.json",
+            event_bus=bus,
+        )
+        self.audit_ledger = ShadeAuditLedger(
+            self._state_dir / "celestia_audit.jsonl",
+            self._state_dir / "celestia_oversight.json",
+        )
+
+        self._lock = threading.RLock()
+        self._cp_cache: dict[tuple[str, str], tuple[float, str]] = {}
+        self._last_pulse_by_shade: dict[str, float] = {sid: 0.0 for sid in SHADE_IDS}
+        self._last_oversight_mono: float = 0.0
+        self._last_shade_pulse_mono: float = 0.0
+        self._last_conclave_mono: float = 0.0
+        self._last_mediation_mono: float = 0.0
+        self._last_event_wake_mono: float = 0.0
+        self._last_shade_pulse: dict[str, Any] | None = None
+        self._last_conclave_pulse: dict[str, Any] | None = None
+
+        self._urgent_oversight = False
+        self._urgent_shade_pulse = False
+        self._urgent_conclave_event: tuple[str, str] | None = None
+        self._attached_bus_id: int | None = None
+
+        self._running_oversight = False
+        self._running_pulse = False
+        self._task: asyncio.Task[None] | None = None
+        self._stop_event = asyncio.Event()
+        self._wake_event = asyncio.Event()
+
+        self._load_config()
+        if hasattr(self._hp, "attach_autonomy"):
+            self._hp.attach_autonomy(self)
+        if hasattr(self._hp, "attach_conclave"):
+            self._hp.attach_conclave(self._conclave)
+        if self._bus is not None:
+            self.attach_bus(self._bus)
+
+    def _load_config(self) -> None:
+        if not self._config_path.is_file():
+            return
+        try:
+            raw = json.loads(self._config_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, Mapping):
+                return
+            if "enabled" in raw:
+                self._enabled = bool(raw["enabled"])
+            if "oversight_cadence_s" in raw:
+                self._oversight_cadence_s = max(30.0, float(raw["oversight_cadence_s"]))
+            if "shade_pulse_cadence_s" in raw:
+                self._shade_pulse_cadence_s = max(60.0, float(raw["shade_pulse_cadence_s"]))
+            if "conclave_cadence_s" in raw:
+                self._conclave_cadence_s = max(60.0, float(raw["conclave_cadence_s"]))
+            if "auto_approve_accords" in raw:
+                self._auto_approve_accords = bool(raw["auto_approve_accords"])
+            if "auto_remediate" in raw:
+                self._auto_remediate = bool(raw["auto_remediate"])
+        except Exception:
+            logger.warning("Failed loading celestia_autonomy config from %s", self._config_path, exc_info=True)
+
+    def _persist_config(self) -> None:
+        try:
+            _write_json_atomic(
+                self._config_path,
+                {
+                    "enabled": self._enabled,
+                    "oversight_cadence_s": self._oversight_cadence_s,
+                    "shade_pulse_cadence_s": self._shade_pulse_cadence_s,
+                    "conclave_cadence_s": self._conclave_cadence_s,
+                    "auto_approve_accords": self._auto_approve_accords,
+                    "auto_remediate": self._auto_remediate,
+                },
+            )
+        except Exception:
+            logger.debug("Failed persisting celestia_autonomy config", exc_info=True)
+
+    def _resolve(self, direct: Any, *state_attrs: str) -> Any:
+        if direct is not None:
+            return direct
+        if self._state is not None:
+            for attr in state_attrs:
+                cand = getattr(self._state, attr, None)
+                if cand is not None:
+                    return cand
+        return None
+
+    def _is_privacy_or_survival(self) -> bool:
+        if self._state is not None and bool(getattr(self._state, "privacy_mode", False)):
+            return True
+        gov = self._resolve(self._compute_governor, "compute_governor")
+        if gov is not None and str(getattr(gov, "mode", "") or "").lower() == "survival_offline":
+            return True
+        return False
+
+    def _budget_exhausted(self) -> bool:
+        gov = self._resolve(self._compute_governor, "compute_governor")
+        if gov is None:
+            return False
+        try:
+            st = gov.get_status() if hasattr(gov, "get_status") else {}
+            budget = float(st.get("daily_budget_usd") or 0.0)
+            spend = float(st.get("daily_spend_usd") or 0.0)
+            return budget > 0.0 and spend >= budget
+        except Exception:
+            return False
+
+    def _build_tool_ctx(self, *, workspace_path: str = "", thread_id: str = "celestia_autonomy") -> ToolContext:
+        eff_ws = str(
+            workspace_path
+            or (getattr(self._state, "active_workspace_path", "") if self._state is not None else "")
+            or ""
+        ).strip()
+        eff_trust = normalize_trust_mode(
+            getattr(self._state, "trust_mode", "full_auto") if self._state is not None else "full_auto"
+        )
+        return ToolContext(
+            bus=self._resolve(self._bus, "bus"),
+            state=self._state,
+            brain=self._resolve(self._brain, "brain"),
+            registry=self._resolve(self._tool_registry, "tool_registry"),
+            trust_mode=eff_trust,
+            active_workspace_path=eff_ws,
+            thread_id=thread_id,
+        )
+
+    def configure(
+        self,
+        *,
+        enabled: bool | None = None,
+        oversight_cadence_s: float | None = None,
+        shade_pulse_cadence_s: float | None = None,
+        conclave_cadence_s: float | None = None,
+        auto_approve_accords: bool | None = None,
+        auto_remediate: bool | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if enabled is not None:
+                self._enabled = bool(enabled)
+            if oversight_cadence_s is not None:
+                self._oversight_cadence_s = max(30.0, float(oversight_cadence_s))
+            if shade_pulse_cadence_s is not None:
+                self._shade_pulse_cadence_s = max(60.0, float(shade_pulse_cadence_s))
+            if conclave_cadence_s is not None:
+                self._conclave_cadence_s = max(60.0, float(conclave_cadence_s))
+            if auto_approve_accords is not None:
+                self._auto_approve_accords = bool(auto_approve_accords)
+            if auto_remediate is not None:
+                self._auto_remediate = bool(auto_remediate)
+            self._persist_config()
+        self._wake_event.set()
+        st = self.get_status()
+        _emit_bus(self._bus, "celestia.autonomy.config_updated", {"status": st})
+        return st
+
+    def get_status(self) -> dict[str, Any]:
+        reports = self.audit_ledger.list_oversight_reports(limit=5)
+        pending_hp_accords = 0
+        try:
+            q = self._conclave.query_meetings(limit=40)
+            for m in q.get("meetings") or []:
+                acc = m.get("accord")
+                if (
+                    isinstance(acc, Mapping)
+                    and not acc.get("approved")
+                    and acc.get("approval_status", "pending") == "pending"
+                    and acc.get("approval_authority") == "heavenly_principles"
+                ):
+                    pending_hp_accords += 1
+        except Exception:
+            pass
+        return {
+            "enabled": self._enabled,
+            "daemon_active": bool(self._task is not None and not self._task.done()),
+            "running_oversight": self._running_oversight,
+            "running_pulse": self._running_pulse,
+            "oversight_cadence_s": self._oversight_cadence_s,
+            "shade_pulse_cadence_s": self._shade_pulse_cadence_s,
+            "conclave_cadence_s": self._conclave_cadence_s,
+            "auto_approve_accords": self._auto_approve_accords,
+            "auto_remediate": self._auto_remediate,
+            "open_blackboard_count": self.blackboard.count_open(),
+            "unaudited_actions": self.audit_ledger.count_unaudited(),
+            "pending_hp_accords": pending_hp_accords,
+            "last_oversight": reports[0] if reports else None,
+            "last_shade_pulse": dict(self._last_shade_pulse) if self._last_shade_pulse else None,
+            "last_conclave_pulse": dict(self._last_conclave_pulse) if self._last_conclave_pulse else None,
+        }
+
+    # ------------------------------------------------------------------
+    # Pre-Mutation Safety Net
+    # ------------------------------------------------------------------
+
+    def ensure_pre_mutation_checkpoint(
+        self,
+        shade_id: str,
+        tool_name: str,
+        workspace_path: str = "",
+        *,
+        source: str = "interactive",
+    ) -> str | None:
+        if source not in AUTONOMOUS_SOURCES:
+            return None
+        cp_mgr = self._resolve(self._checkpoint_manager, "checkpoint_manager")
+        if cp_mgr is None or not hasattr(cp_mgr, "create_checkpoint"):
+            return None
+        eff_ws = str(
+            workspace_path
+            or (getattr(self._state, "active_workspace_path", "") if self._state is not None else "")
+            or ""
+        ).strip()
+        if not eff_ws or not Path(eff_ws).is_dir():
+            return None
+
+        key = (str(shade_id or "").strip().lower(), str(Path(eff_ws).resolve(strict=False)))
+        now = time.monotonic()
+        with self._lock:
+            cached = self._cp_cache.get(key)
+            if cached is not None and (now - cached[0]) < CHECKPOINT_DEBOUNCE_S:
+                return cached[1]
+        try:
+            res = cp_mgr.create_checkpoint(
+                eff_ws,
+                label=f"Celestia pre-mutation ({shade_id}:{tool_name})",
+                source="celestia_auto",
+            )
+            if isinstance(res, Mapping) and res.get("ok"):
+                cp_obj = res.get("checkpoint") or {}
+                cp_id = str(cp_obj.get("id") or "").strip()
+                if cp_id:
+                    with self._lock:
+                        self._cp_cache[key] = (now, cp_id)
+                    return cp_id
+        except Exception:
+            logger.debug("Pre-mutation checkpoint failed for %s:%s", shade_id, tool_name, exc_info=True)
+        return None
+
+    # ------------------------------------------------------------------
+    # Zero-Token Domain Signal Collector
+    # ------------------------------------------------------------------
+
+    def collect_domain_signals(self, workspace_path: str = "") -> dict[str, list[dict[str, Any]]]:
+        signals: dict[str, list[dict[str, Any]]] = {sid: [] for sid in SHADE_IDS}
+        eff_ws = str(
+            workspace_path
+            or (getattr(self._state, "active_workspace_path", "") if self._state is not None else "")
+            or ""
+        ).strip()
+
+        # 1. Blackboard open items routed to specific Shades
+        for it in self.blackboard.list_items(status="open", limit=40):
+            tgt = it.get("target_shade_id")
+            if tgt in signals:
+                prio = _PRIO_RANK.get(str(it.get("priority") or "normal"), 1)
+                signals[tgt].append(
+                    {
+                        "kind": f"blackboard_{it.get('kind', 'finding')}",
+                        "summary": f"[{it['id']}] {it['title']}",
+                        "score": 25 + prio * 15,
+                    }
+                )
+
+        # 2. Immune system health & unhealed fault clusters
+        immune = self._resolve(self._immune_system, "immune_system")
+        if immune is not None and hasattr(immune, "get_status"):
+            try:
+                im = immune.get_status() or {}
+                h_score = float(im.get("health_score", 100) or 100)
+                if h_score < 90:
+                    signals["death"].append(
+                        {"kind": "immune_degraded", "summary": f"Immune health score is {h_score:.0f}/100", "score": int(100 - h_score) + 20}
+                    )
+                clusters = im.get("error_clusters") or []
+                if isinstance(clusters, Mapping):
+                    clusters = list(clusters.values())
+                for cl in clusters[:5]:
+                    if isinstance(cl, Mapping) and int(cl.get("count") or 0) >= 2:
+                        sig = str(cl.get("signature") or "")[:90]
+                        signals["death"].append({"kind": "fault_cluster", "summary": f"Recurring fault: {sig}", "score": 35})
+                        signals["reason"].append({"kind": "fault_root_cause", "summary": f"Analyze recurring fault: {sig}", "score": 28})
+            except Exception:
+                pass
+
+        # 3. Sentinel regression check
+        sen = self._resolve(self._sentinel, "sentinel", "capability_sentinel")
+        if sen is not None and hasattr(sen, "get_history"):
+            try:
+                hist = sen.get_history(limit=3) or {}
+                latest = hist.get("latest") or {}
+                if latest.get("regression_detected"):
+                    sc = latest.get("score")
+                    signals["death"].append({"kind": "sentinel_regression", "summary": f"Sentinel regression detected (score={sc})", "score": 55})
+                    signals["time"].append({"kind": "checkpoint_review", "summary": f"Review checkpoints after Sentinel regression (score={sc})", "score": 40})
+            except Exception:
+                pass
+
+        # 4. Compute governor budget awareness
+        gov = self._resolve(self._compute_governor, "compute_governor")
+        if gov is not None and hasattr(gov, "get_status"):
+            try:
+                gs = gov.get_status() or {}
+                budget = float(gs.get("daily_budget_usd") or 0.0)
+                spend = float(gs.get("daily_spend_usd") or 0.0)
+                if budget > 0 and spend >= budget * 0.75:
+                    pct = int((spend / budget) * 100)
+                    signals["death"].append({"kind": "budget_pressure", "summary": f"Compute spend at {pct}% of daily budget (${spend:.2f}/${budget:.2f})", "score": 30})
+            except Exception:
+                pass
+
+        # 5. Experience engine playbooks & fixes -> Naberius (life)
+        exp = self._resolve(self._experience_engine, "experience_engine")
+        if exp is not None:
+            try:
+                if hasattr(exp, "list_playbooks"):
+                    for pb in (exp.list_playbooks(limit=6) or []):
+                        if int(pb.get("success_count") or 0) >= 2:
+                            signals["life"].append(
+                                {"kind": "playbook_ready", "summary": f"Proven playbook ready for skill synthesis: {str(pb.get('title') or '')[:80]}", "score": 25}
+                            )
+                            break
+                if hasattr(exp, "list_fixes"):
+                    fixes = exp.list_fixes(limit=6) or []
+                    if len(fixes) >= 2:
+                        signals["life"].append(
+                            {"kind": "fixes_for_evolution", "summary": f"{len(fixes)} learned error fixes available for prompt evolution", "score": 20}
+                        )
+            except Exception:
+                pass
+
+        # 6. Dirty git files -> Asmoday (space)
+        if eff_ws and Path(eff_ws).is_dir():
+            try:
+                from core.foresight import _git_dirty_files
+
+                dirty = _git_dirty_files(eff_ws)
+                if dirty:
+                    sample = ", ".join(p for _, p in dirty[:4])
+                    signals["space"].append(
+                        {"kind": "git_dirty", "summary": f"{len(dirty)} dirty workspace file(s): {sample}", "score": min(40, 15 + len(dirty) * 3)}
+                    )
+            except Exception:
+                pass
+
+        # 7. Unaudited Shade mutations -> Ronova (death)
+        unaud = self.audit_ledger.count_unaudited()
+        if unaud > 0:
+            signals["death"].append(
+                {"kind": "unaudited_actions", "summary": f"{unaud} unaudited Shade tool action(s) in ledger", "score": min(45, 10 + unaud * 5)}
+            )
+
+        # 8. High-confidence foresight hint -> Logos (reason) / Istaroth (time)
+        fs = self._resolve(self._foresight_engine, "foresight_engine")
+        if fs is not None and hasattr(fs, "predict_next"):
+            try:
+                preds = fs.predict_next(workspace_path=eff_ws, limit=2)
+                if isinstance(preds, Mapping):
+                    preds = preds.get("predictions") or []
+                for p in (preds or [])[:1]:
+                    if isinstance(p, Mapping) and float(p.get("confidence") or 0) >= 0.7:
+                        signals["time"].append({"kind": "foresight_signal", "summary": f"Foresight: {str(p.get('title') or '')[:80]}", "score": 22})
+            except Exception:
+                pass
+
+        return signals
+
+    # ------------------------------------------------------------------
+    # Autonomous Shade Initiative Loop (Item 2)
+    # ------------------------------------------------------------------
+
+    async def run_shade_autonomy_tick(
+        self,
+        *,
+        force: bool = False,
+        shade_id: str | None = None,
+        trigger: str = "scheduled",
+        brain: Any = None,
+        registry: Any = None,
+        runner: Any = None,
+    ) -> dict[str, Any]:
+        if not force and not self._enabled:
+            return {"ok": True, "skipped": True, "reason": "autonomy_disabled"}
+        if self._running_pulse and not force:
+            return {"ok": True, "skipped": True, "reason": "already_running"}
+
+        self._running_pulse = True
+        try:
+            eff_brain = brain if brain is not None else self._resolve(self._brain, "brain")
+            eff_reg = registry if registry is not None else self._resolve(self._tool_registry, "tool_registry")
+            if not force and (self._is_privacy_or_survival() or self._budget_exhausted()):
+                eff_brain = None
+
+            tctx = self._build_tool_ctx(thread_id="celestia_shade_pulse")
+            signals = self.collect_domain_signals(tctx.active_workspace_path)
+            status_map = self._hp.get_status()["shades"]
+
+            chosen = _resolve_shade_token(shade_id) if shade_id else None
+            if chosen is not None:
+                if status_map[chosen]["status"] == "exiled" or status_map[chosen].get("autonomy_paused"):
+                    return {"ok": False, "skipped": True, "reason": f"{chosen} is exiled or paused"}
+            else:
+                best_key: tuple[int, float] = (-1, 0.0)
+                for sid in SHADE_IDS:
+                    sh = status_map[sid]
+                    if sh["status"] == "exiled" or sh.get("autonomy_paused"):
+                        continue
+                    sig_score = sum(int(s.get("score") or 0) for s in signals.get(sid, []))
+                    if sig_score <= 0:
+                        continue
+                    # Fairness tie-breaker: older last pulse wins
+                    key = (sig_score, -self._last_pulse_by_shade.get(sid, 0.0))
+                    if key > best_key:
+                        best_key = key
+                        chosen = sid
+
+            if chosen is None:
+                return {"ok": True, "skipped": True, "reason": "no_actionable_signals"}
+
+            my_signals = signals.get(chosen) or []
+            sig_lines = "\n".join(f"- [{s['kind']}] {s['summary']}" for s in my_signals[:5]) or "- Periodic domain check."
+            bb_ctx = self.blackboard.format_context_for_entity(chosen, max_items=4)
+            prompt = (
+                f"[AUTONOMOUS SHADE INITIATIVE | trigger={trigger}]\n"
+                "Neither the user nor The Heavenly Principles is actively directing you right now. "
+                "Inspect these live signals in your domain:\n"
+                f"{sig_lines}\n"
+                + (f"\nOpen Blackboard context:\n{bb_ctx}\n" if bb_ctx else "")
+                + "\nAct autonomously within your active unstripped authorities if warranted: "
+                "wield your tools directly (autonomous mutations are automatically checkpointed and audited), "
+                "post/claim/resolve items on `celestia_blackboard`, consult/handoff to a peer via `shade_consult` / `shade_handoff`, "
+                "or summon a private conclave via `shade_meeting`. If nothing needs action, reply `NO_ACTION`."
+            )
+
+            self._last_pulse_by_shade[chosen] = time.monotonic()
+            self._last_shade_pulse_mono = time.monotonic()
+            res = await self._hp.invoke_shade(
+                chosen,
+                prompt,
+                brain=eff_brain,
+                registry=eff_reg,
+                tool_ctx=tctx,
+                runner=runner,
+                max_steps=3,
+                max_calls=4,
+                mode="autonomous",
+                requester=chosen,
+                execution_source="autonomous_pulse",
+            )
+            outcome = {
+                "ok": bool(res.get("ok", True)),
+                "skipped": False,
+                "ts": _now_iso(),
+                "trigger": trigger,
+                "shade_id": chosen,
+                "signals": my_signals[:5],
+                "stance": res.get("stance"),
+                "tool_calls": int(res.get("tool_calls") or 0),
+                "summary": str(res.get("reply") or "")[:240],
+            }
+            self._last_shade_pulse = outcome
+            _emit_bus(self._bus, "celestia.autonomy.shade_pulse", outcome)
+            return outcome
+        finally:
+            self._running_pulse = False
+
+    # ------------------------------------------------------------------
+    # Unobserved Private Shade Discussion Loop (Item 3)
+    # ------------------------------------------------------------------
+
+    def _derive_organic_conclave_plan(self, signals: Mapping[str, list[dict[str, Any]]]) -> tuple[str, list[str], str, str]:
+        status_map = self._hp.get_status()["shades"]
+        active = [sid for sid in SHADE_IDS if status_map[sid]["status"] != "exiled" and not status_map[sid].get("autonomy_paused")]
+        if len(active) < 2:
+            return ("reason", [], "insufficient_shades", "Standing watch")
+
+        # 1. Cross-domain signal pair
+        ranked = sorted(
+            ((sum(int(s.get("score") or 0) for s in signals.get(sid, [])), sid) for sid in active),
+            reverse=True,
+        )
+        if ranked[0][0] >= 25:
+            caller = ranked[0][1]
+            top_sig = signals[caller][0]["summary"]
+            invitees = [sid for _, sid in ranked[1:3] if sid != caller]
+            if not invitees:
+                invitees = [sid for sid in active if sid != caller][:2]
+            return (caller, invitees, "signal_sync", top_sig[:120])
+
+        # 2. Active Blackboard open debate/finding
+        bb_open = self.blackboard.list_items(status="open", limit=5)
+        if bb_open:
+            item = bb_open[0]
+            caller = item.get("target_shade_id") if item.get("target_shade_id") in active else active[0]
+            invitees = [sid for sid in active if sid != caller][:2]
+            return (str(caller), invitees, "blackboard_review", f"Align on [{item['id']}]: {item['title']}")
+
+        # 3. Strongest rivalry / stripped-authority tension
+        worst_pair: tuple[int, str, str] = (999, active[0], active[1])
+        for a in active:
+            for b in active:
+                if a == b:
+                    continue
+                bond = int((status_map[a].get("bonds") or {}).get(b, 0))
+                if bond < worst_pair[0]:
+                    worst_pair = (bond, a, b)
+        if worst_pair[0] <= -15:
+            _, a, b = worst_pair
+            extras = [sid for sid in active if sid not in (a, b)][:1]
+            return (a, [b, *extras], "rivalry_friction", f"Resolve standing friction between {status_map[a]['name']} and {status_map[b]['name']}")
+
+        # 4. Strategic periodic sync
+        caller = active[int(time.time() // 60) % len(active)]
+        invitees = [sid for sid in active if sid != caller][:2]
+        return (caller, invitees, "idle_reflection", "Periodic autonomous domain alignment & risk check")
+
+    async def run_autonomous_conclave_tick(
+        self,
+        *,
+        force: bool = False,
+        trigger: str = "scheduled",
+        event_kind: str = "",
+        summary: str = "",
+        caller_id: str | None = None,
+        invitee_ids: Sequence[str] | None = None,
+        brain: Any = None,
+        registry: Any = None,
+        runner: Any = None,
+    ) -> dict[str, Any]:
+        if not force and not self._enabled:
+            return {"ok": True, "skipped": True, "reason": "autonomy_disabled"}
+
+        eff_brain = brain if brain is not None else self._resolve(self._brain, "brain")
+        eff_reg = registry if registry is not None else self._resolve(self._tool_registry, "tool_registry")
+        if not force and (self._is_privacy_or_survival() or self._budget_exhausted()):
+            eff_brain = None
+
+        tctx = self._build_tool_ctx(thread_id="celestia_private_conclave")
+        signals = self.collect_domain_signals(tctx.active_workspace_path)
+
+        if caller_id and invitee_ids:
+            c_id = _resolve_shade_token(caller_id) or "reason"
+            invs = [i for raw in invitee_ids if (i := _resolve_shade_token(raw)) and i != c_id]
+            e_kind = event_kind or trigger
+            topic = summary or f"[{e_kind}] Private Shade coordination"
+        else:
+            c_id, invs, e_kind, topic = self._derive_organic_conclave_plan(signals)
+            if event_kind:
+                e_kind = event_kind
+            if summary:
+                topic = summary
+
+        if not invs:
+            return {"ok": True, "skipped": True, "reason": "insufficient_active_shades"}
+
+        c_shade = self._hp.get_shade(c_id)
+        if c_shade["status"] == "exiled" or c_shade.get("autonomy_paused"):
+            return {"ok": True, "skipped": True, "reason": "caller_exiled_or_paused"}
+
+        self._last_conclave_mono = time.monotonic()
+        mtg = await self._conclave.call_meeting(
+            c_id,
+            invs,
+            topic,
+            supervised=False,
+            max_rounds=2,
+            trigger=f"auto:{e_kind}",
+            brain=eff_brain,
+            runner=runner,
+            registry=eff_reg,
+            tool_ctx=tctx,
+            auto_approve=self._auto_approve_accords,
+        )
+        outcome = {
+            "ok": True,
+            "skipped": False,
+            "ts": _now_iso(),
+            "meeting_id": mtg.get("id"),
+            "caller_id": c_id,
+            "invitee_ids": invs,
+            "event_kind": e_kind,
+            "topic": topic,
+            "status": mtg.get("status"),
+            "accord_approved": bool((mtg.get("accord") or {}).get("approved")),
+            "accord_approved_by": (mtg.get("accord") or {}).get("approved_by"),
+        }
+        self._last_conclave_pulse = outcome
+        _emit_bus(self._bus, "celestia.autonomy.conclave_triggered", outcome)
+        return outcome
+
+    # ------------------------------------------------------------------
+    # Heavenly Principles Monitoring, Misuse Detection & Remediation (Items 4, 5, 7)
+    # ------------------------------------------------------------------
+
+    def _check_python_syntax(self, paths: Sequence[str], workspace_path: str = "") -> list[str]:
+        broken: list[str] = []
+        for raw_p in paths:
+            p_str = str(raw_p or "").strip()
+            if not p_str.lower().endswith(".py"):
+                continue
+            cand = Path(p_str)
+            if not cand.is_absolute() and workspace_path:
+                cand = Path(workspace_path) / cand
+            if not cand.is_file():
+                continue
+            try:
+                src = cand.read_text(encoding="utf-8", errors="replace")
+                ast.parse(src, filename=str(cand))
+            except SyntaxError as exc:
+                broken.append(f"{cand.name}:{exc.lineno}: {exc.msg}")
+            except OSError:
+                continue
+        return broken
+
+    def _pick_remediation_peers(
+        self,
+        offender: str,
+        *,
+        has_checkpoint: bool = False,
+        needs_repair: bool = False,
+    ) -> list[str]:
+        status_map = self._hp.get_status()["shades"]
+        preferred: list[str] = []
+        if has_checkpoint:
+            preferred.append("time")
+        preferred.append("death")
+        if needs_repair:
+            preferred.append("space")
+        preferred.extend(["reason", "space", "time", "life"])
+        peers: list[str] = []
+        for sid in preferred:
+            if sid == offender or sid in peers:
+                continue
+            sh = status_map.get(sid)
+            if sh and sh["status"] != "exiled" and not sh.get("autonomy_paused"):
+                peers.append(sid)
+            if len(peers) >= 3:
+                break
+        return peers
+
+    def _detect_forensic_findings(
+        self,
+        unaudited: Sequence[dict[str, Any]],
+        *,
+        workspace_path: str = "",
+    ) -> tuple[list[dict[str, Any]], dict[str, str]]:
+        by_shade: dict[str, list[dict[str, Any]]] = {}
+        for e in unaudited:
+            sid = str(e.get("shade_id") or "").strip()
+            if sid in SHADE_IDS:
+                by_shade.setdefault(sid, []).append(e)
+
+        # Check live system regression signals
+        sentinel_reg = False
+        sentinel_detail = ""
+        sen = self._resolve(self._sentinel, "sentinel", "capability_sentinel")
+        if sen is not None and hasattr(sen, "get_history"):
+            try:
+                hist = sen.get_history(limit=2) or {}
+                lat = hist.get("latest") or {}
+                if lat.get("regression_detected"):
+                    sentinel_reg = True
+                    sentinel_detail = f"Sentinel regression detected (score={lat.get('score')}, delta={lat.get('delta_score')})"
+            except Exception:
+                pass
+
+        immune_clusters: list[dict[str, Any]] = []
+        quarantined_note = ""
+        immune = self._resolve(self._immune_system, "immune_system")
+        if immune is not None and hasattr(immune, "get_status"):
+            try:
+                im = immune.get_status() or {}
+                raw_cl = im.get("error_clusters") or []
+                if isinstance(raw_cl, Mapping):
+                    raw_cl = list(raw_cl.values())
+                immune_clusters = [dict(c) for c in raw_cl if isinstance(c, Mapping) and int(c.get("count") or 0) >= 3]
+                for inc in (im.get("recent_incidents") or [])[-10:]:
+                    if isinstance(inc, Mapping) and "quarantine" in str(inc.get("kind") or "").lower():
+                        quarantined_note = str(inc.get("summary") or "Quarantined broken forged tool")
+                        break
+            except Exception:
+                pass
+
+        findings: list[dict[str, Any]] = []
+        verdicts: dict[str, str] = {}
+        status_map = self._hp.get_status()["shades"]
+
+        for sid, entries in by_shade.items():
+            denied_entries = [e for e in entries if e.get("denied")]
+            mut_entries = [e for e in entries if e.get("mutating") and not e.get("denied")]
+            mut_failures = [e for e in mut_entries if not e.get("ok")]
+            cp_id = next((e.get("checkpoint_id") for e in entries if e.get("checkpoint_id")), None)
+            all_auths: list[str] = []
+            for e in entries:
+                for a in (e.get("authorities") or []):
+                    if a not in all_auths:
+                        all_auths.append(str(a))
+
+            syntax_errors: list[str] = []
+            for e in mut_entries:
+                ws = str(e.get("workspace_path") or workspace_path or "")
+                syntax_errors.extend(self._check_python_syntax(e.get("modified_paths") or (), workspace_path=ws))
+
+            severity = "clean"
+            reasons: list[str] = []
+            abused_auth = ""
+            entry_verdict = "clean"
+
+            # 1. Syntax breakage after Shade mutation
+            if syntax_errors:
+                severity = "confirmed_damage"
+                reasons.append(f"Broken Python syntax after mutation: {'; '.join(syntax_errors[:3])}")
+                abused_auth = next((a for a in all_auths if a in ("workspace_exec", "tool_forge")), all_auths[0] if all_auths else "")
+                entry_verdict = "confirmed_damage"
+
+            # 2. Mutating tool failure burst
+            if len(mut_failures) >= 2:
+                severity = "confirmed_damage"
+                reasons.append(f"{len(mut_failures)} failed mutating tool calls ({', '.join(sorted({e['tool_name'] for e in mut_failures}))})")
+                if not abused_auth:
+                    abused_auth = next((a for a in (mut_failures[0].get("authorities") or [])), all_auths[0] if all_auths else "")
+                entry_verdict = "confirmed_damage"
+            elif len(mut_failures) == 1 and severity == "clean":
+                severity = "minor_misuse"
+                reasons.append(f"Failed mutating tool call: {mut_failures[0]['tool_name']} ({mut_failures[0].get('error', '')[:80]})")
+                entry_verdict = "minor_misuse"
+
+            # 3. Correlated system regression / fault cluster / quarantined forged tool
+            if mut_entries and (sentinel_reg or immune_clusters or quarantined_note):
+                severity = "confirmed_damage"
+                if sentinel_reg:
+                    reasons.append(sentinel_detail)
+                if immune_clusters:
+                    reasons.append(f"Immune fault cluster after mutation: {str(immune_clusters[0].get('signature') or '')[:90]}")
+                if quarantined_note:
+                    reasons.append(quarantined_note[:100])
+                if not abused_auth:
+                    abused_auth = next((a for a in all_auths if a in (status_map[sid].get("effective_authorities") or [])), all_auths[0] if all_auths else "")
+                entry_verdict = "confirmed_damage"
+
+            # 4. Authority boundary probing
+            if len(denied_entries) >= 4:
+                severity = "confirmed_damage"
+                reasons.append(f"Persistent authority boundary violation ({len(denied_entries)} denied calls)")
+                if not abused_auth:
+                    abused_auth = next((a for a in (denied_entries[0].get("authorities") or [])), "")
+                entry_verdict = "confirmed_damage"
+            elif len(denied_entries) >= 2 and severity == "clean":
+                severity = "minor_misuse"
+                reasons.append(f"Repeated attempts to invoke revoked/unauthorized tools ({len(denied_entries)} denied calls)")
+                entry_verdict = "minor_misuse"
+
+            # 5. Rebellious disruption
+            if severity == "clean" and int(status_map[sid].get("resentment") or 0) >= 70 and (denied_entries or mut_failures):
+                severity = "minor_misuse"
+                reasons.append("High resentment paired with unauthorized/failed actions")
+                entry_verdict = "minor_misuse"
+
+            if severity != "clean":
+                for e in entries:
+                    if e.get("denied") or (e.get("mutating") and not e.get("ok")) or entry_verdict == "confirmed_damage":
+                        verdicts[str(e["id"])] = entry_verdict
+                    else:
+                        verdicts[str(e["id"])] = "clean"
+                eff_auths = status_map[sid].get("effective_authorities") or []
+                if not abused_auth or (eff_auths and abused_auth not in eff_auths):
+                    abused_auth = eff_auths[-1] if eff_auths else ""
+                peers = self._pick_remediation_peers(
+                    sid,
+                    has_checkpoint=bool(cp_id),
+                    needs_repair=bool(syntax_errors or mut_failures),
+                )
+                findings.append(
+                    {
+                        "offending_shade_id": sid,
+                        "severity": severity,
+                        "abused_authority": abused_auth,
+                        "damage_summary": " | ".join(reasons),
+                        "checkpoint_id": cp_id,
+                        "entry_ids": [str(e["id"]) for e in entries],
+                        "remediation_shades": peers,
+                        "remediation_goal": (
+                            f"Remediate damage caused by {status_map[sid]['name']} ({sid}): {' | '.join(reasons)}"
+                            + (f" — restore/inspect pre-mutation checkpoint {cp_id} if needed." if cp_id else ".")
+                        ),
+                    }
+                )
+            else:
+                for e in entries:
+                    verdicts[str(e["id"])] = "clean"
+
+        return findings, verdicts
+
+    async def _refine_finding_with_hp(
+        self,
+        finding: dict[str, Any],
+        *,
+        brain: Any = None,
+    ) -> dict[str, Any]:
+        if brain is None or not self._hp._has_live_cloud_key(brain):
+            return finding
+        offender = finding["offending_shade_id"]
+        valid_peers = [s for s in SHADE_IDS if s != offender and self._hp.get_shade(s)["status"] != "exiled"]
+        prompt = (
+            f"[SOVEREIGN OVERSIGHT AUDIT]\n"
+            f"Offending Shade: {offender}\n"
+            f"Deterministic Severity: {finding['severity']}\n"
+            f"Suspected Authority: {finding['abused_authority'] or 'unknown'}\n"
+            f"Evidence: {finding['damage_summary']}\n"
+            f"Pre-mutation Checkpoint: {finding.get('checkpoint_id') or 'none'}\n"
+            f"Eligible Peer Remediation Shades: {', '.join(valid_peers)}\n\n"
+            "Issue a calibrated JSON verdict:\n"
+            '{"severity": "minor_misuse|confirmed_damage", "discipline_action": "censure|strip|exile", '
+            '"remediation_shades": ["shade_id"], "remediation_goal": "concise directive for other shades"}'
+        )
+        try:
+            res = await self._hp.invoke_sovereign(
+                prompt,
+                brain=brain,
+                registry=None,
+                include_history=False,
+            )
+            parsed = _parse_json_obj(str(res.get("reply") or ""))
+            if isinstance(parsed, Mapping):
+                sev = str(parsed.get("severity") or "").strip().lower()
+                if sev in ("minor_misuse", "confirmed_damage"):
+                    finding["severity"] = sev
+                disc = str(parsed.get("discipline_action") or "").strip().lower()
+                if disc in ("censure", "strip", "exile"):
+                    finding["discipline_action"] = disc
+                cand_peers = [
+                    p for raw_p in (parsed.get("remediation_shades") or [])
+                    if (p := _resolve_shade_token(str(raw_p))) and p != offender and p in valid_peers
+                ]
+                if cand_peers:
+                    finding["remediation_shades"] = list(dict.fromkeys(cand_peers))[:3]
+                goal = str(parsed.get("remediation_goal") or "").strip()
+                if goal:
+                    finding["remediation_goal"] = goal[:360]
+        except Exception:
+            logger.debug("HP LLM audit refinement fallback used", exc_info=True)
+        return finding
+
+    async def run_sovereign_oversight_cycle(
+        self,
+        *,
+        trigger: str = "scheduled",
+        brain: Any = None,
+        registry: Any = None,
+        runner: Any = None,
+        workspace_path: str = "",
+    ) -> dict[str, Any]:
+        if self._running_oversight:
+            return {"ok": False, "skipped": True, "reason": "oversight_already_running"}
+
+        self._running_oversight = True
+        self._last_oversight_mono = time.monotonic()
+        audit_id = f"ov_{uuid.uuid4().hex[:8]}"
+        t0 = time.monotonic()
+
+        try:
+            eff_brain = brain if brain is not None else self._resolve(self._brain, "brain")
+            eff_reg = registry if registry is not None else self._resolve(self._tool_registry, "tool_registry")
+            if self._is_privacy_or_survival() or self._budget_exhausted():
+                eff_brain = None
+
+            tctx = self._build_tool_ctx(workspace_path=workspace_path, thread_id=f"oversight_{audit_id}")
+            unaudited = self.audit_ledger.list_entries(unaudited_only=True, limit=100)
+            findings, verdicts = self._detect_forensic_findings(unaudited, workspace_path=tctx.active_workspace_path)
+
+            disciplined: list[dict[str, Any]] = []
+            remediations: list[dict[str, Any]] = []
+            approved_accords: list[dict[str, Any]] = []
+            redemption_trials: list[dict[str, Any]] = []
+            mediations: list[str] = []
+
+            # Phase 2: Graduated Discipline + Peer Remediation Directives
+            for raw_f in findings:
+                f = await self._refine_finding_with_hp(dict(raw_f), brain=eff_brain)
+                offender = f["offending_shade_id"]
+                sev = f["severity"]
+                auth = str(f.get("abused_authority") or "")
+                summary = str(f.get("damage_summary") or "Authority misuse detected.")
+                peers = [p for p in (f.get("remediation_shades") or []) if p != offender]
+                if not peers:
+                    peers = self._pick_remediation_peers(offender, has_checkpoint=bool(f.get("checkpoint_id")), needs_repair=True)
+
+                sh_snap = self._hp.get_shade(offender)
+                disc_action = str(f.get("discipline_action") or "").strip().lower()
+                edict_obj: dict[str, Any] | None = None
+
+                if sev == "minor_misuse":
+                    res_d = self._hp.censure_shade(offender, reason=f"Sovereign Oversight [{audit_id}]: {summary}")
+                    edict_obj = res_d.get("edict")
+                    disc_action = "censure"
+                    self.blackboard.post(
+                        "heavenly_principles",
+                        f"Oversight warning against {sh_snap['name']}",
+                        summary,
+                        kind="warning",
+                        target_shade_id=peers[0] if peers else None,
+                        priority="high",
+                        workspace_path=tctx.active_workspace_path,
+                        checkpoint_id=f.get("checkpoint_id"),
+                    )
+                else:
+                    # Confirmed damage — graduated discipline
+                    prior_strips = len(sh_snap.get("stripped_authorities") or {})
+                    if (disc_action == "exile" or prior_strips >= 2) and sh_snap["status"] != "exiled":
+                        res_d = self._hp.exile_shade(offender, reason=f"Sovereign Oversight [{audit_id}]: {summary}")
+                        edict_obj = res_d.get("edict")
+                        disc_action = "exile"
+                    elif auth and auth in (sh_snap.get("effective_authorities") or []):
+                        xfer = peers[0] if (sh_snap["status"] in ("censured", "stripped") and peers) else "heavenly_principles"
+                        res_d = self._hp.strip_authority(
+                            offender,
+                            auth,
+                            transfer_to=xfer,
+                            reason=f"Sovereign Oversight [{audit_id}]: {summary}",
+                        )
+                        edict_obj = res_d.get("edict")
+                        disc_action = "strip"
+                    else:
+                        res_d = self._hp.censure_shade(offender, reason=f"Sovereign Oversight [{audit_id}]: {summary}")
+                        edict_obj = res_d.get("edict")
+                        disc_action = "censure"
+
+                    self.blackboard.post(
+                        "heavenly_principles",
+                        f"REMEDIATION REQUIRED: {sh_snap['name']} damage",
+                        str(f.get("remediation_goal") or summary),
+                        kind="remediation",
+                        target_shade_id=peers[0] if peers else None,
+                        priority="critical",
+                        workspace_path=tctx.active_workspace_path,
+                        checkpoint_id=f.get("checkpoint_id"),
+                    )
+
+                self._hp.record_sovereign_memory(
+                    f"Oversight [{audit_id}]: {disc_action} {sh_snap['name']} ({sev}) — {summary[:90]}"
+                )
+                disc_rec = {
+                    "offending_shade_id": offender,
+                    "severity": sev,
+                    "discipline_action": disc_action,
+                    "abused_authority": auth,
+                    "damage_summary": summary,
+                    "checkpoint_id": f.get("checkpoint_id"),
+                    "edict_id": edict_obj.get("id") if isinstance(edict_obj, Mapping) else None,
+                }
+                disciplined.append(disc_rec)
+                _emit_bus(
+                    self._bus,
+                    "celestia.oversight.misuse_detected",
+                    {"audit_id": audit_id, **disc_rec, "remediation_shades": peers},
+                    priority=Priority.HIGH,
+                )
+
+                if self._auto_remediate and peers:
+                    rem_shades = peers[:2] if sev == "minor_misuse" else peers[:3]
+                    rem_goal = str(f.get("remediation_goal") or f"Verify and repair damage from {offender}: {summary}")
+                    rem_res = await self._hp.issue_targeted_decree(
+                        rem_shades,
+                        rem_goal,
+                        brain=eff_brain,
+                        registry=eff_reg,
+                        tool_ctx=tctx,
+                        runner=runner,
+                        sovereign_authorized=True,
+                        decree_mode="remediation",
+                    )
+                    rem_rec = {
+                        "offending_shade_id": offender,
+                        "remediation_shades": rem_shades,
+                        "decree_id": rem_res.get("decree_id"),
+                        "verdict": rem_res.get("verdict"),
+                        "ok": bool(rem_res.get("ok", True)),
+                        "checkpoint_id": f.get("checkpoint_id"),
+                    }
+                    remediations.append(rem_rec)
+                    _emit_bus(
+                        self._bus,
+                        "celestia.oversight.remediation_completed",
+                        {"audit_id": audit_id, **rem_rec},
+                        priority=Priority.HIGH,
+                    )
+
+            if unaudited:
+                self.audit_ledger.mark_audited(
+                    [str(e["id"]) for e in unaudited],
+                    audit_id=audit_id,
+                    verdicts_by_id=verdicts,
+                    default_verdict="clean",
+                )
+
+            # Phase 3: Autonomous HP Review of Pending Supervised Accords
+            if self._auto_approve_accords:
+                try:
+                    pending_mtgs = self._conclave.query_meetings(limit=30).get("meetings") or []
+                    reviewed_n = 0
+                    for m in pending_mtgs:
+                        if reviewed_n >= 3:
+                            break
+                        acc = m.get("accord")
+                        if (
+                            isinstance(acc, Mapping)
+                            and not acc.get("approved")
+                            and acc.get("approval_status", "pending") == "pending"
+                            and acc.get("approval_authority") == "heavenly_principles"
+                        ):
+                            rev_res = await self._conclave.autonomous_review_accord(
+                                str(m["id"]),
+                                reviewer_id="heavenly_principles",
+                                brain=eff_brain,
+                                registry=eff_reg,
+                                tool_ctx=tctx,
+                                runner=runner,
+                            )
+                            if rev_res.get("ok"):
+                                approved_accords.append(
+                                    {
+                                        "meeting_id": m["id"],
+                                        "decision": rev_res.get("decision"),
+                                        "rationale": rev_res.get("rationale"),
+                                    }
+                                )
+                            reviewed_n += 1
+                except Exception:
+                    logger.debug("HP pending accord sweep failed", exc_info=True)
+
+            # Phase 4: Autonomous Stewardship (Redemption Trials, Mediation, Macro Directives)
+            can_run_trial = runner is not None or (eff_brain is not None and self._hp._has_live_cloud_key(eff_brain))
+            if can_run_trial:
+                status_now = self._hp.get_status()["shades"]
+                for sid in SHADE_IDS:
+                    sh = status_now[sid]
+                    if sh["status"] not in ("exiled", "stripped"):
+                        continue
+                    mems = sh.get("memories") or []
+                    has_appeal = any("appeal" in str(m.get("summary") or "").lower() for m in mems[-5:])
+                    last_edict_age = float("inf")
+                    for ed in self._hp.get_status().get("edicts") or []:
+                        if ed.get("shade_id") == sid and ed.get("action") in ("exile", "strip", "trial_failed"):
+                            ep = _parse_iso_epoch(str(ed.get("ts") or ""))
+                            if ep > 0:
+                                last_edict_age = max(0.0, time.time() - ep)
+                            break
+                    if has_appeal or last_edict_age >= self._auto_redemption_cooldown_s:
+                        try:
+                            tr = await self._hp.run_redemption_trial(sid, brain=eff_brain, runner=runner)
+                            if not tr.get("offline_deferred"):
+                                redemption_trials.append({"shade_id": sid, "passed": bool(tr.get("passed"))})
+                            break
+                        except Exception:
+                            logger.debug("Auto redemption trial failed for %s", sid, exc_info=True)
+
+            # Proactive rivalry mediation audience (rate-limited)
+            now_mono = time.monotonic()
+            if (now_mono - self._last_mediation_mono) >= MEDIATION_COOLDOWN_S:
+                status_now = self._hp.get_status()["shades"]
+                worst: tuple[int, str, str] = (0, "", "")
+                for a in SHADE_IDS:
+                    if status_now[a]["status"] == "exiled":
+                        continue
+                    for b in SHADE_IDS:
+                        if b <= a or status_now[b]["status"] == "exiled":
+                            continue
+                        b_val = min(
+                            int((status_now[a].get("bonds") or {}).get(b, 0)),
+                            int((status_now[b].get("bonds") or {}).get(a, 0)),
+                        )
+                        if b_val <= -45 and b_val < worst[0]:
+                            worst = (b_val, a, b)
+                if worst[1] and worst[2]:
+                    self._last_mediation_mono = now_mono
+                    try:
+                        aud = await self._conclave.convene_sovereign_audience(
+                            [worst[1], worst[2]],
+                            purpose="mediate",
+                            agenda=f"Resolve severe rivalry ({worst[0]}) between {status_now[worst[1]]['name']} and {status_now[worst[2]]['name']}",
+                            brain=eff_brain,
+                            runner=runner,
+                            registry=eff_reg,
+                            tool_ctx=tctx,
+                            auto_approve=self._auto_approve_accords,
+                        )
+                        mediations.append(str(aud.get("id") or ""))
+                    except Exception:
+                        logger.debug("Proactive mediation audience failed", exc_info=True)
+
+            # Macro vitality directive if immune/sentinel degraded with no remediation already triggered
+            if not remediations and self._auto_remediate:
+                need_macro = False
+                macro_reason = ""
+                immune = self._resolve(self._immune_system, "immune_system")
+                if immune is not None and hasattr(immune, "get_status"):
+                    try:
+                        hs = float((immune.get_status() or {}).get("health_score", 100) or 100)
+                        if hs < 75:
+                            need_macro = True
+                            macro_reason = f"Immune health degraded to {hs:.0f}/100"
+                    except Exception:
+                        pass
+                sen = self._resolve(self._sentinel, "sentinel", "capability_sentinel")
+                if not need_macro and sen is not None and hasattr(sen, "get_history"):
+                    try:
+                        lat = (sen.get_history(limit=1) or {}).get("latest") or {}
+                        sc = lat.get("score")
+                        if sc is not None and float(sc) < 80:
+                            need_macro = True
+                            macro_reason = f"Sentinel vitality score dropped to {float(sc):.0f}/100"
+                    except Exception:
+                        pass
+                if need_macro:
+                    macro_peers = [
+                        sid for sid in ("time", "death", "space")
+                        if self._hp.get_shade(sid)["status"] != "exiled"
+                    ]
+                    if macro_peers:
+                        rem_res = await self._hp.issue_targeted_decree(
+                            macro_peers,
+                            f"Restore Celestia vitality: {macro_reason}",
+                            brain=eff_brain,
+                            registry=eff_reg,
+                            tool_ctx=tctx,
+                            runner=runner,
+                            sovereign_authorized=True,
+                            decree_mode="remediation",
+                        )
+                        remediations.append(
+                            {
+                                "offending_shade_id": None,
+                                "remediation_shades": macro_peers,
+                                "decree_id": rem_res.get("decree_id"),
+                                "verdict": rem_res.get("verdict"),
+                                "ok": bool(rem_res.get("ok", True)),
+                                "macro_vitality": True,
+                            }
+                        )
+
+            report: dict[str, Any] = {
+                "ok": True,
+                "audit_id": audit_id,
+                "ts": _now_iso(),
+                "trigger": trigger,
+                "actions_audited": len(unaudited),
+                "findings_count": len(findings),
+                "disciplined": disciplined,
+                "remediations": remediations,
+                "approved_accords": approved_accords,
+                "redemption_trials": redemption_trials,
+                "mediations": mediations,
+                "status": "remediated" if remediations else ("disciplined" if disciplined else "clean"),
+                "duration_ms": int((time.monotonic() - t0) * 1000),
+            }
+            self.audit_ledger.record_oversight_report(report)
+            _emit_bus(self._bus, "celestia.oversight.cycle_finished", report, priority=Priority.HIGH if findings else Priority.NORMAL)
+            return report
+        finally:
+            self._running_oversight = False
+
+    # ------------------------------------------------------------------
+    # EventBus Nervous System (Item 9)
+    # ------------------------------------------------------------------
+
+    def attach_bus(self, bus: Any) -> None:
+        if bus is None:
+            return
+        bid = id(bus)
+        if self._attached_bus_id == bid:
+            return
+        self._bus = bus
+        self._attached_bus_id = bid
+
+        def _wake(kind: str, payload: Mapping[str, Any] | None = None) -> None:
+            if not self._enabled:
+                return
+            now = time.monotonic()
+            with self._lock:
+                if kind == "oversight":
+                    self._urgent_oversight = True
+                elif kind == "pulse":
+                    self._urgent_shade_pulse = True
+                elif kind == "conclave" and payload:
+                    self._urgent_conclave_event = (
+                        str(payload.get("event_kind") or "event"),
+                        str(payload.get("summary") or "System signal triggered review")[:140],
+                    )
+                if (now - self._last_event_wake_mono) < EVENT_WAKE_DEBOUNCE_S:
+                    return
+                self._last_event_wake_mono = now
+            self._wake_event.set()
+
+        def _on_event(ev: Event) -> None:
+            topic = str(getattr(ev, "topic", "") or "")
+            pl = ev.payload if isinstance(ev.payload, Mapping) else {}
+            if topic == "celestia.shade.invoked":
+                if not bool(pl.get("ok", True)) or str(pl.get("stance") or "") in ("rebel", "appeal"):
+                    _wake("oversight")
+                return
+            if topic == "celestia.meeting.closed":
+                acc = pl.get("accord")
+                if isinstance(acc, Mapping) and not acc.get("approved") and acc.get("approval_authority") == "heavenly_principles":
+                    _wake("oversight")
+                return
+            if topic in ("tool.failed", "worker.job.failed") or topic.endswith(".error"):
+                _wake("oversight")
+                return
+            if topic.startswith("immune.incident"):
+                _wake("oversight")
+                _wake("conclave", {"event_kind": "immune_incident", "summary": str(pl.get("summary") or topic)})
+                return
+            if topic == "sentinel.run.finished" and pl.get("regression_detected"):
+                _wake("oversight")
+                _wake("conclave", {"event_kind": "sentinel_regression", "summary": f"Sentinel score={pl.get('score')} regression"})
+                return
+            if topic == "sense.system.high_load":
+                _wake("pulse")
+                return
+            if topic == "ouroboros.cycle.finished":
+                if pl.get("regression_detected") or int(pl.get("issues_healed") or 0) > 0:
+                    _wake("oversight")
+                return
+            if topic == "foresight.predictions.updated":
+                _wake("pulse")
+
+        for pat in (
+            "tool.failed",
+            "worker.job.failed",
+            "*.error",
+            "immune.incident.*",
+            "sentinel.run.finished",
+            "ouroboros.cycle.finished",
+            "sense.system.high_load",
+            "foresight.predictions.updated",
+            "celestia.shade.invoked",
+            "celestia.meeting.closed",
+        ):
+            try:
+                bus.subscribe(pat, _on_event, priority=Priority.LOW, name=f"celestia_autonomy:{pat}")
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------
+    # Daemon Lifecycle
+    # ------------------------------------------------------------------
+
+    async def _daemon_loop(self) -> None:
+        while not self._stop_event.is_set():
+            self._wake_event.clear()
+            now = time.monotonic()
+            # Adaptive budget scaling: double cadences when eco mode or >=80% spend
+            mult = 1.0
+            gov = self._resolve(self._compute_governor, "compute_governor")
+            if gov is not None:
+                try:
+                    gmode = str(getattr(gov, "mode", "") or "").lower()
+                    if gmode == "eco":
+                        mult = 2.0
+                except Exception:
+                    pass
+            wait_s = max(15.0, min(self._oversight_cadence_s, self._shade_pulse_cadence_s, self._conclave_cadence_s) * mult)
+            try:
+                await asyncio.wait_for(self._wake_event.wait(), timeout=wait_s)
+            except TimeoutError:
+                pass
+            if self._stop_event.is_set() or not self._enabled:
+                continue
+
+            now = time.monotonic()
+            with self._lock:
+                do_ov = self._urgent_oversight or (now - self._last_oversight_mono) >= (self._oversight_cadence_s * mult)
+                do_pl = self._urgent_shade_pulse or (now - self._last_shade_pulse_mono) >= (self._shade_pulse_cadence_s * mult)
+                conc_ev = self._urgent_conclave_event
+                do_cc = (conc_ev is not None) or (now - self._last_conclave_mono) >= (self._conclave_cadence_s * mult)
+                self._urgent_oversight = False
+                self._urgent_shade_pulse = False
+                self._urgent_conclave_event = None
+
+            if do_ov:
+                try:
+                    await self.run_sovereign_oversight_cycle(trigger="event_or_scheduled")
+                except Exception:
+                    logger.warning("Autonomous HP oversight cycle failed", exc_info=True)
+            if do_pl:
+                try:
+                    await self.run_shade_autonomy_tick(trigger="event_or_scheduled")
+                except Exception:
+                    logger.warning("Autonomous Shade pulse failed", exc_info=True)
+            if do_cc:
+                try:
+                    if conc_ev is not None:
+                        await self.run_autonomous_conclave_tick(trigger="event", event_kind=conc_ev[0], summary=conc_ev[1])
+                    else:
+                        await self.run_autonomous_conclave_tick(trigger="scheduled")
+                except Exception:
+                    logger.warning("Autonomous private conclave failed", exc_info=True)
+
+    async def start(self) -> None:
+        if self._task is not None and not self._task.done():
+            return
+        self._stop_event.clear()
+        now = time.monotonic()
+        if self._last_oversight_mono == 0.0:
+            self._last_oversight_mono = now
+        if self._last_shade_pulse_mono == 0.0:
+            self._last_shade_pulse_mono = now
+        if self._last_conclave_mono == 0.0:
+            self._last_conclave_mono = now
+        self._task = asyncio.create_task(self._daemon_loop(), name="celestia:autonomy")
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+            self._task = None
