@@ -10,6 +10,8 @@ import {
   Maximize2,
   Minimize2,
   Monitor,
+  Pencil,
+  Save,
   Smartphone,
   X,
   ZoomIn,
@@ -207,6 +209,7 @@ export function CanvasPane() {
   const setCanvasWidth = useWorkbenchStore((s) => s.setCanvasWidth);
   const setCanvasMode = useWorkbenchStore((s) => s.setCanvasMode);
   const openArtifact = useWorkbenchStore((s) => s.openArtifact);
+  const updateActiveArtifactContent = useWorkbenchStore((s) => s.updateActiveArtifactContent);
 
   const [fullscreen, setFullscreen] = useState(false);
   const [viewport, setViewport] = useState<"desktop" | "mobile">("desktop");
@@ -215,10 +218,17 @@ export function CanvasPane() {
   const [applyMsg, setApplyMsg] = useState<string | null>(null);
   const [workspaceDiff, setWorkspaceDiff] = useState<string>("");
   const [imgZoom, setImgZoom] = useState(1);
+  const [editDraft, setEditDraft] = useState<string>("");
+  const [isDirty, setIsDirty] = useState(false);
 
   const dragStateRef = useRef<{ startX: number; startW: number } | null>(null);
 
   const shown = activeArtifact || artifacts[0] || null;
+
+  useEffect(() => {
+    setEditDraft(shown?.content || "");
+    setIsDirty(false);
+  }, [shown?.id, shown?.file_path, shown?.content]);
   const kind = String(shown?.kind || "").toLowerCase();
   const lang = String(shown?.language || "").toLowerCase();
   const isImage = kind === "image" || Boolean(shown?.preview_url && !shown?.content);
@@ -292,16 +302,19 @@ export function CanvasPane() {
     URL.revokeObjectURL(url);
   };
 
-  const applyToWorkspace = async () => {
+  const applyToWorkspace = async (overrideContent?: string) => {
     if (!shown?.file_path || applying) return;
+    const contentToSave = overrideContent !== undefined ? overrideContent : isDirty ? editDraft : shown.content;
     setApplying(true);
     setApplyMsg(null);
     try {
       await api.workspaceApply({
         path: shown.file_path,
-        content: shown.content,
+        content: contentToSave,
         workspace: activeWorkspace || undefined,
       });
+      updateActiveArtifactContent(contentToSave);
+      setIsDirty(false);
       setApplyMsg("Saved");
       window.setTimeout(() => setApplyMsg(null), 2200);
     } catch {
@@ -315,6 +328,7 @@ export function CanvasPane() {
   const modeButtons: Array<{ id: CanvasMode; label: string; icon: typeof Eye }> = [
     { id: "preview", label: "Preview", icon: Eye },
     { id: "code", label: "Code", icon: Code2 },
+    { id: "edit", label: "Edit", icon: Pencil },
     { id: "diff", label: "Diff", icon: FileDiff },
   ];
 
@@ -477,6 +491,52 @@ export function CanvasPane() {
                 className="max-w-full rounded-lg border border-[var(--border-strong)] transition-transform"
               />
             </div>
+          </div>
+        ) : canvasMode === "edit" ? (
+          <div className="h-full flex flex-col">
+            <div className="px-3 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)] flex items-center justify-between gap-2 text-[11px]">
+              <span className="font-mono text-[var(--text-secondary)] truncate">
+                {shown.file_path || shown.title}
+                {isDirty ? " • unsaved" : ""}
+              </span>
+              <button
+                type="button"
+                disabled={applying || (!shown.file_path && !isDirty)}
+                onClick={() => {
+                  if (shown.file_path) {
+                    void applyToWorkspace(editDraft);
+                  } else {
+                    updateActiveArtifactContent(editDraft);
+                    setIsDirty(false);
+                  }
+                }}
+                className="px-2.5 py-0.5 rounded-md bg-[var(--accent)] text-white font-semibold inline-flex items-center gap-1 disabled:opacity-40"
+              >
+                <Save className="w-3 h-3" />
+                {applyMsg || (applying ? "Saving..." : "Save (Ctrl+S)")}
+              </button>
+            </div>
+            <textarea
+              aria-label="Live inline file editor"
+              value={editDraft}
+              onChange={(e) => {
+                setEditDraft(e.target.value);
+                setIsDirty(true);
+              }}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+                  e.preventDefault();
+                  if (shown.file_path) {
+                    void applyToWorkspace(editDraft);
+                  } else {
+                    updateActiveArtifactContent(editDraft);
+                    setIsDirty(false);
+                  }
+                }
+              }}
+              spellCheck={false}
+              className="flex-1 w-full p-4 bg-[var(--code-bg)] text-[var(--code-text)] font-mono text-[12.5px] leading-relaxed outline-none resize-none select-text"
+            />
           </div>
         ) : canvasMode === "diff" ? (
           <div className="p-3">

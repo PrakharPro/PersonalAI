@@ -5,13 +5,18 @@ import {
   Cpu,
   FileDiff,
   FolderCode,
+  GitBranch,
   GitMerge,
   Loader2,
+  MessageSquare,
+  Plus,
   RefreshCw,
   Search,
   Sparkles,
   StopCircle,
   Terminal,
+  Users,
+  X,
   XCircle,
 } from "lucide-react";
 import { api } from "../api";
@@ -25,7 +30,9 @@ import {
   isWorkerJobActive,
   useWorkbenchStore,
 } from "../store";
-import type { RunFilterKind } from "../types";
+import type { RunFilterKind, TeamBoardMessage, TeamRunInfo } from "../types";
+
+const TEAM_ROLES = ["researcher", "architect", "coder", "reviewer", "tester", "designer"];
 
 interface UnifiedRun {
   key: string;
@@ -68,6 +75,10 @@ export function RunsView() {
   const runDiffsByKey = useWorkbenchStore((s) => s.runDiffsByKey);
   const refreshRuns = useWorkbenchStore((s) => s.refreshRuns);
   const cancelRun = useWorkbenchStore((s) => s.cancelRun);
+  const teamRuns = useWorkbenchStore((s) => s.teamRuns);
+  const refreshTeams = useWorkbenchStore((s) => s.refreshTeams);
+  const activeWorkspace = useWorkbenchStore((s) => s.runtime.active_workspace_path);
+  const activeThreadId = useWorkbenchStore((s) => s.runtime.active_thread_id);
 
   const [filter, setFilter] = useState<RunFilterKind>("all");
   const [search, setSearch] = useState("");
@@ -79,9 +90,73 @@ export function RunsView() {
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
 
+  // Teams & Swarm state
+  const [selectedTeamId, setSelectedTeamId] = useState<string | null>(null);
+  const [teamBoard, setTeamBoard] = useState<TeamBoardMessage[]>([]);
+  const [launchModalOpen, setLaunchModalOpen] = useState(false);
+  const [teamGoal, setTeamGoal] = useState("");
+  const [teamMode, setTeamMode] = useState<"parallel_swarm" | "pipeline" | "debate_review">("parallel_swarm");
+  const [teamRoles, setTeamRoles] = useState<string[]>(["architect", "coder", "reviewer"]);
+  const [launchingTeam, setLaunchingTeam] = useState(false);
+
   useEffect(() => {
     void refreshRuns();
-  }, [refreshRuns]);
+    void refreshTeams();
+  }, [refreshRuns, refreshTeams]);
+
+  const selectedTeam: TeamRunInfo | null = useMemo(() => {
+    if (teamRuns.length === 0) return null;
+    if (selectedTeamId) {
+      const f = teamRuns.find((t) => String(t.run_id ?? t.id) === selectedTeamId);
+      if (f) return f;
+    }
+    return teamRuns[0];
+  }, [teamRuns, selectedTeamId]);
+
+  useEffect(() => {
+    if (filter !== "teams" || !selectedTeam) return;
+    const rid = String(selectedTeam.run_id ?? selectedTeam.id ?? "");
+    if (!rid) return;
+    if (Array.isArray(selectedTeam.board) && selectedTeam.board.length > 0) {
+      setTeamBoard(selectedTeam.board);
+    }
+    void api
+      .getTeamDetail(rid)
+      .then((res) => {
+        if (Array.isArray(res.board)) setTeamBoard(res.board);
+      })
+      .catch(() => {});
+  }, [filter, selectedTeam]);
+
+  const toggleTeamRole = (role: string) => {
+    setTeamRoles((prev) =>
+      prev.includes(role) ? (prev.length > 1 ? prev.filter((r) => r !== role) : prev) : [...prev, role]
+    );
+  };
+
+  const launchTeam = async () => {
+    if (!teamGoal.trim() || launchingTeam) return;
+    setLaunchingTeam(true);
+    try {
+      const res = await api.runTeam({
+        goal: teamGoal.trim(),
+        mode: teamMode,
+        roles: teamRoles,
+        workspace: activeWorkspace || undefined,
+        thread_id: activeThreadId || "default",
+      });
+      setLaunchModalOpen(false);
+      setTeamGoal("");
+      setFilter("teams");
+      const rid = String(res.run?.run_id ?? res.run?.id ?? "");
+      if (rid) setSelectedTeamId(rid);
+      await refreshTeams();
+    } catch (err) {
+      setActionMsg(err instanceof Error ? err.message : "Failed to launch team");
+    } finally {
+      setLaunchingTeam(false);
+    }
+  };
 
   const allRuns = useMemo<UnifiedRun[]>(() => {
     const out: UnifiedRun[] = [];
@@ -263,6 +338,7 @@ export function RunsView() {
   const filterChips: Array<{ id: RunFilterKind; label: string; count: number }> = [
     { id: "all", label: "All", count: allRuns.length },
     { id: "active", label: "Active", count: allRuns.filter((r) => r.active).length },
+    { id: "teams", label: "Teams & Swarm", count: teamRuns.length },
     { id: "subagents", label: "Subagents", count: subagents.length },
     { id: "project_runs", label: "Projects", count: projectRuns.length },
     { id: "shell_jobs", label: "Shell", count: shellJobs.length },
@@ -319,10 +395,18 @@ export function RunsView() {
           </div>
           <button
             type="button"
+            onClick={() => setLaunchModalOpen(true)}
+            className="h-7 px-2.5 rounded-lg bg-[var(--accent)] text-white text-xs font-semibold inline-flex items-center gap-1 hover:brightness-110 transition"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Launch Team
+          </button>
+          <button
+            type="button"
             onClick={async () => {
               setRefreshing(true);
               try {
-                await refreshRuns();
+                await Promise.all([refreshRuns(), refreshTeams()]);
               } finally {
                 setRefreshing(false);
               }
@@ -358,6 +442,155 @@ export function RunsView() {
       </div>
 
       {/* Master-Detail Split */}
+      {filter === "teams" ? (
+        <div className="flex-1 flex min-h-0">
+          <div className="w-80 lg:w-96 shrink-0 border-r border-[var(--border-subtle)] overflow-y-auto p-2 space-y-1.5 bg-[var(--bg-rail)]">
+            {teamRuns.length === 0 ? (
+              <div className="p-8 text-center text-xs text-[var(--text-muted)] space-y-3">
+                <Users className="w-7 h-7 mx-auto opacity-50" />
+                <div>No Multi-Agent Team runs yet.</div>
+                <button
+                  type="button"
+                  onClick={() => setLaunchModalOpen(true)}
+                  className="px-3 py-1.5 rounded-lg bg-[var(--accent)] text-white font-semibold inline-flex items-center gap-1"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Launch Team
+                </button>
+              </div>
+            ) : (
+              teamRuns.map((t) => {
+                const rid = String(t.run_id ?? t.id ?? "");
+                const activeSel = String(selectedTeam?.run_id ?? selectedTeam?.id ?? "") === rid;
+                return (
+                  <button
+                    key={rid}
+                    type="button"
+                    onClick={() => setSelectedTeamId(rid)}
+                    className={`w-full p-3 rounded-xl text-left transition space-y-1 ${
+                      activeSel
+                        ? "bg-[var(--bg-panel)] ring-1 ring-[var(--border-strong)]"
+                        : "hover:bg-[var(--bg-hover)]"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)] truncate">
+                        <Users className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                        {t.mode}
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-[var(--accent-soft)] text-[var(--accent)]">
+                        {t.status}
+                      </span>
+                    </div>
+                    <div className="text-[11.5px] text-[var(--text-secondary)] line-clamp-2">{t.goal}</div>
+                    <div className="text-[10px] font-mono text-[var(--text-muted)]">
+                      {(t.members || []).length} specialists
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+
+          <div className="flex-1 flex flex-col min-w-0 bg-[var(--bg-base)] overflow-y-auto p-5 space-y-5">
+            {!selectedTeam ? (
+              <div className="h-full flex items-center justify-center text-xs text-[var(--text-muted)]">
+                Select or launch a Multi-Agent Team to monitor live specialists and Team Board messages.
+              </div>
+            ) : (
+              <>
+                <div className="flex items-start justify-between gap-3 pb-3 border-b border-[var(--border-subtle)]">
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-sm font-semibold text-[var(--text-primary)]">{selectedTeam.goal}</h3>
+                      <span className="px-2 py-0.5 rounded-full text-[10.5px] font-mono bg-[var(--accent-soft)] text-[var(--accent)]">
+                        {selectedTeam.mode} • {selectedTeam.status}
+                      </span>
+                    </div>
+                    {selectedTeam.workspace_path && (
+                      <div className="text-[11px] font-mono text-[var(--text-muted)]">{selectedTeam.workspace_path}</div>
+                    )}
+                  </div>
+                  {(selectedTeam.status === "running" || selectedTeam.status === "queued") && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void api
+                          .cancelTeam(String(selectedTeam.run_id ?? selectedTeam.id))
+                          .then(() => refreshTeams())
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-[var(--danger)]/15 text-[var(--danger)] text-xs font-medium inline-flex items-center gap-1"
+                    >
+                      <StopCircle className="w-3.5 h-3.5" /> Cancel Team
+                    </button>
+                  )}
+                </div>
+
+                {/* Specialist Status Cards */}
+                <div className="space-y-2">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                    Specialists ({(selectedTeam.members || []).length})
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                    {(selectedTeam.members || []).map((m, i) => (
+                      <div key={m.name || i} className="p-3 rounded-xl glass-card space-y-1.5 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-[var(--text-primary)]">{m.name || m.role}</span>
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-[var(--bg-base)] border border-[var(--border-subtle)]">
+                            {m.status}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-[var(--text-secondary)]">{m.summary || "Working..."}</div>
+                        {(m.diff_stat || (m.changed_files && m.changed_files.length > 0)) && (
+                          <div className="pt-1 flex flex-wrap gap-1 text-[10px] font-mono text-[var(--accent-2)]">
+                            <GitBranch className="w-3 h-3 shrink-0" />
+                            <span>{m.diff_stat || `${m.changed_files?.length} files changed`}</span>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Shared Team Board */}
+                <div className="space-y-2">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)] inline-flex items-center gap-1.5">
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    Shared Team Board ({teamBoard.length})
+                  </div>
+                  <div className="space-y-2">
+                    {teamBoard.length === 0 ? (
+                      <div className="p-4 rounded-xl glass-card text-xs text-[var(--text-muted)]">
+                        No board posts yet.
+                      </div>
+                    ) : (
+                      teamBoard.map((post, idx) => (
+                        <div key={post.seq ?? idx} className="p-3 rounded-xl glass-card space-y-1 text-xs">
+                          <div className="flex items-center justify-between text-[10.5px] font-mono text-[var(--accent)]">
+                            <span>@{post.member_name || post.sender || post.role || "agent"}</span>
+                            {post.seq !== undefined && <span className="text-[var(--text-muted)]">#{post.seq}</span>}
+                          </div>
+                          <div className="text-[var(--text-primary)] whitespace-pre-wrap">
+                            {post.text || post.content || ""}
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+
+                {selectedTeam.final_summary && (
+                  <div className="p-4 rounded-xl glass-card space-y-2">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ok)]">
+                      Synthesized Deliverable
+                    </div>
+                    <MarkdownRenderer content={selectedTeam.final_summary} />
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      ) : (
       <div className="flex-1 flex min-h-0">
         {/* Left List */}
         <div className="w-80 lg:w-96 shrink-0 border-r border-[var(--border-subtle)] overflow-y-auto p-2 space-y-1 bg-[var(--bg-rail)]">
@@ -527,6 +760,114 @@ export function RunsView() {
           )}
         </div>
       </div>
+      )}
+
+      {/* Launch Multi-Agent Team Modal */}
+      {launchModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/65 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Launch Multi-Agent Team"
+          onClick={() => setLaunchModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl glass-modal p-5 space-y-4 text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-sm font-semibold">
+                <Users className="w-4 h-4 text-[var(--accent)]" />
+                Launch Multi-Agent Team
+              </div>
+              <button type="button" onClick={() => setLaunchModalOpen(false)}>
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <label className="block space-y-1">
+              <span className="text-[var(--text-secondary)] font-medium">Mission Goal</span>
+              <textarea
+                autoFocus
+                rows={3}
+                value={teamGoal}
+                onChange={(e) => setTeamGoal(e.target.value)}
+                placeholder="e.g. Audit authentication flow, implement token refresh tests, and review security edge cases"
+                className="w-full p-2.5 rounded-lg bg-[var(--bg-base)] border border-[var(--border-subtle)] outline-none focus:border-[var(--accent)]"
+              />
+            </label>
+
+            <div className="space-y-1.5">
+              <span className="text-[var(--text-secondary)] font-medium">Orchestration Mode</span>
+              <div className="grid grid-cols-3 gap-2">
+                {(
+                  [
+                    { id: "parallel_swarm", label: "Parallel Swarm", desc: "Concurrent + synthesis" },
+                    { id: "pipeline", label: "Pipeline", desc: "Sequential handoffs" },
+                    { id: "debate_review", label: "Debate Review", desc: "Build → critique → fix" },
+                  ] as const
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setTeamMode(m.id)}
+                    className={`p-2.5 rounded-xl border text-left transition ${
+                      teamMode === m.id
+                        ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                        : "border-[var(--border-subtle)] bg-[var(--bg-panel)]"
+                    }`}
+                  >
+                    <div className="font-semibold text-[var(--text-primary)]">{m.label}</div>
+                    <div className="text-[10px] text-[var(--text-muted)]">{m.desc}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <span className="text-[var(--text-secondary)] font-medium">Specialist Roles</span>
+              <div className="flex flex-wrap gap-1.5">
+                {TEAM_ROLES.map((role) => {
+                  const active = teamRoles.includes(role);
+                  return (
+                    <button
+                      key={role}
+                      type="button"
+                      onClick={() => toggleTeamRole(role)}
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-medium capitalize border transition ${
+                        active
+                          ? "bg-[var(--accent-soft)] border-[var(--accent)] text-[var(--accent)]"
+                          : "bg-[var(--bg-panel)] border-[var(--border-subtle)] text-[var(--text-secondary)]"
+                      }`}
+                    >
+                      {role}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setLaunchModalOpen(false)}
+                className="px-3 py-1.5 rounded-lg hover:bg-[var(--bg-hover)]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={launchingTeam || !teamGoal.trim()}
+                onClick={() => void launchTeam()}
+                className="px-4 py-1.5 rounded-lg bg-[var(--accent)] text-white font-semibold disabled:opacity-40 inline-flex items-center gap-1.5"
+              >
+                {launchingTeam && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Launch Swarm
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

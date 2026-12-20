@@ -673,21 +673,23 @@ class MCPClientManager:
         env_overrides: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         pid = str(preset_id or "").strip().lower()
-        preset = next((p for p in MCP_PRESET_CATALOG if p["id"] == pid), None)
+        norm_pid = pid.replace("-", "_")
+        preset = next((p for p in MCP_PRESET_CATALOG if p["id"] in (pid, norm_pid)), None)
         if preset is None:
             raise ValueError(f"Unknown MCP preset: {preset_id!r}")
+        canonical_id = str(preset["id"])
         args_list = list(preset["args"]) + [str(a) for a in (extra_args or [])]
         env_map = {str(k): str(v) for k, v in (env_overrides or {}).items()}
         cfg = MCPServerConfig(
-            name=pid,
+            name=canonical_id,
             command=str(preset["command"]),
             args=tuple(args_list),
             env=env_map,
             default_tier=ToolTier.SAFE_WRITE,
         )
-        self._servers[pid] = cfg
+        self._servers[canonical_id] = cfg
         self._persist_servers_json()
-        return {"name": pid, "command": cfg.command, "args": list(cfg.args), "enabled": True}
+        return {"name": canonical_id, "command": cfg.command, "args": list(cfg.args), "enabled": True}
 
     def remove_server(self, name: str, *, registry: ToolRegistry | None = None) -> bool:
         clean = str(name or "").strip()
@@ -816,47 +818,123 @@ def register_mcp_tools(registry: ToolRegistry, manager: MCPClientManager | None 
 
 MCP_PRESET_CATALOG: Final[list[dict[str, Any]]] = [
     {
-        "id": "filesystem",
-        "name": "Filesystem MCP",
-        "description": "Structured directory & file operations via @modelcontextprotocol/server-filesystem.",
-        "command": "npx",
-        "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
-    },
-    {
         "id": "github",
+        "category": "Dev",
         "name": "GitHub MCP",
-        "description": "Issues, PRs, code search, and repo management (requires GITHUB_PERSONAL_ACCESS_TOKEN).",
+        "description": "Issues, pull requests, code search, Actions, and repository management.",
         "command": "npx",
         "args": ["-y", "@modelcontextprotocol/server-github"],
         "env_keys": ["GITHUB_PERSONAL_ACCESS_TOKEN"],
+        "popular": True,
     },
     {
-        "id": "fetch",
-        "name": "Fetch MCP",
-        "description": "Markdown web content fetcher via uvx mcp-server-fetch.",
-        "command": "uvx",
-        "args": ["mcp-server-fetch"],
-    },
-    {
-        "id": "sqlite",
-        "name": "SQLite MCP",
-        "description": "Inspect and query local SQLite databases.",
-        "command": "uvx",
-        "args": ["mcp-server-sqlite", "--db-path", "data/memory.db"],
-    },
-    {
-        "id": "memory",
-        "name": "Knowledge Graph Memory",
-        "description": "Persistent entity-relation knowledge graph server.",
+        "id": "playwright",
+        "category": "Browser",
+        "name": "Playwright MCP",
+        "description": "Full headless/headed browser automation, DOM snapshots, and network inspection.",
         "command": "npx",
-        "args": ["-y", "@modelcontextprotocol/server-memory"],
+        "args": ["-y", "@playwright/mcp@latest"],
+        "env_keys": [],
+        "popular": True,
     },
     {
-        "id": "brave-search",
+        "id": "filesystem",
+        "category": "Dev",
+        "name": "Filesystem MCP",
+        "description": "Structured directory trees, batch file reads, and edits via @modelcontextprotocol/server-filesystem.",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+        "env_keys": [],
+        "popular": True,
+    },
+    {
+        "id": "brave_search",
+        "category": "Browser",
         "name": "Brave Search MCP",
-        "description": "Web & local search via Brave Search API (requires BRAVE_API_KEY).",
+        "description": "Fast web, news, and local search via Brave Search API.",
         "command": "npx",
         "args": ["-y", "@modelcontextprotocol/server-brave-search"],
         "env_keys": ["BRAVE_API_KEY"],
+        "popular": True,
+    },
+    {
+        "id": "fetch",
+        "category": "Browser",
+        "name": "Fetch MCP",
+        "description": "Clean Markdown web content fetcher via uvx mcp-server-fetch.",
+        "command": "uvx",
+        "args": ["mcp-server-fetch"],
+        "env_keys": [],
+        "popular": True,
+    },
+    {
+        "id": "memory",
+        "category": "Productivity",
+        "name": "Knowledge Graph Memory",
+        "description": "Persistent entity-relation knowledge graph server for long-term structured recall.",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-memory"],
+        "env_keys": [],
+        "popular": True,
+    },
+    {
+        "id": "postgres",
+        "category": "Data",
+        "name": "PostgreSQL MCP",
+        "description": "Inspect schemas and run SQL queries against PostgreSQL databases.",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-postgres"],
+        "env_keys": ["POSTGRES_CONNECTION_STRING"],
+        "popular": True,
+    },
+    {
+        "id": "sqlite",
+        "category": "Data",
+        "name": "SQLite MCP",
+        "description": "Inspect tables and execute SQL analytics against local SQLite databases.",
+        "command": "uvx",
+        "args": ["mcp-server-sqlite", "--db-path", "data/memory.db"],
+        "env_keys": [],
+        "popular": True,
+    },
+    {
+        "id": "linear",
+        "category": "Productivity",
+        "name": "Linear MCP",
+        "description": "Create, triage, search, and update Linear issues, cycles, and projects.",
+        "command": "npx",
+        "args": ["-y", "mcp-linear"],
+        "env_keys": ["LINEAR_API_KEY"],
+        "popular": False,
+    },
+    {
+        "id": "notion",
+        "category": "Productivity",
+        "name": "Notion MCP",
+        "description": "Search, read, and edit Notion pages and databases seamlessly.",
+        "command": "npx",
+        "args": ["-y", "@notionhq/notion-mcp-server"],
+        "env_keys": ["NOTION_API_KEY"],
+        "popular": False,
+    },
+    {
+        "id": "slack",
+        "category": "Productivity",
+        "name": "Slack MCP",
+        "description": "Read channels, search threads, and post messages in Slack workspaces.",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-slack"],
+        "env_keys": ["SLACK_BOT_TOKEN", "SLACK_TEAM_ID"],
+        "popular": False,
+    },
+    {
+        "id": "docker",
+        "category": "Dev",
+        "name": "Docker MCP",
+        "description": "Manage local Docker containers, compose stacks, logs, and images.",
+        "command": "uvx",
+        "args": ["docker-mcp"],
+        "env_keys": [],
+        "popular": False,
     },
 ]

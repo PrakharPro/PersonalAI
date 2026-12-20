@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AudioWaveform,
   BellOff,
   Brain,
   Cpu,
+  Database,
   FolderGit2,
   GitBranch,
+  Globe,
   MessageSquare,
   Palette,
   Plus,
@@ -12,6 +15,8 @@ import {
   Settings,
   Shield,
   Sparkles,
+  Terminal,
+  Users,
   Workflow,
   Zap,
 } from "lucide-react";
@@ -46,6 +51,10 @@ export function CommandPalette() {
   const canvasOpen = useWorkbenchStore((s) => s.canvasOpen);
   const openSettingsModal = useWorkbenchStore((s) => s.openSettingsModal);
   const setThreadWorkspace = useWorkbenchStore((s) => s.setThreadWorkspace);
+  const toggleTerminal = useWorkbenchStore((s) => s.toggleTerminal);
+  const terminalOpen = useWorkbenchStore((s) => s.terminalOpen);
+  const setVoiceOrbOpen = useWorkbenchStore((s) => s.setVoiceOrbOpen);
+  const injectComposerPrompt = useWorkbenchStore((s) => s.injectComposerPrompt);
 
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
@@ -100,6 +109,59 @@ export function CommandPalette() {
         onSelect: () => {
           close();
           setCanvasOpen(!canvasOpen);
+        },
+      },
+      {
+        id: "act:toggle-terminal",
+        group: "Actions",
+        label: terminalOpen ? "Hide Interactive Terminal" : "Toggle Interactive Terminal",
+        hint: "Ctrl+J",
+        icon: Terminal,
+        onSelect: () => {
+          close();
+          toggleTerminal();
+        },
+      },
+      {
+        id: "act:voice-orb",
+        group: "Actions",
+        label: "Open Voice Orb HUD",
+        hint: "Ctrl+Shift+V",
+        icon: AudioWaveform,
+        onSelect: () => {
+          close();
+          setVoiceOrbOpen(true);
+        },
+      },
+      {
+        id: "act:launch-team",
+        group: "Actions",
+        label: "Launch Multi-Agent Team",
+        icon: Users,
+        onSelect: () => {
+          close();
+          setNav("runs");
+        },
+      },
+      {
+        id: "act:deep-research",
+        group: "Actions",
+        label: "Run Deep Research",
+        icon: Globe,
+        onSelect: () => {
+          close();
+          injectComposerPrompt("Run deep research on: ");
+        },
+      },
+      {
+        id: "act:index-rag",
+        group: "Actions",
+        label: "Index Workspace RAG",
+        icon: Database,
+        onSelect: () => {
+          close();
+          void api.knowledgeIndex({ workspace: runtime.active_workspace_path || undefined }).catch(() => {});
+          setNav("memory");
         },
       },
       {

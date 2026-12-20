@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Activity,
+  AudioWaveform,
   Bell,
   BellOff,
   Check,
@@ -11,6 +12,7 @@ import {
   PanelRight,
   Pin,
   Square,
+  Terminal,
   X,
 } from "lucide-react";
 import { countActiveRuns, useWorkbenchStore } from "../store";
@@ -33,6 +35,10 @@ export function TopBar() {
   const setMobileRailOpen = useWorkbenchStore((s) => s.setMobileRailOpen);
   const setNav = useWorkbenchStore((s) => s.setNav);
   const setCanvasOpen = useWorkbenchStore((s) => s.setCanvasOpen);
+  const terminalOpen = useWorkbenchStore((s) => s.terminalOpen);
+  const toggleTerminal = useWorkbenchStore((s) => s.toggleTerminal);
+  const voiceOrbOpen = useWorkbenchStore((s) => s.voiceOrbOpen);
+  const setVoiceOrbOpen = useWorkbenchStore((s) => s.setVoiceOrbOpen);
   const setDndMode = useWorkbenchStore((s) => s.setDndMode);
   const setOverlayCompact = useWorkbenchStore((s) => s.setOverlayCompact);
   const renameThread = useWorkbenchStore((s) => s.renameThread);
@@ -327,6 +333,36 @@ export function TopBar() {
             </div>
           )}
         </div>
+
+        <button
+          type="button"
+          onClick={toggleTerminal}
+          title="Toggle Interactive Terminal (Ctrl+J)"
+          aria-label="Toggle Terminal Drawer"
+          aria-expanded={terminalOpen}
+          className={`p-1.5 rounded-lg transition ${
+            terminalOpen
+              ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+              : "hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+          }`}
+        >
+          <Terminal className="w-4 h-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setVoiceOrbOpen(!voiceOrbOpen)}
+          title="Open Voice Orb HUD (Ctrl+Shift+V)"
+          aria-label="Open Voice Orb"
+          aria-expanded={voiceOrbOpen}
+          className={`p-1.5 rounded-lg transition ${
+            voiceOrbOpen
+              ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+              : "hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+          }`}
+        >
+          <AudioWaveform className="w-4 h-4" />
+        </button>
 
         <button
           type="button"

@@ -318,13 +318,18 @@ async def run_backend(
     from core.tools.project_tools import register_project_tools
     from core.tools.registry import ToolRegistry
     from core.automations import AutomationEngine, register_automation_tools
+    from core.computer_use import ComputerUseAgent, register_computer_use_tools
+    from core.indexer import KnowledgeIndexer
+    from core.research import DeepResearchEngine, register_research_tools
     from core.scheduler import TaskScheduler, register_scheduler_tools
     from core.skills import SkillManager, register_skill_tools
     from core.subagents import SubagentManager, register_subagent_tools
+    from core.team import TeamCoordinator, register_team_tools
     from core.tools.doc_media_tools import register_doc_media_tools
     from core.tools.fs_tools import register_fs_tools
     from core.tools.gui_tools import register_gui_tools, start_gui_kill_hotkey, stop_gui_kill_hotkey
     from core.tools.os_tools import register_os_tools
+    from core.tools.rag_tools import register_rag_tools
     from core.tools.rsi_tools import register_rsi_tools
     from core.tools.self_guard import register_self_guard_tools
     from core.tools.shell_tools import get_background_process_manager, register_shell_tools
@@ -332,6 +337,7 @@ async def run_backend(
     from core.tools.web_tools import register_web_and_browser_tools
     from core.tools.workspace import WorkspaceManager
     from core.worker import BackgroundWorker, register_worker_tools
+    from core.workflows import WorkflowEngine, register_workflow_tools
 
     workspace_manager = WorkspaceManager.from_global_config(cfg, project_root=PROJECT_ROOT)
     tool_registry = ToolRegistry()
@@ -365,6 +371,47 @@ async def run_backend(
     cached_mcp_count = mcp_manager.load_cached_tools(tool_registry)
     if cached_mcp_count:
         logger.info("Loaded %d cached MCP tool(s) with 0 active subprocesses", cached_mcp_count)
+
+    # Kiri v6 flagship capability engines (Semantic RAG, Multi-Agent Teams, Visual Workflows, Deep Research, Computer-Use)
+    knowledge_indexer = KnowledgeIndexer(
+        db_path=PROJECT_ROOT / "data" / "knowledge_index.db",
+        embedder=getattr(memory_store, "embedder", None) if memory_store is not None else None,
+        embedder_backend=str(memory_cfg.get("embedder_backend", "auto")),
+        embedder_model=str(memory_cfg.get("embedder_model", "minishlab/potion-base-8M")),
+        dim=int(memory_cfg.get("embedder_dim", 256)),
+    )
+    setattr(state, "indexer", knowledge_indexer)
+    register_rag_tools(tool_registry, knowledge_indexer)
+
+    team_coordinator = TeamCoordinator(
+        bus=bus,
+        subagent_manager=subagent_manager,
+        brain=brain,
+        registry=tool_registry,
+        state=state,
+        memory=memory_store,
+    )
+    setattr(state, "team_coordinator", team_coordinator)
+    register_team_tools(tool_registry, team_coordinator)
+
+    workflow_engine = WorkflowEngine(
+        workflows_path=PROJECT_ROOT / "data" / "workflows.json",
+        runs_path=PROJECT_ROOT / "data" / "workflow_runs.json",
+        bus=bus,
+        brain=brain,
+        registry=tool_registry,
+        state=state,
+    )
+    setattr(state, "workflow_engine", workflow_engine)
+    register_workflow_tools(tool_registry, workflow_engine)
+
+    research_engine = DeepResearchEngine()
+    setattr(state, "research_engine", research_engine)
+    register_research_tools(tool_registry, research_engine)
+
+    computer_use_agent = ComputerUseAgent()
+    setattr(state, "computer_use_agent", computer_use_agent)
+    register_computer_use_tools(tool_registry, computer_use_agent)
 
     rsi_config = RSIConfig.from_mapping(rsi_cfg_raw, worker_cfg=worker_cfg)
     rsi_orchestrator: RSIOrchestrator | None = None
@@ -637,6 +684,11 @@ async def run_backend(
                     automation_engine=getattr(state, "automation_engine", None),
                     skill_manager=getattr(state, "skill_manager", None),
                     browser_bridge=bb_inst,
+                    indexer=knowledge_indexer,
+                    team_coordinator=team_coordinator,
+                    workflow_engine=workflow_engine,
+                    research_engine=research_engine,
+                    computer_use_agent=computer_use_agent,
                     ws_url=f"ws://{ws_host_eff}:{bound_ws_port}",
                 )
                 workbench_server = WorkbenchServer(
@@ -764,9 +816,14 @@ async def run_backend(
         voice_engine.set_enabled(False)
         stop_gui_kill_hotkey()
         await get_background_process_manager().shutdown_all()
+        await team_coordinator.shutdown()
         await subagent_manager.shutdown()
         if workbench_server is not None:
             await workbench_server.stop()
+        try:
+            await asyncio.to_thread(knowledge_indexer.close)
+        except Exception:
+            logger.warning("Failed closing KnowledgeIndexer on shutdown", exc_info=True)
         if automation_engine is not None:
             await automation_engine.stop()
         if scheduler is not None:

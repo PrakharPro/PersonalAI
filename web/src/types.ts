@@ -1,10 +1,10 @@
 export type TrustMode = "plan" | "supervised" | "full_auto";
 export type ThemeId = "obsidian" | "midnight" | "daylight";
 export type NavSection = "chat" | "runs" | "capabilities" | "memory";
-export type CapabilitiesTab = "skills" | "mcp" | "automations";
+export type CapabilitiesTab = "skills" | "mcp" | "automations" | "workflows";
 export type SettingsTab = "general" | "providers" | "voice" | "companion";
-export type CanvasMode = "preview" | "code" | "diff";
-export type RunFilterKind = "all" | "active" | "subagents" | "project_runs" | "shell_jobs" | "worker_jobs" | "rsi_runs";
+export type CanvasMode = "preview" | "code" | "edit" | "diff";
+export type RunFilterKind = "all" | "active" | "teams" | "subagents" | "project_runs" | "shell_jobs" | "worker_jobs" | "rsi_runs";
 
 export interface PyWebViewWindowState {
   frameless?: boolean;
@@ -358,6 +358,8 @@ export interface McpPreset {
   command: string;
   args: string[];
   env_keys?: string[];
+  category?: string;
+  popular?: boolean;
 }
 
 export interface McpServerInfo {
@@ -422,4 +424,130 @@ export interface CompanionRuntimeState {
   snark_locked: boolean;
   active_thread_id: string;
   active_workspace_path: string;
+}
+
+export interface WorkspaceTreeEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+  children?: WorkspaceTreeEntry[];
+}
+
+export interface KnowledgeFolder {
+  id: number | string;
+  path: string;
+  label: string;
+  kind: "workspace" | "docs" | string;
+  created_at?: string;
+}
+
+export interface KnowledgeSearchHit {
+  file_path: string;
+  root_path?: string;
+  scope?: string;
+  kind?: string;
+  symbol?: string;
+  start_line?: number;
+  end_line?: number;
+  content: string;
+  score?: number;
+}
+
+export interface KnowledgeStatus {
+  files?: number;
+  file_count?: number;
+  chunks?: number;
+  chunk_count?: number;
+  folders?: KnowledgeFolder[];
+  indexing?: boolean;
+  [key: string]: unknown;
+}
+
+export interface TeamMemberInfo {
+  name: string;
+  role: string;
+  status: string;
+  summary?: string;
+  worktree_path?: string;
+  changed_files?: string[];
+  diff_stat?: string;
+  error?: string;
+}
+
+export interface TeamBoardMessage {
+  seq?: number;
+  sender?: string;
+  member_name?: string;
+  role?: string;
+  text?: string;
+  content?: string;
+  created_at?: string | number;
+}
+
+export interface TeamRunInfo {
+  id?: string;
+  run_id?: string;
+  goal: string;
+  mode: "parallel_swarm" | "pipeline" | "debate_review" | string;
+  status: string;
+  workspace_path?: string;
+  thread_id?: string;
+  members?: TeamMemberInfo[];
+  board?: TeamBoardMessage[];
+  final_summary?: string;
+  error?: string;
+  created_at?: string | number;
+  finished_at?: string | number | null;
+}
+
+export type WorkflowNodeKind = "prompt" | "shell" | "python" | "web_fetch" | "research" | "canvas" | "notify";
+
+export interface WorkflowNodeDef {
+  id: string;
+  label: string;
+  kind: WorkflowNodeKind | string;
+  config: Record<string, unknown>;
+  if_contains?: string;
+  on_error?: "stop" | "continue" | string;
+}
+
+export interface WorkflowDef {
+  id: string;
+  name: string;
+  description?: string;
+  nodes: WorkflowNodeDef[];
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface WorkflowStepRunInfo {
+  node_id: string;
+  label?: string;
+  status: "pending" | "running" | "completed" | "failed" | "skipped" | string;
+  output_preview?: string;
+  output?: string;
+  duration_ms?: number;
+  error?: string;
+}
+
+export interface WorkflowRunInfo {
+  id?: string;
+  run_id?: string;
+  workflow_id: string;
+  workflow_name?: string;
+  status: string;
+  steps?: WorkflowStepRunInfo[];
+  started_at?: string | number;
+  finished_at?: string | number | null;
+  error?: string;
+}
+
+export interface VoicePresetInfo {
+  id: string;
+  label: string;
+  voice?: string;
+  rate?: string;
+  pitch?: string;
+  style?: string;
 }

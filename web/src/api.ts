@@ -1,6 +1,9 @@
 import type {
   AttachmentMeta,
   AutomationItem,
+  KnowledgeFolder,
+  KnowledgeSearchHit,
+  KnowledgeStatus,
   MemoryRecordItem,
   MergeQueueState,
   OpenLoopItem,
@@ -11,10 +14,16 @@ import type {
   ShellJobInfo,
   SkillItem,
   SubagentInfo,
+  TeamBoardMessage,
+  TeamRunInfo,
   ThreadSearchHit,
   ThreadSummary,
   TrustMode,
+  VoicePresetInfo,
   WorkerJobInfo,
+  WorkflowDef,
+  WorkflowRunInfo,
+  WorkspaceTreeEntry,
 } from "./types";
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
@@ -240,6 +249,105 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  workspaceTree: (workspace = "", path = "", depth = 2) => {
+    const p = new URLSearchParams();
+    if (workspace) p.set("workspace", workspace);
+    if (path) p.set("path", path);
+    p.set("depth", String(depth));
+    return req<{ ok: boolean; root: string; path: string; entries: WorkspaceTreeEntry[] }>(
+      `/api/workspace/tree?${p.toString()}`
+    );
+  },
+  workspaceCreate: (payload: { path: string; content?: string; is_dir?: boolean; workspace?: string }) =>
+    req<{ ok: boolean; path: string; rel_path: string; is_dir: boolean }>("/api/workspace/create", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  terminalExec: (payload: { command: string; workspace?: string; timeout?: number }) =>
+    req<{ ok: boolean; returncode?: number; stdout?: string; stderr?: string; cwd?: string; error?: string }>(
+      "/api/terminal/exec",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  // v6 Knowledge RAG
+  knowledgeStatus: () =>
+    req<{ ok: boolean; available: boolean; status: KnowledgeStatus; folders?: KnowledgeFolder[] }>(
+      "/api/knowledge/status"
+    ),
+  knowledgeIndex: (payload: { workspace?: string; kind?: string } = {}) =>
+    req<{ ok: boolean; workspace?: string; stats?: Record<string, unknown>; status?: KnowledgeStatus }>(
+      "/api/knowledge/index",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  knowledgeSearch: (payload: { query: string; scope?: string; workspace?: string; top_k?: number }) =>
+    req<{ ok: boolean; query: string; results: KnowledgeSearchHit[] }>("/api/knowledge/search", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  knowledgeFolders: () => req<{ ok: boolean; folders: KnowledgeFolder[] }>("/api/knowledge/folders"),
+  knowledgeAddFolder: (payload: { path: string; label?: string; kind?: string; index_now?: boolean }) =>
+    req<{ ok: boolean; folder?: KnowledgeFolder; folders: KnowledgeFolder[] }>("/api/knowledge/folders", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  knowledgeRemoveFolder: (folderId: number | string) =>
+    req<{ ok: boolean; folders: KnowledgeFolder[] }>(
+      `/api/knowledge/folders/${encodeURIComponent(String(folderId))}`,
+      { method: "DELETE" }
+    ),
+
+  // v6 Multi-Agent Teams
+  listTeams: () =>
+    req<{ ok: boolean; available: boolean; runs: TeamRunInfo[]; presets?: Record<string, unknown> }>("/api/teams"),
+  runTeam: (payload: {
+    goal: string;
+    mode?: string;
+    roles?: string[];
+    workspace?: string;
+    thread_id?: string;
+    wait?: boolean;
+  }) =>
+    req<{ ok: boolean; run: TeamRunInfo }>("/api/teams/run", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getTeamDetail: (runId: string) =>
+    req<{ ok: boolean; run: TeamRunInfo; board: TeamBoardMessage[] }>(
+      `/api/teams/${encodeURIComponent(runId)}`
+    ),
+  cancelTeam: (runId: string) =>
+    req<{ ok: boolean; run_id: string }>(`/api/teams/${encodeURIComponent(runId)}/cancel`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+
+  // v6 Visual Workflows
+  listWorkflows: () =>
+    req<{ ok: boolean; available: boolean; workflows: WorkflowDef[]; runs: WorkflowRunInfo[] }>("/api/workflows"),
+  saveWorkflow: (workflow: Partial<WorkflowDef>) =>
+    req<{ ok: boolean; workflow: WorkflowDef }>("/api/workflows", {
+      method: "POST",
+      body: JSON.stringify(workflow),
+    }),
+  deleteWorkflow: (wfId: string) =>
+    req<{ ok: boolean; id: string }>(`/api/workflows/${encodeURIComponent(wfId)}`, { method: "DELETE" }),
+  runWorkflow: (wfId: string, payload: { input?: string; workspace?: string; thread_id?: string } = {}) =>
+    req<{ ok: boolean; run: WorkflowRunInfo }>(`/api/workflows/${encodeURIComponent(wfId)}/run`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  listWorkflowRuns: () => req<{ ok: boolean; runs: WorkflowRunInfo[] }>("/api/workflows/runs"),
+
+  // v6 Deep Research & Voice Presets
+  runResearch: (payload: { query: string; depth?: "standard" | "deep"; max_sources?: number; thread_id?: string }) =>
+    req<{ ok: boolean; result: Record<string, unknown> }>("/api/research/run", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  voicePresets: () =>
+    req<{ ok: boolean; presets: VoicePresetInfo[]; presets_map?: Record<string, VoicePresetInfo> }>(
+      "/api/voice/presets"
+    ),
 
   sendApproval: (approval_id: string, decision: "approve" | "deny", thread_id?: string) =>
     req<{ ok: boolean; decision?: string }>("/api/chat/approval", {

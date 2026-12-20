@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { countActiveRuns, useWorkbenchStore } from "../store";
 import type { NavSection, ThreadSummary } from "../types";
+import { WorkspaceExplorer } from "./WorkspaceExplorer";
 
 const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof MessageSquare; shortcut: string }> = [
   { id: "chat", label: "Chat", icon: MessageSquare, shortcut: "Ctrl+1" },
@@ -84,6 +85,8 @@ export function LeftRail() {
   const messagesByThread = useWorkbenchStore((s) => s.messagesByThread);
   const setCommandPaletteOpen = useWorkbenchStore((s) => s.setCommandPaletteOpen);
   const openSettingsModal = useWorkbenchStore((s) => s.openSettingsModal);
+  const railTab = useWorkbenchStore((s) => s.railTab);
+  const setRailTab = useWorkbenchStore((s) => s.setRailTab);
 
   const [menuId, setMenuId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -178,6 +181,46 @@ export function LeftRail() {
         </div>
       </div>
 
+      {/* Threads | Files Segmented Toggle */}
+      <div className="px-2 pt-2 flex items-center gap-1">
+        <div
+          role="tablist"
+          aria-label="Sidebar mode"
+          className="w-full grid grid-cols-2 p-0.5 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)]"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={railTab === "threads"}
+            onClick={() => setRailTab("threads")}
+            className={`py-1 rounded-md text-[11px] font-medium transition ${
+              railTab === "threads"
+                ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-sm"
+                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            Threads
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={railTab === "files"}
+            onClick={() => setRailTab("files")}
+            className={`py-1 rounded-md text-[11px] font-medium transition ${
+              railTab === "files"
+                ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-sm"
+                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            Files
+          </button>
+        </div>
+      </div>
+
+      {railTab === "files" ? (
+        <WorkspaceExplorer />
+      ) : (
+      <>
       {/* Command Palette Trigger + New Thread */}
       <div className="p-2 flex items-center gap-1.5">
         <button
@@ -422,6 +465,8 @@ export function LeftRail() {
           </div>
         ))}
       </div>
+      </>
+      )}
 
       {/* Footer Settings Button */}
       <div className="p-2 border-t border-[var(--border-subtle)]">

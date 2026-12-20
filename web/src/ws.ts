@@ -2,7 +2,9 @@ import { useWorkbenchStore } from "./store";
 
 class WorkbenchWsClient {
   private ws: WebSocket | null = null;
+  private eventsWs: WebSocket | null = null;
   private timer: number | null = null;
+  private eventsTimer: number | null = null;
   private stopped = false;
   private attempt = 0;
   private hadConnectedBefore = false;
@@ -10,6 +12,7 @@ class WorkbenchWsClient {
   connect(url: string) {
     this.stopped = false;
     this.closeSocket();
+    this.connectV6Events();
     try {
       const ws = new WebSocket(url);
       this.ws = ws;
@@ -79,13 +82,63 @@ class WorkbenchWsClient {
     }
   }
 
+  private connectV6Events() {
+    if (this.stopped) return;
+    if (this.eventsWs) {
+      try {
+        this.eventsWs.close();
+      } catch {
+        // ignore
+      }
+      this.eventsWs = null;
+    }
+    try {
+      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const evUrl = `${proto}//${window.location.host}/ws/events`;
+      const evWs = new WebSocket(evUrl);
+      this.eventsWs = evWs;
+      evWs.onmessage = (ev) => {
+        try {
+          const parsed = JSON.parse(String(ev.data || "{}"));
+          if (parsed && typeof parsed === "object" && parsed.type && parsed.type !== "hello") {
+            useWorkbenchStore.getState().handleV6Event(parsed as Record<string, unknown>);
+          }
+        } catch {
+          // ignore
+        }
+      };
+      evWs.onclose = () => {
+        if (this.stopped) return;
+        if (this.eventsTimer !== null) window.clearTimeout(this.eventsTimer);
+        this.eventsTimer = window.setTimeout(() => this.connectV6Events(), 4000);
+      };
+      evWs.onerror = () => {
+        evWs.close();
+      };
+    } catch {
+      // ignore if browser blocks ws
+    }
+  }
+
   stop() {
     this.stopped = true;
     if (this.timer !== null) {
       window.clearTimeout(this.timer);
       this.timer = null;
     }
+    if (this.eventsTimer !== null) {
+      window.clearTimeout(this.eventsTimer);
+      this.eventsTimer = null;
+    }
     this.closeSocket();
+    if (this.eventsWs) {
+      try {
+        this.eventsWs.close();
+      } catch {
+        // ignore
+      }
+      this.eventsWs = null;
+    }
   }
 
   private closeSocket() {

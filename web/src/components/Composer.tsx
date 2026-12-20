@@ -133,6 +133,9 @@ export function Composer() {
   const setDndMode = useWorkbenchStore((s) => s.setDndMode);
   const createThread = useWorkbenchStore((s) => s.createThread);
   const openArtifact = useWorkbenchStore((s) => s.openArtifact);
+  const composerDraftNonce = useWorkbenchStore((s) => s.composerDraftNonce);
+  const composerInjectedText = useWorkbenchStore((s) => s.composerInjectedText);
+  const composerInjectedRef = useWorkbenchStore((s) => s.composerInjectedRef);
 
   const activeTid = runtime.active_thread_id || "default";
 
@@ -164,6 +167,20 @@ export function Composer() {
     setUploadingCount(0);
     setSuggestions([]);
   }, [activeTid]);
+
+  const lastInjectNonceRef = useRef(0);
+  useEffect(() => {
+    if (composerDraftNonce === 0 || composerDraftNonce === lastInjectNonceRef.current) return;
+    lastInjectNonceRef.current = composerDraftNonce;
+    if (composerInjectedText) {
+      setText(composerInjectedText);
+      window.setTimeout(() => textareaRef.current?.focus(), 20);
+    }
+    if (composerInjectedRef) {
+      setContextRefs((prev) => (prev.includes(composerInjectedRef) ? prev : [...prev, composerInjectedRef]));
+      window.setTimeout(() => textareaRef.current?.focus(), 20);
+    }
+  }, [composerDraftNonce, composerInjectedText, composerInjectedRef]);
 
   useEffect(() => {
     const onOutside = (e: MouseEvent) => {
@@ -358,8 +375,10 @@ export function Composer() {
         return;
       }
 
-      // Bare `@`: show quick categorized menu
+      // Bare `@`: show quick categorized menu (including v6 @codebase & @docs RAG context chips)
       const out: SuggestionItem[] = [
+        { group: "Knowledge RAG", label: "@codebase", sub: "Semantic search indexed workspace codebase", insert: "@codebase", icon: Sparkles },
+        { group: "Knowledge RAG", label: "@docs", sub: "Semantic search pinned local docs folders", insert: "@docs", icon: FileText },
         { group: "Context", label: "@file:", sub: "Search workspace files", insert: "@file:", icon: FileCode2 },
         { group: "Context", label: "@window:", sub: "Attach active desktop window", insert: "@window:", icon: AppWindow },
         { group: "Context", label: "@tab:", sub: "Attach live browser tab", insert: "@tab:", icon: Globe },

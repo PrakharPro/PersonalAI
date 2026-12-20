@@ -29,6 +29,114 @@ _URL_RE = re.compile(r"https?://\S+", flags=re.IGNORECASE)
 _MD_SYNTAX_RE = re.compile(r"(?:^|\n)\s{0,3}(?:#{1,6}\s+|[-*+]\s+|\d+\.\s+)|[*_~]+")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n{2,}")
 
+# Curated Voice Presets for Kiri v6 Studio & Voice Switcher
+VOICE_PRESETS: Final[dict[str, dict[str, Any]]] = {
+    "aria": {
+        "voice": "en-US-AriaNeural",
+        "rate": 0,
+        "pitch": 0,
+        "label": "Aria (Balanced US)",
+        "style": "crisp, natural assistant",
+    },
+    "jenny": {
+        "voice": "en-US-JennyNeural",
+        "rate": -3,
+        "pitch": 2,
+        "label": "Jenny (Warm US)",
+        "style": "friendly, warm companion",
+    },
+    "guy": {
+        "voice": "en-US-GuyNeural",
+        "rate": 2,
+        "pitch": -2,
+        "label": "Guy (Clear US)",
+        "style": "direct, analytical partner",
+    },
+    "sonia": {
+        "voice": "en-GB-SoniaNeural",
+        "rate": -2,
+        "pitch": 0,
+        "label": "Sonia (Refined UK)",
+        "style": "composed British narrator",
+    },
+    "ryan": {
+        "voice": "en-GB-RyanNeural",
+        "rate": 4,
+        "pitch": -2,
+        "label": "Ryan (Dynamic UK)",
+        "style": "energetic British copilot",
+    },
+    "steffan": {
+        "voice": "en-US-SteffanNeural",
+        "rate": 0,
+        "pitch": -3,
+        "label": "Steffan (Studio US)",
+        "style": "calm studio baritone",
+    },
+}
+
+_WHISPER_MODEL_CACHE: dict[str, Any] = {}
+_WHISPER_LOCK = threading.Lock()
+
+_VOICE_MACRO_PATTERNS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
+    (
+        "snip_screen",
+        re.compile(r"^(?:hey\s+kiri[,\s]+|kiri[,\s]+)?(?:snip\s+(?:the\s+)?screen|screen\s*snip|take\s+a\s+snip)\.?$", flags=re.IGNORECASE),
+    ),
+    (
+        "open_workbench",
+        re.compile(r"^(?:hey\s+kiri[,\s]+|kiri[,\s]+)?(?:open\s+(?:the\s+)?workbench|show\s+workbench)\.?$", flags=re.IGNORECASE),
+    ),
+    (
+        "new_chat",
+        re.compile(r"^(?:hey\s+kiri[,\s]+|kiri[,\s]+)?(?:new\s+chat|start\s+(?:a\s+)?new\s+chat|new\s+thread)\.?$", flags=re.IGNORECASE),
+    ),
+    (
+        "stop_speaking",
+        re.compile(r"^(?:hey\s+kiri[,\s]+|kiri[,\s]+)?(?:stop\s+talking|be\s+quiet|mute\s+voice|hush)\.?$", flags=re.IGNORECASE),
+    ),
+    (
+        "cancel_turn",
+        re.compile(r"^(?:hey\s+kiri[,\s]+|kiri[,\s]+)?(?:cancel|cancel\s+that|abort|stop\s+generating)\.?$", flags=re.IGNORECASE),
+    ),
+)
+
+
+def match_voice_macro(transcript: str) -> dict[str, Any] | None:
+    """Recognize crisp hands-free voice macro commands before routing to the LLM."""
+    cleaned = " ".join(str(transcript or "").strip().split())
+    if not cleaned or len(cleaned) > 64:
+        return None
+    for macro_name, pattern in _VOICE_MACRO_PATTERNS:
+        if pattern.match(cleaned):
+            return {"macro": macro_name, "transcript": cleaned}
+    return None
+
+
+def transcribe_local_whisper(wav_bytes: bytes, *, model_size: str = "base") -> str | None:
+    """Optional offline faster-whisper STT backend; gracefully returns None if faster_whisper is unavailable."""
+    if not wav_bytes:
+        return None
+    try:
+        from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+
+    size_key = str(model_size or "base").strip().lower() or "base"
+    try:
+        with _WHISPER_LOCK:
+            model = _WHISPER_MODEL_CACHE.get(size_key)
+            if model is None:
+                model = WhisperModel(size_key, device="auto", compute_type="int8")
+                _WHISPER_MODEL_CACHE[size_key] = model
+        segments, _info = model.transcribe(io.BytesIO(wav_bytes), beam_size=1, vad_filter=True)
+        text = " ".join(str(getattr(seg, "text", "")).strip() for seg in segments).strip()
+        return text or None
+    except Exception as exc:
+        logger.debug("Local faster-whisper transcription unavailable/failed: %s", exc)
+        return None
+
+
 # Per-personality voice style profiles (Edge-TTS neural voice + SAPI XML rate/pitch offsets)
 PERSONALITY_VOICE_STYLES: Final[dict[str, dict[str, Any]]] = {
     "normal": {"edge_voice": "en-US-AriaNeural", "rate": 0, "pitch": 0},
@@ -156,7 +264,15 @@ class SpeechStreamBuffer:
 
 
 def get_voice_style(personality: str, *, rate_delta: int = 0, pitch_delta: int = 0) -> dict[str, Any]:
-    base = PERSONALITY_VOICE_STYLES.get(str(personality or "normal").strip().lower(), PERSONALITY_VOICE_STYLES["normal"])
+    key = str(personality or "normal").strip().lower()
+    if key in VOICE_PRESETS:
+        preset = VOICE_PRESETS[key]
+        return {
+            "edge_voice": str(preset["voice"]),
+            "rate": max(-50, min(50, int(preset["rate"]) + int(rate_delta))),
+            "pitch": max(-20, min(20, int(preset["pitch"]) + int(pitch_delta))),
+        }
+    base = PERSONALITY_VOICE_STYLES.get(key, PERSONALITY_VOICE_STYLES["normal"])
     return {
         "edge_voice": str(base["edge_voice"]),
         "rate": max(-50, min(50, int(base["rate"]) + int(rate_delta))),
@@ -562,6 +678,13 @@ class VoiceEngine:
         self._live_stop = threading.Event()
         self._live_thread: threading.Thread | None = None
         self._on_state_change: Callable[[str, float, bool], None] | None = None
+        self._stt_backend: str = "auto"  # "auto" | "local" | "cloud"
+        self._whisper_model_size: str = "base"
+
+    def set_stt_config(self, *, stt_backend: str = "auto", whisper_model_size: str = "base") -> None:
+        mode = str(stt_backend or "auto").strip().lower()
+        self._stt_backend = mode if mode in ("auto", "local", "cloud") else "auto"
+        self._whisper_model_size = str(whisper_model_size or "base").strip() or "base"
 
     @property
     def enabled(self) -> bool:
@@ -979,6 +1102,16 @@ class VoiceEngine:
 
         if not wav_bytes:
             return ""
+        if self._stt_backend in ("auto", "local"):
+            local_text = await asyncio.to_thread(
+                transcribe_local_whisper,
+                wav_bytes,
+                model_size=self._whisper_model_size,
+            )
+            if local_text:
+                return local_text
+            if self._stt_backend == "local":
+                return ""
         wav_b64 = base64.b64encode(wav_bytes).decode("ascii")
         if brain is not None and hasattr(brain, "transcribe_audio"):
             return await brain.transcribe_audio(wav_b64)

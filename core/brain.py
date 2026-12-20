@@ -3684,6 +3684,39 @@ class HybridBrain:
                 except Exception:
                     pass
 
+        # Pre-hydrate @codebase / @docs semantic RAG context refs on Turn 0 when KnowledgeIndexer is attached
+        if ctx.context_refs and tool_ctx is not None:
+            st = getattr(tool_ctx, "state", None)
+            idxr = getattr(st, "indexer", None) if st is not None else None
+            if idxr is not None and hasattr(idxr, "search"):
+                new_refs: list[str] = []
+                ws_eff = str(getattr(ctx, "workspace_path", "") or getattr(tool_ctx, "active_workspace_path", "") or "").strip()
+                changed_refs = False
+                for ref in ctx.context_refs:
+                    r_low = str(ref or "").strip().lower()
+                    if r_low in ("@codebase", "codebase", "@docs", "docs"):
+                        scope_val = "docs" if "docs" in r_low else "workspace"
+                        try:
+                            hits = idxr.search(user_text, scope=scope_val, workspace_path=ws_eff or None, top_k=5)
+                            if hits:
+                                lines = [f"[RAG {r_low} matches]"]
+                                for h in hits:
+                                    fp = h.get("file_path", "")
+                                    sym = h.get("symbol", "")
+                                    sl = h.get("start_line", 1)
+                                    el = h.get("end_line", sl)
+                                    snippet = str(h.get("content", ""))[:600].strip()
+                                    hdr = f"{fp}:{sl}-{el}" + (f" ({sym})" if sym else "")
+                                    lines.append(f"- {hdr}\n{snippet}")
+                                new_refs.append("\n".join(lines))
+                                changed_refs = True
+                                continue
+                        except Exception:
+                            pass
+                    new_refs.append(str(ref))
+                if changed_refs:
+                    ctx = replace(ctx, context_refs=tuple(new_refs))
+
         messages = self.build_messages(user_text, context=ctx, mode=eff_mode, image_b64=image_b64, include_history=not is_worker)
         self.stats["requests"] += 1
         openai_tools = registry.get_openai_tools(scope=scope) if (allow_tools and registry is not None) else None  # type: ignore[arg-type]

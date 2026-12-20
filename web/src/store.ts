@@ -27,12 +27,16 @@ import type {
   SkillItem,
   StreamingTurn,
   SubagentInfo,
+  TeamRunInfo,
   ThemeId,
   ThreadArtifact,
   ThreadSummary,
   ToolTrace,
   TrustMode,
+  VoicePresetInfo,
   WorkerJobInfo,
+  WorkflowDef,
+  WorkflowRunInfo,
 } from "./types";
 
 const DEFAULT_RUNTIME: CompanionRuntimeState = {
@@ -549,6 +553,33 @@ export interface WorkbenchStore {
   refreshAutomationsAndSkills: () => Promise<void>;
   refreshMcp: () => Promise<void>;
   handleWsMessage: (msg: Record<string, unknown>) => void;
+
+  // v6 IDE & Mission Control state
+  terminalOpen: boolean;
+  setTerminalOpen: (open: boolean) => void;
+  toggleTerminal: () => void;
+  voiceOrbOpen: boolean;
+  setVoiceOrbOpen: (open: boolean) => void;
+  railTab: "threads" | "files";
+  setRailTab: (t: "threads" | "files") => void;
+  teamRuns: TeamRunInfo[];
+  refreshTeams: () => Promise<void>;
+  workflows: WorkflowDef[];
+  workflowRuns: WorkflowRunInfo[];
+  refreshWorkflows: () => Promise<void>;
+  voicePresets: VoicePresetInfo[];
+  selectedVoicePreset: string;
+  setSelectedVoicePreset: (id: string) => void;
+  refreshVoicePresets: () => Promise<void>;
+  voiceTranscript: string;
+  v6Progress: { indexer?: string; research?: string; computerUse?: string };
+  composerInjectedText: string;
+  composerInjectedRef: string;
+  composerDraftNonce: number;
+  injectComposerPrompt: (text: string) => void;
+  injectComposerRef: (ref: string) => void;
+  updateActiveArtifactContent: (content: string) => void;
+  handleV6Event: (msg: Record<string, unknown>) => void;
 }
 
 function withSyncedActive<T extends WorkbenchStore>(next: T): T {
@@ -668,6 +699,19 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
     canvasOpen: false,
     canvasWidth: readInitialCanvasWidth(),
     canvasMode: "preview",
+    terminalOpen: false,
+    voiceOrbOpen: false,
+    railTab: "threads",
+    teamRuns: [],
+    workflows: [],
+    workflowRuns: [],
+    voicePresets: [],
+    selectedVoicePreset: "aria",
+    voiceTranscript: "",
+    v6Progress: {},
+    composerInjectedText: "",
+    composerInjectedRef: "",
+    composerDraftNonce: 0,
     commandPaletteOpen: false,
     settingsModalOpen: false,
     settingsTab: "general",
@@ -2239,7 +2283,101 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
             level: Number(msg.level || 0),
             live_mode: Boolean(msg.live_mode),
           },
+          ...(typeof msg.transcript === "string" ? { voiceTranscript: msg.transcript } : {}),
         });
+      }
+    },
+
+    setTerminalOpen: (open) => set({ terminalOpen: open }),
+    toggleTerminal: () => set((s) => ({ terminalOpen: !s.terminalOpen })),
+    setVoiceOrbOpen: (open) => set({ voiceOrbOpen: open }),
+    setRailTab: (t) => set({ railTab: t }),
+
+    refreshTeams: async () => {
+      try {
+        const res = await api.listTeams();
+        if (Array.isArray(res.runs)) {
+          set({ teamRuns: res.runs });
+        }
+      } catch {
+        // ignore if standalone without team engine
+      }
+    },
+
+    refreshWorkflows: async () => {
+      try {
+        const res = await api.listWorkflows();
+        set({
+          workflows: Array.isArray(res.workflows) ? res.workflows : [],
+          workflowRuns: Array.isArray(res.runs) ? res.runs : [],
+        });
+      } catch {
+        // ignore if standalone without workflow engine
+      }
+    },
+
+    setSelectedVoicePreset: (id) => set({ selectedVoicePreset: id }),
+
+    refreshVoicePresets: async () => {
+      try {
+        const res = await api.voicePresets();
+        if (Array.isArray(res.presets)) {
+          set({ voicePresets: res.presets });
+        }
+      } catch {
+        // ignore
+      }
+    },
+
+    injectComposerPrompt: (text) =>
+      set((s) => ({
+        nav: "chat",
+        composerInjectedText: text,
+        composerDraftNonce: s.composerDraftNonce + 1,
+      })),
+
+    injectComposerRef: (ref) =>
+      set((s) => ({
+        nav: "chat",
+        composerInjectedRef: ref,
+        composerDraftNonce: s.composerDraftNonce + 1,
+      })),
+
+    updateActiveArtifactContent: (content) =>
+      set((s) => {
+        const tid = s.runtime.active_thread_id || "default";
+        const cur = s.activeArtifactByThread[tid] ?? s.activeArtifact;
+        if (!cur) return s;
+        const updated: ThreadArtifact = { ...cur, content };
+        const existing = s.artifactsByThread[tid] || [];
+        const nextList = existing.map((a) =>
+          (cur.id !== undefined && a.id === cur.id) || (cur.file_path && a.file_path === cur.file_path)
+            ? updated
+            : a
+        );
+        return withSyncedActive({
+          ...s,
+          artifactsByThread: { ...s.artifactsByThread, [tid]: nextList },
+          activeArtifactByThread: { ...s.activeArtifactByThread, [tid]: updated },
+        });
+      }),
+
+    handleV6Event: (msg) => {
+      const topic = String(msg.type || "");
+      const payload = (msg.payload || {}) as Record<string, unknown>;
+      if (topic === "indexer.progress") {
+        const detail = String(payload.message || payload.status || payload.file || "Indexing workspace...");
+        set((s) => ({ v6Progress: { ...s.v6Progress, indexer: detail } }));
+      } else if (topic === "research.progress") {
+        const detail = String(payload.message || payload.stage || "Researching...");
+        set((s) => ({ v6Progress: { ...s.v6Progress, research: detail } }));
+      } else if (topic === "computer_use.step") {
+        const detail = String(payload.thought || payload.action || `Step ${payload.step ?? ""}`);
+        set((s) => ({ v6Progress: { ...s.v6Progress, computerUse: detail } }));
+      } else if (topic.startsWith("team.")) {
+        void get().refreshTeams();
+      } else if (topic.startsWith("workflow.")) {
+        void get().refreshWorkflows();
       }
     },
   };

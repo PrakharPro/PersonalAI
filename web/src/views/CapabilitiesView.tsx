@@ -1,13 +1,17 @@
 import { useEffect, useState } from "react";
 import {
+  ArrowDown,
   Check,
   ChevronDown,
   ChevronRight,
   Download,
+  GitBranch,
+  Loader2,
   Pause,
   Play,
   Plug,
   Plus,
+  Save,
   Trash2,
   Workflow,
   Wrench,
@@ -15,7 +19,18 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import { useWorkbenchStore } from "../store";
-import type { CapabilitiesTab, McpPreset, SkillItem } from "../types";
+import type { CapabilitiesTab, McpPreset, SkillItem, WorkflowDef, WorkflowNodeDef, WorkflowNodeKind, WorkflowRunInfo } from "../types";
+
+const MCP_CATEGORIES = ["All", "Dev", "Browser", "Data", "Productivity"] as const;
+const NODE_KINDS: Array<{ id: WorkflowNodeKind; label: string }> = [
+  { id: "prompt", label: "Prompt" },
+  { id: "shell", label: "Shell" },
+  { id: "python", label: "Python" },
+  { id: "web_fetch", label: "Web Fetch" },
+  { id: "research", label: "Research" },
+  { id: "canvas", label: "Canvas" },
+  { id: "notify", label: "Notify" },
+];
 
 function describeCron(expr: string): string {
   const parts = expr.trim().split(/\s+/);
@@ -37,6 +52,24 @@ export function CapabilitiesView() {
   const mcpPresets = useWorkbenchStore((s) => s.mcpPresets);
   const refreshAutomationsAndSkills = useWorkbenchStore((s) => s.refreshAutomationsAndSkills);
   const refreshMcp = useWorkbenchStore((s) => s.refreshMcp);
+  const workflows = useWorkbenchStore((s) => s.workflows);
+  const workflowRuns = useWorkbenchStore((s) => s.workflowRuns);
+  const refreshWorkflows = useWorkbenchStore((s) => s.refreshWorkflows);
+  const activeWorkspace = useWorkbenchStore((s) => s.runtime.active_workspace_path);
+  const activeThreadId = useWorkbenchStore((s) => s.runtime.active_thread_id);
+
+  // MCP App Store category filter
+  const [mcpCategory, setMcpCategory] = useState<string>("All");
+
+  // Visual Workflow Pipeline Builder state
+  const [selectedWfId, setSelectedWfId] = useState<string | null>(null);
+  const [wfName, setWfName] = useState("");
+  const [wfDesc, setWfDesc] = useState("");
+  const [wfNodes, setWfNodes] = useState<WorkflowNodeDef[]>([]);
+  const [wfInput, setWfInput] = useState("");
+  const [wfSaved, setWfSaved] = useState(false);
+  const [wfRunning, setWfRunning] = useState(false);
+  const [activeWfRun, setActiveWfRun] = useState<WorkflowRunInfo | null>(null);
 
   // Skills editor state
   const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
@@ -65,7 +98,133 @@ export function CapabilitiesView() {
   useEffect(() => {
     void refreshAutomationsAndSkills();
     void refreshMcp();
-  }, [refreshAutomationsAndSkills, refreshMcp]);
+    void refreshWorkflows();
+  }, [refreshAutomationsAndSkills, refreshMcp, refreshWorkflows]);
+
+  const loadWorkflowIntoBuilder = (wf: WorkflowDef | null) => {
+    if (!wf) {
+      setSelectedWfId(null);
+      setWfName("New Pipeline");
+      setWfDesc("");
+      setWfNodes([
+        { id: "step_1", label: "Step 1", kind: "prompt", config: { prompt: "{{input}}" }, on_error: "stop" },
+      ]);
+      return;
+    }
+    setSelectedWfId(wf.id);
+    setWfName(wf.name || "");
+    setWfDesc(wf.description || "");
+    setWfNodes(Array.isArray(wf.nodes) ? wf.nodes.map((n) => ({ ...n, config: { ...(n.config || {}) } })) : []);
+  };
+
+  useEffect(() => {
+    if (tab === "workflows" && !selectedWfId && workflows.length > 0 && !wfName) {
+      loadWorkflowIntoBuilder(workflows[0]);
+    }
+  }, [tab, workflows, selectedWfId, wfName]);
+
+  const addWorkflowNode = (kind: WorkflowNodeKind) => {
+    const idx = wfNodes.length + 1;
+    const defaultCfg: Record<string, unknown> =
+      kind === "shell"
+        ? { command: "echo {{prev.output}}" }
+        : kind === "python"
+        ? { code: "print('step output')" }
+        : kind === "web_fetch"
+        ? { url: "{{prev.output}}" }
+        : kind === "research"
+        ? { query: "{{input}}" }
+        : kind === "canvas"
+        ? { title: "Pipeline Output", content: "{{prev.output}}", kind: "markdown" }
+        : kind === "notify"
+        ? { message: "Pipeline done: {{prev.output}}" }
+        : { prompt: "{{prev.output}}" };
+    setWfNodes((prev) => [
+      ...prev,
+      {
+        id: `step_${idx}`,
+        label: `${kind.replace("_", " ")} #${idx}`,
+        kind,
+        config: defaultCfg,
+        on_error: "stop",
+      },
+    ]);
+  };
+
+  const updateNodeField = (idx: number, patch: Partial<WorkflowNodeDef>) => {
+    setWfNodes((prev) => prev.map((n, i) => (i === idx ? { ...n, ...patch } : n)));
+  };
+
+  const updateNodePrimaryValue = (idx: number, val: string) => {
+    setWfNodes((prev) =>
+      prev.map((n, i) => {
+        if (i !== idx) return n;
+        const k = String(n.kind || "prompt");
+        const field =
+          k === "shell"
+            ? "command"
+            : k === "python"
+            ? "code"
+            : k === "web_fetch"
+            ? "url"
+            : k === "research"
+            ? "query"
+            : k === "canvas"
+            ? "content"
+            : k === "notify"
+            ? "message"
+            : "prompt";
+        return { ...n, config: { ...(n.config || {}), [field]: val } };
+      })
+    );
+  };
+
+  const getNodePrimaryValue = (n: WorkflowNodeDef): string => {
+    const c = n.config || {};
+    return String(c.prompt ?? c.command ?? c.code ?? c.url ?? c.query ?? c.content ?? c.message ?? "");
+  };
+
+  const saveWorkflowPipeline = async () => {
+    if (!wfName.trim()) return;
+    const res = await api.saveWorkflow({
+      ...(selectedWfId ? { id: selectedWfId } : {}),
+      name: wfName.trim(),
+      description: wfDesc.trim(),
+      nodes: wfNodes,
+    });
+    if (res.workflow?.id) setSelectedWfId(res.workflow.id);
+    await refreshWorkflows();
+    setWfSaved(true);
+    window.setTimeout(() => setWfSaved(false), 1500);
+  };
+
+  const runCurrentWorkflow = async () => {
+    let targetId = selectedWfId;
+    if (!targetId) {
+      if (!wfName.trim()) return;
+      const saved = await api.saveWorkflow({
+        name: wfName.trim(),
+        description: wfDesc.trim(),
+        nodes: wfNodes,
+      });
+      targetId = saved.workflow?.id || null;
+      if (targetId) setSelectedWfId(targetId);
+      await refreshWorkflows();
+    }
+    if (!targetId) return;
+    setWfRunning(true);
+    try {
+      const res = await api.runWorkflow(targetId, {
+        input: wfInput,
+        workspace: activeWorkspace || undefined,
+        thread_id: activeThreadId || "default",
+      });
+      setActiveWfRun(res.run || null);
+      await refreshWorkflows();
+    } finally {
+      setWfRunning(false);
+    }
+  };
 
   const loadSkillIntoEditor = (sk: SkillItem | null) => {
     if (!sk) {
@@ -153,7 +312,15 @@ export function CapabilitiesView() {
     { id: "skills", label: "Skills", count: skills.length, icon: Wrench },
     { id: "mcp", label: "MCP Servers", count: mcpServers.length, icon: Plug },
     { id: "automations", label: "Automations", count: automations.length, icon: Workflow },
+    { id: "workflows", label: "Workflows", count: workflows.length, icon: GitBranch },
   ];
+
+  const filteredMcpPresets =
+    mcpCategory === "All"
+      ? mcpPresets
+      : mcpPresets.filter(
+          (p) => String(p.category || "Dev").toLowerCase() === mcpCategory.toLowerCase()
+        );
 
   return (
     <div className="flex-1 flex flex-col min-h-0 bg-[var(--bg-base)]">
@@ -344,14 +511,39 @@ export function CapabilitiesView() {
           </section>
 
           <section className="space-y-3">
-            <h3 className="font-semibold uppercase tracking-wider text-[11px] text-[var(--text-muted)]">
-              Curated Presets
-            </h3>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {mcpPresets.map((p) => (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-semibold uppercase tracking-wider text-[11px] text-[var(--text-muted)]">
+                MCP App Store ({filteredMcpPresets.length})
+              </h3>
+              <div className="flex flex-wrap items-center gap-1">
+                {MCP_CATEGORIES.map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setMcpCategory(cat)}
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-medium border transition ${
+                      mcpCategory === cat
+                        ? "bg-[var(--accent-soft)] border-[var(--accent)]/40 text-[var(--accent)]"
+                        : "bg-[var(--bg-panel)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+              {filteredMcpPresets.map((p) => (
                 <div key={p.id} className="p-4 rounded-xl glass-card flex flex-col justify-between gap-3">
                   <div className="space-y-1">
-                    <div className="font-semibold text-sm text-[var(--text-primary)]">{p.name}</div>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="font-semibold text-sm text-[var(--text-primary)]">{p.name}</div>
+                      {p.category && (
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--bg-base)] border border-[var(--border-subtle)] text-[10px] font-mono text-[var(--text-muted)]">
+                          {p.category}
+                        </span>
+                      )}
+                    </div>
                     <p className="text-[var(--text-secondary)]">{p.description}</p>
                     {p.env_keys && p.env_keys.length > 0 && (
                       <div className="text-[10.5px] font-mono text-[var(--warn)]">
@@ -497,6 +689,234 @@ export function CapabilitiesView() {
                 </div>
               );
             })}
+          </div>
+        </div>
+      )}
+
+      {/* VISUAL WORKFLOWS PIPELINE BUILDER */}
+      {tab === "workflows" && (
+        <div className="flex-1 flex min-h-0">
+          <div className="w-72 shrink-0 border-r border-[var(--border-subtle)] bg-[var(--bg-rail)] flex flex-col">
+            <div className="p-2.5 border-b border-[var(--border-subtle)]">
+              <button
+                type="button"
+                onClick={() => loadWorkflowIntoBuilder(null)}
+                className="w-full h-8 rounded-lg bg-[var(--accent)] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 hover:opacity-90"
+              >
+                <Plus className="w-3.5 h-3.5" /> New Pipeline
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-2 space-y-1">
+              {workflows.map((wf) => (
+                <button
+                  key={wf.id}
+                  type="button"
+                  onClick={() => loadWorkflowIntoBuilder(wf)}
+                  className={`w-full p-2.5 rounded-lg text-left transition ${
+                    selectedWfId === wf.id
+                      ? "bg-[var(--bg-panel)] ring-1 ring-[var(--border-strong)]"
+                      : "hover:bg-[var(--bg-hover)]"
+                  }`}
+                >
+                  <div className="text-xs font-semibold text-[var(--text-primary)] truncate">{wf.name}</div>
+                  <div className="text-[10.5px] text-[var(--text-muted)] truncate mt-0.5">
+                    {(wf.nodes || []).length} steps • {wf.description || wf.id}
+                  </div>
+                </button>
+              ))}
+              {workflows.length === 0 && (
+                <div className="p-4 text-center text-[11px] text-[var(--text-muted)]">
+                  Click New Pipeline to build a multi-step visual workflow.
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex-1 min-w-[220px] grid grid-cols-1 md:grid-cols-2 gap-2">
+                <input
+                  value={wfName}
+                  onChange={(e) => setWfName(e.target.value)}
+                  placeholder="Pipeline name (e.g. PR & Diff Reviewer)"
+                  className="px-3 py-2 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] font-semibold outline-none focus:border-[var(--accent)]"
+                />
+                <input
+                  value={wfDesc}
+                  onChange={(e) => setWfDesc(e.target.value)}
+                  placeholder="Short description..."
+                  className="px-3 py-2 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+              <div className="flex items-center gap-1.5">
+                {selectedWfId && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void api.deleteWorkflow(selectedWfId).then(() => {
+                        setSelectedWfId(null);
+                        setWfName("");
+                        setWfNodes([]);
+                        return refreshWorkflows();
+                      })
+                    }
+                    className="px-2.5 py-2 rounded-lg text-[var(--danger)] hover:bg-[var(--danger)]/15"
+                    title="Delete workflow"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void saveWorkflowPipeline()}
+                  className="px-3 py-2 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-strong)] font-semibold inline-flex items-center gap-1.5 hover:bg-[var(--bg-hover)]"
+                >
+                  {wfSaved ? <Check className="w-3.5 h-3.5 text-[var(--ok)]" /> : <Save className="w-3.5 h-3.5" />}
+                  {wfSaved ? "Saved" : "Save"}
+                </button>
+                <button
+                  type="button"
+                  disabled={wfRunning || wfNodes.length === 0}
+                  onClick={() => void runCurrentWorkflow()}
+                  className="px-3.5 py-2 rounded-lg bg-[var(--accent)] text-white font-semibold inline-flex items-center gap-1.5 disabled:opacity-40"
+                >
+                  {wfRunning ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
+                  Run Pipeline
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 p-2.5 rounded-xl bg-[var(--bg-panel)] border border-[var(--border-subtle)]">
+              <span className="text-[11px] font-medium text-[var(--text-secondary)]">Run Input:</span>
+              <input
+                value={wfInput}
+                onChange={(e) => setWfInput(e.target.value)}
+                placeholder="Initial {{input}} value..."
+                className="flex-1 min-w-[180px] bg-transparent text-xs outline-none"
+              />
+              <span className="text-[10px] font-mono text-[var(--text-muted)]">
+                Tokens: {"{{input}}"} • {"{{prev.output}}"} • {"{{workspace}}"}
+              </span>
+            </div>
+
+            {/* Visual Step Nodes */}
+            <div className="space-y-1.5">
+              {wfNodes.map((node, idx) => {
+                const runStep = activeWfRun?.steps?.find((s) => s.node_id === node.id);
+                return (
+                  <div key={node.id || idx} className="flex flex-col items-center">
+                    <div className="w-full p-3.5 rounded-xl glass-card space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] font-mono text-[10px]">
+                            #{idx + 1} {node.id}
+                          </span>
+                          <select
+                            value={node.kind}
+                            onChange={(e) => updateNodeField(idx, { kind: e.target.value })}
+                            className="px-2 py-1 rounded bg-[var(--select-bg)] text-[var(--select-text)] border border-[var(--border-subtle)] text-[11px]"
+                          >
+                            {NODE_KINDS.map((nk) => (
+                              <option key={nk.id} value={nk.id}>
+                                {nk.label}
+                              </option>
+                            ))}
+                          </select>
+                          <input
+                            value={node.label}
+                            onChange={(e) => updateNodeField(idx, { label: e.target.value })}
+                            className="px-2 py-1 rounded bg-[var(--bg-base)] border border-[var(--border-subtle)] text-xs font-medium outline-none"
+                          />
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          {runStep && (
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-mono ${
+                                runStep.status === "completed"
+                                  ? "bg-[var(--ok)]/15 text-[var(--ok)]"
+                                  : runStep.status === "failed"
+                                  ? "bg-[var(--danger)]/15 text-[var(--danger)]"
+                                  : "bg-[var(--accent-soft)] text-[var(--accent)]"
+                              }`}
+                            >
+                              {runStep.status}
+                              {runStep.duration_ms ? ` • ${runStep.duration_ms}ms` : ""}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => updateNodePrimaryValue(idx, `${getNodePrimaryValue(node)} {{prev.output}}`.trim())}
+                            className="px-1.5 py-0.5 rounded bg-[var(--bg-base)] border border-[var(--border-subtle)] font-mono text-[10px] text-[var(--accent-2)] hover:border-[var(--accent)]"
+                            title="Insert {{prev.output}} token"
+                          >
+                            +{"{{prev.output}}"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setWfNodes((prev) => prev.filter((_, i) => i !== idx))}
+                            className="p-1 rounded hover:bg-[var(--danger)]/15 text-[var(--danger)]"
+                            title="Remove step"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <textarea
+                        rows={2}
+                        value={getNodePrimaryValue(node)}
+                        onChange={(e) => updateNodePrimaryValue(idx, e.target.value)}
+                        placeholder="Command, prompt, URL, or code for this step..."
+                        className="w-full p-2.5 rounded-lg bg-[var(--code-bg)] text-[var(--code-text)] border border-[var(--border-subtle)] font-mono text-[11.5px] outline-none focus:border-[var(--accent)]"
+                      />
+
+                      {runStep?.output_preview && (
+                        <pre className="p-2 rounded-lg bg-[var(--bg-base)] border border-[var(--border-subtle)] font-mono text-[10.5px] text-[var(--text-secondary)] whitespace-pre-wrap max-h-28 overflow-y-auto">
+                          {runStep.output_preview}
+                        </pre>
+                      )}
+                    </div>
+                    {idx < wfNodes.length - 1 && (
+                      <ArrowDown className="w-4 h-4 my-1 text-[var(--text-muted)]" />
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* + Add Step Bar */}
+            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+              <span className="text-[11px] font-medium text-[var(--text-muted)] mr-1">+ Add Step:</span>
+              {NODE_KINDS.map((nk) => (
+                <button
+                  key={nk.id}
+                  type="button"
+                  onClick={() => addWorkflowNode(nk.id)}
+                  className="px-2.5 py-1 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] hover:border-[var(--accent)] text-[11px] font-medium transition"
+                >
+                  + {nk.label}
+                </button>
+              ))}
+            </div>
+
+            {workflowRuns.length > 0 && (
+              <div className="pt-3 border-t border-[var(--border-subtle)] space-y-1.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  Recent Pipeline Runs ({workflowRuns.length})
+                </div>
+                {workflowRuns.slice(0, 5).map((r, i) => (
+                  <button
+                    key={String(r.run_id ?? r.id ?? i)}
+                    type="button"
+                    onClick={() => setActiveWfRun(r)}
+                    className="w-full px-3 py-2 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] hover:border-[var(--accent)] flex items-center justify-between text-left"
+                  >
+                    <span className="font-medium truncate">{r.workflow_name || r.workflow_id}</span>
+                    <span className="font-mono text-[10.5px] text-[var(--accent)]">{r.status}</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}

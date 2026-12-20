@@ -25,8 +25,9 @@ from starlette.applications import Starlette
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response
-from starlette.routing import Mount, Route
+from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
+from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from core.bus import Event, Priority
 from core.providers import list_provider_catalog
@@ -230,9 +231,183 @@ class WorkbenchContext:
     automation_engine: Any = None
     skill_manager: Any = None
     browser_bridge: Any = None
+    indexer: Any = None
+    team_coordinator: Any = None
+    workflow_engine: Any = None
+    research_engine: Any = None
+    computer_use_agent: Any = None
     ws_url: str = "ws://127.0.0.1:8765"
     web_dist_dir: Path | None = None
     repo_root: Path | None = None
+
+
+_TREE_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "dist",
+        "build",
+        "data",
+        ".rsi_worktrees",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".next",
+        "target",
+    }
+)
+
+_DEFAULT_VOICE_PRESETS: dict[str, dict[str, Any]] = {
+    "aria": {"id": "aria", "label": "Aria (Expressive)", "voice": "en-US-AriaNeural", "rate": "+0%", "pitch": "+0Hz", "style": "friendly"},
+    "jenny": {"id": "jenny", "label": "Jenny (Warm)", "voice": "en-US-JennyNeural", "rate": "+0%", "pitch": "+0Hz", "style": "assistant"},
+    "guy": {"id": "guy", "label": "Guy (Clear)", "voice": "en-US-GuyNeural", "rate": "+0%", "pitch": "+0Hz", "style": "newscast"},
+    "sonia": {"id": "sonia", "label": "Sonia (British)", "voice": "en-GB-SoniaNeural", "rate": "+0%", "pitch": "+0Hz", "style": "cheerful"},
+    "ryan": {"id": "ryan", "label": "Ryan (British)", "voice": "en-GB-RyanNeural", "rate": "+0%", "pitch": "+0Hz", "style": "chat"},
+    "steffan": {"id": "steffan", "label": "Steffan (Studio)", "voice": "en-US-SteffanNeural", "rate": "+0%", "pitch": "+0Hz", "style": "calm"},
+}
+
+
+def _to_jsonable(obj: Any) -> Any:
+    if obj is None or isinstance(obj, (str, int, float, bool)):
+        return obj
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, Mapping):
+        return {str(k): _to_jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set)):
+        return [_to_jsonable(v) for v in obj]
+    to_dict = getattr(obj, "to_dict", None)
+    if callable(to_dict):
+        return _to_jsonable(to_dict())
+    if hasattr(obj, "__dataclass_fields__"):
+        from dataclasses import asdict
+
+        return _to_jsonable(asdict(obj))
+    if hasattr(obj, "__dict__"):
+        return {
+            str(k): _to_jsonable(v)
+            for k, v in vars(obj).items()
+            if not str(k).startswith("_") and not callable(v)
+        }
+    return str(obj)
+
+
+def _resolve_indexer(wctx: WorkbenchContext) -> Any:
+    if wctx.indexer is not None:
+        return wctx.indexer
+    if wctx.state is not None and getattr(wctx.state, "indexer", None) is not None:
+        return getattr(wctx.state, "indexer")
+    try:
+        from core.indexer import KnowledgeIndexer
+
+        mem_db = getattr(wctx.memory, "db_path", None) if wctx.memory is not None else None
+        if mem_db is not None and str(mem_db) != ":memory:":
+            idx_db = Path(mem_db).resolve(strict=False).parent / "knowledge_index.db"
+        else:
+            idx_db = _get_repo_root(wctx) / "data" / "knowledge_index.db"
+        embedder = getattr(wctx.memory, "embedder", None) if wctx.memory is not None else None
+        sig = inspect.signature(KnowledgeIndexer.__init__)
+        kwargs: dict[str, Any] = {}
+        if "db_path" in sig.parameters:
+            kwargs["db_path"] = idx_db
+        if "embedder" in sig.parameters and embedder is not None:
+            kwargs["embedder"] = embedder
+        inst = KnowledgeIndexer(**kwargs)
+        wctx.indexer = inst
+        return inst
+    except Exception:
+        logger.debug("KnowledgeIndexer unavailable", exc_info=True)
+        return None
+
+
+def _resolve_team_coordinator(wctx: WorkbenchContext) -> Any:
+    if wctx.team_coordinator is not None:
+        return wctx.team_coordinator
+    if wctx.state is not None and getattr(wctx.state, "team_coordinator", None) is not None:
+        return getattr(wctx.state, "team_coordinator")
+    try:
+        from core.team import TeamCoordinator
+
+        sig = inspect.signature(TeamCoordinator.__init__)
+        kwargs: dict[str, Any] = {}
+        if "subagent_manager" in sig.parameters:
+            kwargs["subagent_manager"] = wctx.subagent_manager
+        if "bus" in sig.parameters:
+            kwargs["bus"] = wctx.bus
+        if "brain" in sig.parameters:
+            kwargs["brain"] = wctx.brain
+        if "memory" in sig.parameters:
+            kwargs["memory"] = wctx.memory
+        inst = TeamCoordinator(**kwargs)
+        wctx.team_coordinator = inst
+        return inst
+    except Exception:
+        logger.debug("TeamCoordinator unavailable", exc_info=True)
+        return None
+
+
+def _resolve_workflow_engine(wctx: WorkbenchContext) -> Any:
+    if wctx.workflow_engine is not None:
+        return wctx.workflow_engine
+    if wctx.state is not None and getattr(wctx.state, "workflow_engine", None) is not None:
+        return getattr(wctx.state, "workflow_engine")
+    try:
+        from core.workflows import WorkflowEngine
+
+        mem_db = getattr(wctx.memory, "db_path", None) if wctx.memory is not None else None
+        if mem_db is not None and str(mem_db) != ":memory:":
+            base_dir = Path(mem_db).resolve(strict=False).parent
+        else:
+            base_dir = _get_repo_root(wctx) / "data"
+        sig = inspect.signature(WorkflowEngine.__init__)
+        kwargs: dict[str, Any] = {}
+        if "workflows_path" in sig.parameters:
+            kwargs["workflows_path"] = base_dir / "workflows.json"
+        if "runs_path" in sig.parameters:
+            kwargs["runs_path"] = base_dir / "workflow_runs.json"
+        if "data_dir" in sig.parameters:
+            kwargs["data_dir"] = base_dir
+        if "bus" in sig.parameters:
+            kwargs["bus"] = wctx.bus
+        if "brain" in sig.parameters:
+            kwargs["brain"] = wctx.brain
+        if "tools" in sig.parameters:
+            kwargs["tools"] = wctx.tools
+        if "memory" in sig.parameters:
+            kwargs["memory"] = wctx.memory
+        inst = WorkflowEngine(**kwargs)
+        wctx.workflow_engine = inst
+        return inst
+    except Exception:
+        logger.debug("WorkflowEngine unavailable", exc_info=True)
+        return None
+
+
+def _resolve_research_engine(wctx: WorkbenchContext) -> Any:
+    if wctx.research_engine is not None:
+        return wctx.research_engine
+    if wctx.state is not None and getattr(wctx.state, "research_engine", None) is not None:
+        return getattr(wctx.state, "research_engine")
+    try:
+        from core.research import DeepResearchEngine
+
+        sig = inspect.signature(DeepResearchEngine.__init__)
+        kwargs: dict[str, Any] = {}
+        if "brain" in sig.parameters:
+            kwargs["brain"] = wctx.brain
+        if "bus" in sig.parameters:
+            kwargs["bus"] = wctx.bus
+        if "tools" in sig.parameters:
+            kwargs["tools"] = wctx.tools
+        inst = DeepResearchEngine(**kwargs)
+        wctx.research_engine = inst
+        return inst
+    except Exception:
+        logger.debug("DeepResearchEngine unavailable", exc_info=True)
+        return None
 
 
 def _get_repo_root(wctx: WorkbenchContext) -> Path:
@@ -2863,9 +3038,25 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             )
             return JSONResponse(payload)
         except Exception as exc:
+            err_msg = sanitize_rsi_text(exc, max_len=400, single_line=True)
             return JSONResponse(
-                {"ok": False, "error": sanitize_rsi_text(exc, max_len=400, single_line=True)},
-                status_code=500,
+                {
+                    "ok": False,
+                    "is_git_repo": False,
+                    "branch": "",
+                    "target_branch": "main",
+                    "on_target_branch": False,
+                    "has_origin": False,
+                    "head_sha": "",
+                    "dirty_count": 0,
+                    "dirty_files": [],
+                    "skipped_sensitive": [],
+                    "ahead_count": 0,
+                    "behind_count": 0,
+                    "can_push": False,
+                    "error": err_msg,
+                },
+                status_code=200,
             )
 
     async def api_git_diff(request: Request) -> JSONResponse:
@@ -2880,10 +3071,8 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             payload = await asyncio.to_thread(_inspect_git_diff_sync, repo_root, file_param)
             return JSONResponse(payload, status_code=200 if payload.get("ok") else 400)
         except Exception as exc:
-            return JSONResponse(
-                {"ok": False, "error": sanitize_rsi_text(exc, max_len=400, single_line=True)},
-                status_code=500,
-            )
+            err_msg = sanitize_rsi_text(exc, max_len=400, single_line=True)
+            return JSONResponse({"ok": False, "diff": "", "error": err_msg}, status_code=200)
 
     async def api_git_push(request: Request) -> JSONResponse:
         if git_push_lock.locked():
@@ -2962,6 +3151,678 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
 
             return JSONResponse(payload, status_code=status_code)
 
+    async def api_workspace_tree(request: Request) -> JSONResponse:
+        raw_ws = str(request.query_params.get("workspace") or "").strip() or None
+        raw_sub = str(request.query_params.get("path") or "").strip()
+        try:
+            depth = max(1, min(4, int(request.query_params.get("depth") or 2)))
+        except ValueError:
+            depth = 2
+        ws_root = _resolve_workspace_root(wctx, raw_ws)
+        if raw_sub:
+            resolved = _resolve_workspace_file_path(ws_root, raw_sub)
+            if resolved is None:
+                return JSONResponse(
+                    {"ok": False, "error": "Invalid path or path outside active workspace"},
+                    status_code=400,
+                )
+            base_dir, rel_base = resolved
+        else:
+            base_dir, rel_base = ws_root, ""
+
+        if not base_dir.exists() or not base_dir.is_dir():
+            return JSONResponse(
+                {"ok": False, "error": "Directory not found"},
+                status_code=404,
+            )
+
+        def _scan_dir(cur: Path, cur_depth: int, budget: list[int]) -> list[dict[str, Any]]:
+            if cur_depth <= 0 or budget[0] <= 0:
+                return []
+            try:
+                raw_entries = list(os.scandir(cur))
+            except OSError:
+                return []
+
+            dirs: list[os.DirEntry[str]] = []
+            files: list[os.DirEntry[str]] = []
+            for ent in raw_entries:
+                name = ent.name
+                if not name:
+                    continue
+                try:
+                    is_dir = ent.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_dir:
+                    if name in _TREE_SKIP_DIRS:
+                        continue
+                    dirs.append(ent)
+                else:
+                    files.append(ent)
+
+            dirs.sort(key=lambda e: e.name.lower())
+            files.sort(key=lambda e: e.name.lower())
+            out: list[dict[str, Any]] = []
+            for ent in dirs + files:
+                if budget[0] <= 0:
+                    break
+                budget[0] -= 1
+                p = Path(ent.path)
+                try:
+                    rel_p = p.relative_to(ws_root).as_posix()
+                except ValueError:
+                    continue
+                is_dir = ent.is_dir(follow_symlinks=False)
+                size = 0
+                if not is_dir:
+                    try:
+                        size = int(ent.stat(follow_symlinks=False).st_size)
+                    except OSError:
+                        size = 0
+                node: dict[str, Any] = {
+                    "name": ent.name,
+                    "path": rel_p,
+                    "is_dir": is_dir,
+                    "size": size,
+                }
+                if is_dir and cur_depth > 1:
+                    node["children"] = _scan_dir(p, cur_depth - 1, budget)
+                out.append(node)
+            return out
+
+        entries = await asyncio.to_thread(_scan_dir, base_dir, depth, [1200])
+        return JSONResponse(
+            {
+                "ok": True,
+                "root": str(ws_root),
+                "path": rel_base,
+                "entries": entries,
+            }
+        )
+
+    async def api_workspace_create(request: Request) -> JSONResponse:
+        body = await _json_body(request)
+        raw_path = str(body.get("path") or "").strip()
+        raw_ws = str(body.get("workspace") or "").strip() or None
+        is_dir = bool(body.get("is_dir", False))
+        content = str(body.get("content") or "")
+        if not raw_path:
+            return JSONResponse({"ok": False, "error": "Missing path"}, status_code=400)
+        ws_root = _resolve_workspace_root(wctx, raw_ws)
+        resolved = _resolve_workspace_file_path(ws_root, raw_path)
+        if resolved is None:
+            return JSONResponse(
+                {"ok": False, "error": "Invalid path or path outside active workspace"},
+                status_code=400,
+            )
+        target, rel_posix = resolved
+        if target.exists():
+            return JSONResponse({"ok": False, "error": f"Path already exists: {rel_posix}"}, status_code=409)
+
+        def _create_sync() -> None:
+            if is_dir:
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+
+        try:
+            await asyncio.to_thread(_create_sync)
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "workspace": str(ws_root),
+                    "path": str(target),
+                    "rel_path": rel_posix,
+                    "is_dir": is_dir,
+                }
+            )
+        except OSError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def api_terminal_exec(request: Request) -> JSONResponse:
+        body = await _json_body(request)
+        cmd = str(body.get("command") or "").strip()
+        if not cmd:
+            return JSONResponse({"ok": False, "error": "Missing command"}, status_code=400)
+        raw_ws = str(body.get("workspace") or "").strip() or None
+        ws_root = _resolve_workspace_root(wctx, raw_ws)
+        timeout_s = max(1.0, min(120.0, float(body.get("timeout") or 30.0)))
+
+        def _run_sync() -> dict[str, Any]:
+            if sys.platform == "win32":
+                shell_bin = shutil.which("pwsh") or shutil.which("powershell") or "powershell.exe"
+                args = [shell_bin, "-NoLogo", "-NoProfile", "-Command", cmd]
+            else:
+                args = ["/bin/bash", "-lc", cmd]
+            cp = subprocess.run(
+                args,
+                cwd=str(ws_root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+                **hidden_window_creationflags(),
+            )
+            return {
+                "ok": cp.returncode == 0,
+                "returncode": int(cp.returncode),
+                "stdout": cp.stdout or "",
+                "stderr": cp.stderr or "",
+                "cwd": str(ws_root),
+            }
+
+        try:
+            res = await asyncio.to_thread(_run_sync)
+            return JSONResponse(res)
+        except subprocess.TimeoutExpired:
+            return JSONResponse({"ok": False, "error": f"Command timed out after {timeout_s:.0f}s"}, status_code=408)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def ws_terminal(websocket: WebSocket) -> None:
+        await websocket.accept()
+        raw_ws = str(websocket.query_params.get("workspace") or "").strip() or None
+        pref_shell = str(websocket.query_params.get("shell") or "").strip().lower()
+        ws_root = _resolve_workspace_root(wctx, raw_ws)
+
+        if sys.platform == "win32":
+            if pref_shell == "cmd":
+                shell_name = "cmd"
+                shell_argv = ["cmd.exe", "/Q"]
+            else:
+                pwsh_bin = shutil.which("pwsh") if pref_shell == "pwsh" else None
+                ps_bin = pwsh_bin or shutil.which("pwsh") or shutil.which("powershell") or "powershell.exe"
+                shell_name = Path(ps_bin).stem.lower()
+                shell_argv = [ps_bin, "-NoLogo", "-NoProfile", "-NoExit", "-Command", "-"]
+        else:
+            shell_name = "bash"
+            shell_argv = ["/bin/bash"]
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *shell_argv,
+                cwd=str(ws_root),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                **hidden_window_creationflags(),
+            )
+        except Exception as exc:
+            await websocket.send_json({"type": "output", "data": f"Failed to spawn shell: {exc}\r\n"})
+            await websocket.send_json({"type": "exit", "code": -1})
+            await websocket.close()
+            return
+
+        await websocket.send_json({"type": "ready", "cwd": str(ws_root), "shell": shell_name})
+
+        async def _pump_stdout() -> None:
+            assert proc.stdout is not None
+            try:
+                while True:
+                    chunk = await proc.stdout.read(4096)
+                    if not chunk:
+                        break
+                    text = chunk.decode("utf-8", errors="replace")
+                    await websocket.send_json({"type": "output", "data": text})
+            except Exception:
+                pass
+            finally:
+                rc = await proc.wait()
+                try:
+                    await websocket.send_json({"type": "exit", "code": int(rc)})
+                except Exception:
+                    pass
+
+        pump_task = asyncio.create_task(_pump_stdout(), name="kiri_terminal_pump")
+        try:
+            while True:
+                raw_msg = await websocket.receive_text()
+                try:
+                    msg = json.loads(raw_msg)
+                except json.JSONDecodeError:
+                    msg = {"type": "input", "data": raw_msg}
+                if not isinstance(msg, Mapping):
+                    continue
+                mtype = str(msg.get("type") or "").lower()
+                if mtype == "input":
+                    data = str(msg.get("data") or "")
+                    if proc.stdin is not None and not proc.stdin.is_closing():
+                        proc.stdin.write(data.encode("utf-8"))
+                        await proc.stdin.drain()
+                elif mtype == "cwd":
+                    next_path = str(msg.get("path") or "").strip()
+                    cand = Path(os.path.expandvars(os.path.expanduser(next_path))).resolve(strict=False)
+                    if next_path and cand.is_dir() and proc.stdin is not None and not proc.stdin.is_closing():
+                        if shell_name == "cmd":
+                            cd_cmd = f'cd /d "{cand}"\r\n'
+                        elif sys.platform == "win32":
+                            escaped = str(cand).replace("'", "''")
+                            cd_cmd = f"Set-Location -LiteralPath '{escaped}'\r\n"
+                        else:
+                            escaped = str(cand).replace("'", "'\"'\"'")
+                            cd_cmd = f"cd '{escaped}'\n"
+                        proc.stdin.write(cd_cmd.encode("utf-8"))
+                        await proc.stdin.drain()
+                        await websocket.send_json({"type": "cwd", "cwd": str(cand)})
+                elif mtype == "resize":
+                    continue
+                elif mtype == "kill":
+                    if proc.returncode is None:
+                        proc.terminate()
+                    break
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            logger.debug("Terminal websocket closed with error", exc_info=True)
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.terminate()
+                    await asyncio.wait_for(proc.wait(), timeout=1.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            if not pump_task.done():
+                pump_task.cancel()
+                try:
+                    await pump_task
+                except BaseException:
+                    pass
+
+    async def ws_v6_events(websocket: WebSocket) -> None:
+        await websocket.accept()
+        topics = (
+            "indexer.progress",
+            "team.run.started",
+            "team.member.update",
+            "team.board.post",
+            "team.run.finished",
+            "workflow.run.progress",
+            "workflow.run.finished",
+            "research.progress",
+            "computer_use.step",
+        )
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
+        unsubs: list[Any] = []
+        bus = wctx.bus
+        if bus is not None and hasattr(bus, "subscribe"):
+            async def _on_evt(evt: Any) -> None:
+                item = {
+                    "type": str(getattr(evt, "topic", "") or ""),
+                    "payload": _to_jsonable(getattr(evt, "payload", {}) or {}),
+                }
+                try:
+                    queue.put_nowait(item)
+                except asyncio.QueueFull:
+                    pass
+
+            for topic in topics:
+                try:
+                    u = bus.subscribe(topic, _on_evt)
+                    if callable(u):
+                        unsubs.append(u)
+                except Exception:
+                    pass
+
+        async def _sender() -> None:
+            while True:
+                item = await queue.get()
+                await websocket.send_json(item)
+
+        send_task = asyncio.create_task(_sender(), name="kiri_v6_events_ws")
+        try:
+            await websocket.send_json({"type": "hello", "topics": list(topics)})
+            while True:
+                await websocket.receive_text()
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            send_task.cancel()
+            for u in unsubs:
+                try:
+                    u()
+                except Exception:
+                    pass
+
+    # --- v6 Knowledge RAG Endpoints ---
+    async def api_knowledge_status(_request: Request) -> JSONResponse:
+        idx = _resolve_indexer(wctx)
+        if idx is None:
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "available": False,
+                    "status": {"files": 0, "chunks": 0, "folders": [], "indexing": False},
+                }
+            )
+        try:
+            st = await asyncio.to_thread(idx.get_status) if hasattr(idx, "get_status") else {}
+            folders = await asyncio.to_thread(idx.list_folders) if hasattr(idx, "list_folders") else []
+            st_dict = _to_jsonable(st) if isinstance(st, Mapping) else {}
+            if isinstance(st_dict, dict) and "folders" not in st_dict:
+                st_dict["folders"] = _to_jsonable(folders)
+            return JSONResponse({"ok": True, "available": True, "status": st_dict, "folders": _to_jsonable(folders)})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def api_knowledge_index(request: Request) -> JSONResponse:
+        idx = _resolve_indexer(wctx)
+        if idx is None:
+            return JSONResponse({"ok": False, "error": "KnowledgeIndexer unavailable"}, status_code=503)
+        body = await _json_body(request)
+        raw_ws = str(body.get("workspace") or body.get("path") or "").strip() or None
+        kind = str(body.get("kind") or "workspace").strip() or "workspace"
+        ws_root = _resolve_workspace_root(wctx, raw_ws)
+        try:
+            if hasattr(idx, "index_root_async"):
+                sig = inspect.signature(idx.index_root_async)
+                kw: dict[str, Any] = {}
+                if "kind" in sig.parameters:
+                    kw["kind"] = kind
+                if "bus" in sig.parameters:
+                    kw["bus"] = wctx.bus
+                stats = await idx.index_root_async(ws_root, **kw)
+            else:
+                sig = inspect.signature(idx.index_root)
+                kw = {}
+                if "kind" in sig.parameters:
+                    kw["kind"] = kind
+                if "bus" in sig.parameters:
+                    kw["bus"] = wctx.bus
+                stats = await asyncio.to_thread(idx.index_root, ws_root, **kw)
+            status_after = await asyncio.to_thread(idx.get_status) if hasattr(idx, "get_status") else {}
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "workspace": str(ws_root),
+                    "stats": _to_jsonable(stats),
+                    "status": _to_jsonable(status_after),
+                }
+            )
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def api_knowledge_search(request: Request) -> JSONResponse:
+        idx = _resolve_indexer(wctx)
+        if idx is None:
+            return JSONResponse({"ok": False, "error": "KnowledgeIndexer unavailable"}, status_code=503)
+        body = await _json_body(request)
+        query = str(body.get("query") or "").strip()
+        if not query:
+            return JSONResponse({"ok": True, "results": []})
+        scope = str(body.get("scope") or "all").strip() or "all"
+        raw_ws = str(body.get("workspace") or "").strip() or None
+        top_k = max(1, min(30, int(body.get("top_k") or 10)))
+        ws_path = str(_resolve_workspace_root(wctx, raw_ws)) if raw_ws else None
+        try:
+            sig = inspect.signature(idx.search)
+            kw: dict[str, Any] = {}
+            if "scope" in sig.parameters:
+                kw["scope"] = scope
+            if "workspace_path" in sig.parameters:
+                kw["workspace_path"] = ws_path
+            if "top_k" in sig.parameters:
+                kw["top_k"] = top_k
+            results = await asyncio.to_thread(idx.search, query, **kw)
+            return JSONResponse({"ok": True, "query": query, "results": _to_jsonable(results)})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def api_knowledge_folders(request: Request) -> JSONResponse:
+        idx = _resolve_indexer(wctx)
+        if idx is None:
+            if request.method == "GET":
+                return JSONResponse({"ok": True, "folders": []})
+            return JSONResponse({"ok": False, "error": "KnowledgeIndexer unavailable"}, status_code=503)
+        if request.method == "GET":
+            folders = await asyncio.to_thread(idx.list_folders) if hasattr(idx, "list_folders") else []
+            return JSONResponse({"ok": True, "folders": _to_jsonable(folders)})
+        body = await _json_body(request)
+        folder_path = str(body.get("path") or "").strip()
+        label = str(body.get("label") or "").strip()
+        kind = str(body.get("kind") or "docs").strip() or "docs"
+        if not folder_path:
+            return JSONResponse({"ok": False, "error": "Missing folder path"}, status_code=400)
+        cand = Path(os.path.expandvars(os.path.expanduser(folder_path))).resolve(strict=False)
+        if not cand.is_dir():
+            return JSONResponse({"ok": False, "error": f"Folder not found: {cand}"}, status_code=400)
+        try:
+            added = await asyncio.to_thread(idx.add_folder, str(cand), label=label or cand.name, kind=kind)
+            if body.get("index_now", True):
+                if hasattr(idx, "index_root_async"):
+                    await idx.index_root_async(cand, kind=kind, bus=wctx.bus)
+                elif hasattr(idx, "index_root"):
+                    await asyncio.to_thread(idx.index_root, cand, kind=kind, bus=wctx.bus)
+            folders = await asyncio.to_thread(idx.list_folders)
+            return JSONResponse({"ok": True, "folder": _to_jsonable(added), "folders": _to_jsonable(folders)})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def api_knowledge_folder_delete(request: Request) -> JSONResponse:
+        idx = _resolve_indexer(wctx)
+        if idx is None:
+            return JSONResponse({"ok": False, "error": "KnowledgeIndexer unavailable"}, status_code=503)
+        fid_raw = str(request.path_params.get("folder_id") or "").strip()
+        fid: Any = int(fid_raw) if fid_raw.isdigit() else fid_raw
+        try:
+            removed = await asyncio.to_thread(idx.remove_folder, fid)
+            folders = await asyncio.to_thread(idx.list_folders) if hasattr(idx, "list_folders") else []
+            return JSONResponse({"ok": bool(removed), "folders": _to_jsonable(folders)})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    # --- v6 Multi-Agent Team Coordinator Endpoints ---
+    async def api_teams_list(_request: Request) -> JSONResponse:
+        coord = _resolve_team_coordinator(wctx)
+        if coord is None:
+            return JSONResponse({"ok": True, "available": False, "runs": [], "presets": {}})
+        try:
+            runs = coord.list_runs(limit=30) if hasattr(coord, "list_runs") else []
+            presets: Any = {}
+            try:
+                from core.team import TEAM_ROLE_PRESETS
+
+                presets = _to_jsonable(TEAM_ROLE_PRESETS)
+            except Exception:
+                presets = {}
+            return JSONResponse({"ok": True, "available": True, "runs": _to_jsonable(runs), "presets": presets})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def api_teams_run(request: Request) -> JSONResponse:
+        coord = _resolve_team_coordinator(wctx)
+        if coord is None:
+            return JSONResponse({"ok": False, "error": "TeamCoordinator unavailable"}, status_code=503)
+        body = await _json_body(request)
+        goal = str(body.get("goal") or "").strip()
+        if not goal:
+            return JSONResponse({"ok": False, "error": "Missing team goal"}, status_code=400)
+        mode = str(body.get("mode") or "parallel_swarm").strip()
+        roles = body.get("roles") if isinstance(body.get("roles"), list) else None
+        raw_ws = str(body.get("workspace") or body.get("workspace_path") or "").strip() or None
+        ws_root = str(_resolve_workspace_root(wctx, raw_ws))
+        tid = str(body.get("thread_id") or (getattr(wctx.state, "active_thread_id", "default") if wctx.state else "default"))
+        wait = bool(body.get("wait", False))
+        try:
+            res = coord.start_team(
+                goal,
+                mode=mode,
+                roles=roles,
+                workspace_path=ws_root,
+                thread_id=tid,
+                wait=wait,
+            )
+            if inspect.isawaitable(res):
+                res = await res
+            return JSONResponse({"ok": True, "run": _to_jsonable(res)})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def api_team_detail(request: Request) -> JSONResponse:
+        coord = _resolve_team_coordinator(wctx)
+        if coord is None:
+            return JSONResponse({"ok": False, "error": "TeamCoordinator unavailable"}, status_code=503)
+        run_id = str(request.path_params.get("run_id") or "").strip()
+        run = coord.get_run(run_id) if hasattr(coord, "get_run") else None
+        if run is None:
+            return JSONResponse({"ok": False, "error": f"Team run not found: {run_id}"}, status_code=404)
+        board = coord.get_board(run_id) if hasattr(coord, "get_board") else []
+        return JSONResponse({"ok": True, "run": _to_jsonable(run), "board": _to_jsonable(board)})
+
+    async def api_team_cancel(request: Request) -> JSONResponse:
+        coord = _resolve_team_coordinator(wctx)
+        if coord is None:
+            return JSONResponse({"ok": False, "error": "TeamCoordinator unavailable"}, status_code=503)
+        run_id = str(request.path_params.get("run_id") or "").strip()
+        res = coord.cancel_run(run_id)
+        if inspect.isawaitable(res):
+            res = await res
+        return JSONResponse({"ok": bool(res), "run_id": run_id})
+
+    # --- v6 Visual Workflows Endpoints ---
+    async def api_workflows(request: Request) -> JSONResponse:
+        eng = _resolve_workflow_engine(wctx)
+        if eng is None:
+            if request.method == "GET":
+                return JSONResponse({"ok": True, "available": False, "workflows": [], "runs": []})
+            return JSONResponse({"ok": False, "error": "WorkflowEngine unavailable"}, status_code=503)
+        if request.method == "GET":
+            wfs = eng.list_workflows() if hasattr(eng, "list_workflows") else []
+            runs = eng.list_runs(limit=30) if hasattr(eng, "list_runs") else []
+            return JSONResponse({"ok": True, "available": True, "workflows": _to_jsonable(wfs), "runs": _to_jsonable(runs)})
+        body = await _json_body(request)
+        if not str(body.get("name") or "").strip():
+            return JSONResponse({"ok": False, "error": "Missing workflow name"}, status_code=400)
+        try:
+            saved = eng.save_workflow(body)
+            return JSONResponse({"ok": True, "workflow": _to_jsonable(saved)})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def api_workflows_runs(_request: Request) -> JSONResponse:
+        eng = _resolve_workflow_engine(wctx)
+        if eng is None:
+            return JSONResponse({"ok": True, "runs": []})
+        runs = eng.list_runs(limit=30) if hasattr(eng, "list_runs") else []
+        return JSONResponse({"ok": True, "runs": _to_jsonable(runs)})
+
+    async def api_workflow_delete(request: Request) -> JSONResponse:
+        eng = _resolve_workflow_engine(wctx)
+        if eng is None:
+            return JSONResponse({"ok": False, "error": "WorkflowEngine unavailable"}, status_code=503)
+        wf_id = str(request.path_params.get("wf_id") or "").strip()
+        deleted = eng.delete_workflow(wf_id)
+        return JSONResponse({"ok": bool(deleted), "id": wf_id})
+
+    async def api_workflow_run(request: Request) -> JSONResponse:
+        eng = _resolve_workflow_engine(wctx)
+        if eng is None:
+            return JSONResponse({"ok": False, "error": "WorkflowEngine unavailable"}, status_code=503)
+        wf_id = str(request.path_params.get("wf_id") or "").strip()
+        body = await _json_body(request)
+        initial_input = str(body.get("input") or body.get("initial_input") or "")
+        raw_ws = str(body.get("workspace") or "").strip() or None
+        ws_root = str(_resolve_workspace_root(wctx, raw_ws))
+        tid = str(body.get("thread_id") or (getattr(wctx.state, "active_thread_id", "default") if wctx.state else "default"))
+        try:
+            res = eng.run_workflow(
+                wf_id,
+                initial_input=initial_input,
+                workspace_path=ws_root,
+                thread_id=tid,
+            )
+            if inspect.isawaitable(res):
+                res = await res
+            return JSONResponse({"ok": True, "run": _to_jsonable(res)})
+        except KeyError:
+            return JSONResponse({"ok": False, "error": f"Workflow not found: {wf_id}"}, status_code=404)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    # --- v6 Deep Research Endpoint ---
+    async def api_research_run(request: Request) -> JSONResponse:
+        eng = _resolve_research_engine(wctx)
+        if eng is None:
+            return JSONResponse({"ok": False, "error": "DeepResearchEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        query = str(body.get("query") or "").strip()
+        if not query:
+            return JSONResponse({"ok": False, "error": "Missing research query"}, status_code=400)
+        depth = str(body.get("depth") or "standard").strip().lower()
+        if depth not in ("standard", "deep"):
+            depth = "standard"
+        max_sources = max(2, min(20, int(body.get("max_sources") or 10)))
+        tid = str(body.get("thread_id") or (getattr(wctx.state, "active_thread_id", "default") if wctx.state else "default"))
+
+        async def _on_artifact(art: Mapping[str, Any]) -> None:
+            if wctx.memory is not None and hasattr(wctx.memory, "add_thread_artifact"):
+                try:
+                    await asyncio.to_thread(
+                        wctx.memory.add_thread_artifact,
+                        tid,
+                        kind=str(art.get("kind") or "html"),
+                        title=str(art.get("title") or f"Research: {query[:48]}"),
+                        content=str(art.get("content") or ""),
+                        language=str(art.get("language") or "html"),
+                        file_path=str(art.get("file_path") or ""),
+                    )
+                except Exception:
+                    pass
+            if wctx.bus is not None and hasattr(wctx.bus, "publish"):
+                await wctx.bus.publish(
+                    Event(
+                        topic="chat.artifact",
+                        payload={"thread_id": tid, **dict(art)},
+                        source="web_server.research",
+                        priority=Priority.NORMAL,
+                    )
+                )
+
+        try:
+            sig = inspect.signature(eng.run_research)
+            kw: dict[str, Any] = {}
+            if "depth" in sig.parameters:
+                kw["depth"] = depth
+            if "max_sources" in sig.parameters:
+                kw["max_sources"] = max_sources
+            if "brain" in sig.parameters and wctx.brain is not None:
+                kw["brain"] = wctx.brain
+            if "bus" in sig.parameters and wctx.bus is not None:
+                kw["bus"] = wctx.bus
+            if "on_artifact" in sig.parameters:
+                kw["on_artifact"] = _on_artifact
+            res = await eng.run_research(query, **kw)
+            return JSONResponse({"ok": True, "result": _to_jsonable(res)})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    # --- v6 Voice Presets Endpoint ---
+    async def api_voice_presets(_request: Request) -> JSONResponse:
+        presets: dict[str, Any] = dict(_DEFAULT_VOICE_PRESETS)
+        try:
+            from core import voice as voice_mod
+
+            raw_presets = getattr(voice_mod, "VOICE_PRESETS", None)
+            if isinstance(raw_presets, Mapping) and raw_presets:
+                presets = {
+                    str(k): (
+                        {"id": str(k), **dict(v)}
+                        if isinstance(v, Mapping)
+                        else {"id": str(k), "label": str(v)}
+                    )
+                    for k, v in raw_presets.items()
+                }
+        except Exception:
+            pass
+        return JSONResponse({"ok": True, "presets": list(presets.values()), "presets_map": presets})
+
     async def spa_fallback(request: Request) -> Response:
         if request.url.path.startswith("/api/"):
             return JSONResponse({"ok": False, "error": "Not found"}, status_code=404)
@@ -2997,6 +3858,26 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/vision/capture", api_vision_capture, methods=["POST"]),
         Route("/api/workspace/file", api_workspace_file, methods=["GET"]),
         Route("/api/workspace/apply", api_workspace_apply, methods=["POST"]),
+        Route("/api/workspace/tree", api_workspace_tree, methods=["GET"]),
+        Route("/api/workspace/create", api_workspace_create, methods=["POST"]),
+        Route("/api/terminal/exec", api_terminal_exec, methods=["POST"]),
+        WebSocketRoute("/ws/terminal", ws_terminal),
+        WebSocketRoute("/ws/events", ws_v6_events),
+        Route("/api/knowledge/status", api_knowledge_status, methods=["GET"]),
+        Route("/api/knowledge/index", api_knowledge_index, methods=["POST"]),
+        Route("/api/knowledge/search", api_knowledge_search, methods=["POST"]),
+        Route("/api/knowledge/folders", api_knowledge_folders, methods=["GET", "POST"]),
+        Route("/api/knowledge/folders/{folder_id}", api_knowledge_folder_delete, methods=["DELETE"]),
+        Route("/api/teams", api_teams_list, methods=["GET"]),
+        Route("/api/teams/run", api_teams_run, methods=["POST"]),
+        Route("/api/teams/{run_id}", api_team_detail, methods=["GET"]),
+        Route("/api/teams/{run_id}/cancel", api_team_cancel, methods=["POST"]),
+        Route("/api/workflows", api_workflows, methods=["GET", "POST"]),
+        Route("/api/workflows/runs", api_workflows_runs, methods=["GET"]),
+        Route("/api/workflows/{wf_id}", api_workflow_delete, methods=["DELETE"]),
+        Route("/api/workflows/{wf_id}/run", api_workflow_run, methods=["POST"]),
+        Route("/api/research/run", api_research_run, methods=["POST"]),
+        Route("/api/voice/presets", api_voice_presets, methods=["GET"]),
         Route("/api/chat/approval", api_chat_approval, methods=["POST"]),
         Route("/api/trust", api_trust, methods=["GET", "POST"]),
         Route("/api/dnd", api_dnd, methods=["GET", "POST"]),

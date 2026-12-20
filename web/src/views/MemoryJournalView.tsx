@@ -1,9 +1,24 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check, CheckCircle2, Pencil, Pin, Plus, RotateCcw, Search, Trash2, X } from "lucide-react";
+import {
+  Check,
+  CheckCircle2,
+  Database,
+  FolderPlus,
+  Loader2,
+  Pencil,
+  Pin,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Trash2,
+  X,
+} from "lucide-react";
 import { api } from "../api";
-import type { MemoryRecordItem, OpenLoopItem } from "../types";
+import { useWorkbenchStore } from "../store";
+import type { KnowledgeFolder, KnowledgeSearchHit, KnowledgeStatus, MemoryRecordItem, OpenLoopItem } from "../types";
 
-type MemoryTab = "facts" | "loops" | "diary" | "activity";
+type MemoryTab = "facts" | "loops" | "diary" | "activity" | "knowledge";
 
 const CATEGORIES = ["facts", "preferences", "goals", "projects", "decisions", "workflows", "habits", "entities"];
 
@@ -20,6 +35,83 @@ export function MemoryJournalView() {
   const [newCategory, setNewCategory] = useState("facts");
   const [editingId, setEditingId] = useState<number | null>(null);
   const [editDraft, setEditDraft] = useState("");
+
+  // v6 Knowledge & Codebase RAG state
+  const activeWorkspace = useWorkbenchStore((s) => s.runtime.active_workspace_path);
+  const v6IndexerMsg = useWorkbenchStore((s) => s.v6Progress.indexer);
+  const [ragStatus, setRagStatus] = useState<KnowledgeStatus>({});
+  const [ragFolders, setRagFolders] = useState<KnowledgeFolder[]>([]);
+  const [ragIndexing, setRagIndexing] = useState(false);
+  const [ragQuery, setRagQuery] = useState("");
+  const [ragHits, setRagHits] = useState<KnowledgeSearchHit[]>([]);
+  const [ragSearching, setRagSearching] = useState(false);
+  const [folderPathDraft, setFolderPathDraft] = useState("");
+  const [folderLabelDraft, setFolderLabelDraft] = useState("");
+  const [ragError, setRagError] = useState<string | null>(null);
+
+  const loadKnowledge = async () => {
+    try {
+      const res = await api.knowledgeStatus();
+      setRagStatus(res.status || {});
+      setRagFolders(res.folders || res.status?.folders || []);
+    } catch {
+      // ignore if indexer unavailable
+    }
+  };
+
+  useEffect(() => {
+    if (tab === "knowledge") {
+      void loadKnowledge();
+    }
+  }, [tab]);
+
+  const triggerIndexWorkspace = async () => {
+    setRagIndexing(true);
+    setRagError(null);
+    try {
+      await api.knowledgeIndex({ workspace: activeWorkspace || undefined, kind: "workspace" });
+      await loadKnowledge();
+    } catch (err) {
+      setRagError(err instanceof Error ? err.message : "Indexing failed");
+    } finally {
+      setRagIndexing(false);
+    }
+  };
+
+  const addKnowledgeFolder = async () => {
+    if (!folderPathDraft.trim()) return;
+    setRagError(null);
+    try {
+      await api.knowledgeAddFolder({
+        path: folderPathDraft.trim(),
+        label: folderLabelDraft.trim() || undefined,
+        kind: "docs",
+      });
+      setFolderPathDraft("");
+      setFolderLabelDraft("");
+      await loadKnowledge();
+    } catch (err) {
+      setRagError(err instanceof Error ? err.message : "Failed to add folder");
+    }
+  };
+
+  const runRagSearch = async () => {
+    if (!ragQuery.trim()) return;
+    setRagSearching(true);
+    setRagError(null);
+    try {
+      const res = await api.knowledgeSearch({
+        query: ragQuery.trim(),
+        workspace: activeWorkspace || undefined,
+        top_k: 10,
+      });
+      setRagHits(res.results || []);
+    } catch (err) {
+      setRagError(err instanceof Error ? err.message : "Search failed");
+    } finally {
+      setRagSearching(false);
+    }
+  };
 
   const load = async (q = "") => {
     const res = await api.getMemory(q);
@@ -56,6 +148,7 @@ export function MemoryJournalView() {
 
   const tabs: Array<{ id: MemoryTab; label: string; count: number }> = [
     { id: "facts", label: "Facts & Preferences", count: memories.length },
+    { id: "knowledge", label: "Knowledge & Codebase RAG", count: Number(ragStatus.chunks ?? ragStatus.chunk_count ?? 0) },
     { id: "loops", label: "Open Loops", count: openLoops.length },
     { id: "diary", label: "Episodic Diary", count: diary.length },
     { id: "activity", label: "Activity Audit", count: activity.length },
@@ -289,6 +382,155 @@ export function MemoryJournalView() {
                 </div>
               ))
             )}
+          </div>
+        )}
+
+        {/* KNOWLEDGE & CODEBASE RAG */}
+        {tab === "knowledge" && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="p-4 rounded-xl glass-card">
+                <div className="text-[11px] text-[var(--text-muted)]">Indexed Files</div>
+                <div className="text-xl font-bold font-mono mt-1">
+                  {Number(ragStatus.files ?? ragStatus.file_count ?? 0)}
+                </div>
+              </div>
+              <div className="p-4 rounded-xl glass-card">
+                <div className="text-[11px] text-[var(--text-muted)]">AST &amp; Doc Chunks</div>
+                <div className="text-xl font-bold font-mono mt-1 text-[var(--accent)]">
+                  {Number(ragStatus.chunks ?? ragStatus.chunk_count ?? 0)}
+                </div>
+              </div>
+              <div className="p-4 rounded-xl glass-card flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-[11px] text-[var(--text-muted)]">Pinned Folders</div>
+                  <div className="text-xl font-bold font-mono mt-1">{ragFolders.length}</div>
+                </div>
+                <button
+                  type="button"
+                  disabled={ragIndexing}
+                  onClick={() => void triggerIndexWorkspace()}
+                  className="px-3 py-2 rounded-lg bg-[var(--accent)] text-white font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  {ragIndexing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                  Index Workspace
+                </button>
+              </div>
+            </div>
+
+            {v6IndexerMsg && (
+              <div className="px-3 py-2 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] font-mono text-[11px]">
+                {v6IndexerMsg}
+              </div>
+            )}
+            {ragError && (
+              <div className="px-3 py-2 rounded-lg bg-[var(--danger)]/15 text-[var(--danger)] text-[11px]">
+                {ragError}
+              </div>
+            )}
+
+            {/* Pinned Knowledge Folders */}
+            <div className="p-4 rounded-xl glass-card space-y-3">
+              <div className="font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5">
+                <Database className="w-3.5 h-3.5 text-[var(--accent)]" />
+                Pinned Knowledge Folders
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <input
+                  value={folderPathDraft}
+                  onChange={(e) => setFolderPathDraft(e.target.value)}
+                  placeholder="Folder path (e.g. C:\Users\hp\Documents\Specs)"
+                  className="flex-1 min-w-[220px] px-3 py-1.5 rounded-lg bg-[var(--bg-base)] border border-[var(--border-subtle)] font-mono outline-none focus:border-[var(--accent)]"
+                />
+                <input
+                  value={folderLabelDraft}
+                  onChange={(e) => setFolderLabelDraft(e.target.value)}
+                  placeholder="Label (optional)"
+                  className="w-40 px-3 py-1.5 rounded-lg bg-[var(--bg-base)] border border-[var(--border-subtle)] outline-none focus:border-[var(--accent)]"
+                />
+                <button
+                  type="button"
+                  onClick={() => void addKnowledgeFolder()}
+                  className="px-3 py-1.5 rounded-lg bg-[var(--accent)] text-white font-semibold inline-flex items-center gap-1"
+                >
+                  <FolderPlus className="w-3.5 h-3.5" /> Add Folder
+                </button>
+              </div>
+
+              <div className="space-y-1.5">
+                {ragFolders.length === 0 ? (
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    No pinned external doc folders yet. Index your workspace or pin a folder of Markdown/PDF/DOCX docs.
+                  </div>
+                ) : (
+                  ragFolders.map((f) => (
+                    <div
+                      key={String(f.id)}
+                      className="px-3 py-2 rounded-lg bg-[var(--bg-base)] border border-[var(--border-subtle)] flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <span className="font-semibold text-[var(--text-primary)] mr-2">{f.label || f.path}</span>
+                        <span className="font-mono text-[10.5px] text-[var(--text-muted)]">{f.path}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void api.knowledgeRemoveFolder(f.id).then(() => loadKnowledge())}
+                        className="p-1 rounded hover:bg-[var(--danger)]/15 text-[var(--danger)]"
+                        title="Remove pinned folder"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            {/* Instant Semantic Test Search */}
+            <div className="p-4 rounded-xl glass-card space-y-3">
+              <div className="font-semibold text-[var(--text-primary)]">Instant Hybrid Semantic Search</div>
+              <div className="flex gap-2">
+                <input
+                  value={ragQuery}
+                  onChange={(e) => setRagQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void runRagSearch();
+                  }}
+                  placeholder="Search symbols, functions, architecture docs..."
+                  className="flex-1 px-3 py-1.5 rounded-lg bg-[var(--bg-base)] border border-[var(--border-subtle)] outline-none focus:border-[var(--accent)]"
+                />
+                <button
+                  type="button"
+                  disabled={ragSearching || !ragQuery.trim()}
+                  onClick={() => void runRagSearch()}
+                  className="px-3.5 py-1.5 rounded-lg bg-[var(--accent)] text-white font-semibold inline-flex items-center gap-1.5 disabled:opacity-40"
+                >
+                  {ragSearching ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
+                  Search RAG
+                </button>
+              </div>
+              {ragHits.length > 0 && (
+                <div className="space-y-2">
+                  {ragHits.map((hit, i) => (
+                    <div key={`${hit.file_path}:${hit.start_line}:${i}`} className="p-3 rounded-lg bg-[var(--bg-base)] border border-[var(--border-subtle)] space-y-1">
+                      <div className="flex items-center justify-between text-[11px] font-mono">
+                        <span className="text-[var(--accent-2)] truncate">
+                          {hit.file_path}
+                          {hit.symbol ? ` :: ${hit.symbol}` : ""}
+                          {hit.start_line ? ` (L${hit.start_line}-${hit.end_line || hit.start_line})` : ""}
+                        </span>
+                        {typeof hit.score === "number" && (
+                          <span className="text-[var(--text-muted)] shrink-0">{hit.score.toFixed(3)}</span>
+                        )}
+                      </div>
+                      <pre className="font-mono text-[11px] text-[var(--text-secondary)] whitespace-pre-wrap max-h-28 overflow-y-auto">
+                        {hit.content}
+                      </pre>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         )}
 

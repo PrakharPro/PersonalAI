@@ -5,7 +5,9 @@ import { CommandPalette } from "./components/CommandPalette";
 import { Composer } from "./components/Composer";
 import { LeftRail } from "./components/LeftRail";
 import { SettingsModal } from "./components/SettingsModal";
+import { TerminalDrawer } from "./components/TerminalDrawer";
 import { TopBar } from "./components/TopBar";
+import { VoiceOrbOverlay } from "./components/VoiceOrbOverlay";
 import { useWorkbenchStore } from "./store";
 import { CapabilitiesView } from "./views/CapabilitiesView";
 import { MemoryJournalView } from "./views/MemoryJournalView";
@@ -21,11 +23,14 @@ export function App() {
   const canvasOpen = useWorkbenchStore((s) => s.canvasOpen);
   const commandPaletteOpen = useWorkbenchStore((s) => s.commandPaletteOpen);
   const settingsModalOpen = useWorkbenchStore((s) => s.settingsModalOpen);
+  const voiceOrbOpen = useWorkbenchStore((s) => s.voiceOrbOpen);
 
   const bootstrap = useWorkbenchStore((s) => s.bootstrap);
   const createThread = useWorkbenchStore((s) => s.createThread);
   const setMobileRailOpen = useWorkbenchStore((s) => s.setMobileRailOpen);
   const setCanvasOpen = useWorkbenchStore((s) => s.setCanvasOpen);
+  const toggleTerminal = useWorkbenchStore((s) => s.toggleTerminal);
+  const setVoiceOrbOpen = useWorkbenchStore((s) => s.setVoiceOrbOpen);
   const setCommandPaletteOpen = useWorkbenchStore((s) => s.setCommandPaletteOpen);
   const openSettingsModal = useWorkbenchStore((s) => s.openSettingsModal);
   const closeSettingsModal = useWorkbenchStore((s) => s.closeSettingsModal);
@@ -79,6 +84,16 @@ export function App() {
         setCanvasOpen(!canvasOpen);
         return;
       }
+      if (mod && !e.altKey && !e.shiftKey && k === "j") {
+        e.preventDefault();
+        toggleTerminal();
+        return;
+      }
+      if (mod && e.shiftKey && !e.altKey && k === "v") {
+        e.preventDefault();
+        setVoiceOrbOpen(!voiceOrbOpen);
+        return;
+      }
       if (mod && !e.altKey && e.key === ",") {
         e.preventDefault();
         openSettingsModal("general");
@@ -106,6 +121,7 @@ export function App() {
       }
       if (e.key === "Escape") {
         if (commandPaletteOpen) setCommandPaletteOpen(false);
+        else if (voiceOrbOpen) setVoiceOrbOpen(false);
         else if (settingsModalOpen) closeSettingsModal();
         else if (mobileRailOpen) setMobileRailOpen(false);
         else if (canvasOpen && window.innerWidth < 768) setCanvasOpen(false);
@@ -124,8 +140,11 @@ export function App() {
     setCommandPaletteOpen,
     setMobileRailOpen,
     setNav,
+    setVoiceOrbOpen,
     settingsModalOpen,
     toggleRail,
+    toggleTerminal,
+    voiceOrbOpen,
   ]);
 
   const handleChatDrop = (e: DragEvent<HTMLElement>) => {
@@ -144,30 +163,36 @@ export function App() {
       </div>
       <div className="flex-1 flex min-h-0 relative">
         <LeftRail />
-        <main
-          className="flex-1 flex flex-col min-w-0 min-h-0 bg-[var(--bg-base)]"
-          onDragOver={(e) => {
-            if (nav === "chat" && e.dataTransfer?.types?.includes("Files")) {
-              e.preventDefault();
-            }
-          }}
-          onDrop={handleChatDrop}
-        >
-          {nav === "chat" && (
-            <>
-              <ChatStage />
-              <Composer />
-            </>
-          )}
-          {nav === "runs" && <RunsView />}
-          {nav === "capabilities" && <CapabilitiesView />}
-          {nav === "memory" && <MemoryJournalView />}
-        </main>
-        {nav === "chat" && <CanvasPane />}
+        <div className="flex-1 flex flex-col min-w-0 min-h-0">
+          <div className="flex-1 flex min-w-0 min-h-0">
+            <main
+              className="flex-1 flex flex-col min-w-0 min-h-0 bg-[var(--bg-base)]"
+              onDragOver={(e) => {
+                if (nav === "chat" && e.dataTransfer?.types?.includes("Files")) {
+                  e.preventDefault();
+                }
+              }}
+              onDrop={handleChatDrop}
+            >
+              {nav === "chat" && (
+                <>
+                  <ChatStage />
+                  <Composer />
+                </>
+              )}
+              {nav === "runs" && <RunsView />}
+              {nav === "capabilities" && <CapabilitiesView />}
+              {nav === "memory" && <MemoryJournalView />}
+            </main>
+            {nav === "chat" && <CanvasPane />}
+          </div>
+          <TerminalDrawer />
+        </div>
       </div>
 
       <CommandPalette />
       <SettingsModal />
+      <VoiceOrbOverlay />
     </div>
   );
 }
