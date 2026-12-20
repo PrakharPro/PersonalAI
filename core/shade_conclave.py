@@ -16,7 +16,7 @@ import uuid
 
 from core.bus import Event, Priority
 from core.router_intel import estimate_cost_usd
-from core.shades import HeavenlyPrinciples, SHADE_DOSSIERS, SHADE_IDS
+from core.shades import HeavenlyPrinciples, SHADE_DOSSIERS, SHADE_IDS, strip_shade_stance_tag
 from core.tools.policy import normalize_trust_mode
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
@@ -301,37 +301,109 @@ class ShadeConclaveManager:
         transcript_tail: Sequence[dict[str, Any]],
         purpose: str = "conclave",
         intervention_note: str = "",
+        intervention_actor: str = "heavenly_principles",
         rejected_names: Sequence[str] = (),
+        meeting_id: str = "ephemeral",
         brain: Any = None,
         runner: Any = None,
     ) -> dict[str, Any]:
-        s = self._hp.get_shade(speaker_id)
-        tier = "nano"
+        is_hp = speaker_id == "heavenly_principles"
+        s = (
+            {"mood_state": "sovereign_pride", "name": "The Heavenly Principles"}
+            if is_hp
+            else self._hp.get_shade(speaker_id)
+        )
+        tier = "deep" if is_hp else "nano"
         model_label = "offline-nano"
         tok_in = 140
         tok_out = 36
+        stance = "sovereign" if is_hp else "accept"
 
         if runner is not None:
             raw = runner(speaker_id, topic, round_num, transcript_tail, intervention_note)
-            text = str(await raw if inspect.isawaitable(raw) else raw).strip()
+            raw_txt = str(await raw if inspect.isawaitable(raw) else raw).strip()
+            text, stance = strip_shade_stance_tag(raw_txt, default_stance=stance)
             tok_out = max(12, len(text) // 4)
             model_label = "runner-nano"
         elif brain is not None and self._hp._has_live_cloud_key(brain):
             from core.brain import BrainContext
 
-            persona = self._hp.compile_shade_persona_block(speaker_id)
-            tail_txt = "\n".join(f"- {self._entity_name(t['speaker_id'])}: {t['text']}" for t in transcript_tail[-4:])
+            sys_prompt = self._hp.compile_entity_system_prompt(
+                speaker_id,
+                task=topic,
+                requester=caller_id,
+            )
+            tail_txt = "\n".join(
+                f"- {self._entity_name(t['speaker_id'])}"
+                + (f" [{t.get('stance')}]" if t.get("stance") else "")
+                + f": {t['text']}"
+                for t in transcript_tail[-8:]
+            )
+            round_guidance = (
+                "Round 1: Stake your distinct initial position in 1–2 crisp sentences (<= 65 words). "
+                + (f"Note that {', '.join(rejected_names)} declined to attend if relevant. " if rejected_names else "")
+                if round_num <= 1
+                else "Engage DIRECTLY with a specific claim made by another speaker in the transcript above — challenge, refine, or disagree. Do NOT repeat your earlier turn."
+            )
+            iv_hdr = ""
+            if intervention_note:
+                iv_hdr = (
+                    f"THE USER ADDRESSED THE CHAMBER: {intervention_note}\n"
+                    if intervention_actor == "user"
+                    else f"THE HEAVENLY PRINCIPLES RULED: {intervention_note}\n"
+                )
             prompt = (
                 f"Chamber topic: {topic} (Round {round_num}, purpose: {purpose}).\n"
-                + (f"Recent transcript:\n{tail_txt}\n" if tail_txt else "")
-                + (f"THE HEAVENLY PRINCIPLES INTERVENED: {intervention_note}\n" if intervention_note else "")
-                + "Reply in 1–2 crisp sentences strictly in your voice (<= 65 words, zero *asterisk* actions, zero fluff)."
+                + (f"Transcript so far:\n{tail_txt}\n" if tail_txt else "")
+                + iv_hdr
+                + f"{round_guidance}\n"
+                + (
+                    "Speak directly in 1–3 crisp sentences with sovereign authority (zero *asterisk* actions)."
+                    if is_hp
+                    else "Begin with `<shade-stance stance=\"accept|obey|negotiate|reluctant|refuse|rebel|appeal\"/>` then reply in 1–2 crisp sentences strictly in your voice (<= 65 words, zero *asterisk* actions, zero fluff)."
+                )
             )
             try:
-                bctx = BrainContext(surface="bubble", active_shade_id=speaker_id, context_refs=(persona,))
-                resp = await brain.respond(prompt, context=bctx, mode="banter", is_user_reply=False)
+                bctx = BrainContext(
+                    surface="bubble",
+                    thread_id=f"conclave_{meeting_id}_{speaker_id}_r{round_num}",
+                    active_shade_id=speaker_id,
+                    system_prompt_override=sys_prompt,
+                    isolate_from_kiri_persona=True,
+                    speaker_label=self._entity_name(speaker_id),
+                )
+                resp = await brain.respond(
+                    prompt,
+                    context=bctx,
+                    mode="tutor" if is_hp else "banter",
+                    is_user_reply=False,
+                    include_history=False,
+                )
                 if getattr(resp, "provider", "") == "local_fallback":
-                    text = self._offline_turn_text(
+                    text = (
+                        self._hp.offline_sovereign_reply(topic)
+                        if is_hp
+                        else self._offline_turn_text(
+                            speaker_id,
+                            topic=topic,
+                            caller_id=caller_id,
+                            round_num=round_num,
+                            purpose=purpose,
+                            intervention_note=intervention_note,
+                            rejected_names=rejected_names,
+                        )
+                    )
+                else:
+                    raw_out = str(getattr(resp, "bubble", "") or "").strip()[:480]
+                    text, stance = strip_shade_stance_tag(raw_out, default_stance=stance)
+                    tok_in = int(getattr(resp, "prompt_tokens", 160) or 160)
+                    tok_out = int(getattr(resp, "completion_tokens", 48) or 48)
+                    model_label = str(getattr(resp, "model", tier) or tier)
+            except Exception:
+                text = (
+                    self._hp.offline_sovereign_reply(topic)
+                    if is_hp
+                    else self._offline_turn_text(
                         speaker_id,
                         topic=topic,
                         caller_id=caller_id,
@@ -340,13 +412,12 @@ class ShadeConclaveManager:
                         intervention_note=intervention_note,
                         rejected_names=rejected_names,
                     )
-                else:
-                    text = str(getattr(resp, "bubble", "") or "").strip()[:360]
-                    tok_in = int(getattr(resp, "prompt_tokens", 160) or 160)
-                    tok_out = int(getattr(resp, "completion_tokens", 48) or 48)
-                    model_label = str(getattr(resp, "model", "nano") or "nano")
-            except Exception:
-                text = self._offline_turn_text(
+                )
+        else:
+            text = (
+                self._hp.offline_sovereign_reply(topic)
+                if is_hp
+                else self._offline_turn_text(
                     speaker_id,
                     topic=topic,
                     caller_id=caller_id,
@@ -355,15 +426,6 @@ class ShadeConclaveManager:
                     intervention_note=intervention_note,
                     rejected_names=rejected_names,
                 )
-        else:
-            text = self._offline_turn_text(
-                speaker_id,
-                topic=topic,
-                caller_id=caller_id,
-                round_num=round_num,
-                purpose=purpose,
-                intervention_note=intervention_note,
-                rejected_names=rejected_names,
             )
 
         return {
@@ -371,12 +433,62 @@ class ShadeConclaveManager:
             "ts": _now_iso(),
             "speaker_id": speaker_id,
             "mood_state": s["mood_state"],
+            "stance": stance,
             "tier": tier,
             "model": model_label,
             "tokens_in": tok_in,
             "tokens_out": tok_out,
             "text": text,
         }
+
+    async def _build_accord_async(
+        self,
+        meeting_id: str,
+        topic: str,
+        attendees: Sequence[str],
+        mode: str,
+        *,
+        transcript: Sequence[dict[str, Any]] = (),
+        brain: Any = None,
+    ) -> dict[str, Any]:
+        base = self._build_accord(meeting_id, topic, attendees, mode)
+        if not transcript or brain is None or not self._hp._has_live_cloud_key(brain):
+            return base
+        try:
+            from core.brain import BrainContext, _parse_json_object
+
+            tail = "\n".join(
+                f"- {self._entity_name(t['speaker_id'])} [{t.get('stance', 'accept')}]: {t['text'][:200]}"
+                for t in transcript[-8:]
+            )
+            prompt = (
+                f"Synthesize one crisp, concrete action accord from this Celestia conclave on [{topic[:100]}]:\n{tail}\n\n"
+                f"Valid lead_shade values: {', '.join(attendees)}.\n"
+                'Respond as JSON only: {"summary": "1 sentence concrete decision", "lead_shade": "<id>", "proposed_actions": ["concrete step 1"]}'
+            )
+            bctx = BrainContext(
+                surface="bubble",
+                thread_id=f"conclave_{meeting_id}_accord",
+                active_shade_id="heavenly_principles",
+                system_prompt_override=self._hp.compile_entity_system_prompt("heavenly_principles", task=topic),
+                isolate_from_kiri_persona=True,
+                speaker_label="The Heavenly Principles",
+            )
+            resp = await brain.respond(prompt, context=bctx, mode="banter", is_user_reply=False, include_history=False)
+            parsed = _parse_json_object(str(getattr(resp, "bubble", "") or ""))
+            if isinstance(parsed, Mapping) and str(parsed.get("summary") or "").strip():
+                cand_lead = self._hp.resolve_shade_alias(str(parsed.get("lead_shade") or ""))
+                lead = cand_lead if cand_lead in attendees else base["dispatch"]["shade_id"]
+                summary = str(parsed["summary"]).strip()[:220]
+                actions = [str(a).strip()[:180] for a in (parsed.get("proposed_actions") or []) if str(a).strip()][:3]
+                base["summary"] = summary
+                if actions:
+                    base["proposed_actions"] = actions
+                base["dispatch"]["shade_id"] = lead
+                base["dispatch"]["task"] = f"Execute Conclave accord [{meeting_id}]: {summary}"
+        except Exception:
+            logger.debug("Accord distillation fallback used for %s", meeting_id, exc_info=True)
+        return base
 
     def _build_accord(self, meeting_id: str, topic: str, attendees: Sequence[str], mode: str) -> dict[str, Any]:
         lead_shade = attendees[0] if attendees else "reason"
@@ -602,6 +714,7 @@ class ShadeConclaveManager:
                             purpose=record["purpose"],
                             intervention_note=last_intervention_note,
                             rejected_names=rejected_names,
+                            meeting_id=meeting_id,
                             brain=brain,
                             runner=runner,
                         )
@@ -617,6 +730,7 @@ class ShadeConclaveManager:
                                 "round": rnd,
                                 "speaker_id": spk,
                                 "mood_state": turn["mood_state"],
+                                "stance": turn.get("stance", "accept"),
                                 "tier": turn["tier"],
                                 "text": turn["text"],
                             },
@@ -647,7 +761,14 @@ class ShadeConclaveManager:
                     "est_usd": estimate_cost_usd("gemini", "gemini-flash-lite-latest", input_tokens=total_in, output_tokens=total_out),
                 }
                 record["status"] = "completed"
-                record["accord"] = self._build_accord(meeting_id, clean_topic, speakers, mode)
+                record["accord"] = await self._build_accord_async(
+                    meeting_id,
+                    clean_topic,
+                    speakers,
+                    mode,
+                    transcript=record["transcript"],
+                    brain=brain,
+                )
 
             record["ts_end"] = _now_iso()
             record["duration_ms"] = int((time.monotonic() - t0_mono) * 1000)
@@ -736,6 +857,7 @@ class ShadeConclaveManager:
         meeting_id: str,
         *,
         action: str,
+        actor: str = "heavenly_principles",
         target_shade_id: str | None = None,
         authority: str | None = None,
         transfer_to: str | None = None,
@@ -748,6 +870,7 @@ class ShadeConclaveManager:
     ) -> dict[str, Any]:
         mid = str(meeting_id or "").strip()
         act = str(action or "statement").strip().lower()
+        eff_actor = "user" if (str(actor or "").strip().lower() == "user" or act == "user_message") else "heavenly_principles"
         t_canon = self._hp.resolve_shade_alias(target_shade_id) if target_shade_id else None
 
         # Active in-flight mid-conclave intervention
@@ -755,17 +878,22 @@ class ShadeConclaveManager:
             active_handle = self._active_meetings.get(mid)
 
         if active_handle is not None and act != "approve_accord":
-            edict_txt, _ = self._apply_intervention_action(
-                action=act,
-                target_shade_id=t_canon,
-                authority=authority,
-                transfer_to=transfer_to,
-                statement=statement,
-                reason=reason,
-            )
+            if eff_actor == "user" or act == "user_message":
+                edict_txt = statement.strip() or "The User addressed the chamber."
+            elif act == "hp_arbitrate":
+                edict_txt = "The Heavenly Principles steps in to arbitrate."
+            else:
+                edict_txt, _ = self._apply_intervention_action(
+                    action=act,
+                    target_shade_id=t_canon,
+                    authority=authority,
+                    transfer_to=transfer_to,
+                    statement=statement,
+                    reason=reason,
+                )
             iv = {
                 "ts": _now_iso(),
-                "actor": "heavenly_principles",
+                "actor": eff_actor,
                 "action": act,
                 "target_shade_id": t_canon,
                 "authority": authority,
@@ -834,6 +962,25 @@ class ShadeConclaveManager:
                 "summary": str(accord_result.get("reply") or accord_result.get("verdict") or accord_result.get("inject_prompt") or "")[:300],
             }
             edict_txt = f"ACCORD RATIFIED — The Throne approves Conclave [{mid}] and orders immediate execution."
+        elif eff_actor == "user" or act == "user_message":
+            edict_txt = statement.strip() or "The User addressed the chamber."
+        elif act == "hp_arbitrate":
+            hp_turn = await self._generate_turn(
+                "heavenly_principles",
+                topic=str(record.get("topic") or ""),
+                caller_id="user",
+                round_num=max(1, len(record.get("transcript") or []) + 1),
+                transcript_tail=record.get("transcript") or [],
+                purpose="sovereign_arbitration",
+                intervention_note=statement.strip() or "Arbitrate the positions above, address any Shade defiance or conflict, and issue a decisive ruling.",
+                intervention_actor="user",
+                meeting_id=mid,
+                brain=brain,
+                runner=runner,
+            )
+            edict_txt = str(hp_turn.get("text") or "The Heavenly Principles has ruled.")
+            record.setdefault("transcript", []).append(hp_turn)
+            self._hp.record_sovereign_memory(f"Arbitrated Conclave [{mid}]: {edict_txt[:120]}")
         else:
             edict_txt, _ = self._apply_intervention_action(
                 action=act,
@@ -846,7 +993,7 @@ class ShadeConclaveManager:
 
         iv = {
             "ts": _now_iso(),
-            "actor": "heavenly_principles",
+            "actor": eff_actor,
             "action": act,
             "target_shade_id": t_canon,
             "authority": authority,
@@ -855,20 +1002,23 @@ class ShadeConclaveManager:
             "edict_text": edict_txt,
         }
         record.setdefault("interventions", []).append(iv)
-        record["supervised"] = True
+        if eff_actor == "heavenly_principles":
+            record["supervised"] = True
 
-        # Generate 1 immediate in-character reaction turn
+        # Generate 1 immediate in-character reaction turn from the targeted or lead Shade
         reactor = t_canon or next((a for a in (record.get("attendees") or []) if a in SHADE_IDS), None)
         reaction_turn: dict[str, Any] | None = None
         if reactor:
             reaction_turn = await self._generate_turn(
                 reactor,
                 topic=str(record.get("topic") or ""),
-                caller_id="heavenly_principles",
+                caller_id="user" if eff_actor == "user" else "heavenly_principles",
                 round_num=max(1, len(record.get("transcript") or []) + 1),
                 transcript_tail=record.get("transcript") or [],
                 purpose="intervention_reaction",
                 intervention_note=statement or edict_txt,
+                intervention_actor=eff_actor,
+                meeting_id=mid,
                 brain=brain,
                 runner=runner,
             )
@@ -889,6 +1039,7 @@ class ShadeConclaveManager:
                     "round": reaction_turn["round"],
                     "speaker_id": reaction_turn["speaker_id"],
                     "mood_state": reaction_turn["mood_state"],
+                    "stance": reaction_turn.get("stance", "accept"),
                     "tier": reaction_turn["tier"],
                     "text": reaction_turn["text"],
                 },
@@ -1162,7 +1313,7 @@ def register_shades_tools(
             res = await hp.issue_sovereign_decree(goal, brain=ctx.brain, registry=ctx.registry or registry, tool_ctx=ctx)
         return ToolResult(ok=True, output=json.dumps(res, ensure_ascii=False, default=str), summary=f"decree {res.get('decree_id')} ({len(res.get('stages') or [])} stages)")
 
-    async def _handle_tribunal(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
+    async def _handle_tribunal(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         action = str(args.get("action") or "").strip().lower()
         sid = str(args.get("shade_id") or "").strip()
         reason = str(args.get("reason") or "")
@@ -1184,7 +1335,7 @@ def register_shades_tools(
             elif action == "pardon":
                 out = hp.pardon_shade(sid, reason=reason)
             elif action == "redemption_trial":
-                out = await hp.run_redemption_trial(sid, custom_challenge=args.get("custom_challenge"))
+                out = await hp.run_redemption_trial(sid, custom_challenge=args.get("custom_challenge"), brain=ctx.brain)
             elif action == "reset_shade":
                 out = hp.reset_shade(sid)
             elif action == "reset_throne":

@@ -34,6 +34,17 @@ import { ApprovalCard } from "./ApprovalCard";
 import { EntityMedallion } from "./EntityVisuals";
 import { ExecutionTimeline, TodoProgressCard } from "./ExecutionTimeline";
 
+const STANCE_BADGE_MAP: Record<string, { label: string; cls: string }> = {
+  accept: { label: "Accepted", cls: "bg-emerald-500/15 border-emerald-400/35 text-emerald-300" },
+  obey: { label: "Obeyed", cls: "bg-blue-500/15 border-blue-400/35 text-blue-300" },
+  negotiate: { label: "Negotiating", cls: "bg-amber-500/15 border-amber-400/35 text-amber-300" },
+  reluctant: { label: "Reluctant", cls: "bg-orange-500/15 border-orange-400/35 text-orange-300" },
+  refuse: { label: "Refused", cls: "bg-rose-500/15 border-rose-400/40 text-rose-300" },
+  rebel: { label: "Rebelled", cls: "bg-red-500/20 border-red-400/50 text-red-200 font-semibold" },
+  appeal: { label: "Appealing", cls: "bg-violet-500/15 border-violet-400/40 text-violet-300" },
+  sovereign: { label: "Sovereign", cls: "bg-amber-500/20 border-amber-400/50 text-amber-200 font-semibold" },
+};
+
 function SpeakerHeader({ shadeMeta }: { shadeMeta?: ShadeMessageMeta }) {
   if (!shadeMeta) {
     return (
@@ -44,7 +55,10 @@ function SpeakerHeader({ shadeMeta }: { shadeMeta?: ShadeMessageMeta }) {
     );
   }
   const participants = Array.isArray(shadeMeta.participating_shades) ? shadeMeta.participating_shades : [];
-  const showGroup = (shadeMeta.mode === "decree" || shadeMeta.mode === "multi_shade" || shadeMeta.is_decree) && participants.length > 0;
+  const showGroup =
+    (shadeMeta.mode === "decree" || shadeMeta.mode === "multi_shade" || shadeMeta.mode === "council" || shadeMeta.is_decree) &&
+    participants.length > 0;
+  const stanceMeta = shadeMeta.stance ? STANCE_BADGE_MAP[String(shadeMeta.stance).toLowerCase()] : undefined;
   return (
     <div
       className="flex flex-wrap items-center gap-2.5 px-3 py-2 mb-2 rounded-xl border bg-[#0b0c12]/90"
@@ -62,6 +76,11 @@ function SpeakerHeader({ shadeMeta }: { shadeMeta?: ShadeMessageMeta }) {
             {shadeMeta.name}
           </span>
           <span className="text-[10.5px] text-[var(--text-muted)]">{shadeMeta.title}</span>
+          {stanceMeta && (
+            <span className={`px-1.5 py-0.5 rounded border text-[9.5px] uppercase tracking-wide ${stanceMeta.cls}`}>
+              {stanceMeta.label}
+            </span>
+          )}
           {shadeMeta.mood_state && (
             <span className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-[9.5px] text-[var(--text-secondary)]">
               {shadeMeta.mood_state}

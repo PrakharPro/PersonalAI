@@ -71,6 +71,88 @@ DEFAULT_COUNCIL_SEATS: tuple[CouncilSeat, ...] = (
 SeatRunnerFn = Callable[[CouncilSeat, str, str], Awaitable[str]]
 
 
+def _markdown_to_safe_html(md_text: str) -> str:
+    """Convert basic Markdown into escaped, safe HTML without relying on external libraries."""
+    import re as _re
+
+    raw = str(md_text or "").replace("\r\n", "\n")
+    parts: list[str] = []
+    pos = 0
+    fence_re = _re.compile(r"```([a-zA-Z0-9_-]*)\n([\s\S]*?)```")
+
+    def _inline(s: str) -> str:
+        out = html.escape(s)
+        out = _re.sub(r"`([^`]+)`", r"<code>\1</code>", out)
+        out = _re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", out)
+        out = _re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"<em>\1</em>", out)
+        return out
+
+    def _render_block(block: str) -> str:
+        out_lines: list[str] = []
+        in_ul = False
+        in_ol = False
+
+        def _close_lists() -> None:
+            nonlocal in_ul, in_ol
+            if in_ul:
+                out_lines.append("</ul>")
+                in_ul = False
+            if in_ol:
+                out_lines.append("</ol>")
+                in_ol = False
+
+        for line in block.split("\n"):
+            st = line.strip()
+            if not st:
+                _close_lists()
+                continue
+            hm = _re.match(r"^(#{1,4})\s+(.*)$", st)
+            if hm:
+                _close_lists()
+                lvl = min(4, max(2, len(hm.group(1)) + 1))
+                out_lines.append(f"<h{lvl}>{_inline(hm.group(2))}</h{lvl}>")
+                continue
+            if st.startswith(">"):
+                _close_lists()
+                out_lines.append(f"<blockquote>{_inline(st[1:].strip())}</blockquote>")
+                continue
+            ulm = _re.match(r"^[-*]\s+(.*)$", st)
+            if ulm:
+                if in_ol:
+                    out_lines.append("</ol>")
+                    in_ol = False
+                if not in_ul:
+                    out_lines.append("<ul>")
+                    in_ul = True
+                out_lines.append(f"<li>{_inline(ulm.group(1))}</li>")
+                continue
+            olm = _re.match(r"^\d+\.\s+(.*)$", st)
+            if olm:
+                if in_ul:
+                    out_lines.append("</ul>")
+                    in_ul = False
+                if not in_ol:
+                    out_lines.append("<ol>")
+                    in_ol = True
+                out_lines.append(f"<li>{_inline(olm.group(1))}</li>")
+                continue
+            _close_lists()
+            out_lines.append(f"<p>{_inline(st)}</p>")
+        _close_lists()
+        return "\n".join(out_lines)
+
+    for m in fence_re.finditer(raw):
+        if m.start() > pos:
+            parts.append(_render_block(raw[pos : m.start()]))
+        lang = html.escape(m.group(1) or "")
+        code = html.escape(m.group(2).rstrip("\n"))
+        parts.append(f'<pre class="code-fence" data-lang="{lang}"><code>{code}</code></pre>')
+        pos = m.end()
+    if pos < len(raw):
+        parts.append(_render_block(raw[pos:]))
+    return "\n".join(p for p in parts if p.strip())
+
+
 def _render_decision_matrix_html(
     *,
     question: str,
@@ -98,7 +180,7 @@ def _render_decision_matrix_html(
                 </div>
                 <span class="pill">{esc(prov_badge)}</span>
               </div>
-              <pre class="seat-body">{esc(str(s.get('proposal', '')))}</pre>
+              <div class="prose seat-body">{_markdown_to_safe_html(str(s.get('proposal', '')))}</div>
             </div>
             """
         )
@@ -145,6 +227,15 @@ def _render_decision_matrix_html(
     font-size: 11px; padding: 3px 9px; border-radius: 999px;
     background: rgba(124,108,255,0.18); color: #c4b5fd; white-space: nowrap;
   }}
+  .prose {{ font-size: 13px; color: #d1d5db; line-height: 1.55; }}
+  .prose h2, .prose h3, .prose h4 {{ margin: 10px 0 6px; font-size: 13.5px; color: #f3f4f6; text-transform: none; letter-spacing: normal; }}
+  .prose p {{ margin: 6px 0; }}
+  .prose ul, .prose ol {{ margin: 6px 0; padding-left: 18px; }}
+  .prose li {{ margin-bottom: 4px; }}
+  .prose code {{ background: rgba(255,255,255,0.08); padding: 1px 5px; border-radius: 4px; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; color: #e9d5ff; }}
+  .prose pre.code-fence {{ background: #07080d; border: 1px solid rgba(255,255,255,0.1); border-radius: 8px; padding: 10px 12px; overflow-x: auto; margin: 8px 0; }}
+  .prose pre.code-fence code {{ background: none; padding: 0; color: #d1d5db; }}
+  .prose blockquote {{ border-left: 2px solid #818cf8; margin: 8px 0; padding: 2px 10px; color: #a5b4fc; }}
   pre {{
     white-space: pre-wrap; word-break: break-word; font-family: inherit;
     margin: 0; font-size: 13px; color: #d1d5db;
@@ -168,7 +259,7 @@ def _render_decision_matrix_html(
 
   <div class="card" style="margin-bottom:20px;">
     <h2>Consensus Recommendation</h2>
-    <pre>{esc(consensus_md)}</pre>
+    <div class="prose">{_markdown_to_safe_html(consensus_md)}</div>
   </div>
 
   <div class="grid-2">
@@ -188,7 +279,7 @@ def _render_decision_matrix_html(
 
   <div class="card">
     <h2>Round 2 Cross-Critique</h2>
-    <pre>{esc(critique_text)}</pre>
+    <div class="prose">{_markdown_to_safe_html(critique_text)}</div>
   </div>
 </div>
 </body>

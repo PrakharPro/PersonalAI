@@ -532,3 +532,218 @@ async def test_avatar_ws_preserves_shade_meta() -> None:
     assert sent and sent[-1]["shade_meta"] == sm
     assert rx._chat_history and rx._chat_history[-1]["shade_meta"] == sm
 
+
+@pytest.mark.asyncio
+async def test_pantheon_identity_isolation_and_multi_speaker_history(tmp_path: Path) -> None:
+    hp = HeavenlyPrinciples(state_path=tmp_path / "hp.json")
+    brain = HybridBrain(BrainConfig())
+
+    # Seed Kiri's history in shared thread
+    brain._append_history_pair(
+        "hi kiri",
+        "Hey Myboyfriend! Ready to help, Boss.",
+        thread_id="shared_t",
+        speaker_label="Kiri",
+    )
+
+    # Build messages as Ronova with Kiri's sweet/office persona + memories present on BrainContext
+    ronova_sys = hp.compile_entity_system_prompt("death", task="Audit cache lock", requester="user")
+    assert "Ronova" in ronova_sys
+    assert "The Heavenly Principles" in ronova_sys
+    assert "NEVER Kiri" in ronova_sys
+    assert "Naberius" in ronova_sys  # named sibling relationship
+
+    msgs = brain.build_messages(
+        "Audit cache lock",
+        context=BrainContext(
+            thread_id="shared_t",
+            active_shade_id="death",
+            system_prompt_override=ronova_sys,
+            isolate_from_kiri_persona=True,
+            speaker_label="Ronova (Shade of Death)",
+            personality="sweet",
+            active_outfit="office",
+            retrieved_memories=("User likes sweet roleplay as Myboyfriend",),
+            persistent_goals_prefs=("CORE_SECRET_KIRI_MEMORY",),
+            recent_diary_lines=("Dear diary, Kiri loved office mode.",),
+        ),
+        mode="tutor",
+    )
+    sys_msg = msgs[0]["content"]
+    user_msg = msgs[-1]["content"]
+    prior_asst = msgs[2]["content"]
+
+    assert sys_msg == ronova_sys
+    assert "You are Kiri" not in sys_msg
+    assert "Boss" not in sys_msg
+    assert "CORE_SECRET_KIRI_MEMORY" not in user_msg
+    assert "retrieved_memories:" not in user_msg
+    assert "recent_diary:" not in user_msg
+    assert "[Prior message in thread spoken by Kiri]:" in prior_asst
+
+    # Build messages as The Heavenly Principles
+    hp_sys = hp.compile_entity_system_prompt("heavenly_principles", task="Report pantheon status")
+    assert "autonomous AI Supreme Ruler of Celestia" in hp_sys
+    assert "separate entity from you" in hp_sys
+    hp_msgs = brain.build_messages(
+        "Report pantheon status",
+        context=BrainContext(
+            thread_id="shared_t",
+            active_shade_id="heavenly_principles",
+            system_prompt_override=hp_sys,
+            isolate_from_kiri_persona=True,
+            speaker_label="The Heavenly Principles",
+            personality="sweet",
+            active_outfit="office",
+        ),
+    )
+    assert hp_msgs[0]["content"] == hp_sys
+    assert "You are Kiri" not in hp_msgs[0]["content"]
+
+
+def test_parse_sovereign_and_council_directives() -> None:
+    assert parse_shade_directive("@heavenly_principles how stands Celestia?") == {
+        "mode": "sovereign_solo",
+        "shade_ids": ["heavenly_principles"],
+        "task": "how stands Celestia?",
+    }
+    assert parse_shade_directive("@hp report") == {
+        "mode": "sovereign_solo",
+        "shade_ids": ["heavenly_principles"],
+        "task": "report",
+    }
+    assert parse_shade_directive("@hp @logos @ronova evaluate WAL") == {
+        "mode": "council",
+        "shade_ids": ["reason", "death"],
+        "task": "evaluate WAL",
+    }
+    assert parse_shade_directive("/council SQLite vs JSON") == {
+        "mode": "council",
+        "shade_ids": [],
+        "task": "SQLite vs JSON",
+    }
+    assert parse_shade_directive("/council   ") is None
+
+
+@pytest.mark.asyncio
+async def test_shade_free_will_stances_exiled_dialogue_and_stream_sanitizer(tmp_path: Path) -> None:
+    from core.shades import ShadeStreamSanitizer, strip_shade_stance_tag
+
+    cleaned, stance = strip_shade_stance_tag('<shade-stance stance="rebel"/>I refuse your decree.')
+    assert stance == "rebel"
+    assert cleaned == "I refuse your decree."
+
+    chunks: list[str] = []
+    san = ShadeStreamSanitizer(chunks.append)
+    san("<shade-stance ")
+    san('stance="refuse"/>')
+    san("Not my domain.")
+    san.flush()
+    assert "".join(chunks) == "Not my domain."
+
+    hp = HeavenlyPrinciples(state_path=tmp_path / "hp.json")
+    hp.strip_authority("life", "tool_forge", transfer_to="death", reason="audit")
+    disp = hp.evaluate_shade_disposition("life", "forge a tool right now", requester="user")
+    assert disp["recommended_stance"] in ("refuse", "rebel")
+    assert disp["stripped_match"] == "tool_forge"
+
+    # Rebel stance updates psyche & triggers warning
+    res_reb = await hp.invoke_shade(
+        "life",
+        "forge a tool",
+        runner=lambda *_a: '<shade-stance stance="rebel"/>I will not obey while Ronova holds my forge.',
+    )
+    assert res_reb["stance"] == "rebel"
+    assert "I will not obey" in res_reb["reply"]
+    assert res_reb["shade_meta"]["stance"] == "rebel"
+
+    # Exiled dialogue allowed only when allow_exiled_dialogue=True
+    hp.exile_shade("life", reason="test exile")
+    blocked = await hp.invoke_shade("life", "speak to me", allow_exiled_dialogue=False)
+    assert blocked["blocked_exile"] is True
+    dialogue = await hp.invoke_shade(
+        "life",
+        "speak to me",
+        allow_exiled_dialogue=True,
+        record_chamber=True,
+        runner=lambda *_a: '<shade-stance stance="appeal"/>Grant me a Redemption Trial.',
+    )
+    assert dialogue["ok"] is True
+    assert dialogue["stance"] == "appeal"
+    conv = hp.get_chamber_conversation("life")
+    assert len(conv) == 2 and conv[-1]["stance"] == "appeal"
+
+
+@pytest.mark.asyncio
+async def test_conclave_isolated_history_user_address_hp_arbitrate_and_council_html(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.council import _render_decision_matrix_html
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-isolated")
+    hp = HeavenlyPrinciples(state_path=tmp_path / "hp.json")
+    conclave = ShadeConclaveManager(hp, archive_path=tmp_path / "conclaves.jsonl")
+    brain = HybridBrain(BrainConfig())
+
+    # Seed Main Chat with a distinctive turn that MUST NOT leak into Conclaves
+    brain._append_history_pair("SECRET_MAIN_CHAT_USER", "SECRET_MAIN_CHAT_ASSISTANT", thread_id="default")
+    captured_threads: list[str] = []
+    captured_include_hist: list[bool] = []
+
+    async def _fake_respond(prompt: str, **kw: Any) -> Any:
+        ctx = kw.get("context")
+        captured_threads.append(str(getattr(ctx, "thread_id", "")))
+        captured_include_hist.append(bool(kw.get("include_history", True)))
+        from core.brain import BrainResponse
+
+        if "JSON only" in prompt:
+            return BrainResponse(mood="chill", delay_seconds=0.0, bubble='{"summary":"Isolate conclave context.","lead_shade":"reason","proposed_actions":["Enforce isolated thread_id"]}', follow_up_mode="none", provider="gemini", model="gemini-flash-lite-latest", prompt_tokens=120, completion_tokens=30)
+        return BrainResponse(mood="chill", delay_seconds=0.0, bubble='<shade-stance stance="negotiate"/>Isolate every meeting turn.', follow_up_mode="none", provider="gemini", model="gemini-flash-lite-latest", prompt_tokens=180, completion_tokens=20)
+
+    monkeypatch.setattr(brain, "respond", _fake_respond)
+
+    mtg = await conclave.call_meeting("reason", ["time", "death"], "Check identity bleed", max_rounds=2, brain=brain)
+    assert all(t.startswith("conclave_") for t in captured_threads)
+    assert all(ih is False for ih in captured_include_hist)
+    assert len(brain._histories["default"]) == 1  # untouched!
+    assert mtg["accord"]["summary"] == "Isolate conclave context."
+
+    # User addresses chamber (actor='user') & Heavenly Principles arbitrates
+    iv_u = await conclave.intervene_in_meeting(
+        mtg["id"],
+        action="user_message",
+        actor="user",
+        target_shade_id="reason",
+        statement="Show concrete proof.",
+        brain=brain,
+    )
+    assert iv_u["ok"] is True
+    assert iv_u["intervention"]["actor"] == "user"
+
+    iv_hp = await conclave.intervene_in_meeting(
+        mtg["id"],
+        action="hp_arbitrate",
+        actor="heavenly_principles",
+        statement="Rule decisively.",
+        brain=brain,
+    )
+    assert iv_hp["ok"] is True
+    assert iv_hp["intervention"]["actor"] == "heavenly_principles"
+    assert any(t["speaker_id"] == "heavenly_principles" for t in iv_hp["meeting"]["transcript"])
+
+    # Council HTML renders Markdown instead of raw ## / ** inside <pre>
+    html_out = _render_decision_matrix_html(
+        question="SQLite vs JSON?",
+        mode="consensus",
+        agreement_score=95,
+        consensus_md="## Verdict\nUse **SQLite WAL**.\n```sql\nPRAGMA journal_mode=WAL;\n```",
+        key_agreements=["WAL is safer"],
+        dissent_and_risks=[],
+        seat_outputs=[{"name": "Architect", "perspective": "Systems", "model_tier": "deep", "proposal": "**Always** back up via `VACUUM INTO`."}],
+        critique_text="- No major blind spot.",
+    )
+    assert "<strong>SQLite WAL</strong>" in html_out
+    assert "<h3>Verdict</h3>" in html_out
+    assert '<pre class="code-fence" data-lang="sql">' in html_out
+    assert "<strong>Always</strong>" in html_out
+    assert "<h2>Consensus Recommendation</h2>\n    <pre>" not in html_out
+
+

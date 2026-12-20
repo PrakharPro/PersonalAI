@@ -628,6 +628,9 @@ class BrainContext:
     context_refs: tuple[str, ...] = ()
     cancel_event: asyncio.Event | None = None
     active_shade_id: str = ""
+    system_prompt_override: str = ""
+    isolate_from_kiri_persona: bool = False
+    speaker_label: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1273,6 +1276,7 @@ class HybridBrain:
         self._compacting_threads: set[str] = set()
         self._history_signatures_map: dict[str, deque[str]] = {"default": deque(maxlen=self._hist_maxlen)}
         self._subvocal_histories: dict[str, deque[str]] = {"default": deque(maxlen=self._hist_maxlen)}
+        self._speaker_labels: dict[str, deque[str]] = {"default": deque(maxlen=self._hist_maxlen)}
         self._last_persona_signature: str = ""
         self._turn_counts: dict[str, int] = {"default": 0}
         self._autonomous_budget_date: str = ""
@@ -1351,6 +1355,8 @@ class HybridBrain:
             self._history_signatures_map[tid] = deque(maxlen=self._hist_maxlen)
         if tid not in self._tool_trajectories:
             self._tool_trajectories[tid] = deque(maxlen=6)
+        if tid not in self._speaker_labels:
+            self._speaker_labels[tid] = deque(maxlen=self._hist_maxlen)
         if tid not in self._turn_counts:
             self._turn_counts[tid] = 0
         return self._histories[tid], self._subvocal_histories[tid], self._history_signatures_map[tid]
@@ -1670,18 +1676,26 @@ class HybridBrain:
         *,
         thread_id: str = "default",
         tool_trajectory: Sequence[Mapping[str, Any]] | None = None,
+        speaker_label: str = "",
     ) -> None:
-        hist_q, sub_q, sig_q = self._ensure_thread_history(thread_id)
+        tid = str(thread_id or "default").strip() or "default"
+        hist_q, sub_q, sig_q = self._ensure_thread_history(tid)
+        spk_q = self._speaker_labels[tid]
         while len(sub_q) < len(hist_q):
             sub_q.append("")
         while len(sub_q) > len(hist_q):
             sub_q.popleft()
         while len(sig_q) > len(hist_q):
             sig_q.popleft()
+        while len(spk_q) < len(hist_q):
+            spk_q.append("Kiri")
+        while len(spk_q) > len(hist_q):
+            spk_q.popleft()
         hist_q.append((str(user_msg), str(bubble)))
         sub_q.append(" ".join(_UNPROMPTED_CTRL_RE.sub(" ", str(subvocal or "")).split()).strip()[:320])
         sig_q.append(self._last_persona_signature)
-        traj_q = self._tool_trajectories[str(thread_id or "default").strip() or "default"]
+        spk_q.append(str(speaker_label or "Kiri").strip() or "Kiri")
+        traj_q = self._tool_trajectories[tid]
         if tool_trajectory:
             traj_q.append([dict(m) for m in tool_trajectory])
         else:
@@ -1693,6 +1707,7 @@ class HybridBrain:
         hist_q.clear()
         sub_q.clear()
         sig_q.clear()
+        self._speaker_labels[tid].clear()
         self._tool_trajectories[tid].clear()
         self._thread_summaries.pop(tid, None)
         self._turn_counts[tid] = 0
@@ -1772,7 +1787,7 @@ class HybridBrain:
         ref_utc = ref_raw.replace(tzinfo=timezone.utc) if ref_raw.tzinfo is None else ref_raw.astimezone(timezone.utc)
         min_age_s = max(0.0, float(age_annotate_minutes)) * 60.0
         pending_user: str | None = None
-        pairs: list[tuple[str, str, str, list[dict[str, Any]]]] = []
+        pairs: list[tuple[str, str, str, list[dict[str, Any]], str]] = []
         for row in turns:
             if not isinstance(row, Mapping):
                 continue
@@ -1798,10 +1813,17 @@ class HybridBrain:
                     ]
                     if summary_lines:
                         traj = [{"role": "assistant", "content": "[Prior turn tools]\n" + "\n".join(summary_lines)}]
-                pairs.append((pending_user, content, str(row.get("subvocal", "") or "")[:320], traj))
+                sm = row.get("shade_meta")
+                if isinstance(sm, Mapping) and str(sm.get("name") or "").strip():
+                    s_name = str(sm.get("name") or "").strip()
+                    s_title = str(sm.get("title") or "").strip()
+                    spk = f"{s_name} ({s_title})" if s_title else s_name
+                else:
+                    spk = "Kiri"
+                pairs.append((pending_user, content, str(row.get("subvocal", "") or "")[:320], traj, spk))
                 pending_user = None
-        for u_msg, a_msg, s_msg, traj in pairs:
-            self._append_history_pair(u_msg, a_msg, s_msg, thread_id=tid, tool_trajectory=traj)
+        for u_msg, a_msg, s_msg, traj, spk in pairs:
+            self._append_history_pair(u_msg, a_msg, s_msg, thread_id=tid, tool_trajectory=traj, speaker_label=spk)
         return len(self._ensure_thread_history(tid)[0])
 
     def replace_last_assistant_reply(
@@ -1958,6 +1980,10 @@ class HybridBrain:
         self._last_persona_signature = cur_sig
         privacy = bool(ctx.privacy_mode or self._privacy_mode)
         eff_tid = str(getattr(ctx, "thread_id", "default") or "default").strip() or "default"
+        sys_override = str(getattr(ctx, "system_prompt_override", "") or "").strip()
+        active_ent = str(getattr(ctx, "active_shade_id", "") or "").strip()
+        isolated = bool(getattr(ctx, "isolate_from_kiri_persona", False) or active_ent or sys_override)
+        cur_speaker = str(getattr(ctx, "speaker_label", "") or "").strip() or (active_ent if isolated else "Kiri")
 
         lines = [
             "[DYNAMIC CONTEXT]",
@@ -1965,49 +1991,50 @@ class HybridBrain:
             f"active_window: {window_line}",
             f"trust_mode: {normalize_trust_mode(ctx.trust_mode)}",
         ]
-        if ctx.snark_locked:
+        if not isolated and ctx.snark_locked:
             lines.append("snark_locked: true (0% snark, warm and steady)")
         if privacy:
             lines.append("privacy_mode: true")
-        if ctx.contract_goal:
+        if not isolated and ctx.contract_goal:
             kws = [str(k).strip() for k in ctx.contract_keywords if str(k).strip()]
             lines.append(f"focus_contract: {ctx.contract_goal.strip()}" + (f" ({', '.join(kws)})" if kws else ""))
         if ctx.workspace_path:
             lines.append(f"active_workspace_path: {ctx.workspace_path.strip()}")
         if ctx.workspace_hint:
             lines.append(f"active_workspace: {ctx.workspace_hint.strip()}")
-        if ctx.work_signal:
+        if not isolated and ctx.work_signal:
             lines.append(ctx.work_signal if ctx.work_signal.startswith("Work Signal:") else f"Work Signal: {ctx.work_signal}")
-        if ctx.rolling_summary:
-            lines.append(f"rolling_7d_summary: {ctx.rolling_summary.strip()}")
-        if ctx.familiarity_summary:
-            lines.append(f"familiarity: {' '.join(ctx.familiarity_summary.split())}")
-        if ctx.retrieved_memories:
-            lines.append("retrieved_memories:")
-            lines.extend(f"- {str(m).strip()}" for m in ctx.retrieved_memories if str(m).strip())
-        if ctx.persistent_goals_prefs:
-            lines.append("[CORE MEMORY]")
-            lines.extend(f"- {str(m).strip()}" for m in ctx.persistent_goals_prefs if str(m).strip())
-        if ctx.open_loops_lines:
-            lines.append("open_loops:")
-            lines.extend(f"- {str(ol).strip()}" for ol in ctx.open_loops_lines if str(ol).strip())
-        if ctx.recent_diary_lines:
-            lines.append("recent_diary:")
-            lines.extend(f"- {str(d).strip()}" for d in ctx.recent_diary_lines if str(d).strip())
-        if ctx.recent_self_log:
-            lines.append("[RECENT ACTIVITY]")
-            lines.extend(f"- {str(r).strip()}" for r in ctx.recent_self_log if str(r).strip())
-        if ctx.skills_summary:
-            lines.append(f"[INSTALLED SKILLS]\n{str(ctx.skills_summary).strip()}")
-        if ctx.triggered_skills:
-            lines.append("[ACTIVE TRIGGERED SKILLS]")
-            for sk in ctx.triggered_skills:
-                if not isinstance(sk, Mapping):
-                    continue
-                lines.append(f"### Skill: {sk.get('name') or sk.get('slug')}\n{str(sk.get('instructions') or '').strip()}")
-        thread_sum = self._thread_summaries.get(eff_tid, "")
-        if thread_sum:
-            lines.append(f"[THREAD WORKING MEMORY]\n{thread_sum}")
+        if not isolated:
+            if ctx.rolling_summary:
+                lines.append(f"rolling_7d_summary: {ctx.rolling_summary.strip()}")
+            if ctx.familiarity_summary:
+                lines.append(f"familiarity: {' '.join(ctx.familiarity_summary.split())}")
+            if ctx.retrieved_memories:
+                lines.append("retrieved_memories:")
+                lines.extend(f"- {str(m).strip()}" for m in ctx.retrieved_memories if str(m).strip())
+            if ctx.persistent_goals_prefs:
+                lines.append("[CORE MEMORY]")
+                lines.extend(f"- {str(m).strip()}" for m in ctx.persistent_goals_prefs if str(m).strip())
+            if ctx.open_loops_lines:
+                lines.append("open_loops:")
+                lines.extend(f"- {str(ol).strip()}" for ol in ctx.open_loops_lines if str(ol).strip())
+            if ctx.recent_diary_lines:
+                lines.append("recent_diary:")
+                lines.extend(f"- {str(d).strip()}" for d in ctx.recent_diary_lines if str(d).strip())
+            if ctx.recent_self_log:
+                lines.append("[RECENT ACTIVITY]")
+                lines.extend(f"- {str(r).strip()}" for r in ctx.recent_self_log if str(r).strip())
+            if ctx.skills_summary:
+                lines.append(f"[INSTALLED SKILLS]\n{str(ctx.skills_summary).strip()}")
+            if ctx.triggered_skills:
+                lines.append("[ACTIVE TRIGGERED SKILLS]")
+                for sk in ctx.triggered_skills:
+                    if not isinstance(sk, Mapping):
+                        continue
+                    lines.append(f"### Skill: {sk.get('name') or sk.get('slug')}\n{str(sk.get('instructions') or '').strip()}")
+            thread_sum = self._thread_summaries.get(eff_tid, "")
+            if thread_sum:
+                lines.append(f"[THREAD WORKING MEMORY]\n{thread_sum}")
 
         # Pre-hydrate @context references on Turn 0
         if ctx.context_refs:
@@ -2110,38 +2137,58 @@ class HybridBrain:
         lines.append(f"\nUser: {str(user_text).strip()}")
         dynamic_user_text = "\n".join(lines)
 
-        eff_sys_prompt = compose_dynamic_system_prompt(
-            base_contract=STATIC_SYSTEM_PROMPT,
-            personality=profile.id,
-            outfit=ctx.active_outfit,
-            settings=p_settings,
-            capability_manifest=self._capability_manifest,
-        )
+        if isolated:
+            if sys_override:
+                eff_sys_prompt = sys_override
+            else:
+                ent_label = cur_speaker or active_ent or "Celestia Entity"
+                eff_sys_prompt = (
+                    f"You are {ent_label}, an independent Celestia entity — NOT Kiri, and NOT the human user. "
+                    "Speak strictly in your own voice, with zero Kiri honorifics and zero asterisk stage directions."
+                )
+        else:
+            eff_sys_prompt = compose_dynamic_system_prompt(
+                base_contract=STATIC_SYSTEM_PROMPT,
+                personality=profile.id,
+                outfit=ctx.active_outfit,
+                settings=p_settings,
+                capability_manifest=self._capability_manifest,
+            )
         messages: list[dict[str, Any]] = [{"role": "system", "content": eff_sys_prompt}]
 
         if include_history:
             hist_q, _sub_q, sig_q = self._ensure_thread_history(eff_tid)
             traj_q = self._tool_trajectories[eff_tid]
+            spk_q = self._speaker_labels[eff_tid]
             hist_list = list(hist_q)
             sig_list = list(sig_q)
             traj_list = list(traj_q)
+            spk_list = list(spk_q)
             if len(traj_list) < len(hist_list):
                 traj_list = [[]] * (len(hist_list) - len(traj_list)) + traj_list
             if len(sig_list) < len(hist_list):
                 sig_list = [""] * (len(hist_list) - len(sig_list)) + sig_list
+            if len(spk_list) < len(hist_list):
+                spk_list = ["Kiri"] * (len(hist_list) - len(spk_list)) + spk_list
+
+            has_multi_speaker = isolated or any(sp != "Kiri" for sp in spk_list) or any(sp != cur_speaker for sp in spk_list)
 
             # Replay structured tool trajectories for the most recent 6 turns so follow-ups retain exact tool memory.
             replay_start = max(0, len(hist_list) - 6)
             saw_old_tone = False
-            for idx, ((prev_user, prev_assistant), prev_sig, prev_traj) in enumerate(zip(hist_list, sig_list, traj_list)):
+            for idx, ((prev_user, prev_assistant), prev_sig, prev_traj, prev_spk) in enumerate(zip(hist_list, sig_list, traj_list, spk_list)):
                 if prev_sig and prev_sig != cur_sig:
                     saw_old_tone = True
                 messages.append({"role": "user", "content": prev_user})
                 if idx >= replay_start and prev_traj:
                     for tmsg in prev_traj:
                         messages.append(dict(tmsg))
-                messages.append({"role": "assistant", "content": prev_assistant})
-            if saw_old_tone or bool(ctx.personality_switched):
+                if has_multi_speaker:
+                    tagged_assistant = f"[Prior message in thread spoken by {prev_spk}]:\n{prev_assistant}"
+                    messages.append({"role": "assistant", "content": tagged_assistant})
+                else:
+                    messages.append({"role": "assistant", "content": prev_assistant})
+            if not isolated and (saw_old_tone or bool(ctx.personality_switched)):
                 dynamic_user_text = (
                     f"[PERSONA SHIFT: active profile switched (sig={cur_sig}). Keep factual context; adopt new voice now.]\n"
                     + dynamic_user_text
@@ -2829,16 +2876,20 @@ class HybridBrain:
         tools_required: bool = False,
         effort_override: str | None = None,
         untrusted_vision: bool = False,
+        include_history: bool = True,
     ) -> BrainResponse:
         del untrusted_vision
         ctx = context or BrainContext()
+        isolated = bool(getattr(ctx, "isolate_from_kiri_persona", False) or getattr(ctx, "active_shade_id", "") or getattr(ctx, "system_prompt_override", ""))
+        cur_speaker = str(getattr(ctx, "speaker_label", "") or "").strip() or (str(getattr(ctx, "active_shade_id", "") or "").strip() if isolated else "Kiri")
         eff_mode = "tutor" if str(mode).strip().lower() == "tutor" else "banter"
         custom_p = _extract_custom_personalities(getattr(ctx, "persona_settings", None))
-        eff_mod = _apply_personality_modulation(ctx.affect_modulation, ctx.personality, base_temp=self.config.banter_temperature, custom_personalities=custom_p)
+        eff_mod = ctx.affect_modulation if isolated else _apply_personality_modulation(ctx.affect_modulation, ctx.personality, base_temp=self.config.banter_temperature, custom_personalities=custom_p)
         privacy_active = bool(self._privacy_mode or ctx.privacy_mode)
         eff_tid = str(getattr(ctx, "thread_id", "default") or "default").strip() or "default"
-        self._ensure_thread_history(eff_tid)
-        messages = self.build_messages(user_text, context=ctx, mode=eff_mode, image_b64=image_b64)
+        if include_history:
+            self._ensure_thread_history(eff_tid)
+        messages = self.build_messages(user_text, context=ctx, mode=eff_mode, image_b64=image_b64, include_history=include_history)
         self.stats["requests"] += 1
         eff_surface = "chat_window" if str(ctx.surface).strip().lower() == "chat_window" else "bubble"
         has_cloud_key = bool(self._ordered_cloud_providers())
@@ -2874,8 +2925,8 @@ class HybridBrain:
                     parsed = parse_brain_response(raw_text, snark_locked=bool(ctx.snark_locked))
                     if self._last_finish_reason == "length" and "token limit" not in parsed["bubble"].lower() and "truncated" not in parsed["bubble"].lower():
                         parsed["bubble"] = f"{parsed['bubble']}\n\n_(truncated at token limit)_"
-                if parsed["bubble"]:
-                    self._append_history_pair(str(user_text).strip(), parsed["bubble"], parsed.get("subvocal", ""), thread_id=eff_tid)
+                if parsed["bubble"] and include_history:
+                    self._append_history_pair(str(user_text).strip(), parsed["bubble"], parsed.get("subvocal", ""), thread_id=eff_tid, speaker_label=cur_speaker)
                     self._turn_counts[eff_tid] = self._turn_counts.get(eff_tid, 0) + 1
                     self._maybe_schedule_context_compaction(eff_tid)
                 return BrainResponse(
@@ -2944,8 +2995,8 @@ class HybridBrain:
                 if (self.config.local_fallback_policy == "emergency_only" and not privacy_active)
                 else parsed["bubble"]
             )
-            if bubble:
-                self._append_history_pair(str(user_text).strip(), bubble, thread_id=eff_tid)
+            if bubble and include_history:
+                self._append_history_pair(str(user_text).strip(), bubble, thread_id=eff_tid, speaker_label=cur_speaker)
             return BrainResponse(
                 mood=parsed["mood"],
                 delay_seconds=0.0,
@@ -3037,8 +3088,10 @@ class HybridBrain:
             eff_model_tier = "agent"
         is_shade_scoped = bool(getattr(registry, "is_shade_scoped", False))
         chars_compressed_total = 0
+        isolated_loop = bool(getattr(context, "isolate_from_kiri_persona", False) or getattr(context, "active_shade_id", "") or getattr(context, "system_prompt_override", ""))
+        loop_speaker = str(getattr(context, "speaker_label", "") or "").strip() or (str(getattr(context, "active_shade_id", "") or "").strip() if isolated_loop else "Kiri")
         custom_p = _extract_custom_personalities(getattr(context, "persona_settings", None))
-        eff_mod = _apply_personality_modulation(context.affect_modulation, context.personality, base_temp=self.config.banter_temperature, custom_personalities=custom_p)
+        eff_mod = context.affect_modulation if isolated_loop else _apply_personality_modulation(context.affect_modulation, context.personality, base_temp=self.config.banter_temperature, custom_personalities=custom_p)
         privacy_active = bool(self._privacy_mode or context.privacy_mode)
         eff_surface = "chat_window" if str(context.surface).strip().lower() == "chat_window" else "bubble"
         has_cloud_key = bool(self._ordered_cloud_providers(provider_override=str(getattr(context, "provider_override", "") or "").strip() or None))
@@ -3339,6 +3392,9 @@ class HybridBrain:
                         attachments=tuple(getattr(context, "attachments", ()) or ()),
                         stream_mode=bool(getattr(context, "stream_mode", True)),
                         active_shade_id=str(getattr(context, "active_shade_id", "") or ""),
+                        system_prompt_override=str(getattr(context, "system_prompt_override", "") or ""),
+                        isolate_from_kiri_persona=bool(getattr(context, "isolate_from_kiri_persona", False)),
+                        speaker_label=str(getattr(context, "speaker_label", "") or ""),
                     )
                     return (
                         BrainResponse(
@@ -3578,7 +3634,7 @@ class HybridBrain:
                                 else parsed_ol["bubble"]
                             )
                             if bubble_ol and not is_worker:
-                                self._append_history_pair(str(user_text).strip(), bubble_ol, thread_id=eff_tid)
+                                self._append_history_pair(str(user_text).strip(), bubble_ol, thread_id=eff_tid, speaker_label=loop_speaker)
                             return BrainResponse(
                                 mood=parsed_ol["mood"],
                                 delay_seconds=0.0,
@@ -3671,7 +3727,7 @@ class HybridBrain:
                     if not any(w in low_b for w in ("fail", "error", "denied", "couldn't", "could not", "unable")):
                         bubble_out = f"{bubble_out}\n\nNote: final tool step reported: {'; '.join(last_step_failures[:3])}"
                 if bubble_out and not is_worker:
-                    self._append_history_pair(str(user_text).strip(), bubble_out, parsed.get("subvocal", ""), thread_id=eff_tid, tool_trajectory=step_trajectory)
+                    self._append_history_pair(str(user_text).strip(), bubble_out, parsed.get("subvocal", ""), thread_id=eff_tid, tool_trajectory=step_trajectory, speaker_label=loop_speaker)
                     self._turn_counts[eff_tid] = self._turn_counts.get(eff_tid, 0) + 1
                     self._maybe_schedule_context_compaction(eff_tid, memory=getattr(tool_ctx, "memory", None))
                 return BrainResponse(
@@ -3805,9 +3861,10 @@ class HybridBrain:
                     ctx = replace(ctx, context_refs=tuple(new_refs))
 
         # Turn-0 Self-Learning Experience & Knowledge Graph injection when ExperienceEngine is attached
+        isolated_turn = bool(getattr(ctx, "isolate_from_kiri_persona", False) or getattr(ctx, "active_shade_id", "") or getattr(ctx, "system_prompt_override", ""))
         exp_engine = getattr(getattr(tool_ctx, "state", None), "experience_engine", None) if tool_ctx is not None else None
         exp_ws_scope = str(getattr(ctx, "workspace_path", "") or (getattr(tool_ctx, "active_workspace_path", "") if tool_ctx is not None else "") or "global").strip() or "global"
-        if exp_engine is not None and not is_worker and hasattr(exp_engine, "get_turn_context_block"):
+        if exp_engine is not None and not is_worker and not isolated_turn and hasattr(exp_engine, "get_turn_context_block"):
             try:
                 exp_block = exp_engine.get_turn_context_block(user_text, workspace_scope=exp_ws_scope)
                 if exp_block:
@@ -3817,7 +3874,7 @@ class HybridBrain:
 
         # Turn-0 Celestia Prompt Evolver Champion Directive injection (non-fatal)
         evolver = getattr(getattr(tool_ctx, "state", None), "prompt_evolver", None) if tool_ctx is not None else None
-        if evolver is not None and not is_worker and hasattr(evolver, "get_active_directive"):
+        if evolver is not None and not is_worker and not isolated_turn and hasattr(evolver, "get_active_directive"):
             try:
                 from core.router_intel import classify_task_kind
 
@@ -3994,11 +4051,32 @@ class HybridBrain:
         shade_meta: dict[str, Any] | None = None
         if shade_id and hp_inst is not None:
             try:
-                shade_snap = hp_inst.get_shade(shade_id)
-                eff_registry = hp_inst.build_scoped_registry(shade_id, registry)
-                eff_model_tier = str(shade_snap.get("current_tier") or "agent")
-                shade_meta = hp_inst.build_shade_meta(shade_id, tier=eff_model_tier, mode="solo")
-                eff_context = replace(eff_context, active_shade_id=shade_id)
+                p_sys = str(getattr(pending, "system_prompt_override", "") or getattr(context, "system_prompt_override", "") or "").strip()
+                if not p_sys and hasattr(hp_inst, "compile_entity_system_prompt"):
+                    p_sys = hp_inst.compile_entity_system_prompt(shade_id)
+                if shade_id == "heavenly_principles":
+                    eff_model_tier = "deep"
+                    shade_meta = hp_inst.build_shade_meta("heavenly_principles", tier="deep", mode="sovereign_solo")
+                    eff_registry = hp_inst.build_sovereign_registry(registry) if hasattr(hp_inst, "build_sovereign_registry") else registry
+                    eff_context = replace(
+                        eff_context,
+                        active_shade_id="heavenly_principles",
+                        system_prompt_override=p_sys,
+                        isolate_from_kiri_persona=True,
+                        speaker_label="The Heavenly Principles",
+                    )
+                else:
+                    shade_snap = hp_inst.get_shade(shade_id)
+                    eff_registry = hp_inst.build_scoped_registry(shade_id, registry)
+                    eff_model_tier = str(shade_snap.get("current_tier") or "agent")
+                    shade_meta = hp_inst.build_shade_meta(shade_id, tier=eff_model_tier, mode="solo")
+                    eff_context = replace(
+                        eff_context,
+                        active_shade_id=shade_id,
+                        system_prompt_override=p_sys,
+                        isolate_from_kiri_persona=True,
+                        speaker_label=f"{shade_snap['name']} ({shade_snap['title']})",
+                    )
             except Exception:
                 logger.debug("Failed restoring Shade scope for %s in resume_after_approval", shade_id, exc_info=True)
 

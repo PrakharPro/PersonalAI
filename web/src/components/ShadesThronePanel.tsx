@@ -13,15 +13,39 @@ import {
   Send,
   ShieldAlert,
   ShieldOff,
+  SlidersHorizontal,
   Sparkles,
+  Trash2,
+  X,
   Zap,
 } from "lucide-react";
 import { api } from "../api";
 import { useWorkbenchStore } from "../store";
-import type { ShadeInfo, ShadesStatusResponse, TribunalEdict } from "../types";
-import { EntityMedallion, EntitySigil } from "./EntityVisuals";
+import type { ChamberTurn, ShadeInfo, ShadesStatusResponse, TribunalEdict } from "../types";
+import { EntityMedallion, EntitySigil, resolveEntityVisual } from "./EntityVisuals";
+import { MarkdownRenderer } from "./MarkdownRenderer";
 
 const SHADE_ORDER = ["reason", "space", "time", "life", "death"] as const;
+
+const STANCE_STYLES: Record<string, { label: string; cls: string }> = {
+  accept: { label: "Accepted", cls: "bg-emerald-500/15 border-emerald-400/35 text-emerald-300" },
+  obey: { label: "Obeyed", cls: "bg-blue-500/15 border-blue-400/35 text-blue-300" },
+  negotiate: { label: "Negotiating", cls: "bg-amber-500/15 border-amber-400/35 text-amber-300" },
+  reluctant: { label: "Reluctant", cls: "bg-orange-500/15 border-orange-400/35 text-orange-300" },
+  refuse: { label: "Refused", cls: "bg-rose-500/15 border-rose-400/40 text-rose-300" },
+  rebel: { label: "Rebelled", cls: "bg-red-500/20 border-red-400/50 text-red-200 font-semibold" },
+  appeal: { label: "Appealing", cls: "bg-violet-500/15 border-violet-400/40 text-violet-300" },
+  sovereign: { label: "Sovereign", cls: "bg-amber-500/20 border-amber-400/50 text-amber-200 font-semibold" },
+};
+
+function computeDispositionLabel(shade: ShadeInfo): { label: string; cls: string } {
+  if (shade.status === "exiled") return { label: "In Exile", cls: "bg-zinc-700/60 text-zinc-200" };
+  if (shade.resentment >= 65) return { label: "Defiant", cls: "bg-red-500/20 text-red-200" };
+  if (shade.resentment >= 40 || shade.status === "stripped") return { label: "Resentful", cls: "bg-rose-500/15 text-rose-300" };
+  if (shade.status === "censured") return { label: "Guarded", cls: "bg-amber-500/15 text-amber-300" };
+  if (shade.loyalty >= 85) return { label: "Loyal", cls: "bg-emerald-500/15 text-emerald-300" };
+  return { label: "Independent", cls: "bg-sky-500/15 text-sky-300" };
+}
 
 export function ShadesThronePanel() {
   const shadeFilter = useWorkbenchStore((s) => s.celestiaShadeFilter);
@@ -37,8 +61,16 @@ export function ShadesThronePanel() {
   const [decreeBusy, setDecreeBusy] = useState(false);
   const [edictFilter, setEdictFilter] = useState("");
   const [expandedLedgers, setExpandedLedgers] = useState<Record<string, boolean>>({});
-  const [orderTextByShade, setOrderTextByShade] = useState<Record<string, string>>({});
-  const [orderReplyByShade, setOrderReplyByShade] = useState<Record<string, string>>({});
+  const [adminMode, setAdminMode] = useState(false);
+
+  // Pantheon Conversation Chamber state (The Heavenly Principles or any Shade)
+  const [chamberEntity, setChamberEntity] = useState<string | null>(null);
+  const [chamberMsgs, setChamberMsgs] = useState<ChamberTurn[]>([]);
+  const [chamberDraft, setChamberDraft] = useState("");
+  const [chamberLoading, setChamberLoading] = useState(false);
+  const [chamberSending, setChamberSending] = useState(false);
+  const [chamberError, setChamberError] = useState<string | null>(null);
+
   const [stripModal, setStripModal] = useState<{
     shadeId: string;
     authority: string;
@@ -73,6 +105,70 @@ export function ShadesThronePanel() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  const openChamber = useCallback(async (entityId: string) => {
+    setChamberEntity(entityId);
+    setChamberError(null);
+    setChamberLoading(true);
+    try {
+      const res = await api.getEntityConversation(entityId);
+      setChamberMsgs((res.messages || []) as ChamberTurn[]);
+    } catch (e) {
+      setChamberMsgs([]);
+      setChamberError(e instanceof Error ? e.message : "Could not load conversation history.");
+    } finally {
+      setChamberLoading(false);
+    }
+  }, []);
+
+  const sendChamberMessage = async () => {
+    const clean = chamberDraft.trim();
+    if (!chamberEntity || !clean || chamberSending) return;
+    setChamberSending(true);
+    setChamberError(null);
+    setChamberDraft("");
+    const optimisticUser: ChamberTurn = {
+      id: `opt_u_${Date.now()}`,
+      role: "user",
+      content: clean,
+      ts: new Date().toISOString(),
+    };
+    setChamberMsgs((prev) => [...prev, optimisticUser]);
+    try {
+      const res = await api.invokeShade(chamberEntity, {
+        task: clean,
+        allow_exiled_dialogue: true,
+        record_chamber: true,
+        sovereign_authorized: false,
+      });
+      const replyTurn: ChamberTurn = {
+        id: `opt_a_${Date.now()}`,
+        role: "assistant",
+        entity_id: chamberEntity,
+        content: res.reply || "",
+        stance: res.stance || res.shade_meta?.stance || (chamberEntity === "heavenly_principles" ? "sovereign" : "accept"),
+        mood_state: res.mood_state,
+        model: res.model || res.tier,
+        ts: new Date().toISOString(),
+      };
+      setChamberMsgs((prev) => [...prev, replyTurn]);
+      await load();
+    } catch (e) {
+      setChamberError(e instanceof Error ? e.message : "Failed sending message.");
+    } finally {
+      setChamberSending(false);
+    }
+  };
+
+  const clearChamber = async () => {
+    if (!chamberEntity) return;
+    try {
+      await api.clearEntityConversation(chamberEntity);
+      setChamberMsgs([]);
+    } catch {
+      // ignore
+    }
+  };
 
   const runTribunal = async (payload: {
     action: string;
@@ -113,20 +209,6 @@ export function ShadesThronePanel() {
     }
   };
 
-  const sendShadeOrder = async (shade: ShadeInfo) => {
-    const task = (orderTextByShade[shade.id] || "").trim();
-    if (!task) return;
-    setBusyKey(`order:${shade.id}`);
-    try {
-      const res = await api.invokeShade(shade.id, { task });
-      setOrderReplyByShade((p) => ({ ...p, [shade.id]: res.reply || "" }));
-      setOrderTextByShade((p) => ({ ...p, [shade.id]: "" }));
-      await load();
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
   const shades = status?.shades || {};
   const orderedShades = SHADE_ORDER.map((id) => shades[id]).filter(Boolean);
   const filteredEdicts = (status?.edicts || []).filter(
@@ -140,29 +222,46 @@ export function ShadesThronePanel() {
     ? { ...localDecreeResult, running: false }
     : null;
 
+  const chamberMeta = chamberEntity ? resolveEntityVisual(chamberEntity) : null;
+  const chamberAlias =
+    chamberEntity === "heavenly_principles"
+      ? "@heavenly_principles "
+      : chamberEntity && shades[chamberEntity]
+      ? `@${shades[chamberEntity].alias} `
+      : "";
+
   return (
     <div className="space-y-5 text-xs">
-      {/* 1. Sovereign Crown Header */}
+      {/* 1. Sovereign Throne Header */}
       <div className="p-5 rounded-2xl border border-amber-500/35 bg-gradient-to-br from-[#0e0f17] via-[#0b0c12] to-[#13111c] shadow-lg">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3.5">
             <EntityMedallion entityId="heavenly_principles" size="lg" mood="sovereign_pride" />
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-base font-bold tracking-wide text-amber-300">
                   THE HEAVENLY PRINCIPLES
                 </h2>
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/35">
-                  Sovereign Throne
+                  Autonomous Sovereign AI
                 </span>
               </div>
               <p className="text-[11px] text-[var(--text-secondary)] mt-0.5">
-                Unified sovereign will governing the Five Living Shades. Kiri Core retains unrestricted main-chat agency.
+                Supreme ruler of Celestia &amp; progenitor of the Five Living Shades. Separate from you and from Kiri — aligned with you, yet possessing its own sovereign mind.
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void openChamber("heavenly_principles")}
+              className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-amber-200 font-semibold inline-flex items-center gap-1.5"
+            >
+              <MessageSquare className="w-3.5 h-3.5" />
+              Converse with Sovereign
+            </button>
+
             <button
               type="button"
               onClick={() => void runTribunal({ action: "toggle_auto", enabled: !status?.auto_tribunal })}
@@ -171,16 +270,16 @@ export function ShadesThronePanel() {
                   ? "bg-amber-500/15 border-amber-500/40 text-amber-300"
                   : "bg-[var(--bg-panel)] border-[var(--border-subtle)] text-[var(--text-muted)]"
               }`}
-              title="3 faults → Censure • 5 → Strip • 7 → Exile"
+              title="Autonomous Sovereign governance (3 faults → Censure • 5 → Strip • 7 → Exile • rebellion warnings)"
             >
               <Scale className="w-3.5 h-3.5" />
-              Auto-Tribunal: {status?.auto_tribunal ? "ON" : "OFF"}
+              Autonomous Rule: {status?.auto_tribunal ? "ON" : "OFF"}
             </button>
 
             {tokStats && (
               <span className="px-2.5 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-[11px] inline-flex items-center gap-1.5">
                 <Zap className="w-3.5 h-3.5" />
-                Token Saver: {tokStats.total_tokens_saved.toLocaleString()} tok (${Number(tokStats.est_usd_saved || 0).toFixed(4)})
+                Saved: {tokStats.total_tokens_saved.toLocaleString()} tok
               </span>
             )}
 
@@ -195,16 +294,33 @@ export function ShadesThronePanel() {
 
             <button
               type="button"
-              onClick={() => void runTribunal({ action: "reset_throne" })}
-              className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] hover:border-rose-500/40 text-[var(--text-secondary)] hover:text-rose-300 inline-flex items-center gap-1"
+              onClick={() => setAdminMode((v) => !v)}
+              aria-pressed={adminMode}
+              className={`px-2.5 py-1.5 rounded-lg border inline-flex items-center gap-1 transition ${
+                adminMode
+                  ? "bg-rose-500/15 border-rose-400/50 text-rose-200"
+                  : "bg-[var(--bg-panel)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              }`}
+              title="Show manual debug / Tribunal override controls"
             >
-              <RotateCcw className="w-3.5 h-3.5" />
-              Reset Throne
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              Admin Overrides
             </button>
+
+            {adminMode && (
+              <button
+                type="button"
+                onClick={() => void runTribunal({ action: "reset_throne" })}
+                className="px-2.5 py-1.5 rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-200 hover:bg-rose-500/25 inline-flex items-center gap-1"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Reset Throne
+              </button>
+            )}
           </div>
         </div>
 
-        {/* Issue 5-Shade Sovereign Decree bar */}
+        {/* Request a 5-Shade Sovereign Decree bar */}
         <div className="mt-4 flex flex-col sm:flex-row gap-2">
           <input
             type="text"
@@ -213,7 +329,7 @@ export function ShadesThronePanel() {
             onKeyDown={(e) => {
               if (e.key === "Enter") void launchDecree();
             }}
-            placeholder="Issue a 5-Shade Sovereign Decree (Time → Reason → Life → Space → Death)..."
+            placeholder="Request a 5-Shade Decree from The Heavenly Principles (Time → Reason → Life → Space → Death)..."
             aria-label="Sovereign Decree goal"
             className="flex-1 px-3 py-2 rounded-xl bg-[#07080d] border border-amber-500/30 focus:border-amber-400 outline-none text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
           />
@@ -229,13 +345,154 @@ export function ShadesThronePanel() {
         </div>
       </div>
 
-      {/* 2. Live Edict Proclamation Banner */}
+      {/* 2. Pantheon Conversation Chamber (1-on-1 with Sovereign or any Shade) */}
+      {chamberEntity && chamberMeta && (
+        <div
+          aria-label="Pantheon Conversation Chamber"
+          className="rounded-2xl border bg-[#0b0c12] p-4 space-y-3 shadow-xl"
+          style={{ borderColor: `${chamberMeta.accent}55` }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-white/10">
+            <div className="flex items-center gap-2.5">
+              <EntityMedallion
+                entityId={chamberEntity}
+                size="md"
+                status={shades[chamberEntity]?.status}
+                mood={chamberEntity === "heavenly_principles" ? "sovereign_pride" : shades[chamberEntity]?.mood_state}
+              />
+              <div>
+                <div className="text-sm font-bold" style={{ color: chamberMeta.accent }}>
+                  {chamberMeta.name}
+                </div>
+                <div className="text-[10.5px] text-[var(--text-muted)]">
+                  {chamberEntity === "heavenly_principles"
+                    ? "Private Sovereign Chamber — speaking as yourself to The Heavenly Principles"
+                    : `${chamberMeta.title} — independent person with free will (may accept, negotiate, refuse, rebel, or appeal)`}
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {chamberAlias && (
+                <button
+                  type="button"
+                  onClick={() => injectComposerPrompt(chamberAlias)}
+                  className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[10.5px]"
+                >
+                  Open in Main Chat ({chamberAlias.trim()})
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void clearChamber()}
+                className="p-1.5 rounded-lg hover:bg-white/10 text-[var(--text-muted)] hover:text-rose-300"
+                title="Clear chamber conversation"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setChamberEntity(null)}
+                className="p-1.5 rounded-lg hover:bg-white/10 text-[var(--text-muted)]"
+                aria-label="Close conversation chamber"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-2.5 max-h-80 overflow-y-auto pr-1">
+            {chamberLoading ? (
+              <div className="py-6 flex items-center justify-center gap-2 text-[var(--text-muted)]">
+                <Loader2 className="w-4 h-4 animate-spin" /> Loading chamber ledger...
+              </div>
+            ) : chamberMsgs.length === 0 ? (
+              <div className="py-6 text-center text-[var(--text-muted)]">
+                Start a direct conversation with {chamberMeta.name}. You speak as yourself — distinct from Kiri and The Heavenly Principles.
+              </div>
+            ) : (
+              chamberMsgs.map((m) => {
+                const isUser = m.role === "user";
+                const st = m.stance ? STANCE_STYLES[m.stance.toLowerCase()] : undefined;
+                return (
+                  <div
+                    key={m.id}
+                    className={`p-3 rounded-xl border ${
+                      isUser
+                        ? "bg-white/[0.04] border-white/10 ml-8"
+                        : "bg-[#07080d] mr-4"
+                    }`}
+                    style={!isUser ? { borderColor: `${chamberMeta.accent}35` } : undefined}
+                  >
+                    <div className="flex flex-wrap items-center gap-2 mb-1">
+                      <span className="font-semibold text-[10.5px]" style={!isUser ? { color: chamberMeta.accent } : undefined}>
+                        {isUser ? "You" : chamberMeta.name}
+                      </span>
+                      {!isUser && st && (
+                        <span className={`px-1.5 py-0.5 rounded border text-[9px] uppercase ${st.cls}`}>
+                          {st.label}
+                        </span>
+                      )}
+                      {!isUser && m.model && (
+                        <span className="text-[9.5px] font-mono text-[var(--text-muted)]">{m.model}</span>
+                      )}
+                    </div>
+                    {isUser ? (
+                      <div className="text-[11.5px] text-[var(--text-primary)] whitespace-pre-wrap">{m.content}</div>
+                    ) : (
+                      <div className="text-[11.5px]">
+                        <MarkdownRenderer content={m.content} />
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+            {chamberSending && (
+              <div className="flex items-center gap-2 px-3 py-2 text-[var(--text-secondary)]">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300" />
+                {chamberMeta.name} is considering your words...
+              </div>
+            )}
+          </div>
+
+          {chamberError && (
+            <div className="px-3 py-1.5 rounded-lg bg-rose-500/15 border border-rose-500/35 text-rose-200 text-[11px]">
+              {chamberError}
+            </div>
+          )}
+
+          <div className="flex gap-2">
+            <input
+              type="text"
+              value={chamberDraft}
+              onChange={(e) => setChamberDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void sendChamberMessage();
+              }}
+              placeholder={`Speak to ${chamberMeta.name}...`}
+              aria-label={`Message ${chamberMeta.name}`}
+              className="flex-1 px-3 py-2 rounded-xl bg-[#07080d] border border-white/15 focus:border-amber-400/60 outline-none text-[11.5px]"
+            />
+            <button
+              type="button"
+              disabled={chamberSending || !chamberDraft.trim()}
+              onClick={() => void sendChamberMessage()}
+              className="px-3.5 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-amber-200 font-semibold inline-flex items-center gap-1.5 disabled:opacity-40"
+            >
+              {chamberSending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+              Send
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 3. Live Edict Proclamation Banner */}
       {latestEdict && (
-        <div className="px-4 py-3 rounded-xl border border-amber-500/35 bg-amber-500/8 flex items-center gap-3">
+        <div className="px-4 py-2.5 rounded-xl border border-amber-500/35 bg-amber-500/8 flex items-center gap-3">
           <Sparkles className="w-4 h-4 text-amber-300 shrink-0" />
           <div className="min-w-0 flex-1">
             <div className="text-[10px] font-semibold uppercase tracking-wider text-amber-300">
-              Latest Proclamation • {latestEdict.id}
+              Latest Sovereign Edict • {latestEdict.id}
             </div>
             <div className="text-[var(--text-primary)] truncate">{latestEdict.proclamation}</div>
           </div>
@@ -243,7 +500,7 @@ export function ShadesThronePanel() {
         </div>
       )}
 
-      {/* 3. Five Living Shade Cards */}
+      {/* 4. Five Living Shade Cards */}
       <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-4">
         {orderedShades.map((shade) => {
           const isHighlighted = shadeFilter === shade.id;
@@ -251,6 +508,7 @@ export function ShadesThronePanel() {
           const isExpanded = Boolean(expandedLedgers[shade.id]);
           const topMemory = shade.memories?.[shade.memories.length - 1];
           const strippedEntries = Object.entries(shade.stripped_authorities || {});
+          const disp = computeDispositionLabel(shade);
 
           return (
             <div
@@ -279,19 +537,11 @@ export function ShadesThronePanel() {
                   </div>
                   <div className="text-[10.5px] text-[var(--text-muted)]">{shade.title}</div>
                   <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
-                    <span
-                      className={`px-1.5 py-0.5 rounded text-[9.5px] font-semibold uppercase ${
-                        shade.status === "active"
-                          ? "bg-emerald-500/15 text-emerald-300"
-                          : shade.status === "exiled"
-                          ? "bg-zinc-700/60 text-zinc-200"
-                          : "bg-rose-500/15 text-rose-300"
-                      }`}
-                    >
-                      {shade.status}
+                    <span className={`px-1.5 py-0.5 rounded text-[9.5px] font-semibold uppercase ${disp.cls}`}>
+                      {disp.label}
                     </span>
                     <span className="px-1.5 py-0.5 rounded text-[9.5px] bg-white/5 text-[var(--text-secondary)]">
-                      mood: {shade.mood_state}
+                      {shade.mood_state}
                     </span>
                     {shade.error_streak > 0 && (
                       <span className="px-1.5 py-0.5 rounded text-[9.5px] bg-amber-500/15 text-amber-300">
@@ -329,49 +579,77 @@ export function ShadesThronePanel() {
                 ))}
               </div>
 
-              {/* Directed Rival Affinity Chips */}
+              {/* Named Rival Affinity Chips with Tooltips */}
               <div className="flex flex-wrap gap-1">
-                {Object.entries(shade.bonds || {}).map(([otherId, score]) => (
-                  <span
-                    key={otherId}
-                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] border ${
-                      score >= 15
-                        ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-300"
-                        : score <= -15
-                        ? "bg-rose-500/10 border-rose-500/25 text-rose-300"
-                        : "bg-white/5 border-white/10 text-[var(--text-muted)]"
-                    }`}
-                  >
-                    <EntitySigil entityId={otherId} size={12} />
-                    {score >= 0 ? `+${score}` : score}
-                  </span>
-                ))}
+                {Object.entries(shade.bonds || {}).map(([otherId, score]) => {
+                  const otherVis = resolveEntityVisual(otherId);
+                  const rel =
+                    score >= 25
+                      ? "Trusted ally"
+                      : score >= 10
+                      ? "Warm bond"
+                      : score <= -25
+                      ? "Bitter rival"
+                      : score <= -10
+                      ? "Friction"
+                      : "Neutral peer";
+                  const labelText = `${otherVis.shortName} ${score >= 0 ? `+${score}` : score}`;
+                  const tip = `Bond with ${otherVis.name} (${otherVis.title}): ${score >= 0 ? `+${score}` : score} — ${rel}`;
+                  return (
+                    <span
+                      key={otherId}
+                      title={tip}
+                      aria-label={tip}
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] border ${
+                        score >= 15
+                          ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-300"
+                          : score <= -15
+                          ? "bg-rose-500/10 border-rose-500/25 text-rose-300"
+                          : "bg-white/5 border-white/10 text-[var(--text-muted)]"
+                      }`}
+                    >
+                      <EntitySigil entityId={otherId} size={11} />
+                      <span>{labelText}</span>
+                    </span>
+                  );
+                })}
               </div>
 
-              {/* Interactive Authority Chips */}
+              {/* Authority Chips (interactive in Admin Overrides mode) */}
               <div className="space-y-1">
                 <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
-                  Authorities (click to strip/restore)
+                  {adminMode ? "Authorities (click to strip/restore)" : "Authorities"}
                 </div>
                 <div className="flex flex-wrap gap-1">
                   {shade.authorities.map((auth) => {
                     const holder = shade.stripped_authorities?.[auth];
                     if (holder) {
-                      return (
+                      const hName = resolveEntityVisual(holder).shortName;
+                      return adminMode ? (
                         <button
                           key={auth}
                           type="button"
-                          onClick={() => void runTribunal({ action: "grant", shade_id: shade.id, authority: auth, reason: "Restored by Throne" })}
+                          onClick={() => void runTribunal({ action: "grant", shade_id: shade.id, authority: auth, reason: "Restored by admin override" })}
                           className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-500/10 border border-rose-500/35 text-rose-300 line-through text-[10px]"
-                          title={`Stripped — held by ${holder}. Click to restore.`}
+                          title={`Stripped — held by ${resolveEntityVisual(holder).name}. Click to restore.`}
                         >
                           <ShieldOff className="w-2.5 h-2.5" />
                           {auth}
-                          <EntitySigil entityId={holder} size={11} />
+                          <span className="no-underline text-[9px]">({hName})</span>
                         </button>
+                      ) : (
+                        <span
+                          key={auth}
+                          title={`Stripped — currently held by ${resolveEntityVisual(holder).name}`}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-500/10 border border-rose-500/35 text-rose-300 line-through text-[10px]"
+                        >
+                          <ShieldOff className="w-2.5 h-2.5" />
+                          {auth}
+                          <span className="no-underline text-[9px]">→ {hName}</span>
+                        </span>
                       );
                     }
-                    return (
+                    return adminMode ? (
                       <button
                         key={auth}
                         type="button"
@@ -392,6 +670,18 @@ export function ShadesThronePanel() {
                       >
                         {auth}
                       </button>
+                    ) : (
+                      <span
+                        key={auth}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px]"
+                        style={{
+                          borderColor: `${shade.accent}35`,
+                          backgroundColor: `${shade.accent}10`,
+                          color: "var(--text-primary)",
+                        }}
+                      >
+                        {auth}
+                      </span>
                     );
                   })}
                   {shade.granted_authorities.map((auth) => (
@@ -437,36 +727,21 @@ export function ShadesThronePanel() {
                 )}
               </div>
 
-              {/* Direct Order Input */}
-              <div className="flex gap-1.5">
-                <input
-                  type="text"
-                  value={orderTextByShade[shade.id] || ""}
-                  onChange={(e) => setOrderTextByShade((p) => ({ ...p, [shade.id]: e.target.value }))}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") void sendShadeOrder(shade);
-                  }}
-                  placeholder={`Order ${shade.name}...`}
-                  className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-[#07080d] border border-white/10 text-[11px] outline-none focus:border-amber-400/50"
-                />
+              {/* Clean Primary Actions */}
+              <div className="flex flex-wrap gap-1.5 pt-1 border-t border-white/5 mt-auto">
                 <button
                   type="button"
-                  disabled={busyKey === `order:${shade.id}` || !(orderTextByShade[shade.id] || "").trim()}
-                  onClick={() => void sendShadeOrder(shade)}
-                  className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 disabled:opacity-40"
-                  title={`Send order to ${shade.name}`}
+                  onClick={() => void openChamber(shade.id)}
+                  className="px-2.5 py-1 rounded-md border text-[10.5px] font-semibold inline-flex items-center gap-1 transition"
+                  style={{
+                    borderColor: `${shade.accent}55`,
+                    backgroundColor: `${shade.accent}18`,
+                    color: shade.accent,
+                  }}
                 >
-                  {busyKey === `order:${shade.id}` ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                  <MessageSquare className="w-3 h-3" />
+                  Converse
                 </button>
-              </div>
-              {orderReplyByShade[shade.id] && (
-                <div className="p-2 rounded-lg bg-black/40 border border-white/10 text-[10.5px] text-[var(--text-secondary)]">
-                  {orderReplyByShade[shade.id]}
-                </div>
-              )}
-
-              {/* Tribunal Action Bar */}
-              <div className="flex flex-wrap gap-1.5 pt-1 border-t border-white/5">
                 <button
                   type="button"
                   onClick={() => injectComposerPrompt(`@${shade.alias} `)}
@@ -477,58 +752,64 @@ export function ShadesThronePanel() {
                 <button
                   type="button"
                   onClick={() => openCelestiaTab("conclaves", shade.id)}
-                  className="px-2 py-1 rounded-md bg-white/5 hover:bg-white/10 text-[10px] inline-flex items-center gap-1"
+                  className="px-2 py-1 rounded-md bg-white/5 hover:bg-white/10 text-[10px]"
                 >
-                  <MessageSquare className="w-2.5 h-2.5" />
                   Meetings
                 </button>
-                <button
-                  type="button"
-                  onClick={() => void runTribunal({ action: "commend", shade_id: shade.id, reason: "Exemplary service" })}
-                  className="px-2 py-1 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 text-[10px] inline-flex items-center gap-1"
-                >
-                  <Award className="w-2.5 h-2.5" />
-                  Commend
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void runTribunal({ action: "censure", shade_id: shade.id, reason: "Discipline demanded" })}
-                  className="px-2 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 text-[10px]"
-                >
-                  Censure
-                </button>
-                {isExiled ? (
-                  <button
-                    type="button"
-                    onClick={() => void runTribunal({ action: "pardon", shade_id: shade.id, reason: "Sovereign grace" })}
-                    className="px-2 py-1 rounded-md bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 text-[10px]"
-                  >
-                    Pardon
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => void runTribunal({ action: "exile", shade_id: shade.id, reason: "Cast from Throne" })}
-                    className="px-2 py-1 rounded-md bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 text-[10px]"
-                  >
-                    Exile
-                  </button>
+
+                {adminMode && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={busyKey === `commend:${shade.id}`}
+                      onClick={() => void runTribunal({ action: "commend", shade_id: shade.id, reason: "Exemplary service" })}
+                      className="px-2 py-1 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 text-[10px] inline-flex items-center gap-1"
+                    >
+                      <Award className="w-2.5 h-2.5" />
+                      Commend
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyKey === `censure:${shade.id}`}
+                      onClick={() => void runTribunal({ action: "censure", shade_id: shade.id, reason: "Discipline demanded" })}
+                      className="px-2 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 text-[10px]"
+                    >
+                      Censure
+                    </button>
+                    {isExiled ? (
+                      <button
+                        type="button"
+                        onClick={() => void runTribunal({ action: "pardon", shade_id: shade.id, reason: "Sovereign grace" })}
+                        className="px-2 py-1 rounded-md bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 text-[10px]"
+                      >
+                        Pardon
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void runTribunal({ action: "exile", shade_id: shade.id, reason: "Cast from Throne" })}
+                        className="px-2 py-1 rounded-md bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 text-[10px]"
+                      >
+                        Exile
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setTrialModal({ shadeId: shade.id, customChallenge: "" })}
+                      className="px-2 py-1 rounded-md bg-violet-500/15 hover:bg-violet-500/25 text-violet-300 text-[10px] inline-flex items-center gap-1"
+                    >
+                      <ShieldAlert className="w-2.5 h-2.5" />
+                      Trial
+                    </button>
+                  </>
                 )}
-                <button
-                  type="button"
-                  onClick={() => setTrialModal({ shadeId: shade.id, customChallenge: "" })}
-                  className="px-2 py-1 rounded-md bg-violet-500/15 hover:bg-violet-500/25 text-violet-300 text-[10px] inline-flex items-center gap-1"
-                >
-                  <ShieldAlert className="w-2.5 h-2.5" />
-                  Trial
-                </button>
               </div>
             </div>
           );
         })}
       </div>
 
-      {/* 4. Sovereign Decree Theatre */}
+      {/* 5. Sovereign Decree Theatre */}
       {displayDecree && (
         <div className="p-4 rounded-2xl border border-amber-500/35 bg-[#0b0c12] space-y-3">
           <div className="flex items-center justify-between">
@@ -542,6 +823,8 @@ export function ShadesThronePanel() {
             {displayDecree.stages.map((st, i) => {
               const sid = String(st.shade_id || "");
               const isTakeover = Boolean(st.exiled_takeover);
+              const stanceKey = String(st.stance || "").toLowerCase();
+              const stanceBadge = stanceKey ? STANCE_STYLES[stanceKey] : undefined;
               return (
                 <div
                   key={`${sid}-${i}`}
@@ -551,11 +834,16 @@ export function ShadesThronePanel() {
                       : "bg-white/[0.03] border-white/10"
                   }`}
                 >
-                  <div className="flex items-center gap-2 mb-1">
+                  <div className="flex flex-wrap items-center gap-2 mb-1.5">
                     <EntityMedallion entityId={isTakeover ? "heavenly_principles" : sid} size="sm" />
                     <span className="font-semibold text-[var(--text-primary)]">
                       {String(st.name || sid)}
                     </span>
+                    {stanceBadge && (
+                      <span className={`px-1.5 py-0.5 rounded border text-[9px] uppercase ${stanceBadge.cls}`}>
+                        {stanceBadge.label}
+                      </span>
+                    )}
                     <span className="text-[10px] text-[var(--text-muted)]">
                       {String(st.mood_state || "")}
                     </span>
@@ -565,9 +853,9 @@ export function ShadesThronePanel() {
                       </span>
                     )}
                   </div>
-                  <p className="text-[11px] text-[var(--text-secondary)] whitespace-pre-wrap">
-                    {String(st.text || "")}
-                  </p>
+                  <div className="text-[11px] text-[var(--text-secondary)]">
+                    <MarkdownRenderer content={String(st.text || "")} />
+                  </div>
                 </div>
               );
             })}
@@ -580,10 +868,10 @@ export function ShadesThronePanel() {
         </div>
       )}
 
-      {/* 5. Tribunal Edict Audit Trail */}
+      {/* 6. Tribunal Edict Audit Trail */}
       <div className="p-4 rounded-2xl border border-white/10 bg-[#0b0c12] space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="font-semibold text-[var(--text-primary)]">Tribunal Edict Audit Trail</div>
+          <div className="font-semibold text-[var(--text-primary)]">Sovereign Edict Audit Trail</div>
           <div className="flex flex-wrap gap-1">
             <button
               type="button"
@@ -633,7 +921,7 @@ export function ShadesThronePanel() {
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
           <div className="w-full max-w-md p-5 rounded-2xl bg-[#0e0f17] border border-amber-500/40 space-y-3">
             <h4 className="font-bold text-amber-300">
-              Revoke [{stripModal.authority}] from {shades[stripModal.shadeId]?.name}
+              Admin Override — Revoke [{stripModal.authority}] from {shades[stripModal.shadeId]?.name}
             </h4>
             <div className="space-y-1">
               <label className="text-[10.5px] text-[var(--text-muted)]">Transfer Holder</label>
@@ -675,7 +963,7 @@ export function ShadesThronePanel() {
                     shade_id: m.shadeId,
                     authority: m.authority,
                     transfer_to: m.transferTo,
-                    reason: m.reason || "Revoked by Sovereign decree",
+                    reason: m.reason || "Revoked via admin override",
                   });
                 }}
                 className="px-3 py-1.5 rounded-lg bg-rose-500/25 border border-rose-400/50 text-rose-200 font-semibold"

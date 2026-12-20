@@ -317,28 +317,30 @@ export function CelestiaView() {
             Celestia Neural Cockpit
           </h2>
           <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-amber-500/15 text-amber-300 border border-amber-400/25">
-            v9 CELESTIA
+            CELESTIA
           </span>
         </div>
 
-        <div className="flex items-center p-0.5 rounded-xl bg-[var(--bg-panel)] border border-[var(--border-subtle)]">
-          {tabs.map((t) => {
+        <div className="flex flex-wrap items-center gap-0.5 p-0.5 rounded-xl bg-[var(--bg-panel)] border border-[var(--border-subtle)]">
+          {tabs.map((t, idx) => {
             const Icon = t.icon;
             const active = tab === t.id;
             return (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setTab(t.id)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition ${
-                  active
-                    ? "bg-[var(--bg-elevated)] text-amber-300 shadow-sm ring-1 ring-amber-400/30"
-                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5" />
-                {t.label}
-              </button>
+              <div key={t.id} className="inline-flex items-center">
+                {idx === 2 && <span aria-hidden="true" className="w-px h-4 mx-1 bg-[var(--border-subtle)]" />}
+                <button
+                  type="button"
+                  onClick={() => setTab(t.id)}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition ${
+                    active
+                      ? "bg-[var(--bg-elevated)] text-amber-300 shadow-sm ring-1 ring-amber-400/30"
+                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  {t.label}
+                </button>
+              </div>
             );
           })}
         </div>

@@ -38,6 +38,7 @@ import { useWorkbenchStore } from "../store";
 import type { AttachmentMeta, TrustMode } from "../types";
 
 const SHADE_MENTIONS = [
+  { alias: "@heavenly_principles", entityId: "heavenly_principles", label: "@heavenly_principles — The Heavenly Principles", sub: "Autonomous Supreme Ruler of Celestia (@hp)" },
   { alias: "@logos", entityId: "reason", label: "@logos — Logos", sub: "Shade of Reason (ToT, Council, Research)" },
   { alias: "@asmoday", entityId: "space", label: "@asmoday — Asmoday", sub: "Shade of Space (FS, Git, Shell, Browser, GUI)" },
   { alias: "@istaroth", entityId: "time", label: "@istaroth — Istaroth", sub: "Shade of Time (Memory, RAG, Checkpoints, Foresight)" },
@@ -45,10 +46,11 @@ const SHADE_MENTIONS = [
   { alias: "@ronova", entityId: "death", label: "@ronova — Ronova", sub: "Shade of Death (Arena, Immune, Sentinel, Governor)" },
 ] as const;
 
-const SHADE_INLINE_RE = /^@(logos|asmoday|istaroth|naberius|ronova|reason|space|time|life|death)$/i;
-const SHADE_DIRECTIVE_SUBMIT_RE = /^(\/decree(?:\s|$)|@(?:logos|asmoday|istaroth|naberius|ronova|reason|space|time|life|death)\b)/i;
+const SHADE_INLINE_RE = /^@(heavenly_principles|hp|celestia|throne|sovereign|logos|asmoday|istaroth|naberius|ronova|reason|space|time|life|death)$/i;
+const SHADE_DIRECTIVE_SUBMIT_RE = /^(\/(?:decree|council)(?:\s|$)|@(?:heavenly_principles|hp|celestia|throne|sovereign|logos|asmoday|istaroth|naberius|ronova|reason|space|time|life|death)\b)/i;
 
 const SLASH_COMMANDS = [
+  { cmd: "/council", desc: "Convene the Council of Shades presided by The Heavenly Principles" },
   { cmd: "/decree", desc: "Convene all 5 Shades under The Heavenly Principles" },
   { cmd: "/throne", desc: "Open Throne of Celestia & Five Shades" },
   { cmd: "/conclave", desc: "Open Inter-Shade Conclaves & Logs" },
@@ -350,9 +352,13 @@ export function Composer() {
         const out: SuggestionItem[] = [];
         if (!low.startsWith("file:")) {
           for (const sh of SHADE_MENTIONS) {
-            if (sh.alias.slice(1).includes(low) || sh.label.toLowerCase().includes(low)) {
+            if (
+              sh.alias.slice(1).includes(low) ||
+              sh.label.toLowerCase().includes(low) ||
+              (sh.entityId === "heavenly_principles" && ("hp".includes(low) || "celestia".includes(low) || "throne".includes(low)))
+            ) {
               out.push({
-                group: "Five Shades",
+                group: "Celestia Pantheon",
                 label: sh.label,
                 sub: sh.sub,
                 insert: sh.alias,
@@ -417,7 +423,7 @@ export function Composer() {
       // Bare `@`: show quick categorized menu (including v11 Five Shades + v6 @codebase & @docs RAG context chips)
       const out: SuggestionItem[] = [
         ...SHADE_MENTIONS.map((sh) => ({
-          group: "Five Shades",
+          group: "Celestia Pantheon",
           label: sh.label,
           sub: sh.sub,
           insert: sh.alias,
@@ -558,6 +564,7 @@ export function Composer() {
     const isShadeDirective = SHADE_DIRECTIVE_SUBMIT_RE.test(payload.text);
 
     if (celestiaMode && payload.text && !isShadeDirective) {
+      setCelestiaMode(false);
       setCelestiaBusy(true);
       appendLocalMessages(
         [{ id: `local_celestia_u_${Date.now()}`, role: "user", content: `[Celestia] ${payload.text}`, created_at: new Date().toISOString() }],
@@ -571,37 +578,35 @@ export function Composer() {
           verify_code: true,
           workspace: runtime.active_workspace_path || undefined,
           thread_id: activeTid,
+          persist_chat: true,
         });
         const r = res.result || {};
         const conf = typeof r.confidence === "number" ? ` (**Confidence: ${r.confidence}%**)` : "";
-        const md = r.synthesis_md || "Celestia Tree-of-Thought completed. Inspect the Reasoning Tree in Canvas.";
+        const md = r.synthesis_md || "Celestia Tree-of-Thought completed. Open Canvas to inspect the Reasoning Tree.";
         appendLocalMessages(
           [
             {
               id: `local_celestia_a_${Date.now()}`,
               role: "assistant",
-              content: `### Celestia Tree-of-Thought Synthesis${conf}\n\n${md}`,
+              content: `### Logos · Tree-of-Thought Synthesis${conf}\n\n${md}`,
               provider: "celestia",
               model: "tree-of-thought",
               created_at: new Date().toISOString(),
+              shade_meta: {
+                entity_id: "reason",
+                shade_id: "reason",
+                name: "Logos",
+                title: "Shade of Reason",
+                accent: "#60a5fa",
+                medallion_url: "/entities/logos.png",
+                mood_state: "focused",
+                tier: "deep",
+                mode: "solo",
+              },
             },
           ],
           activeTid
         );
-        const htmlContent = String((res.artifact as Record<string, unknown> | null)?.content || r.html_report || "");
-        if (htmlContent) {
-          openArtifact(
-            {
-              id: `celestia:${Date.now()}`,
-              kind: "html",
-              title: String((res.artifact as Record<string, unknown> | null)?.title || "Celestia Reasoning Tree"),
-              language: "html",
-              file_path: "",
-              content: htmlContent,
-            },
-            "preview"
-          );
-        }
       } catch (err) {
         setUploadError(err instanceof Error ? err.message : "Celestia reasoning failed");
       } finally {
@@ -611,51 +616,15 @@ export function Composer() {
     }
 
     if (councilMode && payload.text && !isShadeDirective) {
+      setCouncilMode(false);
       setCouncilBusy(true);
-      const tsNow = new Date().toISOString();
-      appendLocalMessages(
-        [{ id: `local_council_u_${Date.now()}`, role: "user", content: `[Council] ${payload.text}`, created_at: tsNow }],
-        activeTid
-      );
+      const councilPayload = { ...payload, text: `/council ${payload.text}` };
       try {
-        const res = await api.councilDeliberate({
-          question: payload.text,
-          mode: "consensus",
-          workspace: runtime.active_workspace_path || undefined,
-          thread_id: activeTid,
-        });
-        const r = res.result || {};
-        const score = typeof r.agreement_score === "number" ? ` (**Agreement: ${r.agreement_score}%**)` : "";
-        const md = r.consensus_md || "Council deliberation completed. Inspect the Decision Matrix in Canvas.";
-        appendLocalMessages(
-          [
-            {
-              id: `local_council_a_${Date.now()}`,
-              role: "assistant",
-              content: `### Cognitive Council Verdict${score}\n\n${md}`,
-              provider: "council",
-              model: "multi-seat",
-              created_at: new Date().toISOString(),
-            },
-          ],
-          activeTid
-        );
-        const htmlContent = String((res.artifact as Record<string, unknown> | null)?.content || r.html_report || "");
-        if (htmlContent) {
-          openArtifact(
-            {
-              id: `council:${Date.now()}`,
-              kind: "html",
-              title: String((res.artifact as Record<string, unknown> | null)?.title || `Council Matrix`),
-              language: "html",
-              file_path: "",
-              content: htmlContent,
-            },
-            "preview"
-          );
+        if (isThreadBusy) {
+          enqueuePrompt(councilPayload);
+        } else {
+          await sendMessage(councilPayload);
         }
-      } catch (err) {
-        setUploadError(err instanceof Error ? err.message : "Council deliberation failed");
       } finally {
         setCouncilBusy(false);
       }
@@ -860,6 +829,28 @@ export function Composer() {
 
         {/* Main Composer Shell */}
         <div className="rounded-2xl bg-[var(--bg-elevated)] border border-[var(--border-strong)] focus-within:border-[var(--accent)]/80 shadow-[var(--specular-inset),var(--shadow-popover)] transition p-2.5 space-y-2">
+          {/* One-Shot Armed Mode Banner */}
+          {(councilMode || celestiaMode) && (
+            <div className="flex items-center justify-between gap-2 px-2.5 py-1 rounded-lg text-[11px] bg-white/[0.04] border border-white/10">
+              <span className={councilMode ? "text-[var(--accent)] font-medium" : "text-amber-300 font-medium"}>
+                {councilMode
+                  ? "Council of Shades armed (one-shot) — The Heavenly Principles & relevant Shades will deliberate"
+                  : "Logos Tree-of-Thought armed (one-shot) — branches hypotheses & verifies code"}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setCouncilMode(false);
+                  setCelestiaMode(false);
+                }}
+                className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                aria-label="Cancel armed mode"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* Attachment & Context Pill Tray */}
           {(attachments.length > 0 || contextRefs.length > 0 || uploadingCount > 0 || capturing) && (
             <div className="flex flex-wrap items-center gap-1.5 px-1">
@@ -958,12 +949,12 @@ export function Composer() {
                 {trustMeta.label}
               </button>
 
-              {/* Multi-Model Cognitive Council Toggle */}
+              {/* Council of Shades Toggle (one-shot) */}
               <button
                 type="button"
                 onClick={() => setCouncilMode(!councilMode)}
                 aria-pressed={councilMode}
-                title="Toggle Multi-Model Cognitive Council (3-seat deliberation + Decision Matrix)"
+                title="One-shot Council of Shades (relevant Shades deliberate + The Heavenly Principles rules)"
                 className={`h-7 px-2 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1 transition ${
                   councilMode
                     ? "bg-[var(--accent-soft)] border-[var(--accent)] text-[var(--accent)] shadow-[0_0_12px_rgba(124,108,255,0.35)]"

@@ -4821,12 +4821,14 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
 
         published_artifact: dict[str, Any] = {}
 
+        persist_chat = bool(body.get("persist_chat", False))
+
         async def _on_artifact(art: Mapping[str, Any]) -> None:
             nonlocal published_artifact
             published_artifact = dict(art)
             if wctx.memory is not None and hasattr(wctx.memory, "add_thread_artifact"):
                 try:
-                    await asyncio.to_thread(
+                    saved_art = await asyncio.to_thread(
                         wctx.memory.add_thread_artifact,
                         tid,
                         kind=str(art.get("kind") or "html"),
@@ -4835,13 +4837,15 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                         language=str(art.get("language") or "html"),
                         file_path=str(art.get("file_path") or ""),
                     )
+                    if isinstance(saved_art, Mapping) and saved_art.get("id") is not None:
+                        published_artifact["id"] = saved_art["id"]
                 except Exception:
                     pass
             if wctx.bus is not None and hasattr(wctx.bus, "publish"):
                 await wctx.bus.publish(
                     Event(
                         topic="chat.artifact",
-                        payload={"thread_id": tid, **dict(art)},
+                        payload={"thread_id": tid, **published_artifact},
                         source="web_server.council",
                         priority=Priority.NORMAL,
                     )
@@ -4874,6 +4878,22 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                     "file_path": "",
                     "content": str(res_json.get("html_report") or ""),
                 }
+            if persist_chat and wctx.memory is not None and hasattr(wctx.memory, "append_thread_message"):
+                try:
+                    score_v = res_json.get("agreement_score") if isinstance(res_json, Mapping) else None
+                    score_s = f" (**Agreement: {score_v}%**)" if isinstance(score_v, (int, float)) else ""
+                    md_s = str((res_json.get("consensus_md") if isinstance(res_json, Mapping) else "") or "Council deliberation completed.")
+                    await asyncio.to_thread(wctx.memory.append_thread_message, tid, role="user", content=f"[Council] {question}")
+                    await asyncio.to_thread(
+                        wctx.memory.append_thread_message,
+                        tid,
+                        role="assistant",
+                        content=f"### Cognitive Council Verdict{score_s}\n\n{md_s}",
+                        provider="council",
+                        model="multi-seat",
+                    )
+                except Exception:
+                    logger.debug("Failed persisting council chat messages", exc_info=True)
             return JSONResponse({"ok": True, "result": res_json, "artifact": published_artifact or None})
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
@@ -5223,12 +5243,14 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
 
         published_art: dict[str, Any] = {}
 
+        persist_chat = bool(body.get("persist_chat", False))
+
         async def _on_art(art: Mapping[str, Any]) -> None:
             nonlocal published_art
             published_art = dict(art)
             if wctx.memory is not None and hasattr(wctx.memory, "add_thread_artifact"):
                 try:
-                    await asyncio.to_thread(
+                    saved_art = await asyncio.to_thread(
                         wctx.memory.add_thread_artifact,
                         tid,
                         kind=str(art.get("kind") or "html"),
@@ -5237,13 +5259,15 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                         language=str(art.get("language") or "html"),
                         file_path=str(art.get("file_path") or ""),
                     )
+                    if isinstance(saved_art, Mapping) and saved_art.get("id") is not None:
+                        published_art["id"] = saved_art["id"]
                 except Exception:
                     pass
             if wctx.bus is not None and hasattr(wctx.bus, "publish"):
                 await wctx.bus.publish(
                     Event(
                         topic="chat.artifact",
-                        payload={"thread_id": tid, **dict(art)},
+                        payload={"thread_id": tid, **published_art},
                         source="web_server.celestia",
                         priority=Priority.NORMAL,
                     )
@@ -5278,6 +5302,25 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                     "file_path": "",
                     "content": str(res_json.get("html_report") or ""),
                 }
+            if persist_chat and wctx.memory is not None and hasattr(wctx.memory, "append_thread_message"):
+                try:
+                    conf_v = res_json.get("confidence") if isinstance(res_json, Mapping) else None
+                    conf_s = f" (**Confidence: {conf_v}%**)" if isinstance(conf_v, (int, float)) else ""
+                    md_s = str((res_json.get("synthesis_md") if isinstance(res_json, Mapping) else "") or "Celestia Tree-of-Thought completed.")
+                    hp_c = _get_heavenly_principles(wctx)
+                    logos_meta = hp_c.build_shade_meta("reason", tier="deep", mode="solo") if hp_c is not None else None
+                    await asyncio.to_thread(wctx.memory.append_thread_message, tid, role="user", content=f"[Celestia] {problem}")
+                    atm_kw: dict[str, Any] = {
+                        "role": "assistant",
+                        "content": f"### Logos · Tree-of-Thought Synthesis{conf_s}\n\n{md_s}",
+                        "provider": "celestia",
+                        "model": "tree-of-thought",
+                    }
+                    if logos_meta and "shade_meta" in inspect.signature(wctx.memory.append_thread_message).parameters:
+                        atm_kw["shade_meta"] = logos_meta
+                    await asyncio.to_thread(wctx.memory.append_thread_message, tid, **atm_kw)
+                except Exception:
+                    logger.debug("Failed persisting celestia chat messages", exc_info=True)
             return JSONResponse({"ok": True, "result": res_json, "artifact": published_art or None})
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
@@ -5651,18 +5694,51 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         if not task:
             return JSONResponse({"ok": False, "error": "task is required"}, status_code=400)
         ws = str(body.get("workspace_path") or "").strip()
-        tid = str(body.get("thread_id") or "default").strip() or "default"
+        canon_ent = hp.resolve_entity_id(shade_id) if hasattr(hp, "resolve_entity_id") else shade_id.lower()
+        default_tid = f"pantheon_chamber_{canon_ent or shade_id}"
+        tid = str(body.get("thread_id") or default_tid).strip() or default_tid
+        if tid == "default":
+            tid = default_tid
         try:
             tctx = _build_v11_tool_ctx(thread_id=tid, workspace_path=ws)
-            res = await hp.invoke_shade(
-                shade_id,
-                task,
-                brain=wctx.brain,
-                registry=wctx.tools,
-                tool_ctx=tctx,
-                sovereign_authorized=True,
-            )
+            if canon_ent == "heavenly_principles":
+                res = await hp.invoke_sovereign(
+                    task,
+                    brain=wctx.brain,
+                    registry=wctx.tools,
+                    tool_ctx=tctx,
+                    record_chamber=bool(body.get("record_chamber", True)),
+                )
+            else:
+                res = await hp.invoke_shade(
+                    shade_id,
+                    task,
+                    brain=wctx.brain,
+                    registry=wctx.tools,
+                    tool_ctx=tctx,
+                    sovereign_authorized=bool(body.get("sovereign_authorized", False)),
+                    allow_exiled_dialogue=bool(body.get("allow_exiled_dialogue", True)),
+                    record_chamber=bool(body.get("record_chamber", False)),
+                )
             return JSONResponse(_to_jsonable(res))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def api_shades_conversation(request: Request) -> JSONResponse:
+        hp = _get_heavenly_principles(wctx)
+        if hp is None:
+            return JSONResponse({"ok": False, "error": "HeavenlyPrinciples unavailable"}, status_code=503)
+        entity_id = str(request.path_params.get("shade_id") or "").strip()
+        try:
+            if request.method == "DELETE":
+                hp.clear_chamber_conversation(entity_id)
+                canon = hp.resolve_entity_id(entity_id) or entity_id
+                if wctx.brain is not None and hasattr(wctx.brain, "clear_history"):
+                    wctx.brain.clear_history(f"pantheon_chamber_{canon}")
+                return JSONResponse({"ok": True, "entity_id": canon, "messages": []})
+            msgs = hp.get_chamber_conversation(entity_id)
+            canon = hp.resolve_entity_id(entity_id) or entity_id
+            return JSONResponse({"ok": True, "entity_id": canon, "messages": _to_jsonable(msgs)})
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
@@ -5844,6 +5920,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         res = await conclave.intervene_in_meeting(
             mid,
             action=str(body.get("action") or "statement"),
+            actor=str(body.get("actor") or "heavenly_principles"),
             target_shade_id=(str(body["target_shade_id"]) if body.get("target_shade_id") else None),
             authority=(str(body["authority"]) if body.get("authority") else None),
             transfer_to=(str(body["transfer_to"]) if body.get("transfer_to") else None),
@@ -5992,6 +6069,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/shades/meetings/{meeting_id}", api_shades_meeting_get, methods=["GET"]),
         Route("/api/shades/meetings/{meeting_id}/export", api_shades_meeting_export, methods=["GET"]),
         Route("/api/shades/meetings/{meeting_id}/intervene", api_shades_meeting_intervene, methods=["POST"]),
+        Route("/api/shades/{shade_id}/conversation", api_shades_conversation, methods=["GET", "DELETE"]),
         Route("/api/shades/{shade_id}/invoke", api_shades_invoke, methods=["POST"]),
         Route("/api/telemetry/token-savings", api_token_savings_get, methods=["GET"]),
         Route("/api/telemetry/token-savings", api_token_savings_patch, methods=["PATCH"]),

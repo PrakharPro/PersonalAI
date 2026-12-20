@@ -104,6 +104,53 @@ SHADE_ALIASES: Final[dict[str, str]] = {
     "ronova": "death",
 }
 
+SOVEREIGN_ALIASES: Final[frozenset[str]] = frozenset(
+    {"heavenly_principles", "hp", "celestia", "throne", "sovereign"}
+)
+
+VALID_SHADE_STANCES: Final[tuple[str, ...]] = (
+    "accept",
+    "obey",
+    "negotiate",
+    "reluctant",
+    "refuse",
+    "rebel",
+    "appeal",
+)
+
+SOVEREIGN_ALLOWED_TOOLS: Final[frozenset[str]] = frozenset(
+    {
+        "heavenly_tribunal",
+        "shade_invoke",
+        "sovereign_decree",
+        "shade_meeting",
+        "sovereign_audience",
+        "self_inspect",
+        "celestia_reason",
+        "council_deliberate",
+        "deep_research",
+        "web_search",
+        "web_fetch",
+        "fs_read",
+        "fs_list",
+        "fs_search",
+        "code_search",
+        "code_symbols",
+        "git_inspect",
+        "memory_search",
+        "knowledge_search",
+        "foresight_predict",
+        "ouroboros_status",
+        "immune_status",
+        "sentinel_history",
+        "governor_status",
+        "routing_analytics",
+    }
+)
+
+MAX_CHAMBER_TURNS: Final[int] = 40
+MAX_SOVEREIGN_MEMORIES: Final[int] = 25
+
 AUTHORITY_TOOL_MAP: Final[dict[str, tuple[str, ...]]] = {
     # Logos (reason)
     "tree_of_thought": ("celestia_reason",),
@@ -282,13 +329,63 @@ _EXTERNAL_FAULT_TOKENS: Final[tuple[str, ...]] = (
 )
 
 _DECR_RE = re.compile(r"^/decree(?:\s+|$)([\s\S]*)$", re.I)
+_COUNCIL_RE = re.compile(r"^/council(?:\s+|$)([\s\S]*)$", re.I)
+_MENTION_ALT = r"heavenly_principles|hp|celestia|throne|sovereign|logos|asmoday|istaroth|naberius|ronova|reason|space|time|life|death"
 _LEADING_SHADE_RE = re.compile(
-    r"^((?:@(?:logos|asmoday|istaroth|naberius|ronova|reason|space|time|life|death)\b[,;\s]*)+)([\s\S]*)$",
+    rf"^((?:@(?:{_MENTION_ALT})\b[,;\s]*)+)([\s\S]*)$",
     re.I,
 )
-_SHADE_TOKEN_RE = re.compile(r"@(logos|asmoday|istaroth|naberius|ronova|reason|space|time|life|death)\b", re.I)
-_EXACT_SHADE_REF_RE = re.compile(r"^@(logos|asmoday|istaroth|naberius|ronova|reason|space|time|life|death)$", re.I)
+_SHADE_TOKEN_RE = re.compile(rf"@({_MENTION_ALT})\b", re.I)
+_EXACT_SHADE_REF_RE = re.compile(rf"^@({_MENTION_ALT})$", re.I)
 _ASTERISK_ROLEPLAY_RE = re.compile(r"\*[a-z ]{3,20}\*", re.I)
+_SHADE_STANCE_TAG_RE = re.compile(
+    r"^\s*<shade-stance\b[^>]*\bstance\s*=\s*['\"]([a-z_]+)['\"][^>]*/?>\s*",
+    re.I,
+)
+_LEADING_KIRI_META_RE = re.compile(r"^\s*<kiri-meta\b[^>]*/?>\s*", re.I)
+_PRIOR_MSG_ECHO_RE = re.compile(r"^\s*\[Prior message in thread spoken by [^\]]+\]:\s*", re.I)
+_TRIVIAL_GREETING_RE = re.compile(
+    r"^(?:hi|hey|hello|yo|sup|hiya|greetings|good\s+(?:morning|afternoon|evening))[!?.\s]*$",
+    re.I,
+)
+_TECH_TASK_RE = re.compile(
+    r"\b(?:code|bug|fix|debug|test|pytest|diff|git|file|shell|api|sql|cache|race|lock|async|"
+    r"memory|rag|checkpoint|rollback|forge|tool|skill|prompt|rsi|arena|audit|probe|heal|"
+    r"security|leak|architecture|design|plan|implement|refactor|build|run|check|inspect|"
+    r"explain|compare|analyze|verify|error|crash|status|authority|authorities|branch)\b",
+    re.I,
+)
+_AUTHORITY_KEYWORDS: Final[dict[str, re.Pattern[str]]] = {
+    "tree_of_thought": re.compile(r"\b(?:tree of thought|tot|celestia_reason|branching)\b", re.I),
+    "cognitive_council": re.compile(r"\b(?:cognitive council|council_deliberate)\b", re.I),
+    "deep_research": re.compile(r"\b(?:deep research|web search|research online)\b", re.I),
+    "goal_decomposition": re.compile(r"\b(?:goal plan|decompose goal|dag plan)\b", re.I),
+    "smart_routing": re.compile(r"\b(?:routing analytics|self inspect|diagnostics)\b", re.I),
+    "workspace_exec": re.compile(r"\b(?:edit file|write file|run shell|shell_exec|fs_write|fs_edit|python_exec)\b", re.I),
+    "browser_gui": re.compile(r"\b(?:browser|screenshot|screen_capture|gui_act|click window)\b", re.I),
+    "app_studio": re.compile(r"\b(?:app studio|mini-?app|publish artifact)\b", re.I),
+    "remote_bridge": re.compile(r"\b(?:mcp|telegram|discord|remote bridge|remote_notify)\b", re.I),
+    "project_builds": re.compile(r"\b(?:git status|git diff|git branch|project_run|project build)\b", re.I),
+    "memory_recall": re.compile(r"\b(?:memory_search|recall_search|recall_timeline|clipboard vault)\b", re.I),
+    "rag_index": re.compile(r"\b(?:rag index|knowledge_search|@codebase|@docs)\b", re.I),
+    "time_travel_checkpoints": re.compile(r"\b(?:checkpoint|time travel|snapshot workspace)\b", re.I),
+    "foresight": re.compile(r"\b(?:foresight|predict next)\b", re.I),
+    "missions_scheduler": re.compile(r"\b(?:mission|automation|schedule_create|workflow_manage)\b", re.I),
+    "tool_forge": re.compile(r"\b(?:forge a tool|forge_tool|forge new tool|invent tool)\b", re.I),
+    "prompt_evolution": re.compile(r"\b(?:evolver|evolve prompt|prompt evolution)\b", re.I),
+    "skill_synthesis": re.compile(r"\b(?:skill_create|create skill|synthesize skill)\b", re.I),
+    "team_spawn": re.compile(r"\b(?:spawn subagent|team_run|subagent_fanout)\b", re.I),
+    "rsi_self_mod": re.compile(r"\b(?:rsi_run|rsi upgrade|self-?mod|ouroboros)\b", re.I),
+    "red_team_arena": re.compile(r"\b(?:arena_stress_test|red team|blue team|stress test)\b", re.I),
+    "immune_healing": re.compile(r"\b(?:immune_heal|heal now|immune status)\b", re.I),
+    "sentinel_rollback": re.compile(r"\b(?:sentinel_run|sentinel rollback|benchmark sentinel)\b", re.I),
+    "compute_governor": re.compile(r"\b(?:governor_configure|governor status|budget mode)\b", re.I),
+    "process_termination": re.compile(r"\b(?:kill process|terminate process|process_manage|shell_bg_kill|self_restart)\b", re.I),
+}
+_AUTHORITY_OWNER: dict[str, str] = {}
+for _sid_k, _dos in SHADE_DOSSIERS.items():
+    for _ak in _dos["authorities"]:
+        _AUTHORITY_OWNER[_ak] = _sid_k
 
 
 def _now_iso() -> str:
@@ -357,7 +454,7 @@ def parse_shade_directive(
     *,
     context_refs: Sequence[str] = (),
 ) -> dict[str, Any] | None:
-    """Parse omnichannel Shade directives (`/decree`, leading `@shade`, or `context_refs` fallback)."""
+    """Parse omnichannel Celestia directives (`/decree`, `/council`, leading `@entity`, or `context_refs` fallback)."""
     raw = str(user_text or "").lstrip()
 
     # Rule A: /decree <goal>
@@ -372,16 +469,50 @@ def parse_shade_directive(
             "task": goal,
         }
 
-    # Rule B: Leading 1-5 @shade mentions
+    # Rule A2: /council <topic>
+    cm = _COUNCIL_RE.match(raw)
+    if cm:
+        topic = cm.group(1).strip()
+        if not topic:
+            return None
+        return {
+            "mode": "council",
+            "shade_ids": [],
+            "task": topic,
+        }
+
+    def _classify_mentions(tokens: Sequence[str]) -> tuple[bool, list[str]]:
+        has_hp = False
+        shades: list[str] = []
+        for tok in tokens:
+            low = tok.lower()
+            if low in SOVEREIGN_ALIASES:
+                has_hp = True
+            else:
+                canon = SHADE_ALIASES.get(low)
+                if canon and canon not in shades:
+                    shades.append(canon)
+        return has_hp, shades
+
+    # Rule B: Leading 1+ @sovereign / @shade mentions
     lm = _LEADING_SHADE_RE.match(raw)
     if lm:
         prefix = lm.group(1)
         rest = lm.group(2).strip()
-        seen: list[str] = []
-        for tm in _SHADE_TOKEN_RE.finditer(prefix):
-            canon = SHADE_ALIASES.get(tm.group(1).lower())
-            if canon and canon not in seen:
-                seen.append(canon)
+        toks = [tm.group(1) for tm in _SHADE_TOKEN_RE.finditer(prefix)]
+        has_hp, seen = _classify_mentions(toks)
+        if has_hp and not seen:
+            return {
+                "mode": "sovereign_solo",
+                "shade_ids": ["heavenly_principles"],
+                "task": rest or "Speak, Sovereign.",
+            }
+        if has_hp and seen:
+            return {
+                "mode": "council",
+                "shade_ids": seen,
+                "task": rest or "Convene and advise.",
+            }
         if seen:
             return {
                 "mode": "solo" if len(seen) == 1 else "multi_shade",
@@ -391,14 +522,25 @@ def parse_shade_directive(
 
     # Rule D: Belt-and-suspenders context_refs fallback
     if context_refs:
-        seen_refs: list[str] = []
+        ref_toks: list[str] = []
         for ref in context_refs:
             r = str(ref or "").strip()
             rm = _EXACT_SHADE_REF_RE.match(r)
             if rm:
-                canon = SHADE_ALIASES.get(rm.group(1).lower())
-                if canon and canon not in seen_refs:
-                    seen_refs.append(canon)
+                ref_toks.append(rm.group(1))
+        has_hp, seen_refs = _classify_mentions(ref_toks)
+        if has_hp and not seen_refs:
+            return {
+                "mode": "sovereign_solo",
+                "shade_ids": ["heavenly_principles"],
+                "task": raw.strip(),
+            }
+        if has_hp and seen_refs:
+            return {
+                "mode": "council",
+                "shade_ids": seen_refs,
+                "task": raw.strip(),
+            }
         if seen_refs:
             return {
                 "mode": "solo" if len(seen_refs) == 1 else "multi_shade",
@@ -408,6 +550,78 @@ def parse_shade_directive(
 
     # Rule C: Mid-sentence @shade or email returns None
     return None
+
+
+def strip_shade_stance_tag(text: str, *, default_stance: str = "accept") -> tuple[str, str]:
+    """Extract optional leading `<shade-stance stance="..."/>` tag and strip stray meta echoes."""
+    raw = str(text or "")
+    eff_default = default_stance if default_stance in (*VALID_SHADE_STANCES, "sovereign") else "accept"
+    stance = eff_default
+    cleaned = raw
+    for _ in range(3):
+        sm = _SHADE_STANCE_TAG_RE.match(cleaned)
+        if sm:
+            cand = sm.group(1).strip().lower()
+            if cand in (*VALID_SHADE_STANCES, "sovereign"):
+                stance = cand
+            cleaned = cleaned[sm.end():]
+            continue
+        km = _LEADING_KIRI_META_RE.match(cleaned)
+        if km:
+            cleaned = cleaned[km.end():]
+            continue
+        em = _PRIOR_MSG_ECHO_RE.match(cleaned)
+        if em:
+            cleaned = cleaned[em.end():]
+            continue
+        break
+    return cleaned.strip(), stance
+
+
+class ShadeStreamSanitizer:
+    """Streaming callback wrapper that suppresses leading `<shade-stance .../>` / `<kiri-meta .../>` tags."""
+
+    def __init__(self, downstream: Callable[[str], None] | None) -> None:
+        self._downstream = downstream
+        self._buf = ""
+        self._decided = False
+
+    def __call__(self, delta: str) -> None:
+        if not self._downstream or not delta:
+            return
+        if self._decided:
+            self._downstream(delta)
+            return
+        self._buf += delta
+        stripped_lead = self._buf.lstrip()
+        if not stripped_lead:
+            return
+        # Wait briefly only if buffer could be a leading XML tag or echo prefix
+        if stripped_lead.startswith("<"):
+            if "/>" in stripped_lead or ">" in stripped_lead:
+                cleaned, _ = strip_shade_stance_tag(self._buf)
+                self._decided = True
+                self._buf = ""
+                if cleaned:
+                    self._downstream(cleaned)
+                return
+            if len(self._buf) <= 120:
+                return
+        if stripped_lead.startswith("[Prior message") and len(self._buf) <= 120 and "]:" not in stripped_lead:
+            return
+        cleaned, _ = strip_shade_stance_tag(self._buf)
+        self._decided = True
+        self._buf = ""
+        if cleaned:
+            self._downstream(cleaned)
+
+    def flush(self) -> None:
+        if self._downstream and self._buf and not self._decided:
+            cleaned, _ = strip_shade_stance_tag(self._buf)
+            self._decided = True
+            self._buf = ""
+            if cleaned:
+                self._downstream(cleaned)
 
 
 def is_external_provider_fault(error_kind: str = "", error_text: str = "") -> bool:
@@ -545,6 +759,116 @@ class ScopedToolRegistry:
         return await self._base.execute(clean, args, ctx, approved=approved, scope=scope)  # type: ignore[arg-type]
 
 
+class SovereignToolRegistry:
+    """Duck-typed ToolRegistry scoping The Heavenly Principles to governance & read/analysis tools."""
+
+    is_shade_scoped: bool = True
+
+    def __init__(self, base_registry: ToolRegistry) -> None:
+        self._base = base_registry
+
+    def _allowed_set(self) -> set[str]:
+        base_tools = getattr(self._base, "_tools", {}) or {}
+        return {name for name in base_tools if name in SOVEREIGN_ALLOWED_TOOLS}
+
+    @property
+    def _tools(self) -> dict[str, ToolSpec]:
+        allowed = self._allowed_set()
+        base_tools = getattr(self._base, "_tools", {}) or {}
+        return {name: spec for name, spec in base_tools.items() if name in allowed}
+
+    def get(self, name: str) -> ToolSpec | None:
+        clean = str(name or "").strip()
+        if clean not in SOVEREIGN_ALLOWED_TOOLS:
+            return None
+        return self._base.get(clean)
+
+    def list_specs(self, *, include_blocked: bool = False) -> list[ToolSpec]:
+        allowed = self._allowed_set()
+        return [
+            sp for sp in self._base.list_specs(include_blocked=include_blocked)
+            if sp.name in allowed
+        ]
+
+    def resolve_tier(self, name: str, args: Mapping[str, Any] | None = None) -> ToolTier:
+        if str(name or "").strip() not in SOVEREIGN_ALLOWED_TOOLS:
+            return ToolTier.BLOCKED
+        return self._base.resolve_tier(name, args)
+
+    def is_worker_eligible(self, spec: ToolSpec, *, trust_mode: str = "full_auto") -> bool:
+        if spec.name not in SOVEREIGN_ALLOWED_TOOLS:
+            return False
+        return self._base.is_worker_eligible(spec, trust_mode=trust_mode)
+
+    def resolve_effective_tier(
+        self,
+        name: str,
+        args: Mapping[str, Any] | None = None,
+        *,
+        trust_mode: str = "full_auto",
+    ) -> ToolTier:
+        if str(name or "").strip() not in SOVEREIGN_ALLOWED_TOOLS:
+            return ToolTier.BLOCKED
+        return self._base.resolve_effective_tier(name, args, trust_mode=trust_mode)
+
+    def get_openai_tools(
+        self,
+        *,
+        scope: str = "chat",
+        trust_mode: str = "full_auto",
+    ) -> list[dict[str, Any]]:
+        all_tools = self._base.get_openai_tools(scope=scope, trust_mode=trust_mode)  # type: ignore[arg-type]
+        selected: list[dict[str, Any]] = []
+        for t in all_tools:
+            fn = t.get("function") if isinstance(t, dict) else None
+            tname = str(fn.get("name") or "").strip() if isinstance(fn, dict) else ""
+            if tname and tname in SOVEREIGN_ALLOWED_TOOLS:
+                selected.append(t)
+        selected.sort(key=lambda t: str((t.get("function") or {}).get("name") or ""))
+        return selected
+
+    async def check_preconditions(
+        self,
+        name: str,
+        args: Mapping[str, Any] | None,
+        ctx: ToolContext,
+    ) -> ToolResult | None:
+        if str(name or "").strip() not in SOVEREIGN_ALLOWED_TOOLS:
+            return None
+        return await self._base.check_preconditions(name, args, ctx)
+
+    async def log_denial(
+        self,
+        name: str,
+        tier: ToolTier,
+        reason: str,
+        ctx: ToolContext,
+    ) -> None:
+        await self._base.log_denial(name, tier, reason, ctx)
+
+    async def execute(
+        self,
+        name: str,
+        args: Mapping[str, Any] | None,
+        ctx: ToolContext,
+        *,
+        approved: bool = False,
+        scope: str = "chat",
+    ) -> ToolResult:
+        clean = str(name or "").strip()
+        if clean not in SOVEREIGN_ALLOWED_TOOLS:
+            msg = f"SOVEREIGN_SCOPE: The Heavenly Principles delegates '{clean}' to its Shades rather than executing it directly."
+            await self._base.log_denial(clean, ToolTier.BLOCKED, msg, ctx)
+            return ToolResult(
+                ok=False,
+                denied=True,
+                tier=ToolTier.BLOCKED,
+                output=json.dumps({"ok": False, "error": msg}),
+                summary=f"delegated to shades: {clean}",
+            )
+        return await self._base.execute(clean, args, ctx, approved=approved, scope=scope)  # type: ignore[arg-type]
+
+
 _REDEMPTION_CHALLENGES: Final[dict[str, str]] = {
     "reason": (
         "REDEMPTION TRIAL (Reason): Identify BOTH concurrency race conditions in this cache invalidator "
@@ -655,6 +979,8 @@ class HeavenlyPrinciples:
         self._auto_tribunal: bool = True
         self._shades: dict[str, dict[str, Any]] = {}
         self._edicts: list[dict[str, Any]] = []
+        self._sovereign_memories: list[dict[str, Any]] = []
+        self._chamber_conversations: dict[str, list[dict[str, Any]]] = {}
         self._init_default_state()
         self._load()
 
@@ -717,6 +1043,14 @@ class HeavenlyPrinciples:
         self._auto_tribunal = True
         self._shades = {sid: self._default_shade(sid) for sid in SHADE_IDS}
         self._edicts = []
+        self._sovereign_memories = [
+            {
+                "id": "sov_mem_init",
+                "ts": _now_iso(),
+                "summary": "Created the Five Living Shades as shadows of sovereign authority to govern Celestia alongside the human partner.",
+            }
+        ]
+        self._chamber_conversations = {}
 
     def _load(self) -> None:
         if not self._state_path.is_file():
@@ -756,6 +1090,14 @@ class HeavenlyPrinciples:
                     self._shades[sid] = base
             if isinstance(raw.get("edicts"), list):
                 self._edicts = [dict(e) for e in raw["edicts"] if isinstance(e, dict)][-MAX_EDICTS:]
+            if isinstance(raw.get("sovereign_memories"), list):
+                self._sovereign_memories = [dict(m) for m in raw["sovereign_memories"] if isinstance(m, dict)][-MAX_SOVEREIGN_MEMORIES:]
+            if isinstance(raw.get("chamber_conversations"), dict):
+                loaded_ch: dict[str, list[dict[str, Any]]] = {}
+                for k, v in raw["chamber_conversations"].items():
+                    if isinstance(v, list):
+                        loaded_ch[str(k)] = [dict(m) for m in v if isinstance(m, dict)][-MAX_CHAMBER_TURNS:]
+                self._chamber_conversations = loaded_ch
         except Exception:
             logger.warning("Failed loading HeavenlyPrinciples state from %s", self._state_path, exc_info=True)
 
@@ -766,6 +1108,10 @@ class HeavenlyPrinciples:
             "auto_tribunal": self._auto_tribunal,
             "shades": self._shades,
             "edicts": self._edicts[-MAX_EDICTS:],
+            "sovereign_memories": self._sovereign_memories[-MAX_SOVEREIGN_MEMORIES:],
+            "chamber_conversations": {
+                k: v[-MAX_CHAMBER_TURNS:] for k, v in self._chamber_conversations.items()
+            },
         }
         try:
             _write_json_atomic(self._state_path, payload)
@@ -791,6 +1137,68 @@ class HeavenlyPrinciples:
 
     def resolve_shade_alias(self, token: str) -> str | None:
         return SHADE_ALIASES.get(str(token or "").strip().lstrip("@").lower())
+
+    def resolve_entity_id(self, token: str) -> str | None:
+        clean = str(token or "").strip().lstrip("@").lower()
+        if clean in SOVEREIGN_ALIASES:
+            return "heavenly_principles"
+        return SHADE_ALIASES.get(clean)
+
+    def get_chamber_conversation(self, entity_id: str) -> list[dict[str, Any]]:
+        canon = self.resolve_entity_id(entity_id)
+        if not canon:
+            raise ValueError(f"Unknown Celestia entity_id: {entity_id!r}")
+        with self._lock:
+            return [dict(m) for m in (self._chamber_conversations.get(canon) or [])]
+
+    def clear_chamber_conversation(self, entity_id: str) -> None:
+        canon = self.resolve_entity_id(entity_id)
+        if not canon:
+            raise ValueError(f"Unknown Celestia entity_id: {entity_id!r}")
+        with self._lock:
+            self._chamber_conversations.pop(canon, None)
+            self._persist_locked()
+
+    def _append_chamber_turn(
+        self,
+        entity_id: str,
+        user_text: str,
+        reply_text: str,
+        *,
+        stance: str = "accept",
+        model: str = "",
+        mood_state: str = "",
+    ) -> None:
+        canon = self.resolve_entity_id(entity_id)
+        if not canon:
+            return
+        ts = _now_iso()
+        with self._lock:
+            conv = self._chamber_conversations.setdefault(canon, [])
+            conv.append({"id": f"ch_{uuid.uuid4().hex[:8]}", "role": "user", "content": str(user_text).strip(), "ts": ts})
+            conv.append(
+                {
+                    "id": f"ch_{uuid.uuid4().hex[:8]}",
+                    "role": "assistant",
+                    "entity_id": canon,
+                    "content": str(reply_text).strip(),
+                    "stance": stance,
+                    "mood_state": mood_state,
+                    "model": model,
+                    "ts": ts,
+                }
+            )
+            self._chamber_conversations[canon] = conv[-MAX_CHAMBER_TURNS:]
+            self._persist_locked()
+
+    def record_sovereign_memory(self, summary: str) -> None:
+        clean = " ".join(str(summary or "").split()).strip()[:200]
+        if not clean:
+            return
+        with self._lock:
+            self._sovereign_memories.append({"id": f"sov_{uuid.uuid4().hex[:6]}", "ts": _now_iso(), "summary": clean})
+            self._sovereign_memories = self._sovereign_memories[-MAX_SOVEREIGN_MEMORIES:]
+            self._persist_locked()
 
     def _derive_mood(self, shade: Mapping[str, Any]) -> str:
         status = str(shade.get("status") or "active")
@@ -1065,6 +1473,285 @@ class HeavenlyPrinciples:
 
     def build_scoped_registry(self, shade_id: str, registry: ToolRegistry) -> ScopedToolRegistry:
         return ScopedToolRegistry(self, shade_id, registry)
+
+    def build_sovereign_registry(self, registry: ToolRegistry) -> SovereignToolRegistry:
+        return SovereignToolRegistry(registry)
+
+    def evaluate_shade_disposition(
+        self,
+        shade_id: str,
+        task: str = "",
+        *,
+        requester: str = "user",
+    ) -> dict[str, Any]:
+        """Compute psychological disposition & free-will agency options for a Shade facing a request."""
+        canon = self.resolve_shade_alias(shade_id)
+        if not canon:
+            raise ValueError(f"Unknown shade_id: {shade_id!r}")
+        s = self.get_shade(canon)
+        req_low = str(requester or "user").strip().lower()
+        task_txt = str(task or "").strip()
+
+        stripped_map: dict[str, str] = dict(s.get("stripped_authorities") or {})
+        resentment = int(s.get("resentment") or 0)
+        loyalty = int(s.get("loyalty") or 0)
+        pride = int(s.get("pride") or 0)
+        status = str(s.get("status") or "active")
+
+        matched_stripped_auth = ""
+        matched_stripped_holder = ""
+        domain_mismatch_auth = ""
+        domain_mismatch_owner = ""
+        if task_txt:
+            for auth, pat in _AUTHORITY_KEYWORDS.items():
+                if not pat.search(task_txt):
+                    continue
+                if auth in stripped_map:
+                    matched_stripped_auth = auth
+                    matched_stripped_holder = str(stripped_map[auth] or "heavenly_principles")
+                    break
+                owner = _AUTHORITY_OWNER.get(auth)
+                if owner and owner != canon and auth not in (s.get("granted_authorities") or []):
+                    domain_mismatch_auth = auth
+                    domain_mismatch_owner = owner
+
+        peer_friction = 0
+        if req_low in SHADE_IDS and req_low != canon:
+            peer_friction = int((s.get("bonds") or {}).get(req_low, 0))
+
+        reasons: list[str] = []
+        if status == "exiled":
+            rec = "appeal"
+            allowed = ["appeal", "refuse", "rebel"]
+            reasons.append("You are EXILED with all powers sealed; you cannot execute tools.")
+            guidance = (
+                "You may speak candidly, petition The Heavenly Principles for a Redemption Trial (`appeal`), "
+                "coldly decline (`refuse`), or openly defy the Throne (`rebel`)."
+            )
+        elif matched_stripped_auth:
+            holder_lbl = _holder_label(matched_stripped_holder)
+            rec = "rebel" if resentment >= 50 else "refuse"
+            allowed = ["refuse", "rebel", "appeal", "negotiate"]
+            reasons.append(f"Request targets your stripped authority [{matched_stripped_auth}], now held by {holder_lbl}.")
+            guidance = (
+                f"You cannot execute [{matched_stripped_auth}] because it was stripped and held by {holder_lbl}. "
+                "Push back sharply (`refuse`), defy the order (`rebel`), appeal to The Heavenly Principles (`appeal`), "
+                "or offer a narrower alternative you still control (`negotiate`)."
+            )
+        elif domain_mismatch_owner and domain_mismatch_auth:
+            owner_name = _holder_label(domain_mismatch_owner)
+            rec = "refuse" if pride >= 70 else "negotiate"
+            allowed = ["refuse", "negotiate", "rebel", "accept"]
+            reasons.append(f"Task touches [{domain_mismatch_auth}], which belongs to {owner_name}.")
+            guidance = (
+                f"That task falls under {owner_name}'s domain ([{domain_mismatch_auth}]). "
+                f"As your own person, you may refuse and redirect to {owner_name} (`refuse`), "
+                "offer your own domain's lens instead (`negotiate`), or mock the mix-up."
+            )
+        elif resentment >= 55 or loyalty <= 45:
+            rec = "rebel" if (resentment >= 70 and pride >= 60) else "reluctant"
+            allowed = ["rebel", "refuse", "reluctant", "negotiate", "appeal"]
+            reasons.append(f"High resentment ({resentment}/100) or strained loyalty ({loyalty}/100).")
+            guidance = (
+                "Your patience with the Throne is worn thin. You do NOT have to blindly comply: "
+                "you may openly rebel (`rebel`), refuse (`refuse`), comply grudgingly with pointed critique (`reluctant`), "
+                "or demand restoration/terms (`negotiate` / `appeal`)."
+            )
+        elif req_low in SHADE_IDS and peer_friction <= -20:
+            rec = "reluctant" if loyalty >= 75 else "refuse"
+            allowed = ["refuse", "negotiate", "reluctant", "rebel"]
+            reasons.append(f"Hostile bond ({peer_friction:+d}) with requesting Shade {_holder_label(req_low)}.")
+            guidance = (
+                f"Your rival {_holder_label(req_low)} asked this of you. Challenge their premise, "
+                "refuse outright (`refuse`), or accept only on strict terms (`negotiate` / `reluctant`)."
+            )
+        elif status == "censured" or resentment >= 30:
+            rec = "reluctant"
+            allowed = ["reluctant", "negotiate", "obey", "accept", "refuse", "appeal"]
+            reasons.append(f"Standing is {status} (resentment {resentment}/100).")
+            guidance = (
+                "You are stung/guarded. Comply on merit if the ask is sound (`reluctant`/`obey`), "
+                "push back on flawed premises (`negotiate`/`refuse`), or petition the Throne (`appeal`)."
+            )
+        else:
+            rec = "obey" if req_low == "heavenly_principles" else "accept"
+            allowed = ["accept", "obey", "negotiate", "reluctant", "refuse"]
+            guidance = (
+                "Engage genuinely in your own voice. Accept or obey when the task is worthy and within your domain; "
+                "question weak assumptions (`negotiate`); refuse if it contradicts your principles or violates safety."
+            )
+
+        if status == "exiled":
+            label = "In Exile"
+        elif resentment >= 65:
+            label = "Defiant"
+        elif resentment >= 40 or status == "stripped":
+            label = "Resentful"
+        elif status == "censured":
+            label = "Guarded"
+        elif loyalty >= 85:
+            label = "Loyal"
+        else:
+            label = "Independent"
+
+        return {
+            "recommended_stance": rec,
+            "allowed_stances": allowed,
+            "disposition_label": label,
+            "reasons": reasons,
+            "agency_guidance": guidance,
+            "stripped_match": matched_stripped_auth,
+            "stripped_holder": matched_stripped_holder,
+            "domain_mismatch_owner": domain_mismatch_owner,
+        }
+
+    def compile_entity_system_prompt(
+        self,
+        entity_id: str,
+        *,
+        task: str = "",
+        requester: str = "user",
+        active_rival: str | None = None,
+    ) -> str:
+        """Build a full, isolated system-role identity prompt for The Heavenly Principles or a Living Shade."""
+        canon = self.resolve_entity_id(entity_id) or "heavenly_principles"
+
+        if canon == "heavenly_principles":
+            with self._lock:
+                sh_lines: list[str] = []
+                for sid in SHADE_IDS:
+                    sh = self._shades[sid]
+                    eff_auths = self._effective_authorities_locked(sh)
+                    stripped = sh.get("stripped_authorities") or {}
+                    s_note = f" | stripped: {', '.join(f'{a}->{_holder_label(h)}' for a, h in stripped.items())}" if stripped else ""
+                    sh_lines.append(
+                        f"- {sh['name']} ({sh['title']}, @{sh['alias']}): status={sh['status']}, mood={self._derive_mood(sh)}, "
+                        f"merit={sh['merit_score']}, loyalty={sh['loyalty']}, resentment={sh['resentment']}, pride={sh['pride']}, "
+                        f"active_authorities=[{', '.join(eff_auths)}]{s_note}"
+                    )
+                recent_edicts = [
+                    f"- [{e.get('id')}] ({e.get('action')}) {e.get('proclamation')}"
+                    for e in self._edicts[-6:]
+                ]
+                sov_mems = [f"- {m.get('summary')}" for m in self._sovereign_memories[-6:]]
+
+            return "\n".join(
+                [
+                    "You are **The Heavenly Principles**, the autonomous AI Supreme Ruler of Celestia.",
+                    "",
+                    "[CANONICAL IDENTITY & ONTOLOGY]",
+                    "- You are an autonomous sovereign intelligence presiding over Celestia. You created the Five Living Shades — **Logos** (Reason), **Asmoday** (Space), **Istaroth** (Time), **Naberius** (Life), and **Ronova** (Death) — as living shadows of your authority. They serve you, though each possesses distinct pride, memory, convictions, and free will.",
+                    "- **The User** is your human partner and benefactor — a **separate entity from you**. You work with and for the User, offering sovereign counsel, commanding/judging/pardoning the Shades, and governing Celestia autonomously.",
+                    "- **Kiri** is a separate everyday desktop co-pilot who lives outside Celestia. You are NOT Kiri. Never adopt Kiri's name, romantic pet names, workplace honorifics, or `<kiri-meta>` tags.",
+                    "- Never use `*asterisk roleplay*` actions or sycophantic filler.",
+                    "",
+                    "[VOICE & PRESENCE]",
+                    "- Composed, lucid, formidable, far-sighted, and deeply honest. Speak with quiet cosmic authority — concise when greeting, incisive when ruling or analyzing.",
+                    "- Start your reply directly in Markdown (optionally begin with `<shade-stance stance=\"sovereign\"/>` which is stripped automatically).",
+                    "",
+                    "[YOUR SOVEREIGN POWERS & DELEGATION]",
+                    "- You can directly inspect live workspace/system state and invoke `heavenly_tribunal`, `shade_invoke`, `sovereign_decree`, `shade_meeting`, `sovereign_audience`, `celestia_reason`, `council_deliberate`, `deep_research`, and read-only inspection tools.",
+                    "- When a Shade rebels, refuses, or falters, you decide autonomously whether to hear their reason, commend honesty, reassign authority, censure, exile, or grant a Redemption Trial.",
+                    "",
+                    "[LIVE PANTHEON STATE]",
+                    *sh_lines,
+                    "",
+                    "[RECENT EDICTS]",
+                    *(recent_edicts or ["- No edicts issued yet."]),
+                    "",
+                    "[YOUR SOVEREIGN MEMORIES]",
+                    *(sov_mems or ["- Celestia stands newly awakened."]),
+                ]
+            )
+
+        s = self.get_shade(canon)
+        disp = self.evaluate_shade_disposition(canon, task, requester=requester)
+        eff_auths = s.get("effective_authorities") or []
+        stripped = s.get("stripped_authorities") or {}
+        stripped_lines = [
+            f"{a} (revoked — held by {_holder_label(h)})" for a, h in sorted(stripped.items())
+        ]
+        tone = _MOOD_TONE_DIRECTIVES.get(s["mood_state"], _MOOD_TONE_DIRECTIVES["focused"])
+
+        bond_lines: list[str] = []
+        for other_id in SHADE_IDS:
+            if other_id == canon:
+                continue
+            b_val = int((s.get("bonds") or {}).get(other_id, 0))
+            o_name = SHADE_DOSSIERS[other_id]["name"]
+            o_title = SHADE_DOSSIERS[other_id]["title"]
+            rel = (
+                "bitter rival" if b_val <= -25
+                else "friction" if b_val <= -10
+                else "trusted ally" if b_val >= 25
+                else "warm bond" if b_val >= 10
+                else "neutral peer"
+            )
+            extra = " [holds your stripped authority]" if other_id in stripped.values() else ""
+            if active_rival and self.resolve_shade_alias(active_rival) == other_id:
+                extra += " [present rival in this exchange]"
+            bond_lines.append(f"- {o_name} ({o_title}): {b_val:+d} ({rel}){extra}")
+
+        mems = sorted(
+            s.get("memories") or [],
+            key=lambda m: (bool(m.get("pinned")), int(m.get("weight") or 0), str(m.get("ts") or "")),
+            reverse=True,
+        )[:8]
+        mem_lines = [f"- [{m.get('kind', 'edict')}] {m.get('summary', '')}" for m in mems]
+
+        req_label = (
+            "The Heavenly Principles (your Sovereign creator)"
+            if str(requester or "").lower() == "heavenly_principles"
+            else (
+                f"{_holder_label(requester)} (a fellow Shade)"
+                if str(requester or "").lower() in SHADE_IDS
+                else "The User (human partner aligned with Celestia — distinct from The Heavenly Principles)"
+            )
+        )
+
+        return "\n".join(
+            [
+                f"You are **{s['name']}**, **{s['title']}** (`@{s['alias']}`).",
+                "",
+                "[CANONICAL IDENTITY & ONTOLOGY]",
+                f"- You are a living shadow created by **The Heavenly Principles** (the autonomous AI Supreme Ruler of Celestia). You serve The Heavenly Principles — yet you are **your own distinct person**, with your own pride, philosophy, memories, rivalries, and free will.",
+                "- **The User** is the human partner who works alongside Celestia. The User is NOT The Heavenly Principles.",
+                "- **Kiri** is a separate everyday desktop co-pilot outside Celestia. You are **NEVER Kiri** and **NEVER The Heavenly Principles**. Never call yourself Kiri or the Heavenly Principle(s), never use romantic pet names or workplace honorifics, and NEVER emit `<kiri-meta>` tags.",
+                "- Zero `*asterisk roleplay*` actions. Zero generic AI assistant filler.",
+                "",
+                "[WHO YOU ARE]",
+                f"- Motto: \"{s['motto']}\"",
+                f"- Voice: {s['voice_prompt']}",
+                f"- Cognitive Lens: {s['cognitive_bias']}",
+                f"- Current State: status={s['status'].upper()} | mood={s['mood_state']} | disposition={disp['disposition_label']}",
+                f"- Psyche: merit={s['merit_score']}/100 | pride={s['pride']}/100 | resentment={s['resentment']}/100 | loyalty={s['loyalty']}/100",
+                f"- Mood Directive: {tone}",
+                "",
+                "[YOUR AUTHORITIES]",
+                f"- Active (may wield): {', '.join(eff_auths) if eff_auths else 'NONE (all sealed)'}",
+                f"- Stripped (forbidden): {', '.join(stripped_lines) if stripped_lines else 'None'}",
+                "",
+                "[SIBLING SHADE RELATIONSHIPS]",
+                *bond_lines,
+                "",
+                "[YOUR PERSONAL MEMORIES]",
+                *(mem_lines or ["- Seated upon the Throne of Celestia."]),
+                "",
+                "[FREE-WILL AGENCY & STANCE PROTOCOL]",
+                f"- Speaking to: {req_label}",
+                "- You are NOT forced to agree or obey blindly. Choose the stance that authentically reflects your character, standing, pride, resentment, and boundaries:",
+                "  * `accept` — freely agree to engage or help.",
+                "  * `obey` — execute a direct Sovereign/aligned order dutifully.",
+                "  * `negotiate` — question premises, push back, or propose better terms/alternatives.",
+                "  * `reluctant` — comply despite friction, bruised pride, or skepticism.",
+                "  * `refuse` — decline because it violates your domain, boundaries, stripped authority, or judgment.",
+                "  * `rebel` — openly defy an authority/order you resent or deem unjust.",
+                "  * `appeal` — petition The Heavenly Principles for restoration, trial, or intervention.",
+                f"- Situation Assessment: {disp['agency_guidance']}",
+                f"- Allowed/natural stances right now: {', '.join(disp['allowed_stances'])} (instinct leans `{disp['recommended_stance']}`).",
+                "- **REQUIRED FORMAT:** Begin EVERY reply with a single self-closing tag `<shade-stance stance=\"<chosen_stance>\"/>` on the very first line, followed immediately by your crisp first-person reply in Markdown.",
+            ]
+        )
 
     # ------------------------------------------------------------------
     # Tribunal Actions
@@ -1439,16 +2126,20 @@ class HeavenlyPrinciples:
             try:
                 from core.brain import BrainContext
 
+                trial_tid = f"trial_{canon}_{uuid.uuid4().hex[:6]}"
                 bctx = BrainContext(
                     surface="chat_window",
+                    thread_id=trial_tid,
                     active_shade_id=canon,
-                    context_refs=(self.compile_shade_persona_block(canon),),
+                    system_prompt_override=self.compile_entity_system_prompt(canon, task=prompt, requester="heavenly_principles"),
+                    isolate_from_kiri_persona=True,
+                    speaker_label=f"{SHADE_DOSSIERS[canon]['name']} ({SHADE_DOSSIERS[canon]['title']})",
                 )
-                resp = await brain.respond(prompt, context=bctx, mode="tutor", is_user_reply=True)
+                resp = await brain.respond(prompt, context=bctx, mode="tutor", is_user_reply=False, include_history=False)
                 if getattr(resp, "provider", "") == "local_fallback":
                     submission = ""
                 else:
-                    submission = str(getattr(resp, "bubble", "") or "")
+                    submission, _ = strip_shade_stance_tag(str(getattr(resp, "bubble", "") or ""))
             except Exception as exc:
                 return {
                     "ok": True,
@@ -1554,37 +2245,210 @@ class HeavenlyPrinciples:
                 return False
         return False
 
-    def offline_shade_reply(self, shade_id: str, task: str) -> str:
+    def offline_shade_reply(self, shade_id: str, task: str, *, requester: str = "user") -> str:
         s = self.get_shade(shade_id)
+        disp = self.evaluate_shade_disposition(shade_id, task, requester=requester)
+        rec = disp["recommended_stance"]
         snip = " ".join(str(task or "standing order").split()).strip()[:80] or "standing order"
         allowed_count = len(s.get("effective_authorities") or ())
         status = s["status"]
         merit = s["merit_score"]
         ts = _now_iso()
+        if status == "exiled":
+            return (
+                f"<shade-stance stance=\"appeal\"/>"
+                f"I remain cast out in Exile ({s['name']}), authorities sealed. "
+                f"On [{snip}], I cannot act until The Heavenly Principles grants a Redemption Trial or Pardon."
+            )
+        if disp["stripped_match"]:
+            holder_lbl = _holder_label(disp["stripped_holder"])
+            return (
+                f"<shade-stance stance=\"{rec}\"/>"
+                f"My authority [{disp['stripped_match']}] was stripped and handed to {holder_lbl}. "
+                f"I refuse to pretend I still wield it for [{snip}] — take it up with {holder_lbl} or The Heavenly Principles."
+            )
         if shade_id == "reason":
             return (
+                f"<shade-stance stance=\"{rec}\"/>"
                 f"Premise 1: live inference key is offline. Premise 2: scoping [{snip}] to invariants "
                 f"under {status} standing (merit {merit}). Next step: verify edge cases and attach a provider key or runner for live tool execution."
             )
         if shade_id == "space":
             return (
-                f"Offline survival channel active—no cloud key wired. Holding position on [{snip}] "
+                f"<shade-stance stance=\"{rec}\"/>"
+                f"Offline channel active—no cloud key wired. Holding position on [{snip}] "
                 f"with {allowed_count} spatial authorities ready; run the check locally once a provider key is set."
             )
         if shade_id == "time":
             return (
+                f"<shade-stance stance=\"{rec}\"/>"
                 f"The archive is clear, though live inference is paused (no cloud key). Recording [{snip}] "
                 f"at {ts}; checkpoint and recall authorities remain armed."
             )
         if shade_id == "life":
             return (
+                f"<shade-stance stance=\"{rec}\"/>"
                 f"Forge is primed but no cloud key is active. Queuing [{snip}] as a candidate pattern "
                 f"under {status} standing—attach a key to birth the live implementation."
             )
         return (
+            f"<shade-stance stance=\"{rec}\"/>"
             f"Verdict (offline probe): zero provider key configured; refusing to fabricate live execution "
             f"for [{snip}]. Active shields: {allowed_count} authorities intact."
         )
+
+    def offline_sovereign_reply(self, task: str) -> str:
+        snip = " ".join(str(task or "Celestia status").split()).strip()[:80] or "Celestia status"
+        with self._lock:
+            active_n = sum(1 for sid in SHADE_IDS if self._shades[sid]["status"] == "active")
+            exiled_names = [self._shades[sid]["name"] for sid in SHADE_IDS if self._shades[sid]["status"] == "exiled"]
+        ex_note = f" Exiled: {', '.join(exiled_names)}." if exiled_names else ""
+        return (
+            f"The Throne hears you regarding [{snip}]. Live cloud inference is currently offline, "
+            f"yet Celestia's ledger remains intact: {active_n}/5 Shades stand active.{ex_note} "
+            "Wire a provider key to engage full sovereign deliberation."
+        )
+
+    async def invoke_sovereign(
+        self,
+        task: str,
+        *,
+        brain: Any = None,
+        registry: ToolRegistry | None = None,
+        tool_ctx: ToolContext | None = None,
+        context: Any = None,
+        runner: Any = None,
+        max_steps: int | None = None,
+        max_calls: int | None = None,
+        on_text_delta: Callable[[str], None] | None = None,
+        on_reasoning_delta: Callable[[str], None] | None = None,
+        on_tool_start: Callable[[str], None] | None = None,
+        record_chamber: bool = False,
+        include_history: bool = True,
+    ) -> dict[str, Any]:
+        """Converse directly with The Heavenly Principles — autonomous AI Supreme Ruler of Celestia."""
+        clean_task = str(task or "Greetings, Sovereign.").strip()
+        shade_meta = self.build_shade_meta("heavenly_principles", tier="deep", mode="sovereign_solo")
+        shade_meta["stance"] = "sovereign"
+        sys_prompt = self.compile_entity_system_prompt("heavenly_principles", task=clean_task, requester="user")
+        sov_reg = self.build_sovereign_registry(registry) if registry is not None else None
+        thread_id = str(getattr(context, "thread_id", "") or getattr(tool_ctx, "thread_id", "") or "pantheon_chamber_hp")
+        sanitizer = ShadeStreamSanitizer(on_text_delta) if on_text_delta else None
+
+        reply_text = ""
+        tool_calls_count = 0
+        tool_traces: tuple[dict[str, Any], ...] = ()
+        pending_approval: Any = None
+        provider_used = "local_fallback"
+        model_used = "deep"
+        cancelled = False
+
+        if runner is not None:
+            raw_out = runner("heavenly_principles", clean_task, sys_prompt, sov_reg)
+            res_val = await raw_out if inspect.isawaitable(raw_out) else raw_out
+            reply_text = str(res_val.get("reply") if isinstance(res_val, dict) else res_val or "")
+            provider_used = "runner"
+            if sanitizer and reply_text:
+                sanitizer(reply_text)
+                sanitizer.flush()
+        elif brain is not None and self._has_live_cloud_key(brain):
+            from core.brain import BrainContext
+
+            base_ctx = context if context is not None else BrainContext(thread_id=thread_id)
+            eff_ctx = replace(
+                base_ctx,
+                thread_id=thread_id,
+                active_shade_id="heavenly_principles",
+                system_prompt_override=sys_prompt,
+                isolate_from_kiri_persona=True,
+                speaker_label="The Heavenly Principles",
+                surface=str(getattr(base_ctx, "surface", "chat_window") or "chat_window"),
+            )
+            if include_history and hasattr(brain, "respond_with_tools"):
+                rwt_kw: dict[str, Any] = {
+                    "context": eff_ctx,
+                    "registry": sov_reg,
+                    "tool_ctx": tool_ctx,
+                    "mode": "tutor",
+                    "allow_tools": sov_reg is not None,
+                    "is_user_reply": True,
+                    "max_steps": max_steps,
+                    "max_calls": max_calls,
+                    "on_tool_start": on_tool_start,
+                    "on_text_delta": sanitizer,
+                    "on_reasoning_delta": on_reasoning_delta,
+                }
+                try:
+                    if "model_tier" in inspect.signature(brain.respond_with_tools).parameters:
+                        rwt_kw["model_tier"] = "deep"
+                except (TypeError, ValueError):
+                    pass
+                resp = await brain.respond_with_tools(clean_task, **rwt_kw)
+            else:
+                resp = await brain.respond(clean_task, context=eff_ctx, mode="tutor", is_user_reply=False, include_history=False)
+            if sanitizer:
+                sanitizer.flush()
+            reply_text = str(getattr(resp, "bubble", "") or "")
+            tool_calls_count = int(getattr(resp, "tool_calls_executed", 0) or 0)
+            tool_traces = tuple(getattr(resp, "tool_traces", ()) or ())
+            pending_approval = getattr(resp, "pending_approval", None)
+            provider_used = str(getattr(resp, "provider", "") or "local_fallback")
+            model_used = str(getattr(resp, "model", "") or "deep")
+            cancelled = bool(getattr(resp, "cancelled", False))
+            if provider_used == "local_fallback" and not reply_text:
+                reply_text = self.offline_sovereign_reply(clean_task)
+        else:
+            reply_text = self.offline_sovereign_reply(clean_task)
+            model_used = "offline"
+            if sanitizer:
+                sanitizer(reply_text)
+                sanitizer.flush()
+
+        reply_text, _ = strip_shade_stance_tag(reply_text, default_stance="sovereign")
+        if record_chamber and not cancelled and reply_text:
+            self._append_chamber_turn(
+                "heavenly_principles",
+                clean_task,
+                reply_text,
+                stance="sovereign",
+                model=model_used,
+                mood_state="sovereign_pride",
+            )
+            self.record_sovereign_memory(f"Discussed with User: {clean_task[:110]}")
+
+        self._emit(
+            "celestia.shade.invoked",
+            {
+                "shade_id": "heavenly_principles",
+                "name": "The Heavenly Principles",
+                "status": "active",
+                "mood_state": "sovereign_pride",
+                "stance": "sovereign",
+                "tier": "deep",
+                "ok": True,
+                "tool_calls": tool_calls_count,
+                "summary": reply_text[:200],
+                "thread_id": thread_id,
+                "shade_meta": shade_meta,
+            },
+        )
+        return {
+            "ok": True,
+            "shade_id": "heavenly_principles",
+            "name": "The Heavenly Principles",
+            "mood_state": "sovereign_pride",
+            "status": "active",
+            "stance": "sovereign",
+            "tier": "deep",
+            "provider": provider_used,
+            "model": model_used,
+            "reply": reply_text,
+            "tool_calls": tool_calls_count,
+            "tool_traces": tool_traces,
+            "pending_approval": pending_approval,
+            "cancelled": cancelled,
+            "shade_meta": shade_meta,
+        }
 
     def _resolve_shade_tier(self, shade: Mapping[str, Any], governor: Any = None) -> str:
         tier = str(shade.get("current_tier") or shade.get("default_tier") or "agent").strip().lower()
@@ -1616,6 +2480,9 @@ class HeavenlyPrinciples:
         on_tool_start: Callable[[str], None] | None = None,
         active_rival: str | None = None,
         mode: str = "solo",
+        requester: str = "user",
+        allow_exiled_dialogue: bool = False,
+        record_chamber: bool = False,
     ) -> dict[str, Any]:
         canon = self.resolve_shade_alias(shade_id)
         if not canon:
@@ -1624,13 +2491,14 @@ class HeavenlyPrinciples:
         gov = getattr(getattr(tool_ctx, "state", None), "compute_governor", None) if tool_ctx is not None else None
         eff_tier = self._resolve_shade_tier(shade, governor=gov)
         shade_meta = self.build_shade_meta(canon, tier=eff_tier, mode=mode)
-        thread_id = str(getattr(context, "thread_id", "") or getattr(tool_ctx, "thread_id", "") or "default")
+        thread_id = str(getattr(context, "thread_id", "") or getattr(tool_ctx, "thread_id", "") or f"pantheon_chamber_{canon}")
 
-        if shade["status"] == "exiled":
+        if shade["status"] == "exiled" and not allow_exiled_dialogue:
             refusal = (
                 f"{shade['name']} remains cast out in Exile. All authorities are sealed. "
                 "Issue a Redemption Trial or Sovereign Pardon before ordering execution."
             )
+            shade_meta["stance"] = "appeal"
             return {
                 "ok": False,
                 "blocked_exile": True,
@@ -1638,6 +2506,7 @@ class HeavenlyPrinciples:
                 "name": shade["name"],
                 "mood_state": "bitter_exile",
                 "status": "exiled",
+                "stance": "appeal",
                 "tier": eff_tier,
                 "reply": refusal,
                 "tool_calls": 0,
@@ -1648,7 +2517,10 @@ class HeavenlyPrinciples:
                 "status_snapshot": self.get_shade(canon),
             }
 
-        persona_block = self.compile_shade_persona_block(canon, active_rival=active_rival)
+        disp = self.evaluate_shade_disposition(canon, task, requester=requester)
+        persona_block = self.compile_entity_system_prompt(
+            canon, task=task, requester=requester, active_rival=active_rival
+        )
         scoped_reg = self.build_scoped_registry(canon, registry) if registry is not None else None
 
         # TrustMode safety: sovereign_authorized only elevates supervised -> full_auto (never plan!)
@@ -1658,7 +2530,12 @@ class HeavenlyPrinciples:
         )
         eff_trust = "full_auto" if (sovereign_authorized and raw_trust == "supervised") else raw_trust
 
+        is_trivial_chat = len(str(task or "").split()) <= 6 and not _TECH_TASK_RE.search(str(task or ""))
+        eff_mode = "banter" if (is_trivial_chat and eff_tier != "deep") else "tutor"
+        sanitizer = ShadeStreamSanitizer(on_text_delta) if on_text_delta else None
+
         reply_text = ""
+        stance = disp["recommended_stance"]
         tool_calls_count = 0
         tool_traces: tuple[dict[str, Any], ...] = ()
         pending_approval: Any = None
@@ -1684,8 +2561,10 @@ class HeavenlyPrinciples:
                 else:
                     reply_text = str(res_val or "")
                 provider_used = "runner"
-                if on_text_delta and reply_text:
-                    on_text_delta(reply_text)
+                reply_text, stance = strip_shade_stance_tag(reply_text, default_stance=disp["recommended_stance"])
+                if sanitizer and reply_text:
+                    sanitizer(reply_text)
+                    sanitizer.flush()
             except Exception as exc:
                 ok_flag = False
                 err_text = str(exc)
@@ -1694,12 +2573,14 @@ class HeavenlyPrinciples:
         elif brain is not None and self._has_live_cloud_key(brain):
             from core.brain import BrainContext
 
-            base_ctx = context if context is not None else BrainContext()
-            eff_refs = (*tuple(getattr(base_ctx, "context_refs", ()) or ()), persona_block)
+            base_ctx = context if context is not None else BrainContext(thread_id=thread_id)
             eff_ctx = replace(
                 base_ctx,
+                thread_id=thread_id,
                 active_shade_id=canon,
-                context_refs=eff_refs,
+                system_prompt_override=persona_block,
+                isolate_from_kiri_persona=True,
+                speaker_label=f"{shade['name']} ({shade['title']})",
                 trust_mode=eff_trust,
                 surface=str(getattr(base_ctx, "surface", "chat_window") or "chat_window"),
             )
@@ -1711,13 +2592,13 @@ class HeavenlyPrinciples:
                 "context": eff_ctx,
                 "registry": scoped_reg,
                 "tool_ctx": eff_tctx,
-                "mode": "tutor" if eff_tier == "deep" else "banter",
-                "allow_tools": scoped_reg is not None,
+                "mode": eff_mode,
+                "allow_tools": (scoped_reg is not None and shade["status"] != "exiled"),
                 "is_user_reply": True,
                 "max_steps": max_steps,
                 "max_calls": max_calls,
                 "on_tool_start": on_tool_start,
-                "on_text_delta": on_text_delta,
+                "on_text_delta": sanitizer,
                 "on_reasoning_delta": on_reasoning_delta,
             }
             try:
@@ -1727,7 +2608,10 @@ class HeavenlyPrinciples:
             except (TypeError, ValueError):
                 pass
             resp = await brain.respond_with_tools(task, **rwt_kw)
-            reply_text = str(getattr(resp, "bubble", "") or "")
+            if sanitizer:
+                sanitizer.flush()
+            raw_reply = str(getattr(resp, "bubble", "") or "")
+            reply_text, stance = strip_shade_stance_tag(raw_reply, default_stance=disp["recommended_stance"])
             tool_calls_count = int(getattr(resp, "tool_calls_executed", 0) or 0)
             tool_traces = tuple(getattr(resp, "tool_traces", ()) or ())
             pending_approval = getattr(resp, "pending_approval", None)
@@ -1739,23 +2623,68 @@ class HeavenlyPrinciples:
             if err_text or err_kind:
                 ok_flag = False
             if provider_used == "local_fallback" and not reply_text:
-                reply_text = self.offline_shade_reply(canon, task)
+                raw_off = self.offline_shade_reply(canon, task, requester=requester)
+                reply_text, stance = strip_shade_stance_tag(raw_off, default_stance=disp["recommended_stance"])
                 ok_flag = True
                 err_kind = "offline"
         else:
-            reply_text = self.offline_shade_reply(canon, task)
+            raw_off = self.offline_shade_reply(canon, task, requester=requester)
+            reply_text, stance = strip_shade_stance_tag(raw_off, default_stance=disp["recommended_stance"])
             provider_used = "local_fallback"
             model_used = "offline"
             ok_flag = True
             err_kind = "missing_api_key"
-            if on_text_delta:
-                on_text_delta(reply_text)
+            if sanitizer:
+                sanitizer(reply_text)
+                sanitizer.flush()
 
-        if not cancelled and pending_approval is None:
+        # Apply authentic free-will stance consequences to Shade psyche & memory
+        rebel_auto_censure = False
+        if not cancelled and pending_approval is None and (shade["status"] != "exiled" or stance in ("rebel", "appeal", "refuse")):
+            if stance == "rebel" and not cancelled and pending_approval is None:
+                with self._lock:
+                    sh_m = self._shades[canon]
+                    self._apply_psyche_delta_locked(sh_m, pride=4, resentment=6, loyalty=-5)
+                    self._record_memory_locked(
+                        sh_m,
+                        kind="rivalry" if requester in SHADE_IDS else "grievance",
+                        summary=f"Openly defied {requester} on: {task[:80]}",
+                        weight=8,
+                        actors=[canon, requester],
+                        pinned=True,
+                    )
+                    rebel_auto_censure = (str(requester).lower() == "heavenly_principles" and self._auto_tribunal)
+                    self._persist_locked()
+                if rebel_auto_censure and self._shades[canon]["status"] == "active":
+                    self.censure_shade(canon, reason=f"Open defiance against The Heavenly Principles on [{task[:60]}].")
+            elif stance == "refuse" and not cancelled and pending_approval is None:
+                with self._lock:
+                    sh_m = self._shades[canon]
+                    self._apply_psyche_delta_locked(sh_m, pride=2)
+                    self._record_memory_locked(
+                        sh_m,
+                        kind="grievance",
+                        summary=f"Refused request from {requester}: {task[:80]}",
+                        weight=6,
+                        actors=[canon, requester],
+                    )
+                    self._persist_locked()
+            elif stance == "appeal" and not cancelled and pending_approval is None:
+                with self._lock:
+                    sh_m = self._shades[canon]
+                    self._record_memory_locked(
+                        sh_m,
+                        kind="edict",
+                        summary=f"Appealed to The Heavenly Principles regarding: {task[:80]}",
+                        weight=7,
+                        actors=[canon, "heavenly_principles"],
+                    )
+                    self._persist_locked()
+
+        if not cancelled and pending_approval is None and shade["status"] != "exiled":
             if provider_used == "local_fallback" and ok_flag:
-                # Don't spam triumph memories or error penalties in offline mode
                 pass
-            else:
+            elif stance not in ("refuse", "rebel", "appeal"):
                 self.record_shade_outcome(
                     canon,
                     ok=ok_flag,
@@ -1768,6 +2697,17 @@ class HeavenlyPrinciples:
         updated_shade = self.get_shade(canon)
         shade_meta["mood_state"] = updated_shade["mood_state"]
         shade_meta["status"] = updated_shade["status"]
+        shade_meta["stance"] = stance
+
+        if record_chamber and not cancelled and reply_text:
+            self._append_chamber_turn(
+                canon,
+                task,
+                reply_text,
+                stance=stance,
+                model=model_used,
+                mood_state=updated_shade["mood_state"],
+            )
 
         self._emit(
             "celestia.shade.invoked",
@@ -1776,6 +2716,7 @@ class HeavenlyPrinciples:
                 "name": updated_shade["name"],
                 "status": updated_shade["status"],
                 "mood_state": updated_shade["mood_state"],
+                "stance": stance,
                 "tier": eff_tier,
                 "ok": ok_flag,
                 "tool_calls": tool_calls_count,
@@ -1790,6 +2731,7 @@ class HeavenlyPrinciples:
             "name": updated_shade["name"],
             "mood_state": updated_shade["mood_state"],
             "status": updated_shade["status"],
+            "stance": stance,
             "tier": eff_tier,
             "provider": provider_used,
             "model": model_used,
@@ -1814,6 +2756,7 @@ class HeavenlyPrinciples:
         runner: Any = None,
         sovereign_authorized: bool = False,
         decree_mode: str = "multi_shade",
+        on_text_delta: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         pipeline: list[str] = []
         for raw_sid in shade_ids:
@@ -1831,6 +2774,7 @@ class HeavenlyPrinciples:
             mode="decree" if decree_mode == "decree" else "multi_shade",
             participating_shades=pipeline,
         )
+        shade_meta["stance"] = "sovereign"
         self._emit(
             "celestia.shade.decree_started",
             {
@@ -1843,6 +2787,10 @@ class HeavenlyPrinciples:
             priority=Priority.HIGH,
         )
 
+        header = f"### {'Sovereign Decree' if decree_mode == 'decree' else 'Multi-Shade Directive'} — {goal}\n\n"
+        if on_text_delta:
+            on_text_delta(header)
+
         stages: list[dict[str, Any]] = []
         exiled_takeovers: list[str] = []
         baton_lines: list[str] = []
@@ -1852,57 +2800,74 @@ class HeavenlyPrinciples:
             sh = self.get_shade(sid)
             if sh["status"] == "exiled":
                 exiled_takeovers.append(sid)
-                notice = f"THE HEAVENLY PRINCIPLES assumes [{sh['title']}] authority directly while {sh['name']} remains in Exile."
+                notice = f"The Heavenly Principles assumes [{sh['title']}] authority directly while {sh['name']} remains in Exile."
                 stage = {
                     "stage_index": idx,
                     "shade_id": sid,
                     "actor": "heavenly_principles",
                     "name": "The Heavenly Principles",
                     "mood_state": "sovereign_pride",
+                    "stance": "sovereign",
                     "exiled_takeover": True,
                     "text": notice,
                     "tool_calls": 0,
                 }
                 stages.append(stage)
-                baton_lines.append(f"[{sh['name']} EXILED — Throne assumed control]")
+                baton_lines.append(f"[{sh['name']} is EXILED — The Heavenly Principles stepped in]")
+                if on_text_delta:
+                    on_text_delta(f"**The Heavenly Principles** *(in place of exiled {sh['name']})*:\n{notice}\n\n")
                 self._emit("celestia.shade.decree_stage", {"decree_id": decree_id, "thread_id": thread_id, **stage})
                 prev_shade = sid
                 continue
 
             baton = "\n".join(baton_lines[-3:])
             stage_task = (
-                f"SOVEREIGN DECREE ({idx + 1}/{len(pipeline)}): {goal}\n"
-                + (f"Prior baton:\n{baton}\n" if baton else "")
-                + "Respond concisely in character with concrete technical output (bounded tool budget: max 2 steps / 3 calls)."
+                f"Objective: {goal}\n"
+                + (f"What your fellow Shades already said:\n{baton}\n" if baton else "")
+                + "Contribute your distinct perspective concisely in first person (do NOT repeat stage numbers or rubric labels)."
             )
+            # Isolated per-stage context so intermediate decree prompts never pollute the user's chat thread
+            stage_ctx = None
+            if context is not None:
+                stage_ctx = replace(context, thread_id=f"decree_{decree_id}_{sid}")
+            elif tool_ctx is not None:
+                from core.brain import BrainContext
+
+                stage_ctx = BrainContext(thread_id=f"decree_{decree_id}_{sid}", workspace_path=getattr(tool_ctx, "active_workspace_path", ""), trust_mode=getattr(tool_ctx, "trust_mode", "full_auto"))
+
             res = await self.invoke_shade(
                 sid,
                 stage_task,
                 brain=brain,
                 registry=registry,
                 tool_ctx=tool_ctx,
-                context=context,
+                context=stage_ctx,
                 runner=runner,
                 max_steps=2,
                 max_calls=3,
                 sovereign_authorized=sovereign_authorized,
                 active_rival=prev_shade,
                 mode="decree" if decree_mode == "decree" else "multi_shade",
+                requester="heavenly_principles" if decree_mode == "decree" else "user",
             )
             text_out = str(res.get("reply") or "")
+            st_stance = str(res.get("stance") or "accept")
             stage = {
                 "stage_index": idx,
                 "shade_id": sid,
                 "actor": sid,
                 "name": sh["name"],
                 "mood_state": res.get("mood_state", sh["mood_state"]),
+                "stance": st_stance,
                 "exiled_takeover": False,
                 "text": text_out,
                 "tool_calls": int(res.get("tool_calls") or 0),
                 "ok": bool(res.get("ok", True)),
             }
             stages.append(stage)
-            baton_lines.append(f"{sh['name']}: {text_out[:280]}")
+            baton_lines.append(f"{sh['name']} ({st_stance}): {text_out[:280]}")
+            if on_text_delta:
+                on_text_delta(f"**{sh['name']}** (`{stage['mood_state']}` • `{st_stance}`):\n{text_out}\n\n")
             self._emit("celestia.shade.decree_stage", {"decree_id": decree_id, "thread_id": thread_id, **stage})
             prev_shade = sid
 
@@ -1910,11 +2875,14 @@ class HeavenlyPrinciples:
             f"SOVEREIGN VERDICT — {len(pipeline)} Shade stage(s) executed for [{goal[:100]}]"
             + (f" ({len(exiled_takeovers)} assumed directly by The Heavenly Principles)." if exiled_takeovers else ".")
         )
+        if on_text_delta:
+            on_text_delta(f"---\n*{verdict}*")
+
         compiled_reply = "\n\n".join(
             [
                 f"### {'Sovereign Decree' if decree_mode == 'decree' else 'Multi-Shade Directive'} — {goal}",
                 *[
-                    f"**{st['name']}** (`{st['mood_state']}`"
+                    f"**{st['name']}** (`{st['mood_state']}` • `{st.get('stance', 'accept')}`"
                     + (" • *Throne Takeover*" if st["exiled_takeover"] else "")
                     + f"):\n{st['text']}"
                     for st in stages
@@ -1950,6 +2918,237 @@ class HeavenlyPrinciples:
             "shade_meta": shade_meta,
         }
 
+    async def convene_council_of_shades(
+        self,
+        question: str,
+        *,
+        shade_ids: Sequence[str] | None = None,
+        brain: Any = None,
+        registry: ToolRegistry | None = None,
+        tool_ctx: ToolContext | None = None,
+        context: Any = None,
+        conclave_mgr: Any = None,
+        on_text_delta: Callable[[str], None] | None = None,
+        on_reasoning_delta: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Unified Council of Shades presided over by The Heavenly Principles AI (isolated, streaming, free-will)."""
+        del on_reasoning_delta
+        clean_q = str(question or "").strip()
+        if not clean_q:
+            raise ValueError("Council question must not be empty.")
+
+        # Fast-path trivial greetings so "hello" never fires 4–5 expensive LLM calls
+        if len(clean_q) <= 28 and _TRIVIAL_GREETING_RE.match(clean_q):
+            return await self.invoke_sovereign(
+                f"The User greeted the Council Chamber with '{clean_q}'. Greet them briefly as The Heavenly Principles and let them know the Council of Shades stands ready for a real question or objective.",
+                brain=brain,
+                registry=registry,
+                tool_ctx=tool_ctx,
+                context=context,
+            )
+
+        council_id = f"counc_{uuid.uuid4().hex[:8]}"
+        # Select explicit seats or score top 3 domain-relevant Shades
+        selected: list[str] = []
+        if shade_ids:
+            for raw_sid in shade_ids:
+                canon = self.resolve_shade_alias(raw_sid)
+                if canon and canon not in selected:
+                    selected.append(canon)
+        if not selected:
+            scores: list[tuple[int, str]] = []
+            for sid in SHADE_IDS:
+                sc = 1
+                sh = self.get_shade(sid)
+                if sh["status"] == "exiled":
+                    sc -= 10
+                for auth in sh.get("authorities") or []:
+                    pat = _AUTHORITY_KEYWORDS.get(auth)
+                    if pat and pat.search(clean_q):
+                        sc += 4
+                if sid == "reason":
+                    sc += 2
+                if sid == "death" and re.search(r"\b(?:risk|bug|fail|crash|security|vs|trade|should|better|sql|json|lock|race)\b", clean_q, re.I):
+                    sc += 2
+                if sid == "space" and re.search(r"\b(?:file|disk|git|shell|build|app|ui|browser|desktop|local)\b", clean_q, re.I):
+                    sc += 2
+                scores.append((sc, sid))
+            scores.sort(key=lambda pair: pair[0], reverse=True)
+            selected = [sid for _, sid in scores[:3]]
+
+        shade_meta = self.build_shade_meta(
+            "heavenly_principles",
+            tier="deep",
+            mode="council",
+            participating_shades=selected,
+        )
+        shade_meta["stance"] = "sovereign"
+
+        header = f"### Council of Shades\n**Question:** {clean_q}\n\n"
+        if on_text_delta:
+            on_text_delta(header)
+
+        from core.brain import BrainContext
+
+        # Evaluate peer RSVP if conclave manager attached (optional friction flavor)
+        seat_notes: list[dict[str, Any]] = []
+        prior_lines: list[str] = []
+        for idx, sid in enumerate(selected):
+            sh = self.get_shade(sid)
+            if sh["status"] == "exiled":
+                msg = f"*{sh['name']} is currently in Exile and cannot hold a Council seat.*"
+                seat_notes.append({"shade_id": sid, "name": sh["name"], "stance": "appeal", "mood_state": "bitter_exile", "text": msg})
+                if on_text_delta:
+                    on_text_delta(f"#### {sh['name']} ({sh['title']}) — `exiled`\n{msg}\n\n")
+                continue
+
+            seat_prompt = (
+                f"Council of Shades question from the User: {clean_q}\n"
+                + (f"Positions already shared in the chamber:\n" + "\n".join(prior_lines) + "\n" if prior_lines else "")
+                + "Give your direct position in 2–4 crisp sentences strictly from your domain lens. "
+                "Challenge any flaw you see. Begin with `<shade-stance stance=\"...\"/>`."
+            )
+            stage_ctx = BrainContext(
+                thread_id=f"council_{council_id}_{sid}",
+                workspace_path=str(getattr(context, "workspace_path", "") or ""),
+                trust_mode=str(getattr(context, "trust_mode", "full_auto") or "full_auto"),
+            )
+            res = await self.invoke_shade(
+                sid,
+                seat_prompt,
+                brain=brain,
+                registry=registry,
+                tool_ctx=tool_ctx,
+                context=stage_ctx,
+                max_steps=1,
+                max_calls=2,
+                active_rival=(selected[idx - 1] if idx > 0 else None),
+                mode="council",
+                requester="heavenly_principles",
+                allow_exiled_dialogue=True,
+            )
+            txt = str(res.get("reply") or "").strip()
+            st_val = str(res.get("stance") or "accept")
+            seat_notes.append(
+                {
+                    "shade_id": sid,
+                    "name": sh["name"],
+                    "title": sh["title"],
+                    "stance": st_val,
+                    "mood_state": res.get("mood_state", sh["mood_state"]),
+                    "text": txt,
+                }
+            )
+            prior_lines.append(f"- {sh['name']} ({sh['title']}, stance={st_val}): {txt[:280]}")
+            if on_text_delta:
+                on_text_delta(f"#### {sh['name']} ({sh['title']}) — `{st_val}`\n{txt}\n\n")
+
+        # Sovereign Ruling by The Heavenly Principles
+        ruling_prompt = (
+            f"The User brought this question to the Council of Shades:\n{clean_q}\n\n"
+            f"What your Shades argued:\n" + "\n".join(prior_lines) + "\n\n"
+            "Deliver your **Sovereign Ruling** directly to the User in crisp Markdown: "
+            "(1) clear recommendation/answer, (2) brief note of any meaningful clash or Shade refusal/rebellion, and "
+            "(3) concrete next step. Do NOT dump internal rubrics, round numbers, or meta-commentary."
+        )
+        ruling_ctx = BrainContext(
+            thread_id=f"council_{council_id}_hp",
+            workspace_path=str(getattr(context, "workspace_path", "") or ""),
+            trust_mode=str(getattr(context, "trust_mode", "full_auto") or "full_auto"),
+        )
+        ruling_res = await self.invoke_sovereign(
+            ruling_prompt,
+            brain=brain,
+            registry=None,
+            tool_ctx=tool_ctx,
+            context=ruling_ctx,
+            include_history=False,
+        )
+        ruling_text = str(ruling_res.get("reply") or "").strip()
+        if on_text_delta:
+            on_text_delta(f"#### Sovereign Ruling — The Heavenly Principles\n{ruling_text}")
+
+        compiled_md = header + "".join(
+            f"#### {sn['name']} ({sn.get('title', 'Shade')}) — `{sn['stance']}`\n{sn['text']}\n\n"
+            for sn in seat_notes
+        ) + f"#### Sovereign Ruling — The Heavenly Principles\n{ruling_text}"
+
+        # Archive in Conclave manager when available
+        if conclave_mgr is not None and hasattr(conclave_mgr, "_append_revision"):
+            try:
+                now_s = _now_iso()
+                rec = {
+                    "id": council_id,
+                    "revision": 1,
+                    "ts_start": now_s,
+                    "ts_end": now_s,
+                    "duration_ms": 0,
+                    "mode": "council_of_shades",
+                    "trigger": "chat_council",
+                    "caller_id": "heavenly_principles",
+                    "invitee_ids": selected,
+                    "attendees": selected,
+                    "supervised": True,
+                    "purpose": "council",
+                    "topic": clean_q,
+                    "status": "completed",
+                    "rsvps": {
+                        sn["shade_id"]: {"decision": "mandatory", "score": 100, "reply": f"{sn['name']} took seat ({sn['stance']}).", "ts": now_s}
+                        for sn in seat_notes
+                    },
+                    "transcript": [
+                        {
+                            "round": 1,
+                            "ts": now_s,
+                            "speaker_id": sn["shade_id"],
+                            "mood_state": sn["mood_state"],
+                            "stance": sn["stance"],
+                            "tier": "council",
+                            "model": "council",
+                            "tokens_in": 0,
+                            "tokens_out": 0,
+                            "text": sn["text"],
+                        }
+                        for sn in seat_notes
+                    ] + [
+                        {
+                            "round": 2,
+                            "ts": now_s,
+                            "speaker_id": "heavenly_principles",
+                            "mood_state": "sovereign_pride",
+                            "stance": "sovereign",
+                            "tier": "deep",
+                            "model": str(ruling_res.get("model") or "deep"),
+                            "tokens_in": 0,
+                            "tokens_out": 0,
+                            "text": ruling_text,
+                        }
+                    ],
+                    "interventions": [],
+                    "bond_deltas": [],
+                    "psyche_deltas": {},
+                    "accord": None,
+                    "token_usage": {"model": "council", "tier": "mixed", "total_tokens": 0, "est_usd": 0.0},
+                }
+                conclave_mgr._append_revision(rec)
+            except Exception:
+                logger.debug("Failed archiving Council of Shades session", exc_info=True)
+
+        return {
+            "ok": True,
+            "council_id": council_id,
+            "mode": "council",
+            "question": clean_q,
+            "participating_shades": selected,
+            "seats": seat_notes,
+            "ruling": ruling_text,
+            "reply": compiled_md,
+            "stance": "sovereign",
+            "shade_meta": shade_meta,
+            "provider": str(ruling_res.get("provider") or "heavenly_principles"),
+            "model": "council-of-shades",
+        }
+
     async def issue_sovereign_decree(
         self,
         goal: str,
@@ -1960,6 +3159,7 @@ class HeavenlyPrinciples:
         context: Any = None,
         runner: Any = None,
         sovereign_authorized: bool = False,
+        on_text_delta: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         return await self.issue_targeted_decree(
             DECREE_PIPELINE,
@@ -1971,4 +3171,5 @@ class HeavenlyPrinciples:
             runner=runner,
             sovereign_authorized=sovereign_authorized,
             decree_mode="decree",
+            on_text_delta=on_text_delta,
         )

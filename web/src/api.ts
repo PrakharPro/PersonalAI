@@ -544,6 +544,7 @@ export const api = {
     verify_code?: boolean;
     workspace?: string;
     thread_id?: string;
+    persist_chat?: boolean;
   }) =>
     req<{ ok: boolean; result: CelestiaTreeRun; artifact?: Record<string, unknown> | null }>(
       "/api/celestia/reason",
@@ -819,14 +820,26 @@ export const api = {
 
   // v11 THE HEAVENLY PRINCIPLES, Five Living Shades, Conclave Chronicle & Token Optimizer
   shadesStatus: () => req<ShadesStatusResponse>("/api/shades/status"),
-  invokeShade: (shadeId: string, body: { task: string; workspace_path?: string; thread_id?: string }) =>
+  invokeShade: (
+    shadeId: string,
+    body: {
+      task: string;
+      workspace_path?: string;
+      thread_id?: string;
+      allow_exiled_dialogue?: boolean;
+      record_chamber?: boolean;
+      sovereign_authorized?: boolean;
+    }
+  ) =>
     req<{
       ok: boolean;
       shade_id: string;
       name: string;
       mood_state: string;
       status: string;
+      stance?: string;
       tier: string;
+      model?: string;
       reply: string;
       blocked_exile?: boolean;
       tool_calls: number;
@@ -836,6 +849,28 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+
+  getEntityConversation: (entityId: string) =>
+    req<{
+      ok: boolean;
+      entity_id: string;
+      messages: Array<{
+        id: string;
+        role: "user" | "assistant";
+        entity_id?: string;
+        content: string;
+        stance?: string;
+        mood_state?: string;
+        model?: string;
+        ts: string;
+      }>;
+    }>(`/api/shades/${encodeURIComponent(entityId)}/conversation`),
+
+  clearEntityConversation: (entityId: string) =>
+    req<{ ok: boolean; entity_id: string; messages: [] }>(
+      `/api/shades/${encodeURIComponent(entityId)}/conversation`,
+      { method: "DELETE" }
+    ),
   issueDecree: (body: { goal: string; shade_ids?: string[]; workspace_path?: string; thread_id?: string }) =>
     req<{
       ok: boolean;
@@ -935,6 +970,7 @@ export const api = {
     meetingId: string,
     body: {
       action: string;
+      actor?: "user" | "heavenly_principles";
       target_shade_id?: string;
       authority?: string;
       transfer_to?: string;

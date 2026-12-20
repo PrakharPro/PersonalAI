@@ -2549,6 +2549,7 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
             actor: String(payload.actor || ""),
             name: String(payload.name || ""),
             mood_state: String(payload.mood_state || "focused"),
+            stance: payload.stance ? String(payload.stance) : undefined,
             exiled_takeover: Boolean(payload.exiled_takeover),
             text: String(payload.text || ""),
             tool_calls: Number(payload.tool_calls || 0),
@@ -2592,7 +2593,7 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
             },
           ],
         }));
-        window.setTimeout(() => get().dismissCelestiaToast(tid), 6000);
+        window.setTimeout(() => get().dismissCelestiaToast(tid), 4500);
       } else if (topic === "celestia.meeting.turn") {
         const mid = String(payload.meeting_id || "");
         if (mid) {
@@ -2631,7 +2632,7 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
             },
           ],
         }));
-        window.setTimeout(() => get().dismissCelestiaToast(tid), 6000);
+        window.setTimeout(() => get().dismissCelestiaToast(tid), 4500);
       }
     },
 

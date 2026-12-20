@@ -136,6 +136,9 @@ class PendingApproval:
     attachments: tuple[dict[str, Any], ...] = ()
     stream_mode: bool = True
     active_shade_id: str = ""
+    system_prompt_override: str = ""
+    isolate_from_kiri_persona: bool = False
+    speaker_label: str = ""
 
     def is_expired(self, now: float | None = None) -> bool:
         cur = time.monotonic() if now is None else float(now)

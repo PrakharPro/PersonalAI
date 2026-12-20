@@ -943,9 +943,21 @@ export interface ShadeMessageMeta {
   mood_state: string;
   status?: string;
   tier: string;
-  mode?: "solo" | "multi_shade" | "decree";
+  mode?: "solo" | "multi_shade" | "decree" | "sovereign_solo" | "council";
+  stance?: string;
   is_decree?: boolean;
   participating_shades?: string[];
+}
+
+export interface ChamberTurn {
+  id: string;
+  role: "user" | "assistant";
+  entity_id?: string;
+  content: string;
+  stance?: string;
+  mood_state?: string;
+  model?: string;
+  ts: string;
 }
 
 export interface ShadeMemory {
@@ -1040,6 +1052,7 @@ export interface MeetingTurn {
   ts: string;
   speaker_id: string;
   mood_state: string;
+  stance?: string;
   tier: string;
   model?: string;
   tokens_in?: number;
@@ -1128,6 +1141,7 @@ export interface ActiveDecreeState {
     actor: string;
     name?: string;
     mood_state: string;
+    stance?: string;
     exiled_takeover: boolean;
     text: string;
     tool_calls: number;

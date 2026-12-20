@@ -5148,7 +5148,43 @@ class BrainChatRule:
                 d_mode = str(shade_directive.get("mode") or "solo")
                 d_ids = list(shade_directive.get("shade_ids") or [])
                 d_task = str(shade_directive.get("task") or clean_text)
-                if d_mode == "solo" and d_ids:
+                if d_mode == "sovereign_solo":
+                    stream_shade_meta = hp_engine.build_shade_meta("heavenly_principles", tier="deep", mode="sovereign_solo")
+                    stream_shade_meta["stance"] = "sovereign"
+                    sh_res = await hp_engine.invoke_sovereign(
+                        d_task,
+                        brain=brain,
+                        registry=tools_registry,
+                        tool_ctx=tctx_sh,
+                        context=brain_ctx,
+                        on_text_delta=_on_stream_delta if stream_mode else None,
+                        on_reasoning_delta=_on_stream_thinking if stream_mode else None,
+                        on_tool_start=(
+                            (lambda tname: self._emit_chat_status("thinking", f"Running {tname}...", thread_id=thread_id))
+                            if (eff_surface == "chat_window" or is_user_reply)
+                            else None
+                        ),
+                    )
+                elif d_mode == "council":
+                    stream_shade_meta = hp_engine.build_shade_meta(
+                        "heavenly_principles",
+                        tier="deep",
+                        mode="council",
+                        participating_shades=d_ids or None,
+                    )
+                    stream_shade_meta["stance"] = "sovereign"
+                    sh_res = await hp_engine.convene_council_of_shades(
+                        d_task,
+                        shade_ids=d_ids or None,
+                        brain=brain,
+                        registry=tools_registry,
+                        tool_ctx=tctx_sh,
+                        context=brain_ctx,
+                        conclave_mgr=getattr(state, "shade_conclave", None),
+                        on_text_delta=_on_stream_delta if stream_mode else None,
+                        on_reasoning_delta=_on_stream_thinking if stream_mode else None,
+                    )
+                elif d_mode == "solo" and d_ids:
                     stream_shade_meta = hp_engine.build_shade_meta(d_ids[0], mode="solo")
                     sh_res = await hp_engine.invoke_shade(
                         d_ids[0],
@@ -5157,6 +5193,7 @@ class BrainChatRule:
                         registry=tools_registry,
                         tool_ctx=tctx_sh,
                         context=brain_ctx,
+                        allow_exiled_dialogue=True,
                         on_text_delta=_on_stream_delta if stream_mode else None,
                         on_reasoning_delta=_on_stream_thinking if stream_mode else None,
                         on_tool_start=(
@@ -5176,6 +5213,7 @@ class BrainChatRule:
                         registry=tools_registry,
                         tool_ctx=tctx_sh,
                         context=brain_ctx,
+                        on_text_delta=_on_stream_delta if stream_mode else None,
                     )
                 else:
                     stream_shade_meta = hp_engine.build_shade_meta("heavenly_principles", tier="deep", mode="decree")
@@ -5185,6 +5223,7 @@ class BrainChatRule:
                         registry=tools_registry,
                         tool_ctx=tctx_sh,
                         context=brain_ctx,
+                        on_text_delta=_on_stream_delta if stream_mode else None,
                     )
                 resp = _BrainResp(
                     mood="copilot",

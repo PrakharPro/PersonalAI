@@ -215,12 +215,12 @@ export function App() {
       {celestiaToasts.length > 0 && (
         <div
           aria-live="polite"
-          className="fixed bottom-5 right-5 z-40 pointer-events-none flex flex-col gap-2 max-w-sm"
+          className="fixed top-14 right-4 z-40 pointer-events-none flex flex-col gap-2 max-w-xs"
         >
           {celestiaToasts.map((toast) => (
             <div
               key={toast.id}
-              className="pointer-events-auto p-3 rounded-xl border border-amber-500/40 bg-[#0b0c12]/95 shadow-2xl backdrop-blur flex items-start gap-2.5 text-xs"
+              className="pointer-events-auto p-2.5 rounded-xl border border-amber-500/40 bg-[#0b0c12]/95 shadow-2xl backdrop-blur flex items-start gap-2 text-xs"
             >
               <EntityMedallion entityId={toast.entity_id || "heavenly_principles"} size="sm" />
               <div className="min-w-0 flex-1">
