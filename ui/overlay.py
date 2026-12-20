@@ -1473,6 +1473,7 @@ class AvatarOverlay(QWidget):
         margin_bottom: int = 0,
         transition_ms: int = 220,
         transition_fps: int = 30,
+        idle_fps: int = 10,
         default_pose: str = "chill",
         click_through_mode: str = "alpha",
         bubble_max_width: int = 300,
@@ -1516,6 +1517,7 @@ class AvatarOverlay(QWidget):
         self._logical_size = max(48, int(logical_size))
         self._margin_right, self._margin_bottom = int(margin_right), int(margin_bottom)
         self._default_transition_ms, self._transition_fps = max(0, int(transition_ms)), max(1, int(transition_fps))
+        self._idle_fps = max(1, min(self._transition_fps, int(idle_fps)))
         self._click_through_mode = "full" if click_through_mode == "full" else "alpha"
         # Upgrade legacy 240px bubble ceiling to at least 300px for crisp readability
         self._bubble_max_width = max(300, int(bubble_max_width))
@@ -1663,7 +1665,8 @@ class AvatarOverlay(QWidget):
         self._next_pixmap: QPixmap | None = None
         self._anim_progress, self._anim_start_ts, self._anim_duration_s = 1.0, 0.0, 0.22
         iv = max(16, int(round(1000 / max(1, int(transition_fps)))))
-        self._tier3_interval_ms, self._tier2_interval_ms = iv, 100
+        idle_iv = max(16, int(round(1000 / max(1, int(self._idle_fps)))))
+        self._tier3_interval_ms, self._tier2_interval_ms = iv, idle_iv
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(iv)
         self._anim_timer.timeout.connect(self._on_anim_tick)
@@ -2395,7 +2398,7 @@ class AvatarOverlay(QWidget):
             self._effective_cadence_bpm = 0
             return 0
         if self._voice_state in ("listening", "speaking"):
-            return 30
+            return self._transition_fps
         cross = self._prev_pixmap is not None and self._next_pixmap is not None and self._anim_progress < 1.0
         try:
             raw_idle = max(0.0, float(self._idle_seconds_provider()))
@@ -2420,9 +2423,9 @@ class AvatarOverlay(QWidget):
             or (self._prox and stat_s <= 1.2)
         ):
             self._effective_cadence_bpm = self._cadence_bpm
-            return 30
+            return self._transition_fps
         self._effective_cadence_bpm = self._cadence_bpm
-        return 10
+        return self._idle_fps
 
     def _update_scheduler(self, *, now: float | None = None) -> int:
         cur = float(self._clock()) if now is None else float(now)
@@ -2436,14 +2439,11 @@ class AvatarOverlay(QWidget):
             self._tickle_active = False
             self._c_iris = (0.0, 0.0)
             self._pause_blinking()
-            self._blink_pixmap = self._shadow_pixmap = self._tp_pm = self._tp_key = None
-            if prev != 0:
-                QPixmapCache.clear()
-                gc.collect()
-                if self.isVisible():
-                    self.update()
+            self._blink_pixmap = self._tp_pm = self._tp_key = None
+            if prev != 0 and self.isVisible():
+                self.update()
             return 0
-        iv = self._tier3_interval_ms if fps >= 30 else self._tier2_interval_ms
+        iv = self._tier3_interval_ms if fps >= self._transition_fps else self._tier2_interval_ms
         if self._anim_timer.interval() != iv:
             self._anim_timer.setInterval(iv)
         if not self._anim_timer.isActive():
@@ -4001,7 +4001,7 @@ def main(argv: list[str] | None = None) -> int:
     pose0 = args.pose or str(ac.get("default_pose", "chill"))
     app = QApplication(sys.argv if argv is None else [sys.argv[0], *argv])
     app.setQuitOnLastWindowClosed(False)
-    QPixmapCache.setCacheLimit(128)
+    QPixmapCache.setCacheLimit(16384)
     wk = WsClientWorker(
         ws_url=args.ws_url or f"ws://{wc.get('host', '127.0.0.1')}:{int(wc.get('port', 8765))}",
         initial_pose=pose0,
@@ -4014,6 +4014,7 @@ def main(argv: list[str] | None = None) -> int:
             "margin_bottom",
             "transition_ms",
             "transition_fps",
+            "idle_fps",
             "click_through_mode",
             "bubble_max_width",
             "bubble_duration_ms",
