@@ -279,7 +279,10 @@ class CelestiaReasoner:
         branch_runner: BranchRunnerFn | None = None,
         workspace_path: str = "",
         run_id: str = "",
+        cancel_event: asyncio.Event | None = None,
     ) -> dict[str, Any]:
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("Tree-of-Thought cancelled")
         if branch_runner is not None:
             res = await branch_runner(problem, strategy_name, parent_context, depth)
             return dict(res)
@@ -303,6 +306,7 @@ class CelestiaReasoner:
                     thread_id=f"celestia_{run_id}_{depth}",
                     workspace_path=workspace_path,
                     effort_override="high",
+                    cancel_event=cancel_event,
                 ),
                 mode="tutor",
                 is_user_reply=False,
@@ -354,6 +358,8 @@ class CelestiaReasoner:
         bus: Any = None,
         on_artifact: Callable[[dict[str, Any]], Any] | None = None,
         thread_id: str = "default",
+        run_id: str | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> dict[str, Any]:
         clean_problem = str(problem or "").strip()
         if not clean_problem:
@@ -363,8 +369,11 @@ class CelestiaReasoner:
         eff_brain = brain if brain is not None else self._brain
         eff_bus = bus if bus is not None else self._bus
         eff_ws = str(workspace_path or "").strip()
-        run_id = f"tot_{uuid.uuid4().hex[:8]}"
+        eff_run_id = str(run_id or "").strip() or f"tot_{uuid.uuid4().hex[:8]}"
         t0 = time.monotonic()
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("Tree-of-Thought cancelled")
 
         nodes: list[dict[str, Any]] = []
         edges: list[dict[str, str]] = []
@@ -374,10 +383,12 @@ class CelestiaReasoner:
         self._emit(
             eff_bus,
             "celestia.tree.update",
-            {"run_id": run_id, "phase": "expand", "depth": 1, "branches": n_branches},
+            {"run_id": eff_run_id, "phase": "expand", "depth": 1, "branches": n_branches, "problem": clean_problem},
         )
 
         async def _eval_one(idx: int, s_name: str, s_hint: str, d: int, parent_id: str | None = None, parent_ctx: str = "") -> dict[str, Any]:
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("Tree-of-Thought cancelled")
             nid = f"d{d}_b{idx + 1}"
             raw = await self._run_branch(
                 clean_problem,
@@ -388,8 +399,11 @@ class CelestiaReasoner:
                 brain=eff_brain,
                 branch_runner=branch_runner,
                 workspace_path=eff_ws,
-                run_id=run_id,
+                run_id=eff_run_id,
+                cancel_event=cancel_event,
             )
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("Tree-of-Thought cancelled")
             proposal = str(raw.get("proposal") or "").strip()
             snippet = _extract_python_snippet(proposal, str(raw.get("code_snippet") or ""))
             ver_ok: bool | None = None
@@ -397,7 +411,7 @@ class CelestiaReasoner:
             if verify_code and snippet:
                 ver_ok, ver_out = await asyncio.to_thread(_run_python_snippet_sync, snippet)
             score, axes = self._score_branch(raw.get("scores"), ver_ok)
-            return {
+            node_obj = {
                 "id": nid,
                 "parent_id": parent_id,
                 "depth": d,
@@ -411,12 +425,20 @@ class CelestiaReasoner:
                 "verification_ok": ver_ok,
                 "verification_output": ver_out,
             }
+            self._emit(
+                eff_bus,
+                "celestia.tree.branch_done",
+                {"run_id": eff_run_id, "depth": d, "node": dict(node_obj)},
+            )
+            return node_obj
 
         d1_nodes = list(
             await asyncio.gather(
                 *(_eval_one(i, name, hint, 1, None, "") for i, (name, hint) in enumerate(selected_strats))
             )
         )
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("Tree-of-Thought cancelled")
         # Prune lowest-scoring branch(es), keeping top candidate(s)
         ranked_d1 = sorted(d1_nodes, key=lambda x: x["score"], reverse=True)
         for weak in ranked_d1[max(1, len(ranked_d1) - 1) :]:
@@ -428,12 +450,14 @@ class CelestiaReasoner:
         self._emit(
             eff_bus,
             "celestia.tree.update",
-            {"run_id": run_id, "phase": "scored", "depth": 1, "nodes": list(nodes)},
+            {"run_id": eff_run_id, "phase": "scored", "depth": 1, "nodes": list(nodes)},
         )
 
         # Deeper refinement iterations on the top candidate
         best_node = ranked_d1[0]
         for cur_d in range(2, n_depth + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("Tree-of-Thought cancelled")
             refined = await _eval_one(
                 0,
                 f"{best_node['strategy']} (Refined)",
@@ -451,7 +475,7 @@ class CelestiaReasoner:
             self._emit(
                 eff_bus,
                 "celestia.tree.update",
-                {"run_id": run_id, "phase": "refined", "depth": cur_d, "winner_id": best_node["id"]},
+                {"run_id": eff_run_id, "phase": "refined", "depth": cur_d, "winner_id": best_node["id"], "nodes": list(nodes)},
             )
 
         confidence = max(10, min(100, int(round(best_node["score"]))))
@@ -490,7 +514,7 @@ class CelestiaReasoner:
 
         result = {
             "ok": True,
-            "run_id": run_id,
+            "run_id": eff_run_id,
             "problem": clean_problem,
             "winner_id": best_node["id"],
             "confidence": confidence,

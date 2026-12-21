@@ -16,7 +16,7 @@ import uuid
 
 from core.bus import Event, Priority
 from core.router_intel import estimate_cost_usd
-from core.shades import HeavenlyPrinciples, SHADE_DOSSIERS, SHADE_IDS, strip_shade_stance_tag
+from core.shades import HeavenlyPrinciples, SHADE_DOSSIERS, SHADE_IDS, ShadeStreamSanitizer, strip_shade_stance_tag
 from core.tools.policy import normalize_trust_mode
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
@@ -53,6 +53,8 @@ class ActiveMeetingHandle:
     record: dict[str, Any]
     intervention_queue: list[dict[str, Any]] = field(default_factory=list)
     supervised: bool = False
+    run_id: str | None = None
+    turn_seq: int = 0
 
 
 class ShadeConclaveManager:
@@ -347,7 +349,13 @@ class ShadeConclaveManager:
         meeting_id: str = "ephemeral",
         brain: Any = None,
         runner: Any = None,
+        turn_seq: int = 0,
+        run_id: str | None = None,
+        cancel_event: asyncio.Event | None = None,
+        on_turn_delta: Any = None,
     ) -> dict[str, Any]:
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("Conclave turn cancelled")
         is_hp = speaker_id == "heavenly_principles"
         s = (
             {"mood_state": "sovereign_pride", "name": "The Heavenly Principles"}
@@ -368,6 +376,8 @@ class ShadeConclaveManager:
             tok_out = max(12, len(text) // 4)
             provider_label = "runner"
             model_label = "runner-nano"
+            if callable(on_turn_delta) and text:
+                on_turn_delta(text)
         elif brain is not None and self._hp._has_live_cloud_key(brain):
             from core.brain import BrainContext
 
@@ -407,21 +417,45 @@ class ShadeConclaveManager:
                 )
             )
             try:
+                want_stream = callable(on_turn_delta) and hasattr(brain, "respond_with_tools")
                 bctx = BrainContext(
                     surface="bubble",
-                    thread_id=f"conclave_{meeting_id}_{speaker_id}_r{round_num}",
+                    thread_id=f"conclave_{meeting_id}_{speaker_id}_r{round_num}_{turn_seq}",
                     active_shade_id=speaker_id,
                     system_prompt_override=sys_prompt,
                     isolate_from_kiri_persona=True,
                     speaker_label=self._entity_name(speaker_id),
+                    stream_mode=want_stream,
+                    cancel_event=cancel_event,
                 )
-                resp = await brain.respond(
-                    prompt,
-                    context=bctx,
-                    mode="tutor" if is_hp else "banter",
-                    is_user_reply=False,
-                    include_history=False,
-                )
+                if want_stream:
+                    sanitizer = ShadeStreamSanitizer(on_turn_delta)
+                    rwt_kw: dict[str, Any] = {
+                        "context": bctx,
+                        "registry": None,
+                        "tool_ctx": None,
+                        "mode": "tutor" if is_hp else "banter",
+                        "allow_tools": False,
+                        "is_user_reply": False,
+                        "on_text_delta": sanitizer,
+                    }
+                    try:
+                        if "model_tier" in inspect.signature(brain.respond_with_tools).parameters:
+                            rwt_kw["model_tier"] = tier
+                    except (TypeError, ValueError):
+                        pass
+                    resp = await brain.respond_with_tools(prompt, **rwt_kw)
+                    sanitizer.flush()
+                else:
+                    resp = await brain.respond(
+                        prompt,
+                        context=bctx,
+                        mode="tutor" if is_hp else "banter",
+                        is_user_reply=False,
+                        include_history=False,
+                    )
+                if getattr(resp, "cancelled", False) or (cancel_event is not None and cancel_event.is_set()):
+                    raise asyncio.CancelledError("Conclave turn cancelled")
                 if getattr(resp, "provider", "") == "local_fallback":
                     text = (
                         self._hp.offline_sovereign_reply(topic)
@@ -443,6 +477,8 @@ class ShadeConclaveManager:
                     tok_out = int(getattr(resp, "completion_tokens", 48) or 48)
                     provider_label = str(getattr(resp, "provider", "") or "deepseek").strip().lower() or "deepseek"
                     model_label = str(getattr(resp, "model", tier) or tier)
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 text = (
                     self._hp.offline_sovereign_reply(topic)
@@ -471,9 +507,12 @@ class ShadeConclaveManager:
                     rejected_names=rejected_names,
                 )
             )
+            if callable(on_turn_delta) and text:
+                on_turn_delta(text)
 
         return {
             "round": round_num,
+            "turn_seq": turn_seq,
             "ts": _now_iso(),
             "speaker_id": speaker_id,
             "mood_state": s["mood_state"],
@@ -641,7 +680,7 @@ class ShadeConclaveManager:
     # Calling Meetings & Audiences
     # ------------------------------------------------------------------
 
-    async def call_meeting(
+    def prepare_meeting(
         self,
         caller_id: str,
         invitee_ids: Sequence[str],
@@ -650,20 +689,18 @@ class ShadeConclaveManager:
         supervised: bool = False,
         max_rounds: int = 3,
         trigger: str = "manual",
-        brain: Any = None,
-        runner: Any = None,
-        registry: ToolRegistry | None = None,
-        tool_ctx: ToolContext | None = None,
-        auto_approve: bool = False,
-    ) -> dict[str, Any]:
+        purpose: str | None = None,
+        meeting_id: str | None = None,
+        run_id: str | None = None,
+    ) -> ActiveMeetingHandle:
+        """Synchronously validate & register an ActiveMeetingHandle before returning HTTP 202 so live interventions never 404."""
         c_id = self._resolve_entity(caller_id)
         eff_supervised = bool(supervised or c_id == "heavenly_principles")
         convene_gate = self.evaluate_convene_request(c_id, supervised=eff_supervised)
         if not convene_gate["approved"]:
             raise ValueError(convene_gate["reason"])
         clean_topic = str(topic or "Celestia status review").strip()
-        meeting_id = f"mtg_{uuid.uuid4().hex[:8]}"
-        t0_mono = time.monotonic()
+        eff_mid = str(meeting_id or "").strip() or f"mtg_{uuid.uuid4().hex[:8]}"
         ts_start = _now_iso()
 
         clean_invitees: list[str] = []
@@ -678,9 +715,10 @@ class ShadeConclaveManager:
             else ("supervised_conclave" if eff_supervised else "unsupervised_conclave")
         )
         approval_auth, _approver_id = self._resolve_approval_authority(mode, c_id)
+        eff_rounds = max(1, min(4, int(max_rounds or 3)))
 
         record: dict[str, Any] = {
-            "id": meeting_id,
+            "id": eff_mid,
             "revision": 1,
             "ts_start": ts_start,
             "ts_end": ts_start,
@@ -693,9 +731,10 @@ class ShadeConclaveManager:
             "supervised": eff_supervised,
             "approval_authority": approval_auth,
             "convene_approved_by": convene_gate["approved_by"],
-            "purpose": "conclave" if c_id != "heavenly_principles" else "counsel",
+            "purpose": str(purpose or ("conclave" if c_id != "heavenly_principles" else "counsel")).strip().lower(),
             "topic": clean_topic,
-            "status": "streaming",
+            "status": "inviting",
+            "max_rounds": eff_rounds,
             "rsvps": {},
             "transcript": [],
             "interventions": [],
@@ -705,22 +744,87 @@ class ShadeConclaveManager:
             "token_usage": {"model": "nano", "tier": "nano", "total_tokens": 0, "est_usd": 0.0},
         }
 
-        handle = ActiveMeetingHandle(meeting_id=meeting_id, record=record, supervised=eff_supervised)
+        handle = ActiveMeetingHandle(
+            meeting_id=eff_mid,
+            record=record,
+            supervised=eff_supervised,
+            run_id=(str(run_id).strip() if run_id else None),
+            turn_seq=0,
+        )
         with self._lock:
-            self._active_meetings[meeting_id] = handle
+            self._active_meetings[eff_mid] = handle
+
+        self._emit(
+            "celestia.meeting.invite",
+            {
+                "meeting_id": eff_mid,
+                "run_id": handle.run_id,
+                "mode": mode,
+                "caller_id": c_id,
+                "invitee_ids": clean_invitees,
+                "supervised": eff_supervised,
+                "topic": clean_topic,
+                "max_rounds": eff_rounds,
+            },
+        )
+        return handle
+
+    async def call_meeting(
+        self,
+        caller_id: str,
+        invitee_ids: Sequence[str],
+        topic: str,
+        *,
+        supervised: bool = False,
+        max_rounds: int = 3,
+        trigger: str = "manual",
+        brain: Any = None,
+        runner: Any = None,
+        registry: ToolRegistry | None = None,
+        tool_ctx: ToolContext | None = None,
+        auto_approve: bool = False,
+        prepared_handle: ActiveMeetingHandle | None = None,
+        meeting_id: str | None = None,
+        run_id: str | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> dict[str, Any]:
+        t0_mono = time.monotonic()
+        if prepared_handle is not None:
+            handle = prepared_handle
+            record = handle.record
+            meeting_id = handle.meeting_id
+            c_id = str(record["caller_id"])
+            clean_invitees = list(record["invitee_ids"])
+            clean_topic = str(record["topic"])
+            eff_supervised = bool(record["supervised"])
+            mode = str(record["mode"])
+            if run_id and not handle.run_id:
+                handle.run_id = str(run_id).strip()
+        else:
+            handle = self.prepare_meeting(
+                caller_id,
+                invitee_ids,
+                topic,
+                supervised=supervised,
+                max_rounds=max_rounds,
+                trigger=trigger,
+                meeting_id=meeting_id,
+                run_id=run_id,
+            )
+            record = handle.record
+            meeting_id = handle.meeting_id
+            c_id = str(record["caller_id"])
+            clean_invitees = list(record["invitee_ids"])
+            clean_topic = str(record["topic"])
+            eff_supervised = bool(record["supervised"])
+            mode = str(record["mode"])
+
+        eff_run_id = handle.run_id
+        record["status"] = "streaming"
 
         try:
-            self._emit(
-                "celestia.meeting.invite",
-                {
-                    "meeting_id": meeting_id,
-                    "mode": mode,
-                    "caller_id": c_id,
-                    "invitee_ids": clean_invitees,
-                    "supervised": eff_supervised,
-                    "topic": clean_topic,
-                },
-            )
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("Conclave cancelled")
 
             rejected_names: list[str] = []
             for iid in clean_invitees:
@@ -730,6 +834,7 @@ class ShadeConclaveManager:
                     "celestia.meeting.rsvp",
                     {
                         "meeting_id": meeting_id,
+                        "run_id": eff_run_id,
                         "shade_id": iid,
                         "decision": rsvp["decision"],
                         "reply": rsvp["reply"],
@@ -760,9 +865,11 @@ class ShadeConclaveManager:
             if not non_caller_attendees:
                 record["status"] = "all_rejected"
                 if c_id in SHADE_IDS:
+                    handle.turn_seq += 1
                     remark = f"Chamber empty ({', '.join(rejected_names) or 'no attendees'} declined). Logging the snub and moving on."
                     t_entry = {
                         "round": 1,
+                        "turn_seq": handle.turn_seq,
                         "ts": _now_iso(),
                         "speaker_id": c_id,
                         "mood_state": self._hp.get_shade(c_id)["mood_state"],
@@ -777,7 +884,9 @@ class ShadeConclaveManager:
                         "celestia.meeting.turn",
                         {
                             "meeting_id": meeting_id,
+                            "run_id": eff_run_id,
                             "round": 1,
+                            "turn_seq": handle.turn_seq,
                             "speaker_id": c_id,
                             "mood_state": t_entry["mood_state"],
                             "tier": "nano",
@@ -785,7 +894,7 @@ class ShadeConclaveManager:
                         },
                     )
             else:
-                eff_rounds = max(1, min(4, int(max_rounds)))
+                eff_rounds = max(1, min(4, int(record.get("max_rounds") or max_rounds or 3)))
                 speakers = list(record["attendees"])
                 total_in = 0
                 total_out = 0
@@ -795,9 +904,12 @@ class ShadeConclaveManager:
                 )
                 last_model = "deepseek-flash"
                 last_intervention_note = ""
+                last_intervention_actor = "heavenly_principles"
 
                 for rnd in range(1, eff_rounds + 1):
                     for spk in speakers:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise asyncio.CancelledError("Conclave cancelled")
                         # Drain live mid-stream interventions queued by the user
                         while handle.intervention_queue:
                             iv = handle.intervention_queue.pop(0)
@@ -805,9 +917,41 @@ class ShadeConclaveManager:
                             handle.supervised = True
                             record["interventions"].append(iv)
                             last_intervention_note = iv.get("statement") or iv.get("edict_text") or ""
+                            last_intervention_actor = str(iv.get("actor") or "heavenly_principles")
                             self._emit(
                                 "celestia.meeting.intervened",
-                                {"meeting_id": meeting_id, "intervention": iv},
+                                {"meeting_id": meeting_id, "run_id": eff_run_id, "intervention": iv},
+                                priority=Priority.HIGH,
+                            )
+
+                        handle.turn_seq += 1
+                        cur_seq = handle.turn_seq
+                        self._emit(
+                            "celestia.meeting.speaker_started",
+                            {
+                                "meeting_id": meeting_id,
+                                "run_id": eff_run_id,
+                                "round": rnd,
+                                "max_rounds": eff_rounds,
+                                "speaker_id": spk,
+                                "turn_seq": cur_seq,
+                            },
+                            priority=Priority.HIGH,
+                        )
+
+                        def _emit_turn_delta(delta: str, _rnd: int = rnd, _spk: str = spk, _seq: int = cur_seq) -> None:
+                            if not delta:
+                                return
+                            self._emit(
+                                "celestia.meeting.turn_delta",
+                                {
+                                    "meeting_id": meeting_id,
+                                    "run_id": eff_run_id,
+                                    "round": _rnd,
+                                    "speaker_id": _spk,
+                                    "turn_seq": _seq,
+                                    "delta": delta,
+                                },
                                 priority=Priority.HIGH,
                             )
 
@@ -819,10 +963,15 @@ class ShadeConclaveManager:
                             transcript_tail=record["transcript"],
                             purpose=record["purpose"],
                             intervention_note=last_intervention_note,
+                            intervention_actor=last_intervention_actor,
                             rejected_names=rejected_names,
                             meeting_id=meeting_id,
                             brain=brain,
                             runner=runner,
+                            turn_seq=cur_seq,
+                            run_id=eff_run_id,
+                            cancel_event=cancel_event,
+                            on_turn_delta=_emit_turn_delta,
                         )
                         last_intervention_note = ""
                         record["transcript"].append(turn)
@@ -835,7 +984,9 @@ class ShadeConclaveManager:
                             "celestia.meeting.turn",
                             {
                                 "meeting_id": meeting_id,
+                                "run_id": eff_run_id,
                                 "round": rnd,
+                                "turn_seq": cur_seq,
                                 "speaker_id": spk,
                                 "mood_state": turn["mood_state"],
                                 "stance": turn.get("stance", "accept"),
@@ -931,6 +1082,10 @@ class ShadeConclaveManager:
         registry: ToolRegistry | None = None,
         tool_ctx: ToolContext | None = None,
         auto_approve: bool = False,
+        prepared_handle: ActiveMeetingHandle | None = None,
+        meeting_id: str | None = None,
+        run_id: str | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> dict[str, Any]:
         targets: list[str] = []
         for raw_t in target_shade_ids:
@@ -954,6 +1109,10 @@ class ShadeConclaveManager:
             registry=registry,
             tool_ctx=tool_ctx,
             auto_approve=auto_approve,
+            prepared_handle=prepared_handle,
+            meeting_id=meeting_id,
+            run_id=run_id,
+            cancel_event=cancel_event,
         )
         meeting["purpose"] = clean_purpose
 
@@ -1505,6 +1664,9 @@ class ShadeConclaveManager:
     def get_meeting(self, meeting_id: str) -> dict[str, Any] | None:
         mid = str(meeting_id or "").strip()
         with self._lock:
+            active_handle = self._active_meetings.get(mid)
+            if active_handle is not None:
+                return json.loads(json.dumps(active_handle.record))
             rec = self._meetings_by_id.get(mid)
             if rec is None:
                 return None
@@ -1523,7 +1685,10 @@ class ShadeConclaveManager:
         offset: int = 0,
     ) -> dict[str, Any]:
         with self._lock:
-            all_recs = [json.loads(json.dumps(r)) for r in self._meetings_by_id.values()]
+            merged: dict[str, dict[str, Any]] = {mid: r for mid, r in self._meetings_by_id.items()}
+            for mid, handle in self._active_meetings.items():
+                merged[mid] = handle.record
+            all_recs = [json.loads(json.dumps(r)) for r in merged.values()]
 
         all_recs.sort(key=lambda r: (str(r.get("ts_start") or ""), str(r.get("id") or "")), reverse=True)
         q = str(search or "").strip().lower()

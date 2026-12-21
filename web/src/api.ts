@@ -2,6 +2,7 @@ import type {
   ArenaRunResult,
   AttachmentMeta,
   AutomationItem,
+  CelestiaJobSnapshot,
   CelestiaTreeRun,
   CheckpointInfo,
   ChronicleEvent,
@@ -52,27 +53,70 @@ import type {
   WorkspaceTreeEntry,
 } from "./types";
 
-async function req<T>(path: string, init?: RequestInit): Promise<T> {
+export interface ReqOpts {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+async function req<T>(path: string, init?: RequestInit & ReqOpts): Promise<T> {
   const headers: Record<string, string> = {};
   if (init?.body !== undefined && !(init.body instanceof FormData)) {
     headers["Content-Type"] = "application/json";
   }
-  const res = await fetch(path, {
-    ...init,
-    headers: { ...headers, ...((init?.headers as Record<string, string>) || {}) },
-  });
-  if (!res.ok) {
-    const txt = await res.text().catch(() => "");
-    let msg = txt || res.statusText;
-    try {
-      const parsed = JSON.parse(txt) as { error?: string };
-      if (parsed?.error) msg = parsed.error;
-    } catch {
-      // keep raw message
+  const method = String(init?.method || "GET").toUpperCase();
+  const defaultTimeout = method === "GET" || method === "PATCH" || method === "DELETE" ? 20_000 : 450_000;
+  const timeoutMs = init?.timeoutMs ?? defaultTimeout;
+
+  const ctrl = new AbortController();
+  let timedOut = false;
+  let timer: number | null = null;
+  const extSig = init?.signal;
+  const onExtAbort = () => ctrl.abort(extSig?.reason);
+  if (extSig) {
+    if (extSig.aborted) {
+      ctrl.abort(extSig.reason);
+    } else {
+      extSig.addEventListener("abort", onExtAbort, { once: true });
     }
-    throw new Error(`HTTP ${res.status}: ${msg}`);
   }
-  return (await res.json()) as T;
+  if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+    timer = window.setTimeout(() => {
+      timedOut = true;
+      ctrl.abort(new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`));
+    }, timeoutMs);
+  }
+
+  try {
+    const { timeoutMs: _omitTimeout, signal: _omitSignal, ...fetchInit } = init || {};
+    const res = await fetch(path, {
+      ...fetchInit,
+      signal: ctrl.signal,
+      headers: { ...headers, ...((init?.headers as Record<string, string>) || {}) },
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => "");
+      let msg = txt || res.statusText;
+      try {
+        const parsed = JSON.parse(txt) as { error?: string };
+        if (parsed?.error) msg = parsed.error;
+      } catch {
+        // keep raw message
+      }
+      throw new Error(`HTTP ${res.status}: ${msg}`);
+    }
+    return (await res.json()) as T;
+  } catch (err) {
+    if (timedOut) {
+      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`);
+    }
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new Error("Request cancelled");
+    }
+    throw err;
+  } finally {
+    if (timer !== null) window.clearTimeout(timer);
+    if (extSig) extSig.removeEventListener("abort", onExtAbort);
+  }
 }
 
 export interface RunsResponse {
@@ -537,89 +581,129 @@ export const api = {
     }),
 
   // v9 CELESTIA: Tree-of-Thought, Arena, Neural Foresight & Prompt Evolver
-  celestiaReason: (payload: {
-    problem: string;
-    branches?: number;
-    depth?: number;
-    verify_code?: boolean;
-    workspace?: string;
-    thread_id?: string;
-    persist_chat?: boolean;
-  }) =>
-    req<{ ok: boolean; result: CelestiaTreeRun; artifact?: Record<string, unknown> | null }>(
-      "/api/celestia/reason",
-      { method: "POST", body: JSON.stringify(payload) }
-    ),
-  celestiaHistory: (limit = 20) =>
-    req<{ ok: boolean; runs: CelestiaTreeRun[] }>(`/api/celestia/history?limit=${limit}`),
+  celestiaReason: (
+    payload: {
+      problem: string;
+      branches?: number;
+      depth?: number;
+      verify_code?: boolean;
+      workspace?: string;
+      thread_id?: string;
+      persist_chat?: boolean;
+      run_id?: string;
+      async_mode?: boolean;
+    },
+    opts?: ReqOpts
+  ) =>
+    req<{
+      ok: boolean;
+      accepted?: boolean;
+      run_id?: string;
+      result?: CelestiaTreeRun;
+      artifact?: Record<string, unknown> | null;
+    }>("/api/celestia/reason", { method: "POST", body: JSON.stringify(payload), ...opts }),
+  celestiaHistory: (limit = 20, opts?: ReqOpts) =>
+    req<{ ok: boolean; runs: CelestiaTreeRun[] }>(`/api/celestia/history?limit=${limit}`, opts),
 
-  celestiaArenaRun: (payload: {
-    target: string;
-    kind?: "code" | "architecture" | "claim";
-    test_code?: string;
-    thread_id?: string;
-  }) =>
-    req<{ ok: boolean; result: ArenaRunResult; artifact?: Record<string, unknown> | null }>(
-      "/api/celestia/arena/run",
-      { method: "POST", body: JSON.stringify(payload) }
-    ),
-  celestiaArenaHistory: (limit = 20) =>
-    req<{ ok: boolean; runs: ArenaRunResult[] }>(`/api/celestia/arena/history?limit=${limit}`),
+  celestiaArenaRun: (
+    payload: {
+      target: string;
+      kind?: "code" | "architecture" | "claim";
+      test_code?: string;
+      thread_id?: string;
+      run_id?: string;
+      async_mode?: boolean;
+    },
+    opts?: ReqOpts
+  ) =>
+    req<{
+      ok: boolean;
+      accepted?: boolean;
+      run_id?: string;
+      result?: ArenaRunResult;
+      artifact?: Record<string, unknown> | null;
+    }>("/api/celestia/arena/run", { method: "POST", body: JSON.stringify(payload), ...opts }),
+  celestiaArenaHistory: (limit = 20, opts?: ReqOpts) =>
+    req<{ ok: boolean; runs: ArenaRunResult[] }>(`/api/celestia/arena/history?limit=${limit}`, opts),
 
-  celestiaForesight: (workspace = "", limit = 6) => {
+  celestiaForesight: (workspace = "", limit = 6, opts?: ReqOpts) => {
     const p = new URLSearchParams({ limit: String(limit) });
     if (workspace) p.set("workspace", workspace);
     return req<{ ok: boolean; predictions: ForesightPrediction[]; weights: ForesightWeight[] }>(
-      `/api/celestia/foresight?${p.toString()}`
+      `/api/celestia/foresight?${p.toString()}`,
+      opts
     );
   },
-  celestiaForesightFeedback: (payload: { prediction_id: string; action_kind: string; accepted: boolean }) =>
+  celestiaForesightFeedback: (payload: { prediction_id: string; action_kind: string; accepted: boolean }, opts?: ReqOpts) =>
     req<{ ok: boolean; weights: ForesightWeight[] }>("/api/celestia/foresight/feedback", {
       method: "POST",
       body: JSON.stringify(payload),
+      ...opts,
     }),
 
-  celestiaEvolverStatus: () => req<{ ok: boolean } & EvolverStatus>("/api/celestia/evolver/status"),
-  celestiaEvolverEvolve: (domain: string) =>
-    req<{ ok: boolean; evolution?: Record<string, unknown>; status?: EvolverStatus }>(
-      "/api/celestia/evolver/evolve",
-      { method: "POST", body: JSON.stringify({ domain }) }
-    ),
-  celestiaEvolverRollback: (domain: string, target_genome_id?: number) =>
+  celestiaEvolverStatus: (opts?: ReqOpts) => req<{ ok: boolean } & EvolverStatus>("/api/celestia/evolver/status", opts),
+  celestiaEvolverEvolve: (
+    domainOrPayload: string | { domain: string; run_id?: string; async_mode?: boolean },
+    opts?: ReqOpts
+  ) => {
+    const body = typeof domainOrPayload === "string" ? { domain: domainOrPayload } : domainOrPayload;
+    return req<{
+      ok: boolean;
+      accepted?: boolean;
+      run_id?: string;
+      evolution?: Record<string, unknown>;
+      status?: EvolverStatus;
+    }>("/api/celestia/evolver/evolve", { method: "POST", body: JSON.stringify(body), ...opts });
+  },
+  celestiaEvolverRollback: (domain: string, target_genome_id?: number, opts?: ReqOpts) =>
     req<{ ok: boolean; rollback?: Record<string, unknown>; status?: EvolverStatus }>(
       "/api/celestia/evolver/rollback",
-      { method: "POST", body: JSON.stringify({ domain, ...(target_genome_id ? { target_genome_id } : {}) }) }
+      { method: "POST", body: JSON.stringify({ domain, ...(target_genome_id ? { target_genome_id } : {}) }), ...opts }
     ),
 
   // v10 OUROBOROS: Self-Sustaining Metabolism, Immune System, Compute Governor & Capability Sentinel
-  ouroborosOverview: () => req<OuroborosOverview>("/api/ouroboros/overview"),
-  ouroborosRunCycle: (payload: { trigger?: string; workspace_path?: string } = {}) =>
-    req<{ ok: boolean; cycle?: Record<string, unknown>; status?: Record<string, unknown> }>(
-      "/api/ouroboros/cycle",
-      { method: "POST", body: JSON.stringify(payload) }
-    ),
-  ouroborosConfig: (payload: { enabled?: boolean; cadence_s?: number }) =>
+  ouroborosOverview: (opts?: ReqOpts) => req<OuroborosOverview>("/api/ouroboros/overview", opts),
+  ouroborosRunCycle: (
+    payload: { trigger?: string; workspace_path?: string; run_id?: string; async_mode?: boolean } = {},
+    opts?: ReqOpts
+  ) =>
+    req<{
+      ok: boolean;
+      accepted?: boolean;
+      run_id?: string;
+      cycle?: Record<string, unknown>;
+      status?: Record<string, unknown>;
+    }>("/api/ouroboros/cycle", { method: "POST", body: JSON.stringify(payload), ...opts }),
+  ouroborosConfig: (payload: { enabled?: boolean; cadence_s?: number }, opts?: ReqOpts) =>
     req<{ ok: boolean; status?: Record<string, unknown> }>("/api/ouroboros/config", {
       method: "PATCH",
       body: JSON.stringify(payload),
+      ...opts,
     }),
-  immuneStatus: () => req<{ ok: boolean; status?: Record<string, unknown> }>("/api/immune/status"),
-  immuneHealNow: () =>
-    req<{ ok: boolean; result?: Record<string, unknown>; status?: Record<string, unknown> }>("/api/immune/heal", {
-      method: "POST",
-      body: JSON.stringify({}),
-    }),
-  governorStatus: () => req<{ ok: boolean; status?: Record<string, unknown> }>("/api/governor/status"),
-  governorConfig: (payload: { mode?: string; daily_budget_usd?: number }) =>
+  immuneStatus: (opts?: ReqOpts) => req<{ ok: boolean; status?: Record<string, unknown> }>("/api/immune/status", opts),
+  immuneHealNow: (payload: { run_id?: string; async_mode?: boolean } = {}, opts?: ReqOpts) =>
+    req<{
+      ok: boolean;
+      accepted?: boolean;
+      run_id?: string;
+      result?: Record<string, unknown>;
+      status?: Record<string, unknown>;
+    }>("/api/immune/heal", { method: "POST", body: JSON.stringify(payload), ...opts }),
+  governorStatus: (opts?: ReqOpts) => req<{ ok: boolean; status?: Record<string, unknown> }>("/api/governor/status", opts),
+  governorConfig: (payload: { mode?: string; daily_budget_usd?: number }, opts?: ReqOpts) =>
     req<{ ok: boolean; status?: Record<string, unknown> }>("/api/governor/config", {
       method: "PATCH",
       body: JSON.stringify(payload),
+      ...opts,
     }),
-  sentinelRun: () =>
-    req<{ ok: boolean; run?: Record<string, unknown>; history?: Record<string, unknown> }>("/api/sentinel/run", {
-      method: "POST",
-      body: JSON.stringify({}),
-    }),
+  sentinelRun: (payload: { run_id?: string; async_mode?: boolean } = {}, opts?: ReqOpts) =>
+    req<{
+      ok: boolean;
+      accepted?: boolean;
+      run_id?: string;
+      run?: Record<string, unknown>;
+      history?: Record<string, unknown>;
+    }>("/api/sentinel/run", { method: "POST", body: JSON.stringify(payload), ...opts }),
   sentinelHistory: (limit = 25) =>
     req<{ ok: boolean; latest?: Record<string, unknown> | null; trend?: Array<Record<string, unknown>>; runs?: Array<Record<string, unknown>> }>(
       `/api/sentinel/history?limit=${limit}`
@@ -819,7 +903,7 @@ export const api = {
   },
 
   // v11 THE HEAVENLY PRINCIPLES, Five Living Shades, Conclave Chronicle & Token Optimizer
-  shadesStatus: () => req<ShadesStatusResponse>("/api/shades/status"),
+  shadesStatus: (opts?: ReqOpts) => req<ShadesStatusResponse>("/api/shades/status", opts),
   invokeShade: (
     shadeId: string,
     body: {
@@ -829,28 +913,35 @@ export const api = {
       allow_exiled_dialogue?: boolean;
       record_chamber?: boolean;
       sovereign_authorized?: boolean;
-    }
+      run_id?: string;
+      async_mode?: boolean;
+    },
+    opts?: ReqOpts
   ) =>
     req<{
       ok: boolean;
-      shade_id: string;
-      name: string;
-      mood_state: string;
-      status: string;
+      accepted?: boolean;
+      run_id?: string;
+      entity_id?: string;
+      shade_id?: string;
+      name?: string;
+      mood_state?: string;
+      status?: string;
       stance?: string;
-      tier: string;
+      tier?: string;
       model?: string;
-      reply: string;
+      reply?: string;
       blocked_exile?: boolean;
-      tool_calls: number;
+      tool_calls?: number;
       shade_meta?: ShadeMessageMeta;
       status_snapshot?: Record<string, unknown>;
     }>(`/api/shades/${encodeURIComponent(shadeId)}/invoke`, {
       method: "POST",
       body: JSON.stringify(body),
+      ...opts,
     }),
 
-  getEntityConversation: (entityId: string) =>
+  getEntityConversation: (entityId: string, opts?: ReqOpts) =>
     req<{
       ok: boolean;
       entity_id: string;
@@ -864,48 +955,63 @@ export const api = {
         model?: string;
         ts: string;
       }>;
-    }>(`/api/shades/${encodeURIComponent(entityId)}/conversation`),
+    }>(`/api/shades/${encodeURIComponent(entityId)}/conversation`, opts),
 
-  clearEntityConversation: (entityId: string) =>
+  clearEntityConversation: (entityId: string, opts?: ReqOpts) =>
     req<{ ok: boolean; entity_id: string; messages: [] }>(
       `/api/shades/${encodeURIComponent(entityId)}/conversation`,
-      { method: "DELETE" }
+      { method: "DELETE", ...opts }
     ),
-  issueDecree: (body: { goal: string; shade_ids?: string[]; workspace_path?: string; thread_id?: string }) =>
+  issueDecree: (
+    body: { goal: string; shade_ids?: string[]; workspace_path?: string; thread_id?: string; run_id?: string; async_mode?: boolean },
+    opts?: ReqOpts
+  ) =>
     req<{
       ok: boolean;
-      decree_id: string;
-      mode: string;
-      goal: string;
-      participating_shades: string[];
-      exiled_takeovers: string[];
-      stages: Array<Record<string, unknown>>;
-      verdict: string;
+      accepted?: boolean;
+      run_id?: string;
+      decree_id?: string;
+      pipeline?: string[];
+      mode?: string;
+      goal?: string;
+      participating_shades?: string[];
+      exiled_takeovers?: string[];
+      stages?: Array<Record<string, unknown>>;
+      verdict?: string;
       reply?: string;
       shade_meta?: ShadeMessageMeta;
     }>("/api/shades/decree", {
       method: "POST",
       body: JSON.stringify(body),
+      ...opts,
     }),
-  shadeTribunal: (body: {
-    action: string;
-    shade_id?: string;
-    authority?: string;
-    transfer_to?: string;
-    reason?: string;
-    custom_challenge?: string;
-    reclaim_transferred?: boolean;
-    enabled?: boolean;
-  }) =>
+  shadeTribunal: (
+    body: {
+      action: string;
+      shade_id?: string;
+      authority?: string;
+      transfer_to?: string;
+      reason?: string;
+      custom_challenge?: string;
+      reclaim_transferred?: boolean;
+      enabled?: boolean;
+      run_id?: string;
+      async_mode?: boolean;
+    },
+    opts?: ReqOpts
+  ) =>
     req<{
       ok: boolean;
-      action: string;
+      accepted?: boolean;
+      run_id?: string;
+      action?: string;
       edict?: Record<string, unknown>;
       trial_result?: Record<string, unknown>;
-      status: ShadesStatusResponse;
+      status?: ShadesStatusResponse;
     }>("/api/shades/tribunal", {
       method: "POST",
       body: JSON.stringify(body),
+      ...opts,
     }),
   listShadeMeetings: (params?: {
     mode?: string;
@@ -945,28 +1051,52 @@ export const api = {
     const q = qs.toString();
     return req<{ ok: boolean; events: ChronicleEvent[] }>(`/api/shades/chronicle${q ? `?${q}` : ""}`);
   },
-  callShadeMeeting: (body: {
-    caller_id: string;
-    invitee_ids: string[];
-    topic: string;
-    supervised?: boolean;
-    max_rounds?: number;
-    auto_approve?: boolean;
-  }) =>
-    req<{ ok: boolean; meeting: MeetingRecord }>("/api/shades/meetings/call", {
+  callShadeMeeting: (
+    body: {
+      caller_id: string;
+      invitee_ids: string[];
+      topic: string;
+      supervised?: boolean;
+      max_rounds?: number;
+      auto_approve?: boolean;
+      run_id?: string;
+      async_mode?: boolean;
+    },
+    opts?: ReqOpts
+  ) =>
+    req<{
+      ok: boolean;
+      accepted?: boolean;
+      run_id?: string;
+      meeting_id?: string;
+      meeting?: MeetingRecord;
+    }>("/api/shades/meetings/call", {
       method: "POST",
       body: JSON.stringify(body),
+      ...opts,
     }),
-  conveneSovereignAudience: (body: {
-    target_shade_ids: string[];
-    purpose?: string;
-    agenda: string;
-    reward_or_discipline?: Record<string, unknown>;
-    auto_approve?: boolean;
-  }) =>
-    req<{ ok: boolean; meeting: MeetingRecord }>("/api/shades/meetings/audience", {
+  conveneSovereignAudience: (
+    body: {
+      target_shade_ids: string[];
+      purpose?: string;
+      agenda: string;
+      reward_or_discipline?: Record<string, unknown>;
+      auto_approve?: boolean;
+      run_id?: string;
+      async_mode?: boolean;
+    },
+    opts?: ReqOpts
+  ) =>
+    req<{
+      ok: boolean;
+      accepted?: boolean;
+      run_id?: string;
+      meeting_id?: string;
+      meeting?: MeetingRecord;
+    }>("/api/shades/meetings/audience", {
       method: "POST",
       body: JSON.stringify(body),
+      ...opts,
     }),
   interveneShadeMeeting: (
     meetingId: string,
@@ -978,12 +1108,19 @@ export const api = {
       transfer_to?: string;
       statement?: string;
       reason?: string;
-    }
+      run_id?: string;
+      async_mode?: boolean;
+    },
+    opts?: ReqOpts
   ) =>
     req<{
       ok: boolean;
-      meeting: MeetingRecord;
-      intervention: Record<string, unknown>;
+      accepted?: boolean;
+      run_id?: string;
+      meeting_id?: string;
+      live_queued?: boolean;
+      meeting?: MeetingRecord;
+      intervention?: Record<string, unknown>;
       reaction_turn?: Record<string, unknown>;
       accord_result?: Record<string, unknown>;
       blocked_plan_mode?: boolean;
@@ -993,45 +1130,71 @@ export const api = {
     }>(`/api/shades/meetings/${encodeURIComponent(meetingId)}/intervene`, {
       method: "POST",
       body: JSON.stringify(body),
+      ...opts,
     }),
-  celestiaAutonomyStatus: () =>
-    req<{ ok: boolean; status: import("./types").CelestiaAutonomyStatus }>("/api/celestia/autonomy/status"),
-  celestiaAutonomyConfig: (patch: {
-    enabled?: boolean;
-    oversight_cadence_s?: number;
-    shade_pulse_cadence_s?: number;
-    conclave_cadence_s?: number;
-    auto_approve_accords?: boolean;
-    auto_remediate?: boolean;
-  }) =>
+  celestiaAutonomyStatus: (opts?: ReqOpts) =>
+    req<{ ok: boolean; status: import("./types").CelestiaAutonomyStatus }>("/api/celestia/autonomy/status", opts),
+  celestiaAutonomyConfig: (
+    patch: {
+      enabled?: boolean;
+      oversight_cadence_s?: number;
+      shade_pulse_cadence_s?: number;
+      conclave_cadence_s?: number;
+      auto_approve_accords?: boolean;
+      auto_remediate?: boolean;
+    },
+    opts?: ReqOpts
+  ) =>
     req<{ ok: boolean; status: import("./types").CelestiaAutonomyStatus }>("/api/celestia/autonomy/config", {
       method: "PATCH",
       body: JSON.stringify(patch),
+      ...opts,
     }),
-  celestiaRunOversight: (body: { trigger?: string; workspace_path?: string } = {}) =>
+  celestiaRunOversight: (
+    body: { trigger?: string; workspace_path?: string; run_id?: string; async_mode?: boolean } = {},
+    opts?: ReqOpts
+  ) =>
     req<{
       ok: boolean;
-      report: import("./types").OversightReport;
-      status: import("./types").CelestiaAutonomyStatus;
+      accepted?: boolean;
+      run_id?: string;
+      report?: import("./types").OversightReport;
+      status?: import("./types").CelestiaAutonomyStatus;
     }>("/api/celestia/autonomy/oversight", {
       method: "POST",
       body: JSON.stringify(body),
+      ...opts,
     }),
-  celestiaTriggerPulse: (body: {
-    kind: "shade" | "conclave";
-    shade_id?: string;
-    caller_id?: string;
-    invitee_ids?: string[];
-    summary?: string;
-  }) =>
+  celestiaTriggerPulse: (
+    body: {
+      kind: "shade" | "conclave";
+      shade_id?: string;
+      caller_id?: string;
+      invitee_ids?: string[];
+      summary?: string;
+      run_id?: string;
+      async_mode?: boolean;
+    },
+    opts?: ReqOpts
+  ) =>
     req<{
       ok: boolean;
-      result: Record<string, unknown>;
-      status: import("./types").CelestiaAutonomyStatus;
+      accepted?: boolean;
+      run_id?: string;
+      result?: Record<string, unknown>;
+      status?: import("./types").CelestiaAutonomyStatus;
     }>("/api/celestia/autonomy/pulse", {
       method: "POST",
       body: JSON.stringify(body),
+      ...opts,
     }),
+  celestiaJobs: (limit = 40, opts?: ReqOpts) =>
+    req<{ ok: boolean; jobs: CelestiaJobSnapshot[] }>(`/api/celestia/jobs?limit=${limit}`, opts),
+  cancelCelestiaJob: (runId: string, opts?: ReqOpts) =>
+    req<{ ok: boolean; run_id: string; cancelled: boolean; status?: string; error?: string }>(
+      `/api/celestia/jobs/${encodeURIComponent(runId)}/cancel`,
+      { method: "POST", body: JSON.stringify({}), ...opts }
+    ),
   celestiaBlackboardList: (params?: { status?: string; target_shade_id?: string; kind?: string; limit?: number }) => {
     const qs = new URLSearchParams();
     if (params?.status) qs.set("status", params.status);

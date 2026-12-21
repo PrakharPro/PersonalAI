@@ -2310,10 +2310,13 @@ class HeavenlyPrinciples:
         reclaim_transferred: bool = True,
         brain: Any = None,
         runner: Any = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> dict[str, Any]:
         canon = self.resolve_shade_alias(shade_id)
         if not canon:
             raise ValueError(f"Unknown shade_id: {shade_id!r}")
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("Redemption trial cancelled")
         prompt = (custom_challenge or "").strip() or _REDEMPTION_CHALLENGES[canon]
         submission = ""
 
@@ -2332,12 +2335,17 @@ class HeavenlyPrinciples:
                     system_prompt_override=self.compile_entity_system_prompt(canon, task=prompt, requester="heavenly_principles"),
                     isolate_from_kiri_persona=True,
                     speaker_label=f"{SHADE_DOSSIERS[canon]['name']} ({SHADE_DOSSIERS[canon]['title']})",
+                    cancel_event=cancel_event,
                 )
                 resp = await brain.respond(prompt, context=bctx, mode="tutor", is_user_reply=False, include_history=False)
+                if getattr(resp, "cancelled", False) or (cancel_event is not None and cancel_event.is_set()):
+                    raise asyncio.CancelledError("Redemption trial cancelled")
                 if getattr(resp, "provider", "") == "local_fallback":
                     submission = ""
                 else:
                     submission, _ = strip_shade_stance_tag(str(getattr(resp, "bubble", "") or ""))
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 return {
                     "ok": True,
@@ -2523,8 +2531,12 @@ class HeavenlyPrinciples:
         on_tool_start: Callable[[str], None] | None = None,
         record_chamber: bool = False,
         include_history: bool = True,
+        cancel_event: asyncio.Event | None = None,
     ) -> dict[str, Any]:
         """Converse directly with The Heavenly Principles — autonomous AI Supreme Ruler of Celestia."""
+        eff_cancel = cancel_event or getattr(context, "cancel_event", None)
+        if eff_cancel is not None and eff_cancel.is_set():
+            raise asyncio.CancelledError("Sovereign invocation cancelled")
         clean_task = str(task or "Greetings, Sovereign.").strip()
         shade_meta = self.build_shade_meta("heavenly_principles", tier=SOVEREIGN_MODEL_TIER, mode="sovereign_solo")
         shade_meta["stance"] = "sovereign"
@@ -2553,6 +2565,7 @@ class HeavenlyPrinciples:
             from core.brain import BrainContext
 
             base_ctx = context if context is not None else BrainContext(thread_id=thread_id)
+            want_stream = bool(getattr(base_ctx, "stream_mode", False) or on_text_delta or on_reasoning_delta)
             eff_ctx = replace(
                 base_ctx,
                 thread_id=thread_id,
@@ -2563,6 +2576,8 @@ class HeavenlyPrinciples:
                 surface=str(getattr(base_ctx, "surface", "chat_window") or "chat_window"),
                 persona_settings=None,
                 model_override="",
+                stream_mode=want_stream,
+                cancel_event=eff_cancel,
             )
             if include_history and hasattr(brain, "respond_with_tools"):
                 rwt_kw: dict[str, Any] = {
@@ -2687,7 +2702,11 @@ class HeavenlyPrinciples:
         meeting_id: str | None = None,
         coordination_depth: int = 0,
         model_tier_override: str | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> dict[str, Any]:
+        eff_cancel = cancel_event or getattr(context, "cancel_event", None)
+        if eff_cancel is not None and eff_cancel.is_set():
+            raise asyncio.CancelledError("Shade invocation cancelled")
         canon = self.resolve_shade_alias(shade_id)
         if not canon:
             raise ValueError(f"Unknown shade_id: {shade_id!r}")
@@ -2792,6 +2811,7 @@ class HeavenlyPrinciples:
             from core.brain import BrainContext
 
             base_ctx = context if context is not None else BrainContext(thread_id=thread_id)
+            want_stream = bool(getattr(base_ctx, "stream_mode", False) or on_text_delta or on_reasoning_delta)
             eff_ctx = replace(
                 base_ctx,
                 thread_id=thread_id,
@@ -2801,6 +2821,8 @@ class HeavenlyPrinciples:
                 speaker_label=f"{shade['name']} ({shade['title']})",
                 trust_mode=eff_trust,
                 surface=str(getattr(base_ctx, "surface", "chat_window") or "chat_window"),
+                stream_mode=want_stream,
+                cancel_event=eff_cancel,
             )
             eff_tctx = tool_ctx
             if eff_tctx is not None:
@@ -3176,7 +3198,16 @@ class HeavenlyPrinciples:
         sovereign_authorized: bool = False,
         decree_mode: str = "multi_shade",
         on_text_delta: Callable[[str], None] | None = None,
+        decree_id: str | None = None,
+        run_id: str | None = None,
+        on_stage_delta: Callable[[int, str, str], None] | None = None,
+        on_stage_thinking: Callable[[int, str, str], None] | None = None,
+        on_stage_tool: Callable[[int, str, str], None] | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> dict[str, Any]:
+        eff_cancel = cancel_event or getattr(context, "cancel_event", None)
+        if eff_cancel is not None and eff_cancel.is_set():
+            raise asyncio.CancelledError("Sovereign decree cancelled")
         pipeline: list[str] = []
         for raw_sid in shade_ids:
             canon = self.resolve_shade_alias(raw_sid)
@@ -3185,7 +3216,7 @@ class HeavenlyPrinciples:
         if not pipeline:
             pipeline = list(DECREE_PIPELINE)
 
-        decree_id = f"dec_{uuid.uuid4().hex[:8]}"
+        eff_decree_id = str(decree_id or "").strip() or f"dec_{uuid.uuid4().hex[:8]}"
         thread_id = str(getattr(context, "thread_id", "") or getattr(tool_ctx, "thread_id", "") or "default")
         shade_meta = self.build_shade_meta(
             "heavenly_principles",
@@ -3197,7 +3228,8 @@ class HeavenlyPrinciples:
         self._emit(
             "celestia.shade.decree_started",
             {
-                "decree_id": decree_id,
+                "decree_id": eff_decree_id,
+                "run_id": run_id,
                 "goal": goal,
                 "pipeline": pipeline,
                 "thread_id": thread_id,
@@ -3221,7 +3253,23 @@ class HeavenlyPrinciples:
         prev_shade: str | None = None
 
         for idx, sid in enumerate(pipeline):
+            if eff_cancel is not None and eff_cancel.is_set():
+                raise asyncio.CancelledError("Sovereign decree cancelled")
             sh = self.get_shade(sid)
+            self._emit(
+                "celestia.shade.decree_stage_started",
+                {
+                    "decree_id": eff_decree_id,
+                    "run_id": run_id,
+                    "thread_id": thread_id,
+                    "stage_index": idx,
+                    "total_stages": len(pipeline),
+                    "shade_id": sid,
+                    "name": sh["name"],
+                    "status": sh["status"],
+                },
+                priority=Priority.HIGH,
+            )
             if sh["status"] == "exiled":
                 exiled_takeovers.append(sid)
                 notice = f"The Heavenly Principles assumes [{sh['title']}] authority directly while {sh['name']} remains in Exile."
@@ -3240,7 +3288,7 @@ class HeavenlyPrinciples:
                 baton_lines.append(f"[{sh['name']} is EXILED — The Heavenly Principles stepped in]")
                 if on_text_delta:
                     on_text_delta(f"**The Heavenly Principles** *(in place of exiled {sh['name']})*:\n{notice}\n\n")
-                self._emit("celestia.shade.decree_stage", {"decree_id": decree_id, "thread_id": thread_id, **stage})
+                self._emit("celestia.shade.decree_stage", {"decree_id": eff_decree_id, "run_id": run_id, "thread_id": thread_id, **stage})
                 prev_shade = sid
                 continue
 
@@ -3251,15 +3299,31 @@ class HeavenlyPrinciples:
                 + "Contribute your distinct perspective concisely in first person (do NOT repeat stage numbers or rubric labels)."
             )
             # Isolated per-stage context so intermediate decree prompts never pollute the user's chat thread
+            want_stage_stream = bool(on_stage_delta or on_stage_thinking)
             stage_ctx = None
             if context is not None:
-                stage_ctx = replace(context, thread_id=f"decree_{decree_id}_{sid}")
-            elif tool_ctx is not None:
+                stage_ctx = replace(
+                    context,
+                    thread_id=f"decree_{eff_decree_id}_{sid}",
+                    stream_mode=bool(getattr(context, "stream_mode", False) or want_stage_stream),
+                    cancel_event=eff_cancel,
+                )
+            elif tool_ctx is not None or want_stage_stream or eff_cancel is not None:
                 from core.brain import BrainContext
 
-                stage_ctx = BrainContext(thread_id=f"decree_{decree_id}_{sid}", workspace_path=getattr(tool_ctx, "active_workspace_path", ""), trust_mode=getattr(tool_ctx, "trust_mode", "full_auto"))
+                stage_ctx = BrainContext(
+                    thread_id=f"decree_{eff_decree_id}_{sid}",
+                    workspace_path=getattr(tool_ctx, "active_workspace_path", "") if tool_ctx is not None else "",
+                    trust_mode=getattr(tool_ctx, "trust_mode", "full_auto") if tool_ctx is not None else "full_auto",
+                    stream_mode=want_stage_stream,
+                    cancel_event=eff_cancel,
+                )
 
             is_remediation = decree_mode == "remediation"
+            stage_delta_cb = (lambda d, _i=idx, _s=sid: on_stage_delta(_i, _s, d)) if on_stage_delta else None
+            stage_think_cb = (lambda d, _i=idx, _s=sid: on_stage_thinking(_i, _s, d)) if on_stage_thinking else None
+            stage_tool_cb = (lambda tname, _i=idx, _s=sid: on_stage_tool(_i, _s, tname)) if on_stage_tool else None
+
             res = await self.invoke_shade(
                 sid,
                 stage_task,
@@ -3275,6 +3339,10 @@ class HeavenlyPrinciples:
                 mode="remediation" if is_remediation else ("decree" if decree_mode == "decree" else "multi_shade"),
                 requester="heavenly_principles" if decree_mode in ("decree", "remediation") else "user",
                 execution_source="remediation" if is_remediation else ("hp_directive" if decree_mode == "decree" else "interactive"),
+                on_text_delta=stage_delta_cb,
+                on_reasoning_delta=stage_think_cb,
+                on_tool_start=stage_tool_cb,
+                cancel_event=eff_cancel,
             )
             text_out = str(res.get("reply") or "")
             st_stance = str(res.get("stance") or "accept")
@@ -3295,7 +3363,7 @@ class HeavenlyPrinciples:
             baton_lines.append(f"{sh['name']} ({st_stance}, tools={tc_cnt}): {text_out[:500]}")
             if on_text_delta:
                 on_text_delta(f"**{sh['name']}** (`{stage['mood_state']}` • `{st_stance}`):\n{text_out}\n\n")
-            self._emit("celestia.shade.decree_stage", {"decree_id": decree_id, "thread_id": thread_id, **stage})
+            self._emit("celestia.shade.decree_stage", {"decree_id": eff_decree_id, "run_id": run_id, "thread_id": thread_id, **stage})
             prev_shade = sid
 
         verdict = (
@@ -3320,7 +3388,8 @@ class HeavenlyPrinciples:
         self._emit(
             "celestia.shade.decree_complete",
             {
-                "decree_id": decree_id,
+                "decree_id": eff_decree_id,
+                "run_id": run_id,
                 "goal": goal,
                 "participating_shades": pipeline,
                 "exiled_takeovers": exiled_takeovers,
@@ -3333,7 +3402,7 @@ class HeavenlyPrinciples:
         )
         return {
             "ok": True,
-            "decree_id": decree_id,
+            "decree_id": eff_decree_id,
             "mode": decree_mode,
             "goal": goal,
             "participating_shades": pipeline,
@@ -3439,6 +3508,8 @@ class HeavenlyPrinciples:
                 thread_id=f"council_{council_id}_{sid}",
                 workspace_path=str(getattr(context, "workspace_path", "") or ""),
                 trust_mode=str(getattr(context, "trust_mode", "full_auto") or "full_auto"),
+                stream_mode=bool(getattr(context, "stream_mode", False)),
+                cancel_event=getattr(context, "cancel_event", None),
             )
             res = await self.invoke_shade(
                 sid,
@@ -3482,6 +3553,8 @@ class HeavenlyPrinciples:
             thread_id=f"council_{council_id}_hp",
             workspace_path=str(getattr(context, "workspace_path", "") or ""),
             trust_mode=str(getattr(context, "trust_mode", "full_auto") or "full_auto"),
+            stream_mode=bool(getattr(context, "stream_mode", False)),
+            cancel_event=getattr(context, "cancel_event", None),
         )
         ruling_res = await self.invoke_sovereign(
             ruling_prompt,
@@ -3587,6 +3660,12 @@ class HeavenlyPrinciples:
         runner: Any = None,
         sovereign_authorized: bool = False,
         on_text_delta: Callable[[str], None] | None = None,
+        decree_id: str | None = None,
+        run_id: str | None = None,
+        on_stage_delta: Callable[[int, str, str], None] | None = None,
+        on_stage_thinking: Callable[[int, str, str], None] | None = None,
+        on_stage_tool: Callable[[int, str, str], None] | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> dict[str, Any]:
         return await self.issue_targeted_decree(
             DECREE_PIPELINE,
@@ -3599,4 +3678,10 @@ class HeavenlyPrinciples:
             sovereign_authorized=sovereign_authorized,
             decree_mode="decree",
             on_text_delta=on_text_delta,
+            decree_id=decree_id,
+            run_id=run_id,
+            on_stage_delta=on_stage_delta,
+            on_stage_thinking=on_stage_thinking,
+            on_stage_tool=on_stage_tool,
+            cancel_event=cancel_event,
         )

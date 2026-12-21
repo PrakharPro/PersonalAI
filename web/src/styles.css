@@ -1,6 +1,7 @@
 @import "@fontsource-variable/inter";
 @import "@fontsource-variable/jetbrains-mono";
 @import "katex/dist/katex.min.css";
+@import "./styles/celestia.css";
 @tailwind base;
 @tailwind components;
 @tailwind utilities;

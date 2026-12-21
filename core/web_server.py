@@ -258,6 +258,7 @@ class WorkbenchContext:
     heavenly_principles: Any = None
     shade_conclave: Any = None
     celestia_autonomy: Any = None
+    celestia_jobs: Any = None
     ws_url: str = "ws://127.0.0.1:8765"
     web_dist_dir: Path | None = None
     repo_root: Path | None = None
@@ -577,6 +578,29 @@ def _get_celestia_autonomy(wctx: WorkbenchContext) -> Any:
     except Exception:
         logger.debug("CelestiaAutonomyEngine unavailable", exc_info=True)
         return None
+
+
+def _get_celestia_jobs(wctx: WorkbenchContext) -> Any:
+    if wctx.celestia_jobs is not None:
+        if wctx.bus is not None and hasattr(wctx.celestia_jobs, "bind_bus"):
+            wctx.celestia_jobs.bind_bus(wctx.bus)
+        return wctx.celestia_jobs
+    if wctx.state is not None and getattr(wctx.state, "celestia_jobs", None) is not None:
+        inst = getattr(wctx.state, "celestia_jobs")
+        wctx.celestia_jobs = inst
+        if wctx.bus is not None and hasattr(inst, "bind_bus"):
+            inst.bind_bus(wctx.bus)
+        return inst
+    from core.celestia_jobs import CelestiaJobRegistry
+
+    inst = CelestiaJobRegistry(bus=wctx.bus)
+    wctx.celestia_jobs = inst
+    if wctx.state is not None:
+        try:
+            setattr(wctx.state, "celestia_jobs", inst)
+        except Exception:
+            pass
+    return inst
 
 
 def _resolve_experience_engine(wctx: WorkbenchContext) -> Any:
@@ -4211,8 +4235,10 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             "telemetry.turn.recorded",
             "remote.notification.sent",
             "celestia.tree.update",
+            "celestia.tree.branch_done",
             "celestia.tree.finished",
             "arena.round.update",
+            "arena.role.done",
             "arena.finished",
             "foresight.predictions.updated",
             "evolver.domain.evolved",
@@ -4228,21 +4254,42 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             "celestia.autonomy.*",
             "celestia.oversight.*",
             "celestia.blackboard.*",
+            "celestia.stream.*",
+            "celestia.job.*",
             "token_optimizer.*",
         )
-        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1024)
         unsubs: list[Any] = []
         bus = wctx.bus
         if bus is not None and hasattr(bus, "subscribe"):
-            async def _on_evt(evt: Any) -> None:
+            def _is_delta_topic(tp: str) -> bool:
+                return tp.endswith((".delta", ".thinking", ".turn_delta"))
+
+            def _on_evt(evt: Any) -> None:
+                topic_str = str(getattr(evt, "topic", "") or "")
                 item = {
-                    "type": str(getattr(evt, "topic", "") or ""),
+                    "type": topic_str,
                     "payload": _to_jsonable(getattr(evt, "payload", {}) or {}),
                 }
                 try:
                     queue.put_nowait(item)
                 except asyncio.QueueFull:
-                    pass
+                    if _is_delta_topic(topic_str):
+                        return
+                    try:
+                        raw_dq = getattr(queue, "_queue", None)
+                        dropped = False
+                        if raw_dq is not None:
+                            for idx, queued in enumerate(raw_dq):
+                                if _is_delta_topic(str(queued.get("type") or "")):
+                                    del raw_dq[idx]
+                                    dropped = True
+                                    break
+                        if not dropped:
+                            queue.get_nowait()
+                        queue.put_nowait(item)
+                    except Exception:
+                        pass
 
             for topic in topics:
                 try:
@@ -4261,7 +4308,17 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         try:
             await websocket.send_json({"type": "hello", "topics": list(topics)})
             while True:
-                await websocket.receive_text()
+                raw_msg = await websocket.receive_text()
+                txt = str(raw_msg or "").strip()
+                if txt == "ping":
+                    await websocket.send_json({"type": "pong", "ts": time.time()})
+                elif txt.startswith("{"):
+                    try:
+                        parsed = json.loads(txt)
+                        if isinstance(parsed, dict) and parsed.get("type") == "ping":
+                            await websocket.send_json({"type": "pong", "ts": time.time()})
+                    except Exception:
+                        pass
         except WebSocketDisconnect:
             pass
         except Exception:
@@ -5318,7 +5375,11 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                     )
                 )
 
-        try:
+        async_mode = bool(body.get("async_mode", False))
+        req_run_id = str(body.get("run_id") or "").strip() or None
+        jobs = _get_celestia_jobs(wctx)
+
+        async def _execute_reason(job_obj: Any = None) -> dict[str, Any]:
             sig = inspect.signature(eng.reason)
             kw: dict[str, Any] = {}
             if "branches" in sig.parameters:
@@ -5335,12 +5396,20 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 kw["bus"] = wctx.bus
             if "on_artifact" in sig.parameters:
                 kw["on_artifact"] = _on_art
+            if job_obj is not None:
+                if "run_id" in sig.parameters:
+                    kw["run_id"] = job_obj.run_id
+                if "cancel_event" in sig.parameters:
+                    kw["cancel_event"] = job_obj.cancel_event
+            elif req_run_id and "run_id" in sig.parameters:
+                kw["run_id"] = req_run_id
             res = eng.reason(problem, **kw)
             if inspect.isawaitable(res):
                 res = await res
             res_json = _to_jsonable(res)
-            if not published_art and isinstance(res_json, Mapping) and res_json.get("html_report"):
-                published_art = {
+            art_out = published_art
+            if not art_out and isinstance(res_json, Mapping) and res_json.get("html_report"):
+                art_out = {
                     "kind": "html",
                     "title": f"Celestia Reasoning Tree: {problem[:36]}",
                     "language": "html",
@@ -5366,7 +5435,23 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                     await asyncio.to_thread(wctx.memory.append_thread_message, tid, **atm_kw)
                 except Exception:
                     logger.debug("Failed persisting celestia chat messages", exc_info=True)
-            return JSONResponse({"ok": True, "result": res_json, "artifact": published_art or None})
+            return {"ok": True, "result": res_json, "artifact": art_out or None}
+
+        if async_mode:
+            job = jobs.create_job(
+                "tot",
+                run_id=req_run_id,
+                label=f"Tree of Thought · {problem[:48]}",
+                entity_id="reason",
+                status_detail=f"Expanding {branches} branches (depth {depth})...",
+                partial_data={"problem": problem, "branches": branches, "depth": depth, "nodes": []},
+            )
+            jobs.spawn(job, _execute_reason)
+            return JSONResponse({"ok": True, "accepted": True, "run_id": job.run_id, "kind": "tot", "status": "running"}, status_code=202)
+
+        try:
+            out = await _execute_reason()
+            return JSONResponse(out)
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
@@ -5407,7 +5492,11 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                     )
                 )
 
-        try:
+        async_mode = bool(body.get("async_mode", False))
+        req_run_id = str(body.get("run_id") or "").strip() or None
+        jobs = _get_celestia_jobs(wctx)
+
+        async def _execute_arena(job_obj: Any = None) -> dict[str, Any]:
             sig = inspect.signature(arena.stress_test)
             kw: dict[str, Any] = {}
             if "kind" in sig.parameters:
@@ -5420,19 +5509,43 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 kw["bus"] = wctx.bus
             if "on_artifact" in sig.parameters:
                 kw["on_artifact"] = _on_art
+            if job_obj is not None:
+                if "run_id" in sig.parameters:
+                    kw["run_id"] = job_obj.run_id
+                if "cancel_event" in sig.parameters:
+                    kw["cancel_event"] = job_obj.cancel_event
+            elif req_run_id and "run_id" in sig.parameters:
+                kw["run_id"] = req_run_id
             res = arena.stress_test(target, **kw)
             if inspect.isawaitable(res):
                 res = await res
             res_json = _to_jsonable(res)
-            if not published_art and isinstance(res_json, Mapping) and res_json.get("html_report"):
-                published_art = {
+            art_out = published_art
+            if not art_out and isinstance(res_json, Mapping) and res_json.get("html_report"):
+                art_out = {
                     "kind": "html",
                     "title": f"Arena Proof: {target[:36]}",
                     "language": "html",
                     "file_path": "",
                     "content": str(res_json.get("html_report") or ""),
                 }
-            return JSONResponse({"ok": True, "result": res_json, "artifact": published_art or None})
+            return {"ok": True, "result": res_json, "artifact": art_out or None}
+
+        if async_mode:
+            job = jobs.create_job(
+                "arena",
+                run_id=req_run_id,
+                label=f"Red/Blue Arena · {target[:48]}",
+                entity_id="death",
+                status_detail="Launching Blue-Team Advocate & Red-Team Stress-Tester...",
+                partial_data={"target": target, "kind": kind},
+            )
+            jobs.spawn(job, _execute_arena)
+            return JSONResponse({"ok": True, "accepted": True, "run_id": job.run_id, "kind": "arena", "status": "running"}, status_code=202)
+
+        try:
+            out = await _execute_arena()
+            return JSONResponse(out)
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
@@ -5503,7 +5616,11 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": False, "error": "PromptEvolverEngine unavailable"}, status_code=503)
         body = await _json_body(request)
         domain = str(body.get("domain") or "coding").strip().lower()
-        try:
+        async_mode = bool(body.get("async_mode", False))
+        req_run_id = str(body.get("run_id") or "").strip() or None
+        jobs = _get_celestia_jobs(wctx)
+
+        async def _execute_evolve(_job_obj: Any = None) -> dict[str, Any]:
             sig = inspect.signature(ev.evolve_domain)
             kw: dict[str, Any] = {}
             if "experience_engine" in sig.parameters:
@@ -5518,7 +5635,23 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             if inspect.isawaitable(res):
                 res = await res
             st = await asyncio.to_thread(ev.get_status)
-            return JSONResponse({"ok": True, "evolution": _to_jsonable(res), "status": _to_jsonable(st)})
+            return {"ok": True, "evolution": _to_jsonable(res), "status": _to_jsonable(st)}
+
+        if async_mode:
+            job = jobs.create_job(
+                "evolver",
+                run_id=req_run_id,
+                label=f"Evolve Domain · {domain}",
+                entity_id="life",
+                domain=domain,
+                status_detail=f"Mutating & benchmarking {domain} prompt champion...",
+            )
+            jobs.spawn(job, _execute_evolve)
+            return JSONResponse({"ok": True, "accepted": True, "run_id": job.run_id, "kind": "evolver", "domain": domain, "status": "running"}, status_code=202)
+
+        try:
+            out = await _execute_evolve()
+            return JSONResponse(out)
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
@@ -5571,12 +5704,31 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         trigger = str(body.get("trigger") or "manual").strip()
         raw_ws = str(body.get("workspace_path") or body.get("workspace") or "").strip() or None
         ws_root = str(_resolve_workspace_root(wctx, raw_ws))
-        try:
+        async_mode = bool(body.get("async_mode", False))
+        req_run_id = str(body.get("run_id") or "").strip() or None
+        jobs = _get_celestia_jobs(wctx)
+
+        async def _execute_cycle(_job_obj: Any = None) -> dict[str, Any]:
             res = ob.run_cycle(trigger=trigger, workspace_path=ws_root)
             if inspect.isawaitable(res):
                 res = await res
             st = ob.get_status() if hasattr(ob, "get_status") else {}
-            return JSONResponse({"ok": True, "cycle": _to_jsonable(res), "status": _to_jsonable(st)})
+            return {"ok": True, "cycle": _to_jsonable(res), "status": _to_jsonable(st)}
+
+        if async_mode:
+            job = jobs.create_job(
+                "ouroboros",
+                run_id=req_run_id,
+                label="Ouroboros Metabolism Cycle",
+                entity_id="heavenly_principles",
+                status_detail="Running 4-phase self-sustaining metabolism...",
+            )
+            jobs.spawn(job, _execute_cycle)
+            return JSONResponse({"ok": True, "accepted": True, "run_id": job.run_id, "kind": "ouroboros", "status": "running"}, status_code=202)
+
+        try:
+            out = await _execute_cycle()
+            return JSONResponse(out)
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
@@ -5600,11 +5752,16 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         st = await asyncio.to_thread(im.get_status) if hasattr(im, "get_status") else {}
         return JSONResponse({"ok": True, "available": True, "status": _to_jsonable(st)})
 
-    async def api_immune_heal(_request: Request) -> JSONResponse:
+    async def api_immune_heal(request: Request) -> JSONResponse:
         im = _resolve_immune_system(wctx)
         if im is None:
             return JSONResponse({"ok": False, "error": "ImmuneSystem unavailable"}, status_code=503)
-        try:
+        body = await _json_body(request)
+        async_mode = bool(body.get("async_mode", False))
+        req_run_id = str(body.get("run_id") or "").strip() or None
+        jobs = _get_celestia_jobs(wctx)
+
+        async def _execute_heal(_job_obj: Any = None) -> dict[str, Any]:
             sig = inspect.signature(im.auto_heal)
             kw: dict[str, Any] = {}
             if "data_dir" in sig.parameters:
@@ -5617,7 +5774,22 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             if inspect.isawaitable(res):
                 res = await res
             st = im.get_status() if hasattr(im, "get_status") else {}
-            return JSONResponse({"ok": True, "result": _to_jsonable(res), "status": _to_jsonable(st)})
+            return {"ok": True, "result": _to_jsonable(res), "status": _to_jsonable(st)}
+
+        if async_mode:
+            job = jobs.create_job(
+                "immune",
+                run_id=req_run_id,
+                label="Immune Auto-Heal",
+                entity_id="death",
+                status_detail="Scanning error clusters & applying immune remediation...",
+            )
+            jobs.spawn(job, _execute_heal)
+            return JSONResponse({"ok": True, "accepted": True, "run_id": job.run_id, "kind": "immune", "status": "running"}, status_code=202)
+
+        try:
+            out = await _execute_heal()
+            return JSONResponse(out)
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
@@ -5646,11 +5818,16 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
-    async def api_sentinel_run(_request: Request) -> JSONResponse:
+    async def api_sentinel_run(request: Request) -> JSONResponse:
         sen = _resolve_capability_sentinel(wctx)
         if sen is None:
             return JSONResponse({"ok": False, "error": "CapabilitySentinel unavailable"}, status_code=503)
-        try:
+        body = await _json_body(request)
+        async_mode = bool(body.get("async_mode", False))
+        req_run_id = str(body.get("run_id") or "").strip() or None
+        jobs = _get_celestia_jobs(wctx)
+
+        async def _execute_sentinel(_job_obj: Any = None) -> dict[str, Any]:
             sig = inspect.signature(sen.run_suite)
             kw: dict[str, Any] = {}
             if "memory_store" in sig.parameters:
@@ -5673,7 +5850,22 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             if inspect.isawaitable(res):
                 res = await res
             hist = sen.get_history(limit=25) if hasattr(sen, "get_history") else {}
-            return JSONResponse({"ok": True, "run": _to_jsonable(res), "history": _to_jsonable(hist)})
+            return {"ok": True, "run": _to_jsonable(res), "history": _to_jsonable(hist)}
+
+        if async_mode:
+            job = jobs.create_job(
+                "sentinel",
+                run_id=req_run_id,
+                label="Capability Sentinel Benchmark",
+                entity_id="death",
+                status_detail="Running 6-subsystem Sentinel verification probes...",
+            )
+            jobs.spawn(job, _execute_sentinel)
+            return JSONResponse({"ok": True, "accepted": True, "run_id": job.run_id, "kind": "sentinel", "status": "running"}, status_code=202)
+
+        try:
+            out = await _execute_sentinel()
+            return JSONResponse(out)
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
@@ -5742,19 +5934,58 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": False, "error": "task is required"}, status_code=400)
         ws = str(body.get("workspace_path") or "").strip()
         canon_ent = hp.resolve_entity_id(shade_id) if hasattr(hp, "resolve_entity_id") else shade_id.lower()
-        default_tid = f"pantheon_chamber_{canon_ent or shade_id}"
+        if not canon_ent:
+            return JSONResponse({"ok": False, "error": f"Unknown shade_id: {shade_id!r}"}, status_code=400)
+        default_tid = f"pantheon_chamber_{canon_ent}"
         tid = str(body.get("thread_id") or default_tid).strip() or default_tid
         if tid == "default":
             tid = default_tid
-        try:
+        async_mode = bool(body.get("async_mode", False))
+        req_run_id = str(body.get("run_id") or "").strip() or None
+        jobs = _get_celestia_jobs(wctx)
+        allow_exiled = bool(body.get("allow_exiled_dialogue", True))
+        rec_chamber = bool(body.get("record_chamber", True if canon_ent == "heavenly_principles" else False))
+        sov_auth = bool(body.get("sovereign_authorized", False))
+
+        async def _execute_invoke(job_obj: Any) -> dict[str, Any]:
+            from core.brain import BrainContext
+
             tctx = _build_v11_tool_ctx(thread_id=tid, workspace_path=ws)
+            bctx = BrainContext(
+                surface="chat_window",
+                thread_id=tid,
+                workspace_path=ws,
+                trust_mode=getattr(tctx, "trust_mode", "full_auto"),
+                stream_mode=True,
+                cancel_event=job_obj.cancel_event,
+            )
+            jobs._emit(
+                "celestia.stream.start",
+                {"run_id": job_obj.run_id, "entity_id": canon_ent, "thread_id": tid},
+                priority=Priority.HIGH,
+            )
+
+            def _on_delta(delta: str) -> None:
+                jobs.append_delta(job_obj.run_id, text_delta=delta, entity_id=canon_ent)
+
+            def _on_thinking(delta: str) -> None:
+                jobs.append_delta(job_obj.run_id, thinking_delta=delta, entity_id=canon_ent)
+
+            def _on_tool(tool_name: str) -> None:
+                jobs.record_tool(job_obj.run_id, tool_name, status="running", entity_id=canon_ent)
+
             if canon_ent == "heavenly_principles":
                 res = await hp.invoke_sovereign(
                     task,
                     brain=wctx.brain,
                     registry=wctx.tools,
                     tool_ctx=tctx,
-                    record_chamber=bool(body.get("record_chamber", True)),
+                    context=bctx,
+                    on_text_delta=_on_delta,
+                    on_reasoning_delta=_on_thinking,
+                    on_tool_start=_on_tool,
+                    record_chamber=rec_chamber,
+                    cancel_event=job_obj.cancel_event,
                 )
             else:
                 res = await hp.invoke_shade(
@@ -5763,13 +5994,63 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                     brain=wctx.brain,
                     registry=wctx.tools,
                     tool_ctx=tctx,
-                    sovereign_authorized=bool(body.get("sovereign_authorized", False)),
-                    allow_exiled_dialogue=bool(body.get("allow_exiled_dialogue", True)),
-                    record_chamber=bool(body.get("record_chamber", False)),
+                    context=bctx,
+                    sovereign_authorized=sov_auth,
+                    allow_exiled_dialogue=allow_exiled,
+                    record_chamber=rec_chamber,
+                    on_text_delta=_on_delta,
+                    on_reasoning_delta=_on_thinking,
+                    on_tool_start=_on_tool,
+                    cancel_event=job_obj.cancel_event,
                 )
-            return JSONResponse(_to_jsonable(res))
+            out = _to_jsonable(res)
+            jobs._emit(
+                "celestia.stream.end",
+                {
+                    "run_id": job_obj.run_id,
+                    "entity_id": canon_ent,
+                    "reply": out.get("reply", "") if isinstance(out, Mapping) else "",
+                    "stance": out.get("stance") if isinstance(out, Mapping) else None,
+                    "mood_state": out.get("mood_state") if isinstance(out, Mapping) else None,
+                    "model": out.get("model") if isinstance(out, Mapping) else None,
+                },
+                priority=Priority.HIGH,
+            )
+            return out if isinstance(out, dict) else {"ok": True, "result": out}
+
+        if async_mode:
+            job = jobs.create_job(
+                "chamber",
+                run_id=req_run_id,
+                label=f"{canon_ent} · Chamber",
+                entity_id=canon_ent,
+                status_detail="Considering your words...",
+                partial_data={"entity_id": canon_ent, "task": task[:160]},
+            )
+            jobs.spawn(job, _execute_invoke)
+            return JSONResponse(
+                {"ok": True, "accepted": True, "run_id": job.run_id, "kind": "chamber", "entity_id": canon_ent, "status": "running"},
+                status_code=202,
+            )
+
+        sync_job = jobs.create_job(
+            "chamber",
+            run_id=req_run_id,
+            label=f"{canon_ent} · Chamber",
+            entity_id=canon_ent,
+            status_detail="Considering your words...",
+            emit_started=bool(req_run_id),
+        )
+        try:
+            out = await _execute_invoke(sync_job)
+            jobs.finish(sync_job.run_id, out)
+            return JSONResponse(out)
         except ValueError as exc:
+            jobs.fail(sync_job.run_id, str(exc))
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except Exception as exc:
+            jobs.fail(sync_job.run_id, str(exc))
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
     async def api_shades_conversation(request: Request) -> JSONResponse:
         hp = _get_heavenly_principles(wctx)
@@ -5800,25 +6081,113 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         raw_sids = body.get("shade_ids")
         ws = str(body.get("workspace_path") or "").strip()
         tid = str(body.get("thread_id") or "default").strip() or "default"
-        tctx = _build_v11_tool_ctx(thread_id=tid, workspace_path=ws)
+        async_mode = bool(body.get("async_mode", False))
+        req_run_id = str(body.get("run_id") or "").strip() or None
+        eff_decree_id = f"dec_{uuid.uuid4().hex[:8]}"
+        from core.shades import DECREE_PIPELINE
+
+        eff_pipeline: list[str] = []
         if isinstance(raw_sids, list) and raw_sids:
-            res = await hp.issue_targeted_decree(
-                [str(s) for s in raw_sids],
-                goal,
-                brain=wctx.brain,
-                registry=wctx.tools,
-                tool_ctx=tctx,
-                sovereign_authorized=True,
+            for raw_s in raw_sids:
+                c = hp.resolve_shade_alias(str(raw_s)) if hasattr(hp, "resolve_shade_alias") else str(raw_s)
+                if c and c not in eff_pipeline:
+                    eff_pipeline.append(c)
+        if not eff_pipeline:
+            eff_pipeline = list(DECREE_PIPELINE)
+        jobs = _get_celestia_jobs(wctx)
+
+        async def _execute_decree(job_obj: Any) -> dict[str, Any]:
+            tctx = _build_v11_tool_ctx(thread_id=tid, workspace_path=ws)
+
+            def _on_stage_delta(stage_idx: int, shade_id: str, delta: str) -> None:
+                jobs.append_delta(job_obj.run_id, text_delta=delta, stage_index=stage_idx, entity_id=shade_id)
+
+            def _on_stage_thinking(stage_idx: int, shade_id: str, delta: str) -> None:
+                jobs.append_delta(job_obj.run_id, thinking_delta=delta, stage_index=stage_idx, entity_id=shade_id)
+
+            def _on_stage_tool(stage_idx: int, shade_id: str, tool_name: str) -> None:
+                jobs.record_tool(job_obj.run_id, tool_name, status="running", entity_id=shade_id, stage_index=stage_idx)
+
+            if isinstance(raw_sids, list) and raw_sids:
+                res = await hp.issue_targeted_decree(
+                    [str(s) for s in raw_sids],
+                    goal,
+                    brain=wctx.brain,
+                    registry=wctx.tools,
+                    tool_ctx=tctx,
+                    sovereign_authorized=True,
+                    decree_id=eff_decree_id,
+                    run_id=job_obj.run_id,
+                    on_stage_delta=_on_stage_delta,
+                    on_stage_thinking=_on_stage_thinking,
+                    on_stage_tool=_on_stage_tool,
+                    cancel_event=job_obj.cancel_event,
+                )
+            else:
+                res = await hp.issue_sovereign_decree(
+                    goal,
+                    brain=wctx.brain,
+                    registry=wctx.tools,
+                    tool_ctx=tctx,
+                    sovereign_authorized=True,
+                    decree_id=eff_decree_id,
+                    run_id=job_obj.run_id,
+                    on_stage_delta=_on_stage_delta,
+                    on_stage_thinking=_on_stage_thinking,
+                    on_stage_tool=_on_stage_tool,
+                    cancel_event=job_obj.cancel_event,
+                )
+            return _to_jsonable(res)
+
+        if async_mode:
+            steps = [
+                {"id": f"stage_{i}_{sid}", "label": sid.capitalize(), "entity_id": sid, "status": "running" if i == 0 else "pending"}
+                for i, sid in enumerate(eff_pipeline)
+            ]
+            job = jobs.create_job(
+                "decree",
+                run_id=req_run_id,
+                label=f"Sovereign Decree · {goal[:42]}",
+                entity_id="heavenly_principles",
+                steps=steps,
+                status_detail=f"Stage 1/{len(eff_pipeline)} · {eff_pipeline[0]}",
+                partial_data={
+                    "decree_id": eff_decree_id,
+                    "goal": goal,
+                    "pipeline": eff_pipeline,
+                    "stages": [],
+                    "active_stage_index": 0,
+                    "active_stage_stream_text": "",
+                },
             )
-        else:
-            res = await hp.issue_sovereign_decree(
-                goal,
-                brain=wctx.brain,
-                registry=wctx.tools,
-                tool_ctx=tctx,
-                sovereign_authorized=True,
+            jobs.spawn(job, _execute_decree)
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "accepted": True,
+                    "run_id": job.run_id,
+                    "decree_id": eff_decree_id,
+                    "pipeline": eff_pipeline,
+                    "kind": "decree",
+                    "status": "running",
+                },
+                status_code=202,
             )
-        return JSONResponse(_to_jsonable(res))
+
+        sync_job = jobs.create_job(
+            "decree",
+            run_id=req_run_id,
+            label=f"Sovereign Decree · {goal[:42]}",
+            entity_id="heavenly_principles",
+            emit_started=bool(req_run_id),
+        )
+        try:
+            out = await _execute_decree(sync_job)
+            jobs.finish(sync_job.run_id, out)
+            return JSONResponse(out)
+        except Exception as exc:
+            jobs.fail(sync_job.run_id, str(exc))
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
     async def api_shades_tribunal(request: Request) -> JSONResponse:
         hp = _get_heavenly_principles(wctx)
@@ -5852,6 +6221,45 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 r = hp.pardon_shade(shade_id, reason=reason)
                 edict = r.get("edict")
             elif action == "redemption_trial":
+                async_mode = bool(body.get("async_mode", False))
+                req_run_id = str(body.get("run_id") or "").strip() or None
+                canon_trial = hp.resolve_shade_alias(shade_id) if hasattr(hp, "resolve_shade_alias") else shade_id
+                if not canon_trial:
+                    raise ValueError(f"Unknown shade_id: {shade_id!r}")
+                if async_mode:
+                    jobs = _get_celestia_jobs(wctx)
+
+                    async def _execute_trial(job_obj: Any) -> dict[str, Any]:
+                        tr = await hp.run_redemption_trial(
+                            shade_id,
+                            custom_challenge=body.get("custom_challenge"),
+                            reclaim_transferred=bool(body.get("reclaim_transferred", True)),
+                            brain=wctx.brain,
+                            cancel_event=job_obj.cancel_event,
+                        )
+                        out_t: dict[str, Any] = {
+                            "ok": True,
+                            "action": action,
+                            "shade_id": canon_trial,
+                            "trial_result": _to_jsonable(tr),
+                            "status": _to_jsonable(hp.get_status()),
+                        }
+                        if tr.get("edict") is not None:
+                            out_t["edict"] = _to_jsonable(tr.get("edict"))
+                        return out_t
+
+                    job = jobs.create_job(
+                        "trial",
+                        run_id=req_run_id,
+                        label=f"Redemption Trial · {canon_trial}",
+                        entity_id=canon_trial,
+                        status_detail=f"Evaluating Redemption Trial for {canon_trial}...",
+                    )
+                    jobs.spawn(job, _execute_trial)
+                    return JSONResponse(
+                        {"ok": True, "accepted": True, "run_id": job.run_id, "kind": "trial", "entity_id": canon_trial, "status": "running"},
+                        status_code=202,
+                    )
                 trial_result = await hp.run_redemption_trial(
                     shade_id,
                     custom_challenge=body.get("custom_challenge"),
@@ -5902,18 +6310,82 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         if conclave is None:
             return JSONResponse({"ok": False, "error": "ShadeConclaveManager unavailable"}, status_code=503)
         body = await _json_body(request)
+        caller_id = str(body.get("caller_id") or "reason")
+        invitee_ids = body.get("invitee_ids") or ["space", "time"]
+        topic = str(body.get("topic") or "Architecture alignment")
+        supervised = bool(body.get("supervised", False))
+        max_rounds = int(body.get("max_rounds") or 3)
+        auto_approve = bool(body.get("auto_approve", False))
+        async_mode = bool(body.get("async_mode", False))
+        req_run_id = str(body.get("run_id") or "").strip() or None
+
         try:
+            if async_mode:
+                jobs = _get_celestia_jobs(wctx)
+                # Synchronously register ActiveMeetingHandle BEFORE returning HTTP 202 so live interventions never 404 (S2)
+                handle = conclave.prepare_meeting(
+                    caller_id,
+                    invitee_ids,
+                    topic,
+                    supervised=supervised,
+                    max_rounds=max_rounds,
+                    run_id=req_run_id,
+                )
+                job = jobs.create_job(
+                    "conclave",
+                    run_id=req_run_id,
+                    label=f"Conclave · {topic[:42]}",
+                    entity_id=str(handle.record.get("caller_id") or caller_id),
+                    meeting_id=handle.meeting_id,
+                    status_detail="Sending invitations & gathering RSVPs...",
+                    partial_data={"meeting_id": handle.meeting_id, "topic": topic, "max_rounds": max_rounds},
+                )
+                handle.run_id = job.run_id
+
+                async def _execute_conclave(job_obj: Any) -> dict[str, Any]:
+                    tctx = _build_v11_tool_ctx()
+                    mtg = await conclave.call_meeting(
+                        caller_id,
+                        invitee_ids,
+                        topic,
+                        supervised=supervised,
+                        max_rounds=max_rounds,
+                        brain=wctx.brain,
+                        registry=wctx.tools,
+                        tool_ctx=tctx,
+                        auto_approve=auto_approve,
+                        prepared_handle=handle,
+                        run_id=job_obj.run_id,
+                        cancel_event=job_obj.cancel_event,
+                    )
+                    return {"ok": True, "meeting": _to_jsonable(mtg)}
+
+                jobs.spawn(job, _execute_conclave)
+                return JSONResponse(
+                    {
+                        "ok": True,
+                        "accepted": True,
+                        "run_id": job.run_id,
+                        "meeting_id": handle.meeting_id,
+                        "meeting": _to_jsonable(handle.record),
+                        "kind": "conclave",
+                        "status": "running",
+                    },
+                    status_code=202,
+                )
+
             tctx = _build_v11_tool_ctx()
             mtg = await conclave.call_meeting(
-                str(body.get("caller_id") or "reason"),
-                body.get("invitee_ids") or ["space", "time"],
-                str(body.get("topic") or "Architecture alignment"),
-                supervised=bool(body.get("supervised", False)),
-                max_rounds=int(body.get("max_rounds") or 3),
+                caller_id,
+                invitee_ids,
+                topic,
+                supervised=supervised,
+                max_rounds=max_rounds,
                 brain=wctx.brain,
                 registry=wctx.tools,
                 tool_ctx=tctx,
-                auto_approve=bool(body.get("auto_approve", False)),
+                auto_approve=auto_approve,
+                run_id=req_run_id,
             )
             return JSONResponse({"ok": True, "meeting": _to_jsonable(mtg)})
         except ValueError as exc:
@@ -5924,17 +6396,80 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         if conclave is None:
             return JSONResponse({"ok": False, "error": "ShadeConclaveManager unavailable"}, status_code=503)
         body = await _json_body(request)
+        targets = body.get("target_shade_ids") or ["reason"]
+        purpose = str(body.get("purpose") or "counsel")
+        agenda = str(body.get("agenda") or "Sovereign review")
+        reward_or_disc = body.get("reward_or_discipline")
+        auto_approve = bool(body.get("auto_approve", False))
+        async_mode = bool(body.get("async_mode", False))
+        req_run_id = str(body.get("run_id") or "").strip() or None
+
         try:
+            if async_mode:
+                jobs = _get_celestia_jobs(wctx)
+                handle = conclave.prepare_meeting(
+                    "heavenly_principles",
+                    targets,
+                    agenda,
+                    supervised=True,
+                    max_rounds=2,
+                    trigger="audience",
+                    purpose=purpose,
+                    run_id=req_run_id,
+                )
+                job = jobs.create_job(
+                    "audience",
+                    run_id=req_run_id,
+                    label=f"Sovereign Audience · {agenda[:38]}",
+                    entity_id="heavenly_principles",
+                    meeting_id=handle.meeting_id,
+                    status_detail="Summoning Shades before The Heavenly Principles...",
+                    partial_data={"meeting_id": handle.meeting_id, "topic": agenda, "purpose": purpose, "max_rounds": 2},
+                )
+                handle.run_id = job.run_id
+
+                async def _execute_audience(job_obj: Any) -> dict[str, Any]:
+                    tctx = _build_v11_tool_ctx()
+                    mtg = await conclave.convene_sovereign_audience(
+                        targets,
+                        purpose=purpose,
+                        agenda=agenda,
+                        reward_or_discipline=reward_or_disc,
+                        brain=wctx.brain,
+                        registry=wctx.tools,
+                        tool_ctx=tctx,
+                        auto_approve=auto_approve,
+                        prepared_handle=handle,
+                        run_id=job_obj.run_id,
+                        cancel_event=job_obj.cancel_event,
+                    )
+                    return {"ok": True, "meeting": _to_jsonable(mtg)}
+
+                jobs.spawn(job, _execute_audience)
+                return JSONResponse(
+                    {
+                        "ok": True,
+                        "accepted": True,
+                        "run_id": job.run_id,
+                        "meeting_id": handle.meeting_id,
+                        "meeting": _to_jsonable(handle.record),
+                        "kind": "audience",
+                        "status": "running",
+                    },
+                    status_code=202,
+                )
+
             tctx = _build_v11_tool_ctx()
             mtg = await conclave.convene_sovereign_audience(
-                body.get("target_shade_ids") or ["reason"],
-                purpose=str(body.get("purpose") or "counsel"),
-                agenda=str(body.get("agenda") or "Sovereign review"),
-                reward_or_discipline=body.get("reward_or_discipline"),
+                targets,
+                purpose=purpose,
+                agenda=agenda,
+                reward_or_discipline=reward_or_disc,
                 brain=wctx.brain,
                 registry=wctx.tools,
                 tool_ctx=tctx,
-                auto_approve=bool(body.get("auto_approve", False)),
+                auto_approve=auto_approve,
+                run_id=req_run_id,
             )
             return JSONResponse({"ok": True, "meeting": _to_jsonable(mtg)})
         except ValueError as exc:
@@ -5971,11 +6506,55 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": False, "error": "ShadeConclaveManager unavailable"}, status_code=503)
         mid = str(request.path_params.get("meeting_id") or "").strip()
         body = await _json_body(request)
+        act = str(body.get("action") or "statement")
+        actor = str(body.get("actor") or "heavenly_principles")
+        async_mode = bool(body.get("async_mode", False))
+        req_run_id = str(body.get("run_id") or "").strip() or None
+
+        is_live_active = mid in getattr(conclave, "_active_meetings", {})
+        is_instant_live = is_live_active and act.strip().lower() not in ("approve_accord", "veto_accord", "auto_review_accord")
+
+        if async_mode and not is_instant_live:
+            if conclave.get_meeting(mid) is None:
+                return JSONResponse({"ok": False, "not_found": True, "error": f"Meeting '{mid}' not found"}, status_code=404)
+            jobs = _get_celestia_jobs(wctx)
+
+            async def _execute_intervene(_job_obj: Any) -> dict[str, Any]:
+                tctx = _build_v11_tool_ctx()
+                res = await conclave.intervene_in_meeting(
+                    mid,
+                    action=act,
+                    actor=actor,
+                    target_shade_id=(str(body["target_shade_id"]) if body.get("target_shade_id") else None),
+                    authority=(str(body["authority"]) if body.get("authority") else None),
+                    transfer_to=(str(body["transfer_to"]) if body.get("transfer_to") else None),
+                    statement=str(body.get("statement") or ""),
+                    reason=str(body.get("reason") or ""),
+                    brain=wctx.brain,
+                    registry=wctx.tools,
+                    tool_ctx=tctx,
+                )
+                return _to_jsonable(res)
+
+            job = jobs.create_job(
+                "conclave_action",
+                run_id=req_run_id,
+                label=f"Conclave Action · {act.replace('_', ' ')}",
+                entity_id=actor if actor != "user" else None,
+                meeting_id=mid,
+                status_detail=f"Processing {act.replace('_', ' ')}...",
+            )
+            jobs.spawn(job, _execute_intervene)
+            return JSONResponse(
+                {"ok": True, "accepted": True, "run_id": job.run_id, "meeting_id": mid, "kind": "conclave_action", "status": "running"},
+                status_code=202,
+            )
+
         tctx = _build_v11_tool_ctx()
         res = await conclave.intervene_in_meeting(
             mid,
-            action=str(body.get("action") or "statement"),
-            actor=str(body.get("actor") or "heavenly_principles"),
+            action=act,
+            actor=actor,
             target_shade_id=(str(body["target_shade_id"]) if body.get("target_shade_id") else None),
             authority=(str(body["authority"]) if body.get("authority") else None),
             transfer_to=(str(body["transfer_to"]) if body.get("transfer_to") else None),
@@ -6027,13 +6606,32 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         if auto is None:
             return JSONResponse({"ok": False, "error": "CelestiaAutonomyEngine unavailable"}, status_code=503)
         body = await _json_body(request)
-        rep = await auto.run_sovereign_oversight_cycle(
-            trigger=str(body.get("trigger") or "manual"),
-            brain=wctx.brain,
-            registry=wctx.tools,
-            workspace_path=str(body.get("workspace_path") or ""),
-        )
-        return JSONResponse({"ok": bool(rep.get("ok", True)), "report": _to_jsonable(rep), "status": _to_jsonable(auto.get_status())})
+        async_mode = bool(body.get("async_mode", False))
+        req_run_id = str(body.get("run_id") or "").strip() or None
+
+        async def _execute_oversight(_job_obj: Any = None) -> dict[str, Any]:
+            rep = await auto.run_sovereign_oversight_cycle(
+                trigger=str(body.get("trigger") or "manual"),
+                brain=wctx.brain,
+                registry=wctx.tools,
+                workspace_path=str(body.get("workspace_path") or ""),
+            )
+            return {"ok": bool(rep.get("ok", True)), "report": _to_jsonable(rep), "status": _to_jsonable(auto.get_status())}
+
+        if async_mode:
+            jobs = _get_celestia_jobs(wctx)
+            job = jobs.create_job(
+                "oversight",
+                run_id=req_run_id,
+                label="Sovereign Oversight Audit",
+                entity_id="heavenly_principles",
+                status_detail="Auditing Shade actions, accords & remediation ledger...",
+            )
+            jobs.spawn(job, _execute_oversight)
+            return JSONResponse({"ok": True, "accepted": True, "run_id": job.run_id, "kind": "oversight", "status": "running"}, status_code=202)
+
+        out = await _execute_oversight()
+        return JSONResponse(out)
 
     async def api_celestia_autonomy_pulse(request: Request) -> JSONResponse:
         auto = _get_celestia_autonomy(wctx)
@@ -6041,26 +6639,45 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": False, "error": "CelestiaAutonomyEngine unavailable"}, status_code=503)
         body = await _json_body(request)
         kind = str(body.get("kind") or "shade").strip().lower()
-        if kind == "conclave":
-            res = await auto.run_autonomous_conclave_tick(
-                force=True,
-                trigger="manual",
-                event_kind=str(body.get("event_kind") or ""),
-                summary=str(body.get("summary") or ""),
-                caller_id=(str(body["caller_id"]) if body.get("caller_id") else None),
-                invitee_ids=(body.get("invitee_ids") if isinstance(body.get("invitee_ids"), list) else None),
-                brain=wctx.brain,
-                registry=wctx.tools,
+        async_mode = bool(body.get("async_mode", False))
+        req_run_id = str(body.get("run_id") or "").strip() or None
+
+        async def _execute_pulse(_job_obj: Any = None) -> dict[str, Any]:
+            if kind == "conclave":
+                res = await auto.run_autonomous_conclave_tick(
+                    force=True,
+                    trigger="manual",
+                    event_kind=str(body.get("event_kind") or ""),
+                    summary=str(body.get("summary") or ""),
+                    caller_id=(str(body["caller_id"]) if body.get("caller_id") else None),
+                    invitee_ids=(body.get("invitee_ids") if isinstance(body.get("invitee_ids"), list) else None),
+                    brain=wctx.brain,
+                    registry=wctx.tools,
+                )
+            else:
+                res = await auto.run_shade_autonomy_tick(
+                    force=True,
+                    shade_id=(str(body["shade_id"]) if body.get("shade_id") else None),
+                    trigger="manual",
+                    brain=wctx.brain,
+                    registry=wctx.tools,
+                )
+            return {"ok": bool(res.get("ok", True)), "result": _to_jsonable(res), "status": _to_jsonable(auto.get_status())}
+
+        if async_mode:
+            jobs = _get_celestia_jobs(wctx)
+            job = jobs.create_job(
+                "pulse",
+                run_id=req_run_id,
+                label="Autonomous Conclave Pulse" if kind == "conclave" else "Shade Autonomy Pulse",
+                entity_id=(str(body["shade_id"]) if body.get("shade_id") else "heavenly_principles"),
+                status_detail="Triggering autonomous Pantheon pulse...",
             )
-        else:
-            res = await auto.run_shade_autonomy_tick(
-                force=True,
-                shade_id=(str(body["shade_id"]) if body.get("shade_id") else None),
-                trigger="manual",
-                brain=wctx.brain,
-                registry=wctx.tools,
-            )
-        return JSONResponse({"ok": bool(res.get("ok", True)), "result": _to_jsonable(res), "status": _to_jsonable(auto.get_status())})
+            jobs.spawn(job, _execute_pulse)
+            return JSONResponse({"ok": True, "accepted": True, "run_id": job.run_id, "kind": "pulse", "status": "running"}, status_code=202)
+
+        out = await _execute_pulse()
+        return JSONResponse(out)
 
     async def api_celestia_blackboard(request: Request) -> JSONResponse:
         auto = _get_celestia_autonomy(wctx)
@@ -6112,6 +6729,28 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         )
         reports = auto.audit_ledger.list_oversight_reports(limit=int(qp.get("reports_limit") or 20))
         return JSONResponse({"ok": True, "entries": _to_jsonable(entries), "reports": _to_jsonable(reports)})
+
+    async def api_celestia_jobs(request: Request) -> JSONResponse:
+        jobs = _get_celestia_jobs(wctx)
+        limit = max(1, min(100, int(request.query_params.get("limit") or 40)))
+        snaps = jobs.snapshot_all(limit=limit)
+        conclave = _get_shade_conclave(wctx)
+        if conclave is not None:
+            for snap in snaps:
+                mid = snap.get("meeting_id")
+                if mid and snap.get("kind") in ("conclave", "audience") and snap.get("phase") not in ("completed", "cancelled", "errored", "timed_out"):
+                    live_mtg = conclave.get_meeting(str(mid))
+                    if live_mtg is not None:
+                        snap.setdefault("partial_data", {})["meeting"] = _to_jsonable(live_mtg)
+        return JSONResponse({"ok": True, "jobs": _to_jsonable(snaps)})
+
+    async def api_celestia_job_cancel(request: Request) -> JSONResponse:
+        jobs = _get_celestia_jobs(wctx)
+        run_id = str(request.path_params.get("run_id") or "").strip()
+        res = jobs.cancel(run_id)
+        if res.get("not_found"):
+            return JSONResponse(res, status_code=404)
+        return JSONResponse(res)
 
     async def api_token_savings_get(_request: Request) -> JSONResponse:
         opt = _get_token_optimizer(wctx)
@@ -6244,6 +6883,8 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/celestia/autonomy/pulse", api_celestia_autonomy_pulse, methods=["POST"]),
         Route("/api/celestia/blackboard", api_celestia_blackboard, methods=["GET", "POST"]),
         Route("/api/celestia/audit", api_celestia_audit, methods=["GET"]),
+        Route("/api/celestia/jobs", api_celestia_jobs, methods=["GET"]),
+        Route("/api/celestia/jobs/{run_id}/cancel", api_celestia_job_cancel, methods=["POST"]),
         Route("/api/telemetry/token-savings", api_token_savings_get, methods=["GET"]),
         Route("/api/telemetry/token-savings", api_token_savings_patch, methods=["PATCH"]),
         Route("/mobile", mobile_pwa, methods=["GET"]),

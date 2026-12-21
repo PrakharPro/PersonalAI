@@ -5,7 +5,10 @@ export interface EntityVisualMeta {
   name: string;
   shortName: string;
   title: string;
+  /** Calibrated hex accent preserved for legacy alpha-concat callers (e.g. `${accent}45`). */
   accent: string;
+  /** 3-theme WCAG-AA CSS variable accent for Celestia orbital components. */
+  accentVar: string;
   medallion_url: string;
   sigil_id:
     | "solar_crown"
@@ -23,7 +26,8 @@ const CANONICAL_META: Record<string, EntityVisualMeta> = {
     name: "The Heavenly Principles",
     shortName: "Throne",
     title: "Sovereign Meta-Governor",
-    accent: "#eab308",
+    accent: "#e6b85c",
+    accentVar: "var(--cel-ent-sovereign, #e6b85c)",
     medallion_url: "/entities/heavenly_principles.png",
     sigil_id: "solar_crown",
   },
@@ -32,7 +36,8 @@ const CANONICAL_META: Record<string, EntityVisualMeta> = {
     name: "Logos",
     shortName: "Logos",
     title: "Shade of Reason",
-    accent: "#60a5fa",
+    accent: "#68b5ff",
+    accentVar: "var(--cel-ent-reason, #68b5ff)",
     medallion_url: "/entities/logos.png",
     sigil_id: "tesseract_prism",
   },
@@ -41,7 +46,8 @@ const CANONICAL_META: Record<string, EntityVisualMeta> = {
     name: "Asmoday",
     shortName: "Asmoday",
     title: "Shade of Space",
-    accent: "#f97316",
+    accent: "#f28c52",
+    accentVar: "var(--cel-ent-space, #f28c52)",
     medallion_url: "/entities/asmoday.png",
     sigil_id: "rift_cubes",
   },
@@ -50,7 +56,8 @@ const CANONICAL_META: Record<string, EntityVisualMeta> = {
     name: "Istaroth",
     shortName: "Istaroth",
     title: "Shade of Time",
-    accent: "#a78bfa",
+    accent: "#b197fc",
+    accentVar: "var(--cel-ent-time, #b197fc)",
     medallion_url: "/entities/istaroth.png",
     sigil_id: "astrolabe_dial",
   },
@@ -59,7 +66,8 @@ const CANONICAL_META: Record<string, EntityVisualMeta> = {
     name: "Naberius",
     shortName: "Naberius",
     title: "Shade of Life",
-    accent: "#34d399",
+    accent: "#4adeb0",
+    accentVar: "var(--cel-ent-life, #4adeb0)",
     medallion_url: "/entities/naberius.png",
     sigil_id: "alchemical_chalice",
   },
@@ -68,7 +76,8 @@ const CANONICAL_META: Record<string, EntityVisualMeta> = {
     name: "Ronova",
     shortName: "Ronova",
     title: "Shade of Death",
-    accent: "#f43f5e",
+    accent: "#f0627c",
+    accentVar: "var(--cel-ent-death, #f0627c)",
     medallion_url: "/entities/ronova.png",
     sigil_id: "eclipse_eye",
   },
@@ -77,7 +86,8 @@ const CANONICAL_META: Record<string, EntityVisualMeta> = {
     name: "Kiri Core",
     shortName: "Kiri",
     title: "Co-Pilot",
-    accent: "#7c6cff",
+    accent: "#8b7dff",
+    accentVar: "var(--cel-ent-kiri, #8b7dff)",
     medallion_url: "/entities/kiri.png",
     sigil_id: "compass_star",
   },
@@ -102,68 +112,106 @@ export function resolveEntityVisual(entityId: string): EntityVisualMeta {
 export function EntitySigil({
   entityId,
   size = 16,
+  tone = "accent",
   className = "",
 }: {
   entityId: string;
   size?: number;
+  tone?: "accent" | "mono";
   className?: string;
 }) {
   const meta = resolveEntityVisual(entityId);
   const s = size;
+  const strokeColor = tone === "mono" ? "currentColor" : meta.accentVar;
 
   switch (meta.sigil_id) {
     case "solar_crown":
       return (
         <svg width={s} height={s} viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
-          <path d="M12 2L14.5 7.5L20 6L17 11.5L21 15L15.5 16L12 21L8.5 16L3 15L7 11.5L4 6L9.5 7.5L12 2Z" stroke={meta.accent} strokeWidth="1.6" strokeLinejoin="round" />
-          <circle cx="12" cy="12" r="2.2" fill={meta.accent} />
+          <path
+            d="M12 2.5L14.3 7.6L19.8 6.2L16.9 11.4L20.8 14.8L15.4 15.8L12 20.8L8.6 15.8L3.2 14.8L7.1 11.4L4.2 6.2L9.7 7.6L12 2.5Z"
+            stroke={strokeColor}
+            strokeWidth="1.35"
+            strokeLinejoin="round"
+          />
+          <circle cx="12" cy="12" r="2" fill={strokeColor} />
         </svg>
       );
     case "tesseract_prism":
       return (
         <svg width={s} height={s} viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
-          <polygon points="12,3 20,7.5 20,16.5 12,21 4,16.5 4,7.5" stroke={meta.accent} strokeWidth="1.6" strokeLinejoin="round" />
-          <polygon points="12,7 16,9.5 16,14.5 12,17 8,14.5 8,9.5" stroke={meta.accent} strokeWidth="1.2" opacity="0.85" />
-          <path d="M12 3V7M20 7.5L16 9.5M20 16.5L16 14.5M12 21V17M4 16.5L8 14.5M4 7.5L8 9.5" stroke={meta.accent} strokeWidth="1.1" opacity="0.7" />
+          <polygon
+            points="12,3 20,7.5 20,16.5 12,21 4,16.5 4,7.5"
+            stroke={strokeColor}
+            strokeWidth="1.35"
+            strokeLinejoin="round"
+          />
+          <polygon
+            points="12,7.2 16,9.5 16,14.5 12,16.8 8,14.5 8,9.5"
+            stroke={strokeColor}
+            strokeWidth="1.15"
+            opacity="0.85"
+          />
+          <path
+            d="M12 3V7.2M20 7.5L16 9.5M20 16.5L16 14.5M12 21V16.8M4 16.5L8 14.5M4 7.5L8 9.5"
+            stroke={strokeColor}
+            strokeWidth="1.05"
+            opacity="0.7"
+          />
         </svg>
       );
     case "rift_cubes":
       return (
         <svg width={s} height={s} viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
-          <rect x="4" y="4" width="9" height="9" transform="rotate(8 8.5 8.5)" stroke={meta.accent} strokeWidth="1.6" />
-          <rect x="11" y="11" width="9" height="9" transform="rotate(-10 15.5 15.5)" stroke={meta.accent} strokeWidth="1.6" />
-          <path d="M7 17L17 7" stroke={meta.accent} strokeWidth="1.5" strokeLinecap="round" />
+          <rect x="4" y="4" width="9" height="9" transform="rotate(8 8.5 8.5)" stroke={strokeColor} strokeWidth="1.35" />
+          <rect x="11" y="11" width="9" height="9" transform="rotate(-10 15.5 15.5)" stroke={strokeColor} strokeWidth="1.35" />
+          <path d="M7.5 16.5L16.5 7.5" stroke={strokeColor} strokeWidth="1.3" strokeLinecap="round" />
         </svg>
       );
     case "astrolabe_dial":
       return (
         <svg width={s} height={s} viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
-          <circle cx="12" cy="12" r="8.5" stroke={meta.accent} strokeWidth="1.5" />
-          <ellipse cx="12" cy="12" rx="4.2" ry="8.5" stroke={meta.accent} strokeWidth="1.2" opacity="0.85" />
-          <path d="M3.5 12H20.5M12 6.5V12L15.5 14" stroke={meta.accent} strokeWidth="1.4" strokeLinecap="round" />
+          <circle cx="12" cy="12" r="8.5" stroke={strokeColor} strokeWidth="1.35" />
+          <ellipse cx="12" cy="12" rx="4.1" ry="8.5" stroke={strokeColor} strokeWidth="1.1" opacity="0.82" />
+          <path d="M3.5 12H20.5M12 6.8V12L15.4 13.9" stroke={strokeColor} strokeWidth="1.3" strokeLinecap="round" />
         </svg>
       );
     case "alchemical_chalice":
       return (
         <svg width={s} height={s} viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
-          <path d="M7 6H17L15 13C14.5 14.8 13.4 15.5 12 15.5C10.6 15.5 9.5 14.8 9 13L7 6Z" stroke={meta.accent} strokeWidth="1.6" strokeLinejoin="round" />
-          <path d="M12 15.5V20M8.5 20H15.5" stroke={meta.accent} strokeWidth="1.6" strokeLinecap="round" />
-          <path d="M12 3C13.2 4.5 13.2 5.8 12 7C10.8 5.8 10.8 4.5 12 3Z" fill={meta.accent} />
+          <path
+            d="M7 6.2H17L15 13C14.5 14.7 13.4 15.4 12 15.4C10.6 15.4 9.5 14.7 9 13L7 6.2Z"
+            stroke={strokeColor}
+            strokeWidth="1.35"
+            strokeLinejoin="round"
+          />
+          <path d="M12 15.4V20M8.5 20H15.5" stroke={strokeColor} strokeWidth="1.35" strokeLinecap="round" />
+          <path d="M12 3C13.1 4.4 13.1 5.6 12 6.8C10.9 5.6 10.9 4.4 12 3Z" fill={strokeColor} />
         </svg>
       );
     case "eclipse_eye":
       return (
         <svg width={s} height={s} viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
-          <path d="M2.5 12C5 7.5 8.5 5.5 12 5.5C15.5 5.5 19 7.5 21.5 12C19 16.5 15.5 18.5 12 18.5C8.5 18.5 5 16.5 2.5 12Z" stroke={meta.accent} strokeWidth="1.6" strokeLinejoin="round" />
-          <circle cx="12" cy="12" r="3.2" fill={meta.accent} />
-          <circle cx="12" cy="12" r="1.4" fill="#090a0f" />
+          <path
+            d="M2.5 12C5 7.6 8.5 5.6 12 5.6C15.5 5.6 19 7.6 21.5 12C19 16.4 15.5 18.4 12 18.4C8.5 18.4 5 16.4 2.5 12Z"
+            stroke={strokeColor}
+            strokeWidth="1.35"
+            strokeLinejoin="round"
+          />
+          <circle cx="12" cy="12" r="3" fill={strokeColor} />
+          <circle cx="12" cy="12" r="1.3" fill="var(--cel-void, #07080c)" />
         </svg>
       );
     default:
       return (
         <svg width={s} height={s} viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
-          <path d="M12 2.5L14.4 9.6L21.5 12L14.4 14.4L12 21.5L9.6 14.4L2.5 12L9.6 9.6L12 2.5Z" stroke={meta.accent} strokeWidth="1.6" strokeLinejoin="round" />
-          <circle cx="12" cy="12" r="2" fill={meta.accent} />
+          <path
+            d="M12 2.6L14.3 9.7L21.4 12L14.3 14.3L12 21.4L9.7 14.3L2.6 12L9.7 9.7L12 2.6Z"
+            stroke={strokeColor}
+            strokeWidth="1.35"
+            strokeLinejoin="round"
+          />
+          <circle cx="12" cy="12" r="1.9" fill={strokeColor} />
         </svg>
       );
   }
@@ -173,8 +221,8 @@ const SIZE_PX = {
   xs: 20,
   sm: 28,
   md: 36,
-  lg: 56,
-  xl: 84,
+  lg: 52,
+  xl: 76,
 } as const;
 
 export function EntityMedallion({
@@ -183,6 +231,8 @@ export function EntityMedallion({
   status = "active",
   mood = "focused",
   interactive = false,
+  variant = "orbital",
+  working = false,
   className = "",
 }: {
   entityId: string;
@@ -190,10 +240,13 @@ export function EntityMedallion({
   status?: string;
   mood?: string;
   interactive?: boolean;
+  variant?: "orbital" | "medallion";
+  working?: boolean;
   className?: string;
 }) {
-  const [imgErr, setImgErr] = useState(false);
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
   const meta = resolveEntityVisual(entityId);
+  const imgErr = failedUrl === meta.medallion_url;
   const px = SIZE_PX[size];
   const st = String(status || "active").toLowerCase();
   const md = String(mood || "focused").toLowerCase();
@@ -202,100 +255,171 @@ export function EntityMedallion({
   const isStung = st === "stripped" || md === "stung";
   const isGuarded = st === "censured" || md === "guarded";
   const isVindicated = md === "vindicated";
-  const isSovereign = md === "sovereign_pride";
+  const isSovereign = meta.entity_id === "heavenly_principles" || md === "sovereign_pride";
 
-  let ringColor = meta.accent;
+  let arcStroke = meta.accentVar;
   let imgFilter = "";
-  let ringStyle = "solid";
-  let glowShadow = `0 0 ${size === "lg" || size === "xl" ? 18 : 8}px ${meta.accent}33`;
 
   if (isExiled) {
-    ringColor = "#71717a";
-    imgFilter = "grayscale(0.85) brightness(0.55)";
-    ringStyle = "dashed";
-    glowShadow = "none";
+    arcStroke = "var(--cel-state-idle, #7a88a2)";
+    imgFilter = "grayscale(0.9) contrast(0.92) brightness(0.66)";
   } else if (isStung) {
-    ringColor = "#f43f5e";
-    ringStyle = "dashed";
-    glowShadow = "0 0 14px rgba(244,63,94,0.35)";
+    arcStroke = "var(--cel-state-err, #f45d74)";
   } else if (isGuarded) {
-    ringColor = "#f59e0b";
-    imgFilter = "saturate(0.78)";
-    glowShadow = "0 0 10px rgba(245,158,11,0.28)";
+    arcStroke = "var(--cel-state-warn, #f0b429)";
+    imgFilter = "saturate(0.82)";
   } else if (isVindicated) {
-    ringColor = "#34d399";
-    glowShadow = "0 0 18px rgba(52,211,153,0.45), 0 0 6px rgba(234,179,8,0.5)";
+    arcStroke = "var(--cel-state-ok, #34d399)";
   } else if (isSovereign) {
-    ringColor = "#eab308";
-    glowShadow = `0 0 18px ${meta.accent}55, 0 0 8px rgba(234,179,8,0.4)`;
+    arcStroke = "var(--cel-gold, #e6b85c)";
   }
+
+  // Geometry for SVG orbital astrolabe ring (viewBox 0 0 48 48, r=21 -> circumference ~131.95)
+  const ringR = 21.5;
+  const ringCirc = 2 * Math.PI * ringR;
+  const calArc = ringCirc * (64 / 360);
+  const workArc = ringCirc * (72 / 360);
+  const showAstrolabe = variant === "orbital" && px >= 24;
 
   return (
     <div
-      className={`relative inline-flex shrink-0 items-center justify-center rounded-full bg-[#090a0f] select-none ${
-        interactive ? "transition-transform hover:scale-105 cursor-pointer" : ""
+      className={`relative inline-flex shrink-0 items-center justify-center rounded-full select-none ${
+        interactive ? "transition-transform duration-150 hover:scale-[1.04] cursor-pointer" : ""
       } ${className}`}
       style={{
         width: px,
         height: px,
-        border: `${px >= 48 ? 2 : 1.5}px ${ringStyle} ${ringColor}`,
-        boxShadow: glowShadow,
+        backgroundColor: "var(--cel-void, #07080c)",
+        border: showAstrolabe
+          ? "1px solid var(--cel-hairline-strong, rgba(226,232,255,0.18))"
+          : `1.5px solid ${arcStroke}`,
       }}
       title={`${meta.name} — ${meta.title}${isExiled ? " (EXILED)" : ""}`}
     >
-      {isSovereign && px >= 36 && (
-        <span
+      {/* Precision Orbital Astrolabe Overlay (zero blurred neon halos, zero spinning dotted borders) */}
+      {showAstrolabe && (
+        <svg
           aria-hidden="true"
-          className="pointer-events-none absolute -inset-1 rounded-full border border-[#eab308]/40 animate-spin"
-          style={{ animationDuration: "18s", borderStyle: "dotted" }}
-        />
-      )}
-      {isVindicated && px >= 36 && (
-        <span
-          aria-hidden="true"
-          className="pointer-events-none absolute -inset-1 rounded-full border border-emerald-400/60 animate-pulse"
-        />
+          viewBox="0 0 48 48"
+          fill="none"
+          className="pointer-events-none absolute -inset-[3px] w-[calc(100%+6px)] h-[calc(100%+6px)]"
+        >
+          {/* Base hairline calibration track */}
+          <circle
+            cx="24"
+            cy="24"
+            r={ringR}
+            stroke="var(--cel-hairline-strong, rgba(226,232,255,0.18))"
+            strokeWidth="0.9"
+          />
+
+          {/* Sovereign cardinal astrolabe ticks (0° / 90° / 180° / 270°) */}
+          {isSovereign && px >= 32 && (
+            <g stroke="var(--cel-gold, #e6b85c)" strokeWidth="1.2" strokeLinecap="butt" opacity="0.85">
+              <line x1="24" y1="0.8" x2="24" y2="3.2" />
+              <line x1="24" y1="44.8" x2="24" y2="47.2" />
+              <line x1="0.8" y1="24" x2="3.2" y2="24" />
+              <line x1="44.8" y1="24" x2="47.2" y2="24" />
+            </g>
+          )}
+
+          {/* State-encoded calibrated orbital arc */}
+          {working ? (
+            <>
+              <circle
+                cx="24"
+                cy="24"
+                r={ringR}
+                stroke={arcStroke}
+                strokeWidth="1.65"
+                strokeLinecap="butt"
+                strokeDasharray={`${workArc} ${ringCirc - workArc}`}
+                className="cel-orbit-spin"
+              />
+              <circle
+                cx="24"
+                cy="24"
+                r={ringR - 2.2}
+                stroke="var(--cel-cyan, #4fd1e8)"
+                strokeWidth="1"
+                strokeLinecap="butt"
+                opacity="0.7"
+                strokeDasharray={`${ringCirc * 0.14} ${ringCirc * 0.86}`}
+                className="cel-orbit-counter"
+              />
+            </>
+          ) : isGuarded ? (
+            <circle
+              cx="24"
+              cy="24"
+              r={ringR}
+              stroke={arcStroke}
+              strokeWidth="1.5"
+              strokeDasharray="16 28"
+              transform="rotate(-90 24 24)"
+            />
+          ) : isVindicated ? (
+            <circle
+              cx="24"
+              cy="24"
+              r={ringR}
+              stroke={arcStroke}
+              strokeWidth="1.5"
+              strokeDasharray={`${calArc * 1.15} ${ringCirc / 2 - calArc * 1.15}`}
+              transform="rotate(-60 24 24)"
+            />
+          ) : (
+            <circle
+              cx="24"
+              cy="24"
+              r={ringR}
+              stroke={arcStroke}
+              strokeWidth="1.6"
+              strokeLinecap="butt"
+              strokeDasharray={`${calArc} ${ringCirc - calArc}`}
+              transform="rotate(-122 24 24)"
+            />
+          )}
+
+          {/* Exiled single subtle hairline slash (never blocks portrait face) */}
+          {isExiled && px >= 32 && (
+            <line
+              x1="8.5"
+              y1="39.5"
+              x2="39.5"
+              y2="8.5"
+              stroke="var(--cel-text-3, #7c8aa4)"
+              strokeWidth="1.15"
+              opacity="0.72"
+            />
+          )}
+        </svg>
       )}
 
+      {/* Portrait Image ALWAYS rendered (V3 guarantee for HTTP 200 /entities/*.png parity); Sigil fallback only on error */}
       {!imgErr ? (
         <img
           src={meta.medallion_url}
           alt={`${meta.name} medallion`}
           width={px}
           height={px}
-          onError={() => setImgErr(true)}
+          onError={() => setFailedUrl(meta.medallion_url)}
           className="w-full h-full rounded-full object-cover"
           style={imgFilter ? { filter: imgFilter } : undefined}
         />
       ) : (
-        <EntitySigil entityId={meta.entity_id} size={Math.max(12, Math.round(px * 0.58))} />
+        <EntitySigil entityId={meta.entity_id} size={Math.max(12, Math.round(px * 0.56))} />
       )}
 
-      {isExiled && px >= 36 && (
-        <>
-          <svg
-            aria-hidden="true"
-            viewBox="0 0 40 40"
-            className="pointer-events-none absolute inset-0 w-full h-full rounded-full opacity-80"
-          >
-            <line x1="6" y1="6" x2="34" y2="34" stroke="#eab308" strokeWidth="2.2" strokeLinecap="round" />
-            <line x1="34" y1="6" x2="6" y2="34" stroke="#eab308" strokeWidth="2.2" strokeLinecap="round" />
-          </svg>
-          <span className="pointer-events-none absolute -bottom-1.5 px-1.5 py-[1px] rounded bg-zinc-900 border border-amber-500/50 text-[8px] font-bold tracking-wider text-amber-300">
-            EXILED
-          </span>
-        </>
-      )}
+      {/* Clean inset micro-pip for stripped/stung state (zero dangling sticker badges) */}
       {isStung && !isExiled && px >= 28 && (
         <span
           aria-hidden="true"
-          className="pointer-events-none absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-rose-500 border border-[#090a0f]"
-        />
-      )}
-      {isVindicated && px >= 36 && (
-        <span
-          aria-hidden="true"
-          className="pointer-events-none absolute -top-1 -right-1 w-3 h-3 rounded-full bg-emerald-400 border border-amber-300 shadow"
+          className="pointer-events-none absolute top-0 right-0 w-2 h-2 rounded-full"
+          style={{
+            backgroundColor: "var(--cel-state-err, #f45d74)",
+            boxShadow: "0 0 0 1.5px var(--cel-surface, #0f121b)",
+          }}
         />
       )}
     </div>

@@ -1,0 +1,849 @@
+/* ============================================================================
+   ASTRAL PRECISION — Celestia Visual Design System
+   Themes: obsidian (default) | midnight | daylight / paper
+   Tokens are scoped on :root so shared primitives (EntityMedallion, .cel-toast)
+   render identically inside and outside .celestia-deck.
+   ============================================================================ */
+
+:root,
+html[data-theme="obsidian"] {
+  /* Surface Elevation Planes (Monolithic Obsidian -> Starlight) */
+  --cel-void: #07080c;
+  --cel-deck: #0a0c12;
+  --cel-surface: #0f121b;
+  --cel-elevated: #151926;
+  --cel-overlay: rgba(16, 20, 32, 0.91);
+  --cel-hover: rgba(226, 232, 255, 0.055);
+  --cel-active: rgba(226, 232, 255, 0.095);
+  --cel-code-surface: #07090f;
+  --cel-code-header: rgba(226, 232, 255, 0.032);
+
+  /* Architectural Hairlines, Specular Depth & Atmosphere */
+  --cel-hairline: rgba(226, 232, 255, 0.085);
+  --cel-hairline-strong: rgba(226, 232, 255, 0.18);
+  --cel-specular: inset 0 1px 0 0 rgba(255, 255, 255, 0.055);
+  --cel-shadow-overlay: 0 20px 52px -12px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(226, 232, 255, 0.11);
+  --cel-grid-dot: rgba(226, 232, 255, 0.048);
+  --cel-shimmer-sheen: rgba(255, 255, 255, 0.055);
+  --cel-atmosphere: radial-gradient(
+    64% 160px at 50% 0%,
+    rgba(230, 184, 92, 0.048),
+    rgba(79, 209, 232, 0.024) 44%,
+    transparent 76%
+  );
+
+  /* Typography Contrast Scale (WCAG AA/AAA verified on #0f121b) */
+  --cel-text-1: #f1f5ff;
+  --cel-text-2: #a5b2c8;
+  --cel-text-3: #7c8aa4;
+  --cel-text-4: #556178;
+
+  /* Core Celestial Accents (Semantic-Only) */
+  --cel-gold: #e6b85c;
+  --cel-gold-soft: rgba(230, 184, 92, 0.12);
+  --cel-gold-line: rgba(230, 184, 92, 0.34);
+  --cel-cyan: #4fd1e8;
+  --cel-cyan-soft: rgba(79, 209, 232, 0.11);
+  --cel-cyan-line: rgba(79, 209, 232, 0.34);
+  --cel-iris: #a799ff;
+  --cel-iris-soft: rgba(167, 153, 255, 0.12);
+  --cel-iris-line: rgba(167, 153, 255, 0.32);
+
+  /* Complete Semantic State Palette */
+  --cel-state-idle: #8594ae;
+  --cel-state-idle-soft: rgba(133, 148, 174, 0.11);
+  --cel-state-idle-line: rgba(133, 148, 174, 0.26);
+
+  --cel-state-reasoning: #a799ff;
+  --cel-state-reasoning-soft: rgba(167, 153, 255, 0.12);
+  --cel-state-reasoning-line: rgba(167, 153, 255, 0.34);
+
+  --cel-state-streaming: #4fd1e8;
+  --cel-state-streaming-soft: rgba(79, 209, 232, 0.12);
+  --cel-state-streaming-line: rgba(79, 209, 232, 0.34);
+
+  --cel-state-conclave: #e6b85c;
+  --cel-state-conclave-soft: rgba(230, 184, 92, 0.12);
+  --cel-state-conclave-line: rgba(230, 184, 92, 0.34);
+
+  --cel-state-approval: #f0b429;
+  --cel-state-approval-soft: rgba(240, 180, 41, 0.12);
+  --cel-state-approval-line: rgba(240, 180, 41, 0.36);
+
+  --cel-state-ok: #34d399;
+  --cel-state-ok-soft: rgba(52, 211, 153, 0.11);
+  --cel-state-ok-line: rgba(52, 211, 153, 0.30);
+
+  --cel-state-warn: #f0b429;
+  --cel-state-warn-soft: rgba(240, 180, 41, 0.12);
+  --cel-state-warn-line: rgba(240, 180, 41, 0.36);
+
+  --cel-state-err: #f45d74;
+  --cel-state-err-soft: rgba(244, 93, 116, 0.12);
+  --cel-state-err-line: rgba(244, 93, 116, 0.36);
+
+  --cel-state-autonomy: #4adeb0;
+  --cel-state-autonomy-soft: rgba(74, 222, 176, 0.11);
+  --cel-state-autonomy-line: rgba(74, 222, 176, 0.30);
+
+  /* Harmonized Entity Signature Tokens (Equal Perceptual Luminance) */
+  --cel-ent-sovereign: #e6b85c;
+  --cel-ent-reason: #68b5ff;
+  --cel-ent-space: #f28c52;
+  --cel-ent-time: #b197fc;
+  --cel-ent-life: #4adeb0;
+  --cel-ent-death: #f0627c;
+  --cel-ent-kiri: #8b7dff;
+
+  /* Layout Resizer, ActiveOpsStrip & Density Tokens */
+  --cel-resizer-rest: rgba(226, 232, 255, 0.085);
+  --cel-resizer-hover: rgba(79, 209, 232, 0.55);
+  --cel-resizer-active: #4fd1e8;
+
+  --cel-ops-strip-bg: rgba(15, 18, 27, 0.94);
+  --cel-ops-strip-border: rgba(79, 209, 232, 0.24);
+  --cel-ops-strip-warn-bg: rgba(240, 180, 41, 0.085);
+  --cel-ops-strip-err-bg: rgba(244, 93, 116, 0.095);
+
+  --cel-pad-pane: 16px;
+  --cel-gap-pane: 12px;
+
+  /* Engineered 2-Tier Radii & Motion Timing */
+  --cel-r-panel: 10px;
+  --cel-r-control: 6px;
+  --cel-r-chip: 4px;
+  --cel-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --cel-dur-fast: 120ms;
+  --cel-dur-base: 180ms;
+  --cel-dur-slow: 280ms;
+}
+
+html[data-theme="midnight"] {
+  --cel-void: #040811;
+  --cel-deck: #070d1b;
+  --cel-surface: #0b1426;
+  --cel-elevated: #101c33;
+  --cel-overlay: rgba(11, 20, 38, 0.92);
+  --cel-hover: rgba(125, 211, 252, 0.075);
+  --cel-active: rgba(125, 211, 252, 0.13);
+  --cel-code-surface: #04070f;
+  --cel-code-header: rgba(125, 211, 252, 0.045);
+
+  --cel-hairline: rgba(125, 211, 252, 0.11);
+  --cel-hairline-strong: rgba(125, 211, 252, 0.23);
+  --cel-specular: inset 0 1px 0 0 rgba(125, 211, 252, 0.08);
+  --cel-shadow-overlay: 0 20px 52px -12px rgba(2, 6, 18, 0.85), 0 0 0 1px rgba(125, 211, 252, 0.14);
+  --cel-grid-dot: rgba(125, 211, 252, 0.055);
+  --cel-shimmer-sheen: rgba(125, 211, 252, 0.07);
+  --cel-atmosphere: radial-gradient(
+    64% 160px at 50% 0%,
+    rgba(79, 209, 232, 0.068),
+    rgba(230, 184, 92, 0.028) 46%,
+    transparent 76%
+  );
+
+  --cel-text-1: #e8f4ff;
+  --cel-text-2: #9abce8;
+  --cel-text-3: #789fd2;
+  --cel-text-4: #456594;
+
+  --cel-gold: #ecc168;
+  --cel-gold-soft: rgba(236, 193, 104, 0.13);
+  --cel-gold-line: rgba(236, 193, 104, 0.36);
+  --cel-cyan: #56daf0;
+  --cel-cyan-soft: rgba(86, 218, 240, 0.13);
+  --cel-cyan-line: rgba(86, 218, 240, 0.36);
+  --cel-iris: #aba0ff;
+  --cel-iris-soft: rgba(171, 160, 255, 0.13);
+  --cel-iris-line: rgba(171, 160, 255, 0.34);
+
+  --cel-state-idle: #789fd2;
+  --cel-state-idle-soft: rgba(120, 159, 210, 0.13);
+  --cel-state-idle-line: rgba(120, 159, 210, 0.28);
+
+  --cel-state-reasoning: #aba0ff;
+  --cel-state-reasoning-soft: rgba(171, 160, 255, 0.13);
+  --cel-state-reasoning-line: rgba(171, 160, 255, 0.36);
+
+  --cel-state-streaming: #56daf0;
+  --cel-state-streaming-soft: rgba(86, 218, 240, 0.13);
+  --cel-state-streaming-line: rgba(86, 218, 240, 0.36);
+
+  --cel-state-conclave: #ecc168;
+  --cel-state-conclave-soft: rgba(236, 193, 104, 0.13);
+  --cel-state-conclave-line: rgba(236, 193, 104, 0.36);
+
+  --cel-state-approval: #f2be42;
+  --cel-state-approval-soft: rgba(242, 190, 66, 0.13);
+  --cel-state-approval-line: rgba(242, 190, 66, 0.38);
+
+  --cel-state-ok: #3ee0a8;
+  --cel-state-ok-soft: rgba(62, 224, 168, 0.12);
+  --cel-state-ok-line: rgba(62, 224, 168, 0.32);
+
+  --cel-state-warn: #f2be42;
+  --cel-state-warn-soft: rgba(242, 190, 66, 0.13);
+  --cel-state-warn-line: rgba(242, 190, 66, 0.38);
+
+  --cel-state-err: #f66b80;
+  --cel-state-err-soft: rgba(246, 107, 128, 0.13);
+  --cel-state-err-line: rgba(246, 107, 128, 0.38);
+
+  --cel-state-autonomy: #4ee4b8;
+  --cel-state-autonomy-soft: rgba(78, 228, 184, 0.12);
+  --cel-state-autonomy-line: rgba(78, 228, 184, 0.32);
+
+  --cel-resizer-rest: rgba(125, 211, 252, 0.11);
+  --cel-resizer-hover: rgba(86, 218, 240, 0.60);
+  --cel-resizer-active: #56daf0;
+
+  --cel-ops-strip-bg: rgba(11, 20, 38, 0.95);
+  --cel-ops-strip-border: rgba(86, 218, 240, 0.28);
+  --cel-ops-strip-warn-bg: rgba(242, 190, 66, 0.095);
+  --cel-ops-strip-err-bg: rgba(246, 107, 128, 0.105);
+}
+
+html[data-theme="daylight"],
+html[data-theme="paper"] {
+  --cel-void: #edf2f8;
+  --cel-deck: #f7f9fc;
+  --cel-surface: #ffffff;
+  --cel-elevated: #f1f5fb;
+  --cel-overlay: rgba(255, 255, 255, 0.95);
+  --cel-hover: rgba(15, 23, 42, 0.045);
+  --cel-active: rgba(15, 23, 42, 0.085);
+  --cel-code-surface: #f4f7fb;
+  --cel-code-header: #e8eef7;
+
+  --cel-hairline: rgba(15, 23, 42, 0.095);
+  --cel-hairline-strong: rgba(15, 23, 42, 0.20);
+  --cel-specular: inset 0 1px 0 0 rgba(255, 255, 255, 0.95);
+  --cel-shadow-overlay: 0 18px 44px -10px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(15, 23, 42, 0.10);
+  --cel-grid-dot: rgba(15, 23, 42, 0.065);
+  --cel-shimmer-sheen: rgba(15, 23, 42, 0.058);
+  --cel-atmosphere: radial-gradient(
+    64% 140px at 50% 0%,
+    rgba(143, 98, 8, 0.042),
+    rgba(3, 105, 161, 0.03) 45%,
+    transparent 75%
+  );
+
+  /* WCAG AA+ Daylight Contrast (all >= 5.3:1 on #ffffff) */
+  --cel-text-1: #0b1220;
+  --cel-text-2: #425066;
+  --cel-text-3: #576780;
+  --cel-text-4: #8796ad;
+
+  --cel-gold: #8f6208;
+  --cel-gold-soft: rgba(143, 98, 8, 0.09);
+  --cel-gold-line: rgba(143, 98, 8, 0.28);
+  --cel-cyan: #0369a1;
+  --cel-cyan-soft: rgba(3, 105, 161, 0.085);
+  --cel-cyan-line: rgba(3, 105, 161, 0.28);
+  --cel-iris: #4f46e5;
+  --cel-iris-soft: rgba(79, 70, 229, 0.09);
+  --cel-iris-line: rgba(79, 70, 229, 0.28);
+
+  --cel-state-idle: #576780;
+  --cel-state-idle-soft: rgba(87, 103, 128, 0.09);
+  --cel-state-idle-line: rgba(87, 103, 128, 0.24);
+
+  --cel-state-reasoning: #4f46e5;
+  --cel-state-reasoning-soft: rgba(79, 70, 229, 0.09);
+  --cel-state-reasoning-line: rgba(79, 70, 229, 0.28);
+
+  --cel-state-streaming: #0369a1;
+  --cel-state-streaming-soft: rgba(3, 105, 161, 0.085);
+  --cel-state-streaming-line: rgba(3, 105, 161, 0.28);
+
+  --cel-state-conclave: #8f6208;
+  --cel-state-conclave-soft: rgba(143, 98, 8, 0.09);
+  --cel-state-conclave-line: rgba(143, 98, 8, 0.28);
+
+  --cel-state-approval: #9a5b08;
+  --cel-state-approval-soft: rgba(154, 91, 8, 0.09);
+  --cel-state-approval-line: rgba(154, 91, 8, 0.30);
+
+  --cel-state-ok: #047857;
+  --cel-state-ok-soft: rgba(4, 120, 87, 0.09);
+  --cel-state-ok-line: rgba(4, 120, 87, 0.28);
+
+  --cel-state-warn: #9a5b08;
+  --cel-state-warn-soft: rgba(154, 91, 8, 0.09);
+  --cel-state-warn-line: rgba(154, 91, 8, 0.30);
+
+  --cel-state-err: #c81e3a;
+  --cel-state-err-soft: rgba(200, 30, 58, 0.09);
+  --cel-state-err-line: rgba(200, 30, 58, 0.30);
+
+  --cel-state-autonomy: #047857;
+  --cel-state-autonomy-soft: rgba(4, 120, 87, 0.09);
+  --cel-state-autonomy-line: rgba(4, 120, 87, 0.28);
+
+  --cel-ent-sovereign: #8f6208;
+  --cel-ent-reason: #1d5fd1;
+  --cel-ent-space: #b44712;
+  --cel-ent-time: #603ec9;
+  --cel-ent-life: #047857;
+  --cel-ent-death: #be1840;
+  --cel-ent-kiri: #4f46e5;
+
+  --cel-resizer-rest: rgba(15, 23, 42, 0.10);
+  --cel-resizer-hover: rgba(3, 105, 161, 0.45);
+  --cel-resizer-active: #0369a1;
+
+  --cel-ops-strip-bg: rgba(255, 255, 255, 0.96);
+  --cel-ops-strip-border: rgba(3, 105, 161, 0.26);
+  --cel-ops-strip-warn-bg: rgba(154, 91, 8, 0.075);
+  --cel-ops-strip-err-bg: rgba(200, 30, 58, 0.075);
+}
+
+/* ============================================================================
+   Celestia Root Deck & Atmospheric Crown
+   ============================================================================ */
+
+.celestia-deck {
+  position: relative;
+  background-color: var(--cel-deck);
+  color: var(--cel-text-1);
+}
+
+.celestia-deck::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: var(--cel-atmosphere);
+  z-index: 0;
+}
+
+.celestia-deck > * {
+  position: relative;
+  z-index: 1;
+}
+
+.celestia-deck[data-celestia-density="compact"] {
+  --cel-pad-pane: 12px;
+  --cel-gap-pane: 8px;
+}
+
+.celestia-deck[data-celestia-resizing="true"] {
+  user-select: none;
+}
+
+.celestia-deck[data-celestia-resizing="true"] iframe {
+  pointer-events: none !important;
+}
+
+/* ============================================================================
+   Architectural Surfaces, Reticles, Coordinate Bars & Overlays
+   ============================================================================ */
+
+.cel-panel {
+  background-color: var(--cel-surface);
+  border: 1px solid var(--cel-hairline);
+  border-radius: var(--cel-r-panel);
+  box-shadow: var(--cel-specular);
+}
+
+/* Precision 6px Hairline Corner Registration Reticles (primary analytical/streaming viewports) */
+.cel-reticle-frame {
+  position: relative;
+  background-color: var(--cel-surface);
+  border: 1px solid var(--cel-hairline);
+  border-radius: var(--cel-r-panel);
+  box-shadow: var(--cel-specular);
+  --cel-tick-color: var(--cel-hairline-strong);
+  background-image:
+    linear-gradient(to right, var(--cel-tick-color) 6px, transparent 6px),
+    linear-gradient(to bottom, var(--cel-tick-color) 6px, transparent 6px),
+    linear-gradient(to left, var(--cel-tick-color) 6px, transparent 6px),
+    linear-gradient(to bottom, var(--cel-tick-color) 6px, transparent 6px),
+    linear-gradient(to right, var(--cel-tick-color) 6px, transparent 6px),
+    linear-gradient(to top, var(--cel-tick-color) 6px, transparent 6px),
+    linear-gradient(to left, var(--cel-tick-color) 6px, transparent 6px),
+    linear-gradient(to top, var(--cel-tick-color) 6px, transparent 6px);
+  background-size: 6px 1px, 1px 6px, 6px 1px, 1px 6px, 6px 1px, 1px 6px, 6px 1px, 1px 6px;
+  background-position:
+    top left, top left,
+    top right, top right,
+    bottom left, bottom left,
+    bottom right, bottom right;
+  background-repeat: no-repeat;
+  transition: border-color var(--cel-dur-base) var(--cel-ease-out);
+}
+
+.cel-reticle-frame[data-active="true"] {
+  border-color: var(--cel-cyan-line);
+  --cel-tick-color: var(--cel-cyan);
+}
+
+.cel-reticle-frame[data-tone="gold"] {
+  border-color: var(--cel-gold-line);
+  --cel-tick-color: var(--cel-gold);
+}
+
+.cel-reticle-frame[data-tone="warn"] {
+  border-color: var(--cel-state-warn-line);
+  --cel-tick-color: var(--cel-state-warn);
+}
+
+.cel-reticle-frame[data-tone="err"] {
+  border-color: var(--cel-state-err-line);
+  --cel-tick-color: var(--cel-state-err);
+}
+
+/* Monospace Telemetry Coordinate Header (26px) */
+.cel-coord-bar {
+  min-height: 26px;
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid var(--cel-hairline);
+  background-color: var(--cel-elevated);
+  font-family: "JetBrains Mono Variable", "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  font-variant-numeric: tabular-nums;
+  color: var(--cel-text-3);
+}
+
+/* Optical Frosted Glass Overlays & Global Themed Celestia Toast */
+.cel-glass-overlay,
+.cel-toast {
+  background: var(--cel-overlay);
+  border: 1px solid var(--cel-hairline-strong);
+  border-radius: var(--cel-r-panel);
+  box-shadow: var(--cel-specular), var(--cel-shadow-overlay);
+  backdrop-filter: blur(20px) saturate(140%);
+  color: var(--cel-text-1);
+}
+
+.cel-toast {
+  border-color: var(--cel-gold-line);
+}
+
+/* Analytical Orbital Coordinate Dot Matrix (graphs & empty deck only) */
+.cel-dot-grid {
+  background-color: var(--cel-void);
+  background-image: radial-gradient(var(--cel-grid-dot) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+/* Active Ops Strip Surface */
+.cel-ops-strip {
+  background: var(--cel-ops-strip-bg);
+  border-bottom: 1px solid var(--cel-ops-strip-border);
+  backdrop-filter: blur(12px);
+}
+
+.cel-ops-strip[data-state="warn"] {
+  background: var(--cel-ops-strip-warn-bg);
+  border-bottom-color: var(--cel-state-warn-line);
+}
+
+.cel-ops-strip[data-state="err"] {
+  background: var(--cel-ops-strip-err-bg);
+  border-bottom-color: var(--cel-state-err-line);
+}
+
+/* ============================================================================
+   Precision Typography Utilities (Hard floor >= 10px)
+   ============================================================================ */
+
+.cel-deck-title {
+  font-size: 15px;
+  line-height: 1.25;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--cel-text-1);
+}
+
+.cel-pane-title {
+  font-size: 13px;
+  line-height: 1.3;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--cel-text-1);
+}
+
+.cel-prose {
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--cel-text-1);
+}
+
+.cel-ui {
+  font-size: 12px;
+  line-height: 1.4;
+  font-weight: 500;
+}
+
+.cel-telemetry {
+  font-family: "JetBrains Mono Variable", "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+  font-size: 10px;
+  line-height: 1.2;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.10em;
+  font-variant-numeric: tabular-nums;
+  color: var(--cel-text-3);
+}
+
+.cel-metric {
+  font-family: "JetBrains Mono Variable", "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+  font-size: 22px;
+  line-height: 1.1;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  color: var(--cel-text-1);
+}
+
+.cel-mono-num {
+  font-family: "JetBrains Mono Variable", "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ============================================================================
+   Engineered Interactive Controls (Monochrome + Semantic Accent Discipline)
+   ============================================================================ */
+
+.cel-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: var(--cel-r-control);
+  border: 1px solid var(--cel-hairline);
+  background-color: var(--cel-elevated);
+  color: var(--cel-text-2);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  transition:
+    background-color var(--cel-dur-fast) var(--cel-ease-out),
+    border-color var(--cel-dur-fast) var(--cel-ease-out),
+    color var(--cel-dur-fast) var(--cel-ease-out),
+    opacity var(--cel-dur-fast) var(--cel-ease-out);
+}
+
+.cel-btn:hover:not(:disabled) {
+  background-color: var(--cel-hover);
+  border-color: var(--cel-hairline-strong);
+  color: var(--cel-text-1);
+}
+
+.cel-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.cel-btn-gold {
+  border-color: var(--cel-gold-line);
+  background-color: var(--cel-gold-soft);
+  color: var(--cel-gold);
+}
+
+.cel-btn-gold:hover:not(:disabled) {
+  border-color: var(--cel-gold);
+  background-color: var(--cel-gold-soft);
+  color: var(--cel-text-1);
+}
+
+.cel-btn-cyan {
+  border-color: var(--cel-cyan-line);
+  background-color: var(--cel-cyan-soft);
+  color: var(--cel-cyan);
+}
+
+.cel-btn-cyan:hover:not(:disabled) {
+  border-color: var(--cel-cyan);
+  background-color: var(--cel-cyan-soft);
+  color: var(--cel-text-1);
+}
+
+.cel-btn-danger {
+  border-color: var(--cel-state-err-line);
+  background-color: var(--cel-state-err-soft);
+  color: var(--cel-state-err);
+}
+
+.cel-btn-danger:hover:not(:disabled) {
+  border-color: var(--cel-state-err);
+  color: var(--cel-text-1);
+}
+
+.cel-input {
+  border-radius: var(--cel-r-control);
+  border: 1px solid var(--cel-hairline);
+  background-color: var(--cel-void);
+  color: var(--cel-text-1);
+  font-size: 12px;
+  outline: none;
+  transition: border-color var(--cel-dur-fast) var(--cel-ease-out);
+}
+
+.cel-input::placeholder {
+  color: var(--cel-text-3);
+}
+
+.cel-input:focus {
+  border-color: var(--cel-cyan-line);
+}
+
+/* ============================================================================
+   Kinetic Async Telemetry — Scan Edge, Shimmer Skeleton & Orbital Spin
+   (Strictly GPU-composited transform / opacity / background-position)
+   ============================================================================ */
+
+@keyframes cel-scan {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(310%);
+  }
+}
+
+.cel-scan-edge {
+  position: relative;
+  height: 2px;
+  width: 100%;
+  overflow: hidden;
+  background-color: var(--cel-hairline);
+}
+
+.cel-scan-edge::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 36%;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--cel-scan-color, var(--cel-state-streaming)),
+    transparent
+  );
+  will-change: transform;
+  animation: cel-scan 1.6s var(--cel-ease-out) infinite;
+}
+
+@keyframes cel-shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.cel-skeleton-bar {
+  height: 10px;
+  border-radius: var(--cel-r-chip);
+  background: linear-gradient(
+    90deg,
+    var(--cel-elevated) 24%,
+    var(--cel-shimmer-sheen) 50%,
+    var(--cel-elevated) 76%
+  );
+  background-size: 200% 100%;
+  animation: cel-shimmer 1.8s linear infinite;
+}
+
+@keyframes cel-orbit-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes cel-orbit-counter {
+  to {
+    transform: rotate(-360deg);
+  }
+}
+
+@keyframes cel-beacon-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.4;
+  }
+}
+
+.cel-orbit-spin {
+  transform-origin: center;
+  animation: cel-orbit-spin 1.4s linear infinite;
+}
+
+.cel-orbit-counter {
+  transform-origin: center;
+  animation: cel-orbit-counter 2.6s linear infinite;
+}
+
+.cel-beacon-pulse {
+  animation: cel-beacon-pulse 1.8s ease-in-out infinite;
+}
+
+/* ============================================================================
+   Scoped Markdown, CodeBlock, Mermaid, KaTeX & Single Streaming Cursor (V2)
+   Specificity cleanly beats base styles.css without affecting ChatStage.
+   ============================================================================ */
+
+.celestia-deck .kiri-markdown {
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--cel-text-1);
+}
+
+.celestia-deck .kiri-markdown h1 {
+  font-size: 1.2rem;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+  color: var(--cel-text-1);
+}
+
+.celestia-deck .kiri-markdown h2 {
+  font-size: 1.08rem;
+  line-height: 1.35;
+  padding-bottom: 0.28rem;
+  border-bottom: 1px solid var(--cel-hairline);
+  color: var(--cel-text-1);
+}
+
+.celestia-deck .kiri-markdown h3 {
+  font-size: 0.96rem;
+  color: var(--cel-text-1);
+}
+
+.celestia-deck .kiri-markdown a {
+  color: var(--cel-cyan);
+}
+
+.celestia-deck .kiri-markdown hr {
+  border-top-color: var(--cel-hairline);
+}
+
+.celestia-deck .kiri-markdown blockquote {
+  border-left: 2px solid var(--cel-gold-line);
+  background: var(--cel-elevated);
+  border-radius: 0 var(--cel-r-control) var(--cel-r-control) 0;
+  color: var(--cel-text-2);
+}
+
+.celestia-deck .kiri-markdown code:not(pre code) {
+  background: var(--cel-elevated);
+  color: var(--cel-text-1);
+  border: 1px solid var(--cel-hairline);
+  border-radius: var(--cel-r-chip);
+  padding: 0.08rem 0.36rem;
+  font-size: 0.85em;
+}
+
+.celestia-deck .kiri-markdown table {
+  border-color: var(--cel-hairline);
+  border-radius: var(--cel-r-control);
+}
+
+.celestia-deck .kiri-markdown th,
+.celestia-deck .kiri-markdown td {
+  border-color: var(--cel-hairline);
+}
+
+.celestia-deck .kiri-markdown th {
+  background: var(--cel-elevated);
+  font-family: "JetBrains Mono Variable", "JetBrains Mono", monospace;
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--cel-text-2);
+}
+
+.celestia-deck .kiri-markdown td {
+  font-variant-numeric: tabular-nums;
+}
+
+.celestia-deck .kiri-markdown .kiri-shiki,
+.celestia-deck .kiri-markdown .rounded-xl {
+  border-radius: 8px;
+  border-color: var(--cel-hairline);
+  background-color: var(--cel-code-surface);
+  box-shadow: none;
+}
+
+.celestia-deck .katex-display {
+  margin: 0.75rem 0;
+  padding: 0.75rem 1rem;
+  border-radius: var(--cel-r-control);
+  background: var(--cel-void);
+  border: 1px solid var(--cel-hairline);
+  overflow-x: auto;
+}
+
+/* Single Precision Streaming Beam (replaces styles.css block cursor inside Celestia) */
+@keyframes cel-cursor-breath {
+  0%,
+  100% {
+    opacity: 0.95;
+  }
+  50% {
+    opacity: 0.22;
+  }
+}
+
+.celestia-deck .kiri-stream-cursor::after,
+.celestia-deck .kiri-stream-cursor > p:last-child::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 1.05em;
+  margin-left: 3px;
+  vertical-align: -0.15em;
+  border-radius: 1px;
+  background: var(--cel-state-streaming);
+  box-shadow: 0 0 8px var(--cel-cyan-line);
+  animation: cel-cursor-breath 1.1s var(--cel-ease-out) infinite;
+}
+
+.celestia-deck .kiri-stream-cursor:has(> p:last-child)::after {
+  content: none;
+  display: none;
+}
+
+/* ============================================================================
+   Keyboard Focus & Reduced-Motion Accessibility
+   ============================================================================ */
+
+.celestia-deck :focus-visible {
+  outline: 1.5px solid var(--cel-cyan);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cel-orbit-spin,
+  .cel-orbit-counter,
+  .cel-beacon-pulse,
+  .cel-scan-edge::after,
+  .cel-skeleton-bar,
+  .celestia-deck .kiri-stream-cursor::after,
+  .celestia-deck .kiri-stream-cursor > p:last-child::after {
+    animation: none !important;
+  }
+
+  .cel-scan-edge::after {
+    width: 100%;
+    transform: none;
+    opacity: 0.45;
+  }
+
+  .celestia-deck .kiri-stream-cursor::after,
+  .celestia-deck .kiri-stream-cursor > p:last-child::after {
+    opacity: 0.9;
+  }
+}

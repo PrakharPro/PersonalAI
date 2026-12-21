@@ -253,7 +253,10 @@ class SimulationArena:
         brain: Any,
         agent_runner: ArenaAgentRunnerFn | None,
         run_id: str,
+        cancel_event: asyncio.Event | None = None,
     ) -> str:
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("Arena stress_test cancelled")
         if agent_runner is not None:
             return str(await agent_runner(role, prompt) or "").strip()
         if brain is not None and hasattr(brain, "respond"):
@@ -265,6 +268,7 @@ class SimulationArena:
                     surface="chat_window",
                     thread_id=f"arena_{run_id}_{role}",
                     effort_override="high",
+                    cancel_event=cancel_event,
                 ),
                 mode="tutor",
                 is_user_reply=False,
@@ -283,6 +287,8 @@ class SimulationArena:
         bus: Any = None,
         on_artifact: Callable[[dict[str, Any]], Any] | None = None,
         thread_id: str = "default",
+        run_id: str | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> dict[str, Any]:
         clean_target = str(target or "").strip()
         if not clean_target:
@@ -293,11 +299,14 @@ class SimulationArena:
 
         eff_brain = brain if brain is not None else self._brain
         eff_bus = bus if bus is not None else self._bus
-        run_id = f"arena_{uuid.uuid4().hex[:8]}"
+        eff_run_id = str(run_id or "").strip() or f"arena_{uuid.uuid4().hex[:8]}"
         t0 = time.monotonic()
 
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("Arena stress_test cancelled")
+
         # Round 1: Blue-Team Advocate & Red-Team Stress-Tester in parallel
-        self._emit(eff_bus, "arena.round.update", {"run_id": run_id, "round": "blue_vs_red", "kind": eff_kind})
+        self._emit(eff_bus, "arena.round.update", {"run_id": eff_run_id, "round": "blue_vs_red", "kind": eff_kind, "target": clean_target})
 
         blue_prompt = (
             f"[ARENA BLUE-TEAM ADVOCATE | {eff_kind.upper()}]\n"
@@ -309,20 +318,37 @@ class SimulationArena:
             f"Target:\n{clean_target}\n\n"
             "Attack this ruthlessly. Find race conditions, edge cases, injection/security flaws, scale cliffs, and broken assumptions."
         )
+
+        async def _run_and_emit(role: str, prompt: str) -> str:
+            text = await self._invoke_role(
+                role,
+                prompt,
+                brain=eff_brain,
+                agent_runner=agent_runner,
+                run_id=eff_run_id,
+                cancel_event=cancel_event,
+            )
+            self._emit(eff_bus, "arena.role.done", {"run_id": eff_run_id, "role": role, "text": text})
+            return text
+
         blue_defense, red_attack = await asyncio.gather(
-            self._invoke_role("blue", blue_prompt, brain=eff_brain, agent_runner=agent_runner, run_id=run_id),
-            self._invoke_role("red", red_prompt, brain=eff_brain, agent_runner=agent_runner, run_id=run_id),
+            _run_and_emit("blue", blue_prompt),
+            _run_and_emit("red", red_prompt),
         )
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("Arena stress_test cancelled")
 
         # Optional executable proof probe
         probe_passed: bool | None = None
         probe_output = ""
         if str(test_code or "").strip():
-            self._emit(eff_bus, "arena.round.update", {"run_id": run_id, "round": "probe"})
+            self._emit(eff_bus, "arena.round.update", {"run_id": eff_run_id, "round": "probe"})
             probe_passed, probe_output = await asyncio.to_thread(_run_probe_sync, test_code)
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("Arena stress_test cancelled")
 
         # Round 2: Chief Judge Verdict
-        self._emit(eff_bus, "arena.round.update", {"run_id": run_id, "round": "judge"})
+        self._emit(eff_bus, "arena.round.update", {"run_id": eff_run_id, "round": "judge"})
         probe_note = (
             f"\n\nAutomated Proof Probe: {'PASSED' if probe_passed else 'FAILED'}\nOutput:\n{probe_output}"
             if probe_passed is not None
@@ -337,7 +363,14 @@ class SimulationArena:
             '{"verdict": "HARDENED|CONDITIONAL|VULNERABLE", "confidence": 0-100, '
             '"vulnerabilities": ["..."], "hardening_patches": ["..."], "summary_md": "..."}'
         )
-        judge_raw = await self._invoke_role("judge", judge_prompt, brain=eff_brain, agent_runner=agent_runner, run_id=run_id)
+        judge_raw = await self._invoke_role(
+            "judge",
+            judge_prompt,
+            brain=eff_brain,
+            agent_runner=agent_runner,
+            run_id=eff_run_id,
+            cancel_event=cancel_event,
+        )
 
         parsed_j: dict[str, Any] | None = None
         try:
@@ -409,13 +442,15 @@ class SimulationArena:
 
         result = {
             "ok": True,
-            "run_id": run_id,
+            "run_id": eff_run_id,
             "target": clean_target,
             "kind": eff_kind,
             "verdict": verdict,
             "confidence": confidence,
             "blue_defense": blue_defense,
             "red_attack": red_attack,
+            "blue_summary": blue_defense,
+            "red_summary": red_attack,
             "probe_passed": probe_passed,
             "probe_output": probe_output,
             "vulnerabilities": vulnerabilities,

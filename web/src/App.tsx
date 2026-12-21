@@ -1,5 +1,6 @@
 import { useEffect, type DragEvent } from "react";
 import { CanvasPane } from "./components/CanvasPane";
+import { useCelestiaLayoutStore } from "./components/celestia/celestiaLayoutStore";
 import { ChatStage } from "./components/ChatStage";
 import { CommandPalette } from "./components/CommandPalette";
 import { Composer } from "./components/Composer";
@@ -87,7 +88,11 @@ export function App() {
       }
       if (mod && !e.altKey && e.key === "\\") {
         e.preventDefault();
-        setCanvasOpen(!canvasOpen);
+        if (nav === "celestia") {
+          useCelestiaLayoutStore.getState().toggleRightInspector();
+        } else {
+          setCanvasOpen(!canvasOpen);
+        }
         return;
       }
       if (mod && !e.altKey && !e.shiftKey && k === "j") {
@@ -151,6 +156,7 @@ export function App() {
     commandPaletteOpen,
     createThread,
     mobileRailOpen,
+    nav,
     openSettingsModal,
     setCanvasOpen,
     setCommandPaletteOpen,
@@ -220,12 +226,23 @@ export function App() {
           {celestiaToasts.map((toast) => (
             <div
               key={toast.id}
-              className="pointer-events-auto p-2.5 rounded-xl border border-amber-500/40 bg-[#0b0c12]/95 shadow-2xl backdrop-blur flex items-start gap-2 text-xs"
+              className="cel-toast pointer-events-auto p-2.5 flex items-start gap-2.5 text-xs"
             >
-              <EntityMedallion entityId={toast.entity_id || "heavenly_principles"} size="sm" />
+              <EntityMedallion
+                entityId={toast.entity_id || "heavenly_principles"}
+                size="sm"
+                variant="orbital"
+              />
               <div className="min-w-0 flex-1">
-                <div className="font-semibold text-amber-300">{toast.title}</div>
-                <div className="text-[11px] text-[var(--text-secondary)] line-clamp-2 mt-0.5">{toast.body}</div>
+                <div className="font-semibold" style={{ color: "var(--cel-gold)" }}>
+                  {toast.title}
+                </div>
+                <div
+                  className="text-[11px] line-clamp-2 mt-0.5"
+                  style={{ color: "var(--cel-text-2)" }}
+                >
+                  {toast.body}
+                </div>
                 <div className="flex items-center gap-2 mt-2">
                   <button
                     type="button"
@@ -233,14 +250,20 @@ export function App() {
                       dismissCelestiaToast(toast.id);
                       openCelestiaTab(toast.target_tab || "throne", toast.shade_id, toast.meeting_id);
                     }}
-                    className="px-2.5 py-1 rounded-md bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 text-[10.5px] font-semibold"
+                    className="px-2.5 py-1 rounded-[var(--cel-r-control)] text-[10.5px] font-semibold border transition hover:brightness-110"
+                    style={{
+                      backgroundColor: "var(--cel-gold-soft)",
+                      borderColor: "var(--cel-gold-line)",
+                      color: "var(--cel-gold)",
+                    }}
                   >
                     {toast.action_label || "View Throne"}
                   </button>
                   <button
                     type="button"
                     onClick={() => dismissCelestiaToast(toast.id)}
-                    className="px-2 py-1 rounded-md text-[10.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    className="px-2 py-1 rounded-[var(--cel-r-control)] text-[10.5px] transition hover:opacity-90"
+                    style={{ color: "var(--cel-text-3)" }}
                   >
                     Dismiss
                   </button>

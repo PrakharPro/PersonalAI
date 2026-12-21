@@ -5,9 +5,12 @@ class WorkbenchWsClient {
   private eventsWs: WebSocket | null = null;
   private timer: number | null = null;
   private eventsTimer: number | null = null;
+  private eventsPingTimer: number | null = null;
   private stopped = false;
   private attempt = 0;
+  private eventsAttempt = 0;
   private hadConnectedBefore = false;
+  private hadEventsConnectedBefore = false;
 
   connect(url: string) {
     this.stopped = false;
@@ -82,8 +85,27 @@ class WorkbenchWsClient {
     }
   }
 
+  private clearEventsPing() {
+    if (this.eventsPingTimer !== null) {
+      window.clearInterval(this.eventsPingTimer);
+      this.eventsPingTimer = null;
+    }
+  }
+
+  private scheduleEventsReconnect() {
+    if (this.stopped) return;
+    if (this.eventsTimer !== null) {
+      window.clearTimeout(this.eventsTimer);
+    }
+    const base = Math.min(10_000, 900 * Math.pow(1.8, this.eventsAttempt));
+    const jitter = Math.round(Math.random() * 400);
+    this.eventsAttempt = Math.min(this.eventsAttempt + 1, 8);
+    this.eventsTimer = window.setTimeout(() => this.connectV6Events(), base + jitter);
+  }
+
   private connectV6Events() {
     if (this.stopped) return;
+    this.clearEventsPing();
     if (this.eventsWs) {
       try {
         this.eventsWs.close();
@@ -97,10 +119,30 @@ class WorkbenchWsClient {
       const evUrl = `${proto}//${window.location.host}/ws/events`;
       const evWs = new WebSocket(evUrl);
       this.eventsWs = evWs;
+      evWs.onopen = () => {
+        const isReconnect = this.hadEventsConnectedBefore;
+        this.hadEventsConnectedBefore = true;
+        this.eventsAttempt = 0;
+        const st = useWorkbenchStore.getState();
+        st.setEventsWsConnected(true);
+        this.clearEventsPing();
+        this.eventsPingTimer = window.setInterval(() => {
+          if (this.eventsWs && this.eventsWs.readyState === WebSocket.OPEN) {
+            try {
+              this.eventsWs.send(JSON.stringify({ type: "ping" }));
+            } catch {
+              // ignore
+            }
+          }
+        }, 20_000);
+        if (isReconnect) {
+          void st.resyncCelestiaJobs();
+        }
+      };
       evWs.onmessage = (ev) => {
         try {
           const parsed = JSON.parse(String(ev.data || "{}"));
-          if (parsed && typeof parsed === "object" && parsed.type && parsed.type !== "hello") {
+          if (parsed && typeof parsed === "object" && parsed.type && parsed.type !== "hello" && parsed.type !== "pong") {
             useWorkbenchStore.getState().handleV6Event(parsed as Record<string, unknown>);
           }
         } catch {
@@ -108,20 +150,22 @@ class WorkbenchWsClient {
         }
       };
       evWs.onclose = () => {
-        if (this.stopped) return;
-        if (this.eventsTimer !== null) window.clearTimeout(this.eventsTimer);
-        this.eventsTimer = window.setTimeout(() => this.connectV6Events(), 4000);
+        this.clearEventsPing();
+        useWorkbenchStore.getState().setEventsWsConnected(false);
+        this.scheduleEventsReconnect();
       };
       evWs.onerror = () => {
         evWs.close();
       };
     } catch {
-      // ignore if browser blocks ws
+      useWorkbenchStore.getState().setEventsWsConnected(false);
+      this.scheduleEventsReconnect();
     }
   }
 
   stop() {
     this.stopped = true;
+    this.clearEventsPing();
     if (this.timer !== null) {
       window.clearTimeout(this.timer);
       this.timer = null;
@@ -139,6 +183,7 @@ class WorkbenchWsClient {
       }
       this.eventsWs = null;
     }
+    useWorkbenchStore.getState().setEventsWsConnected(false);
   }
 
   private closeSocket() {

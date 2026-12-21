@@ -4,8 +4,8 @@ export default {
   theme: {
     extend: {
       fontFamily: {
-        sans: ["Inter", "Segoe UI Variable", "Segoe UI", "system-ui", "sans-serif"],
-        mono: ["JetBrains Mono", "Cascadia Code", "Consolas", "monospace"],
+        sans: ["Inter Variable", "Inter", "Segoe UI Variable", "Segoe UI", "system-ui", "sans-serif"],
+        mono: ["JetBrains Mono Variable", "JetBrains Mono", "Cascadia Code", "Consolas", "monospace"],
       },
     },
   },

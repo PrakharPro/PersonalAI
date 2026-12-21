@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { api, type CancelRunResponse } from "./api";
+import { createCelestiaSlice, type CelestiaSlice } from "./slices/celestiaSlice";
 import type {
-  ActiveDecreeState,
   ActivityStatus,
   AgentTodoItem,
   ApprovalRequestPayload,
@@ -18,7 +18,6 @@ import type {
   GoalPlan,
   McpPreset,
   McpServerInfo,
-  MeetingTurn,
   MergeQueueState,
   MiniAppInfo,
   MissionFinding,
@@ -440,7 +439,7 @@ interface PendingDeltaEntry {
 const pendingStreamBuffers: Record<string, PendingDeltaEntry> = {};
 let streamRafId: number | null = null;
 
-export interface WorkbenchStore {
+export interface WorkbenchStore extends CelestiaSlice {
   ready: boolean;
   wsConnected: boolean;
   wsUrl: string;
@@ -628,8 +627,6 @@ export interface WorkbenchStore {
   celestiaVersion: number;
   celestiaToasts: CelestiaToast[];
   pendingShadeMetaByThread: Record<string, ShadeMessageMeta | null>;
-  activeDecree: ActiveDecreeState | null;
-  liveMeetingTranscript: Record<string, MeetingTurn[]>;
   openCelestiaTab: (tab: CelestiaTab, shadeFilter?: string, meetingId?: string) => void;
   setCelestiaShadeFilter: (shadeId: string) => void;
   setSelectedMeetingId: (meetingId: string) => void;
@@ -668,7 +665,7 @@ function readInitialCanvasWidth(): number {
   return 540;
 }
 
-export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
+export const useWorkbenchStore = create<WorkbenchStore>((set, get, storeApi) => {
   const flushPendingStreamBuffers = (onlyTid?: string) => {
     const tids = onlyTid ? (pendingStreamBuffers[onlyTid] ? [onlyTid] : []) : Object.keys(pendingStreamBuffers);
     if (tids.length === 0) return;
@@ -744,6 +741,7 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
   };
 
   return {
+    ...createCelestiaSlice(set, get, storeApi),
     ready: false,
     wsConnected: false,
     wsUrl: "ws://127.0.0.1:8765",
@@ -783,8 +781,6 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
     celestiaVersion: 0,
     celestiaToasts: [],
     pendingShadeMetaByThread: {},
-    activeDecree: null,
-    liveMeetingTranscript: {},
     commandPaletteOpen: false,
     settingsModalOpen: false,
     settingsTab: "general",
@@ -983,6 +979,9 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
             skills: (data.skills as SkillItem[]) || [],
           });
         });
+
+        // Hydrate any in-flight or recent backend Celestia async jobs
+        void get().resyncCelestiaJobs();
 
         // Honor deep-link URL query parameters (?route=studio|settings|memory|runs&thread=<id>)
         const params = new URLSearchParams(window.location.search);
@@ -2531,156 +2530,8 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get) => {
         void get().refreshMiniApps();
       } else if (topic.startsWith("planner.")) {
         void get().refreshGoalPlans();
-      } else if (topic === "celestia.shade.decree_started") {
-        set({
-          activeDecree: {
-            decree_id: String(payload.decree_id || ""),
-            goal: String(payload.goal || ""),
-            pipeline: Array.isArray(payload.pipeline) ? (payload.pipeline as string[]) : [],
-            stages: [],
-            running: true,
-          },
-        });
-      } else if (topic === "celestia.shade.decree_stage") {
-        set((s) => {
-          const cur = s.activeDecree;
-          if (!cur || cur.decree_id !== String(payload.decree_id || "")) return s;
-          const stage = {
-            stage_index: Number(payload.stage_index ?? cur.stages.length),
-            shade_id: String(payload.shade_id || ""),
-            actor: String(payload.actor || ""),
-            name: String(payload.name || ""),
-            mood_state: String(payload.mood_state || "focused"),
-            stance: payload.stance ? String(payload.stance) : undefined,
-            exiled_takeover: Boolean(payload.exiled_takeover),
-            text: String(payload.text || ""),
-            tool_calls: Number(payload.tool_calls || 0),
-          };
-          return { activeDecree: { ...cur, stages: [...cur.stages, stage] } };
-        });
-      } else if (topic === "celestia.shade.decree_complete") {
-        set((s) => {
-          const cur = s.activeDecree;
-          return {
-            activeDecree: {
-              decree_id: String(payload.decree_id || cur?.decree_id || ""),
-              goal: String(payload.goal || cur?.goal || ""),
-              pipeline: Array.isArray(payload.participating_shades)
-                ? (payload.participating_shades as string[])
-                : cur?.pipeline || [],
-              stages: Array.isArray(payload.stages)
-                ? (payload.stages as ActiveDecreeState["stages"])
-                : cur?.stages || [],
-              verdict: String(payload.verdict || ""),
-              running: false,
-            },
-          };
-        });
-      } else if (topic === "celestia.edict.issued") {
-        const edict = (payload.edict || {}) as Record<string, unknown>;
-        const tid = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
-        set((s) => ({
-          celestiaVersion: s.celestiaVersion + 1,
-          unreadCelestiaCount: s.nav === "celestia" ? 0 : s.unreadCelestiaCount + 1,
-          celestiaToasts: [
-            ...s.celestiaToasts.slice(-2),
-            {
-              id: tid,
-              title: "Heavenly Edict Issued",
-              body: String(edict.proclamation || "Tribunal action recorded.").slice(0, 140),
-              accent: "#eab308",
-              entity_id: String(edict.shade_id || "heavenly_principles"),
-              action_label: "View Throne",
-              target_tab: "throne",
-              shade_id: edict.shade_id ? String(edict.shade_id) : undefined,
-            },
-          ],
-        }));
-        window.setTimeout(() => get().dismissCelestiaToast(tid), 4500);
-      } else if (topic === "celestia.oversight.misuse_detected") {
-        const tid = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
-        set((s) => ({
-          celestiaVersion: s.celestiaVersion + 1,
-          unreadCelestiaCount: s.nav === "celestia" ? 0 : s.unreadCelestiaCount + 1,
-          celestiaToasts: [
-            ...s.celestiaToasts.slice(-2),
-            {
-              id: tid,
-              title: "Sovereign Oversight Alert",
-              body: `${String(payload.offending_shade_id || "Shade")} disciplined (${String(payload.discipline_action || "audit")}) — peer remediation dispatched.`,
-              accent: "#f43f5e",
-              entity_id: "heavenly_principles",
-              action_label: "Inspect",
-              target_tab: "throne",
-              shade_id: payload.offending_shade_id ? String(payload.offending_shade_id) : undefined,
-            },
-          ],
-        }));
-        window.setTimeout(() => get().dismissCelestiaToast(tid), 5500);
-      } else if (topic === "celestia.oversight.remediation_completed") {
-        const tid = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
-        set((s) => ({
-          celestiaVersion: s.celestiaVersion + 1,
-          celestiaToasts: [
-            ...s.celestiaToasts.slice(-2),
-            {
-              id: tid,
-              title: "Peer Remediation Complete",
-              body: String(payload.verdict || "Remediation directive finished.").slice(0, 120),
-              accent: "#34d399",
-              entity_id: "heavenly_principles",
-              action_label: "View Throne",
-              target_tab: "throne",
-            },
-          ],
-        }));
-        window.setTimeout(() => get().dismissCelestiaToast(tid), 4500);
-      } else if (
-        topic.startsWith("celestia.oversight.") ||
-        topic.startsWith("celestia.autonomy.") ||
-        topic.startsWith("celestia.blackboard.")
-      ) {
-        set((s) => ({ celestiaVersion: s.celestiaVersion + 1 }));
-      } else if (topic === "celestia.meeting.turn") {
-        const mid = String(payload.meeting_id || "");
-        if (mid) {
-          const turn: MeetingTurn = {
-            round: Number(payload.round || 1),
-            ts: new Date().toISOString(),
-            speaker_id: String(payload.speaker_id || "reason"),
-            mood_state: String(payload.mood_state || "focused"),
-            tier: String(payload.tier || "nano"),
-            text: String(payload.text || ""),
-          };
-          set((s) => ({
-            liveMeetingTranscript: {
-              ...s.liveMeetingTranscript,
-              [mid]: [...(s.liveMeetingTranscript[mid] || []), turn],
-            },
-          }));
-        }
-      } else if (topic === "celestia.meeting.closed") {
-        const mid = String(payload.meeting_id || "");
-        const hasAccord = Boolean(payload.accord);
-        const tid = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
-        set((s) => ({
-          celestiaVersion: s.celestiaVersion + 1,
-          unreadCelestiaCount: s.nav === "celestia" ? 0 : s.unreadCelestiaCount + 1,
-          celestiaToasts: [
-            ...s.celestiaToasts.slice(-2),
-            {
-              id: tid,
-              title: hasAccord ? "Conclave Accord Ready" : "Shade Conclave Closed",
-              body: String(payload.topic || `Meeting ${mid} recorded.`).slice(0, 120),
-              accent: "#eab308",
-              entity_id: "heavenly_principles",
-              action_label: hasAccord ? "Step In" : "Open Conclave",
-              target_tab: "conclaves",
-              meeting_id: mid,
-            },
-          ],
-        }));
-        window.setTimeout(() => get().dismissCelestiaToast(tid), 4500);
+      } else if (get().handleCelestiaEvent(topic, payload)) {
+        return;
       }
     },
 

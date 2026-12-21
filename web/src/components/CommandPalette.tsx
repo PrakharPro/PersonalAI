@@ -5,6 +5,7 @@ import {
   BellOff,
   Brain,
   Clock,
+  Columns2,
   Cpu,
   Crown,
   Database,
@@ -24,11 +25,16 @@ import {
   Network,
   Orbit,
   Palette,
+  PanelBottom,
+  PanelLeft,
+  PanelRight,
   Plus,
+  RotateCcw,
   Scale,
   Search,
   Settings,
   Shield,
+  SlidersHorizontal,
   Smartphone,
   Sparkles,
   Swords,
@@ -40,6 +46,7 @@ import {
 import { api } from "../api";
 import { useWorkbenchStore } from "../store";
 import type { ThemeId, ThreadSearchHit, TrustMode } from "../types";
+import { useCelestiaLayoutStore } from "./celestia/celestiaLayoutStore";
 
 interface PaletteItem {
   id: string;
@@ -622,6 +629,127 @@ export function CommandPalette() {
         onSelect: () => {
           close();
           void api.tokenSavingsStatus().then((r) => api.updateTokenSavings({ enabled: !r.stats.enabled })).catch(() => {});
+        },
+      },
+      // Celestia Workspace Layout & Quick Controls
+      {
+        id: "cel-layout:focus",
+        group: "Celestia Workspace",
+        label: "Celestia Layout: Focus Mode",
+        hint: "Alt+1",
+        icon: LayoutGrid,
+        onSelect: () => {
+          close();
+          setNav("celestia");
+          useCelestiaLayoutStore.getState().applyPreset("focus");
+        },
+      },
+      {
+        id: "cel-layout:command",
+        group: "Celestia Workspace",
+        label: "Celestia Layout: Command Split",
+        hint: "Alt+2",
+        icon: Columns2,
+        onSelect: () => {
+          close();
+          setNav("celestia");
+          useCelestiaLayoutStore.getState().applyPreset("command");
+        },
+      },
+      {
+        id: "cel-layout:telemetry",
+        group: "Celestia Workspace",
+        label: "Celestia Layout: Telemetry Deck",
+        hint: "Alt+3",
+        icon: SlidersHorizontal,
+        onSelect: () => {
+          close();
+          setNav("celestia");
+          useCelestiaLayoutStore.getState().applyPreset("telemetry");
+        },
+      },
+      {
+        id: "cel-layout:reset",
+        group: "Celestia Workspace",
+        label: "Celestia: Reset Workspace Layout",
+        hint: "Alt+0",
+        icon: RotateCcw,
+        onSelect: () => {
+          close();
+          setNav("celestia");
+          useCelestiaLayoutStore.getState().resetLayout();
+        },
+      },
+      {
+        id: "cel-layout:left-dock",
+        group: "Celestia Workspace",
+        label: "Celestia: Cycle Left Pantheon Dock",
+        hint: "Alt+[",
+        icon: PanelLeft,
+        onSelect: () => {
+          close();
+          setNav("celestia");
+          useCelestiaLayoutStore.getState().cycleLeftDock();
+        },
+      },
+      {
+        id: "cel-layout:right-inspector",
+        group: "Celestia Workspace",
+        label: "Celestia: Toggle Right Inspector",
+        hint: "Ctrl+\\ · Alt+]",
+        icon: PanelRight,
+        onSelect: () => {
+          close();
+          setNav("celestia");
+          useCelestiaLayoutStore.getState().toggleRightInspector();
+        },
+      },
+      {
+        id: "cel-layout:bottom-drawer",
+        group: "Celestia Workspace",
+        label: "Celestia: Toggle Live Telemetry Drawer",
+        hint: "Alt+T",
+        icon: PanelBottom,
+        onSelect: () => {
+          close();
+          setNav("celestia");
+          useCelestiaLayoutStore.getState().toggleBottomDrawer();
+        },
+      },
+      {
+        id: "cel-layout:chamber",
+        group: "Celestia Workspace",
+        label: "Celestia: Open Sovereign Conversation Chamber",
+        hint: "Alt+C",
+        icon: MessageSquare,
+        onSelect: () => {
+          close();
+          setNav("celestia");
+          useWorkbenchStore.getState().openChamberSession?.("heavenly_principles");
+          useCelestiaLayoutStore.getState().openChamberFor("heavenly_principles", "inspector");
+        },
+      },
+      {
+        id: "cel-layout:oversight",
+        group: "Celestia Workspace",
+        label: "Celestia: Open Oversight & Shared Blackboard",
+        icon: Shield,
+        onSelect: () => {
+          close();
+          setNav("celestia");
+          useCelestiaLayoutStore.getState().setRightInspectorTab("oversight", true);
+        },
+      },
+      {
+        id: "cel-layout:quick-palette",
+        group: "Celestia Workspace",
+        label: "Celestia: Open Quick-Switch Palette",
+        hint: "Alt+K",
+        icon: Search,
+        onSelect: () => {
+          close();
+          setNav("celestia");
+          useCelestiaLayoutStore.getState().setQuickPaletteOpen(true);
         },
       }
     );

@@ -33,6 +33,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../api";
+import { isCelestiaPhaseTerminal, useCelestiaElapsed } from "../hooks/useCelestiaElapsed";
 import { EntitySigil } from "./EntityVisuals";
 import { useWorkbenchStore } from "../store";
 import type { AttachmentMeta, TrustMode } from "../types";
@@ -160,9 +161,19 @@ export function Composer() {
   const setCouncilMode = useWorkbenchStore((s) => s.setCouncilMode);
   const celestiaMode = useWorkbenchStore((s) => s.celestiaMode);
   const setCelestiaMode = useWorkbenchStore((s) => s.setCelestiaMode);
+  const startTreeOfThought = useWorkbenchStore((s) => s.startTreeOfThought);
+  const cancelCelestiaRun = useWorkbenchStore((s) => s.cancelCelestiaRun);
+  const celestiaRuns = useWorkbenchStore((s) => s.celestiaRuns);
+  const celestiaRunOrder = useWorkbenchStore((s) => s.celestiaRunOrder);
   const appendLocalMessages = useWorkbenchStore((s) => s.appendLocalMessages);
   const [councilBusy, setCouncilBusy] = useState(false);
-  const [celestiaBusy, setCelestiaBusy] = useState(false);
+
+  const activeTotRun =
+    celestiaRunOrder
+      .map((id) => celestiaRuns[id])
+      .find((r) => r && r.kind === "tot" && !isCelestiaPhaseTerminal(r.phase)) ?? null;
+  const celestiaBusy = Boolean(activeTotRun);
+  const totElapsed = useCelestiaElapsed(activeTotRun);
 
   const activeTid = runtime.active_thread_id || "default";
 
@@ -565,52 +576,21 @@ export function Composer() {
 
     if (celestiaMode && payload.text && !isShadeDirective) {
       setCelestiaMode(false);
-      setCelestiaBusy(true);
       appendLocalMessages(
         [{ id: `local_celestia_u_${Date.now()}`, role: "user", content: `[Celestia] ${payload.text}`, created_at: new Date().toISOString() }],
         activeTid
       );
-      try {
-        const res = await api.celestiaReason({
-          problem: payload.text,
-          branches: 3,
-          depth: 2,
-          verify_code: true,
-          workspace: runtime.active_workspace_path || undefined,
-          thread_id: activeTid,
-          persist_chat: true,
-        });
-        const r = res.result || {};
-        const conf = typeof r.confidence === "number" ? ` (**Confidence: ${r.confidence}%**)` : "";
-        const md = r.synthesis_md || "Celestia Tree-of-Thought completed. Open Canvas to inspect the Reasoning Tree.";
-        appendLocalMessages(
-          [
-            {
-              id: `local_celestia_a_${Date.now()}`,
-              role: "assistant",
-              content: `### Logos · Tree-of-Thought Synthesis${conf}\n\n${md}`,
-              provider: "celestia",
-              model: "tree-of-thought",
-              created_at: new Date().toISOString(),
-              shade_meta: {
-                entity_id: "reason",
-                shade_id: "reason",
-                name: "Logos",
-                title: "Shade of Reason",
-                accent: "#60a5fa",
-                medallion_url: "/entities/logos.png",
-                mood_state: "focused",
-                tier: "deep",
-                mode: "solo",
-              },
-            },
-          ],
-          activeTid
-        );
-      } catch (err) {
-        setUploadError(err instanceof Error ? err.message : "Celestia reasoning failed");
-      } finally {
-        setCelestiaBusy(false);
+      const rid = await startTreeOfThought({
+        problem: payload.text,
+        branches: 3,
+        depth: 2,
+        verify: true,
+        workspace: runtime.active_workspace_path || undefined,
+        threadId: activeTid,
+        persistChat: true,
+      });
+      if (!rid) {
+        setUploadError("Celestia Tree-of-Thought failed to start");
       }
       return;
     }
@@ -829,6 +809,26 @@ export function Composer() {
 
         {/* Main Composer Shell */}
         <div className="rounded-2xl bg-[var(--bg-elevated)] border border-[var(--border-strong)] focus-within:border-[var(--accent)]/80 shadow-[var(--specular-inset),var(--shadow-popover)] transition p-2.5 space-y-2">
+          {/* Live Celestia ToT Background Progress Pill */}
+          {activeTotRun && (
+            <div className="flex items-center justify-between gap-2 px-2.5 py-1 rounded-lg text-[11px] bg-amber-500/10 border border-amber-400/25">
+              <span className="inline-flex items-center gap-1.5 text-amber-200 min-w-0 truncate">
+                <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                <span className="font-medium shrink-0">Logos ToT</span>
+                <span className="truncate text-amber-100/85">{activeTotRun.statusDetail || activeTotRun.phase}</span>
+                <span className="font-mono text-[10px] text-amber-300/80 shrink-0">{totElapsed.formatted}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => void cancelCelestiaRun(activeTotRun.runId)}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 hover:bg-rose-500/25 shrink-0"
+              >
+                <Square className="w-2.5 h-2.5" />
+                Stop
+              </button>
+            </div>
+          )}
+
           {/* One-Shot Armed Mode Banner */}
           {(councilMode || celestiaMode) && (
             <div className="flex items-center justify-between gap-2 px-2.5 py-1 rounded-lg text-[11px] bg-white/[0.04] border border-white/10">

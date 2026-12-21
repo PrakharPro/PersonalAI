@@ -34,6 +34,9 @@ _INLINE_FAST_TOPICS: frozenset[str] = frozenset(
         "voice.state",
         "subagent.progress",
         "worker.job.progress",
+        "celestia.stream.delta",
+        "celestia.stream.thinking",
+        "celestia.meeting.turn_delta",
     }
 )
 

@@ -820,7 +820,8 @@ export interface CelestiaTreeRun {
   nodes?: CelestiaTreeNode[];
   edges?: Array<{ from?: string; to?: string; source?: string; target?: string }>;
   html_report?: string;
-  created_at?: string;
+  duration_ms?: number;
+  created_at?: string | number;
 }
 
 export interface ArenaRunResult {
@@ -829,6 +830,8 @@ export interface ArenaRunResult {
   kind?: string;
   confidence?: number;
   verdict: "HARDENED" | "CONDITIONAL" | "VULNERABLE" | string;
+  blue_defense?: string;
+  red_attack?: string;
   blue_summary?: string;
   red_summary?: string;
   blue_team?: Record<string, unknown> | string;
@@ -839,7 +842,8 @@ export interface ArenaRunResult {
   probe_passed?: boolean | null;
   probe_output?: string;
   html_report?: string;
-  created_at?: string;
+  duration_ms?: number;
+  created_at?: string | number;
 }
 
 export interface ForesightPrediction {
@@ -1139,6 +1143,7 @@ export interface MeetingRsvp {
 
 export interface MeetingTurn {
   round: number;
+  turn_seq?: number;
   ts: string;
   speaker_id: string;
   mood_state: string;
@@ -1231,6 +1236,7 @@ export interface CelestiaToast {
 
 export interface ActiveDecreeState {
   decree_id: string;
+  runId?: string;
   goal: string;
   pipeline: string[];
   stages: Array<{
@@ -1243,7 +1249,166 @@ export interface ActiveDecreeState {
     exiled_takeover: boolean;
     text: string;
     tool_calls: number;
+    ok?: boolean;
   }>;
   verdict?: string;
   running: boolean;
+  startedAtMs?: number;
+  activeStageIndex?: number;
+  activeStageShadeId?: string;
+  activeStageStreamText?: string;
+  activeStageThinking?: string;
+  activeStageTraces?: ToolTrace[];
+  error?: string;
+  cancelled?: boolean;
+}
+
+// v12 CELESTIA Overhaul — Unified Async Runs, Streaming & Telemetry Contracts
+export type CelestiaWaitTier = "active" | "deep_compute" | "extended_wait" | "unresponsive";
+
+export type CelestiaRunKind =
+  | "chamber"
+  | "decree"
+  | "conclave"
+  | "audience"
+  | "conclave_action"
+  | "tot"
+  | "arena"
+  | "evolver"
+  | "ouroboros"
+  | "immune"
+  | "sentinel"
+  | "oversight"
+  | "pulse"
+  | "trial";
+
+export type CelestiaRunPhase =
+  | "queued"
+  | "connecting"
+  | "thinking"
+  | "tool_activity"
+  | "shade_stage"
+  | "meeting_round"
+  | "tree_phase"
+  | "arena_round"
+  | "cycle_phase"
+  | "streaming"
+  | "completed"
+  | "cancelled"
+  | "errored"
+  | "timed_out";
+
+export interface CelestiaRunStep {
+  id: string;
+  label: string;
+  entity_id?: string;
+  status: "pending" | "running" | "completed" | "failed" | "skipped";
+  detail?: string;
+  started_at_ms?: number;
+  duration_ms?: number;
+}
+
+export interface CelestiaRunRecord {
+  runId: string;
+  kind: CelestiaRunKind;
+  phase: CelestiaRunPhase;
+  label: string;
+  entityId?: string;
+  meetingId?: string;
+  domain?: string;
+  requestPayload: Record<string, unknown>;
+  startedAtMs: number;
+  lastEventAtMs: number;
+  finishedAtMs?: number;
+  statusDetail: string;
+  steps: CelestiaRunStep[];
+  liveTraces: ToolTrace[];
+  streamText: string;
+  streamThinking: string;
+  partialData?: Record<string, unknown>;
+  result?: unknown;
+  error?: string;
+  cancellable: boolean;
+  stalled?: boolean;
+}
+
+export interface ChamberSessionState {
+  entityId: string;
+  messages: ChamberTurn[];
+  draft: string;
+  loaded: boolean;
+  loading: boolean;
+  activeRunId: string | null;
+  error: string | null;
+}
+
+export interface LiveConclaveState {
+  meetingId: string;
+  runId?: string;
+  mode: string;
+  topic: string;
+  callerId: string;
+  inviteeIds: string[];
+  supervised: boolean;
+  rsvps: Record<string, MeetingRsvp>;
+  turns: MeetingTurn[];
+  interventions: MeetingIntervention[];
+  activeSpeakerId: string | null;
+  activeRound: number;
+  maxRounds: number;
+  activeTurnSeq: number | null;
+  activeTurnDelta: string;
+  status: "inviting" | "streaming" | "completed" | "cancelled" | "errored";
+  accord?: MeetingAccord | null;
+}
+
+export interface CelestiaEventLogItem {
+  id: string;
+  ts: number;
+  topic: string;
+  category: "shade" | "meeting" | "oversight" | "tree" | "arena" | "ouroboros" | "job" | "system";
+  entityId?: string;
+  runId?: string;
+  summary: string;
+  payload?: Record<string, unknown>;
+}
+
+export interface ActiveTrialState {
+  runId: string;
+  shadeId: string;
+  phase: CelestiaRunPhase;
+  passed?: boolean;
+  resultText?: string;
+  error?: string;
+  offlineDeferred?: boolean;
+}
+
+export interface CelestiaElapsedInfo {
+  elapsedMs: number;
+  silenceMs: number;
+  formatted: string;
+  waitTier: CelestiaWaitTier;
+  isActive: boolean;
+}
+
+export interface CelestiaJobSnapshot {
+  run_id: string;
+  kind: CelestiaRunKind | string;
+  phase: CelestiaRunPhase | string;
+  label?: string;
+  entity_id?: string | null;
+  meeting_id?: string | null;
+  domain?: string | null;
+  started_at: number;
+  updated_at: number;
+  finished_at?: number | null;
+  status_detail?: string;
+  steps?: CelestiaRunStep[];
+  traces?: ToolTrace[];
+  stream_text?: string;
+  stream_thinking?: string;
+  partial_data?: Record<string, unknown>;
+  result?: unknown;
+  error?: string | null;
+  cancellable?: boolean;
 }
