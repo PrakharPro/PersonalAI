@@ -3,9 +3,11 @@ from __future__ import annotations
 import argparse
 import ctypes
 import ctypes.wintypes as wt
+import hmac
 import json
 import logging
 import os
+import secrets
 import shutil
 import socket
 import subprocess
@@ -29,9 +31,33 @@ if sys.stderr is None:
 
 from ui.protocol import WORKBENCH_WINDOW_TITLE
 
-_LOG_PATH = PROJECT_ROOT / "data" / "workbench_host.log"
-_WINDOW_STATE_PATH = PROJECT_ROOT / "data" / "workbench_window.json"
-_IPC_STATE_PATH = PROJECT_ROOT / "data" / "workbench_host_ipc.json"
+_DEFAULT_LOG_PATH = PROJECT_ROOT / "data" / "workbench_host.log"
+_DEFAULT_WINDOW_STATE_PATH = PROJECT_ROOT / "data" / "workbench_window.json"
+_DEFAULT_IPC_STATE_PATH = PROJECT_ROOT / "data" / "workbench_host_ipc.json"
+_LOG_PATH = _DEFAULT_LOG_PATH
+_WINDOW_STATE_PATH = _DEFAULT_WINDOW_STATE_PATH
+_IPC_STATE_PATH = _DEFAULT_IPC_STATE_PATH
+
+
+def _resolve_log_path() -> Path:
+    if _LOG_PATH != _DEFAULT_LOG_PATH:
+        return _LOG_PATH
+    env_override = str(os.environ.get("KIRI_WORKBENCH_LOG_PATH") or "").strip()
+    return Path(env_override) if env_override else _LOG_PATH
+
+
+def _resolve_window_state_path() -> Path:
+    if _WINDOW_STATE_PATH != _DEFAULT_WINDOW_STATE_PATH:
+        return _WINDOW_STATE_PATH
+    env_override = str(os.environ.get("KIRI_WORKBENCH_WINDOW_STATE_PATH") or "").strip()
+    return Path(env_override) if env_override else _WINDOW_STATE_PATH
+
+
+def _resolve_ipc_state_path() -> Path:
+    if _IPC_STATE_PATH != _DEFAULT_IPC_STATE_PATH:
+        return _IPC_STATE_PATH
+    env_override = str(os.environ.get("KIRI_WORKBENCH_IPC_PATH") or "").strip()
+    return Path(env_override) if env_override else _IPC_STATE_PATH
 _ICON_PATH = Path(__file__).resolve().parent / "assets" / "desktop_friend.ico"
 
 _IGNORED_WINDOW_CLASSES: frozenset[str] = frozenset(
@@ -340,8 +366,9 @@ def find_real_window_by_title(
 
 def _log_error(msg: str) -> None:
     try:
-        _LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with _LOG_PATH.open("a", encoding="utf-8") as fh:
+        log_path = _resolve_log_path()
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as fh:
             fh.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
     except Exception:
         pass
@@ -525,10 +552,11 @@ def _load_window_state(default_w: int, default_h: int) -> dict[str, Any]:
         "maximized": False,
         "pinned": False,
     }
-    if not _WINDOW_STATE_PATH.is_file():
+    state_path = _resolve_window_state_path()
+    if not state_path.is_file():
         return state
     try:
-        raw = json.loads(_WINDOW_STATE_PATH.read_text(encoding="utf-8"))
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return state
         w = max(900, min(6000, int(raw.get("width", state["width"]))))
@@ -558,10 +586,11 @@ def _save_window_state(hwnd: int, *, pinned: bool) -> None:
         if bool(u32.IsIconic(h)):
             return
         zoomed = bool(u32.IsZoomed(h))
+        state_path = _resolve_window_state_path()
         existing: dict[str, Any] = {}
-        if _WINDOW_STATE_PATH.is_file():
+        if state_path.is_file():
             try:
-                loaded = json.loads(_WINDOW_STATE_PATH.read_text(encoding="utf-8"))
+                loaded = json.loads(state_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     existing = loaded
             except Exception:
@@ -581,10 +610,10 @@ def _save_window_state(hwnd: int, *, pinned: bool) -> None:
                     payload["y"] = int(rc.top)
                     payload["width"] = w
                     payload["height"] = ht
-        _WINDOW_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp = _WINDOW_STATE_PATH.with_name(f".{_WINDOW_STATE_PATH.name}.{os.getpid()}.tmp")
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = state_path.with_name(f".{state_path.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        os.replace(tmp, _WINDOW_STATE_PATH)
+        os.replace(tmp, state_path)
     except Exception:
         pass
 
@@ -691,6 +720,7 @@ class _WorkbenchHostController:
         self.win: Any = None
         self.hwnd: int = 0
         self._ipc_sock: socket.socket | None = None
+        self._ipc_token: str = secrets.token_hex(16)
 
     def resolve_hwnd(self) -> int:
         if self.hwnd and sys.platform == "win32":
@@ -813,7 +843,9 @@ class _WorkbenchHostController:
             except Exception:
                 pass
 
-    def quit_now(self) -> bool:
+    def quit_now(self, *, reason: str = "direct") -> bool:
+        if not self.smoke_test:
+            _log_error(f"Workbench host quitting (reason={reason!r})")
         self.force_quit = True
         hwnd = self.resolve_hwnd()
         if hwnd:
@@ -834,10 +866,14 @@ class _WorkbenchHostController:
             srv.listen(8)
             port = int(srv.getsockname()[1])
             self._ipc_sock = srv
-            _IPC_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            tmp = _IPC_STATE_PATH.with_name(f".{_IPC_STATE_PATH.name}.{os.getpid()}.tmp")
-            tmp.write_text(json.dumps({"pid": os.getpid(), "port": port}), encoding="utf-8")
-            os.replace(tmp, _IPC_STATE_PATH)
+            ipc_path = _resolve_ipc_state_path()
+            ipc_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = ipc_path.with_name(f".{ipc_path.name}.{os.getpid()}.tmp")
+            tmp.write_text(
+                json.dumps({"pid": os.getpid(), "port": port, "token": self._ipc_token}),
+                encoding="utf-8",
+            )
+            os.replace(tmp, ipc_path)
             threading.Thread(target=self._ipc_loop, args=(srv,), name="workbench-ipc", daemon=True).start()
         except Exception as exc:
             _log_error(f"Workbench IPC listener failed: {exc}")
@@ -852,17 +888,36 @@ class _WorkbenchHostController:
                 try:
                     conn.settimeout(1.0)
                     raw = conn.recv(4096)
-                    msg = json.loads(raw.decode("utf-8")) if raw else {}
-                    cmd = str(msg.get("cmd") or "wake")
+                    if not raw:
+                        continue
+                    msg = json.loads(raw.decode("utf-8"))
+                    if not isinstance(msg, dict):
+                        conn.sendall(b'{"ok":false,"error":"invalid_payload"}')
+                        continue
+                    cmd = str(msg.get("cmd") or "wake").strip().lower()
                     if cmd == "quit":
+                        supplied_token = str(msg.get("token") or "")
+                        reason = str(msg.get("reason") or "unspecified")
+                        if not (
+                            self._ipc_token
+                            and supplied_token
+                            and hmac.compare_digest(supplied_token, self._ipc_token)
+                        ):
+                            _log_error(f"Rejected unauthorized IPC quit request (reason={reason!r})")
+                            conn.sendall(b'{"ok":false,"error":"unauthorized"}')
+                            continue
+                        _log_error(f"Accepted authorized IPC quit request (reason={reason!r})")
                         conn.sendall(b'{"ok":true}')
-                        self.quit_now()
+                        self.quit_now(reason=f"ipc:{reason}")
                         return
-                    self.wake_and_navigate(
-                        route=str(msg.get("route") or ""),
-                        thread_id=str(msg.get("thread_id") or ""),
-                    )
-                    conn.sendall(b'{"ok":true}')
+                    if cmd == "wake":
+                        self.wake_and_navigate(
+                            route=str(msg.get("route") or ""),
+                            thread_id=str(msg.get("thread_id") or ""),
+                        )
+                        conn.sendall(b'{"ok":true}')
+                        continue
+                    conn.sendall(b'{"ok":false,"error":"unknown_cmd"}')
                 except Exception:
                     pass
 
@@ -875,10 +930,11 @@ class _WorkbenchHostController:
             except Exception:
                 pass
         try:
-            if _IPC_STATE_PATH.is_file():
-                data = json.loads(_IPC_STATE_PATH.read_text(encoding="utf-8"))
+            ipc_path = _resolve_ipc_state_path()
+            if ipc_path.is_file():
+                data = json.loads(ipc_path.read_text(encoding="utf-8"))
                 if isinstance(data, dict) and int(data.get("pid", -1)) == os.getpid():
-                    _IPC_STATE_PATH.unlink(missing_ok=True)
+                    ipc_path.unlink(missing_ok=True)
         except Exception:
             pass
 
@@ -888,17 +944,20 @@ def send_workbench_ipc_command(
     cmd: str = "wake",
     route: str = "",
     thread_id: str = "",
+    reason: str = "",
     exclude_pid: int | None = None,
 ) -> bool:
     """Wake, navigate, or quit an already-running warm Kiri Workbench host in <15ms."""
-    if not _IPC_STATE_PATH.is_file():
+    ipc_path = _resolve_ipc_state_path()
+    if not ipc_path.is_file():
         return False
     try:
-        info = json.loads(_IPC_STATE_PATH.read_text(encoding="utf-8"))
+        info = json.loads(ipc_path.read_text(encoding="utf-8"))
         if not isinstance(info, dict):
             return False
         pid = int(info.get("pid") or 0)
         port = int(info.get("port") or 0)
+        token = str(info.get("token") or "")
         if pid <= 0 or port <= 0 or (exclude_pid is not None and pid == int(exclude_pid)):
             return False
         if sys.platform == "win32":
@@ -906,7 +965,15 @@ def send_workbench_ipc_command(
             if not proc_base or "python" not in proc_base:
                 return False
             allow_foreground_activation(pid)
-        payload = json.dumps({"cmd": cmd, "route": route, "thread_id": thread_id}).encode("utf-8")
+        payload = json.dumps(
+            {
+                "cmd": cmd,
+                "route": route,
+                "thread_id": thread_id,
+                "token": token,
+                "reason": reason or ("cli_quit" if cmd == "quit" else "ipc_wake"),
+            }
+        ).encode("utf-8")
         with socket.create_connection(("127.0.0.1", port), timeout=0.6) as sock:
             sock.sendall(payload)
             resp = sock.recv(256)
@@ -964,7 +1031,7 @@ def launch_workbench(
     _enable_dpi_awareness()
 
     if quit_existing:
-        send_workbench_ipc_command(cmd="quit", exclude_pid=os.getpid())
+        send_workbench_ipc_command(cmd="quit", reason="cli_quit", exclude_pid=os.getpid())
         return 0
 
     if not smoke_test:

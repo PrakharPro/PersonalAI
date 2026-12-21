@@ -560,10 +560,18 @@ def test_speech_bubble_copy_hover_noactivate_and_overlay_chat_launch(
         app.processEvents()
 
     # 3. AvatarOverlay tray actions ("Copy Last Message", "Open Chat Window..."), single-instance guard & isolation
+    import ui.overlay as _ov
+
+    monkeypatch.setattr(_ov, "WORKBENCH_IPC_PATH", tmp_path / "workbench_host_ipc.json")
+
     cfg_file = tmp_path / "plugins.toml"
     cfg_file.write_text("[overlay]\n", encoding="utf-8")
     worker = WsClientWorker(ws_url="ws://127.0.0.1:8765")
-    overlay = AvatarOverlay(ws_worker=worker, config_path=cfg_file)
+    overlay = AvatarOverlay(
+        ws_worker=worker,
+        config_path=cfg_file,
+        prefs_path=tmp_path / "overlay_prefs.json",
+    )
     try:
         action_texts = [a.text().split("\t")[0] for a in overlay._context_menu.actions()]
         assert "Open Kiri Workbench" in action_texts
@@ -602,8 +610,6 @@ def test_speech_bubble_copy_hover_noactivate_and_overlay_chat_launch(
 
             def wait(self, timeout: float | None = None) -> int:
                 return 0
-
-        import ui.overlay as _ov
 
         monkeypatch.setattr(_ov, "_try_wake_warm_workbench_ipc", lambda **_kw: False)
         monkeypatch.setattr(subprocess, "Popen", lambda cmd, **_kw: spawned_cmds.append(cmd) or _DummyProc(cmd))

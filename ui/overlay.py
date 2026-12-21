@@ -81,7 +81,15 @@ from ui.ws_lite import LiteWebSocketClient, WsClosed
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 DEFAULT_MANIFEST_PATH = PROJECT_ROOT / "assets" / "kiri" / "manifest.json"
 DEFAULT_PREFS_PATH = PROJECT_ROOT / "data" / "overlay_prefs.json"
-WORKBENCH_IPC_PATH = PROJECT_ROOT / "data" / "workbench_host_ipc.json"
+_DEFAULT_WORKBENCH_IPC_PATH = PROJECT_ROOT / "data" / "workbench_host_ipc.json"
+WORKBENCH_IPC_PATH = _DEFAULT_WORKBENCH_IPC_PATH
+
+
+def _resolve_workbench_ipc_path() -> Path:
+    if WORKBENCH_IPC_PATH != _DEFAULT_WORKBENCH_IPC_PATH:
+        return WORKBENCH_IPC_PATH
+    env_override = str(os.environ.get("KIRI_WORKBENCH_IPC_PATH") or "").strip()
+    return Path(env_override) if env_override else WORKBENCH_IPC_PATH
 
 PROP_SLOTS: dict[str, tuple[int, int, int, int]] = {
     "coffee": (166, 162, 248, 248),
@@ -659,14 +667,16 @@ _IGNORED_FOCUS_CLASSES: frozenset[str] = frozenset(
 
 def _try_wake_warm_workbench_ipc(*, route: str = "", thread_id: str = "") -> bool:
     """Wake an already-running warm Workbench host in <15ms over loopback IPC without spawning Python."""
-    if not WORKBENCH_IPC_PATH.is_file():
+    ipc_path = _resolve_workbench_ipc_path()
+    if not ipc_path.is_file():
         return False
     try:
-        info = json.loads(WORKBENCH_IPC_PATH.read_text(encoding="utf-8"))
+        info = json.loads(ipc_path.read_text(encoding="utf-8"))
         if not isinstance(info, dict):
             return False
         pid = int(info.get("pid") or 0)
         port = int(info.get("port") or 0)
+        token = str(info.get("token") or "")
         if pid <= 0 or port <= 0:
             return False
         if sys.platform == "win32":
@@ -675,7 +685,9 @@ def _try_wake_warm_workbench_ipc(*, route: str = "", thread_id: str = "") -> boo
                 return False
             if _user32 is not None:
                 _user32.AllowSetForegroundWindow(wt.DWORD(pid))
-        payload = json.dumps({"cmd": "wake", "route": route, "thread_id": thread_id}).encode("utf-8")
+        payload = json.dumps(
+            {"cmd": "wake", "route": route, "thread_id": thread_id, "token": token}
+        ).encode("utf-8")
         with socket.create_connection(("127.0.0.1", port), timeout=0.45) as sock:
             sock.sendall(payload)
             resp = sock.recv(256)
@@ -3939,17 +3951,29 @@ class AvatarOverlay(QWidget):
                     pass
         setattr(self, attr, None)
 
-    def _terminate_chat_window(self) -> None:
-        # Tell warm workbench_host IPC listener to persist bounds & exit cleanly before terminating
-        if WORKBENCH_IPC_PATH.is_file():
-            try:
-                info = json.loads(WORKBENCH_IPC_PATH.read_text(encoding="utf-8"))
-                port = int(info.get("port") or 0) if isinstance(info, dict) else 0
-                if port > 0:
-                    with socket.create_connection(("127.0.0.1", port), timeout=0.3) as sock:
-                        sock.sendall(b'{"cmd":"quit"}')
-            except Exception:
-                pass
+    def _terminate_chat_window(self, *, quit_warm_host: bool = False) -> None:
+        # Tell warm workbench_host IPC listener to persist bounds & exit cleanly only during explicit shutdown
+        if quit_warm_host:
+            ipc_path = _resolve_workbench_ipc_path()
+            if ipc_path.is_file():
+                try:
+                    info = json.loads(ipc_path.read_text(encoding="utf-8"))
+                    if isinstance(info, dict):
+                        pid = int(info.get("pid") or 0)
+                        port = int(info.get("port") or 0)
+                        token = str(info.get("token") or "")
+                        pid_ok = pid > 0 and port > 0 and bool(token)
+                        if pid_ok and sys.platform == "win32":
+                            proc_base = _get_pid_basename(pid).lower()
+                            pid_ok = bool(proc_base and "python" in proc_base)
+                        if pid_ok:
+                            payload = json.dumps(
+                                {"cmd": "quit", "token": token, "reason": "overlay_shutdown"}
+                            ).encode("utf-8")
+                            with socket.create_connection(("127.0.0.1", port), timeout=0.3) as sock:
+                                sock.sendall(payload)
+                except Exception:
+                    pass
         self._terminate_proc("_chat_proc")
 
     def _on_quit_requested(self) -> None:
@@ -3963,6 +3987,7 @@ class AvatarOverlay(QWidget):
             self._shutdown_local()
 
     def _shutdown_local(self) -> None:
+        self._quitting = True
         self._unregister_hotkey()
         self._anim_timer.stop()
         self._anim_fps = 0
@@ -3972,7 +3997,7 @@ class AvatarOverlay(QWidget):
         self._clear_bubble()
         if self._quick_reply is not None and self._quick_reply.isVisible():
             self._quick_reply.hide()
-        self._terminate_chat_window()
+        self._terminate_chat_window(quit_warm_host=True)
         self._ws_worker.stop(timeout=1.0)
         self._tray.hide()
         self.hide()
@@ -4048,7 +4073,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return int(app.exec())
     finally:
-        o._terminate_chat_window()
+        if o._quitting:
+            o._terminate_chat_window(quit_warm_host=True)
         wk.stop()
 
 
