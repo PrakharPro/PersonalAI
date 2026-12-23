@@ -1036,7 +1036,7 @@ def _inspect_vitality_section(ctx: ToolContext) -> dict[str, Any]:
     exp = _get("experience_engine")
     if exp is not None:
         def _exp_snap() -> dict[str, Any]:
-            snap = exp.get_graph_snapshot(limit=25) if hasattr(exp, "get_graph_snapshot") else {}
+            snap = exp.get_graph_snapshot(limit_nodes=25) if hasattr(exp, "get_graph_snapshot") else {}
             fixes = exp.list_fixes(limit=20) if hasattr(exp, "list_fixes") else []
             pbs = exp.list_playbooks(limit=20) if hasattr(exp, "list_playbooks") else []
             return {
@@ -1060,8 +1060,8 @@ def _inspect_vitality_section(ctx: ToolContext) -> dict[str, Any]:
     missions = _get("mission_engine")
     if missions is not None and hasattr(missions, "list_missions"):
         def _mis_snap() -> dict[str, Any]:
-            items = missions.list_missions(limit=30)
-            enabled = sum(1 for m in items if isinstance(m, Mapping) and m.get("enabled"))
+            items = missions.list_missions()[:30]
+            enabled = sum(1 for m in items if isinstance(m, Mapping) and m.get("status") == "active")
             return {"total_missions": len(items), "enabled_missions": enabled}
         _safe_call("mission_engine", _mis_snap)
 

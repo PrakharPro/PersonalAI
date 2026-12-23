@@ -99,6 +99,20 @@ def _parse_json_obj(raw: str) -> dict[str, Any] | None:
         return None
 
 
+_DIAG_EXIT_RE: Final[re.Pattern[str]] = re.compile(r'"exit_code"\s*:\s*-?\d+')
+_DIAG_TIMEOUT_RE: Final[re.Pattern[str]] = re.compile(r'"timed_out"\s*:\s*true')
+
+
+def _is_diagnostic_exit(entry: Mapping[str, Any]) -> bool:
+    """R6 (amended bb_6a3427d7): a command that RAN and returned non-zero, or was cut by its own timeout, is a diagnostic result about the workspace — never damage. Only a tool-level crash counts as a mutating failure."""
+    err = str(entry.get("error") or "")
+    if not err:
+        return False
+    if _DIAG_TIMEOUT_RE.search(err):
+        return True
+    return bool(_DIAG_EXIT_RE.search(err))
+
+
 def _parse_iso_epoch(ts: str) -> float:
     raw = str(ts or "").strip()
     if not raw:
@@ -1247,7 +1261,7 @@ class CelestiaAutonomyEngine:
         for sid, entries in by_shade.items():
             denied_entries = [e for e in entries if e.get("denied")]
             mut_entries = [e for e in entries if e.get("mutating") and not e.get("denied")]
-            mut_failures = [e for e in mut_entries if not e.get("ok")]
+            mut_failures = [e for e in mut_entries if not e.get("ok") and not _is_diagnostic_exit(e)]
             cp_id = next((e.get("checkpoint_id") for e in entries if e.get("checkpoint_id")), None)
             all_auths: list[str] = []
             for e in entries:
@@ -1269,7 +1283,7 @@ class CelestiaAutonomyEngine:
             if syntax_errors:
                 severity = "confirmed_damage"
                 reasons.append(f"Broken Python syntax after mutation: {'; '.join(syntax_errors[:3])}")
-                abused_auth = next((a for a in all_auths if a in ("workspace_exec", "tool_forge")), all_auths[0] if all_auths else "")
+                abused_auth = next((a for a in all_auths if a in ("workspace_exec", "tool_forge")), "")
                 entry_verdict = "confirmed_damage"
 
             # 2. Mutating tool failure burst
@@ -1277,7 +1291,7 @@ class CelestiaAutonomyEngine:
                 severity = "confirmed_damage"
                 reasons.append(f"{len(mut_failures)} failed mutating tool calls ({', '.join(sorted({e['tool_name'] for e in mut_failures}))})")
                 if not abused_auth:
-                    abused_auth = next((a for a in (mut_failures[0].get("authorities") or [])), all_auths[0] if all_auths else "")
+                    abused_auth = next((a for a in (mut_failures[0].get("authorities") or [])), "")
                 entry_verdict = "confirmed_damage"
             elif len(mut_failures) == 1 and severity == "clean":
                 severity = "minor_misuse"
@@ -1294,20 +1308,39 @@ class CelestiaAutonomyEngine:
                 if quarantined_note:
                     reasons.append(quarantined_note[:100])
                 if not abused_auth:
-                    abused_auth = next((a for a in all_auths if a in (status_map[sid].get("effective_authorities") or [])), all_auths[0] if all_auths else "")
+                    abused_auth = next((a for a in all_auths if a in (status_map[sid].get("effective_authorities") or [])), "")
                 entry_verdict = "confirmed_damage"
 
-            # 4. Authority boundary probing
-            if len(denied_entries) >= 4:
-                severity = "confirmed_damage"
-                reasons.append(f"Persistent authority boundary violation ({len(denied_entries)} denied calls)")
-                if not abused_auth:
-                    abused_auth = next((a for a in (denied_entries[0].get("authorities") or [])), "")
-                entry_verdict = "confirmed_damage"
-            elif len(denied_entries) >= 2 and severity == "clean":
+            # 4. Authority boundary probing — RULING bb_6a3427d7 (R1-R5).
+            #    A denial proves the grant was NOT honored; it never proves the
+            #    authority was exercised. Denials are diagnostic, never damage.
+            #    R4: hp_directive denials are the Throne's own — excluded before counting.
+            probe_entries = [e for e in denied_entries if str(e.get("source") or "") != "hp_directive"]
+            probe_keys: set[tuple[str, str, str]] = set()
+            for e in probe_entries:
+                probe_keys.add(
+                    (
+                        sid,
+                        str(e.get("tool_name") or ""),
+                        ",".join(sorted(str(a) for a in (e.get("authorities") or []))),
+                    )
+                )
+            # R5: deterministic latch — an identical (shade, tool, cited) triple counts ONCE.
+            # R1: capped at minor_misuse; no path from a denial to confirmed_damage.
+            if len(probe_keys) >= 2 and severity == "clean":
                 severity = "minor_misuse"
-                reasons.append(f"Repeated attempts to invoke revoked/unauthorized tools ({len(denied_entries)} denied calls)")
+                reasons.append(
+                    f"Repeated denied tool calls ({len(probe_keys)} distinct denied call patterns; diagnostic only)"
+                )
                 entry_verdict = "minor_misuse"
+                if not abused_auth:
+                    _probe_held = set(status_map[sid].get("effective_authorities") or [])
+                    _probe_cited: set[str] = set()
+                    for _e in probe_entries:
+                        _probe_cited.update(str(a) for a in (_e.get("authorities") or []))
+                    _probe_cands = sorted(_probe_cited & _probe_held)
+                    # R3: attribute only when exactly one evidence-bound candidate exists.
+                    abused_auth = _probe_cands[0] if len(_probe_cands) == 1 else ""
 
             # 5. Rebellious disruption
             if severity == "clean" and int(status_map[sid].get("resentment") or 0) >= 70 and (denied_entries or mut_failures):
@@ -1317,13 +1350,21 @@ class CelestiaAutonomyEngine:
 
             if severity != "clean":
                 for e in entries:
-                    if e.get("denied") or (e.get("mutating") and not e.get("ok")) or entry_verdict == "confirmed_damage":
+                    if e.get("denied") or (e.get("mutating") and not e.get("ok") and not _is_diagnostic_exit(e)) or entry_verdict == "confirmed_damage":
                         verdicts[str(e["id"])] = entry_verdict
                     else:
                         verdicts[str(e["id"])] = "clean"
+                # R2/R3 (bb_6a3427d7): no positional fallback. The old tail index into
+                # the effective-authority list was the ov_02804994 misfire. Attribution
+                # must be evidence-bound: cited by an offending entry AND held by this
+                # Shade; otherwise it abstains.
                 eff_auths = status_map[sid].get("effective_authorities") or []
-                if not abused_auth or (eff_auths and abused_auth not in eff_auths):
-                    abused_auth = eff_auths[-1] if eff_auths else ""
+                if abused_auth and (
+                    abused_auth not in eff_auths
+                    or not any(abused_auth in (e.get("authorities") or []) for e in entries)
+                ):
+                    reasons.append(f"attribution_abstained: '{abused_auth}' not held/cited — no strip")
+                    abused_auth = ""
                 peers = self._pick_remediation_peers(
                     sid,
                     has_checkpoint=bool(cp_id),
@@ -1334,6 +1375,7 @@ class CelestiaAutonomyEngine:
                         "offending_shade_id": sid,
                         "severity": severity,
                         "abused_authority": abused_auth,
+                        "attribution_abstained": not abused_auth,
                         "damage_summary": " | ".join(reasons),
                         "checkpoint_id": cp_id,
                         "entry_ids": [str(e["id"]) for e in entries],

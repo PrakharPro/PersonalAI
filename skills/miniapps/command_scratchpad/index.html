@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Live Engineering Scratchpad &amp; Calc</title>
+<style>
+  :root{--bg:#090A0F;--panel:#12141F;--border:rgba(255,255,255,.1);--text:#F3F4F6;--muted:#9CA3AF;--accent:#7C6CFF;--ok:#10B981;}
+  *{box-sizing:border-box} body{margin:0;padding:18px;background:var(--bg);color:var(--text);font-family:'Segoe UI',Inter,sans-serif}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:12px} @media(max-width:700px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:14px}
+  h3{margin:0 0 10px;font-size:13px;color:#A5B4FC;text-transform:uppercase;letter-spacing:.08em}
+  input,textarea{width:100%;background:#0B0D14;color:#fff;border:1px solid var(--border);border-radius:8px;padding:8px;font-family:Consolas,monospace;font-size:13px}
+  .row{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0} button{padding:6px 10px;border-radius:8px;border:1px solid var(--border);background:#1B1F30;color:#fff;cursor:pointer;font-size:12px}
+  .res{margin-top:8px;padding:8px;border-radius:8px;background:#0B0D14;color:#10B981;font-family:Consolas,monospace;font-size:13px;word-break:break-all}
+</style><script data-kiri-state-shim="1">
+(function(){
+  if (window.kiriAppState) return;
+  const SLUG = "command_scratchpad";
+  const LS_KEY = 'kiri_miniapp_state_' + SLUG;
+  window.kiriAppState = {
+    slug: SLUG,
+    async load() {
+      try {
+        const r = await fetch('/api/apps/' + encodeURIComponent(SLUG) + '/state');
+        if (r.ok) { const j = await r.json(); return (j && typeof j.state === 'object') ? j.state : {}; }
+      } catch (_) {}
+      try { return JSON.parse(localStorage.getItem(LS_KEY) || '{}'); } catch (_) { return {}; }
+    },
+    async save(data) {
+      const obj = (data && typeof data === 'object') ? data : {};
+      try { localStorage.setItem(LS_KEY, JSON.stringify(obj)); } catch (_) {}
+      try {
+        const r = await fetch('/api/apps/' + encodeURIComponent(SLUG) + '/state', {
+          method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ state: obj })
+        });
+        return r.ok;
+      } catch (_) { return false; }
+    }
+  };
+})();
+</script>
+</head><body>
+<div class="grid">
+  <div class="card">
+    <h3>Quick Calc &amp; Encoders</h3>
+    <input id="calc-in" placeholder="Expression or text (e.g. (1024*64)/8)" oninput="evalCalc()" />
+    <div class="row">
+      <button onclick="toB64()">Base64 Enc</button>
+      <button onclick="fromB64()">Base64 Dec</button>
+      <button onclick="genUuid()">UUID v4</button>
+      <button onclick="nowTs()">Unix TS</button>
+    </div>
+    <div id="calc-out" class="res">Ready</div>
+  </div>
+  <div class="card">
+    <h3>Persistent Engineering Notes</h3>
+    <textarea id="notes" rows="10" placeholder="Scratch notes auto-saved..." oninput="scheduleSave()"></textarea>
+    <div id="save-st" style="font-size:11px;color:var(--muted);margin-top:6px">Synced</div>
+  </div>
+</div>
+<script>
+let saveT=null;
+function setOut(v){ document.getElementById('calc-out').textContent=String(v); }
+function evalCalc(){ const v=document.getElementById('calc-in').value.trim(); if(!v) return setOut('Ready'); if(/^[0-9+\-*/().%\s^]+$/.test(v)){ try{ setOut(Function('return ('+v.replace(/\^/g,'**')+')')()); return; }catch(_){} } setOut('Length: '+v.length+' chars'); }
+function toB64(){ try{ setOut(btoa(unescape(encodeURIComponent(document.getElementById('calc-in').value)))); }catch(e){ setOut(e); } }
+function fromB64(){ try{ setOut(decodeURIComponent(escape(atob(document.getElementById('calc-in').value.trim())))); }catch(e){ setOut(e); } }
+function genUuid(){ setOut((crypto.randomUUID && crypto.randomUUID()) || 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g,c=>{const r=Math.random()*16|0;return(c==='x'?r:(r&3|8)).toString(16);})); }
+function nowTs(){ setOut(Math.floor(Date.now()/1000)+' ('+new Date().toISOString()+')'); }
+function scheduleSave(){ document.getElementById('save-st').textContent='Saving...'; clearTimeout(saveT); saveT=setTimeout(async()=>{ if(window.kiriAppState) await window.kiriAppState.save({notes:document.getElementById('notes').value}); document.getElementById('save-st').textContent='Saved'; },350); }
+(async()=>{ if(window.kiriAppState){ const st=await window.kiriAppState.load(); if(typeof st.notes==='string') document.getElementById('notes').value=st.notes; } })();
+</script></body></html>

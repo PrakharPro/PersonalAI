@@ -1,0 +1,10 @@
+{
+  "slug": "command_scratchpad",
+  "title": "Live Engineering Scratchpad & Calc",
+  "description": "Interactive expression calculator, Base64/UUID/timestamp utilities, and persistent notes.",
+  "icon": "calculator",
+  "category": "Utility",
+  "builtin": true,
+  "created_at": 1797741321.6578999,
+  "updated_at": 1797741321.6578999
+}

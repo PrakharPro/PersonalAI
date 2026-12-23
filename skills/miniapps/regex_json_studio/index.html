@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Regex &amp; JSON Studio</title>
+<style>
+  :root{--bg:#090A0F;--panel:#12141F;--border:rgba(255,255,255,.1);--text:#F3F4F6;--muted:#9CA3AF;--accent:#7C6CFF;--ok:#10B981;--err:#EF4444;}
+  *{box-sizing:border-box} body{margin:0;padding:18px;background:var(--bg);color:var(--text);font-family:'Segoe UI',Inter,sans-serif}
+  .tabs{display:flex;gap:8px;margin-bottom:14px} .tab{padding:7px 14px;border-radius:8px;border:1px solid var(--border);background:var(--panel);color:var(--muted);cursor:pointer;font-weight:600}
+  .tab.active{background:rgba(124,108,255,.22);border-color:var(--accent);color:#fff}
+  .card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:14px;margin-bottom:12px}
+  input,textarea{width:100%;background:#0B0D14;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:9px;font-family:Consolas,monospace;font-size:13px}
+  .row{display:flex;gap:8px;margin-bottom:8px;align-items:center} button{padding:7px 12px;border-radius:8px;border:1px solid var(--border);background:var(--accent);color:#fff;cursor:pointer;font-weight:600}
+  mark{background:rgba(124,108,255,.45);color:#fff;border-radius:3px;padding:0 2px} pre{margin:0;white-space:pre-wrap;font-family:Consolas,monospace;font-size:12.5px}
+  .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px} .chip{font-size:11px;padding:3px 8px;border-radius:999px;background:rgba(255,255,255,.07);cursor:pointer;color:#D1D5DB}
+</style><script data-kiri-state-shim="1">
+(function(){
+  if (window.kiriAppState) return;
+  const SLUG = "regex_json_studio";
+  const LS_KEY = 'kiri_miniapp_state_' + SLUG;
+  window.kiriAppState = {
+    slug: SLUG,
+    async load() {
+      try {
+        const r = await fetch('/api/apps/' + encodeURIComponent(SLUG) + '/state');
+        if (r.ok) { const j = await r.json(); return (j && typeof j.state === 'object') ? j.state : {}; }
+      } catch (_) {}
+      try { return JSON.parse(localStorage.getItem(LS_KEY) || '{}'); } catch (_) { return {}; }
+    },
+    async save(data) {
+      const obj = (data && typeof data === 'object') ? data : {};
+      try { localStorage.setItem(LS_KEY, JSON.stringify(obj)); } catch (_) {}
+      try {
+        const r = await fetch('/api/apps/' + encodeURIComponent(SLUG) + '/state', {
+          method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ state: obj })
+        });
+        return r.ok;
+      } catch (_) { return false; }
+    }
+  };
+})();
+</script>
+</head><body>
+<div class="tabs">
+  <button class="tab active" onclick="showTab('regex',this)">Regex Lab</button>
+  <button class="tab" onclick="showTab('json',this)">JSON Formatter</button>
+</div>
+<div id="pane-regex" class="card">
+  <div class="row"><input id="re-pat" placeholder="Regex pattern (e.g. (\w+)@(\w+\.\w+))" oninput="runRegex()" /><input id="re-flags" style="width:76px" value="g" oninput="runRegex()" /><button onclick="savePattern()">Save</button></div>
+  <textarea id="re-text" rows="5" placeholder="Test text..." oninput="runRegex()">Contact kiri@local.ai or ops@kiri.dev for alerts.</textarea>
+  <div id="re-out" class="card" style="margin-top:10px;background:#0B0D14"></div>
+  <div id="re-saved" class="chips"></div>
+</div>
+<div id="pane-json" class="card" style="display:none">
+  <div class="row"><button onclick="fmtJson(2)">Pretty</button><button onclick="fmtJson(0)">Minify</button><span id="json-status" style="font-size:12px;color:var(--muted)"></span></div>
+  <textarea id="json-in" rows="10">{"kiri":"singularity","version":8,"features":["miniapps","remote","planner"]}</textarea>
+</div>
+<script>
+let savedPatterns = [];
+function showTab(id, btn){ document.getElementById('pane-regex').style.display=id==='regex'?'block':'none'; document.getElementById('pane-json').style.display=id==='json'?'block':'none'; document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active')); btn.classList.add('active'); }
+function esc(s){ return s.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+function runRegex(){
+  const pat=document.getElementById('re-pat').value, fl=document.getElementById('re-flags').value||'g', txt=document.getElementById('re-text').value;
+  const out=document.getElementById('re-out'); if(!pat){ out.innerHTML='<pre>'+esc(txt)+'</pre>'; return; }
+  try{
+    const rx=new RegExp(pat, fl.includes('g')?fl:fl+'g'); let html='', last=0, count=0;
+    for(const m of txt.matchAll(rx)){ count++; html+=esc(txt.slice(last,m.index))+'<mark>'+esc(m[0])+'</mark>'; last=m.index+m[0].length; if(!m[0].length) break; }
+    html+=esc(txt.slice(last)); out.innerHTML='<div style="font-size:11px;color:#10B981;margin-bottom:6px">'+count+' match(es)</div><pre>'+html+'</pre>';
+  }catch(e){ out.innerHTML='<div style="color:#EF4444">'+esc(String(e))+'</div>'; }
+}
+async function savePattern(){ const p=document.getElementById('re-pat').value.trim(); if(!p) return; savedPatterns=[p,...savedPatterns.filter(x=>x!==p)].slice(0,10); renderSaved(); if(window.kiriAppState) await window.kiriAppState.save({patterns:savedPatterns}); }
+function renderSaved(){ document.getElementById('re-saved').innerHTML=savedPatterns.map(p=>'<span class="chip" onclick="usePat('+JSON.stringify(p)+')">'+esc(p)+'</span>').join(''); }
+function usePat(p){ document.getElementById('re-pat').value=p; runRegex(); }
+function fmtJson(sp){ const el=document.getElementById('json-in'), st=document.getElementById('json-status'); try{ const v=JSON.parse(el.value); el.value=JSON.stringify(v,null,sp); st.style.color='#10B981'; st.textContent='Valid JSON'; }catch(e){ st.style.color='#EF4444'; st.textContent=String(e); } }
+(async()=>{ if(window.kiriAppState){ const st=await window.kiriAppState.load(); if(Array.isArray(st.patterns)){ savedPatterns=st.patterns; renderSaved(); } } document.getElementById('re-pat').value='(\\w+)@(\\w+\\.\\w+)'; runRegex(); })();
+</script></body></html>

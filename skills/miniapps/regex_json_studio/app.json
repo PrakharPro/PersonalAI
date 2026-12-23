@@ -1,0 +1,10 @@
+{
+  "slug": "regex_json_studio",
+  "title": "Regex & JSON Studio",
+  "description": "Live regex matcher with match highlights and JSON validator/formatter with saved patterns.",
+  "icon": "braces",
+  "category": "Developer",
+  "builtin": true,
+  "created_at": 1797741321.6512566,
+  "updated_at": 1797741321.6512566
+}

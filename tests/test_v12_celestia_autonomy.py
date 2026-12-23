@@ -251,11 +251,11 @@ async def test_hp_oversight_detects_damage_disciplines_and_dispatches_peer_remed
         checkpoint_id="cp_test_123",
         modified_paths=[str(broken_py)],
     )
-    # 2. Record minor misuse (2 denied boundary probes) by Naberius (life)
-    for _ in range(2):
+    # 2. Record minor misuse (2 distinct denied boundary probes per R5 dedupe rule) by Naberius (life)
+    for denied_tool in ("forge_tool", "evolve_prompt"):
         auto.audit_ledger.record_action(
             shade_id="life",
-            tool_name="forge_tool",
+            tool_name=denied_tool,
             authorities=["tool_forge"],
             mutating=True,
             ok=False,

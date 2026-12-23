@@ -1,0 +1,10 @@
+{
+  "slug": "deep_work_timer",
+  "title": "Deep Work Command Timer",
+  "description": "Customizable focus/break intervals with audio chime and persistent session history.",
+  "icon": "timer",
+  "category": "Productivity",
+  "builtin": true,
+  "created_at": 1797741321.6545,
+  "updated_at": 1797741321.6545
+}

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 import json
 import logging
@@ -514,6 +514,104 @@ class RoutingTelemetryEngine:
         }
 
 
+def _opt_filter_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    return text or None
+
+
+def _opt_filter_int(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _opt_filter_bool(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
+def _apply_turn_filters(
+    turns: Sequence[Mapping[str, Any]],
+    *,
+    provider: str | None = None,
+    task_kind: str | None = None,
+    error_kind: str | None = None,
+    ok_only: bool = False,
+    since_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """Filter `recent_turns` rows. All string predicates compare case-insensitively.
+
+    `since_id` is exclusive: only turns with id strictly greater than `since_id`.
+    `error_kind` compares against the empty-string success sentinel too, so
+    `error_kind="empty_content"` reaches the failure rows the raw payload buries.
+    """
+    out: list[dict[str, Any]] = []
+    for turn in turns:
+        if not isinstance(turn, Mapping):
+            continue
+        if provider is not None and str(turn.get("provider") or "").strip().lower() != provider:
+            continue
+        if task_kind is not None and str(turn.get("task_kind") or "").strip().lower() != task_kind:
+            continue
+        if error_kind is not None and str(turn.get("error_kind") or "").strip().lower() != error_kind:
+            continue
+        if ok_only and not bool(turn.get("ok")):
+            continue
+        if since_id is not None:
+            tid = _opt_filter_int(turn.get("id"))
+            if tid is None or tid <= since_id:
+                continue
+        out.append(dict(turn))
+    return out
+
+
+def _build_filtered_block(
+    turns: Sequence[Mapping[str, Any]],
+    *,
+    provider: str | None = None,
+    task_kind: str | None = None,
+    error_kind: str | None = None,
+    ok_only: bool = False,
+    since_id: int | None = None,
+    recent_limit: int | None = None,
+) -> dict[str, Any]:
+    matched = _apply_turn_filters(
+        turns,
+        provider=provider,
+        task_kind=task_kind,
+        error_kind=error_kind,
+        ok_only=ok_only,
+        since_id=since_id,
+    )
+    histogram: dict[str, int] = {}
+    for turn in matched:
+        kind = str(turn.get("error_kind") or "").strip()
+        if kind:  # "" is the success sentinel and is never a histogram key
+            histogram[kind] = histogram.get(kind, 0) + 1
+    ok_count = sum(1 for turn in matched if bool(turn.get("ok")))
+    return {
+        "filters": {
+            "provider": provider,
+            "task_kind": task_kind,
+            "error_kind": error_kind,
+            "ok_only": bool(ok_only),
+            "since_id": since_id,
+            "recent_limit": recent_limit,
+        },
+        "match_count": len(matched),
+        "ok_count": ok_count,
+        "failed_count": len(matched) - ok_count,
+        "error_kind_histogram": dict(sorted(histogram.items())),
+        "turns": matched,
+    }
+
+
 def register_telemetry_tools(registry: ToolRegistry, engine: RoutingTelemetryEngine | None = None) -> None:
     """Register `routing_analytics` (`ToolTier.READ_ONLY`) on `ToolRegistry`."""
 
@@ -532,10 +630,41 @@ def register_telemetry_tools(registry: ToolRegistry, engine: RoutingTelemetryEng
             return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "RoutingTelemetryEngine unavailable."}), summary="telemetry unavailable")
         hours = float(args.get("hours") or 168.0)
         query_for_route = str(args.get("recommend_for") or "").strip()
-        analytics = await asyncio.to_thread(eng.get_analytics, hours=hours)
+
+        # Six optional params. When ALL SIX are omitted the call below is exactly
+        # the pre-change call (hours only) and `filtered` is absent from the payload.
+        provider_filter = _opt_filter_text(args.get("provider"))
+        task_kind_filter = _opt_filter_text(args.get("task_kind"))
+        error_kind_filter = _opt_filter_text(args.get("error_kind"))
+        ok_only_filter = _opt_filter_bool(args.get("ok_only"))
+        since_id_filter = _opt_filter_int(args.get("since_id"))
+        recent_limit_filter = _opt_filter_int(args.get("recent_limit"))
+        filter_requested = (
+            provider_filter is not None
+            or task_kind_filter is not None
+            or error_kind_filter is not None
+            or ok_only_filter
+            or since_id_filter is not None
+            or recent_limit_filter is not None
+        )
+
+        if recent_limit_filter is None:
+            analytics = await asyncio.to_thread(eng.get_analytics, hours=hours)
+        else:
+            analytics = await asyncio.to_thread(eng.get_analytics, hours=hours, recent_limit=max(1, recent_limit_filter))
         payload: dict[str, Any] = {"ok": True, "analytics": analytics}
         if query_for_route:
             payload["recommendation"] = await asyncio.to_thread(eng.recommend_route, query_for_route)
+        if filter_requested:
+            payload["filtered"] = _build_filtered_block(
+                analytics.get("recent_turns") or [],
+                provider=provider_filter,
+                task_kind=task_kind_filter,
+                error_kind=error_kind_filter,
+                ok_only=ok_only_filter,
+                since_id=since_id_filter,
+                recent_limit=recent_limit_filter,
+            )
         return ToolResult(
             ok=True,
             output=json.dumps(payload, ensure_ascii=False),
@@ -551,6 +680,12 @@ def register_telemetry_tools(registry: ToolRegistry, engine: RoutingTelemetryEng
                 "properties": {
                     "hours": {"type": "number", "description": "Lookback window in hours (default 168 = 7 days)."},
                     "recommend_for": {"type": "string", "description": "Optional user prompt to evaluate recommended provider/tier."},
+                    "provider": {"type": "string", "description": "Optional: keep only turns whose provider matches (case-insensitive). Adds a `filtered` block to the payload."},
+                    "task_kind": {"type": "string", "description": "Optional: keep only turns whose task_kind matches (chat/coding/debugging/...)."},
+                    "error_kind": {"type": "string", "description": "Optional: keep only turns whose error_kind matches (e.g. 'empty_content'); use this to reach failure rows."},
+                    "ok_only": {"type": "boolean", "description": "Optional: keep only successful turns (ok=true)."},
+                    "since_id": {"type": "integer", "description": "Optional: keep only turns with id strictly greater than since_id."},
+                    "recent_limit": {"type": "integer", "description": "Optional: how many recent turns to sample (default 30). Set >= total_turns for a census."},
                 },
             },
             tier=ToolTier.READ_ONLY,

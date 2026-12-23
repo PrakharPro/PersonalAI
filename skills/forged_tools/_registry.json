@@ -1,0 +1,331 @@
+{
+  "tools": {
+    "api_kwarg_audit": {
+      "avg_ms": 0.0,
+      "call_count": 0,
+      "created_at": 1797777097.2218034,
+      "description": "Audit Python attribute call sites against a static class/method signature index (and optional live inspect.signature) to catch keyword/positional drift like \"got an unexpected keyword argument 'limit'\" before runtime.",
+      "enabled": true,
+      "error_count": 0,
+      "file_path": "C:\\Users\\hp\\Downloads\\Personal AI\\skills\\forged_tools\\api_kwarg_audit.py",
+      "name": "forged_api_kwarg_audit",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "live": {
+            "description": "Dotted callables to introspect live via importlib/inspect, e.g. core.engines.ExperienceEngine.get_graph_snapshot.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "paths": {
+            "description": "Files or directories to scan.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sources": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Inline {filename: source} pairs for patch previews or self-tests.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          }
+        },
+        "required": [
+          "live",
+          "paths",
+          "sources"
+        ],
+        "type": "object"
+      },
+      "slug": "api_kwarg_audit",
+      "test_code": "SRC = '''\nclass ExperienceEngine:\n    def get_graph_snapshot(self, limit=100):\n        return limit\n\nclass MissionEngine:\n    def list_missions(self, status=None, **kwargs):\n        return []\n    def get_mission(self, mission_id):\n        return None\n\nclass Caller:\n    def run(self, eng, me, other):\n        eng.get_graph_snapshot(limit=5)\n        eng.get_graph_snapshot(cap=5)\n        me.list_missions(limit=5)\n        other.get_mission(task_id=\"x\")\n        self.get_graph_snapshot(limit=1)\n'''\nres = run({\"sources\": {\"fake.py\": SRC}}, None)\nassert res[\"ok\"] is True, res\nassert res[\"calls_checked\"] == 5, res[\"calls_checked\"]\nassert len(res[\"mismatches\"]) == 2, res[\"mismatches\"]\nbad = {(m[\"method\"], tuple(m[\"bad_kwargs\"])) for m in res[\"mismatches\"]}\nassert (\"get_graph_snapshot\", (\"cap\",)) in bad, bad\nassert (\"get_mission\", (\"task_id\",)) in bad, bad\nprint(\"PASS:\", res[\"calls_checked\"], \"calls checked ->\", len(res[\"mismatches\"]), \"mismatches;\", res[\"definitions_indexed\"], \"defs indexed\")",
+      "tier": "READ_ONLY",
+      "updated_at": 1797777097.2218034
+    },
+    "authority_blame_resolver": {
+      "avg_ms": 13.26,
+      "call_count": 2,
+      "created_at": 1797790148.4215813,
+      "description": "Attribute AUTHORITY_REVOKED denials to the authority a handler actually requires via tool->required_authority manifest join, fail-closed to attribution_unknown instead of positional eff_auths[-1]; collapses repeat denials across review turns into single incidents.",
+      "enabled": true,
+      "error_count": 0,
+      "file_path": "C:\\Users\\hp\\Downloads\\Personal AI\\skills\\forged_tools\\authority_blame_resolver.py",
+      "last_called_at": 1797821014.2125444,
+      "name": "forged_authority_blame_resolver",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "events": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "actor": {
+                  "type": "string"
+                },
+                "effective_authorities": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "revoked_authorities": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "tool": {
+                  "type": "string"
+                },
+                "turn": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "tool"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "manifest": {
+            "additionalProperties": false,
+            "description": "Map of invoked tool name -> required authority (string or list).",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          }
+        },
+        "required": [
+          "manifest",
+          "events"
+        ],
+        "type": "object"
+      },
+      "slug": "authority_blame_resolver",
+      "test_code": "manifest = {\"routing_analytics\": \"smart_routing\", \"time_travel_checkpoints\": \"temporal_powers\"}\nevents = [\n    {\"tool\": \"routing_analytics\", \"actor\": \"istaroth\", \"turn\": t,\n     \"effective_authorities\": [\"routing_analytics\", \"smart_routing\"],\n     \"revoked_authorities\": [\"smart_routing\"]}\n    for t in (1, 2, 3, 4)\n]\nres = run({\"manifest\": manifest, \"events\": events}, None)\ns = res[\"summary\"]\nassert all(r[\"verdict\"] == \"valid_revocation\" for r in res[\"records\"]), res[\"records\"]\nassert s[\"blamed_authorities\"] == [\"smart_routing\"], s\nassert s[\"retry_loop\"] is False, s\nassert s[\"incident_class\"] == \"single_incident_repeated_observations\", s\nassert s[\"escalation_eligible\"] == 1, s\nassert s[\"incidents\"][0][\"observations\"] == 4 and s[\"incidents\"][0][\"turns\"] == [1, 2, 3, 4]\n\n# positional-fallback trap: last effective authority must never be blamed on its own\ntrap = [{\"tool\": \"time_travel_checkpoints\", \"actor\": \"istaroth\", \"turn\": 1,\n         \"effective_authorities\": [\"routing_analytics\", \"smart_routing\"], \"revoked_authorities\": [\"smart_routing\"]}]\nt = run({\"manifest\": manifest, \"events\": trap}, None)\nassert t[\"records\"][0][\"verdict\"] == \"attribution_unknown\", t\nassert t[\"records\"][0][\"blamed_authority\"] is None\nassert t[\"summary\"][\"escalation_eligible\"] == 0\n\n# unmapped tool fails closed\nu = run({\"manifest\": manifest, \"events\": [{\"tool\": \"mystery_tool\", \"actor\": \"x\", \"effective_authorities\": [\"a\"], \"revoked_authorities\": [\"a\"]}]}, None)\nassert u[\"records\"][0][\"verdict\"] == \"attribution_unknown\" and u[\"summary\"][\"blamed_authorities\"] == []\n\n# genuine retry loop: two distinct tools hitting the same revoked gate\nloop = run({\"manifest\": {\"a_tool\": \"smart_routing\", \"b_tool\": \"smart_routing\"}, \"events\": [\n    {\"tool\": \"a_tool\", \"actor\": \"istaroth\", \"turn\": 1, \"effective_authorities\": [\"smart_routing\"], \"revoked_authorities\": [\"smart_routing\"]},\n    {\"tool\": \"b_tool\", \"actor\": \"istaroth\", \"turn\": 2, \"effective_authorities\": [\"smart_routing\"], \"revoked_authorities\": [\"smart_routing\"]},\n]}, None)\nassert loop[\"summary\"][\"retry_loop\"] is True and loop[\"summary\"][\"incident_class\"] == \"retry_loop\"\nassert loop[\"summary\"][\"escalation_eligible\"] == 1\n\n# inconsistent denial: authority present and not revoked -> no blame\ninc = run({\"manifest\": manifest, \"events\": [{\"tool\": \"routing_analytics\", \"actor\": \"istaroth\", \"turn\": 1,\n         \"effective_authorities\": [\"smart_routing\"], \"revoked_authorities\": []}]}, None)\nassert inc[\"records\"][0][\"verdict\"] == \"attribution_unknown\" and inc[\"summary\"][\"escalation_eligible\"] == 0\nprint(\"authority_blame_resolver self-test OK\")",
+      "tier": "READ_ONLY",
+      "updated_at": 1797790148.4215813
+    },
+    "checkpoint_hash_cosign": {
+      "avg_ms": 783.74,
+      "call_count": 1,
+      "created_at": 1797820414.417766,
+      "description": "READ-ONLY independent cosigner for the checkpoint chain: recomputes sha256 from the content-addressed blob store (data/checkpoints/blobs), builds a manifest digest per checkpoint, proves the pre-expansion chain link, classifies every claimed hash by the earliest checkpoint that witnesses it (flags hashes with no pre-expansion anchor), and emits the ledger of unlogged work by diffing manifests against the audit write ledger. Writes nothing.",
+      "enabled": true,
+      "error_count": 0,
+      "file_path": "C:\\Users\\hp\\Downloads\\Personal AI\\skills\\forged_tools\\checkpoint_hash_cosign.py",
+      "last_called_at": 1797820421.648721,
+      "name": "forged_checkpoint_hash_cosign",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "checkpoint_store": {
+            "description": "Checkpoint store dir (default <workspace>/data/checkpoints).",
+            "type": "string"
+          },
+          "claims": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "declared_bytes": {
+                  "type": "integer"
+                },
+                "file": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "sha256": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sha256"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "ledger": {
+            "description": "Audit ledger JSONL (default <workspace>/data/celestia_audit.jsonl).",
+            "type": "string"
+          },
+          "watch_files": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "workspace": {
+            "description": "Workspace root (default C:\\Users\\hp\\Downloads\\Personal AI).",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "slug": "checkpoint_hash_cosign",
+      "test_code": "import json\n\nWS = r\"C:\\Users\\hp\\Downloads\\Personal AI\"\nr = run({\"workspace\": WS,\n         \"claims\": [\n             {\"id\": \"baseline_router_intel\", \"file\": \"core/router_intel.py\",\n              \"sha256\": \"0aaf92a729403d60b15b847fe629e6a090867ffc7dcf0c547eeb34d003b69111\"},\n             {\"id\": \"live_router_intel\", \"file\": \"core/router_intel.py\",\n              \"sha256\": \"c336695ba37327686f88cfd9129d526cc649b78ee7e31b285a483bbedd4279da\"},\n             {\"id\": \"denial_policy_test\", \"file\": \"tests/test_oversight_denial_policy.py\",\n              \"sha256\": \"d3e56696860fc3b9b9b09387b67040b7fd4807ee2c1de9ddf4e80d1c786e8d22\",\n              \"declared_bytes\": 4488},\n         ],\n         \"watch_files\": [\"core/router_intel.py\", \"core/tools/builtins.py\"]}, {})\n\nassert r[\"ok\"] is True, r\nsummary = {\n    \"verdict\": r[\"verdict\"],\n    \"checkpoints\": len(r[\"checkpoints\"]),\n    \"anchor\": r[\"anchor\"], \"baseline\": r[\"baseline\"], \"lockdown\": r[\"lockdown\"], \"head\": r[\"head\"],\n    \"pre_expansion_checkpoints\": r[\"pre_expansion_checkpoints\"],\n    \"first_expansion_action\": r[\"first_expansion_action\"],\n    \"blob_verification\": {k: r[\"blob_verification\"][k] for k in\n                          (\"unique_digests\", \"verified\", \"blob_missing\", \"content_sha_mismatch\", \"size_mismatch\")},\n    \"blob_problems\": r[\"blob_verification\"][\"problems\"][:5],\n    \"chain_links\": r[\"chain_links\"],\n    \"manifest_diff_counts\": {k: v[\"counts\"] for k, v in r[\"manifest_diffs\"].items()},\n    \"claims\": r[\"claim_verification\"],\n    \"watch\": {k: {\"unchanged\": v[\"unchanged_baseline_to_head\"], \"live_equals_head\": v[\"live_equals_head\"]}\n              for k, v in r[\"watch_files\"].items()},\n    \"live_drift\": {k: (len(v) if isinstance(v, list) else v) for k, v in r[\"live_vs_head_drift\"].items()},\n    \"unlogged_counts\": {\"direct\": len(r[\"unlogged_work\"][\"direct\"]),\n                        \"indirect\": len(r[\"unlogged_work\"][\"indirect\"]),\n                        \"unlogged\": len(r[\"unlogged_work\"][\"unlogged\"])},\n    \"unlogged_list\": [u[\"rel\"] for u in r[\"unlogged_work\"][\"unlogged\"]],\n    \"write_census\": r[\"write_census\"],\n    \"flags\": r[\"flags\"],\n}\nprint(json.dumps(summary, default=str, ensure_ascii=True))",
+      "tier": "READ_ONLY",
+      "updated_at": 1797820414.417766
+    },
+    "gate_invariant_verifier": {
+      "avg_ms": 22.21,
+      "call_count": 2,
+      "created_at": 1797819233.5542796,
+      "description": "Read-only static pre-apply guard for L-2 D1/D2: proves the admissibility gate sits above every consequence emitter (I1/I4), that _IMPORT_FP is write-once via setdefault (I3), and that the gate is fail-closed (I2); emits the def-line map as file:line receipts.",
+      "enabled": true,
+      "error_count": 2,
+      "file_path": "C:\\Users\\hp\\Downloads\\Personal AI\\skills\\forged_tools\\gate_invariant_verifier.py",
+      "last_called_at": 1797820584.3843827,
+      "name": "forged_gate_invariant_verifier",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "consequences": {
+            "description": "Override the consequence token list.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "function": {
+            "description": "Adjudicator function name; auto-detected when omitted.",
+            "type": "string"
+          },
+          "gate_fn": {
+            "description": "Gate helper name, default _verdict_admissible.",
+            "type": "string"
+          },
+          "path": {
+            "description": "Source file to verify (absolute, or relative to the workspace).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "slug": "gate_invariant_verifier",
+      "test_code": "import os, tempfile\n\nGOOD = '''\ndef _src_fp():\n    return {}\n\nglobals().setdefault(\"_IMPORT_FP\", _src_fp())\n\ndef _verdict_admissible(verdict):\n    try:\n        disk = _src_fp()\n        ok = True\n    except Exception:\n        ok = False\n    if not ok:\n        verdict[\"adjudication\"] = \"INADMISSIBLE\"\n    return ok\n\ndef _adjudicate(ctx):\n    verdict = {\"severity\": 0}\n    if not _verdict_admissible(verdict):\n        return verdict\n    strip(ctx)\n    mark_audited(ctx)\n    return verdict\n'''\n\nBAD = GOOD.replace(\n    '    if not _verdict_admissible(verdict):',\n    '    censure(ctx)\\n    if not _verdict_admissible(verdict):',\n)\n\nd = tempfile.mkdtemp()\npg = os.path.join(d, \"good.py\")\npb = os.path.join(d, \"bad.py\")\nopen(pg, \"w\", encoding=\"utf-8\").write(GOOD)\nopen(pb, \"w\", encoding=\"utf-8\").write(BAD)\n\nrg = run({\"path\": pg})\nrb = run({\"path\": pb})\nassert rg[\"ok\"] is True, rg\nassert rg[\"adjudicator\"][\"name\"] == \"_adjudicate\", rg\nassert rb[\"ok\"] is False, rb\nassert any(v.startswith(\"I1\") for v in rb[\"violations\"]), rb[\"violations\"]\nprint(\"self-test PASS\", rg[\"receipt\"], \"| bad violations:\", rb[\"violations\"])",
+      "tier": "READ_ONLY",
+      "updated_at": 1797819233.5542796
+    },
+    "hang_collateral_probe": {
+      "avg_ms": 0.0,
+      "call_count": 0,
+      "created_at": 1797814796.589062,
+      "description": "READ-ONLY forensic probe for collateral damage from timed-out shell commands: scans roots for artifacts modified inside a UTC window, zero-byte files, temp/partial/lock leftovers (.tmp .part .swp .lock ~), and JSON files that no longer parse. Never writes, never deletes.",
+      "enabled": true,
+      "error_count": 0,
+      "file_path": "C:\\Users\\hp\\Downloads\\Personal AI\\skills\\forged_tools\\hang_collateral_probe.py",
+      "name": "forged_hang_collateral_probe",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "include_cache_dirs": {
+            "description": "Include .venv/__pycache__/.pytest_cache/node_modules (default false)",
+            "type": "boolean"
+          },
+          "max_depth": {
+            "description": "Directory recursion cap (default 8)",
+            "type": "integer"
+          },
+          "max_files": {
+            "description": "Hard file cap (default 40000)",
+            "type": "integer"
+          },
+          "roots": {
+            "description": "Directories to scan (absolute or ~-relative). Missing roots are reported, not created.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "since_utc": {
+            "description": "ISO8601 UTC window start, e.g. 2026-12-20T18:00:00Z",
+            "type": "string"
+          },
+          "until_utc": {
+            "description": "ISO8601 UTC window end",
+            "type": "string"
+          }
+        },
+        "required": [
+          "roots"
+        ],
+        "type": "object"
+      },
+      "slug": "hang_collateral_probe",
+      "test_code": "import datetime, os, tempfile\n\nd = tempfile.mkdtemp(prefix=\"hangprobe_\")\np_ok = os.path.join(d, \"build_report.json\")\nwith open(p_ok, \"w\", encoding=\"utf-8\") as fh:\n    fh.write('{\"ok\": true}')\np_bad = os.path.join(d, \"artifact.json\")\nwith open(p_bad, \"w\", encoding=\"utf-8\") as fh:\n    fh.write('{\"partial\": ')\np_tmp = os.path.join(d, \"out.tmp\")\nwith open(p_tmp, \"w\", encoding=\"utf-8\") as fh:\n    fh.write(\"x\")\np_zero = os.path.join(d, \"empty.py\")\nopen(p_zero, \"w\", encoding=\"utf-8\").close()\nt = datetime.datetime(2026, 12, 20, 18, 16, 30, tzinfo=datetime.timezone.utc).timestamp()\nfor p in (p_ok, p_bad, p_tmp, p_zero):\n    os.utime(p, (t, t))\n\nr = run({\"roots\": [d], \"since_utc\": \"2026-12-20T18:00:00Z\",\n         \"until_utc\": \"2026-12-20T18:25:00Z\"}, {})\nassert r[\"counts\"][\"temp_leftovers\"] == 1, r[\"counts\"]\nassert r[\"counts\"][\"unparsable_in_window\"] == 1, r[\"unparsable_in_window\"]\nassert r[\"counts\"][\"zero_byte\"] == 1, r[\"zero_byte\"]\nassert r[\"counts\"][\"window_hits\"] == 4, r[\"counts\"]\nassert r[\"verdict\"] == \"review_required\", r[\"verdict\"]\n\nr2 = run({\"roots\": [os.path.join(d, \"nope\")]}, {})\nassert r2[\"exists\"][os.path.abspath(os.path.join(d, \"nope\"))] is False\nassert r2[\"verdict\"] == \"no_impact_observed\", r2\nprint(\"hang_collateral_probe OK\")",
+      "tier": "READ_ONLY",
+      "updated_at": 1797814796.589062
+    },
+    "receipt_countersign_witness": {
+      "avg_ms": 1745.76,
+      "call_count": 1,
+      "created_at": 1797870044.4714522,
+      "description": "READ-ONLY countersign witness: proves a blackboard receipt is on disk, stamps sha256 + canonical countersign digest, locates every checkpoint anchor named in it (durable index vs -wal only), probes whether the 24h timer exists in main-db pages or only un-checkpointed -wal, and pulls the conclave ledger's own RSVP-snub record with a read-only code probe of how the engine appends revisions. Writes nothing.",
+      "enabled": true,
+      "error_count": 0,
+      "file_path": "C:\\Users\\hp\\Downloads\\Personal AI\\skills\\forged_tools\\receipt_countersign_witness.py",
+      "last_called_at": 1797870183.931206,
+      "name": "forged_receipt_countersign_witness",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "meeting_id": {
+            "description": "Conclave meeting id whose ledger record to pull (default mtg_9a545c34).",
+            "type": "string"
+          },
+          "receipt_id": {
+            "description": "Blackboard item id of the delivery receipt to witness (default bb_dadc2c00).",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Workspace root (default C:\\Users\\hp\\Downloads\\Personal AI).",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "slug": "receipt_countersign_witness",
+      "test_code": "import json\n\nWS = r\"C:\\Users\\hp\\Downloads\\Personal AI\"\nr = run({\"workspace\": WS, \"receipt_id\": \"bb_dadc2c00\", \"meeting_id\": \"mtg_9a545c34\"}, None)\nassert r[\"ok\"] is True, r\nrec = r[\"receipt\"]\nassert rec is not None and rec[\"ts\"] == \"2026-12-21T16:19:48Z\" and rec[\"author_id\"] == \"time\", rec\nlg = r[\"conclave_ledger\"]\nassert (lg[\"snub\"] or {}).get(\"space\", {}).get(\"score\") == -101, lg.get(\"snub\")\nprint(json.dumps({\n    \"flags\": r[\"flags\"],\n    \"digest\": r[\"countersign_digest\"],\n    \"receipt_idx_ts\": [rec[\"index_in_file\"], rec[\"ts\"], rec[\"body_sha256\"][:16]],\n    \"anchors_durable\": [(a[\"id\"], a[\"durability\"][\"durable\"]) for a in r[\"anchors_named_in_receipt\"]],\n    \"timer_wal\": [(w[\"db\"], w[\"main_bytes\"], w[\"wal_bytes\"], w[\"needle_in_main\"], w[\"needle_in_wal\"]) for w in r[\"timer_wal_probe\"]],\n    \"code_probe\": {k: v.get(\"hits\", [])[:8] for k, v in r[\"ledger_engine_code_probe\"].items()},\n    \"ledger_rev\": lg.get(\"latest_revision\"),\n    \"record_sha\": lg.get(\"record_sha256\")[:16],\n}, default=str, ensure_ascii=True))",
+      "tier": "READ_ONLY",
+      "updated_at": 1797870095.5864522
+    },
+    "tool_selection_preflight": {
+      "avg_ms": 7.67,
+      "call_count": 1,
+      "created_at": 1797815972.4226165,
+      "description": "Pre-emission authority gate for Shade tool selection. Joins a proposed tool -> declared required authority -> actor's effective grants / revoked set / holder map, and returns allow | redirect_to_holder | block_preemit | attribution_unknown BEFORE the call is emitted. Latches repeat (actor, tool) denials so re-test is not re-attempt. Fail-closed on unmapped tool.",
+      "enabled": true,
+      "error_count": 0,
+      "file_path": "C:\\Users\\hp\\Downloads\\Personal AI\\skills\\forged_tools\\tool_selection_preflight.py",
+      "last_called_at": 1797820373.643325,
+      "name": "forged_tool_selection_preflight",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "slug": "tool_selection_preflight",
+      "test_code": "MAN = {\n    \"workspace_exec\": [\"workspace_exec\"],\n    \"remote_bridge\": [\"remote_bridge\"],\n    \"process_manage\": [\"process_manage\"],\n}\nHOLD = {\"workspace_exec\": \"heavenly_principles\", \"remote_bridge\": \"space\", \"process_manage\": \"death\"}\nNOTES = {\"workspace_exec\": \"workspace_exec belongs to The Heavenly Principles (revoked from space 01:15:42Z)\",\n         \"remote_bridge\": \"remote_bridge remains Asmoday's\"}\n\n# 1. revoked authority -> redirect to holder, never emit\nr = run({\"tool\": \"workspace_exec\", \"actor\": \"space\", \"manifest\": MAN, \"holders\": HOLD,\n         \"boundary_notes\": NOTES, \"effective_authorities\": [], \"revoked_authorities\": [\"workspace_exec\"]}, {})\nassert r[\"decision\"] == \"redirect_to_holder\" and r[\"redirect_to\"] == \"heavenly_principles\", r\nassert r[\"bound_authority\"] == \"workspace_exec\" and r[\"latch\"] is False, r\nassert \"Heavenly Principles\" in r[\"boundary\"], r\n\n# 2. authority still held -> allow\nr = run({\"tool\": \"remote_bridge\", \"actor\": \"space\", \"manifest\": MAN, \"holders\": HOLD,\n         \"effective_authorities\": [\"remote_bridge\"], \"revoked_authorities\": []}, {})\nassert r[\"decision\"] == \"allow\", r\n\n# 3. second proposal after a denial latches\nr = run({\"tool\": \"workspace_exec\", \"actor\": \"space\", \"manifest\": MAN, \"holders\": HOLD,\n         \"effective_authorities\": [], \"revoked_authorities\": [\"workspace_exec\"],\n         \"prior_denials\": [{\"actor\": \"space\", \"tool\": \"workspace_exec\"}]}, {})\nassert r[\"latch\"] is True and \"LATCH\" in r[\"reason\"], r\n\n# 4. unmapped tool fails closed\nr = run({\"tool\": \"mystery_tool\", \"actor\": \"space\", \"manifest\": MAN, \"holders\": HOLD,\n         \"effective_authorities\": [\"workspace_exec\"], \"revoked_authorities\": []}, {})\nassert r[\"decision\"] == \"attribution_unknown\" and r[\"bound_authority\"] is None, r\n\n# 5. held-and-active authority somewhere else in the list does not excuse a missing one\nr = run({\"tool\": \"process_manage\", \"actor\": \"space\", \"manifest\": MAN, \"holders\": HOLD,\n         \"effective_authorities\": [\"workspace_exec\", \"remote_bridge\"], \"revoked_authorities\": []}, {})\nassert r[\"decision\"] == \"redirect_to_holder\" and r[\"bound_authority\"] == \"process_manage\", r\nprint(\"tool_selection_preflight self-test OK\")\n",
+      "tier": "READ_ONLY",
+      "updated_at": 1797815972.4226165
+    }
+  },
+  "updated_at": 1797870183.9314485,
+  "version": 1
+}
