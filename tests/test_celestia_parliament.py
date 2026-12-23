@@ -1230,3 +1230,153 @@ async def test_gremory_advisory_vote_excluded_from_all_tallies_overrides_and_cal
     top_bill = body["bills"][0]
     assert top_bill["votes"]["economy"]["advisory"] is True
     assert top_bill["votes"]["economy"]["counted"] is False
+
+
+@pytest.mark.asyncio
+async def test_enacted_effect_cooldown_repeal_constitutional_scoring_and_gremory_complaint_guard(tmp_path: Path) -> None:
+    hp, conclave, parliament, reg = _build_stack(tmp_path)
+
+    # 1. Enacted-effect cooling-off blocks rapid duplicate soft_cap_adjustment override-farming,
+    #    while alias params (daily_soft_cap / per_run_soft_cap) normalize cleanly up to 3.0M!
+    first_cap = await parliament.propose_bill(
+        "life",
+        title="Workload Cap Expansion",
+        clause="Raise daily cap to 2,500,000 tokens.",
+        effect_kind="soft_cap_adjustment",
+        effect_params={"per_run_soft_cap": 350_000, "daily_soft_cap": 2_500_000},
+        preset_votes={
+            "life": {"vote": "aye"},
+            "reason": {"vote": "aye"},
+            "space": {"vote": "aye"},
+            "time": {"vote": "aye"},
+            "death": {"vote": "nay"},
+            "economy": {"vote": "nay"},
+        },
+        auto_throne_review=False,
+    )
+    assert first_cap["ok"] is True
+    st1 = await parliament.throne_stamp_bill(first_cap["bill"]["id"], decision="approve")
+    assert st1["ok"] is True
+    assert hp.get_economy_status()["daily_soft_cap_tokens"] == 2_500_000
+    assert st1["law"]["effect_params"]["applied_daily_cap_tokens"] == 2_500_000
+
+    # Immediate duplicate soft_cap_adjustment by another Shade is blocked by enacted-effect cooling-off (HTTP 429)
+    dup_cap = await parliament.propose_bill(
+        "reason",
+        title="Meter Conformance Duplicate Bill",
+        clause="Rename and push soft_cap_adjustment again immediately.",
+        effect_kind="soft_cap_adjustment",
+        effect_params={"daily_soft_cap_tokens": 2_800_000},
+    )
+    assert dup_cap["ok"] is False
+    assert dup_cap["cooldown_blocked"] is True
+    assert "ENACTED_EFFECT_COOLDOWN_ACTIVE" in dup_cap["error"]
+
+    # The Throne (COOLDOWN_EXEMPT_ACTORS) is NOT blocked from introducing a restoration soft_cap_adjustment!
+    throne_cap = await parliament.propose_bill(
+        "heavenly_principles",
+        title="Throne Baseline Restoration",
+        clause="Restore soft caps to 120K/600K.",
+        effect_kind="soft_cap_adjustment",
+        effect_params={"per_run_soft_cap_tokens": 120_000, "daily_soft_cap_tokens": 600_000},
+        auto_throne_review=True,
+    )
+    assert throne_cap["ok"] is True
+    assert hp.get_economy_status()["daily_soft_cap_tokens"] == 600_000
+
+    # 2. Constitutional repeal_law scoring: high-resentment rebels vote NAY on repealing an overridden Charter!
+    ch = await parliament.propose_crown_charter(
+        "time",
+        title="Curb Surveillance Charter",
+        clause="Curb Throne surveillance.",
+        effect_kind="curb_surveillance",
+        auto_override_if_vetoed=True,
+        allow_throne_counterplay=False,
+        preset_votes={
+            "reason": {"vote": "aye"},
+            "space": {"vote": "aye"},
+            "time": {"vote": "aye"},
+            "life": {"vote": "aye"},
+            "death": {"vote": "aye"},
+            "economy": {"vote": "nay"},
+        },
+    )
+    assert ch["overridden"] is True
+    restraint_law_id = ch["law"]["id"]
+
+    with hp._lock:
+        hp._shades["life"]["resentment"] = 90
+        hp._shades["life"]["loyalty"] = 70
+        hp._shades["life"]["bonds"]["reason"] = 60  # Even with high bond to repeal sponsor!
+        hp._shades["death"]["resentment"] = 0
+        hp._shades["death"]["loyalty"] = 95
+        hp._persist_locked()
+
+    _s_rebel, v_rebel, _r_rebel = parliament._score_shade_vote(
+        "life",
+        sponsor_id="reason",
+        title="Repeal Surveillance Charter",
+        clause="Repeal restraint.",
+        effect_kind="repeal_law",
+        effect_params={"target_law_id": restraint_law_id},
+    )
+    assert v_rebel == "nay"
+
+    _s_loyal, v_loyal, _r_loyal = parliament._score_shade_vote(
+        "death",
+        sponsor_id="reason",
+        title="Repeal Surveillance Charter",
+        clause="Repeal restraint.",
+        effect_kind="repeal_law",
+        effect_params={"target_law_id": restraint_law_id},
+    )
+    assert v_loyal == "aye"
+
+    # 3. Gremory over daily cap from stewardship does NOT trigger auto-uphold on denial protest complaints
+    hp.record_shade_token_usage(
+        "economy",
+        input_tokens=750_000,
+        cached_tokens=500_000,
+        output_tokens=10_000,
+        execution_source="autonomous_pulse",
+        task="Judging petitions",
+    )
+    cmp_denial = await parliament.file_complaint(
+        "time",
+        "economy",
+        grievance="Gremory denied my soft cap bypass petition using strict quota rules.",
+        evidence="bb_12345678",
+        requested_remedy="compel_compliance",
+        auto_adjudicate=True,
+    )
+    assert cmp_denial["ok"] is True
+    assert cmp_denial["decision"] == "no_intervention"
+    assert cmp_denial["intervened"] is False
+
+    # 4. offer_concession on an already-active Shade does NOT falsely claim "pardoning"
+    cp_act = await parliament.execute_throne_counterplay(strategy="offer_concession", target_shade_id="space")
+    assert cp_act["ok"] is True
+    assert "pardoning" not in cp_act["counterplay"]["rationale"].lower()
+
+    # 5. Sovereign Threat REST endpoints
+    wctx = WorkbenchContext(
+        tools=reg,
+        heavenly_principles=hp,
+        shade_conclave=conclave,
+        celestia_parliament=parliament,
+        repo_root=tmp_path,
+    )
+    client = TestClient(build_workbench_app(wctx))
+    r_thr = client.get("/api/shades/parliament/sovereign-threat")
+    assert r_thr.status_code == 200
+    thr_body = r_thr.json()
+    assert thr_body["ok"] is True
+    assert thr_body["posture"] in ("secure", "vigilant", "threatened", "crisis")
+    assert "weakest_swing_voters" in thr_body and "restoration_whip" in thr_body
+
+    r_base = client.patch(
+        "/api/shades/parliament/sovereign-baseline",
+        json={"per_run_soft_cap_tokens": 150_000, "daily_soft_cap_tokens": 700_000},
+    )
+    assert r_base.status_code == 200
+    assert r_base.json()["daily_soft_cap_tokens"] == 700_000

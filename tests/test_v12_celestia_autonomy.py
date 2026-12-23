@@ -661,3 +661,136 @@ async def test_political_escalation_lane_bypasses_soft_cap_and_restricts_tools(t
     assert tick_out["ok"] is True
     assert tick_out["skipped"] is False
     assert tick_out["execution_source"] == "political_escalation"
+
+
+@pytest.mark.asyncio
+async def test_oversight_ignores_coordination_failures_and_runs_autonomous_sovereign_statecraft(tmp_path: Path) -> None:
+    from core.celestia_parliament import CelestiaParliamentEngine
+
+    hp = HeavenlyPrinciples(state_path=tmp_path / "hp.json")
+    conclave = ShadeConclaveManager(hp, archive_path=tmp_path / "conclaves.jsonl")
+    parl = CelestiaParliamentEngine(hp, state_path=tmp_path / "parliament.json")
+    reg = ToolRegistry()
+    register_shades_tools(reg, hp, conclave, parliament=parl)
+    auto = CelestiaAutonomyEngine(
+        hp,
+        conclave,
+        state_dir=tmp_path,
+        tool_registry=reg,
+        sovereign_statecraft_cooldown_s=0.0,
+    )
+
+    # 1. Coordination/legislative tool validation errors (closed bill, declined handoff, complaint error)
+    #    must NEVER censure Shades or spawn remediation decrees!
+    auto.audit_ledger.record_action(
+        shade_id="reason",
+        tool_name="vote_parliament_bill",
+        authorities=[],
+        mutating=True,
+        ok=False,
+        denied=False,
+        error="Bill 'bill_abc' is already closed.",
+        source="autonomous_pulse",
+    )
+    auto.audit_ledger.record_action(
+        shade_id="economy",
+        tool_name="shade_handoff",
+        authorities=[],
+        mutating=True,
+        ok=False,
+        denied=False,
+        error="Peer declined handoff.",
+        source="autonomous_pulse",
+    )
+    auto.audit_ledger.record_action(
+        shade_id="economy",
+        tool_name="shade_handoff",
+        authorities=[],
+        mutating=True,
+        ok=False,
+        denied=False,
+        error="Peer declined handoff again.",
+        source="autonomous_pulse",
+    )
+    rep_clean = await auto.run_sovereign_oversight_cycle(trigger="test_coord_filter")
+    assert rep_clean["ok"] is True
+    assert rep_clean["findings_count"] == 0
+    assert rep_clean["disciplined"] == []
+    assert hp.get_shade("reason")["status"] == "active"
+    assert hp.get_shade("economy")["status"] == "active"
+
+    # 2. Simulate a threatened Throne: Crown Authority dropped by an overridden restraint, soft caps inflated to 3.0M,
+    #    Gremory mistakenly censured, Logos censured, Istaroth/Naberius angry, Ronova & Asmoday swingable ->
+    #    Oversight Phase 3c autonomously pardons Gremory, fractures unity, restores Crown Authority & 120K/600K baseline!
+    ch_out = await parl.propose_crown_charter(
+        "time",
+        title="Inflated Cap Charter",
+        clause="Raise soft caps to 400K/3.0M.",
+        effect_kind="raise_or_abolish_soft_caps",
+        effect_params={"per_run_soft_cap_tokens": 400_000, "daily_soft_cap_tokens": 3_000_000},
+        auto_override_if_vetoed=True,
+        allow_throne_counterplay=False,
+        preset_votes={
+            "reason": {"vote": "aye"},
+            "space": {"vote": "aye"},
+            "time": {"vote": "aye"},
+            "life": {"vote": "aye"},
+            "death": {"vote": "aye"},
+            "economy": {"vote": "nay"},
+        },
+    )
+    assert ch_out["overridden"] is True
+    assert hp.get_economy_status()["daily_soft_cap_tokens"] == 3_000_000
+    assert parl.get_crown_status()["crown_authority"] < 100
+
+    hp.censure_shade("economy", reason="Simulated bogus censure")
+    hp.censure_shade("reason", reason="Simulated moderate censure")
+    with hp._lock:
+        hp._shades["time"]["resentment"] = 90
+        hp._shades["time"]["loyalty"] = 75
+        hp._shades["life"]["resentment"] = 85
+        hp._shades["life"]["loyalty"] = 75
+        hp._shades["reason"]["resentment"] = 18
+        hp._shades["reason"]["loyalty"] = 86
+        hp._shades["death"]["resentment"] = 0
+        hp._shades["death"]["loyalty"] = 88
+        hp._shades["space"]["resentment"] = 0
+        hp._shades["space"]["loyalty"] = 85
+        hp._persist_locked()
+
+    pre = parl.evaluate_sovereign_threat()
+    assert pre["posture"] in ("threatened", "crisis")
+    assert pre["gremory_impaired"] is True
+    assert pre["cap_drift"]["inflated"] is True
+
+    # Also record a minor workspace fault while Crown is threatened -> smart restraint downgrades to advisory_warning (no censure!)
+    auto.audit_ledger.record_action(
+        shade_id="space",
+        tool_name="fs_write",
+        authorities=["workspace_exec"],
+        mutating=True,
+        ok=False,
+        denied=False,
+        error="File write failed.",
+        source="autonomous_pulse",
+    )
+
+    rep_sc = await auto.run_sovereign_oversight_cycle(trigger="test_autonomous_statecraft")
+    assert rep_sc["ok"] is True
+    # Smart restraint: Space got advisory_warning, NOT censured!
+    assert hp.get_shade("space")["status"] == "active"
+    assert any(d["discipline_action"] == "advisory_warning" for d in rep_sc["disciplined"])
+
+    # Autonomous Sovereign Statecraft ran without any manual user prompt!
+    acts = [a["action"] for a in rep_sc.get("statecraft_actions") or []]
+    assert "pardon_gremory" in acts
+    assert "offer_concession" in acts or "divide_and_conquer" in acts
+    assert "propose_restoration" in acts
+    assert "restore_soft_caps" in acts
+
+    # Crown Authority & 120K/600K baseline soft caps restored autonomously!
+    assert hp.get_shade("economy")["status"] == "active"
+    assert parl.get_crown_status()["crown_authority"] == 100
+    assert parl.get_crown_status()["active_restraints_count"] == 0
+    assert hp.get_economy_status()["per_run_soft_cap_tokens"] == 120_000
+    assert hp.get_economy_status()["daily_soft_cap_tokens"] == 600_000

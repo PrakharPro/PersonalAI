@@ -1353,6 +1353,33 @@ export interface ShadePoliticalCalculus {
   rationale: string;
 }
 
+export interface SovereignThreatStatus {
+  ok: boolean;
+  danger_score: number;
+  posture: "secure" | "vigilant" | "threatened" | "crisis" | string;
+  crown_authority: number;
+  active_restraints_count: number;
+  cap_drift: {
+    current_run_cap: number;
+    current_daily_cap: number;
+    baseline_run_cap: number;
+    baseline_daily_cap: number;
+    soft_caps_abolished: boolean;
+    inflated: boolean;
+  };
+  imminent_charter_shades: string[];
+  imminent_override_shades: string[];
+  punished_voting_shades: string[];
+  gremory_impaired: boolean;
+  weakest_swing_voters: string[];
+  hardliner_ringleaders: string[];
+  restoration_whip: PoliticalWhipTrack;
+  cap_restoration_whip: PoliticalWhipTrack;
+  recommended_maneuver: string;
+  recommended_target: string;
+  rationale: string;
+}
+
 export interface ParliamentStatusResponse {
   ok: boolean;
   majority_rule: string;
@@ -1364,6 +1391,7 @@ export interface ParliamentStatusResponse {
   advisory_shades?: string[];
   defeat_cooldown_s?: number;
   crown?: CrownStatus;
+  sovereign_threat?: SovereignThreatStatus;
   active_laws_count: number;
   pending_throne_bills_count: number;
   vetoed_bills_count?: number;

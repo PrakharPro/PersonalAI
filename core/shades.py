@@ -2123,6 +2123,10 @@ class HeavenlyPrinciples:
                 calc_txt = self._parliament.format_political_calculus_for_prompt(canon)
                 if calc_txt:
                     parts.append(f"[STRATEGIC POLITICAL CALCULUS]\n{calc_txt}")
+            if canon == "heavenly_principles" and hasattr(self._parliament, "format_sovereign_threat_for_prompt"):
+                thr_txt = self._parliament.format_sovereign_threat_for_prompt()
+                if thr_txt:
+                    parts.append(f"[SOVEREIGN THREAT & PALACE STRATEGY]\n{thr_txt}")
         if self._autonomy_engine is not None and hasattr(self._autonomy_engine, "blackboard"):
             bb_txt = self._autonomy_engine.blackboard.format_context_for_entity(canon)
             if bb_txt:
@@ -2224,6 +2228,18 @@ class HeavenlyPrinciples:
                         if (
                             include_volatile_context
                             and (calc_hp := (self._parliament.format_political_calculus_for_prompt("heavenly_principles") if self._parliament is not None and hasattr(self._parliament, "format_political_calculus_for_prompt") else ""))
+                        )
+                        else []
+                    ),
+                    *(
+                        [
+                            "",
+                            "[SOVEREIGN THREAT & PALACE STRATEGY]",
+                            thr_hp,
+                        ]
+                        if (
+                            include_volatile_context
+                            and (thr_hp := (self._parliament.format_sovereign_threat_for_prompt() if self._parliament is not None and hasattr(self._parliament, "format_sovereign_threat_for_prompt") else ""))
                         )
                         else []
                     ),

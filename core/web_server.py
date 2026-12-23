@@ -6152,6 +6152,27 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         code = 200 if res.get("ok") else 400
         return JSONResponse(_to_jsonable(res), status_code=code)
 
+    async def api_shades_parliament_sovereign_threat(_request: Request) -> JSONResponse:
+        parl = _get_celestia_parliament(wctx)
+        if parl is None:
+            return JSONResponse({"ok": False, "error": "CelestiaParliamentEngine unavailable"}, status_code=503)
+        return JSONResponse(_to_jsonable(parl.evaluate_sovereign_threat()))
+
+    async def api_shades_parliament_sovereign_baseline(request: Request) -> JSONResponse:
+        parl = _get_celestia_parliament(wctx)
+        if parl is None:
+            return JSONResponse({"ok": False, "error": "CelestiaParliamentEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        run_cap = body.get("per_run_soft_cap_tokens")
+        day_cap = body.get("daily_soft_cap_tokens")
+        if run_cap is None and day_cap is None:
+            return JSONResponse({"ok": False, "error": "Provide per_run_soft_cap_tokens and/or daily_soft_cap_tokens"}, status_code=400)
+        res = parl.configure_sovereign_baseline(
+            per_run_soft_cap_tokens=int(run_cap) if run_cap is not None else None,
+            daily_soft_cap_tokens=int(day_cap) if day_cap is not None else None,
+        )
+        return JSONResponse(_to_jsonable({**res, "sovereign_threat": parl.evaluate_sovereign_threat()}))
+
     async def api_shades_economy(request: Request) -> JSONResponse:
         hp = _get_heavenly_principles(wctx)
         if hp is None:
@@ -7132,6 +7153,8 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/shades/economy/bypass", api_shades_economy_bypass, methods=["POST"]),
         Route("/api/shades/parliament", api_shades_parliament, methods=["GET"]),
         Route("/api/shades/parliament/calculus", api_shades_parliament_calculus, methods=["GET"]),
+        Route("/api/shades/parliament/sovereign-threat", api_shades_parliament_sovereign_threat, methods=["GET"]),
+        Route("/api/shades/parliament/sovereign-baseline", api_shades_parliament_sovereign_baseline, methods=["PATCH"]),
         Route("/api/shades/parliament/bills", api_shades_parliament_propose, methods=["POST"]),
         Route("/api/shades/parliament/bills/{bill_id}/vote", api_shades_parliament_vote, methods=["POST"]),
         Route("/api/shades/parliament/bills/{bill_id}/stamp", api_shades_parliament_stamp, methods=["POST"]),

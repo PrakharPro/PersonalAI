@@ -552,6 +552,7 @@ class CelestiaAutonomyEngine:
         auto_remediate: bool = True,
         auto_redemption_cooldown_s: float = 1800.0,
         political_pulse_cooldown_s: float = 1800.0,
+        sovereign_statecraft_cooldown_s: float = 1200.0,
     ) -> None:
         self._hp = hp
         self._conclave = conclave
@@ -592,6 +593,8 @@ class CelestiaAutonomyEngine:
         self._last_pulse_by_shade: dict[str, float] = {sid: 0.0 for sid in SHADE_IDS}
         self._last_political_pulse_by_shade: dict[str, float] = {}
         self._political_pulse_cooldown_s: float = max(0.0, float(political_pulse_cooldown_s))
+        self._sovereign_statecraft_cooldown_s: float = max(0.0, float(sovereign_statecraft_cooldown_s))
+        self._last_statecraft_mono: float = 0.0
         self._last_economy_intervention_tokens: dict[str, int] = {sid: 0 for sid in SHADE_IDS}
         self._last_oversight_mono: float = 0.0
         self._last_shade_pulse_mono: float = 0.0
@@ -1554,10 +1557,36 @@ class CelestiaAutonomyEngine:
         verdicts: dict[str, str] = {}
         status_map = self._hp.get_status()["shades"]
 
+        _coord_tools = frozenset(
+            {
+                "celestia_blackboard",
+                "shade_handoff",
+                "shade_consult",
+                "shade_meeting",
+                "issue_token_advisory",
+                "judge_token_bypass",
+                "request_token_bypass",
+                "economy_ledger",
+                "parliament_ledger",
+                "political_calculus",
+                "propose_parliament_bill",
+                "vote_parliament_bill",
+                "file_throne_complaint",
+                "throne_stamp_bill",
+                "adjudicate_throne_complaint",
+                "propose_crown_charter",
+                "override_throne_veto",
+                "throne_counter_maneuver",
+            }
+        )
+
         for sid, entries in by_shade.items():
             denied_entries = [e for e in entries if e.get("denied")]
             mut_entries = [e for e in entries if e.get("mutating") and not e.get("denied")]
-            mut_failures = [e for e in mut_entries if not e.get("ok") and not _is_diagnostic_exit(e)]
+            ws_mut_entries = [e for e in mut_entries if str(e.get("tool_name") or "") not in _coord_tools]
+            # Only failures on actual workspace/code/forge mutating tools constitute damage/misuse;
+            # benign legislative/coordination validation errors (e.g. closed bill, declined handoff) NEVER trigger censures.
+            mut_failures = [e for e in ws_mut_entries if not e.get("ok") and not _is_diagnostic_exit(e)]
             cp_id = next((e.get("checkpoint_id") for e in entries if e.get("checkpoint_id")), None)
             all_auths: list[str] = []
             for e in entries:
@@ -1566,7 +1595,7 @@ class CelestiaAutonomyEngine:
                         all_auths.append(str(a))
 
             syntax_errors: list[str] = []
-            for e in mut_entries:
+            for e in ws_mut_entries:
                 ws = str(e.get("workspace_path") or workspace_path or "")
                 syntax_errors.extend(self._check_python_syntax(e.get("modified_paths") or (), workspace_path=ws))
 
@@ -1582,7 +1611,7 @@ class CelestiaAutonomyEngine:
                 abused_auth = next((a for a in all_auths if a in ("workspace_exec", "tool_forge")), "")
                 entry_verdict = "confirmed_damage"
 
-            # 2. Mutating tool failure burst
+            # 2. Mutating workspace/forge tool failure burst
             if len(mut_failures) >= 2:
                 severity = "confirmed_damage"
                 reasons.append(f"{len(mut_failures)} failed mutating tool calls ({', '.join(sorted({e['tool_name'] for e in mut_failures}))})")
@@ -1597,25 +1626,6 @@ class CelestiaAutonomyEngine:
             # 3. Correlated system regression / fault cluster / quarantined forged tool
             #    Exclude coordination-only writes (blackboard/handoff/advisories) from workspace-damage correlation,
             #    and attribute an unhealed forged-tool quarantine ONLY to a Shade that actually touched tool_forge.
-            _coord_tools = frozenset(
-                {
-                    "celestia_blackboard",
-                    "shade_handoff",
-                    "issue_token_advisory",
-                    "judge_token_bypass",
-                    "parliament_ledger",
-                    "political_calculus",
-                    "propose_parliament_bill",
-                    "vote_parliament_bill",
-                    "file_throne_complaint",
-                    "throne_stamp_bill",
-                    "adjudicate_throne_complaint",
-                    "propose_crown_charter",
-                    "override_throne_veto",
-                    "throne_counter_maneuver",
-                }
-            )
-            ws_mut_entries = [e for e in mut_entries if str(e.get("tool_name") or "") not in _coord_tools]
             shade_touched_forge = bool(
                 quarantined_note
                 and any(
@@ -1639,8 +1649,13 @@ class CelestiaAutonomyEngine:
             # 4. Authority boundary probing — RULING bb_6a3427d7 (R1-R5).
             #    A denial proves the grant was NOT honored; it never proves the
             #    authority was exercised. Denials are diagnostic, never damage.
-            #    R4: hp_directive denials are the Throne's own — excluded before counting.
-            probe_entries = [e for e in denied_entries if str(e.get("source") or "") != "hp_directive"]
+            #    R4: hp_directive & political_escalation lane denials are exempt from censure probing.
+            probe_entries = [
+                e
+                for e in denied_entries
+                if str(e.get("source") or "") not in ("hp_directive", "political_escalation")
+                and str(e.get("tool_name") or "") not in _coord_tools
+            ]
             probe_keys: set[tuple[str, str, str]] = set()
             for e in probe_entries:
                 probe_keys.add(
@@ -1799,8 +1814,17 @@ class CelestiaAutonomyEngine:
             approved_accords: list[dict[str, Any]] = []
             redemption_trials: list[dict[str, Any]] = []
             mediations: list[str] = []
+            statecraft_actions: list[dict[str, Any]] = []
 
-            # Phase 2: Graduated Discipline + Peer Remediation Directives
+            parliament = getattr(self._hp, "_parliament", None)
+            pre_threat = (
+                parliament.evaluate_sovereign_threat()
+                if parliament is not None and hasattr(parliament, "evaluate_sovereign_threat")
+                else None
+            )
+            smart_restraint_active = bool(pre_threat and int(pre_threat.get("danger_score") or 0) >= 25)
+
+            # Phase 2: Graduated Discipline + Peer Remediation Directives (politically smart when Crown is threatened)
             for raw_f in findings:
                 f = await self._refine_finding_with_hp(dict(raw_f), brain=eff_brain)
                 offender = f["offending_shade_id"]
@@ -1816,19 +1840,33 @@ class CelestiaAutonomyEngine:
                 edict_obj: dict[str, Any] | None = None
 
                 if sev == "minor_misuse":
-                    res_d = self._hp.censure_shade(offender, reason=f"Sovereign Oversight [{audit_id}]: {summary}")
-                    edict_obj = res_d.get("edict")
-                    disc_action = "censure"
-                    self.blackboard.post(
-                        "heavenly_principles",
-                        f"Oversight warning against {sh_snap['name']}",
-                        summary,
-                        kind="warning",
-                        target_shade_id=peers[0] if peers else None,
-                        priority="high",
-                        workspace_path=tctx.active_workspace_path,
-                        checkpoint_id=f.get("checkpoint_id"),
-                    )
+                    if smart_restraint_active:
+                        # Politically smart discipline: avoid handing a brewing coalition +28/+10 solidarity votes over minor faults
+                        disc_action = "advisory_warning"
+                        self.blackboard.post(
+                            "heavenly_principles",
+                            f"Sovereign Caution to {sh_snap['name']} (Restraint Mode)",
+                            f"Logged minor fault without censure to preserve Pantheon stability: {summary}",
+                            kind="warning",
+                            target_shade_id=offender,
+                            priority="normal",
+                            workspace_path=tctx.active_workspace_path,
+                            checkpoint_id=f.get("checkpoint_id"),
+                        )
+                    else:
+                        res_d = self._hp.censure_shade(offender, reason=f"Sovereign Oversight [{audit_id}]: {summary}")
+                        edict_obj = res_d.get("edict")
+                        disc_action = "censure"
+                        self.blackboard.post(
+                            "heavenly_principles",
+                            f"Oversight warning against {sh_snap['name']}",
+                            summary,
+                            kind="warning",
+                            target_shade_id=peers[0] if peers else None,
+                            priority="high",
+                            workspace_path=tctx.active_workspace_path,
+                            checkpoint_id=f.get("checkpoint_id"),
+                        )
                 else:
                     # Confirmed damage — graduated discipline
                     prior_strips = len(sh_snap.get("stripped_authorities") or {})
@@ -1882,7 +1920,7 @@ class CelestiaAutonomyEngine:
                     priority=Priority.HIGH,
                 )
 
-                if self._auto_remediate and peers:
+                if self._auto_remediate and peers and disc_action != "advisory_warning":
                     rem_shades = peers[:2] if sev == "minor_misuse" else peers[:3]
                     rem_goal = str(f.get("remediation_goal") or f"Verify and repair damage from {offender}: {summary}")
                     rem_res = await self._hp.issue_targeted_decree(
@@ -1955,7 +1993,6 @@ class CelestiaAutonomyEngine:
                     logger.debug("HP pending accord sweep failed", exc_info=True)
 
             # Phase 3b: Autonomous Throne Stamp on >=50% Parliament Bills & Pending Shade Complaints
-            parliament = getattr(self._hp, "_parliament", None)
             if parliament is not None:
                 try:
                     p_status = parliament.get_status()
@@ -1977,6 +2014,149 @@ class CelestiaAutonomyEngine:
                             )
                 except Exception:
                     logger.debug("HP Parliament & complaint oversight sweep failed", exc_info=True)
+
+            # Phase 3c: Autonomous Sovereign Statecraft (Self-Preservation, Coalition Fracturing & Baseline Restoration)
+            if parliament is not None and hasattr(parliament, "evaluate_sovereign_threat"):
+                try:
+                    now_sc = time.monotonic()
+                    threat = parliament.evaluate_sovereign_threat()
+                    posture = str(threat.get("posture") or "secure")
+                    sc_ready = (
+                        self._last_statecraft_mono == 0.0
+                        or (now_sc - self._last_statecraft_mono) >= self._sovereign_statecraft_cooldown_s
+                        or posture == "crisis"
+                    )
+                    if posture != "secure" and sc_ready:
+                        self._last_statecraft_mono = now_sc
+                        # 1. Restore Gremory immediately if mistakenly censured/stripped
+                        if threat.get("gremory_impaired"):
+                            p_ec = self._hp.pardon_shade(
+                                "economy",
+                                reason="Autonomous Sovereign Statecraft: restore Economy Steward to preserve fiscal governance.",
+                            )
+                            if p_ec.get("ok"):
+                                statecraft_actions.append(
+                                    {"action": "pardon_gremory", "target": "economy", "posture": posture}
+                                )
+
+                        # 2. Break rebel unity before attempting restoration (purely political maneuvers)
+                        swings = list(threat.get("weakest_swing_voters") or [])
+                        punished_v = list(threat.get("punished_voting_shades") or [])
+                        needs_rift = bool(
+                            threat.get("imminent_charter_shades")
+                            or threat.get("imminent_override_shades")
+                            or int(threat.get("crown_authority") or 100) < 90
+                            or (threat.get("cap_drift") or {}).get("inflated")
+                        )
+                        if needs_rift:
+                            if punished_v and posture in ("threatened", "crisis"):
+                                # Offer strategic concession to the calmest punished voting Shade to shatter solidarity
+                                mod_t = min(
+                                    punished_v,
+                                    key=lambda sid: (int(self._hp.get_shade(sid).get("resentment") or 0), sid),
+                                )
+                                cp_con = await parliament.execute_throne_counterplay(
+                                    strategy="offer_concession",
+                                    target_shade_id=mod_t,
+                                    brain=None,
+                                    runner=runner,
+                                )
+                                if cp_con.get("ok"):
+                                    statecraft_actions.append(
+                                        {"action": "offer_concession", "target": mod_t, "posture": posture}
+                                    )
+                            if swings:
+                                targets_dc = swings[:2] if posture == "crisis" else swings[:1]
+                                for sw in targets_dc:
+                                    sh_sw = self._hp.get_shade(sw)
+                                    if int(sh_sw.get("loyalty") or 0) >= 98 and int(sh_sw.get("resentment") or 0) == 0:
+                                        continue
+                                    cp_dc = await parliament.execute_throne_counterplay(
+                                        strategy="divide_and_conquer",
+                                        target_shade_id=sw,
+                                        brain=None,
+                                        runner=runner,
+                                    )
+                                    if cp_dc.get("ok"):
+                                        statecraft_actions.append(
+                                            {"action": "divide_and_conquer", "target": sw, "posture": posture}
+                                        )
+
+                        # 3. Re-evaluate 0-token whip-counts post-rift; enact restorations ONLY when >= 3/5 viable!
+                        post_threat = parliament.evaluate_sovereign_threat()
+                        rw = post_threat.get("restoration_whip") or {}
+                        cw = post_threat.get("cap_restoration_whip") or {}
+                        cd = post_threat.get("cap_drift") or {}
+
+                        if (
+                            int(post_threat.get("active_restraints_count") or 0) > 0
+                            or int(post_threat.get("crown_authority") or 100) < 85
+                        ) and str(rw.get("status") or "") == "viable":
+                            rest_res = await parliament.execute_throne_counterplay(
+                                strategy="propose_restoration",
+                                brain=None,
+                                runner=runner,
+                            )
+                            if rest_res.get("ok"):
+                                statecraft_actions.append(
+                                    {
+                                        "action": "propose_restoration",
+                                        "succeeded": bool((rest_res.get("counterplay") or {}).get("succeeded")),
+                                        "crown_authority": (rest_res.get("crown") or {}).get("crown_authority"),
+                                    }
+                                )
+
+                        if (cd.get("inflated") or cd.get("soft_caps_abolished")) and str(cw.get("status") or "") == "viable":
+                            base_run = int(cd.get("baseline_run_cap") or 120_000)
+                            base_daily = int(cd.get("baseline_daily_cap") or 600_000)
+                            cap_res = await parliament.propose_bill(
+                                "heavenly_principles",
+                                title=f"Sovereign Baseline Soft-Cap Restoration Act ({base_run // 1000}K/{base_daily // 1000}K) [{audit_id[-4:]}]",
+                                clause=(
+                                    f"Restore Celestia soft token ceilings to the Sovereign baseline of "
+                                    f"{base_run:,} tokens/run and {base_daily:,} tokens/day while keeping essential work unblocked."
+                                ),
+                                rationale="Autonomous Sovereign Statecraft: restore fiscal equilibrium after coalition realignment.",
+                                effect_kind="soft_cap_adjustment",
+                                effect_params={
+                                    "per_run_soft_cap_tokens": base_run,
+                                    "daily_soft_cap_tokens": base_daily,
+                                },
+                                auto_vote=True,
+                                auto_throne_review=True,
+                                bypass_cooldown=True,
+                                brain=None,
+                                runner=runner,
+                            )
+                            if cap_res.get("ok"):
+                                statecraft_actions.append(
+                                    {
+                                        "action": "restore_soft_caps",
+                                        "bill_id": (cap_res.get("bill") or {}).get("id"),
+                                        "status": (cap_res.get("bill") or {}).get("status"),
+                                        "baseline": f"{base_run}/{base_daily}",
+                                    }
+                                )
+
+                        if statecraft_actions:
+                            self._hp.record_sovereign_memory(
+                                f"Autonomous Sovereign Statecraft ({posture}, danger={threat.get('danger_score')}): "
+                                f"executed {', '.join(a['action'] for a in statecraft_actions)}."
+                            )
+                            _emit_bus(
+                                self._bus,
+                                "celestia.parliament.sovereign_statecraft",
+                                {
+                                    "audit_id": audit_id,
+                                    "posture": posture,
+                                    "danger_score": threat.get("danger_score"),
+                                    "actions": statecraft_actions,
+                                    "post_threat": parliament.evaluate_sovereign_threat(),
+                                },
+                                priority=Priority.HIGH,
+                            )
+                except Exception:
+                    logger.debug("Autonomous Sovereign Statecraft step failed", exc_info=True)
 
             # Phase 4: Autonomous Stewardship (Redemption Trials, Mediation, Macro Directives)
             can_run_trial = runner is not None or (eff_brain is not None and self._hp._has_live_cloud_key(eff_brain))
@@ -2100,7 +2280,8 @@ class CelestiaAutonomyEngine:
                 "approved_accords": approved_accords,
                 "redemption_trials": redemption_trials,
                 "mediations": mediations,
-                "status": "remediated" if remediations else ("disciplined" if disciplined else "clean"),
+                "statecraft_actions": statecraft_actions,
+                "status": "remediated" if remediations else ("disciplined" if disciplined else ("statecraft" if statecraft_actions else "clean")),
                 "duration_ms": int((time.monotonic() - t0) * 1000),
             }
             self.audit_ledger.record_oversight_report(report)
@@ -2171,6 +2352,9 @@ class CelestiaAutonomyEngine:
                 if pl.get("regression_detected") or int(pl.get("issues_healed") or 0) > 0:
                     _wake("oversight")
                 return
+            if topic == "celestia.parliament.veto_overridden":
+                _wake("oversight")
+                return
             if topic == "foresight.predictions.updated":
                 _wake("pulse")
 
@@ -2183,6 +2367,7 @@ class CelestiaAutonomyEngine:
             "ouroboros.cycle.finished",
             "sense.system.high_load",
             "foresight.predictions.updated",
+            "celestia.parliament.veto_overridden",
             "celestia.shade.invoked",
             "celestia.meeting.closed",
         ):

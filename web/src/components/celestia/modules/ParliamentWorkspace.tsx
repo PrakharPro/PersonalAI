@@ -212,6 +212,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
   }, [celestiaVersion]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const crown: CrownStatus | null = parliament?.crown ?? null;
+  const sovereignThreat = parliament?.sovereign_threat ?? null;
   const activeLaws: ParliamentLaw[] = useMemo(() => parliament?.active_laws ?? [], [parliament]);
   const bills: ParliamentBill[] = useMemo(() => parliament?.bills ?? [], [parliament]);
   const complaints: ThroneComplaint[] = useMemo(() => parliament?.complaints ?? [], [parliament]);
@@ -456,6 +457,28 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                   label={crown ? `${crown.sovereign_label} · ${crown.crown_authority}/100` : "Absolute Sovereign · 100/100"}
                   tone={crownTone}
                 />
+                {sovereignThreat && (
+                  <StatusChip
+                    label={`Threat: ${sovereignThreat.posture.toUpperCase()} · ${sovereignThreat.danger_score}/100`}
+                    tone={
+                      sovereignThreat.posture === "crisis"
+                        ? "err"
+                        : sovereignThreat.posture === "threatened"
+                        ? "warn"
+                        : sovereignThreat.posture === "vigilant"
+                        ? "iris"
+                        : "ok"
+                    }
+                    dot={sovereignThreat.posture !== "secure"}
+                    pulse={sovereignThreat.posture === "crisis"}
+                    title={[
+                      sovereignThreat.rationale,
+                      `Next Throne maneuver: ${sovereignThreat.recommended_maneuver}${sovereignThreat.recommended_target ? ` -> ${sovereignThreat.recommended_target}` : ""}`,
+                      `Swing voters: ${sovereignThreat.weakest_swing_voters.slice(0, 3).map((s) => `@${s}`).join(", ") || "none"}`,
+                      `Restoration whip: ${sovereignThreat.restoration_whip.est_ayes}/${sovereignThreat.restoration_whip.eligible} | Cap-Restore whip: ${sovereignThreat.cap_restoration_whip.est_ayes}/${sovereignThreat.cap_restoration_whip.eligible}`,
+                    ].join("\n")}
+                  />
+                )}
               </div>
               <p className="text-[11.5px] truncate" style={{ color: "var(--cel-text-2)" }}>
                 5 voting Shades: &ge;50% (<strong>3/5</strong>) + Throne Stamp · Override:{" "}
