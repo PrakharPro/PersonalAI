@@ -947,6 +947,20 @@ export function ThroneWorkspace({
                           size="sm"
                         />
                       )}
+                      {shade.soft_cap?.active_dispensation && (
+                        <StatusChip
+                          label="Bypass Approved"
+                          tone="cyan"
+                          size="sm"
+                        />
+                      )}
+                      {shade.soft_cap?.over_daily_soft_cap && !shade.soft_cap?.active_dispensation && (
+                        <StatusChip
+                          label="Over Soft Cap"
+                          tone="warn"
+                          size="sm"
+                        />
+                      )}
                     </div>
                   </div>
                 </div>
@@ -954,6 +968,17 @@ export function ThroneWorkspace({
                 <p className="text-[11px] italic text-[var(--cel-text-2)] leading-relaxed line-clamp-2">
                   &ldquo;{shade.motto}&rdquo;
                 </p>
+
+                {shade.soft_cap && (
+                  <div className="px-2 py-1 rounded border text-[10px] font-mono tabular-nums flex items-center justify-between gap-2" style={{ borderColor: "var(--cel-hairline)", backgroundColor: "var(--cel-elevated)" }}>
+                    <span className="text-[var(--cel-text-3)] truncate">
+                      {shade.id === "economy" ? "TOKEN STEWARD" : "SOFT CAP"}
+                    </span>
+                    <span className="text-[var(--cel-text-1)] shrink-0">
+                      {Math.round((shade.soft_cap.daily_used_tokens || 0) / 1000)}K / {Math.round((shade.soft_cap.effective_daily_cap_tokens || 600000) / 1000)}K tok
+                    </span>
+                  </div>
+                )}
 
                 {/* 2x2 Tabular Psyche Tracks (single refined accent per track) */}
                 <div className="grid grid-cols-2 gap-x-3 gap-y-1.5">

@@ -1,0 +1,185 @@
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+import pytest
+
+from core.brain import BrainConfig, HybridBrain, STATIC_SYSTEM_PROMPT
+from core.celestia_autonomy import CelestiaAutonomyEngine
+from core.governor import ComputeGovernor
+from core.router_intel import RoutingTelemetryEngine
+from core.shade_conclave import ShadeConclaveManager, register_shades_tools
+from core.shades import (
+    DEFAULT_DAILY_SOFT_CAP_TOKENS,
+    DEFAULT_PER_RUN_SOFT_CAP_TOKENS,
+    HeavenlyPrinciples,
+    SHADE_IDS,
+    grade_redemption_response,
+    parse_shade_directive,
+)
+from core.token_optimizer import TokenOptimizer
+from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
+
+
+def test_gremory_sixth_shade_and_universal_soft_cap_awareness(tmp_path: Path) -> None:
+    hp = HeavenlyPrinciples(state_path=tmp_path / "hp.json")
+    assert "economy" in SHADE_IDS
+    gremory = hp.get_shade("gremory")
+    assert gremory["id"] == "economy"
+    assert gremory["name"] == "Gremory"
+    assert gremory["title"] == "Shade of Economy"
+    assert gremory["medallion_url"] == "/entities/gremory.png"
+
+    # Directives recognize @gremory and @economy
+    d1 = parse_shade_directive("@gremory audit sibling token spend")
+    assert d1 == {"mode": "solo", "shade_ids": ["economy"], "task": "audit sibling token spend"}
+
+    # Every entity in Celestia + Kiri Core knows Gremory, soft caps, essential safeguard, and bypass rule
+    assert "Gremory" in STATIC_SYSTEM_PROMPT
+    assert "request_token_bypass" in STATIC_SYSTEM_PROMPT
+
+    hp_prompt = hp.compile_entity_system_prompt("heavenly_principles")
+    assert "Gremory" in hp_prompt
+    assert f"{DEFAULT_PER_RUN_SOFT_CAP_TOKENS:,}" in hp_prompt
+    assert f"{DEFAULT_DAILY_SOFT_CAP_TOKENS:,}" in hp_prompt
+
+    for sid in SHADE_IDS:
+        sp = hp.compile_entity_system_prompt(sid, task="Inspect files")
+        assert "Gremory" in sp
+        assert "120,000" in sp
+        assert "600,000" in sp
+        if sid != "economy":
+            assert "request_token_bypass" in sp
+
+    ok_trial, _ = grade_redemption_response(
+        "economy",
+        "Grant a bounded soft cap dispensation to protect the essential regression repair, "
+        "and advise the wasteful sibling to use direct fs_read slices instead of spawning 4 subagents.",
+    )
+    assert ok_trial is True
+
+
+@pytest.mark.asyncio
+async def test_soft_cap_advisories_essential_protection_and_gremory_bypass_judgment(tmp_path: Path) -> None:
+    hp = HeavenlyPrinciples(state_path=tmp_path / "hp.json")
+    conclave = ShadeConclaveManager(hp, archive_path=tmp_path / "conclaves.jsonl")
+    auto = CelestiaAutonomyEngine(hp, conclave, state_dir=tmp_path)
+    reg = ToolRegistry()
+    register_shades_tools(reg, hp, conclave, autonomy=auto)
+
+    # Every Shade has universal access to economy_ledger & request_token_bypass
+    for sid in SHADE_IDS:
+        sreg = hp.build_scoped_registry(sid, reg)
+        assert sreg.get("economy_ledger") is not None
+        assert sreg.get("request_token_bypass") is not None
+
+    # 1. Spending >120K in a single run triggers Gremory's advisory (without blocking!)
+    rec = hp.record_shade_token_usage(
+        "life",
+        input_tokens=135_000,
+        cached_tokens=100_000,
+        output_tokens=5_000,
+        execution_source="private_accord",
+        task="Forensic check",
+    )
+    assert rec["advisory"] is not None
+    assert rec["advisory"]["severity"] == "soft_cap_exceeded"
+    assert hp.get_shade("life")["soft_cap"]["advisories_count"] >= 1
+
+    # 2. Push Naberius ('life') over the 600K daily soft cap
+    hp.record_shade_token_usage(
+        "life",
+        input_tokens=500_000,
+        cached_tokens=400_000,
+        output_tokens=10_000,
+        execution_source="private_accord",
+        task="Heavy run",
+    )
+    assert hp.get_shade("life")["soft_cap"]["over_daily_soft_cap"] is True
+
+    # 3. Non-essential vague idle background run over soft cap is deferred cleanly by Gremory
+    vague_bypass = await hp.request_token_bypass("life", reason="just chat", execution_source="autonomous_pulse")
+    assert vague_bypass["approved"] is False
+    assert vague_bypass["decision"] == "deny"
+
+    deferred_run = await hp.invoke_shade(
+        "life",
+        "no reason",
+        execution_source="autonomous_pulse",
+        requester="life",
+        runner=lambda *_a: "should not run",
+    )
+    assert deferred_run.get("deferred_soft_cap") is True
+    assert "Gremory" in deferred_run["reply"]
+
+    # 4. Essential workload (e.g. regression repair or user interactive turn) is NEVER stopped even over 600K!
+    essential_run = await hp.invoke_shade(
+        "life",
+        "Fix critical SyntaxError regression in skill loader",
+        execution_source="remediation",
+        requester="heavenly_principles",
+        runner=lambda *_a: "<shade-stance stance=\"obey\"/>Repaired SyntaxError cleanly.",
+    )
+    assert essential_run["ok"] is True
+    assert essential_run.get("deferred_soft_cap") is not True
+    assert "Repaired SyntaxError" in essential_run["reply"]
+
+    # 5. Shade explicitly calls request_token_bypass tool with concrete justification -> Gremory approves dispensation!
+    life_scoped = hp.build_scoped_registry("life", reg)
+    bypass_tool_res = await life_scoped.execute(
+        "request_token_bypass",
+        {"reason": "Need +150K tokens to verify multi-file AST diff across forged tools", "requested_extra_tokens": 150_000},
+        ToolContext(registry=reg),
+    )
+    assert bypass_tool_res.ok is True
+    life_sc = hp.get_shade("life")["soft_cap"]
+    assert life_sc["active_dispensation"] is not None
+    assert life_sc["effective_daily_cap_tokens"] == DEFAULT_DAILY_SOFT_CAP_TOKENS + 150_000
+
+
+@pytest.mark.asyncio
+async def test_zero_loss_waste_fixes_compression_governor_and_accord_bb_resolution(tmp_path: Path) -> None:
+    # 1. ComputeGovernor bound to RoutingTelemetryEngine reports real 24h spend (not $0.00!)
+    tel = RoutingTelemetryEngine(db_path=tmp_path / "tel.db")
+    tel.record_turn("deepseek", "deepseek-flash", input_tokens=500_000, cached_tokens=400_000, output_tokens=10_000)
+    gov = ComputeGovernor(state_path=tmp_path / "gov.json", telemetry_engine=tel)
+    st = gov.get_status()
+    assert st["daily_spend_usd"] > 0.0
+    tel.close()
+
+    # 2. TokenOptimizer preserves fs_read up to 12,000 chars while folding 30,000-char JSON dumps to ~4,000 chars
+    opt = TokenOptimizer(state_path=tmp_path / "opt.json")
+    code_10k = "def foo():\n    return 1\n" * 400  # ~9,600 chars
+    out_code, saved_code = opt.compress_tool_output(code_10k, tool_name="fs_read")
+    assert saved_code == 0 and out_code == code_10k
+
+    big_bb = '{"item": "' + ("x" * 28_000) + '"}'
+    out_bb, saved_bb = opt.compress_tool_output(big_bb, tool_name="celestia_blackboard")
+    assert saved_bb > 20_000
+    assert len(out_bb) < 5_000
+
+    # 3. Conclave Accord execution automatically resolves referenced Blackboard items so they don't Groundhog-Day loop
+    hp = HeavenlyPrinciples(state_path=tmp_path / "hp2.json", token_optimizer=opt)
+    conclave = ShadeConclaveManager(hp, archive_path=tmp_path / "mtg2.jsonl", token_optimizer=opt)
+    auto = CelestiaAutonomyEngine(hp, conclave, state_dir=tmp_path)
+    bb_item = auto.blackboard.post(
+        "heavenly_principles",
+        "Investigate stale lock",
+        "Check lock contention",
+        kind="remediation",
+        target_shade_id="reason",
+        priority="high",
+    )
+    mtg = await conclave.call_meeting(
+        "time",
+        ["reason", "life"],
+        f"[{bb_item['id']}] Investigate stale lock",
+        supervised=False,
+        max_rounds=1,
+        auto_approve=True,
+        tool_ctx=ToolContext(trust_mode="full_auto", state=SimpleNamespace(token_optimizer=opt)),
+    )
+    assert mtg["accord"]["approved"] is True
+    resolved_item = auto.blackboard.get_item(bb_item["id"])
+    assert resolved_item is not None
+    assert resolved_item["status"] == "resolved"

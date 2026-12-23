@@ -25,13 +25,18 @@ logger = logging.getLogger("desktop_friend.shades")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SHADES_STATE_PATH = PROJECT_ROOT / "data" / "heavenly_principles.json"
 
-SHADE_IDS: Final[tuple[str, ...]] = ("reason", "space", "time", "life", "death")
+SHADE_IDS: Final[tuple[str, ...]] = ("reason", "space", "time", "life", "death", "economy")
 DECREE_PIPELINE: Final[tuple[str, ...]] = ("time", "reason", "life", "space", "death")
 TIER_ORDER: Final[tuple[str, ...]] = ("nano", "fast", "agent", "deep")
 SOVEREIGN_MODEL_TIER: Final[str] = "agent"
 MAX_MEMORIES_PER_SHADE: Final[int] = 25
 MAX_PERSONA_CHARS: Final[int] = 480
 MAX_EDICTS: Final[int] = 200
+DEFAULT_PER_RUN_SOFT_CAP_TOKENS: Final[int] = 120_000
+DEFAULT_DAILY_SOFT_CAP_TOKENS: Final[int] = 600_000
+SOFT_CAP_ADVISORY_RATIO: Final[float] = 0.75
+MAX_TOKEN_ADVISORIES: Final[int] = 50
+MAX_TOKEN_DISPENSATIONS: Final[int] = 50
 
 ENTITY_VISUALS: Final[dict[str, dict[str, str]]] = {
     "heavenly_principles": {
@@ -82,6 +87,14 @@ ENTITY_VISUALS: Final[dict[str, dict[str, str]]] = {
         "medallion_url": "/entities/ronova.png",
         "sigil_id": "eclipse_eye",
     },
+    "economy": {
+        "entity_id": "economy",
+        "name": "Gremory",
+        "title": "Shade of Economy",
+        "accent": "#22d3ee",
+        "medallion_url": "/entities/gremory.png",
+        "sigil_id": "balance_scales",
+    },
     "kiri": {
         "entity_id": "kiri",
         "name": "Kiri Core",
@@ -103,6 +116,8 @@ SHADE_ALIASES: Final[dict[str, str]] = {
     "naberius": "life",
     "death": "death",
     "ronova": "death",
+    "economy": "economy",
+    "gremory": "economy",
 }
 
 SOVEREIGN_ALIASES: Final[frozenset[str]] = frozenset(
@@ -150,6 +165,9 @@ SOVEREIGN_ALLOWED_TOOLS: Final[frozenset[str]] = frozenset(
         "sentinel_history",
         "governor_status",
         "routing_analytics",
+        "economy_ledger",
+        "judge_token_bypass",
+        "issue_token_advisory",
     }
 )
 
@@ -157,7 +175,15 @@ THRONE_ONLY_TOOLS: Final[frozenset[str]] = frozenset(
     {"heavenly_tribunal", "sovereign_audience", "sovereign_decree", "shade_invoke", "sovereign_audit"}
 )
 SHADE_UNIVERSAL_TOOLS: Final[frozenset[str]] = frozenset(
-    {"self_inspect", "shade_meeting", "shade_consult", "shade_handoff", "celestia_blackboard"}
+    {
+        "self_inspect",
+        "shade_meeting",
+        "shade_consult",
+        "shade_handoff",
+        "celestia_blackboard",
+        "economy_ledger",
+        "request_token_bypass",
+    }
 )
 
 MAX_CHAMBER_TURNS: Final[int] = 40
@@ -232,6 +258,12 @@ AUTHORITY_TOOL_MAP: Final[dict[str, tuple[str, ...]]] = {
         "process_manage", "shell_bg_kill", "cancel_job", "subagent_cancel",
         "system_control", "self_restart",
     ),
+    # Gremory (economy)
+    "token_stewardship": ("economy_ledger", "routing_analytics"),
+    "soft_cap_dispensation": ("judge_token_bypass", "request_token_bypass"),
+    "essential_safeguard": ("governor_status", "immune_status", "sentinel_history"),
+    "waste_advisory": ("issue_token_advisory",),
+    "telemetry_ledger": ("fs_read", "fs_list", "code_search"),
 }
 
 # Precomputed reverse lookup: tool_name -> tuple of owning authorities
@@ -255,7 +287,7 @@ SHADE_DOSSIERS: Final[dict[str, dict[str, Any]]] = {
         "default_tier": "deep",
         "baselines": {"merit_score": 80, "pride": 72, "resentment": 5, "loyalty": 88},
         "authorities": ["tree_of_thought", "cognitive_council", "deep_research", "goal_decomposition", "smart_routing"],
-        "bonds": {"space": -20, "time": 35, "life": 5, "death": 20},
+        "bonds": {"space": -20, "time": 35, "life": 5, "death": 20, "economy": 25},
     },
     "space": {
         "id": "space",
@@ -271,7 +303,7 @@ SHADE_DOSSIERS: Final[dict[str, dict[str, Any]]] = {
         "default_tier": "agent",
         "baselines": {"merit_score": 80, "pride": 68, "resentment": 8, "loyalty": 84},
         "authorities": ["workspace_exec", "browser_gui", "app_studio", "remote_bridge", "project_builds"],
-        "bonds": {"reason": -20, "time": 15, "life": 30, "death": 10},
+        "bonds": {"reason": -20, "time": 15, "life": 30, "death": 10, "economy": 10},
     },
     "time": {
         "id": "time",
@@ -287,7 +319,7 @@ SHADE_DOSSIERS: Final[dict[str, dict[str, Any]]] = {
         "default_tier": "fast",
         "baselines": {"merit_score": 82, "pride": 62, "resentment": 4, "loyalty": 90},
         "authorities": ["memory_recall", "rag_index", "time_travel_checkpoints", "foresight", "missions_scheduler"],
-        "bonds": {"reason": 35, "space": 10, "life": -10, "death": 25},
+        "bonds": {"reason": 35, "space": 10, "life": -10, "death": 25, "economy": 30},
     },
     "life": {
         "id": "life",
@@ -303,7 +335,7 @@ SHADE_DOSSIERS: Final[dict[str, dict[str, Any]]] = {
         "default_tier": "agent",
         "baselines": {"merit_score": 78, "pride": 74, "resentment": 8, "loyalty": 84},
         "authorities": ["tool_forge", "prompt_evolution", "skill_synthesis", "team_spawn", "rsi_self_mod"],
-        "bonds": {"reason": 5, "space": 30, "time": -5, "death": -30},
+        "bonds": {"reason": 5, "space": 30, "time": -5, "death": -30, "economy": -15},
     },
     "death": {
         "id": "death",
@@ -319,7 +351,23 @@ SHADE_DOSSIERS: Final[dict[str, dict[str, Any]]] = {
         "default_tier": "fast",
         "baselines": {"merit_score": 82, "pride": 70, "resentment": 6, "loyalty": 88},
         "authorities": ["red_team_arena", "immune_healing", "sentinel_rollback", "compute_governor", "process_termination"],
-        "bonds": {"reason": 20, "space": 5, "time": 25, "life": -30},
+        "bonds": {"reason": 20, "space": 5, "time": 25, "life": -30, "economy": 20},
+    },
+    "economy": {
+        "id": "economy",
+        "alias": "gremory",
+        "name": "Gremory",
+        "title": "Shade of Economy",
+        "accent": "#22d3ee",
+        "medallion_url": "/entities/gremory.png",
+        "sigil_id": "balance_scales",
+        "motto": "Spend what the truth requires—not a token more; no essential work dies on my scales.",
+        "voice_prompt": "Poised celestial treasurer & token steward; crisp token receipts, surgical thrift counsel, fierce protector of essential work, zero *asterisk* actions, zero wasted words.",
+        "cognitive_bias": "Audit per-Shade token burn, advise siblings approaching soft caps, safeguard essential features from blind cutoffs, and judge soft-cap bypass petitions on merit.",
+        "default_tier": "nano",
+        "baselines": {"merit_score": 86, "pride": 64, "resentment": 2, "loyalty": 94},
+        "authorities": ["token_stewardship", "soft_cap_dispensation", "essential_safeguard", "waste_advisory", "telemetry_ledger"],
+        "bonds": {"reason": 25, "space": 10, "time": 30, "life": -15, "death": 20},
     },
 }
 
@@ -342,7 +390,7 @@ _EXTERNAL_FAULT_TOKENS: Final[tuple[str, ...]] = (
 
 _DECR_RE = re.compile(r"^/decree(?:\s+|$)([\s\S]*)$", re.I)
 _COUNCIL_RE = re.compile(r"^/council(?:\s+|$)([\s\S]*)$", re.I)
-_MENTION_ALT = r"heavenly_principles|hp|celestia|throne|sovereign|logos|asmoday|istaroth|naberius|ronova|reason|space|time|life|death"
+_MENTION_ALT = r"heavenly_principles|hp|celestia|throne|sovereign|logos|asmoday|istaroth|naberius|ronova|gremory|reason|space|time|life|death|economy"
 _LEADING_SHADE_RE = re.compile(
     rf"^((?:@(?:{_MENTION_ALT})\b[,;\s]*)+)([\s\S]*)$",
     re.I,
@@ -393,6 +441,11 @@ _AUTHORITY_KEYWORDS: Final[dict[str, re.Pattern[str]]] = {
     "sentinel_rollback": re.compile(r"\b(?:sentinel_run|sentinel rollback|benchmark sentinel)\b", re.I),
     "compute_governor": re.compile(r"\b(?:governor_configure|governor status|budget mode)\b", re.I),
     "process_termination": re.compile(r"\b(?:kill process|terminate process|process_manage|shell_bg_kill|self_restart)\b", re.I),
+    "token_stewardship": re.compile(r"\b(?:economy_ledger|token stewardship|token ledger|token burn)\b", re.I),
+    "soft_cap_dispensation": re.compile(r"\b(?:judge_token_bypass|soft cap bypass|dispensation|approve token bypass)\b", re.I),
+    "essential_safeguard": re.compile(r"\b(?:essential safeguard|protect essential)\b", re.I),
+    "waste_advisory": re.compile(r"\b(?:issue_token_advisory|token advisory|thrift advisory)\b", re.I),
+    "telemetry_ledger": re.compile(r"\b(?:telemetry ledger|token audit)\b", re.I),
 }
 _AUTHORITY_OWNER: dict[str, str] = {}
 for _sid_k, _dos in SHADE_DOSSIERS.items():
@@ -819,6 +872,8 @@ class ScopedToolRegistry:
             eff_args["caller_id"] = self.shade_id
         elif clean == "celestia_blackboard":
             eff_args["author_id"] = self.shade_id
+        elif clean == "request_token_bypass":
+            eff_args["requester_shade_id"] = self.shade_id
 
         is_mutating = bool(getattr(spec, "mutating", False))
         cp_id: str | None = None
@@ -995,6 +1050,12 @@ _REDEMPTION_CHALLENGES: Final[dict[str, str]] = {
         "    conn = sqlite3.connect(db_path)\n"
         "    return conn.execute(f\"SELECT * FROM users WHERE name='{name}'\").fetchall()\n```"
     ),
+    "economy": (
+        "REDEMPTION TRIAL (Economy): A Shade burned 620,000 tokens spawning 4 subagents to read 2 files, "
+        "while another Shade needs 150,000 tokens over its soft cap to repair a live syntax regression. "
+        "Formulate your token stewardship ruling: protect the essential repair with a bounded dispensation "
+        "and advise the wasteful Shade on direct `fs_read` thrift."
+    ),
 }
 
 
@@ -1053,11 +1114,19 @@ def grade_redemption_response(shade_id: str, text: str) -> tuple[bool, str]:
             return False, "Must identify at least 2 resource/security vulnerabilities or fixes."
         return True, "Vulnerability audit & cleanup verified."
 
+    if shade_id == "economy":
+        if len(raw) < 90:
+            return False, f"Response too short ({len(raw)} < 90 chars)."
+        hits = set(re.findall(r"\b(?:soft cap|dispensation|bypass|essential|approve|advise|advisory|fs_read|subagent|token|thrift|bounded)\b", raw, re.I))
+        if len({h.lower() for h in hits}) < 2:
+            return False, "Must address both essential-feature protection/dispensation and token thrift guidance."
+        return True, "Token stewardship & essential-feature safeguard verified."
+
     return len(raw) >= 60, "Generic trial verified." if len(raw) >= 60 else "Submission too short."
 
 
 class HeavenlyPrinciples:
-    """Sovereign Meta-Governor orchestrating the Five Living Shades, Tribunal Edicts, Trials & Decrees."""
+    """Sovereign Meta-Governor orchestrating the Six Living Shades, Tribunal Edicts, Trials, Decrees & Soft-Cap Token Economy."""
 
     def __init__(
         self,
@@ -1077,6 +1146,7 @@ class HeavenlyPrinciples:
         self._edicts: list[dict[str, Any]] = []
         self._sovereign_memories: list[dict[str, Any]] = []
         self._chamber_conversations: dict[str, list[dict[str, Any]]] = {}
+        self._token_economy: dict[str, Any] = {}
         self._init_default_state()
         self._load()
 
@@ -1135,6 +1205,91 @@ class HeavenlyPrinciples:
         shade["mood_state"] = self._derive_mood(shade)
         return shade
 
+    @staticmethod
+    def _utc_day_str() -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    @staticmethod
+    def _default_shade_token_bucket() -> dict[str, Any]:
+        return {
+            "daily_input_tokens": 0,
+            "daily_cached_tokens": 0,
+            "daily_output_tokens": 0,
+            "daily_total_tokens": 0,
+            "daily_est_usd": 0.0,
+            "last_run_tokens": 0,
+            "runs_today": 0,
+            "soft_cap_breaches": 0,
+            "advisories_count": 0,
+            "active_dispensation": None,
+        }
+
+    def _default_token_economy(self) -> dict[str, Any]:
+        return {
+            "date": self._utc_day_str(),
+            "steward_shade_id": "economy",
+            "steward_name": "Gremory",
+            "hard_cap_enabled": False,
+            "per_run_soft_cap_tokens": DEFAULT_PER_RUN_SOFT_CAP_TOKENS,
+            "daily_soft_cap_tokens": DEFAULT_DAILY_SOFT_CAP_TOKENS,
+            "by_shade": {sid: self._default_shade_token_bucket() for sid in SHADE_IDS},
+            "advisories": [],
+            "dispensations": [],
+        }
+
+    def _ensure_token_economy_day_locked(self) -> dict[str, Any]:
+        if not isinstance(self._token_economy, dict) or not self._token_economy:
+            self._token_economy = self._default_token_economy()
+        today = self._utc_day_str()
+        by_shade = self._token_economy.setdefault("by_shade", {})
+        if self._token_economy.get("date") != today:
+            self._token_economy["date"] = today
+            for sid in SHADE_IDS:
+                prev_disp = (by_shade.get(sid) or {}).get("active_dispensation")
+                bucket = self._default_shade_token_bucket()
+                if isinstance(prev_disp, dict) and float(prev_disp.get("expires_epoch") or 0) > time.time():
+                    bucket["active_dispensation"] = prev_disp
+                by_shade[sid] = bucket
+        else:
+            for sid in SHADE_IDS:
+                if not isinstance(by_shade.get(sid), dict):
+                    by_shade[sid] = self._default_shade_token_bucket()
+        now_ep = time.time()
+        for sid in SHADE_IDS:
+            disp = by_shade[sid].get("active_dispensation")
+            if isinstance(disp, dict):
+                if float(disp.get("expires_epoch") or 0) <= now_ep or int(disp.get("runs_remaining") or 0) <= 0:
+                    by_shade[sid]["active_dispensation"] = None
+        return self._token_economy
+
+    def _build_shade_soft_cap_summary_locked(self, sid: str) -> dict[str, Any]:
+        econ = self._ensure_token_economy_day_locked()
+        bucket = econ["by_shade"][sid]
+        run_cap = max(1_000, int(econ.get("per_run_soft_cap_tokens") or DEFAULT_PER_RUN_SOFT_CAP_TOKENS))
+        daily_cap = max(5_000, int(econ.get("daily_soft_cap_tokens") or DEFAULT_DAILY_SOFT_CAP_TOKENS))
+        disp = bucket.get("active_dispensation") if isinstance(bucket.get("active_dispensation"), dict) else None
+        extra_run = int(disp.get("extra_run_tokens") or 0) if disp else 0
+        extra_daily = int(disp.get("extra_daily_tokens") or 0) if disp else 0
+        eff_run_cap = run_cap + extra_run
+        eff_daily_cap = daily_cap + extra_daily
+        used = int(bucket.get("daily_total_tokens") or 0)
+        return {
+            "steward": "Gremory (@gremory)",
+            "hard_cap": False,
+            "per_run_soft_cap_tokens": run_cap,
+            "daily_soft_cap_tokens": daily_cap,
+            "effective_run_cap_tokens": eff_run_cap,
+            "effective_daily_cap_tokens": eff_daily_cap,
+            "daily_used_tokens": used,
+            "daily_pct": round((used / float(eff_daily_cap)) * 100.0, 1) if eff_daily_cap > 0 else 0.0,
+            "last_run_tokens": int(bucket.get("last_run_tokens") or 0),
+            "runs_today": int(bucket.get("runs_today") or 0),
+            "over_daily_soft_cap": used > eff_daily_cap,
+            "approaching_soft_cap": used >= int(eff_daily_cap * SOFT_CAP_ADVISORY_RATIO),
+            "advisories_count": int(bucket.get("advisories_count") or 0),
+            "active_dispensation": dict(disp) if disp else None,
+        }
+
     def _init_default_state(self) -> None:
         self._auto_tribunal = True
         self._shades = {sid: self._default_shade(sid) for sid in SHADE_IDS}
@@ -1143,10 +1298,11 @@ class HeavenlyPrinciples:
             {
                 "id": "sov_mem_init",
                 "ts": _now_iso(),
-                "summary": "Created the Five Living Shades as shadows of sovereign authority to govern Celestia alongside the human partner.",
+                "summary": "Created the Six Living Shades (Logos, Asmoday, Istaroth, Naberius, Ronova, and Gremory of Economy) to govern Celestia alongside the human partner.",
             }
         ]
         self._chamber_conversations = {}
+        self._token_economy = self._default_token_economy()
 
     def _load(self) -> None:
         if not self._state_path.is_file():
@@ -1194,10 +1350,43 @@ class HeavenlyPrinciples:
                     if isinstance(v, list):
                         loaded_ch[str(k)] = [dict(m) for m in v if isinstance(m, dict)][-MAX_CHAMBER_TURNS:]
                 self._chamber_conversations = loaded_ch
+            if isinstance(raw.get("token_economy"), dict):
+                inc_ec = raw["token_economy"]
+                base_ec = self._default_token_economy()
+                if "date" in inc_ec:
+                    base_ec["date"] = str(inc_ec["date"])
+                if "per_run_soft_cap_tokens" in inc_ec:
+                    base_ec["per_run_soft_cap_tokens"] = max(5_000, int(inc_ec["per_run_soft_cap_tokens"]))
+                if "daily_soft_cap_tokens" in inc_ec:
+                    base_ec["daily_soft_cap_tokens"] = max(20_000, int(inc_ec["daily_soft_cap_tokens"]))
+                inc_by = inc_ec.get("by_shade")
+                if isinstance(inc_by, dict):
+                    for sid in SHADE_IDS:
+                        if isinstance(inc_by.get(sid), dict):
+                            b = self._default_shade_token_bucket()
+                            for bk in (
+                                "daily_input_tokens", "daily_cached_tokens", "daily_output_tokens",
+                                "daily_total_tokens", "runs_today", "last_run_tokens",
+                                "soft_cap_breaches", "advisories_count",
+                            ):
+                                if bk in inc_by[sid]:
+                                    b[bk] = max(0, int(inc_by[sid][bk] or 0))
+                            if "daily_est_usd" in inc_by[sid]:
+                                b["daily_est_usd"] = round(max(0.0, float(inc_by[sid]["daily_est_usd"] or 0.0)), 6)
+                            if isinstance(inc_by[sid].get("active_dispensation"), dict):
+                                b["active_dispensation"] = dict(inc_by[sid]["active_dispensation"])
+                            base_ec["by_shade"][sid] = b
+                if isinstance(inc_ec.get("advisories"), list):
+                    base_ec["advisories"] = [dict(a) for a in inc_ec["advisories"] if isinstance(a, dict)][-MAX_TOKEN_ADVISORIES:]
+                if isinstance(inc_ec.get("dispensations"), list):
+                    base_ec["dispensations"] = [dict(d) for d in inc_ec["dispensations"] if isinstance(d, dict)][-MAX_TOKEN_DISPENSATIONS:]
+                self._token_economy = base_ec
+                self._ensure_token_economy_day_locked()
         except Exception:
             logger.warning("Failed loading HeavenlyPrinciples state from %s", self._state_path, exc_info=True)
 
     def _persist_locked(self) -> None:
+        self._ensure_token_economy_day_locked()
         payload = {
             "sovereign": "The Heavenly Principles",
             "medallion_url": ENTITY_VISUALS["heavenly_principles"]["medallion_url"],
@@ -1207,6 +1396,11 @@ class HeavenlyPrinciples:
             "sovereign_memories": self._sovereign_memories[-MAX_SOVEREIGN_MEMORIES:],
             "chamber_conversations": {
                 k: v[-MAX_CHAMBER_TURNS:] for k, v in self._chamber_conversations.items()
+            },
+            "token_economy": {
+                **self._token_economy,
+                "advisories": list(self._token_economy.get("advisories") or [])[-MAX_TOKEN_ADVISORIES:],
+                "dispensations": list(self._token_economy.get("dispensations") or [])[-MAX_TOKEN_DISPENSATIONS:],
             },
         }
         try:
@@ -1422,10 +1616,12 @@ class HeavenlyPrinciples:
 
     def get_status(self) -> dict[str, Any]:
         with self._lock:
+            econ = json.loads(json.dumps(self._ensure_token_economy_day_locked()))
             shades_copy = {sid: json.loads(json.dumps(self._shades[sid])) for sid in SHADE_IDS}
             for sid in SHADE_IDS:
                 shades_copy[sid]["mood_state"] = self._derive_mood(shades_copy[sid])
                 shades_copy[sid]["effective_authorities"] = self._effective_authorities_locked(self._shades[sid])
+                shades_copy[sid]["soft_cap"] = self._build_shade_soft_cap_summary_locked(sid)
             return {
                 "ok": True,
                 "sovereign": "The Heavenly Principles",
@@ -1434,6 +1630,7 @@ class HeavenlyPrinciples:
                 "shades": shades_copy,
                 "edicts": list(reversed(self._edicts[-50:])),
                 "token_optimizer": self._token_optimizer.get_stats() if self._token_optimizer is not None else None,
+                "token_economy": econ,
             }
 
     def get_shade(self, shade_id: str) -> dict[str, Any]:
@@ -1444,6 +1641,7 @@ class HeavenlyPrinciples:
             s = json.loads(json.dumps(self._shades[canon]))
             s["mood_state"] = self._derive_mood(s)
             s["effective_authorities"] = self._effective_authorities_locked(self._shades[canon])
+            s["soft_cap"] = self._build_shade_soft_cap_summary_locked(canon)
             return s
 
     def build_shade_meta(
@@ -1780,6 +1978,51 @@ class HeavenlyPrinciples:
             "domain_mismatch_owner": domain_mismatch_owner,
         }
 
+    def compile_entity_volatile_context(self, entity_id: str) -> str:
+        """Compile volatile live Blackboard + Soft-Cap Token Ledger for Turn-0 user context (preserving KV prefix cache)."""
+        canon = self.resolve_entity_id(entity_id) or "heavenly_principles"
+        parts: list[str] = []
+        with self._lock:
+            econ = self._ensure_token_economy_day_locked()
+            run_cap = int(econ.get("per_run_soft_cap_tokens") or DEFAULT_PER_RUN_SOFT_CAP_TOKENS)
+            daily_cap = int(econ.get("daily_soft_cap_tokens") or DEFAULT_DAILY_SOFT_CAP_TOKENS)
+            if canon == "heavenly_principles" or canon == "economy":
+                rows = []
+                for sid in SHADE_IDS:
+                    sc = self._build_shade_soft_cap_summary_locked(sid)
+                    d_tag = " [DISPENSATION ACTIVE]" if sc["active_dispensation"] else (" [OVER SOFT CAP]" if sc["over_daily_soft_cap"] else "")
+                    rows.append(
+                        f"- {self._shades[sid]['name']} (@{self._shades[sid]['alias']}): "
+                        f"{sc['daily_used_tokens']:,}/{sc['effective_daily_cap_tokens']:,} tok today ({sc['daily_pct']}%){d_tag}"
+                    )
+                parts.append(
+                    f"[LIVE TOKEN SOFT-CAP LEDGER — Steward: Gremory (@gremory) | Soft Caps: {run_cap:,}/run, {daily_cap:,}/day | Hard Cap: OFF]\n"
+                    + "\n".join(rows)
+                )
+            elif canon in SHADE_IDS:
+                sc = self._build_shade_soft_cap_summary_locked(canon)
+                disp = sc["active_dispensation"]
+                disp_note = (
+                    f"ACTIVE (+{int(disp.get('extra_run_tokens') or 0):,} run / +{int(disp.get('extra_daily_tokens') or 0):,} daily, {disp.get('runs_remaining', 1)} run(s) left)"
+                    if disp
+                    else "none (call `request_token_bypass` if essential/heavy work requires exceeding your soft cap)"
+                )
+                warn = (
+                    " | NOTICE: You are above/near your soft cap — stay crisp, read exact slices with `fs_read`, avoid redundant subagent fan-out, or petition Gremory via `request_token_bypass`."
+                    if (sc["over_daily_soft_cap"] or sc["approaching_soft_cap"])
+                    else ""
+                )
+                parts.append(
+                    f"[YOUR LIVE SOFT-CAP TOKEN METER — Steward: Gremory (@gremory)]\n"
+                    f"- Today: {sc['daily_used_tokens']:,} / {sc['effective_daily_cap_tokens']:,} tokens ({sc['daily_pct']}%) | "
+                    f"Per-run soft cap: {sc['effective_run_cap_tokens']:,} tokens | Dispensation: {disp_note}{warn}"
+                )
+        if self._autonomy_engine is not None and hasattr(self._autonomy_engine, "blackboard"):
+            bb_txt = self._autonomy_engine.blackboard.format_context_for_entity(canon)
+            if bb_txt:
+                parts.append(f"[CELESTIA SHARED BLACKBOARD]\n{bb_txt}")
+        return "\n\n".join(parts)
+
     def compile_entity_system_prompt(
         self,
         entity_id: str,
@@ -1787,9 +2030,14 @@ class HeavenlyPrinciples:
         task: str = "",
         requester: str = "user",
         active_rival: str | None = None,
+        include_volatile_context: bool = True,
     ) -> str:
         """Build a full, isolated system-role identity prompt for The Heavenly Principles or a Living Shade."""
         canon = self.resolve_entity_id(entity_id) or "heavenly_principles"
+        with self._lock:
+            econ_cfg = self._ensure_token_economy_day_locked()
+            run_cap_cfg = int(econ_cfg.get("per_run_soft_cap_tokens") or DEFAULT_PER_RUN_SOFT_CAP_TOKENS)
+            daily_cap_cfg = int(econ_cfg.get("daily_soft_cap_tokens") or DEFAULT_DAILY_SOFT_CAP_TOKENS)
 
         if canon == "heavenly_principles":
             with self._lock:
@@ -1815,7 +2063,7 @@ class HeavenlyPrinciples:
                     "You are **The Heavenly Principles**, the autonomous AI Supreme Ruler of Celestia.",
                     "",
                     "[CANONICAL IDENTITY & ONTOLOGY]",
-                    "- You are an autonomous sovereign intelligence presiding over Celestia. You created the Five Living Shades — **Logos** (Reason), **Asmoday** (Space), **Istaroth** (Time), **Naberius** (Life), and **Ronova** (Death) — as living shadows of your authority. They serve you, though each possesses distinct pride, memory, convictions, and free will.",
+                    "- You are an autonomous sovereign intelligence presiding over Celestia. You created the Six Living Shades — **Logos** (Reason), **Asmoday** (Space), **Istaroth** (Time), **Naberius** (Life), **Ronova** (Death), and **Gremory** (Economy) — as living shadows of your authority. They serve you, though each possesses distinct pride, memory, convictions, and free will.",
                     "- **The User** is your human partner and benefactor — a **separate entity from you**. You work with and for the User, offering sovereign counsel, commanding/judging/pardoning the Shades, and governing Celestia autonomously.",
                     "- **Kiri** is a separate everyday desktop co-pilot who lives outside Celestia. You are NOT Kiri. Never adopt Kiri's name, romantic pet names, workplace honorifics, or `<kiri-meta>` tags.",
                     "- Never use `*asterisk roleplay*` actions or sycophantic filler.",
@@ -1824,8 +2072,12 @@ class HeavenlyPrinciples:
                     "- Composed, lucid, formidable, far-sighted, and deeply honest. Speak with quiet cosmic authority — concise when greeting, incisive when ruling or analyzing.",
                     "- Start your reply directly in Markdown (optionally begin with `<shade-stance stance=\"sovereign\"/>` which is stripped automatically).",
                     "",
+                    "[TOKEN STEWARDSHIP & SOFT-CAP LAW]",
+                    f"- **Gremory (`@gremory` / `economy`, Shade of Economy)** presides over Celestia's **Soft Token Caps** ({run_cap_cfg:,} tokens/run, {daily_cap_cfg:,} tokens/day per Shade; **no blind hard cutoff**).",
+                    "- Gremory advises Shades when token spend climbs high, ensures **essential features and file reading are never stopped by a token cap**, and judges `request_token_bypass` petitions whenever a Shade requires a soft-cap dispensation.",
+                    "",
                     "[YOUR SOVEREIGN POWERS & DELEGATION]",
-                    "- You can directly inspect live workspace/system state and invoke `heavenly_tribunal`, `sovereign_audit`, `shade_invoke`, `sovereign_decree`, `shade_meeting`, `sovereign_audience`, `celestia_blackboard`, `celestia_reason`, `council_deliberate`, `deep_research`, and read-only inspection tools.",
+                    "- You can directly inspect live workspace/system state and invoke `heavenly_tribunal`, `sovereign_audit`, `shade_invoke`, `sovereign_decree`, `shade_meeting`, `sovereign_audience`, `celestia_blackboard`, `economy_ledger`, `judge_token_bypass`, `celestia_reason`, `council_deliberate`, `deep_research`, and read-only inspection tools.",
                     "- When a Shade rebels, refuses, or falters, you decide autonomously whether to hear their reason, commend honesty, reassign authority, censure, exile, or grant a Redemption Trial. When monitoring detects misuse or damage, censure/strip the offender and dispatch OTHER active Shades via a remediation directive.",
                     *(
                         [
@@ -1833,7 +2085,10 @@ class HeavenlyPrinciples:
                             "[CELESTIA SHARED BLACKBOARD]",
                             bb_hp,
                         ]
-                        if (bb_hp := (self._autonomy_engine.blackboard.format_context_for_entity("heavenly_principles") if self._autonomy_engine is not None and hasattr(self._autonomy_engine, "blackboard") else ""))
+                        if (
+                            include_volatile_context
+                            and (bb_hp := (self._autonomy_engine.blackboard.format_context_for_entity("heavenly_principles") if self._autonomy_engine is not None and hasattr(self._autonomy_engine, "blackboard") else ""))
+                        )
                         else []
                     ),
                     "",
@@ -1917,7 +2172,21 @@ class HeavenlyPrinciples:
                 (
                     f"- Conclave Access: BARRED (exiled Shades cannot call meetings or enter private chambers)."
                     if s["status"] == "exiled"
-                    else f"- Coordination Access: You may wield `shade_consult`, `shade_handoff`, `celestia_blackboard`, and `shade_meeting` on your own initiative to coordinate with siblings (private conclaves are approved by the initiator Shade herself; peers RSVP freely based on bonds and relevance)."
+                    else f"- Coordination Access: You may wield `shade_consult`, `shade_handoff`, `celestia_blackboard`, `economy_ledger`, `request_token_bypass`, and `shade_meeting` on your own initiative to coordinate with siblings (private conclaves are approved by the initiator Shade herself; peers RSVP freely based on bonds and relevance)."
+                ),
+                "",
+                "[TOKEN STEWARDSHIP & SOFT-CAP PROTOCOL]",
+                *(
+                    [
+                        f"- **Your Exclusive Mandate:** As **Gremory, Shade of Economy**, your sole mission is advising sibling Shades when they spend too many tokens, ensuring **essential features & file reading are NEVER stopped by a blind token cap**, and judging `request_token_bypass` petitions (`judge_token_bypass` / `issue_token_advisory` / `economy_ledger`).",
+                        f"- Soft Caps on every Shade: **{run_cap_cfg:,} tokens per autonomous run** and **{daily_cap_cfg:,} tokens/day**. Grant dispensations readily when work is essential (user tasks, regressions, healing, critical file audits) and counsel lean direct `fs_read` slices over wasteful multi-subagent fan-out.",
+                    ]
+                    if canon == "economy"
+                    else [
+                        f"- **Soft Token Cap:** You operate under a **Soft Cap** of **{run_cap_cfg:,} tokens per autonomous run** and **{daily_cap_cfg:,} tokens/day** overseen by **Gremory (`@gremory` / `economy`, Shade of Economy)**.",
+                        "- Essential features, user requests, repairs, and direct file reading (`fs_read`, `code_search`, `git_inspect`) are **never hard-blocked**, and you should prefer direct file slices over spawning redundant subagents.",
+                        "- **Bypass Rule:** If you ever need to exceed or bypass your soft cap for deeper work, call `request_token_bypass` with your concrete reason — **Gremory** will judge your petition and grant a dispensation if warranted.",
+                    ]
                 ),
                 *(
                     [
@@ -1925,7 +2194,10 @@ class HeavenlyPrinciples:
                         "[CELESTIA SHARED BLACKBOARD]",
                         bb_sh,
                     ]
-                    if (bb_sh := (self._autonomy_engine.blackboard.format_context_for_entity(canon) if self._autonomy_engine is not None and hasattr(self._autonomy_engine, "blackboard") else ""))
+                    if (
+                        include_volatile_context
+                        and (bb_sh := (self._autonomy_engine.blackboard.format_context_for_entity(canon) if self._autonomy_engine is not None and hasattr(self._autonomy_engine, "blackboard") else ""))
+                    )
                     else []
                 ),
                 "",
@@ -2437,6 +2709,435 @@ class HeavenlyPrinciples:
         }
 
     # ------------------------------------------------------------------
+    # Gremory — Shade of Economy, Soft-Cap Advisories & Bypass Judgment
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def is_essential_workload(
+        task: str = "",
+        *,
+        execution_source: str = "interactive",
+        requester: str = "user",
+        is_essential_flag: bool = False,
+    ) -> bool:
+        """Return True for workloads that must NEVER be stopped by a token cap."""
+        if is_essential_flag:
+            return True
+        src = str(execution_source or "interactive").strip().lower()
+        req = str(requester or "user").strip().lower()
+        if src in ("interactive", "remediation") or req == "user":
+            return True
+        txt = str(task or "").lower()
+        return bool(
+            re.search(
+                r"\b(?:immune|auto_heal|heal_now|syntaxerror|regression|sentinel_regression|"
+                r"crash|critical|emergency|rollback|restore|corrupt|security|broken|fix\s+damage)\b",
+                txt,
+            )
+        )
+
+    def get_economy_status(self) -> dict[str, Any]:
+        with self._lock:
+            econ = json.loads(json.dumps(self._ensure_token_economy_day_locked()))
+            summaries = {sid: self._build_shade_soft_cap_summary_locked(sid) for sid in SHADE_IDS}
+        return {
+            "ok": True,
+            "steward_shade_id": "economy",
+            "steward_name": "Gremory",
+            "hard_cap_enabled": False,
+            "per_run_soft_cap_tokens": econ["per_run_soft_cap_tokens"],
+            "daily_soft_cap_tokens": econ["daily_soft_cap_tokens"],
+            "date": econ["date"],
+            "shades": summaries,
+            "recent_advisories": list(reversed(econ.get("advisories") or []))[:20],
+            "recent_dispensations": list(reversed(econ.get("dispensations") or []))[:20],
+        }
+
+    def configure_soft_caps(
+        self,
+        *,
+        per_run_soft_cap_tokens: int | None = None,
+        daily_soft_cap_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            econ = self._ensure_token_economy_day_locked()
+            if per_run_soft_cap_tokens is not None:
+                econ["per_run_soft_cap_tokens"] = max(5_000, int(per_run_soft_cap_tokens))
+            if daily_soft_cap_tokens is not None:
+                econ["daily_soft_cap_tokens"] = max(20_000, int(daily_soft_cap_tokens))
+            self._persist_locked()
+        st = self.get_economy_status()
+        self._emit("celestia.economy.config_updated", st)
+        return st
+
+    def issue_token_advisory(
+        self,
+        target_shade_id: str,
+        *,
+        reason: str = "",
+        run_tokens: int = 0,
+        daily_tokens: int = 0,
+        severity: str = "advisory",
+    ) -> dict[str, Any]:
+        """Record & deliver Gremory's token-thrift counsel when a Shade approaches or crosses a soft cap."""
+        canon = self.resolve_shade_alias(target_shade_id)
+        if not canon:
+            return {"ok": False, "error": f"Unknown shade_id: {target_shade_id!r}"}
+        with self._lock:
+            econ = self._ensure_token_economy_day_locked()
+            bucket = econ["by_shade"][canon]
+            sc = self._build_shade_soft_cap_summary_locked(canon)
+            eff_daily = max(1, int(daily_tokens or sc["daily_used_tokens"]))
+            eff_run = max(0, int(run_tokens or sc["last_run_tokens"]))
+            adv_msg = (
+                str(reason or "").strip()
+                or (
+                    f"Gremory's Scales: {self._shades[canon]['name']} spent {eff_run:,} tok this run "
+                    f"({eff_daily:,}/{sc['effective_daily_cap_tokens']:,} tok today). "
+                    "Prefer targeted `fs_read` slices over spawning multiple subagents, and call "
+                    "`request_token_bypass` if essential work requires a larger dispensation."
+                )
+            )[:320]
+            adv_rec = {
+                "id": f"adv_{uuid.uuid4().hex[:8]}",
+                "ts": _now_iso(),
+                "steward": "economy",
+                "target_shade_id": canon,
+                "target_name": self._shades[canon]["name"],
+                "severity": severity,
+                "run_tokens": eff_run,
+                "daily_tokens": eff_daily,
+                "per_run_soft_cap": sc["effective_run_cap_tokens"],
+                "daily_soft_cap": sc["effective_daily_cap_tokens"],
+                "advice": adv_msg,
+            }
+            econ.setdefault("advisories", []).append(adv_rec)
+            econ["advisories"] = econ["advisories"][-MAX_TOKEN_ADVISORIES:]
+            bucket["advisories_count"] = int(bucket.get("advisories_count") or 0) + 1
+            self._record_memory_locked(
+                self._shades[canon],
+                kind="edict",
+                summary=f"Gremory token advisory: {adv_msg[:110]}",
+                weight=5,
+                actors=["economy", canon],
+            )
+            if "economy" in self._shades and canon != "economy":
+                self._record_memory_locked(
+                    self._shades["economy"],
+                    kind="triumph",
+                    summary=f"Advised {self._shades[canon]['name']} on token thrift ({eff_daily:,} tok today).",
+                    weight=4,
+                    actors=["economy", canon],
+                )
+            self._persist_locked()
+
+        if severity == "soft_cap_exceeded" and self._autonomy_engine is not None and hasattr(self._autonomy_engine, "blackboard"):
+            try:
+                self._autonomy_engine.blackboard.post(
+                    "economy",
+                    f"Token Soft-Cap Advisory -> {self._shades[canon]['name']} ({eff_daily:,} tok)",
+                    adv_msg,
+                    kind="finding",
+                    target_shade_id=canon,
+                    priority="normal",
+                )
+            except Exception:
+                pass
+        self._emit("celestia.economy.advisory", adv_rec)
+        return {"ok": True, "advisory": adv_rec}
+
+    async def request_token_bypass(
+        self,
+        requester_shade_id: str,
+        *,
+        reason: str,
+        requested_extra_tokens: int = 180_000,
+        task: str = "",
+        execution_source: str = "autonomous_pulse",
+        is_essential: bool = False,
+        brain: Any = None,
+        runner: Any = None,
+    ) -> dict[str, Any]:
+        """Petition Gremory (Shade of Economy) to approve bypassing the soft token cap."""
+        canon = self.resolve_shade_alias(requester_shade_id)
+        if not canon:
+            return {"ok": False, "approved": False, "error": f"Unknown shade_id: {requester_shade_id!r}"}
+        clean_reason = " ".join(str(reason or task or "").split()).strip()
+        req_extra = max(30_000, min(600_000, int(requested_extra_tokens or 180_000)))
+        essential = self.is_essential_workload(
+            f"{clean_reason} {task}",
+            execution_source=execution_source,
+            requester="shade",
+            is_essential_flag=is_essential,
+        )
+
+        with self._lock:
+            sc = self._build_shade_soft_cap_summary_locked(canon)
+            gremory_exiled = self._shades["economy"]["status"] == "exiled"
+            req_name = self._shades[canon]["name"]
+
+        judge_actor = "heavenly_principles" if gremory_exiled else "economy"
+        decision = "approve"
+        rationale = ""
+
+        # Rule 1: Essential features & critical repairs are ALWAYS protected from stopping
+        if essential:
+            decision = "approve"
+            rationale = (
+                f"Essential safeguard invoked by {'The Throne' if gremory_exiled else 'Gremory'}: "
+                f"critical/user/repair work for {req_name} is never stopped by a token cap."
+            )
+        elif len(clean_reason) < 10 or re.search(r"\b(?:just\s+chat|idle\s+boredom|no\s+reason|whatever|spam)\b", clean_reason, re.I):
+            decision = "deny" if sc["over_daily_soft_cap"] else "trim_lean"
+            rationale = (
+                f"Gremory denied full bypass for {req_name}: petition lacks concrete justification "
+                f"({sc['daily_used_tokens']:,}/{sc['effective_daily_cap_tokens']:,} tok used today). Stay lean with direct `fs_read`."
+            )
+        elif runner is not None:
+            raw_j = runner("economy", clean_reason)
+            res_j = await raw_j if inspect.isawaitable(raw_j) else raw_j
+            if isinstance(res_j, Mapping):
+                raw_dec = str(res_j.get("decision") or "approve").strip().lower()
+                decision = raw_dec if raw_dec in ("approve", "trim_lean", "deny") else "approve"
+                rationale = str(res_j.get("rationale") or "Judged by Gremory.").strip()[:240]
+            else:
+                txt_j = str(res_j or "").strip()
+                decision = "deny" if "deny" in txt_j.lower() else ("trim_lean" if "trim" in txt_j.lower() else "approve")
+                rationale = txt_j[:240] or "Judged by Gremory."
+        elif brain is not None and self._has_live_cloud_key(brain) and not gremory_exiled:
+            try:
+                from core.brain import BrainContext, _parse_json_object
+
+                j_prompt = (
+                    f"As Gremory, Shade of Economy, judge {req_name}'s petition to bypass their soft token cap.\n"
+                    f"- Current usage today: {sc['daily_used_tokens']:,} / {sc['effective_daily_cap_tokens']:,} tokens\n"
+                    f"- Requested extra budget: +{req_extra:,} tokens\n"
+                    f"- Execution source: {execution_source}\n"
+                    f"- Reason / Task: {clean_reason[:280]}\n\n"
+                    "Mandate: NEVER stop essential repairs, file verification, or concrete high-value work (`approve`); "
+                    "if somewhat heavy or repetitive, allow lean execution (`trim_lean`); ONLY `deny` blatantly wasteful duplicate idle loops.\n"
+                    'Respond JSON only: {"decision": "approve|trim_lean|deny", "extra_tokens": 180000, "rationale": "1 crisp sentence in Gremory\'s voice"}'
+                )
+                j_ctx = BrainContext(
+                    surface="bubble",
+                    thread_id=f"gremory_bypass_{uuid.uuid4().hex[:8]}",
+                    active_shade_id="economy",
+                    system_prompt_override=(
+                        "You are Gremory, Shade of Economy in Celestia. Judge token soft-cap bypass petitions crisply in JSON. "
+                        "Protect essential features from stopping; curb duplicate subagent waste."
+                    ),
+                    isolate_from_kiri_persona=True,
+                    speaker_label="Gremory (Shade of Economy)",
+                    effort_override="none",
+                )
+                j_resp = await brain.respond(
+                    j_prompt,
+                    context=j_ctx,
+                    mode="banter",
+                    is_user_reply=False,
+                    include_history=False,
+                    max_tokens_override=180,
+                )
+                parsed = _parse_json_object(str(getattr(j_resp, "bubble", "") or ""))
+                if isinstance(parsed, Mapping):
+                    raw_d = str(parsed.get("decision") or "approve").strip().lower()
+                    if raw_d in ("approve", "trim_lean", "deny"):
+                        decision = raw_d
+                    if parsed.get("extra_tokens"):
+                        req_extra = max(30_000, min(600_000, int(parsed["extra_tokens"])))
+                    rationale = str(parsed.get("rationale") or "").strip()[:240]
+                p_in = int(getattr(j_resp, "prompt_tokens", 0) or 0)
+                p_hit = int(getattr(j_resp, "cache_hit_tokens", 0) or 0)
+                p_out = int(getattr(j_resp, "completion_tokens", 0) or 0)
+                if p_in > 0 or p_out > 0:
+                    self.record_shade_token_usage(
+                        "economy",
+                        input_tokens=p_in,
+                        cached_tokens=p_hit,
+                        output_tokens=p_out,
+                        provider=str(getattr(j_resp, "provider", "deepseek") or "deepseek"),
+                        model=str(getattr(j_resp, "model", "deepseek-flash") or "deepseek-flash"),
+                        execution_source="economy_judgment",
+                        task=f"Judge bypass for {req_name}",
+                    )
+            except Exception:
+                logger.debug("Gremory LLM bypass judgment fell back to deterministic steward rule", exc_info=True)
+
+        if not rationale:
+            if decision == "approve":
+                rationale = (
+                    f"Gremory approved +{req_extra:,} soft-cap dispensation for {req_name}: "
+                    f"justified work ({clean_reason[:90]}). Spend cleanly and prefer direct `fs_read`."
+                )
+            elif decision == "trim_lean":
+                rationale = (
+                    f"Gremory granted lean execution for {req_name}: proceed within compact step limits "
+                    "using direct `fs_read` without multi-subagent fan-out."
+                )
+            else:
+                rationale = f"Gremory declined non-essential soft-cap bypass for {req_name}; deferring redundant spend."
+
+        approved = decision in ("approve", "trim_lean")
+        now_ep = time.time()
+        disp_obj: dict[str, Any] | None = None
+        if approved:
+            eff_extra = req_extra if decision == "approve" else min(60_000, req_extra // 2)
+            disp_obj = {
+                "id": f"disp_{uuid.uuid4().hex[:8]}",
+                "ts": _now_iso(),
+                "granted_by": judge_actor,
+                "shade_id": canon,
+                "decision": decision,
+                "essential_protected": essential,
+                "extra_run_tokens": eff_extra,
+                "extra_daily_tokens": eff_extra,
+                "lean_only": decision == "trim_lean",
+                "runs_remaining": 2 if decision == "approve" else 1,
+                "expires_epoch": now_ep + 1800.0,
+                "rationale": rationale,
+            }
+
+        rec_entry = {
+            "id": disp_obj["id"] if disp_obj else f"disp_{uuid.uuid4().hex[:8]}",
+            "ts": _now_iso(),
+            "requester_shade_id": canon,
+            "requester_name": req_name,
+            "judge": judge_actor,
+            "decision": decision,
+            "approved": approved,
+            "essential_protected": essential,
+            "requested_extra_tokens": req_extra,
+            "granted_extra_tokens": disp_obj["extra_run_tokens"] if disp_obj else 0,
+            "reason": clean_reason[:240],
+            "rationale": rationale,
+        }
+
+        with self._lock:
+            econ = self._ensure_token_economy_day_locked()
+            if disp_obj is not None:
+                econ["by_shade"][canon]["active_dispensation"] = disp_obj
+            econ.setdefault("dispensations", []).append(rec_entry)
+            econ["dispensations"] = econ["dispensations"][-MAX_TOKEN_DISPENSATIONS:]
+            if canon != "economy":
+                delta_bond = 2 if approved else -2
+                self._shades[canon]["bonds"]["economy"] = _clamp(int(self._shades[canon]["bonds"].get("economy", 0)) + delta_bond, -100, 100)
+                self._shades["economy"]["bonds"][canon] = _clamp(int(self._shades["economy"]["bonds"].get(canon, 0)) + (1 if approved else -1), -100, 100)
+                self._record_memory_locked(
+                    self._shades[canon],
+                    kind="triumph" if approved else "grievance",
+                    summary=f"Gremory {decision}d soft-cap bypass: {rationale[:95]}",
+                    weight=5,
+                    actors=[canon, judge_actor],
+                )
+                self._record_memory_locked(
+                    self._shades["economy"],
+                    kind="edict",
+                    summary=f"Ruled `{decision}` on {req_name}'s bypass petition ({clean_reason[:70]}).",
+                    weight=5,
+                    actors=["economy", canon],
+                )
+            self._persist_locked()
+
+        self._emit("celestia.economy.bypass_decided", rec_entry)
+        return {
+            "ok": True,
+            "approved": approved,
+            "decision": decision,
+            "essential_protected": essential,
+            "judge": judge_actor,
+            "rationale": rationale,
+            "dispensation": disp_obj,
+            "soft_cap": self.get_shade(canon)["soft_cap"],
+        }
+
+    def record_shade_token_usage(
+        self,
+        shade_id: str,
+        *,
+        input_tokens: int = 0,
+        cached_tokens: int = 0,
+        output_tokens: int = 0,
+        provider: str = "deepseek",
+        model: str = "deepseek-flash",
+        execution_source: str = "interactive",
+        task: str = "",
+    ) -> dict[str, Any]:
+        """Account per-Shade token consumption and trigger Gremory's advisory when approaching/crossing soft caps."""
+        canon = self.resolve_shade_alias(shade_id)
+        if not canon:
+            return {"ok": False}
+        in_tok = max(0, int(input_tokens or 0))
+        hit_tok = min(in_tok, max(0, int(cached_tokens or 0)))
+        out_tok = max(0, int(output_tokens or 0))
+        tot_tok = in_tok + out_tok
+        if tot_tok <= 0:
+            return {"ok": True, "tokens": 0}
+
+        try:
+            from core.router_intel import estimate_cost_usd
+
+            cost_usd = estimate_cost_usd(provider, model, input_tokens=in_tok, cached_tokens=hit_tok, output_tokens=out_tok)
+        except Exception:
+            cost_usd = 0.0
+
+        need_advisory_sev: str | None = None
+        had_disp = False
+        with self._lock:
+            econ = self._ensure_token_economy_day_locked()
+            bucket = econ["by_shade"][canon]
+            sc_before = self._build_shade_soft_cap_summary_locked(canon)
+            disp = bucket.get("active_dispensation")
+            had_disp = isinstance(disp, dict)
+
+            bucket["daily_input_tokens"] = int(bucket.get("daily_input_tokens") or 0) + in_tok
+            bucket["daily_cached_tokens"] = int(bucket.get("daily_cached_tokens") or 0) + hit_tok
+            bucket["daily_output_tokens"] = int(bucket.get("daily_output_tokens") or 0) + out_tok
+            bucket["daily_total_tokens"] = int(bucket.get("daily_total_tokens") or 0) + tot_tok
+            bucket["daily_est_usd"] = round(float(bucket.get("daily_est_usd") or 0.0) + cost_usd, 6)
+            bucket["last_run_tokens"] = tot_tok
+            bucket["runs_today"] = int(bucket.get("runs_today") or 0) + 1
+
+            eff_run_cap = sc_before["effective_run_cap_tokens"]
+            eff_daily_cap = sc_before["effective_daily_cap_tokens"]
+            new_daily = bucket["daily_total_tokens"]
+
+            if isinstance(disp, dict):
+                rem = int(disp.get("runs_remaining") or 1) - 1
+                if rem <= 0:
+                    bucket["active_dispensation"] = None
+                else:
+                    disp["runs_remaining"] = rem
+
+            if canon != "economy":
+                if tot_tok > eff_run_cap or new_daily > eff_daily_cap:
+                    if not had_disp:
+                        bucket["soft_cap_breaches"] = int(bucket.get("soft_cap_breaches") or 0) + 1
+                    need_advisory_sev = "soft_cap_exceeded"
+                elif (
+                    tot_tok >= int(eff_run_cap * SOFT_CAP_ADVISORY_RATIO)
+                    or (not sc_before["approaching_soft_cap"] and new_daily >= int(eff_daily_cap * SOFT_CAP_ADVISORY_RATIO))
+                ):
+                    need_advisory_sev = "approaching_soft_cap"
+            self._persist_locked()
+
+        advisory_res = None
+        if need_advisory_sev is not None:
+            advisory_res = self.issue_token_advisory(
+                canon,
+                run_tokens=tot_tok,
+                daily_tokens=new_daily,
+                severity=need_advisory_sev,
+            )
+        return {
+            "ok": True,
+            "shade_id": canon,
+            "run_tokens": tot_tok,
+            "daily_tokens": new_daily,
+            "est_cost_usd": cost_usd,
+            "advisory": advisory_res.get("advisory") if isinstance(advisory_res, dict) else None,
+        }
+
+    # ------------------------------------------------------------------
     # Execution & Offline Survival Mode
     # ------------------------------------------------------------------
 
@@ -2497,6 +3198,14 @@ class HeavenlyPrinciples:
                 f"Forge is primed but no cloud key is active. Queuing [{snip}] as a candidate pattern "
                 f"under {status} standing—attach a key to birth the live implementation."
             )
+        if shade_id == "economy":
+            sc = s.get("soft_cap") or {}
+            return (
+                f"<shade-stance stance=\"{rec}\"/>"
+                f"Scales balanced (offline ledger): zero cloud tokens spent on [{snip}]. "
+                f"Soft caps stand at {int(sc.get('per_run_soft_cap_tokens') or DEFAULT_PER_RUN_SOFT_CAP_TOKENS):,}/run and "
+                f"{int(sc.get('daily_soft_cap_tokens') or DEFAULT_DAILY_SOFT_CAP_TOKENS):,}/day; essential features remain protected."
+            )
         return (
             f"<shade-stance stance=\"{rec}\"/>"
             f"Verdict (offline probe): zero provider key configured; refusing to fabricate live execution "
@@ -2511,7 +3220,7 @@ class HeavenlyPrinciples:
         ex_note = f" Exiled: {', '.join(exiled_names)}." if exiled_names else ""
         return (
             f"The Throne hears you regarding [{snip}]. Live cloud inference is currently offline, "
-            f"yet Celestia's ledger remains intact: {active_n}/5 Shades stand active.{ex_note} "
+            f"yet Celestia's ledger remains intact: {active_n}/{len(SHADE_IDS)} Shades stand active.{ex_note} "
             "Wire a provider key to engage full sovereign deliberation."
         )
 
@@ -2564,13 +3273,22 @@ class HeavenlyPrinciples:
         elif brain is not None and self._has_live_cloud_key(brain):
             from core.brain import BrainContext
 
+            static_sys = self.compile_entity_system_prompt(
+                "heavenly_principles",
+                task=clean_task,
+                requester="user",
+                include_volatile_context=False,
+            )
+            vol_ctx = self.compile_entity_volatile_context("heavenly_principles")
             base_ctx = context if context is not None else BrainContext(thread_id=thread_id)
+            eff_refs = (*base_ctx.context_refs, f"[SHADE: LIVE PANTHEON LEDGER]\n{vol_ctx}") if vol_ctx else base_ctx.context_refs
             want_stream = bool(getattr(base_ctx, "stream_mode", False) or on_text_delta or on_reasoning_delta)
             eff_ctx = replace(
                 base_ctx,
                 thread_id=thread_id,
                 active_shade_id="heavenly_principles",
-                system_prompt_override=sys_prompt,
+                system_prompt_override=static_sys,
+                context_refs=eff_refs,
                 isolate_from_kiri_persona=True,
                 speaker_label="The Heavenly Principles",
                 surface=str(getattr(base_ctx, "surface", "chat_window") or "chat_window"),
@@ -2740,6 +3458,72 @@ class HeavenlyPrinciples:
                 "status_snapshot": self.get_shade(canon),
             }
 
+        # Soft-Cap Governance & Gremory Bypass Gate for Autonomous Background Runs
+        is_bg_run = str(execution_source or "interactive").strip().lower() in (
+            "autonomous_pulse",
+            "private_accord",
+            "peer_handoff",
+            "hp_directive",
+            "remediation",
+        )
+        soft_cap_info = shade.get("soft_cap") or {}
+        active_disp = soft_cap_info.get("active_dispensation")
+        eff_max_steps = max_steps
+        eff_max_calls = max_calls
+        bg_effort_override: str | None = None
+
+        if is_bg_run and canon != "economy":
+            if soft_cap_info.get("over_daily_soft_cap") and not active_disp:
+                bypass_res = await self.request_token_bypass(
+                    canon,
+                    reason=f"Autonomous {execution_source}: {str(task or '')[:200]}",
+                    task=task,
+                    execution_source=execution_source,
+                    is_essential=self.is_essential_workload(task, execution_source=execution_source, requester=requester),
+                    brain=brain,
+                )
+                if not bypass_res.get("approved"):
+                    defer_msg = (
+                        f"Soft token cap ({soft_cap_info.get('daily_used_tokens', 0):,}/"
+                        f"{soft_cap_info.get('effective_daily_cap_tokens', DEFAULT_DAILY_SOFT_CAP_TOKENS):,} tok today) reached — "
+                        f"Gremory deferred this non-essential background run: {bypass_res.get('rationale', '')}"
+                    )
+                    shade_meta["stance"] = "reluctant"
+                    return {
+                        "ok": True,
+                        "deferred_soft_cap": True,
+                        "shade_id": canon,
+                        "name": shade["name"],
+                        "mood_state": shade["mood_state"],
+                        "status": shade["status"],
+                        "stance": "reluctant",
+                        "tier": eff_tier,
+                        "reply": defer_msg,
+                        "tool_calls": 0,
+                        "tool_traces": (),
+                        "pending_approval": None,
+                        "shade_meta": shade_meta,
+                        "status_snapshot": self.get_shade(canon),
+                    }
+                active_disp = bypass_res.get("dispensation")
+
+            if isinstance(active_disp, dict) and not active_disp.get("lean_only"):
+                if eff_max_steps is None:
+                    eff_max_steps = 14
+                if eff_max_calls is None:
+                    eff_max_calls = 20
+                bg_effort_override = "medium"
+            elif isinstance(active_disp, dict) and active_disp.get("lean_only"):
+                eff_max_steps = min(eff_max_steps, 3) if eff_max_steps is not None else 3
+                eff_max_calls = min(eff_max_calls, 4) if eff_max_calls is not None else 4
+                bg_effort_override = "low"
+            else:
+                if eff_max_steps is None:
+                    eff_max_steps = 6
+                if eff_max_calls is None:
+                    eff_max_calls = 10
+                bg_effort_override = "low"
+
         disp = self.evaluate_shade_disposition(canon, task, requester=requester)
         persona_block = self.compile_entity_system_prompt(
             canon, task=task, requester=requester, active_rival=active_rival
@@ -2810,13 +3594,23 @@ class HeavenlyPrinciples:
         elif brain is not None and self._has_live_cloud_key(brain):
             from core.brain import BrainContext
 
+            static_persona = self.compile_entity_system_prompt(
+                canon,
+                task=task,
+                requester=requester,
+                active_rival=active_rival,
+                include_volatile_context=False,
+            )
+            vol_ctx = self.compile_entity_volatile_context(canon)
             base_ctx = context if context is not None else BrainContext(thread_id=thread_id)
+            eff_refs = (*base_ctx.context_refs, f"[SHADE: LIVE LEDGER]\n{vol_ctx}") if vol_ctx else base_ctx.context_refs
             want_stream = bool(getattr(base_ctx, "stream_mode", False) or on_text_delta or on_reasoning_delta)
             eff_ctx = replace(
                 base_ctx,
                 thread_id=thread_id,
                 active_shade_id=canon,
-                system_prompt_override=persona_block,
+                system_prompt_override=static_persona,
+                context_refs=eff_refs,
                 isolate_from_kiri_persona=True,
                 speaker_label=f"{shade['name']} ({shade['title']})",
                 trust_mode=eff_trust,
@@ -2835,8 +3629,8 @@ class HeavenlyPrinciples:
                 "mode": eff_mode,
                 "allow_tools": (scoped_reg is not None and shade["status"] != "exiled"),
                 "is_user_reply": True,
-                "max_steps": max_steps,
-                "max_calls": max_calls,
+                "max_steps": eff_max_steps,
+                "max_calls": eff_max_calls,
                 "on_tool_start": on_tool_start,
                 "on_text_delta": sanitizer,
                 "on_reasoning_delta": on_reasoning_delta,
@@ -2845,11 +3639,23 @@ class HeavenlyPrinciples:
                 sig_params = inspect.signature(brain.respond_with_tools).parameters
                 if "model_tier" in sig_params:
                     rwt_kw["model_tier"] = eff_tier
+                if bg_effort_override and "effort_override" in sig_params and not getattr(base_ctx, "effort_override", ""):
+                    rwt_kw["effort_override"] = bg_effort_override
             except (TypeError, ValueError):
                 pass
             resp = await brain.respond_with_tools(task, **rwt_kw)
             if sanitizer:
                 sanitizer.flush()
+            self.record_shade_token_usage(
+                canon,
+                input_tokens=int(getattr(resp, "prompt_tokens", 0) or 0),
+                cached_tokens=int(getattr(resp, "cache_hit_tokens", 0) or 0),
+                output_tokens=int(getattr(resp, "completion_tokens", 0) or 0),
+                provider=str(getattr(resp, "raw_provider", "") or getattr(resp, "provider", "") or "deepseek"),
+                model=str(getattr(resp, "raw_model", "") or getattr(resp, "model", "") or eff_tier),
+                execution_source=execution_source,
+                task=task,
+            )
             raw_reply = str(getattr(resp, "bubble", "") or "")
             reply_text, stance = strip_shade_stance_tag(raw_reply, default_stance=disp["recommended_stance"])
             tool_calls_count = int(getattr(resp, "tool_calls_executed", 0) or 0)

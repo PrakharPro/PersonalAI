@@ -545,6 +545,7 @@ async def run_backend(
     compute_governor = ComputeGovernor(
         state_path=PROJECT_ROOT / "data" / "governor_state.json",
         bus=bus,
+        telemetry_engine=telemetry_engine,
     )
     setattr(state, "compute_governor", compute_governor)
     register_governor_tools(tool_registry, compute_governor)

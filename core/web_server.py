@@ -5923,6 +5923,38 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         st["autonomy"] = auto.get_status() if auto is not None else None
         return JSONResponse(_to_jsonable(st))
 
+    async def api_shades_economy(request: Request) -> JSONResponse:
+        hp = _get_heavenly_principles(wctx)
+        if hp is None:
+            return JSONResponse({"ok": False, "error": "HeavenlyPrinciples unavailable"}, status_code=503)
+        if request.method == "PATCH":
+            body = await _json_body(request)
+            st = hp.configure_soft_caps(
+                per_run_soft_cap_tokens=int(body["per_run_soft_cap_tokens"]) if body.get("per_run_soft_cap_tokens") is not None else None,
+                daily_soft_cap_tokens=int(body["daily_soft_cap_tokens"]) if body.get("daily_soft_cap_tokens") is not None else None,
+            )
+            return JSONResponse(_to_jsonable(st))
+        return JSONResponse(_to_jsonable(hp.get_economy_status()))
+
+    async def api_shades_economy_bypass(request: Request) -> JSONResponse:
+        hp = _get_heavenly_principles(wctx)
+        if hp is None:
+            return JSONResponse({"ok": False, "error": "HeavenlyPrinciples unavailable"}, status_code=503)
+        body = await _json_body(request)
+        shade_id = str(body.get("shade_id") or body.get("requester_shade_id") or "").strip()
+        reason = str(body.get("reason") or body.get("rationale") or "").strip()
+        if not shade_id or not reason:
+            return JSONResponse({"ok": False, "error": "shade_id and reason are required"}, status_code=400)
+        res = await hp.request_token_bypass(
+            shade_id,
+            reason=reason,
+            requested_extra_tokens=int(body.get("requested_extra_tokens") or 180_000),
+            is_essential=bool(body.get("is_essential", False)),
+            brain=wctx.brain,
+        )
+        status_code = 200 if res.get("ok") else 400
+        return JSONResponse(_to_jsonable(res), status_code=status_code)
+
     async def api_shades_invoke(request: Request) -> JSONResponse:
         hp = _get_heavenly_principles(wctx)
         if hp is None:
@@ -6866,6 +6898,8 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/sentinel/run", api_sentinel_run, methods=["POST"]),
         Route("/api/sentinel/history", api_sentinel_history, methods=["GET"]),
         Route("/api/shades/status", api_shades_status, methods=["GET"]),
+        Route("/api/shades/economy", api_shades_economy, methods=["GET", "PATCH"]),
+        Route("/api/shades/economy/bypass", api_shades_economy_bypass, methods=["POST"]),
         Route("/api/shades/decree", api_shades_decree, methods=["POST"]),
         Route("/api/shades/tribunal", api_shades_tribunal, methods=["POST"]),
         Route("/api/shades/chronicle", api_shades_chronicle, methods=["GET"]),

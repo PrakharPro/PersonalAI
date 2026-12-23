@@ -537,9 +537,9 @@ async def _invoke(register_fn, engine, args: dict[str, Any]) -> Any:
 
 
 def _load_pre_change_router_intel(tmp_path: Path):
-    """Materialise HEAD:core/router_intel.py (the file is unmodified in git) and import it."""
+    """Materialise pre-change baseline (66b8a9e:core/router_intel.py) and import it."""
     proc = subprocess.run(
-        ["git", "show", "HEAD:core/router_intel.py"],
+        ["git", "show", "66b8a9e:core/router_intel.py"],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,

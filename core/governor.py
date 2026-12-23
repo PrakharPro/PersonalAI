@@ -27,10 +27,12 @@ class ComputeGovernor:
         *,
         state_path: Path | str = Path("data/governor_state.json"),
         bus: Any = None,
+        telemetry_engine: Any = None,
         max_cache_entries: int = 256,
     ) -> None:
         self._state_path = Path(state_path)
         self._bus = bus
+        self._telemetry_engine = telemetry_engine
         self._lock = threading.RLock()
         self._state: dict[str, Any] = {}
         self._cache: OrderedDict[str, tuple[float, Any, float]] = OrderedDict()
@@ -42,6 +44,9 @@ class ComputeGovernor:
 
     def bind_bus(self, bus: Any) -> None:
         self._bus = bus
+
+    def bind_telemetry(self, telemetry_engine: Any) -> None:
+        self._telemetry_engine = telemetry_engine
 
     def _load_state_unlocked(self) -> None:
         if self._state_path.is_file():
@@ -345,9 +350,10 @@ class ComputeGovernor:
 
     def get_status(self, *, telemetry_engine: Any = None) -> dict[str, Any]:
         daily_spend = 0.0
-        if telemetry_engine is not None and callable(getattr(telemetry_engine, "get_analytics", None)):
+        eff_tel = telemetry_engine if telemetry_engine is not None else self._telemetry_engine
+        if eff_tel is not None and callable(getattr(eff_tel, "get_analytics", None)):
             try:
-                an = telemetry_engine.get_analytics(hours=24.0)
+                an = eff_tel.get_analytics(hours=24.0)
                 if isinstance(an, dict):
                     daily_spend = round(float(an.get("total_cost_usd", 0.0)), 6)
             except Exception:

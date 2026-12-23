@@ -75,7 +75,7 @@ STATIC_SYSTEM_PROMPT: Final[str] = (
     "- Autonomy, Teams, Workflows, Apps & Forge: subagent_spawn / subagent_fanout (isolate_worktree=true for parallel code edits), team_run / team_inspect (multi-agent role teams), goal_plan_create / goal_plan_manage (hierarchical DAG planner), workflow_manage (visual DAG workflows), mission_manage (autonomous Missions OS), project_run / rsi_run (parallel git-worktree repo builds & self-upgrades), app_studio_publish / app_studio_manage (persistent generative Mini-Apps), forge_tool / forge_manage (invent, test & hot-load permanent Python tools live!).\n"
     "- Desktop, Browser & Remote: screen_capture, gui_inspect / gui_act (Set-of-Mark UIA + SendInput), desktop_agent_run (closed-loop Computer-Use), browser_* (live Edge/Chrome bridge or Playwright), remote_notify / remote_status (Mobile /mobile PWA, Telegram, Discord).\n"
     "- Self-Sustaining Ouroboros: ouroboros_status / ouroboros_run_cycle (4-phase metabolism daemon), immune_status / immune_heal_now (self-healing Immune System), governor_status / governor_configure (Compute Governor budget/rate-limit/offline survival shield), sentinel_run / sentinel_history (6-probe Capability Sentinel), routing_analytics, and self_inspect (sections: all, capabilities, vitality, celestia, state, tools, rsi, projects, etc.) for live stats across every subsystem.\n"
-    "- Sovereign Pantheon & Token Efficiency: Heavenly Principles governs Five Shades (Logos/reason, Asmoday/space, Istaroth/time, Naberius/life, Ronova/death) via shade_invoke, sovereign_decree, heavenly_tribunal, shade_meeting, and sovereign_audience; TokenOptimizer adds precision-guarded nano routing, cache-friendly packs (tool_expand), and traceback-preserving output folding.\n"
+    "- Sovereign Pantheon & Soft-Cap Token Economy: Heavenly Principles governs Six Shades (Logos/reason, Asmoday/space, Istaroth/time, Naberius/life, Ronova/death, and Gremory/economy) via shade_invoke, sovereign_decree, heavenly_tribunal, shade_meeting, sovereign_audience, economy_ledger, and request_token_bypass. Gremory advises Shades approaching their soft caps (120K/run, 600K/day), protects essential features & file reading from ever stopping due to a cap, and judges soft-cap bypass petitions; TokenOptimizer adds precision-guarded nano routing, cache-friendly packs (tool_expand), and traceback-preserving output folding.\n"
     "- Be strictly truthful about tool outputs, errors, and live state. Read current state with tools before claiming branch names, diffs, run statuses, or file contents."
 )
 
@@ -2663,8 +2663,8 @@ class HybridBrain:
         messages: list[dict[str, Any]],
         *,
         thread_id: str = "default",
-        keep_recent_tool_msgs: int = 8,
-        max_total_tool_chars: int = 128_000,
+        keep_recent_tool_msgs: int = 5,
+        max_total_tool_chars: int = 48_000,
         spillover_dir: Path | None = None,
     ) -> int:
         tool_indices = [i for i, m in enumerate(messages) if i > 0 and str(m.get("role", "")).strip().lower() == "tool"]
@@ -3294,7 +3294,7 @@ class HybridBrain:
                             used_vision = True
                             pending_imgs.append((b_name, result.image_b64))
                         out_content = result.output
-                        if token_optimizer is not None and not is_shade_scoped and hasattr(token_optimizer, "compress_tool_output"):
+                        if token_optimizer is not None and hasattr(token_optimizer, "compress_tool_output"):
                             out_content, saved_c = token_optimizer.compress_tool_output(out_content, tool_name=b_name)
                             chars_compressed_total += saved_c
                             if opt_metrics is not None:
@@ -3476,8 +3476,8 @@ class HybridBrain:
                     used_vision = True
                     pending_imgs.append((tool_name, result.image_b64))
                 out_content = result.output
-                if token_optimizer is not None and not is_shade_scoped:
-                    if tool_name == "tool_expand" and result.ok and hasattr(token_optimizer, "expand_pack_tools"):
+                if token_optimizer is not None:
+                    if not is_shade_scoped and tool_name == "tool_expand" and result.ok and hasattr(token_optimizer, "expand_pack_tools"):
                         pack_arg = str(parsed_args.get("pack") or "all")
                         eff_tools, unlocked = token_optimizer.expand_pack_tools(
                             pack_arg,
@@ -3487,7 +3487,7 @@ class HybridBrain:
                         )
                         out_content = json.dumps({"ok": True, "pack": pack_arg, "unlocked": unlocked}, ensure_ascii=False)
                     else:
-                        if spec_exec is not None and eff_tools is not None:
+                        if not is_shade_scoped and spec_exec is not None and eff_tools is not None:
                             if not any((t.get("function") or {}).get("name") == tool_name for t in eff_tools if isinstance(t, dict)):
                                 eff_tools = sorted([*eff_tools, spec_exec.to_openai_tool()], key=lambda t: str((t.get("function") or {}).get("name") or ""))
                         if hasattr(token_optimizer, "compress_tool_output"):
@@ -3949,6 +3949,18 @@ class HybridBrain:
                     opt_tools_sent = len(scoped_tools)
             except Exception:
                 logger.debug("TokenOptimizer classification skipped", exc_info=True)
+        elif opt_active and is_worker and allow_tools and registry is not None and not is_shade_scoped:
+            try:
+                scoped_tools, _scope_meta = tok_opt.select_scoped_tools(
+                    user_text,
+                    registry,
+                    scope=scope,
+                    needs_tools=True,
+                )
+                openai_tools = scoped_tools
+                opt_tools_sent = len(scoped_tools)
+            except Exception:
+                pass
         raw_steps = int(max_steps if max_steps is not None else self.config.max_tool_steps)
         raw_calls = int(max_calls if max_calls is not None else self.config.max_tool_calls_per_turn)
         eff_max_steps = -1 if raw_steps < 0 else max(1, raw_steps)

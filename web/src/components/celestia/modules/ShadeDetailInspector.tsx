@@ -180,6 +180,32 @@ export function ShadeDetailInspector({ shadeId }: ShadeDetailInspectorProps) {
         </div>
       </div>
 
+      {/* Soft-Cap Token Stewardship (Gremory) */}
+      {shade.soft_cap && (
+        <div className="space-y-2">
+          <div className="cel-telemetry">Soft-Cap Token Ledger · Gremory</div>
+          <div className="cel-panel p-2.5 space-y-1.5 text-[11px]">
+            <div className="flex items-center justify-between font-mono tabular-nums">
+              <span className="text-[var(--cel-text-3)]">Daily Allowance</span>
+              <span className="text-[var(--cel-text-1)] font-semibold">
+                {shade.soft_cap.daily_used_tokens.toLocaleString()} / {shade.soft_cap.effective_daily_cap_tokens.toLocaleString()} tok ({shade.soft_cap.daily_pct}%)
+              </span>
+            </div>
+            <div className="flex items-center justify-between font-mono tabular-nums">
+              <span className="text-[var(--cel-text-3)]">Per-Run Soft Cap</span>
+              <span className="text-[var(--cel-text-2)]">
+                {shade.soft_cap.effective_run_cap_tokens.toLocaleString()} tok · Essential Safe
+              </span>
+            </div>
+            {shade.soft_cap.active_dispensation && (
+              <div className="pt-1 border-t text-[10.5px] text-[var(--cel-cyan)]" style={{ borderColor: "var(--cel-hairline)" }}>
+                Dispensation Active ({shade.soft_cap.active_dispensation.runs_remaining} run left): {shade.soft_cap.active_dispensation.rationale}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Rival Bond Matrix */}
       <div className="space-y-2">
         <div className="cel-telemetry">Rival Bond Matrix</div>

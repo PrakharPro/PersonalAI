@@ -480,6 +480,10 @@ class SubagentManager:
                 f"{wt_note}\n\n"
                 f"Task:\n{clean_task}"
             )
+            is_celestia_bg = eff_tid.startswith(("celestia_", "pantheon_"))
+            eff_sub_effort = str(effort_override or "").strip() or ("low" if is_celestia_bg else "")
+            eff_sub_steps = int(max_steps) if int(max_steps) >= 1 else (8 if is_celestia_bg else int(max_steps))
+            eff_sub_calls = int(max_calls) if int(max_calls) >= 1 else (12 if is_celestia_bg else int(max_calls))
             bctx = BrainContext(
                 surface="chat_window",
                 workspace_path=run.workspace_path,
@@ -490,7 +494,15 @@ class SubagentManager:
                 thread_id=f"{eff_tid}:{sub_id}",
                 provider_override=str(provider_override or "").strip(),
                 model_override=str(model_override or "").strip(),
-                effort_override=str(effort_override or "").strip(),
+                effort_override=eff_sub_effort,
+                isolate_from_kiri_persona=True,
+                speaker_label=f"Subagent ({clean_role})",
+                system_prompt_override=(
+                    f"You are a focused autonomous worker subagent (`{clean_role}`). "
+                    "Execute the assigned task directly using targeted tool calls (prefer exact `fs_read` slices and `code_search`), "
+                    "respect Celestia's soft token cap overseen by Gremory (@gremory), and return a concise factual Markdown summary. "
+                    "Zero filler, zero asterisk roleplay."
+                ),
                 stream_mode=True,
             )
             cancelled = False
@@ -504,8 +516,8 @@ class SubagentManager:
                     "is_user_reply": False,
                     "is_worker": True,
                     "scope": "agent",
-                    "max_steps": int(max_steps),
-                    "max_calls": int(max_calls),
+                    "max_steps": eff_sub_steps,
+                    "max_calls": eff_sub_calls,
                     "on_tool_start": lambda tname: _emit_progress("tool_start", {"tool_name": tname}),
                     "on_text_delta": _on_sub_text_delta,
                 }

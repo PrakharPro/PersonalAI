@@ -565,12 +565,24 @@ export function CommandPalette() {
       {
         id: "v11:throne",
         group: "Celestia & Shades",
-        label: "Open Throne of Celestia & Five Shades",
+        label: "Open Throne of Celestia & Six Shades",
         hint: "/throne",
         icon: Crown,
         onSelect: () => {
           close();
           openCelestiaTab("throne");
+        },
+      },
+      {
+        id: "v12:gremory",
+        group: "Celestia & Shades",
+        label: "Consult Gremory — Shade of Economy",
+        hint: "@gremory",
+        icon: Scale,
+        onSelect: () => {
+          close();
+          setNav("chat");
+          injectComposerPrompt("@gremory Audit current per-Shade soft-cap token usage and advisories.");
         },
       },
       {

@@ -115,7 +115,7 @@ def test_shades_psyche_memories_homeostasis_and_persona_cap(tmp_path: Path) -> N
     hp = HeavenlyPrinciples(state_path=tmp_path / "hp.json")
     st = hp.get_status()
     assert set(st["shades"].keys()) == set(SHADE_IDS)
-    assert len(ENTITY_VISUALS) == 7
+    assert len(ENTITY_VISUALS) == 8
     for sid in SHADE_IDS:
         sh = st["shades"][sid]
         assert sh["medallion_url"].startswith("/entities/")

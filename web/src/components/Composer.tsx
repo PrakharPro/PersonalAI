@@ -45,15 +45,16 @@ const SHADE_MENTIONS = [
   { alias: "@istaroth", entityId: "time", label: "@istaroth — Istaroth", sub: "Shade of Time (Memory, RAG, Checkpoints, Foresight)" },
   { alias: "@naberius", entityId: "life", label: "@naberius — Naberius", sub: "Shade of Life (Tool Forge, Skills, Evolver, RSI)" },
   { alias: "@ronova", entityId: "death", label: "@ronova — Ronova", sub: "Shade of Death (Arena, Immune, Sentinel, Governor)" },
+  { alias: "@gremory", entityId: "economy", label: "@gremory — Gremory", sub: "Shade of Economy (Soft Token Caps, Thrift Advisories, Bypass Dispensations)" },
 ] as const;
 
-const SHADE_INLINE_RE = /^@(heavenly_principles|hp|celestia|throne|sovereign|logos|asmoday|istaroth|naberius|ronova|reason|space|time|life|death)$/i;
-const SHADE_DIRECTIVE_SUBMIT_RE = /^(\/(?:decree|council)(?:\s|$)|@(?:heavenly_principles|hp|celestia|throne|sovereign|logos|asmoday|istaroth|naberius|ronova|reason|space|time|life|death)\b)/i;
+const SHADE_INLINE_RE = /^@(heavenly_principles|hp|celestia|throne|sovereign|logos|asmoday|istaroth|naberius|ronova|gremory|reason|space|time|life|death|economy)$/i;
+const SHADE_DIRECTIVE_SUBMIT_RE = /^(\/(?:decree|council)(?:\s|$)|@(?:heavenly_principles|hp|celestia|throne|sovereign|logos|asmoday|istaroth|naberius|ronova|gremory|reason|space|time|life|death|economy)\b)/i;
 
 const SLASH_COMMANDS = [
   { cmd: "/council", desc: "Convene the Council of Shades presided by The Heavenly Principles" },
-  { cmd: "/decree", desc: "Convene all 5 Shades under The Heavenly Principles" },
-  { cmd: "/throne", desc: "Open Throne of Celestia & Five Shades" },
+  { cmd: "/decree", desc: "Convene all 5 execution Shades under The Heavenly Principles" },
+  { cmd: "/throne", desc: "Open Throne of Celestia & Six Shades" },
   { cmd: "/conclave", desc: "Open Inter-Shade Conclaves & Logs" },
   { cmd: "/screen", desc: "Capture live screen screenshot" },
   { cmd: "/clear", desc: "Clear messages in current thread" },

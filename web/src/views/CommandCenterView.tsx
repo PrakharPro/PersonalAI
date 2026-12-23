@@ -316,14 +316,14 @@ export function CommandCenterView() {
             <div className="flex items-center gap-3">
               <EntityMedallion entityId="heavenly_principles" size="md" mood="sovereign_pride" />
               <div>
-                <div className="text-xs font-bold text-amber-300">Throne of Celestia — Five Shades</div>
+                <div className="text-xs font-bold text-amber-300">Throne of Celestia — Six Shades</div>
                 <div className="text-[10.5px] text-[var(--text-muted)]">
-                  Auto-Tribunal {shadesStatus.auto_tribunal ? "ON" : "OFF"} • {shadesStatus.edicts?.length ?? 0} edicts
+                  Auto-Tribunal {shadesStatus.auto_tribunal ? "ON" : "OFF"} • {shadesStatus.edicts?.length ?? 0} edicts • Soft Caps via Gremory
                 </div>
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {["reason", "space", "time", "life", "death"].map((sid) => {
+              {["reason", "space", "time", "life", "death", "economy"].map((sid) => {
                 const sh = shadesStatus.shades?.[sid];
                 if (!sh) return null;
                 return (

@@ -27,7 +27,7 @@ logger = logging.getLogger("desktop_friend.celestia_autonomy")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_STATE_DIR = PROJECT_ROOT / "data"
 
-SHADE_IDS: Final[tuple[str, ...]] = ("reason", "space", "time", "life", "death")
+SHADE_IDS: Final[tuple[str, ...]] = ("reason", "space", "time", "life", "death", "economy")
 AUTONOMOUS_SOURCES: Final[frozenset[str]] = frozenset(
     {"autonomous_pulse", "private_accord", "peer_handoff", "remediation"}
 )
@@ -142,6 +142,8 @@ def _resolve_shade_token(token: str | None) -> str | None:
         "naberius": "life",
         "death": "death",
         "ronova": "death",
+        "economy": "economy",
+        "gremory": "economy",
     }
     return aliases.get(low)
 
@@ -669,14 +671,14 @@ class CelestiaAutonomyEngine:
         return False
 
     def _budget_exhausted(self) -> bool:
+        """Soft-cap philosophy: never blindly hard-stop essential features via USD budget; only flag non-essential idle ticks when governor is explicitly in survival_offline."""
         gov = self._resolve(self._compute_governor, "compute_governor")
         if gov is None:
             return False
         try:
-            st = gov.get_status() if hasattr(gov, "get_status") else {}
-            budget = float(st.get("daily_budget_usd") or 0.0)
-            spend = float(st.get("daily_spend_usd") or 0.0)
-            return budget > 0.0 and spend >= budget
+            tel = self._resolve(None, "telemetry_engine")
+            st = gov.get_status(telemetry_engine=tel) if hasattr(gov, "get_status") else {}
+            return str(st.get("mode") or "").lower() == "survival_offline"
         except Exception:
             return False
 
@@ -822,14 +824,16 @@ class CelestiaAutonomyEngine:
             or ""
         ).strip()
 
-        # 1. Blackboard open items routed to specific Shades
+        # 1. Blackboard open actionable items routed to specific Shades (ignore read-only 'finding' receipts to prevent recursive loops)
         for it in self.blackboard.list_items(status="open", limit=40):
+            if str(it.get("kind") or "finding").lower() == "finding":
+                continue
             tgt = it.get("target_shade_id")
             if tgt in signals:
                 prio = _PRIO_RANK.get(str(it.get("priority") or "normal"), 1)
                 signals[tgt].append(
                     {
-                        "kind": f"blackboard_{it.get('kind', 'finding')}",
+                        "kind": f"blackboard_{it.get('kind', 'directive')}",
                         "summary": f"[{it['id']}] {it['title']}",
                         "score": 25 + prio * 15,
                     }
@@ -936,6 +940,24 @@ class CelestiaAutonomyEngine:
             except Exception:
                 pass
 
+        # 9. Token Soft-Cap Watch -> Gremory (economy)
+        try:
+            sh_map = self._hp.get_status().get("shades") or {}
+            for sid, sh_info in sh_map.items():
+                if sid == "economy" or not isinstance(sh_info, Mapping):
+                    continue
+                sc = sh_info.get("soft_cap") or {}
+                if sc.get("over_daily_soft_cap") and not sc.get("active_dispensation") and int(sc.get("advisories_count") or 0) == 0:
+                    signals["economy"].append(
+                        {
+                            "kind": "soft_cap_exceeded",
+                            "summary": f"{sh_info.get('name', sid)} exceeded daily soft cap ({sc.get('daily_used_tokens', 0):,}/{sc.get('effective_daily_cap_tokens', 600000):,} tok) — advise thrift via issue_token_advisory",
+                            "score": 38,
+                        }
+                    )
+        except Exception:
+            pass
+
         return signals
 
     # ------------------------------------------------------------------
@@ -964,7 +986,7 @@ class CelestiaAutonomyEngine:
             if not force and (self._is_privacy_or_survival() or self._budget_exhausted()):
                 eff_brain = None
 
-            tctx = self._build_tool_ctx(thread_id="celestia_shade_pulse")
+            tctx = self._build_tool_ctx(thread_id=f"celestia_shade_pulse_{uuid.uuid4().hex[:8]}")
             signals = self.collect_domain_signals(tctx.active_workspace_path)
             status_map = self._hp.get_status()["shades"]
 
@@ -1060,8 +1082,11 @@ class CelestiaAutonomyEngine:
                 invitees = [sid for sid in active if sid != caller][:2]
             return (caller, invitees, "signal_sync", top_sig[:120])
 
-        # 2. Active Blackboard open debate/finding
-        bb_open = self.blackboard.list_items(status="open", limit=5)
+        # 2. Active Blackboard open actionable debate/directive (skip already-published finding receipts)
+        bb_open = [
+            it for it in self.blackboard.list_items(status="open", limit=15)
+            if str(it.get("kind") or "finding").lower() != "finding"
+        ]
         if bb_open:
             item = bb_open[0]
             caller = item.get("target_shade_id") if item.get("target_shade_id") in active else active[0]
@@ -1108,7 +1133,7 @@ class CelestiaAutonomyEngine:
         if not force and (self._is_privacy_or_survival() or self._budget_exhausted()):
             eff_brain = None
 
-        tctx = self._build_tool_ctx(thread_id="celestia_private_conclave")
+        tctx = self._build_tool_ctx(thread_id=f"celestia_private_conclave_{uuid.uuid4().hex[:8]}")
         signals = self.collect_domain_signals(tctx.active_workspace_path)
 
         if caller_id and invitee_ids:

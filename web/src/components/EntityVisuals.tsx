@@ -17,6 +17,7 @@ export interface EntityVisualMeta {
     | "astrolabe_dial"
     | "alchemical_chalice"
     | "eclipse_eye"
+    | "balance_scales"
     | "compass_star";
 }
 
@@ -81,6 +82,16 @@ const CANONICAL_META: Record<string, EntityVisualMeta> = {
     medallion_url: "/entities/ronova.png",
     sigil_id: "eclipse_eye",
   },
+  economy: {
+    entity_id: "economy",
+    name: "Gremory",
+    shortName: "Gremory",
+    title: "Shade of Economy",
+    accent: "#22d3ee",
+    accentVar: "var(--cel-ent-economy, #22d3ee)",
+    medallion_url: "/entities/gremory.png",
+    sigil_id: "balance_scales",
+  },
   kiri: {
     entity_id: "kiri",
     name: "Kiri Core",
@@ -100,6 +111,7 @@ export const ENTITY_VISUAL_META: Record<string, EntityVisualMeta> = {
   istaroth: CANONICAL_META.time,
   naberius: CANONICAL_META.life,
   ronova: CANONICAL_META.death,
+  gremory: CANONICAL_META.economy,
   throne: CANONICAL_META.heavenly_principles,
   sovereign: CANONICAL_META.heavenly_principles,
 };
@@ -200,6 +212,14 @@ export function EntitySigil({
           />
           <circle cx="12" cy="12" r="3" fill={strokeColor} />
           <circle cx="12" cy="12" r="1.3" fill="var(--cel-void, #07080c)" />
+        </svg>
+      );
+    case "balance_scales":
+      return (
+        <svg width={s} height={s} viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
+          <path d="M12 4V19.5M8.5 19.5H15.5M5.5 8H18.5" stroke={strokeColor} strokeWidth="1.35" strokeLinecap="round" />
+          <path d="M5.5 8L3.3 13.5H7.7L5.5 8ZM18.5 8L16.3 13.5H20.7L18.5 8Z" stroke={strokeColor} strokeWidth="1.2" strokeLinejoin="round" />
+          <polygon points="12,5.5 13.6,8 12,10.5 10.4,8" fill={strokeColor} />
         </svg>
       );
     default:

@@ -68,6 +68,7 @@ def test_entity_medallion_assets_and_3tier_mount(tmp_path: Path) -> None:
         "istaroth.png",
         "naberius.png",
         "ronova.png",
+        "gremory.png",
         "kiri.png",
     )
     for fname in expected:
@@ -99,7 +100,9 @@ def test_v11_all_13_rest_routes_and_thread_branch_truncate(tmp_path: Path) -> No
         assert r.status_code == 200
         data = r.json()
         assert data["ok"] is True
-        assert len(data["shades"]) == 5
+        assert len(data["shades"]) == 6
+        assert "economy" in data["shades"]
+        assert data["shades"]["economy"]["name"] == "Gremory"
 
         # 2. POST /api/shades/{shade_id}/invoke
         r = client.post("/api/shades/logos/invoke", json={"task": "verify invariants"})
@@ -279,7 +282,7 @@ async def test_v11_playwright_shades_e2e(tmp_path: Path) -> None:
             # 3. Celestia Cockpit (Ctrl+5) lands on Throne & Shades by default
             await page.keyboard.press("Control+5")
             await page.wait_for_selector("text=THE HEAVENLY PRINCIPLES", timeout=5000)
-            for name in ("Logos", "Asmoday", "Istaroth", "Naberius", "Ronova"):
+            for name in ("Logos", "Asmoday", "Istaroth", "Naberius", "Ronova", "Gremory"):
                 await page.wait_for_selector(f"text={name}", timeout=5000)
 
             # Issue a 5-Shade Decree right on the Throne UI
@@ -300,7 +303,7 @@ async def test_v11_playwright_shades_e2e(tmp_path: Path) -> None:
             await page.get_by_role("button", name="Analytics").click()
             await page.wait_for_selector("text=Token Efficiency Optimizer", timeout=5000)
 
-            # Verify all 7 entity PNGs loaded with HTTP 200 across chat/command/throne
+            # Verify all 8 entity PNGs loaded with HTTP 200 across chat/command/throne
             for fname in (
                 "heavenly_principles.png",
                 "logos.png",
@@ -308,6 +311,7 @@ async def test_v11_playwright_shades_e2e(tmp_path: Path) -> None:
                 "istaroth.png",
                 "naberius.png",
                 "ronova.png",
+                "gremory.png",
                 "kiri.png",
             ):
                 assert entity_statuses.get(fname) == 200, f"Expected 200 for {fname}, got {entity_statuses.get(fname)}"

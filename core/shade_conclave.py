@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import inspect
 import json
@@ -35,7 +35,8 @@ _DOMAIN_KEYWORDS: Final[dict[str, re.Pattern[str]]] = {
     "space": re.compile(r"\b(?:file|diff|git|port|shell|terminal|browser|gui|window|build|test|pytest|path|disk|workspace|viewport|app)\b", re.I),
     "time": re.compile(r"\b(?:memory|recall|checkpoint|rollback|history|commit|timeline|rag|foresight|mission|schedule|past|regression|archive|workflow)\b", re.I),
     "life": re.compile(r"\b(?:forge|tool|skill|prompt|evolver|team|subagent|rsi|upgrade|spawn|synthesize|birth|template|genome)\b", re.I),
-    "death": re.compile(r"\b(?:arena|red\s*team|blue\s*team|immune|heal|sentinel|governor|budget|token|kill|leak|prune|verify|probe|audit|security)\b", re.I),
+    "death": re.compile(r"\b(?:arena|red\s*team|blue\s*team|immune|heal|sentinel|governor|kill|leak|prune|verify|probe|audit|security)\b", re.I),
+    "economy": re.compile(r"\b(?:token|soft\s*cap|dispensation|bypass|thrift|cost|spend|economy|gremory|budget|cache|waste|subagent\s*fan-?out)\b", re.I),
 }
 
 
@@ -328,6 +329,11 @@ class ShadeConclaveManager:
             return (
                 f"{rej_prefix}Round {round_num}: [{topic[:55]}] exposes a reusable pattern—let me forge a "
                 f"focused helper rather than patch by hand ({mood}){stripped_note}."
+            )
+        if speaker_id == "economy":
+            return (
+                f"{rej_prefix}Ledger check (r{round_num}): handle [{topic[:50]}] with direct `fs_read` slices "
+                f"inside your soft cap; petition me if essential scope needs a dispensation ({mood}){stripped_note}."
             )
         return (
             f"{rej_prefix}Probe {round_num}: [{topic[:55]}] survives only if it passes rollback and leak "
@@ -1445,18 +1451,23 @@ class ShadeConclaveManager:
                 if d_kind == "multi_shade_plan" and len(steps) > 1:
                     step_receipts: list[str] = []
                     all_ok = True
-                    for st_item in steps[:3]:
+                    for st_idx, st_item in enumerate(steps[:3]):
                         st_sid = self._hp.resolve_shade_alias(str(st_item.get("shade_id") or ""))
                         st_task = str(st_item.get("task") or accord.get("summary") or "")
                         if not st_sid:
                             continue
                         prev_ctx = ("\nPrior steps:\n" + "\n".join(step_receipts)) if step_receipts else ""
+                        step_tctx = (
+                            replace(tool_ctx, thread_id=f"celestia_accord_{mid}_s{st_idx}")
+                            if isinstance(tool_ctx, ToolContext)
+                            else tool_ctx
+                        )
                         sr = await self._hp.invoke_shade(
                             st_sid,
                             f"Execute Accord [{mid}] step: {st_task}{prev_ctx}",
                             brain=brain,
                             registry=registry,
-                            tool_ctx=tool_ctx,
+                            tool_ctx=step_tctx,
                             runner=runner,
                             sovereign_authorized=sovereign_auth,
                             execution_source=exec_source,
@@ -1470,12 +1481,17 @@ class ShadeConclaveManager:
                         "reply": " | ".join(step_receipts),
                     }
                 elif d_kind == "shade_order" and dispatch.get("shade_id"):
+                    step_tctx = (
+                        replace(tool_ctx, thread_id=f"celestia_accord_{mid}_solo")
+                        if isinstance(tool_ctx, ToolContext)
+                        else tool_ctx
+                    )
                     accord_result = await self._hp.invoke_shade(
                         str(dispatch["shade_id"]),
                         str(dispatch.get("task") or record.get("topic") or ""),
                         brain=brain,
                         registry=registry,
-                        tool_ctx=tool_ctx,
+                        tool_ctx=step_tctx,
                         runner=runner,
                         sovereign_authorized=sovereign_auth,
                         execution_source=exec_source,
@@ -1494,10 +1510,23 @@ class ShadeConclaveManager:
                 else:
                     accord_result = {"ok": True, "inject_prompt": str(dispatch.get("task") or accord.get("summary") or "")}
 
+                accord_ok = bool(accord_result.get("ok", True))
                 accord["execution_result"] = {
-                    "ok": bool(accord_result.get("ok", True)),
+                    "ok": accord_ok,
                     "summary": str(accord_result.get("reply") or accord_result.get("verdict") or accord_result.get("inject_prompt") or "")[:300],
                 }
+                if accord_ok and self._hp._autonomy_engine is not None and hasattr(self._hp._autonomy_engine, "blackboard"):
+                    for bb_ref in set(re.findall(r"\b(bb_[0-9a-f]{6,12})\b", f"{record.get('topic', '')} {accord.get('summary', '')}")):
+                        try:
+                            existing_bb = self._hp._autonomy_engine.blackboard.get_item(bb_ref)
+                            if existing_bb and existing_bb.get("status") != "resolved":
+                                self._hp._autonomy_engine.blackboard.resolve(
+                                    bb_ref,
+                                    eff_actor,
+                                    f"Addressed via Conclave Accord [{mid}].",
+                                )
+                        except Exception:
+                            pass
                 if sovereign_auth:
                     edict_txt = f"ACCORD RATIFIED — The Throne approves Conclave [{mid}] and orders immediate execution."
                 else:
@@ -2045,14 +2074,83 @@ def register_shades_tools(
         mtg = await conclave.convene_sovereign_audience(targets, purpose=purpose, agenda=agenda, brain=ctx.brain)
         return ToolResult(ok=True, output=json.dumps(mtg, ensure_ascii=False, default=str), summary=f"audience {mtg['id']} ({purpose})")
 
+    async def _handle_economy_ledger(_args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
+        st = hp.get_economy_status()
+        return ToolResult(
+            ok=True,
+            output=json.dumps(st, ensure_ascii=False, default=str),
+            summary=f"economy ledger (caps: {st['per_run_soft_cap_tokens']:,}/run, {st['daily_soft_cap_tokens']:,}/day)",
+        )
+
+    async def _handle_request_token_bypass(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        req_sid = str(args.get("requester_shade_id") or args.get("shade_id") or "reason").strip()
+        reason = str(args.get("reason") or args.get("task") or "").strip()
+        extra = int(args.get("requested_extra_tokens") or 180_000)
+        is_ess = bool(args.get("is_essential", False))
+        if not reason:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "reason is required to petition Gremory."}), summary="missing reason")
+        res = await hp.request_token_bypass(
+            req_sid,
+            reason=reason,
+            requested_extra_tokens=extra,
+            is_essential=is_ess,
+            brain=ctx.brain,
+        )
+        return ToolResult(
+            ok=bool(res.get("ok", True)),
+            output=json.dumps(res, ensure_ascii=False, default=str),
+            summary=f"gremory bypass {res.get('decision')} (+{res.get('dispensation', {}).get('extra_run_tokens', 0) if res.get('dispensation') else 0} tok)",
+        )
+
+    async def _handle_judge_token_bypass(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        act = str(args.get("action") or "judge").strip().lower()
+        if act == "configure_caps":
+            st = hp.configure_soft_caps(
+                per_run_soft_cap_tokens=int(args["per_run_soft_cap_tokens"]) if args.get("per_run_soft_cap_tokens") is not None else None,
+                daily_soft_cap_tokens=int(args["daily_soft_cap_tokens"]) if args.get("daily_soft_cap_tokens") is not None else None,
+            )
+            return ToolResult(ok=True, output=json.dumps(st, ensure_ascii=False, default=str), summary="updated soft caps")
+        target = str(args.get("shade_id") or args.get("requester_shade_id") or "").strip()
+        if not target:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "shade_id is required."}), summary="missing shade_id")
+        forced_decision = str(args.get("decision") or "").strip().lower()
+        rationale = str(args.get("rationale") or args.get("reason") or "Judged directly by Gremory.").strip()
+        extra = int(args.get("extra_tokens") or 180_000)
+        is_ess = bool(args.get("is_essential", False))
+        runner_fn = (lambda _s, _r: {"decision": forced_decision, "rationale": rationale}) if forced_decision in ("approve", "trim_lean", "deny") else None
+        res = await hp.request_token_bypass(
+            target,
+            reason=rationale,
+            requested_extra_tokens=extra,
+            is_essential=is_ess,
+            brain=ctx.brain,
+            runner=runner_fn,
+        )
+        return ToolResult(
+            ok=bool(res.get("ok", True)),
+            output=json.dumps(res, ensure_ascii=False, default=str),
+            summary=f"judged {target}: {res.get('decision')}",
+        )
+
+    async def _handle_issue_token_advisory(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
+        target = str(args.get("target_shade_id") or args.get("shade_id") or "").strip()
+        advice = str(args.get("advice") or args.get("reason") or "").strip()
+        sev = str(args.get("severity") or "advisory").strip()
+        res = hp.issue_token_advisory(target, reason=advice, severity=sev)
+        return ToolResult(
+            ok=bool(res.get("ok", False)),
+            output=json.dumps(res, ensure_ascii=False, default=str),
+            summary=f"token advisory -> {target}" if res.get("ok") else "advisory failed",
+        )
+
     registry.register(
         ToolSpec(
             name="shade_invoke",
-            description="Invoke one of the Five Shades (Logos/reason, Asmoday/space, Istaroth/time, Naberius/life, Ronova/death) under its active authorities.",
+            description="Invoke one of the Six Shades (Logos/reason, Asmoday/space, Istaroth/time, Naberius/life, Ronova/death, Gremory/economy) under its active authorities.",
             parameters={
                 "type": "object",
                 "properties": {
-                    "shade_id": {"type": "string", "description": "logos|asmoday|istaroth|naberius|ronova or reason|space|time|life|death"},
+                    "shade_id": {"type": "string", "description": "logos|asmoday|istaroth|naberius|ronova|gremory or reason|space|time|life|death|economy"},
                     "task": {"type": "string", "description": "Task to execute"},
                 },
                 "required": ["shade_id", "task"],
@@ -2084,7 +2182,7 @@ def register_shades_tools(
     registry.register(
         ToolSpec(
             name="heavenly_tribunal",
-            description="Inspect or govern the Five Shades (status, commend, censure, strip, transfer, grant, exile, pardon, redemption_trial, reset_shade, reset_throne).",
+            description="Inspect or govern the Six Shades (status, commend, censure, strip, transfer, grant, exile, pardon, redemption_trial, reset_shade, reset_throne).",
             parameters={
                 "type": "object",
                 "properties": {
@@ -2223,6 +2321,79 @@ def register_shades_tools(
             },
             tier=ToolTier.SAFE_WRITE,
             handler=_handle_sovereign_audit,
+            mutating=True,
+            source="heavenly_principles",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="economy_ledger",
+            description="Inspect Celestia's Soft-Cap Token Economy overseen by Gremory (@gremory): per-Shade daily token usage, soft caps (120K/run, 600K/day), active dispensations, and thrift advisories.",
+            parameters={"type": "object", "properties": {}},
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_economy_ledger,
+            mutating=False,
+            source="heavenly_principles",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="request_token_bypass",
+            description="Petition Gremory (Shade of Economy) for approval to bypass your soft token cap when essential or high-value work requires extra tokens.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "requester_shade_id": {"type": "string", "description": "Shade requesting the bypass (auto-filled when called by a Shade)"},
+                    "reason": {"type": "string", "description": "Concrete justification for exceeding the soft token cap"},
+                    "requested_extra_tokens": {"type": "integer", "description": "Additional token allowance requested (default 180000)"},
+                    "is_essential": {"type": "boolean", "description": "True if blocking this work would halt an essential feature or critical repair"},
+                },
+                "required": ["reason"],
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_request_token_bypass,
+            mutating=False,
+            source="heavenly_principles",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="judge_token_bypass",
+            description="Gremory's authority tool to approve, trim_lean, or deny a Shade's soft-cap bypass petition, or tune Celestia's soft-cap thresholds.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["judge", "configure_caps"]},
+                    "shade_id": {"type": "string"},
+                    "decision": {"type": "string", "enum": ["approve", "trim_lean", "deny"]},
+                    "extra_tokens": {"type": "integer"},
+                    "is_essential": {"type": "boolean"},
+                    "rationale": {"type": "string"},
+                    "per_run_soft_cap_tokens": {"type": "integer"},
+                    "daily_soft_cap_tokens": {"type": "integer"},
+                },
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_judge_token_bypass,
+            mutating=True,
+            source="heavenly_principles",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="issue_token_advisory",
+            description="Gremory's authority tool to advise a sibling Shade when they are spending too many tokens and recommend leaner patterns.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "target_shade_id": {"type": "string"},
+                    "advice": {"type": "string"},
+                    "severity": {"type": "string", "enum": ["advisory", "approaching_soft_cap", "soft_cap_exceeded"]},
+                },
+                "required": ["target_shade_id"],
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_issue_token_advisory,
             mutating=True,
             source="heavenly_principles",
         )

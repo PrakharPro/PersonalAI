@@ -93,7 +93,7 @@ def build_static_capability_manifest(
         "[CAPABILITIES]\n"
         f"- Agency ({tool_note}): IDE/FS/Git/Shell/Python, Canvas, Checkpoints, UIA Computer-Use, Browser, Remote{ws_label}{mcp_label}.\n"
         "- Cognition: Hybrid Memory, @codebase RAG, Recall, Experience Graph, Celestia ToT/Council/Arena, Research, Foresight, Prompt Evolver.\n"
-        "- Autonomy & Ouroboros: Teams, Workflows, Planner, Missions, App Studio, Tool Forge, Projects/RSI, Immune Self-Heal, Governor, Sentinel, Heavenly Principles & 5 Shades, Token Optimizer. Call `self_inspect` for live status."
+        "- Autonomy & Ouroboros: Teams, Workflows, Planner, Missions, App Studio, Tool Forge, Projects/RSI, Immune Self-Heal, Governor, Sentinel, Heavenly Principles & 6 Shades (incl. Gremory of Economy), Soft-Cap Token Optimizer. Call `self_inspect` for live status."
     )
 
 
@@ -356,7 +356,7 @@ def build_capabilities_catalog(
             "status": "ready" if _has_any_tool("shade_invoke", "sovereign_decree", "heavenly_tribunal", "shade_meeting") else "installed_unconfigured",
             "installed": _has_any_tool("shade_invoke", "sovereign_decree", "heavenly_tribunal", "shade_meeting"),
             "configured": _has_any_tool("shade_invoke", "sovereign_decree", "heavenly_tribunal", "shade_meeting"),
-            "summary": "The Heavenly Principles & Five Living Shades (Logos, Asmoday, Istaroth, Naberius, Ronova) with scoped authorities, Tribunal, Redemption Trials, Conclaves, Accords & `/decree` routing (`shade_invoke`, `sovereign_decree`, `heavenly_tribunal`, `shade_meeting`, `sovereign_audience`).",
+            "summary": "The Heavenly Principles & Six Living Shades (Logos, Asmoday, Istaroth, Naberius, Ronova, and Gremory of Economy) with scoped authorities, Soft-Cap Token Stewardship (`economy_ledger`, `request_token_bypass`, `judge_token_bypass`), Tribunal, Redemption Trials, Conclaves, Accords & `/decree` routing.",
         },
         "token_optimizer": {
             "status": "ready" if _has_any_tool("tool_expand") else "installed_unconfigured",

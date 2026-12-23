@@ -975,6 +975,31 @@ export interface ShadeMemory {
   summary: string;
 }
 
+export interface ShadeSoftCapSummary {
+  steward: string;
+  hard_cap: boolean;
+  per_run_soft_cap_tokens: number;
+  daily_soft_cap_tokens: number;
+  effective_run_cap_tokens: number;
+  effective_daily_cap_tokens: number;
+  daily_used_tokens: number;
+  daily_pct: number;
+  last_run_tokens: number;
+  runs_today: number;
+  over_daily_soft_cap: boolean;
+  approaching_soft_cap: boolean;
+  advisories_count: number;
+  active_dispensation?: {
+    id: string;
+    decision: string;
+    essential_protected?: boolean;
+    extra_run_tokens: number;
+    extra_daily_tokens: number;
+    runs_remaining: number;
+    rationale: string;
+  } | null;
+}
+
 export interface ShadeInfo {
   id: string;
   alias: string;
@@ -1005,6 +1030,7 @@ export interface ShadeInfo {
   bonds: Record<string, number>;
   memories: ShadeMemory[];
   stats: Record<string, number>;
+  soft_cap?: ShadeSoftCapSummary;
 }
 
 export interface TribunalEdict {
