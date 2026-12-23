@@ -538,9 +538,13 @@ class CelestiaParliamentEngine:
                 prio = str(it.get("priority") or "normal").strip().lower()
                 kind = str(it.get("kind") or "finding").strip().lower()
                 author = str(it.get("author_id") or "").strip().lower()
+                # Completed `finding` / receipt posts on the Blackboard are informational, not blocked work.
+                if kind == "finding":
+                    continue
                 if prio in ("high", "critical"):
-                    high_crit += 1
-                elif prio == "normal" and kind != "finding":
+                    if is_direct or (prio == "critical" and author != shade_id):
+                        high_crit += 1
+                elif prio == "normal":
                     if is_direct or author != shade_id:
                         normal_act += 1
         except Exception:

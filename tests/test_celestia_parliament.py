@@ -550,7 +550,16 @@ async def _push_over_cap_and_deny(hp: HeavenlyPrinciples, shade_id: str, count: 
 async def test_political_calculus_steps_0_to_4_and_shared_pain(tmp_path: Path) -> None:
     hp, _conclave, parliament, _reg = _build_stack(tmp_path)
 
-    # 0. Recursion-safe get_status() + Step 0 (Comply) for idle Shades
+    # 0. Recursion-safe get_status() + Step 0 (Comply) for idle Shades (even with informational Blackboard findings)
+    auto_step0 = CelestiaAutonomyEngine(hp, _conclave, state_dir=tmp_path)
+    auto_step0.blackboard.post(
+        "reason",
+        "RECEIPT — Completed telemetry audit",
+        "Informational finding receipt must not inflate blocked operational need.",
+        kind="finding",
+        target_shade_id="",
+        priority="high",
+    )
     hp_st = hp.get_status()
     assert hp_st["ok"] is True
     assert hp_st["parliament"] is not None
@@ -832,12 +841,12 @@ async def test_defeat_cooldown_material_change_unlock_and_http_429(tmp_path: Pat
     assert r_429_cmp.status_code == 429
     assert r_429_cmp.json()["cooldown_blocked"] is True
 
-    # Material change: critical Blackboard item posted targeting space -> unlocks early!
+    # Material change: critical Blackboard warning posted targeting space -> unlocks early!
     autonomy.blackboard.post(
         "death",
         "Critical workspace failure",
         "Urgent build failure requires Space.",
-        kind="alert",
+        kind="warning",
         target_shade_id="space",
         priority="critical",
     )
