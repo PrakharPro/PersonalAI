@@ -50,8 +50,8 @@ def test_plugins_toml_gemini_hydrogen_wiring_and_secret_hygiene(
     cfg = tomllib.loads(toml_text)
     brain_toml = cfg["brain"]
     assert brain_toml["primary_provider"] == "nvidia"
-    assert brain_toml["backup_provider"] == "deepseek"
-    assert brain_toml["critical_provider"] == "deepseek"
+    assert brain_toml["backup_provider"] == ""
+    assert brain_toml["critical_provider"] == ""
     assert brain_toml["nvidia_model"] == "nvidia/nemotron-3.5-super-vl-120b-a12b"
     assert brain_toml["nvidia_api_key_env"] == "NVIDIA_API_KEY"
     assert brain_toml["gemini_model"] == "gemini-flash-lite-latest"
@@ -67,8 +67,8 @@ def test_plugins_toml_gemini_hydrogen_wiring_and_secret_hygiene(
 
     parsed = BrainConfig.from_mapping(brain_toml, agent_cfg=cfg.get("agent"))
     assert parsed.primary_provider == "nvidia"
-    assert parsed.backup_provider == "deepseek"
-    assert parsed.critical_provider == "deepseek"
+    assert parsed.backup_provider == ""
+    assert parsed.critical_provider == ""
     assert parsed.nvidia_model == "nvidia/nemotron-3.5-super-vl-120b-a12b"
     assert parsed.deepseek_model == "deepseek-flash"
     assert parsed.deepseek_deep_model == "deepseek-flash"
