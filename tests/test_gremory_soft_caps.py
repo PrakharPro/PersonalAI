@@ -274,3 +274,76 @@ async def test_gremory_wakes_for_overcap_siblings_ignores_blackboard_false_essen
     _caller2, _invs2, _kind2, topic2 = auto._derive_organic_conclave_plan(signals_after_4)
     assert auto._normalize_conclave_topic(topic2) != auto._normalize_conclave_topic(topic1)
 
+
+@pytest.mark.asyncio
+async def test_gremory_strict_mode_blocks_keyword_loopholes_vague_reasons_and_repeat_dispensations(tmp_path: Path) -> None:
+    hp = HeavenlyPrinciples(state_path=tmp_path / "hp_strict.json")
+
+    # 1. Routine private_accord mentioning "rollback path" or "last genuine regression" is NOT essential!
+    assert (
+        hp.is_essential_workload(
+            "Execute Accord [mtg_1af27e88]: register checkpoint binding plus a rollback receipt template",
+            execution_source="private_accord",
+            requester="time",
+        )
+        is False
+    )
+    assert (
+        hp.is_essential_workload(
+            "Execute Accord [mtg_9e8c5d1c]: retrieve the last genuine regression from the ledger",
+            execution_source="private_accord",
+            requester="time",
+        )
+        is False
+    )
+    # Genuine user/remediation turns remain protected
+    assert hp.is_essential_workload("Any user request", execution_source="interactive", requester="user") is True
+    assert hp.is_essential_workload("Fix damage from bad edit", execution_source="remediation", requester="heavenly_principles") is True
+
+    # Push Istaroth just over daily soft cap (620K / 600K)
+    hp.record_shade_token_usage("time", input_tokens=610_000, cached_tokens=400_000, output_tokens=10_000, execution_source="private_accord")
+
+    # 2. Vague quota increase reason -> STRICT DENIAL
+    vague = await hp.request_token_bypass(
+        "time",
+        reason="I need more tokens please to continue doing stuff",
+        execution_source="private_accord",
+    )
+    assert vague["approved"] is False
+    assert vague["decision"] == "deny"
+
+    # 3. Concrete reason #1 -> lean_only / approved (dispensation 1/2)
+    c1 = await hp.request_token_bypass(
+        "time",
+        reason="Verify core/shades.py diff for mtg_1122aabb; estimate +60k tokens",
+        execution_source="private_accord",
+    )
+    assert c1["approved"] is True
+
+    # 4. Repeat same-day identical boilerplate reason -> downgraded/enforced under law_c4c576
+    dup = await hp.request_token_bypass(
+        "time",
+        reason="Verify core/shades.py diff for mtg_1122aabb; estimate +60k tokens",
+        execution_source="private_accord",
+    )
+    assert dup["decision"] in ("trim_lean", "deny")
+
+    # 5. Once >= 2 approved dispensations today -> STRICT DENIAL for further non-essential quota increases
+    c3 = await hp.request_token_bypass(
+        "time",
+        reason="Audit core/web_server.py routes for bb_9988ccdd; estimate +80k tokens",
+        execution_source="private_accord",
+    )
+    assert c3["approved"] is False
+    assert c3["decision"] == "deny"
+
+    # 6. Push Naberius to >= 150% (950K / 600K) -> non-essential private_accord is STRICTLY DENIED even with 0 prior dispensations
+    hp.record_shade_token_usage("life", input_tokens=940_000, cached_tokens=700_000, output_tokens=10_000, execution_source="private_accord")
+    over150 = await hp.request_token_bypass(
+        "life",
+        reason="Synthesize skill from playbook in skills/foo.py for mtg_12345678",
+        execution_source="private_accord",
+    )
+    assert over150["approved"] is False
+    assert over150["decision"] == "deny"
+

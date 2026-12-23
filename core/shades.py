@@ -2868,7 +2868,7 @@ class HeavenlyPrinciples:
         requester: str = "user",
         is_essential_flag: bool = False,
     ) -> bool:
-        """Return True for workloads that must NEVER be stopped by a token cap."""
+        """Return True ONLY for genuine essential workloads (user turns, active remediations, or live crashes)."""
         if is_essential_flag:
             return True
         src = str(execution_source or "interactive").strip().lower()
@@ -2886,6 +2886,15 @@ class HeavenlyPrinciples:
             if marker in core_task:
                 core_task = core_task.split(marker, 1)[0]
         txt = core_task.lower()
+        # For routine background pulses/accords, do NOT auto-pass just because someone wrote
+        # "rollback path", "rollback receipt", or "last genuine regression" in prose.
+        if src in ("autonomous_pulse", "private_accord", "peer_handoff"):
+            return bool(
+                re.search(
+                    r"\b(?:auto_heal|heal_now|sentinel_regression|syntaxerror|crash(?:ed|ing)?|corrupt(?:ed|ion)?|fix\s+damage)\b",
+                    txt,
+                )
+            )
         return bool(
             re.search(
                 r"\b(?:immune|auto_heal|heal_now|syntaxerror|regression|sentinel_regression|"
@@ -3030,38 +3039,75 @@ class HeavenlyPrinciples:
         )
 
         with self._lock:
+            econ = self._ensure_token_economy_day_locked()
             sc = self._build_shade_soft_cap_summary_locked(canon)
             gremory_exiled = self._shades["economy"]["status"] == "exiled"
             req_name = self._shades[canon]["name"]
+            today_str = str(econ.get("date") or self._utc_day_str())
+            prior_today = [
+                d for d in (econ.get("dispensations") or [])
+                if isinstance(d, Mapping)
+                and d.get("requester_shade_id") == canon
+                and str(d.get("ts") or "").startswith(today_str)
+                and bool(d.get("approved"))
+            ]
+            dispensations_today = len(prior_today)
+            norm_reason = clean_reason.lower()[:60]
+            is_duplicate_reason = bool(
+                len(norm_reason) >= 20
+                and any(str(d.get("reason") or "").lower()[:60] == norm_reason for d in prior_today)
+            )
+
+        has_concrete_reason = bool(
+            len(clean_reason) >= 25
+            and re.search(
+                r"(?:\.[a-z]{1,6}\b|/|\\|\b(?:bb_|mtg_|law_|bill_|edict_|ov_|pytest|ast|diff|check|error|fail|fix|audit|verify|token|tok|\+\d+k?)\b)",
+                clean_reason,
+                re.I,
+            )
+        )
+        src_low = str(execution_source or "").strip().lower()
+        is_bg_discretionary = src_low in ("autonomous_pulse", "private_accord", "peer_handoff")
 
         judge_actor = "heavenly_principles" if gremory_exiled else "economy"
-        decision = "approve"
+        decision = "trim_lean"
         rationale = ""
 
-        # Rule 1: Essential features & critical repairs are ALWAYS protected from stopping
+        # Rule 1: Genuine essential features, user turns & active crash/remediation work are NEVER stopped
         if essential:
             decision = "approve"
             rationale = (
                 f"Essential safeguard invoked by {'The Throne' if gremory_exiled else 'Gremory'}: "
                 f"critical/user/repair work for {req_name} is never stopped by a token cap."
             )
-        elif len(clean_reason) < 10 or re.search(r"\b(?:just\s+chat|idle\s+boredom|no\s+reason|whatever|spam)\b", clean_reason, re.I):
+        # Rule 2: Shades MUST provide a concrete reason for any quota increase
+        elif (
+            len(clean_reason) < 15
+            or re.search(r"\b(?:just\s+chat|idle\s+boredom|no\s+reason|whatever|spam)\b", clean_reason, re.I)
+            or (sc["over_daily_soft_cap"] and not has_concrete_reason)
+        ):
             decision = "deny" if sc["over_daily_soft_cap"] else "trim_lean"
             rationale = (
-                f"Gremory denied full bypass for {req_name}: petition lacks concrete justification "
-                f"({sc['daily_used_tokens']:,}/{sc['effective_daily_cap_tokens']:,} tok used today). Stay lean with direct `fs_read`."
+                f"Gremory STRICT DENIAL for {req_name}: quota-increase petitions must state a concrete blocked file, "
+                f"failing check, task ID, or estimated token cost ({sc['daily_used_tokens']:,}/{sc['effective_daily_cap_tokens']:,} tok today)."
             )
+        # Rule 3: Enforce law_c4c576 (Lean Ledger & Bypass Justification Act) on repeat boilerplate petitions
+        elif is_duplicate_reason:
+            decision = "deny" if sc["daily_used_tokens"] >= int(sc["effective_daily_cap_tokens"] * 1.5) else "trim_lean"
+            rationale = (
+                f"Gremory enforced Lean Ledger Law (law_c4c576) against {req_name}: repeat same-day petition with "
+                "identical boilerplate reason text cannot receive a full +180K quota increase."
+            )
+        # Rule 4: Strict escalation on heavy non-essential repeaters (>= 150% daily soft cap OR >= 2 approvals today)
         elif (
-            str(execution_source or "").strip().lower() == "autonomous_pulse"
-            and sc["daily_used_tokens"] >= int(sc["effective_daily_cap_tokens"] * 1.5)
-            and re.search(r"\b(?:playbook_ready|fixes_for_evolution|idle_reflection|periodic)\b", clean_reason, re.I)
-            and runner is None
-            and (brain is None or not self._has_live_cloud_key(brain) or gremory_exiled)
+            is_bg_discretionary
+            and (dispensations_today >= 2 or sc["daily_used_tokens"] >= int(sc["effective_daily_cap_tokens"] * 1.5))
         ):
             decision = "deny"
             rationale = (
-                f"Gremory deferred routine non-essential pulse for {req_name} at {sc['daily_pct']}% of daily soft cap "
-                f"({sc['daily_used_tokens']:,}/{sc['effective_daily_cap_tokens']:,} tok); reserve budget for essential work."
+                f"Gremory STRICT DENIAL for {req_name}: non-essential background quota exhausted "
+                f"({sc['daily_used_tokens']:,}/{sc['effective_daily_cap_tokens']:,} tok, {sc['daily_pct']}%, "
+                f"{dispensations_today} dispensation(s) already granted today). Submit a concrete essential need or wait until reset."
             )
         elif runner is not None:
             raw_j = runner("economy", clean_reason)
@@ -3079,22 +3125,27 @@ class HeavenlyPrinciples:
                 from core.brain import BrainContext, _parse_json_object
 
                 j_prompt = (
-                    f"As Gremory, Shade of Economy, judge {req_name}'s petition to bypass their soft token cap.\n"
-                    f"- Current usage today: {sc['daily_used_tokens']:,} / {sc['effective_daily_cap_tokens']:,} tokens\n"
+                    f"As Gremory, STRICT Shade of Economy, judge {req_name}'s quota-increase petition.\n"
+                    f"- Current usage today: {sc['daily_used_tokens']:,} / {sc['effective_daily_cap_tokens']:,} tokens ({sc['daily_pct']}%)\n"
+                    f"- Approved dispensations already granted today: {dispensations_today}/2\n"
                     f"- Requested extra budget: +{req_extra:,} tokens\n"
                     f"- Execution source: {execution_source}\n"
-                    f"- Reason / Task: {clean_reason[:280]}\n\n"
-                    "Mandate: NEVER stop essential repairs, file verification, or concrete high-value work (`approve`); "
-                    "if somewhat heavy or repetitive, allow lean execution (`trim_lean`); ONLY `deny` blatantly wasteful duplicate idle loops.\n"
-                    'Respond JSON only: {"decision": "approve|trim_lean|deny", "extra_tokens": 180000, "rationale": "1 crisp sentence in Gremory\'s voice"}'
+                    f"- Justification / Task: {clean_reason[:300]}\n\n"
+                    "STRICT MANDATE (enforcing Lean Ledger Act `law_c4c576`):\n"
+                    "- Demand concrete evidence: exact file path, blocked feature/ID, or failing check + token estimate.\n"
+                    "- Prefer `deny` if the request is routine, bloated, repetitive, or lacks a clear reason.\n"
+                    "- Prefer `trim_lean` (+60K max, compact steps) for legitimate moderate work.\n"
+                    "- Only `approve` full quota increases when clearly justified and unblocked work cannot finish lean.\n"
+                    'Respond JSON only: {"decision": "approve|trim_lean|deny", "extra_tokens": 90000, "rationale": "1 strict crisp sentence in Gremory\'s voice"}'
                 )
                 j_ctx = BrainContext(
                     surface="bubble",
                     thread_id=f"gremory_bypass_{uuid.uuid4().hex[:8]}",
                     active_shade_id="economy",
                     system_prompt_override=(
-                        "You are Gremory, Shade of Economy in Celestia. Judge token soft-cap bypass petitions crisply in JSON. "
-                        "Protect essential features from stopping; curb duplicate subagent waste."
+                        "You are Gremory, the strict Shade of Economy in Celestia. Protect Celestia's token balance "
+                        "aggressively: require concrete written reasons for any quota increase, enforce law_c4c576, "
+                        "and only protect genuinely essential/user/crash repairs from stopping."
                     ),
                     isolate_from_kiri_persona=True,
                     speaker_label="Gremory (Shade of Economy)",
@@ -3110,11 +3161,11 @@ class HeavenlyPrinciples:
                 )
                 parsed = _parse_json_object(str(getattr(j_resp, "bubble", "") or ""))
                 if isinstance(parsed, Mapping):
-                    raw_d = str(parsed.get("decision") or "approve").strip().lower()
+                    raw_d = str(parsed.get("decision") or "trim_lean").strip().lower()
                     if raw_d in ("approve", "trim_lean", "deny"):
                         decision = raw_d
                     if parsed.get("extra_tokens"):
-                        req_extra = max(30_000, min(600_000, int(parsed["extra_tokens"])))
+                        req_extra = max(30_000, min(180_000, int(parsed["extra_tokens"])))
                     rationale = str(parsed.get("rationale") or "").strip()[:240]
                 p_in = int(getattr(j_resp, "prompt_tokens", 0) or 0)
                 p_hit = int(getattr(j_resp, "cache_hit_tokens", 0) or 0)
@@ -3132,6 +3183,14 @@ class HeavenlyPrinciples:
                     )
             except Exception:
                 logger.debug("Gremory LLM bypass judgment fell back to deterministic steward rule", exc_info=True)
+        elif sc["over_daily_soft_cap"] and is_bg_discretionary:
+            decision = "trim_lean"
+            rationale = (
+                f"Gremory granted lean-only execution (+60K max) for {req_name}: "
+                f"stay concise with direct `fs_read` ({sc['daily_used_tokens']:,}/{sc['effective_daily_cap_tokens']:,} tok today)."
+            )
+        else:
+            decision = "approve"
 
         if not rationale:
             if decision == "approve":
