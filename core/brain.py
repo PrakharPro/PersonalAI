@@ -2628,7 +2628,7 @@ class HybridBrain:
                 per_provider_timeout = min(rem, eff_total_timeout * 0.65) if idx == 0 else rem
             elif provider == "gemini" and has_backup and mode == "banter" and not is_worker and self.config.gemini_banter_timeout_s > 0.0:
                 per_provider_timeout = min(eff_total_timeout, float(self.config.gemini_banter_timeout_s))
-            elif provider == "nvidia" and has_backup and self.config.nvidia_timeout_s > 0.0:
+            elif provider == "nvidia" and self.config.nvidia_timeout_s > 0.0:
                 nv_cap = max(
                     float(self.config.nvidia_timeout_s),
                     45.0 if (is_worker or eff_tier == "deep" or bool(tools)) else float(self.config.nvidia_timeout_s),

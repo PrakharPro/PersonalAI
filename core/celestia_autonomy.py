@@ -2239,17 +2239,22 @@ class CelestiaAutonomyEngine:
                 if worst[1] and worst[2]:
                     self._last_mediation_mono = now_mono
                     try:
-                        aud = await self._conclave.convene_sovereign_audience(
-                            [worst[1], worst[2]],
-                            purpose="mediate",
-                            agenda=f"Resolve severe rivalry ({worst[0]}) between {status_now[worst[1]]['name']} and {status_now[worst[2]]['name']}",
-                            brain=eff_brain,
-                            runner=runner,
-                            registry=eff_reg,
-                            tool_ctx=tctx,
-                            auto_approve=self._auto_approve_accords,
+                        aud = await asyncio.wait_for(
+                            self._conclave.convene_sovereign_audience(
+                                [worst[1], worst[2]],
+                                purpose="mediate",
+                                agenda=f"Resolve severe rivalry ({worst[0]}) between {status_now[worst[1]]['name']} and {status_now[worst[2]]['name']}",
+                                brain=eff_brain,
+                                runner=runner,
+                                registry=eff_reg,
+                                tool_ctx=tctx,
+                                auto_approve=self._auto_approve_accords,
+                            ),
+                            timeout=150.0,
                         )
                         mediations.append(str(aud.get("id") or ""))
+                    except asyncio.TimeoutError:
+                        logger.warning("Proactive mediation audience timed out after 150s; releasing oversight lock")
                     except Exception:
                         logger.debug("Proactive mediation audience failed", exc_info=True)
 
