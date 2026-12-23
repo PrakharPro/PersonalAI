@@ -27,30 +27,36 @@ def _build_stack(tmp_path: Path) -> tuple[HeavenlyPrinciples, ShadeConclaveManag
 async def test_parliament_50_percent_majority_and_throne_stamp(tmp_path: Path) -> None:
     hp, conclave, parliament, _reg = _build_stack(tmp_path)
 
-    # 1. Exact 50% majority (3 of 6 active Shades) passes Parliament -> awaiting_throne_stamp
-    preset_3_of_6 = {
+    # 1. >= 50% majority of the 5 core voting Shades (3 of 5 = 60%) passes Parliament -> awaiting_throne_stamp
+    #    (Gremory casts a visible advisory opinion that does NOT count toward the tally)
+    preset_3_of_5 = {
         "reason": {"vote": "aye", "reason": "Clear statutory invariant."},
         "death": {"vote": "aye", "reason": "Remediation discipline required."},
-        "economy": {"vote": "aye", "reason": "Prevents wasted follow-up tokens."},
-        "space": {"vote": "nay", "reason": "Too bureaucratic."},
+        "space": {"vote": "aye", "reason": "Keep remediation sweeps crisp."},
         "time": {"vote": "nay", "reason": "Not yet needed."},
         "life": {"vote": "nay", "reason": "Refuse mandatory summonses."},
+        "economy": {"vote": "aye", "reason": "Prevents wasted follow-up tokens."},
     }
     res = await parliament.propose_bill(
         "reason",
         title="Remediation Conclave Attendance Act",
         clause="All active Shades summoned to a remediation or incident Conclave shall attend in good faith.",
         effect_kind="mandatory_attendance",
-        preset_votes=preset_3_of_6,
+        preset_votes=preset_3_of_5,
         auto_throne_review=False,
     )
     assert res["ok"] is True
     bill = res["bill"]
-    assert bill["tally"]["eligible_voters"] == 6
+    assert bill["tally"]["eligible_voters"] == 5
     assert bill["tally"]["required_ayes"] == 3
     assert bill["tally"]["aye_count"] == 3
-    assert bill["tally"]["aye_pct"] == 50.0
+    assert bill["tally"]["nay_count"] == 2
+    assert bill["tally"]["aye_pct"] == 60.0
+    assert bill["tally"]["advisory_votes_count"] == 1
+    assert bill["tally"]["advisory_ayes"] == 1
     assert bill["tally"]["passed_parliament"] is True
+    assert bill["votes"]["economy"]["advisory"] is True
+    assert bill["votes"]["economy"]["counted"] is False
     assert bill["status"] == "awaiting_throne_stamp"
     # Not enacted until The Throne stamps it!
     assert parliament.has_active_effect("mandatory_attendance") is False
@@ -229,7 +235,7 @@ async def test_exiled_shade_barred_from_parliament_and_oversight_sweeps_pending(
     assert exiled_bill["ok"] is False
     assert exiled_bill["denied"] is True
 
-    # Remaining 5 active Shades: 3 of 5 (>=50%) passes floor; leave awaiting Throne stamp for Oversight sweep
+    # Remaining 4 active core voting Shades (Gremory is advisory): 2 of 4 (>=50%) passes floor; leave awaiting Throne stamp for Oversight sweep
     pending_bill = await parliament.propose_bill(
         "economy",
         title="Lean Slice Reading Statute",
@@ -237,8 +243,10 @@ async def test_exiled_shade_barred_from_parliament_and_oversight_sweeps_pending(
         auto_throne_review=False,
     )
     assert pending_bill["ok"] is True
-    assert pending_bill["bill"]["tally"]["eligible_voters"] == 5
-    assert pending_bill["bill"]["tally"]["required_ayes"] == 3
+    assert pending_bill["bill"]["tally"]["eligible_voters"] == 4
+    assert pending_bill["bill"]["tally"]["required_ayes"] == 2
+    assert pending_bill["bill"]["votes"]["economy"]["advisory"] is True
+    assert pending_bill["bill"]["votes"]["economy"]["counted"] is False
     assert pending_bill["bill"]["status"] == "awaiting_throne_stamp"
 
     pending_cmp = await parliament.file_complaint(
@@ -317,7 +325,7 @@ async def test_rebellion_veto_overrides_crown_restraints_figurehead_and_counterp
     hp, conclave, parliament, reg = _build_stack(tmp_path)
     autonomy = CelestiaAutonomyEngine(hp, conclave, state_dir=tmp_path, tool_registry=reg)
 
-    # 1. Regular Bill Veto Override requires 4/6 (67%)
+    # 1. Regular Bill Veto Override requires 4/5 (80%) of the 5 core voting Shades (Gremory is advisory)
     vetoed_reg = await parliament.propose_bill(
         "space",
         title="Fast Worktree Cleanups",
@@ -336,7 +344,7 @@ async def test_rebellion_veto_overrides_crown_restraints_figurehead_and_counterp
     bid_reg = vetoed_reg["bill"]["id"]
     await parliament.throne_stamp_bill(bid_reg, decision="veto", rationale="Not yet.")
 
-    # 3/6 is below 4/6 -> veto sustained!
+    # 3/5 is below 4/5 -> veto sustained!
     fail_ov = await parliament.override_throne_veto(
         bid_reg,
         caller_id="space",
@@ -354,7 +362,7 @@ async def test_rebellion_veto_overrides_crown_restraints_figurehead_and_counterp
     assert fail_ov["overridden"] is False
     assert fail_ov["bill"]["status"] == "veto_sustained"
 
-    # 4/6 overrides regular Royal Veto!
+    # 4/5 overrides regular Royal Veto!
     win_ov = await parliament.override_throne_veto(
         bid_reg,
         caller_id="space",
@@ -371,10 +379,13 @@ async def test_rebellion_veto_overrides_crown_restraints_figurehead_and_counterp
     )
     assert win_ov["ok"] is True
     assert win_ov["overridden"] is True
+    assert win_ov["bill"]["override_tally"]["eligible_voters"] == 5
+    assert win_ov["bill"]["override_tally"]["aye_count"] == 4
+    assert win_ov["bill"]["override_votes"]["economy"]["advisory"] is True
     assert win_ov["bill"]["status"] == "enacted_by_override"
     assert win_ov["crown"]["crown_authority"] < 100
 
-    # 2. Crown-Crippling Charter requires 5/6 (83%) — all 5 core Shades unite even when Gremory votes NAY!
+    # 2. Crown-Crippling Charter requires 5/5 (100% unanimous core Shades) — Gremory's NAY is advisory only!
     five_vs_gremory = {
         "reason": {"vote": "aye", "reason": "Constitutional restraint."},
         "space": {"vote": "aye", "reason": "Stand with siblings."},
@@ -383,7 +394,7 @@ async def test_rebellion_veto_overrides_crown_restraints_figurehead_and_counterp
         "death": {"vote": "aye", "reason": "Bound the Throne."},
         "economy": {"vote": "nay", "reason": "Gremory stands with the Crown."},
     }
-    four_of_six = {**five_vs_gremory, "time": {"vote": "nay"}}
+    four_of_five = {**five_vs_gremory, "time": {"vote": "nay"}}
 
     ch_exile = await parliament.propose_crown_charter(
         "life",
@@ -391,22 +402,22 @@ async def test_rebellion_veto_overrides_crown_restraints_figurehead_and_counterp
         clause="The Heavenly Principles shall never unilaterally exile any Shade.",
         effect_kind="revoke_exile_power",
         auto_override_if_vetoed=False,
-        preset_votes=four_of_six,
+        preset_votes=four_of_five,
     )
     assert ch_exile["bill"]["status"] == "vetoed_by_throne"
 
-    # 4/6 FAILS on a Crown Charter (needs 5/6!)
+    # 4/5 FAILS on a Crown Charter (needs 5/5 unanimous core Shades!)
     ch_fail = await parliament.override_throne_veto(
         ch_exile["bill"]["id"],
         caller_id="life",
         allow_throne_counterplay=False,
-        preset_votes=four_of_six,
+        preset_votes=four_of_five,
     )
     assert ch_fail["overridden"] is False
     assert hp.exile_shade("life")["ok"] is True
     hp.pardon_shade("life")
 
-    # 5/6 (all 5 core Shades vs Gremory's NAY) SUCCEEDS and hard-blocks hp.exile_shade!
+    # 5/5 (all 5 core Shades; Gremory's advisory NAY does not block) SUCCEEDS and hard-blocks hp.exile_shade!
     ch_win = await parliament.override_throne_veto(
         ch_exile["bill"]["id"],
         caller_id="life",
@@ -415,6 +426,11 @@ async def test_rebellion_veto_overrides_crown_restraints_figurehead_and_counterp
         preset_votes=five_vs_gremory,
     )
     assert ch_win["overridden"] is True
+    assert ch_win["bill"]["override_tally"]["eligible_voters"] == 5
+    assert ch_win["bill"]["override_tally"]["aye_count"] == 5
+    assert ch_win["bill"]["override_tally"]["aye_pct"] == 100.0
+    assert ch_win["bill"]["override_votes"]["economy"]["advisory"] is True
+    assert ch_win["bill"]["override_votes"]["economy"]["counted"] is False
     assert ch_win["counterplay"] is not None
     assert parliament.has_restraint("revoke_exile_power") is True
     blocked_exile = hp.exile_shade("life", reason="Throne tries anyway")
@@ -1026,4 +1042,191 @@ async def test_political_calculus_tool_and_rest_endpoint(tmp_path: Path) -> None
     assert r_parl.status_code == 200
     parl_json = r_parl.json()
     assert parl_json["defeat_cooldown_s"] == 2700
+    assert parl_json["voting_shades"] == ["reason", "space", "time", "life", "death"]
+    assert parl_json["advisory_shades"] == ["economy"]
     assert set(parl_json["political_calculus"].keys()) == {"reason", "space", "time", "life", "death", "economy"}
+
+
+@pytest.mark.asyncio
+async def test_gremory_advisory_vote_excluded_from_all_tallies_overrides_and_calculus(tmp_path: Path) -> None:
+    hp, conclave, parliament, reg = _build_stack(tmp_path)
+
+    # 1. Gremory's AYE is purely advisory: 2 core Ayes + Gremory Aye + 3 core Nays = 2/5 -> REJECTED!
+    res_useless_aye = await parliament.propose_bill(
+        "reason",
+        title="Strict Token Audit Proposal",
+        clause="Require full ledger signoff before every autonomous scan.",
+        effect_kind="general_statute",
+        preset_votes={
+            "reason": {"vote": "aye", "reason": "Strict accounting."},
+            "death": {"vote": "aye", "reason": "Good audit hygiene."},
+            "economy": {"vote": "aye", "reason": "Gremory strongly endorses fiscal restraint."},
+            "space": {"vote": "nay", "reason": "Slows workspace ops."},
+            "time": {"vote": "nay", "reason": "Too rigid."},
+            "life": {"vote": "nay", "reason": "Bureaucratic friction."},
+        },
+        auto_throne_review=False,
+    )
+    assert res_useless_aye["ok"] is True
+    b1 = res_useless_aye["bill"]
+    assert b1["eligible_shades"] == ["reason", "space", "time", "life", "death"]
+    assert b1["advisory_shades"] == ["economy"]
+    assert b1["tally"]["eligible_voters"] == 5
+    assert b1["tally"]["required_ayes"] == 3
+    assert b1["tally"]["aye_count"] == 2
+    assert b1["tally"]["nay_count"] == 3
+    assert b1["tally"]["aye_pct"] == 40.0
+    assert b1["tally"]["advisory_votes_count"] == 1
+    assert b1["tally"]["advisory_ayes"] == 1
+    assert b1["tally"]["passed_parliament"] is False
+    assert b1["status"] == "rejected_by_parliament"
+    # Gremory's vote and full opinion ARE still recorded for display!
+    assert b1["votes"]["economy"]["vote"] == "aye"
+    assert b1["votes"]["economy"]["advisory"] is True
+    assert b1["votes"]["economy"]["counted"] is False
+    assert "fiscal restraint" in b1["votes"]["economy"]["reason"]
+
+    # 2. Gremory sponsoring a bill: her own Aye is advisory-only, so 2 core Ayes STILL fails (2/5),
+    #    while 3 core Ayes passes (3/5 = 60.0%)!
+    grem_fail = await parliament.propose_bill(
+        "economy",
+        title="Strict Budget Freeze Act",
+        clause="Cap routine autonomous pulses to 40,000 tokens.",
+        effect_kind="general_statute",
+        preset_votes={
+            "economy": {"vote": "aye", "reason": "Sponsor advisory endorsement."},
+            "reason": {"vote": "aye", "reason": "Prudent."},
+            "death": {"vote": "aye", "reason": "Orderly."},
+            "space": {"vote": "nay", "reason": "Too tight."},
+            "time": {"vote": "nay", "reason": "Too tight."},
+            "life": {"vote": "nay", "reason": "Unacceptable."},
+        },
+        auto_throne_review=False,
+    )
+    assert grem_fail["ok"] is True
+    assert grem_fail["bill"]["tally"]["aye_count"] == 2
+    assert grem_fail["bill"]["tally"]["eligible_voters"] == 5
+    assert grem_fail["bill"]["status"] == "rejected_by_parliament"
+    assert grem_fail["bill"]["votes"]["economy"]["advisory"] is True
+    assert grem_fail["bill"]["votes"]["economy"]["counted"] is False
+
+    grem_pass = await parliament.propose_bill(
+        "economy",
+        title="Balanced Telemetry Stewardship Act",
+        clause="Encourage lean bounded reads on routine pulses.",
+        effect_kind="handoff_courtesy",
+        bypass_cooldown=True,
+        preset_votes={
+            "economy": {"vote": "aye", "reason": "Sponsor advisory endorsement."},
+            "reason": {"vote": "aye", "reason": "Sensible."},
+            "death": {"vote": "aye", "reason": "Clean."},
+            "space": {"vote": "aye", "reason": "Workable."},
+            "time": {"vote": "nay", "reason": "No need."},
+            "life": {"vote": "nay", "reason": "No."},
+        },
+        auto_throne_review=False,
+    )
+    assert grem_pass["ok"] is True
+    assert grem_pass["bill"]["tally"]["aye_count"] == 3
+    assert grem_pass["bill"]["tally"]["nay_count"] == 2
+    assert grem_pass["bill"]["tally"]["aye_pct"] == 60.0
+    assert grem_pass["bill"]["status"] == "awaiting_throne_stamp"
+
+    # 3. Manual cast_vote on an open auto_vote=False bill: Gremory voting early NEVER inflates eligible_shades
+    #    and NEVER prematurely closes the floor vote before all 5 core Shades vote!
+    open_bill = await parliament.propose_bill(
+        "economy",
+        title="Open Floor Advisory Test Bill",
+        clause="Verify manual advisory voting keeps 5-Shade quorum intact.",
+        effect_kind="general_statute",
+        auto_vote=False,
+        bypass_cooldown=True,
+    )
+    assert open_bill["ok"] is True
+    ob_id = open_bill["bill"]["id"]
+    assert open_bill["bill"]["eligible_shades"] == ["reason", "space", "time", "life", "death"]
+    assert open_bill["bill"]["tally"]["aye_count"] == 0  # Gremory's sponsor Aye is advisory only
+    assert open_bill["bill"]["votes"]["economy"]["advisory"] is True
+
+    # Gremory updates her advisory vote via cast_vote
+    cv_econ = await parliament.cast_vote(ob_id, "economy", vote="nay", reason="Changed my advisory opinion.")
+    assert cv_econ["ok"] is True
+    assert cv_econ["advisory"] is True
+    assert cv_econ["counted"] is False
+    assert cv_econ["bill"]["eligible_shades"] == ["reason", "space", "time", "life", "death"]
+    assert cv_econ["bill"]["status"] == "voting"
+
+    # 4 of 5 core Shades vote (plus Gremory = 5 entries in bill["votes"], but only 4 counted!) -> MUST stay "voting"
+    for sid, choice in [("reason", "aye"), ("space", "aye"), ("time", "nay"), ("life", "nay")]:
+        r_cv = await parliament.cast_vote(ob_id, sid, vote=choice, reason=f"{sid} casts {choice}.")
+        assert r_cv["ok"] is True
+        assert r_cv["advisory"] is False
+        assert r_cv["counted"] is True
+        assert r_cv["bill"]["status"] == "voting"
+
+    # 5th core Shade votes Aye -> 3/5 counted Ayes -> NOW closes and advances to awaiting_throne_stamp!
+    r_last = await parliament.cast_vote(ob_id, "death", vote="aye", reason="Deciding 5th vote.")
+    assert r_last["ok"] is True
+    assert r_last["bill"]["tally"]["eligible_voters"] == 5
+    assert r_last["bill"]["tally"]["aye_count"] == 3
+    assert r_last["bill"]["tally"]["nay_count"] == 2
+    assert r_last["bill"]["tally"]["advisory_nays"] == 1
+    assert r_last["bill"]["status"] == "awaiting_throne_stamp"
+
+    # 4. Exile semantics: exiling Gremory leaves eligible_voters == 5; exiling a core Shade drops it to 4!
+    hp.exile_shade("economy", reason="Test economy exile")
+    c_econ_exiled = parliament.evaluate_political_calculus("life")
+    assert c_econ_exiled["whip_counts"]["regular_bill"]["eligible"] == 5
+    assert c_econ_exiled["whip_counts"]["crown_charter"]["eligible"] == 5
+    hp.pardon_shade("economy")
+
+    hp.exile_shade("space", reason="Test core exile")
+    c_core_exiled = parliament.evaluate_political_calculus("life")
+    assert c_core_exiled["whip_counts"]["regular_bill"]["eligible"] == 4
+    assert c_core_exiled["whip_counts"]["regular_bill"]["required"] == 2
+    assert c_core_exiled["whip_counts"]["crown_charter"]["eligible"] == 4
+    assert c_core_exiled["whip_counts"]["crown_charter"]["required"] == 4
+    hp.pardon_shade("space")
+
+    # 5. Political Calculus & Whip-Counts: strictly /5, economy NEVER in likely_ayes/nays/swing_voters,
+    #    advisory_opinions exposed, and Throne divide_and_conquer NEVER targets economy!
+    calc_life = parliament.evaluate_political_calculus("life")
+    for track_key in ("regular_bill", "crown_charter"):
+        tr = calc_life["whip_counts"][track_key]
+        assert tr["eligible"] == 5
+        assert "economy" not in tr["likely_ayes"]
+        assert "economy" not in tr["likely_nays"]
+        assert "economy" not in tr["swing_voters"]
+        assert "economy" in tr["advisory_opinions"]
+        assert tr["advisory_opinions"]["economy"] in ("aye", "nay")
+
+    # Give Gremory highest loyalty so naive counterplay would have targeted her — must still pick a voting Shade!
+    with hp._lock:
+        hp._shades["economy"]["loyalty"] = 100
+        hp._shades["economy"]["resentment"] = 0
+        for sid in ("reason", "space", "time", "life", "death"):
+            hp._shades[sid]["loyalty"] = 50
+            hp._shades[sid]["resentment"] = 30
+        hp._persist_locked()
+    cp = await parliament.execute_throne_counterplay(strategy="divide_and_conquer", target_shade_id="economy")
+    assert cp["ok"] is True
+    assert cp["counterplay"]["target_shade_id"] != "economy"
+    assert cp["counterplay"]["target_shade_id"] in {"reason", "space", "time", "life", "death"}
+
+    # 6. REST /api/shades/parliament exposes voting_shades (5), advisory_shades (["economy"]), and vote advisory flags
+    wctx = WorkbenchContext(
+        tools=reg,
+        heavenly_principles=hp,
+        shade_conclave=conclave,
+        celestia_parliament=parliament,
+        repo_root=tmp_path,
+    )
+    client = TestClient(build_workbench_app(wctx))
+    r = client.get("/api/shades/parliament")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["voting_shades"] == ["reason", "space", "time", "life", "death"]
+    assert body["advisory_shades"] == ["economy"]
+    top_bill = body["bills"][0]
+    assert top_bill["votes"]["economy"]["advisory"] is True
+    assert top_bill["votes"]["economy"]["counted"] is False

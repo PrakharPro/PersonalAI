@@ -1154,6 +1154,8 @@ export interface ParliamentVoteRecord {
   shade_name: string;
   vote: "aye" | "nay" | string;
   reason: string;
+  advisory?: boolean;
+  counted?: boolean;
   ts: string;
 }
 
@@ -1166,6 +1168,9 @@ export interface ParliamentBillTally {
   aye_pct: number;
   passed_parliament: boolean;
   passed_override?: boolean;
+  advisory_votes_count?: number;
+  advisory_ayes?: number;
+  advisory_nays?: number;
 }
 
 export interface ThroneCounterplayRecord {
@@ -1219,6 +1224,7 @@ export interface ParliamentBill {
   is_crown_charter?: boolean;
   is_restoration?: boolean;
   eligible_shades: string[];
+  advisory_shades?: string[];
   votes: Record<string, ParliamentVoteRecord>;
   tally: ParliamentBillTally;
   status:
@@ -1298,6 +1304,7 @@ export interface PoliticalWhipTrack {
   likely_ayes: string[];
   swing_voters: string[];
   likely_nays: string[];
+  advisory_opinions?: Record<string, string>;
   bill_id?: string | null;
 }
 
@@ -1353,6 +1360,8 @@ export interface ParliamentStatusResponse {
   regular_override_pct?: number;
   charter_override_pct?: number;
   requires_throne_stamp: boolean;
+  voting_shades?: string[];
+  advisory_shades?: string[];
   defeat_cooldown_s?: number;
   crown?: CrownStatus;
   active_laws_count: number;

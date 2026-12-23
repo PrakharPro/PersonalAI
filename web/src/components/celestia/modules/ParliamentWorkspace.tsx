@@ -119,7 +119,7 @@ function getWhipTrackStyle(status?: string): {
 
 function formatWhipTrackTooltip(label: string, track: PoliticalWhipTrack): string {
   const lines = [
-    `${label} (${track.effect_kind}): ${track.est_ayes}/${track.eligible} est. ayes (req ${track.required}) · ${track.status.replace(/_/g, " ")}`,
+    `${label} (${track.effect_kind}): ${track.est_ayes}/${track.eligible} est. ayes (req ${track.required}) · ${(track.status || "").replace(/_/g, " ")}`,
   ];
   if (track.likely_ayes?.length) {
     lines.push(`Likely Ayes: ${track.likely_ayes.map((id) => `@${id.replace(/^@/, "")}`).join(", ")}`);
@@ -129,6 +129,14 @@ function formatWhipTrackTooltip(label: string, track: PoliticalWhipTrack): strin
   }
   if (track.likely_nays?.length) {
     lines.push(`Likely Nays: ${track.likely_nays.map((id) => `@${id.replace(/^@/, "")}`).join(", ")}`);
+  }
+  const advEntries = Object.entries(track.advisory_opinions ?? {});
+  if (advEntries.length > 0) {
+    lines.push(
+      `Advisory opinion (not counted): ${advEntries
+        .map(([id, v]) => `@${id.replace(/^@/, "")} (${String(v).toUpperCase()})`)
+        .join(", ")}`
+    );
   }
   return lines.join("\n");
 }
@@ -450,8 +458,9 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                 />
               </div>
               <p className="text-[11.5px] truncate" style={{ color: "var(--cel-text-2)" }}>
-                &ge;50% + Throne Stamp · Override Royal Veto with <strong>4/6 (67%)</strong> regular or{" "}
-                <strong>5/6 (83%)</strong> Crown-Crippling Charter.
+                5 voting Shades: &ge;50% (<strong>3/5</strong>) + Throne Stamp · Override:{" "}
+                <strong>4/5 (80%)</strong> regular, <strong>5/5 (100%)</strong> Crown Charter ·{" "}
+                <span>Gremory: Advisory Only</span>
               </p>
             </div>
           </div>
@@ -700,7 +709,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
           <div className="flex items-center justify-between">
             <span className="text-[12.5px] font-semibold inline-flex items-center gap-1.5" style={{ color: "var(--cel-state-err)" }}>
               <Flame className="w-4 h-4" />
-              Launch Shade Rebellion / Constitutional Crown Charter (5/6 Overrides Royal Veto)
+              Launch Shade Rebellion / Constitutional Crown Charter (5/5 Core Shades Override Royal Veto)
             </span>
             <button type="button" onClick={() => setCharterOpen(false)} className="text-[11px]" style={{ color: "var(--cel-text-3)" }}>
               Close
@@ -802,7 +811,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                 checked={charterAutoOverride}
                 onChange={(e) => setCharterAutoOverride(e.target.checked)}
               />
-              <span>If The Throne vetoes, immediately trigger Palace Counterplay + 5/6 Override Roll-Call</span>
+              <span>If The Throne vetoes, immediately trigger Palace Counterplay + 5/5 Override Roll-Call</span>
             </label>
 
             <button
@@ -834,7 +843,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
         >
           <div className="flex items-center justify-between">
             <span className="text-[12.5px] font-semibold" style={{ color: "var(--cel-text-1)" }}>
-              Introduce Parliamentary Bill (&ge;50% Shade Floor Vote &rarr; Throne Stamp; 4/6 Overrides Veto)
+              Introduce Parliamentary Bill (&ge;50% of 5 Voting Shades = 3/5 &rarr; Throne Stamp; 4/5 Overrides Veto)
             </span>
             <button type="button" onClick={() => setBillOpen(false)} className="text-[11px]" style={{ color: "var(--cel-text-3)" }}>
               Close
@@ -1212,8 +1221,18 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                         <div className="flex items-center gap-2 min-w-0">
                           <EntityMedallion entityId={calc.shade_id} size={isCompact ? "xs" : "sm"} />
                           <div className="min-w-0">
-                            <div className="text-[12.5px] font-semibold truncate" style={{ color: "var(--cel-text-1)" }}>
-                              {calc.shade_name || visual.name}
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-[12.5px] font-semibold truncate" style={{ color: "var(--cel-text-1)" }}>
+                                {calc.shade_name || visual.name}
+                              </span>
+                              {(calc.shade_id === "economy" ||
+                                (parliament?.advisory_shades ?? []).includes(calc.shade_id)) && (
+                                <StatusChip
+                                  label="Advisory Seat"
+                                  tone="neutral"
+                                  title="Non-voting advisory seat: casts visible opinion/intention only, never counted in the 5-Shade tally."
+                                />
+                              )}
                             </div>
                             <div
                               className="text-[10.5px] truncate"
@@ -1512,7 +1531,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
               </h3>
             </div>
             <span className="font-mono text-[10.5px]" style={{ color: "var(--cel-text-3)" }}>
-              Floor: &ge;50% · Override: 4/6 Regular / 5/6 Crown Charter
+              5 Voting Shades: Floor 3/5 · Override 4/5 Regular / 5/5 Crown Charter · Gremory Advisory
             </span>
           </div>
 
@@ -1600,40 +1619,88 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                       </div>
                     )}
 
-                    {/* Individual Shade Roll-Call Votes */}
+                    {/* Individual Shade Roll-Call Votes (5 Counted Voting Shades + Advisory Opinion) */}
                     <div className={`grid gap-1.5 ${isCompact ? "grid-cols-1" : "grid-cols-2 lg:grid-cols-3"}`}>
-                      {Object.values(activeVotes).map((v) => {
-                        const isAye = v.vote === "aye";
-                        return (
-                          <div
-                            key={v.shade_id}
-                            className="px-2 py-1.5 rounded border text-[11px] flex items-start gap-2"
-                            style={{
-                              backgroundColor: "var(--cel-surface)",
-                              borderColor: isAye ? "var(--cel-state-ok-line)" : "var(--cel-state-err-line)",
-                            }}
-                          >
-                            <EntityMedallion entityId={v.shade_id} size="xs" />
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center justify-between gap-1">
-                                <span className="font-medium" style={{ color: "var(--cel-text-1)" }}>
-                                  {v.shade_name}
-                                </span>
-                                <span
-                                  className="font-mono text-[10px] inline-flex items-center gap-0.5 font-semibold"
-                                  style={{ color: isAye ? "var(--cel-state-ok)" : "var(--cel-state-err)" }}
-                                >
-                                  {isAye ? <ThumbsUp className="w-2.5 h-2.5" /> : <ThumbsDown className="w-2.5 h-2.5" />}
-                                  {v.vote.toUpperCase()}
-                                </span>
+                      {Object.values(activeVotes)
+                        .slice()
+                        .sort((a, b) => {
+                          const aAdv =
+                            a.advisory === true ||
+                            a.counted === false ||
+                            (bill.advisory_shades?.includes(a.shade_id) ?? false);
+                          const bAdv =
+                            b.advisory === true ||
+                            b.counted === false ||
+                            (bill.advisory_shades?.includes(b.shade_id) ?? false);
+                          return Number(aAdv) - Number(bAdv);
+                        })
+                        .map((v) => {
+                          const isAye = v.vote === "aye";
+                          const isAdvisory =
+                            v.advisory === true ||
+                            v.counted === false ||
+                            (bill.advisory_shades?.includes(v.shade_id) ?? false);
+                          return (
+                            <div
+                              key={v.shade_id}
+                              className={`px-2 py-1.5 rounded border text-[11px] flex items-start gap-2 ${
+                                isAdvisory ? "border-dashed opacity-85" : ""
+                              }`}
+                              style={{
+                                backgroundColor: isAdvisory ? "var(--cel-deck)" : "var(--cel-surface)",
+                                borderColor: isAdvisory
+                                  ? "var(--cel-hairline)"
+                                  : isAye
+                                  ? "var(--cel-state-ok-line)"
+                                  : "var(--cel-state-err-line)",
+                              }}
+                              title={
+                                isAdvisory
+                                  ? `${v.shade_name}'s non-binding advisory opinion (not counted in the ${activeTally.eligible_voters}-Shade tally).`
+                                  : undefined
+                              }
+                            >
+                              <EntityMedallion entityId={v.shade_id} size="xs" />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center justify-between gap-1 flex-wrap">
+                                  <div className="flex items-center gap-1 min-w-0">
+                                    <span className="font-medium truncate" style={{ color: "var(--cel-text-1)" }}>
+                                      {v.shade_name}
+                                    </span>
+                                    {isAdvisory && (
+                                      <span
+                                        className="font-mono text-[9px] uppercase tracking-[0.04em] px-1 py-0.5 rounded border whitespace-nowrap"
+                                        style={{
+                                          color: "var(--cel-text-3)",
+                                          backgroundColor: "var(--cel-surface)",
+                                          borderColor: "var(--cel-hairline)",
+                                        }}
+                                      >
+                                        Advisory &middot; Not Counted
+                                      </span>
+                                    )}
+                                  </div>
+                                  <span
+                                    className="font-mono text-[10px] inline-flex items-center gap-0.5 font-semibold"
+                                    style={{
+                                      color: isAdvisory
+                                        ? "var(--cel-text-2)"
+                                        : isAye
+                                        ? "var(--cel-state-ok)"
+                                        : "var(--cel-state-err)",
+                                    }}
+                                  >
+                                    {isAye ? <ThumbsUp className="w-2.5 h-2.5" /> : <ThumbsDown className="w-2.5 h-2.5" />}
+                                    {v.vote.toUpperCase()}
+                                  </span>
+                                </div>
+                                <p className="text-[10.5px] line-clamp-2" style={{ color: "var(--cel-text-3)" }} title={v.reason}>
+                                  {v.reason}
+                                </p>
                               </div>
-                              <p className="text-[10.5px] line-clamp-2" style={{ color: "var(--cel-text-3)" }} title={v.reason}>
-                                {v.reason}
-                              </p>
                             </div>
-                          </div>
-                        );
-                      })}
+                          );
+                        })}
                     </div>
 
                     {/* Throne Final Stamp Controls */}

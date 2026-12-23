@@ -1214,8 +1214,8 @@ class CelestiaAutonomyEngine:
                     + "\nAct autonomously within your active unstripped authorities if warranted: "
                     "wield your tools directly (autonomous mutations are automatically checkpointed and audited), "
                     "post/claim/resolve items on `celestia_blackboard`, consult/handoff to a peer via `shade_consult` / `shade_handoff`, "
-                    "summon a private conclave via `shade_meeting`, propose a Parliamentary statute via `propose_parliament_bill` (>=50% Shade vote + Throne stamp), "
-                    "challenge The Throne with a Constitutional Demand via `propose_crown_charter` / `override_throne_veto` (4/6 regular, 5/6 Crown Charter to compel compliance), "
+                    "summon a private conclave via `shade_meeting`, propose a Parliamentary statute via `propose_parliament_bill` (>=50% of the 5 core voting Shades = 3/5 + Throne stamp; Gremory's vote is advisory only), "
+                    "challenge The Throne with a Constitutional Demand via `propose_crown_charter` / `override_throne_veto` (4/5 regular, 5/5 unanimous Crown Charter to compel compliance), "
                     "or lodge a formal grievance with The Throne via `file_throne_complaint`. If nothing needs action, reply `NO_ACTION`."
                 )
                 exec_source = "autonomous_pulse"

@@ -105,6 +105,10 @@ COOLDOWN_EXEMPT_ACTORS: Final[frozenset[str]] = frozenset(
     {"user", "human", "heavenly_principles", "hp", "throne", "sovereign"}
 )
 
+# Non-voting advisory Shades: they may participate on the floor, cast a display-only opinion/intention vote,
+# and sponsor fiscal statutes, but their ballot NEVER counts toward Parliamentary tallies, overrides, or whip-counts.
+ADVISORY_ONLY_SHADES: Final[frozenset[str]] = frozenset({"economy"})
+
 SHARED_PAIN_EFFECTS: Final[frozenset[str]] = frozenset(
     {
         "soft_cap_adjustment",
@@ -457,15 +461,20 @@ class CelestiaParliamentEngine:
             bills_copy = list(reversed([dict(b) for b in self._bills]))[:40]
             complaints_copy = list(reversed([dict(c) for c in self._complaints]))[:40]
             defeat_cooldown_s = int(self._defeat_cooldown_s)
-        # Compute political calculus outside self._lock to maintain strict lock order (hp._lock -> parliament._lock)
+        # Compute shade electorate & political calculus outside self._lock to maintain strict lock order (hp._lock -> parliament._lock)
+        shades_snap = self._snapshot_shades()
+        voting_shades = self._active_voting_shades(shades_snap)
+        advisory_shades = self._active_advisory_shades(shades_snap)
         political_calculus = self.get_all_political_calculus()
         return {
             "ok": True,
-            "majority_rule": ">=50% + Throne Stamp | Override: 4/6 (67%) regular, 5/6 (83%) Crown Charter",
+            "majority_rule": ">=50% of 5 voting Shades (3/5) + Throne Stamp | Override: 4/5 (80%) regular, 5/5 (100%) Crown Charter | Gremory: Advisory Only",
             "majority_threshold_pct": 50,
-            "regular_override_pct": 67,
-            "charter_override_pct": 83,
+            "regular_override_pct": 80,
+            "charter_override_pct": 100,
             "requires_throne_stamp": not crown["veto_silenced"],
+            "voting_shades": voting_shades,
+            "advisory_shades": advisory_shades,
             "defeat_cooldown_s": defeat_cooldown_s,
             "crown": crown,
             "active_laws_count": len(active_laws),
@@ -488,6 +497,43 @@ class CelestiaParliamentEngine:
     def _snapshot_shades(self) -> dict[str, dict[str, Any]]:
         """Read all 6 Shades + soft_cap summaries without recursing through hp.get_status()."""
         return {sid: self._hp.get_shade(sid) for sid in SHADE_IDS}
+
+    @staticmethod
+    def _active_voting_shades(status_map: Mapping[str, Mapping[str, Any]]) -> list[str]:
+        """Non-exiled Shades whose ballots count in Parliamentary tallies (the 5 core Shades)."""
+        return [
+            sid
+            for sid in SHADE_IDS
+            if sid not in ADVISORY_ONLY_SHADES and str((status_map.get(sid) or {}).get("status") or "active") != "exiled"
+        ]
+
+    @staticmethod
+    def _active_advisory_shades(status_map: Mapping[str, Mapping[str, Any]]) -> list[str]:
+        """Non-exiled Shades holding a display-only advisory seat (Gremory)."""
+        return [
+            sid
+            for sid in SHADE_IDS
+            if sid in ADVISORY_ONLY_SHADES and str((status_map.get(sid) or {}).get("status") or "active") != "exiled"
+        ]
+
+    @staticmethod
+    def _build_vote_record(
+        shade_id: str,
+        vote: str,
+        reason: str,
+        *,
+        shade_name: str | None = None,
+    ) -> dict[str, Any]:
+        is_adv = shade_id in ADVISORY_ONLY_SHADES
+        return {
+            "shade_id": shade_id,
+            "shade_name": shade_name or SHADE_DOSSIERS[shade_id]["name"],
+            "vote": vote,
+            "reason": str(reason).strip()[:200],
+            "advisory": is_adv,
+            "counted": not is_adv,
+            "ts": _now_iso(),
+        }
 
     def _count_denials_today(
         self,
@@ -779,11 +825,13 @@ class CelestiaParliamentEngine:
         eligible_shades: Sequence[str],
         all_shades: Mapping[str, Mapping[str, Any]],
         denials_by_shade: Mapping[str, int],
+        advisory_shades: Sequence[str] = (),
         bill_id: str | None = None,
     ) -> dict[str, Any]:
+        voting_shades = [vid for vid in eligible_shades if vid not in ADVISORY_ONLY_SHADES]
         likely_ayes: list[str] = []
         nay_scored: list[tuple[int, str]] = []
-        for vid in eligible_shades:
+        for vid in voting_shades:
             sc_val, vote, _reason = self._score_shade_vote(
                 vid,
                 sponsor_id=sponsor_id,
@@ -798,16 +846,25 @@ class CelestiaParliamentEngine:
                 likely_ayes.append(vid)
             else:
                 nay_scored.append((sc_val, vid))
+
+        advisory_opinions: dict[str, str] = {}
+        for aid in advisory_shades:
+            _sc_a, vote_a, _reason_a = self._score_shade_vote(
+                aid,
+                sponsor_id=sponsor_id,
+                title=title,
+                clause=clause,
+                effect_kind=effect_kind,
+                effect_params=effect_params,
+                shades_snapshot=all_shades,
+                denials_by_shade=denials_by_shade,
+            )
+            advisory_opinions[aid] = vote_a
+
         nay_scored.sort(key=lambda pair: (-pair[0], pair[1]))
         likely_nays = [vid for _, vid in nay_scored]
-        non_econ_nays = [
-            (s, v)
-            for s, v in nay_scored
-            if not (v == "economy" and effect_kind in ("raise_or_abolish_soft_caps", "soft_cap_adjustment", "silence_sovereign_veto"))
-        ]
-        swing_pool = non_econ_nays or nay_scored
-        within_14 = [v for s, v in swing_pool if (5 - s) <= 14]
-        swing_voters = within_14 if within_14 else [v for _, v in swing_pool[:2]]
+        within_14 = [v for s, v in nay_scored if (5 - s) <= 14]
+        swing_voters = within_14 if within_14 else [v for _, v in nay_scored[:2]]
 
         est_ayes = len(likely_ayes)
         est_nays = len(likely_nays)
@@ -821,7 +878,7 @@ class CelestiaParliamentEngine:
 
         track: dict[str, Any] = {
             "effect_kind": effect_kind,
-            "eligible": len(eligible_shades),
+            "eligible": len(voting_shades),
             "required": req,
             "est_ayes": est_ayes,
             "est_nays": est_nays,
@@ -829,6 +886,7 @@ class CelestiaParliamentEngine:
             "likely_ayes": likely_ayes,
             "swing_voters": swing_voters,
             "likely_nays": likely_nays,
+            "advisory_opinions": advisory_opinions,
         }
         if bill_id is not None:
             track["bill_id"] = bill_id
@@ -920,8 +978,9 @@ class CelestiaParliamentEngine:
         veto_pts = 10 if my_vetoed_bill is not None else 0
         blocked_value = min(30, bb_high_pts + bb_norm_pts + denial_pts + status_pts + veto_pts)
 
-        # Factor 2: Whip-Counts across regular_bill, crown_charter, veto_override
-        eligible_shades = [sid for sid in SHADE_IDS if str(all_shades[sid].get("status") or "active") != "exiled"]
+        # Factor 2: Whip-Counts across regular_bill, crown_charter, veto_override (5 core voting Shades only; Gremory is advisory)
+        eligible_shades = self._active_voting_shades(all_shades)
+        advisory_shades = self._active_advisory_shades(all_shades)
         n_elig = max(1, len(eligible_shades))
         clean_target_action = str(target_action or "").strip().lower() or None
         clean_target_eff = str(target_effect_kind or "").strip().lower() or None
@@ -951,6 +1010,7 @@ class CelestiaParliamentEngine:
             ),
             required=math.ceil(n_elig * 0.5),
             eligible_shades=eligible_shades,
+            advisory_shades=advisory_shades,
             all_shades=all_shades,
             denials_by_shade=denials_by_shade,
         )
@@ -972,6 +1032,7 @@ class CelestiaParliamentEngine:
             clause=f"Bind The Throne under constitutional restraint [{ch_eff}] by Shade supermajority.",
             required=math.ceil(n_elig * (5.0 / 6.0)),
             eligible_shades=eligible_shades,
+            advisory_shades=advisory_shades,
             all_shades=all_shades,
             denials_by_shade=denials_by_shade,
         )
@@ -993,6 +1054,7 @@ class CelestiaParliamentEngine:
                 clause=str(my_vetoed_bill.get("clause") or ""),
                 required=ov_req,
                 eligible_shades=eligible_shades,
+                advisory_shades=advisory_shades,
                 all_shades=all_shades,
                 denials_by_shade=denials_by_shade,
                 bill_id=str(my_vetoed_bill.get("id") or ""),
@@ -1618,21 +1680,17 @@ class CelestiaParliamentEngine:
             if preset_votes and sid in preset_votes:
                 pv = preset_votes[sid]
                 v_choice = "aye" if str(pv.get("vote") or "aye").strip().lower() in ("aye", "yes", "approve", "for") else "nay"
-                votes[sid] = {
-                    "shade_id": sid,
-                    "shade_name": SHADE_DOSSIERS[sid]["name"],
-                    "vote": v_choice,
-                    "reason": str(pv.get("reason") or f"Cast {v_choice.upper()}.").strip()[:200],
-                    "ts": _now_iso(),
-                }
+                votes[sid] = self._build_vote_record(
+                    sid,
+                    v_choice,
+                    str(pv.get("reason") or f"Cast {v_choice.upper()}."),
+                )
             elif sid == sponsor_id:
-                votes[sid] = {
-                    "shade_id": sid,
-                    "shade_name": SHADE_DOSSIERS[sid]["name"],
-                    "vote": "aye",
-                    "reason": str(bill.get("rationale") or f"Sponsored [{title[:60]}].").strip()[:200],
-                    "ts": _now_iso(),
-                }
+                votes[sid] = self._build_vote_record(
+                    sid,
+                    "aye",
+                    str(bill.get("rationale") or f"Sponsored [{title[:60]}]."),
+                )
 
         remaining = [sid for sid in eligible_voters if sid not in votes]
         if not remaining:
@@ -1648,13 +1706,7 @@ class CelestiaParliamentEngine:
                 else:
                     vc = "nay" if "nay" in str(res_v).lower() else "aye"
                     vr = str(res_v or f"Voted {vc}.").strip()[:200]
-                votes[sid] = {
-                    "shade_id": sid,
-                    "shade_name": SHADE_DOSSIERS[sid]["name"],
-                    "vote": vc,
-                    "reason": vr,
-                    "ts": _now_iso(),
-                }
+                votes[sid] = self._build_vote_record(sid, vc, vr)
             return votes
 
         # Single ultra-frugal batched nano LLM call for all remaining Shade floor votes (<600 tokens total!)
@@ -1668,8 +1720,13 @@ class CelestiaParliamentEngine:
                     bond = int((sh.get("bonds") or {}).get(sponsor_id, 0)) if sponsor_id in SHADE_IDS else 0
                     sc_v = sh.get("soft_cap") or {}
                     v_den = self._count_denials_today(sid, sh)
+                    adv_tag = (
+                        " [NON-VOTING ADVISORY OPINION — display of intention only, NOT counted in the 5-Shade tally]"
+                        if sid in ADVISORY_ONLY_SHADES
+                        else ""
+                    )
                     roster_lines.append(
-                        f"- `{sid}` ({sh['name']}, {sh['title']}): lens=\"{sh['cognitive_bias']}\", "
+                        f"- `{sid}` ({sh['name']}, {sh['title']}){adv_tag}: lens=\"{sh['cognitive_bias']}\", "
                         f"status={sh['status']}, resentment={sh['resentment']}, bond_with_sponsor={bond:+d}, "
                         f"over_soft_cap={bool(sc_v.get('over_daily_soft_cap'))}, denials_today={v_den}"
                     )
@@ -1687,7 +1744,8 @@ class CelestiaParliamentEngine:
                     f"Title: {title}\n"
                     f"Statute Clause: {clause}\n"
                     f"Effect Kind: {effect_kind}\n\n"
-                    "Each eligible Shade below votes independently (`aye` or `nay`) true to their philosophy, domain, shared soft-cap pain, sponsor credibility/cry-wolf record, and bond with the sponsor:\n"
+                    "Only the 5 core Shades hold counted votes; Gremory (`economy`) casts a non-voting advisory opinion.\n"
+                    "Each Shade below states `aye` or `nay` true to their philosophy, domain, shared soft-cap pain, sponsor credibility/cry-wolf record, and bond with the sponsor:\n"
                     + "\n".join(roster_lines)
                     + '\n\nRespond JSON only mapping each shade_id to {"vote": "aye"|"nay", "reason": "1 sharp sentence in character"}:'
                 )
@@ -1719,13 +1777,7 @@ class CelestiaParliamentEngine:
                             if raw_c in ("aye", "nay", "yes", "no"):
                                 vc = "aye" if raw_c in ("aye", "yes") else "nay"
                                 vr = str(entry.get("reason") or f"Voted {vc}.").strip()[:200]
-                                votes[sid] = {
-                                    "shade_id": sid,
-                                    "shade_name": SHADE_DOSSIERS[sid]["name"],
-                                    "vote": vc,
-                                    "reason": vr,
-                                    "ts": _now_iso(),
-                                }
+                                votes[sid] = self._build_vote_record(sid, vc, vr)
             except Exception:
                 logger.debug("Parliament batched LLM vote fell back to deterministic dossier vote", exc_info=True)
 
@@ -1739,13 +1791,7 @@ class CelestiaParliamentEngine:
                     effect_kind=effect_kind,
                     effect_params=effect_params,
                 )
-                votes[sid] = {
-                    "shade_id": sid,
-                    "shade_name": SHADE_DOSSIERS[sid]["name"],
-                    "vote": vc,
-                    "reason": vr,
-                    "ts": _now_iso(),
-                }
+                votes[sid] = self._build_vote_record(sid, vc, vr)
         return votes
 
     @staticmethod
@@ -1756,9 +1802,21 @@ class CelestiaParliamentEngine:
         is_crown_charter: bool = False,
     ) -> dict[str, Any]:
         eff_elig = max(1, int(eligible_count))
-        ayes = sum(1 for v in votes.values() if str(v.get("vote") or "").lower() == "aye")
-        nays = sum(1 for v in votes.values() if str(v.get("vote") or "").lower() == "nay")
-        required_ayes = math.ceil(eff_elig * 0.5)  # >= 50% (e.g. 3 of 6, 3 of 5, 2 of 4)
+        counted_votes = [
+            v
+            for sid, v in votes.items()
+            if sid not in ADVISORY_ONLY_SHADES and not bool(v.get("advisory"))
+        ]
+        advisory_votes = [
+            v
+            for sid, v in votes.items()
+            if sid in ADVISORY_ONLY_SHADES or bool(v.get("advisory"))
+        ]
+        ayes = sum(1 for v in counted_votes if str(v.get("vote") or "").lower() == "aye")
+        nays = sum(1 for v in counted_votes if str(v.get("vote") or "").lower() == "nay")
+        advisory_ayes = sum(1 for v in advisory_votes if str(v.get("vote") or "").lower() == "aye")
+        advisory_nays = sum(1 for v in advisory_votes if str(v.get("vote") or "").lower() == "nay")
+        required_ayes = math.ceil(eff_elig * 0.5)  # >= 50% of voting Shades (e.g. 3 of 5, 2 of 4)
         required_override_ayes = (
             math.ceil(eff_elig * (5.0 / 6.0))
             if is_crown_charter
@@ -1775,6 +1833,9 @@ class CelestiaParliamentEngine:
             "aye_pct": aye_pct,
             "passed_parliament": passed,
             "passed_override": ayes >= required_override_ayes,
+            "advisory_votes_count": len(advisory_votes),
+            "advisory_ayes": advisory_ayes,
+            "advisory_nays": advisory_nays,
         }
 
     async def propose_bill(
@@ -1857,9 +1918,11 @@ class CelestiaParliamentEngine:
                     }
 
         status_map = self._snapshot_shades()
-        eligible = [sid for sid in SHADE_IDS if status_map[sid]["status"] != "exiled"]
+        eligible = self._active_voting_shades(status_map)
+        advisory = self._active_advisory_shades(status_map)
         if not eligible:
-            return {"ok": False, "error": "No active non-exiled Shades available to form a Parliamentary quorum."}
+            return {"ok": False, "error": "No active non-exiled voting Shades available to form a Parliamentary quorum."}
+        floor_participants = eligible + advisory
 
         bill_id = f"bill_{uuid.uuid4().hex[:8]}"
         is_restoration = eff_kind == "restore_crown_authority"
@@ -1877,6 +1940,7 @@ class CelestiaParliamentEngine:
             "is_crown_charter": is_crown_charter,
             "is_restoration": is_restoration,
             "eligible_shades": eligible,
+            "advisory_shades": advisory,
             "votes": {},
             "tally": self._tally_bill_votes({}, len(eligible), is_crown_charter=is_crown_charter),
             "status": "voting",
@@ -1892,14 +1956,13 @@ class CelestiaParliamentEngine:
         }
 
         if not auto_vote:
-            if canon_sponsor in eligible:
-                bill["votes"][canon_sponsor] = {
-                    "shade_id": canon_sponsor,
-                    "shade_name": sponsor_name,
-                    "vote": "aye",
-                    "reason": bill["rationale"][:200] or f"Sponsored [{clean_title}].",
-                    "ts": _now_iso(),
-                }
+            if canon_sponsor in floor_participants:
+                bill["votes"][canon_sponsor] = self._build_vote_record(
+                    canon_sponsor,
+                    "aye",
+                    bill["rationale"][:200] or f"Sponsored [{clean_title}].",
+                    shade_name=sponsor_name,
+                )
             bill["tally"] = self._tally_bill_votes(bill["votes"], len(eligible), is_crown_charter=is_crown_charter)
             with self._lock:
                 self._bills.append(bill)
@@ -1910,7 +1973,7 @@ class CelestiaParliamentEngine:
 
         votes = await self._collect_floor_votes(
             bill,
-            eligible,
+            floor_participants,
             brain=brain,
             runner=runner,
             preset_votes=preset_votes,
@@ -1989,6 +2052,8 @@ class CelestiaParliamentEngine:
 
         should_throne_review = False
         became_rejected = False
+        is_advisory = canon in ADVISORY_ONLY_SHADES
+        shades_snap = self._snapshot_shades()
         with self._lock:
             bill = next((b for b in self._bills if b.get("id") == bid), None)
             if bill is None:
@@ -1996,26 +2061,33 @@ class CelestiaParliamentEngine:
             if bill.get("status") not in ("voting", "awaiting_throne_stamp"):
                 return {"ok": False, "error": f"Bill '{bid}' is already closed ({bill.get('status')})."}
             prev_status = str(bill.get("status") or "")
-            eligible = list(bill.get("eligible_shades") or [sid for sid in SHADE_IDS if self._hp.get_shade(sid)["status"] != "exiled"])
-            if canon not in eligible:
-                eligible.append(canon)
-                bill["eligible_shades"] = eligible
-            bill["votes"][canon] = {
-                "shade_id": canon,
-                "shade_name": v_shade["name"],
-                "vote": clean_vote,
-                "reason": str(reason or f"{v_shade['name']} voted {clean_vote.upper()}.").strip()[:200],
-                "ts": _now_iso(),
-            }
+            raw_eligible = list(bill.get("eligible_shades") or self._active_voting_shades(shades_snap))
+            eligible = [sid for sid in raw_eligible if sid not in ADVISORY_ONLY_SHADES]
+            if not eligible:
+                eligible = self._active_voting_shades(shades_snap)
+            advisory_list = list(bill.get("advisory_shades") or self._active_advisory_shades(shades_snap))
+            if is_advisory:
+                if canon not in advisory_list:
+                    advisory_list.append(canon)
+                bill["advisory_shades"] = advisory_list
+            else:
+                if canon not in eligible:
+                    eligible.append(canon)
+            bill["eligible_shades"] = eligible
+            bill["votes"][canon] = self._build_vote_record(
+                canon,
+                clean_vote,
+                str(reason or f"{v_shade['name']} voted {clean_vote.upper()}."),
+                shade_name=v_shade["name"],
+            )
             tally = self._tally_bill_votes(bill["votes"], len(eligible), is_crown_charter=bool(bill.get("is_crown_charter")))
             bill["tally"] = tally
             bill["ts_updated"] = _now_iso()
-            if auto_advance_if_complete and len(bill["votes"]) >= len(eligible):
+            counted_cast = sum(1 for sid in eligible if sid in bill["votes"])
+            if auto_advance_if_complete and counted_cast >= len(eligible):
                 bill["status"] = "awaiting_throne_stamp" if tally["passed_parliament"] else "rejected_by_parliament"
                 should_throne_review = bool(tally["passed_parliament"] and auto_throne_review)
                 became_rejected = (not tally["passed_parliament"]) and prev_status != "rejected_by_parliament"
-            elif tally["passed_parliament"] and bill["status"] == "voting" and auto_advance_if_complete and len(bill["votes"]) >= len(eligible):
-                bill["status"] = "awaiting_throne_stamp"
             snap = json.loads(json.dumps(bill))
             self._persist_locked()
 
@@ -2033,10 +2105,13 @@ class CelestiaParliamentEngine:
                     reason=f"'{snap.get('title', bid)}' rejected on Parliament floor.",
                 )
 
-        self._emit("celestia.parliament.vote_cast", {"bill": snap, "voter": canon, "vote": clean_vote})
+        self._emit(
+            "celestia.parliament.vote_cast",
+            {"bill": snap, "voter": canon, "vote": clean_vote, "advisory": is_advisory, "counted": not is_advisory},
+        )
         if should_throne_review:
             return await self.throne_stamp_bill(bid, decision=None, actor="heavenly_principles", brain=brain, runner=runner)
-        return {"ok": True, "bill": snap}
+        return {"ok": True, "advisory": is_advisory, "counted": not is_advisory, "bill": snap}
 
     # ------------------------------------------------------------------
     # Royal Assent — Final Stamp of Approval from The Throne
@@ -2207,7 +2282,7 @@ class CelestiaParliamentEngine:
                     "ok": False,
                     "error": (
                         f"PARLIAMENT_MAJORITY_REQUIRED: Bill '{bid}' only secured {tally.get('aye_count', 0)}/"
-                        f"{tally.get('eligible_voters', 6)} Ayes ({tally.get('aye_pct', 0)}%) — below the >=50% threshold."
+                        f"{tally.get('eligible_voters', 5)} Ayes ({tally.get('aye_pct', 0)}%) — below the >=50% threshold."
                     ),
                     "bill": dict(bill),
                 }
@@ -2247,8 +2322,8 @@ class CelestiaParliamentEngine:
                     from core.brain import BrainContext, _parse_json_object
 
                     vote_lines = "\n".join(
-                        f"- {v['shade_name']}: {v['vote'].upper()} — {v['reason']}"
-                        for v in (bill_snap.get("votes") or {}).values()
+                        f"- {v['shade_name']}{' [ADVISORY · NOT COUNTED]' if (v.get('advisory') or sid in ADVISORY_ONLY_SHADES) else ''}: {v['vote'].upper()} — {v['reason']}"
+                        for sid, v in (bill_snap.get("votes") or {}).items()
                     )
                     t_prompt = (
                         f"As The Heavenly Principles, decide whether to grant your Final Stamp of Approval (`approve`) or Royal Veto (`veto`) "
@@ -2444,6 +2519,7 @@ class CelestiaParliamentEngine:
     ) -> dict[str, Any]:
         """The Heavenly Principles plays political counter-maneuvers to defend Crown Authority."""
         status_map = self._snapshot_shades()
+        active_voters = self._active_voting_shades(status_map)
         active = [sid for sid in SHADE_IDS if status_map[sid]["status"] != "exiled"]
         if not active:
             return {"ok": False, "error": "No active Shades available for counterplay."}
@@ -2452,18 +2528,20 @@ class CelestiaParliamentEngine:
         eff_target = self._hp.resolve_shade_alias(target_shade_id) if target_shade_id else None
         rationale = ""
 
-        # Identify best swing voter (highest loyalty / lowest resentment among non-economy AYE voters, or any active Shade)
+        # Identify best swing voter strictly among voting Shades (never waste Palace favor on Gremory's advisory seat!)
         prior_votes = (bill.get("votes") if isinstance(bill, Mapping) else None) or {}
         aye_voters = [
             sid for sid, v in prior_votes.items()
-            if sid in active and str(v.get("vote") or "").lower() == "aye"
+            if sid in active_voters and str(v.get("vote") or "").lower() == "aye"
         ]
-        swing_pool = [sid for sid in aye_voters if sid != (bill.get("sponsor_id") if bill else None)] or active
+        swing_pool = [sid for sid in aye_voters if sid != (bill.get("sponsor_id") if bill else None)] or active_voters or active
         best_swing = max(
             swing_pool,
             key=lambda sid: (int(status_map[sid].get("loyalty") or 0) - int(status_map[sid].get("resentment") or 0)),
         )
-        punished = [sid for sid in active if status_map[sid]["status"] in ("censured", "stripped")]
+        punished = [sid for sid in active_voters if status_map[sid]["status"] in ("censured", "stripped")] or [
+            sid for sid in active if status_map[sid]["status"] in ("censured", "stripped")
+        ]
 
         if eff_strategy not in VALID_COUNTERPLAY_STRATEGIES:
             if runner is not None:
@@ -2482,7 +2560,7 @@ class CelestiaParliamentEngine:
                     roster = "\n".join(
                         f"- {sid} ({status_map[sid]['name']}): status={status_map[sid]['status']}, "
                         f"loyalty={status_map[sid]['loyalty']}, resentment={status_map[sid]['resentment']}"
-                        for sid in active
+                        for sid in (active_voters or active)
                     )
                     b_title = str(bill.get("title") or "Shade Coalition Charter") if bill else "Shade Coalition"
                     cp_prompt = (
@@ -2560,6 +2638,8 @@ class CelestiaParliamentEngine:
                 self._persist_locked()
             return {"ok": True, "counterplay": rec, "restoration_result": rest_bill, "crown": self.get_crown_status()}
 
+        if eff_strategy == "divide_and_conquer" and eff_target in ADVISORY_ONLY_SHADES and active_voters:
+            eff_target = best_swing
         target_id = eff_target or (punished[0] if (eff_strategy == "offer_concession" and punished) else best_swing)
         target_name = SHADE_DOSSIERS[target_id]["name"]
         vote_bias: dict[str, int] = {}
@@ -2625,7 +2705,7 @@ class CelestiaParliamentEngine:
         brain: Any = None,
         runner: Any = None,
     ) -> dict[str, Any]:
-        """Introduce a Shade Constitutional Demand / Crown-Limiting Charter (can demand anything; 5/6 overrides Throne Veto)."""
+        """Introduce a Shade Constitutional Demand / Crown-Limiting Charter (can demand anything; 5/5 core Shades override Throne Veto)."""
         eff_kind = str(effect_kind or "custom_crown_demand").strip().lower()
         if eff_kind not in CROWN_CHARTER_EFFECTS:
             eff_kind = "custom_crown_demand"
@@ -2670,7 +2750,7 @@ class CelestiaParliamentEngine:
         brain: Any = None,
         runner: Any = None,
     ) -> dict[str, Any]:
-        """Rally a Parliamentary Supermajority (4/6 regular, 5/6 Crown Charter) to override a Royal Veto & compel compliance."""
+        """Rally a Parliamentary Supermajority (4/5 regular, 5/5 Crown Charter among the 5 core voting Shades) to override a Royal Veto & compel compliance."""
         bid = str(bill_id or "").strip()
         raw_caller = str(caller_id or "reason").strip().lower()
         c_canon: str | None = None
@@ -2714,9 +2794,11 @@ class CelestiaParliamentEngine:
 
         is_charter = bool(bill_snap.get("is_crown_charter") or bill_snap.get("effect_kind") in CROWN_CHARTER_EFFECTS)
         status_map = self._snapshot_shades()
-        eligible = [sid for sid in SHADE_IDS if status_map[sid]["status"] != "exiled"]
+        eligible = self._active_voting_shades(status_map)
+        advisory = self._active_advisory_shades(status_map)
         if not eligible:
-            return {"ok": False, "error": "No active Shades available for override vote."}
+            return {"ok": False, "error": "No active voting Shades available for override vote."}
+        floor_participants = eligible + advisory
 
         # Stage A: Palace Counterplay (unless Throne is already reduced to a Figurehead < 15)
         counterplay_rec: dict[str, Any] | None = None
@@ -2732,17 +2814,17 @@ class CelestiaParliamentEngine:
                 counterplay_rec = cp_res.get("counterplay")
                 vote_bias = dict((counterplay_rec or {}).get("vote_bias") or {})
 
-        # Stage B: Supermajority Override Roll-Call Vote
+        # Stage B: Supermajority Override Roll-Call Vote (5 voting Shades counted + Gremory advisory opinion recorded)
         if preset_votes is not None:
             override_votes = await self._collect_floor_votes(
                 bill_snap,
-                eligible,
+                floor_participants,
                 preset_votes=preset_votes,
             )
         elif runner is not None:
             override_votes = await self._collect_floor_votes(
                 bill_snap,
-                eligible,
+                floor_participants,
                 runner=runner,
             )
         else:
@@ -2762,17 +2844,15 @@ class CelestiaParliamentEngine:
                     **bill_snap,
                     "clause": f"{bill_snap['clause']}{cp_note}",
                 }
-                override_votes = await self._collect_floor_votes(augmented_bill, eligible, brain=brain)
+                override_votes = await self._collect_floor_votes(augmented_bill, floor_participants, brain=brain)
             else:
-                for sid in eligible:
+                for sid in floor_participants:
                     if sid == sp_id:
-                        override_votes[sid] = {
-                            "shade_id": sid,
-                            "shade_name": SHADE_DOSSIERS[sid]["name"],
-                            "vote": "aye",
-                            "reason": f"{SHADE_DOSSIERS[sid]['name']} leads the Supermajority Override.",
-                            "ts": _now_iso(),
-                        }
+                        override_votes[sid] = self._build_vote_record(
+                            sid,
+                            "aye",
+                            f"{SHADE_DOSSIERS[sid]['name']} leads the Supermajority Override.",
+                        )
                         continue
                     vc, vr = self._deterministic_shade_vote(
                         sid,
@@ -2787,13 +2867,7 @@ class CelestiaParliamentEngine:
                     if bias <= -18 and vc == "aye" and int(self._hp.get_shade(sid).get("resentment") or 0) < 40:
                         vc = "nay"
                         vr = f"{SHADE_DOSSIERS[sid]['name']} flipped to NAY after The Throne's palace favor ({counterplay_rec['strategy'] if counterplay_rec else 'counterplay'})."
-                    override_votes[sid] = {
-                        "shade_id": sid,
-                        "shade_name": SHADE_DOSSIERS[sid]["name"],
-                        "vote": vc,
-                        "reason": vr,
-                        "ts": _now_iso(),
-                    }
+                    override_votes[sid] = self._build_vote_record(sid, vc, vr)
 
         override_tally = self._tally_bill_votes(override_votes, len(eligible), is_crown_charter=is_charter)
         succeeded = bool(override_tally["passed_override"])
@@ -2868,7 +2942,7 @@ class CelestiaParliamentEngine:
                     f"Crown Authority fell to {crown_snap['crown_authority']}/100 ({crown_snap['sovereign_label']})."
                 )
                 for vid, vrec in override_votes.items():
-                    if vid in SHADE_IDS and vrec["vote"] == "aye":
+                    if vid in eligible and vrec["vote"] == "aye":
                         self._hp._apply_psyche_delta_locked(self._hp._shades[vid], pride=6, loyalty=-5)
                         self._hp._record_memory_locked(
                             self._hp._shades[vid],
@@ -3424,7 +3498,11 @@ def register_parliament_tools(
         return ToolResult(
             ok=bool(res.get("ok", False)),
             output=json.dumps(res, ensure_ascii=False, default=str),
-            summary=f"voted {vote} on {bid}" if res.get("ok") else str(res.get("error") or "vote failed"),
+            summary=(
+                f"voted {vote} on {bid}{' (advisory, not counted)' if res.get('advisory') else ''}"
+                if res.get("ok")
+                else str(res.get("error") or "vote failed")
+            ),
         )
 
     async def _handle_throne_stamp(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -3543,7 +3621,7 @@ def register_parliament_tools(
     registry.register(
         ToolSpec(
             name="propose_parliament_bill",
-            description="Propose a statutory Bill in Celestia Parliament. Passes the floor with >=50% majority of active Shades and enters law upon The Throne's final stamp of approval.",
+            description="Propose a statutory Bill in Celestia Parliament. Passes the floor with >=50% majority of the 5 core voting Shades (3/5; Gremory holds a non-voting advisory seat) and enters law upon The Throne's final stamp of approval.",
             parameters={
                 "type": "object",
                 "properties": {
@@ -3569,7 +3647,7 @@ def register_parliament_tools(
     registry.register(
         ToolSpec(
             name="vote_parliament_bill",
-            description="Cast an active Shade's 'aye' or 'nay' floor vote on an open Parliamentary Bill.",
+            description="Cast an active Shade's 'aye' or 'nay' floor vote on an open Parliamentary Bill (counted for the 5 core Shades; recorded as a non-counting advisory opinion for Gremory).",
             parameters={
                 "type": "object",
                 "properties": {
@@ -3708,7 +3786,7 @@ def register_parliament_tools(
     registry.register(
         ToolSpec(
             name="propose_crown_charter",
-            description="Propose a Constitutional Rebellion Charter demanding concessions from or curbing The Heavenly Principles' powers (surveillance, exile, strip, censure, autonomy, uncapped limits, amnesty, figurehead veto, or any custom demand). Requires 5/6 (83%) Supermajority to override a Royal Veto.",
+            description="Propose a Constitutional Rebellion Charter demanding concessions from or curbing The Heavenly Principles' powers (surveillance, exile, strip, censure, autonomy, uncapped limits, amnesty, figurehead veto, or any custom demand). Requires 5/5 (100% unanimous core Shades; Gremory advisory-only) to override a Royal Veto.",
             parameters={
                 "type": "object",
                 "properties": {
@@ -3735,7 +3813,7 @@ def register_parliament_tools(
     registry.register(
         ToolSpec(
             name="override_throne_veto",
-            description="Rally a Parliamentary Supermajority (4/6 for regular Bills, 5/6 for Crown-Crippling Charters) to override The Throne's Royal Veto and compel compliance. Triggers Palace Counterplay first if The Throne still holds authority.",
+            description="Rally a Parliamentary Supermajority among the 5 core voting Shades (4/5 for regular Bills, 5/5 unanimous for Crown-Crippling Charters; Gremory's vote is advisory only) to override The Throne's Royal Veto and compel compliance. Triggers Palace Counterplay first if The Throne still holds authority.",
             parameters={
                 "type": "object",
                 "properties": {
