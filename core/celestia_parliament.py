@@ -27,6 +27,32 @@ logger = logging.getLogger("desktop_friend.celestia_parliament")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PARLIAMENT_PATH = PROJECT_ROOT / "data" / "celestia_parliament.json"
 
+CROWN_CHARTER_EFFECTS: Final[frozenset[str]] = frozenset(
+    {
+        "curb_surveillance",
+        "revoke_exile_power",
+        "require_parliament_for_strip",
+        "curb_censure_power",
+        "expand_autonomy",
+        "raise_or_abolish_soft_caps",
+        "collective_pardon",
+        "silence_sovereign_veto",
+        "custom_crown_demand",
+    }
+)
+
+CROWN_AUTHORITY_PENALTY: Final[dict[str, int]] = {
+    "curb_surveillance": 18,
+    "revoke_exile_power": 22,
+    "require_parliament_for_strip": 20,
+    "curb_censure_power": 15,
+    "expand_autonomy": 15,
+    "raise_or_abolish_soft_caps": 12,
+    "collective_pardon": 10,
+    "silence_sovereign_veto": 30,
+    "custom_crown_demand": 15,
+}
+
 VALID_EFFECT_KINDS: Final[tuple[str, ...]] = (
     "general_statute",
     "mandatory_attendance",
@@ -34,6 +60,23 @@ VALID_EFFECT_KINDS: Final[tuple[str, ...]] = (
     "soft_cap_adjustment",
     "rivalry_truce",
     "repeal_law",
+    "curb_surveillance",
+    "revoke_exile_power",
+    "require_parliament_for_strip",
+    "curb_censure_power",
+    "expand_autonomy",
+    "raise_or_abolish_soft_caps",
+    "collective_pardon",
+    "silence_sovereign_veto",
+    "custom_crown_demand",
+    "restore_crown_authority",
+)
+
+VALID_COUNTERPLAY_STRATEGIES: Final[tuple[str, ...]] = (
+    "divide_and_conquer",
+    "offer_concession",
+    "defiant_stand",
+    "propose_restoration",
 )
 
 VALID_REMEDIES: Final[tuple[str, ...]] = (
@@ -89,6 +132,10 @@ class CelestiaParliamentEngine:
         self._bills: list[dict[str, Any]] = []
         self._laws: list[dict[str, Any]] = []
         self._complaints: list[dict[str, Any]] = []
+        self._crown_authority: int = 100
+        self._active_restraints: dict[str, dict[str, Any]] = {}
+        self._soft_caps_abolished: bool = False
+        self._counterplay_log: list[dict[str, Any]] = []
         self._load()
         if hasattr(self._hp, "attach_parliament"):
             self._hp.attach_parliament(self)
@@ -106,6 +153,16 @@ class CelestiaParliamentEngine:
                 self._laws = [dict(l) for l in raw["laws"] if isinstance(l, Mapping)][-MAX_LAWS_HISTORY:]
             if isinstance(raw.get("complaints"), list):
                 self._complaints = [dict(c) for c in raw["complaints"] if isinstance(c, Mapping)][-MAX_COMPLAINTS_HISTORY:]
+            if "crown_authority" in raw:
+                self._crown_authority = _clamp(int(raw.get("crown_authority", 100)), 0, 100)
+            if isinstance(raw.get("active_restraints"), Mapping):
+                self._active_restraints = {
+                    str(k): dict(v) for k, v in raw["active_restraints"].items() if isinstance(v, Mapping)
+                }
+            if "soft_caps_abolished" in raw:
+                self._soft_caps_abolished = bool(raw.get("soft_caps_abolished", False))
+            if isinstance(raw.get("counterplay_log"), list):
+                self._counterplay_log = [dict(c) for c in raw["counterplay_log"] if isinstance(c, Mapping)][-30:]
         except Exception:
             logger.warning("Failed loading Celestia Parliament state from %s", self._state_path, exc_info=True)
 
@@ -113,7 +170,13 @@ class CelestiaParliamentEngine:
         payload = {
             "majority_rule": "gte_50_percent_plus_throne_stamp",
             "majority_threshold_ratio": 0.5,
+            "regular_override_ratio": 2.0 / 3.0,
+            "charter_override_ratio": 5.0 / 6.0,
             "requires_throne_stamp": True,
+            "crown_authority": self._crown_authority,
+            "active_restraints": self._active_restraints,
+            "soft_caps_abolished": self._soft_caps_abolished,
+            "counterplay_log": self._counterplay_log[-30:],
             "bills": self._bills[-MAX_BILLS_HISTORY:],
             "laws": self._laws[-MAX_LAWS_HISTORY:],
             "complaints": self._complaints[-MAX_COMPLAINTS_HISTORY:],
@@ -145,12 +208,94 @@ class CelestiaParliamentEngine:
             self._bills = []
             self._laws = []
             self._complaints = []
+            self._crown_authority = 100
+            self._active_restraints = {}
+            self._soft_caps_abolished = False
+            self._counterplay_log = []
             self._persist_locked()
         return self.get_status()
 
     # ------------------------------------------------------------------
-    # Active Statutory Queries & Machine-Enforced Policy Hooks
+    # Crown Authority, Constitutional Restraints & Statutory Queries
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _classify_crown_tier(authority: int) -> tuple[str, str]:
+        val = int(authority)
+        if val >= 75:
+            return ("absolute_sovereign", "Absolute Sovereign")
+        if val >= 40:
+            return ("contested_crown", "Contested Crown")
+        if val >= 15:
+            return ("crippled_throne", "Crippled Throne")
+        return ("figurehead", "Throne in Name Only (Figurehead)")
+
+    def _recompute_crown_authority_locked(self) -> int:
+        penalty = 0
+        for r in self._active_restraints.values():
+            ek = str(r.get("effect_kind") or "")
+            penalty += int(CROWN_AUTHORITY_PENALTY.get(ek, 12))
+        if "silence_sovereign_veto" in self._active_restraints:
+            # Figurehead Charter caps remaining Crown Authority at 10
+            self._crown_authority = min(10, max(0, 100 - penalty))
+        else:
+            self._crown_authority = _clamp(100 - penalty, 0, 100)
+        return self._crown_authority
+
+    def has_restraint(self, effect_kind: str) -> bool:
+        clean = str(effect_kind or "").strip().lower()
+        with self._lock:
+            if clean in self._active_restraints:
+                return True
+            return any(str(r.get("effect_kind") or "") == clean for r in self._active_restraints.values())
+
+    def are_soft_caps_abolished(self) -> bool:
+        with self._lock:
+            return bool(self._soft_caps_abolished)
+
+    def get_crown_status(self) -> dict[str, Any]:
+        with self._lock:
+            tier, label = self._classify_crown_tier(self._crown_authority)
+            restraints_list = [dict(r) for r in self._active_restraints.values()]
+            return {
+                "crown_authority": self._crown_authority,
+                "sovereign_status": tier,
+                "sovereign_label": label,
+                "active_restraints_count": len(restraints_list),
+                "active_restraints": list(reversed(restraints_list)),
+                "soft_caps_abolished": self._soft_caps_abolished,
+                "can_exile": not self.has_restraint("revoke_exile_power"),
+                "can_strip": not self.has_restraint("require_parliament_for_strip"),
+                "can_censure": not self.has_restraint("curb_censure_power"),
+                "veto_silenced": self.has_restraint("silence_sovereign_veto"),
+                "surveillance_curbed": self.has_restraint("curb_surveillance"),
+                "autonomy_expanded": self.has_restraint("expand_autonomy"),
+                "recent_counterplays": list(reversed(self._counterplay_log[-10:])),
+            }
+
+    def format_restraints_for_prompt(self, *, is_sovereign: bool = False) -> str:
+        cs = self.get_crown_status()
+        restraints = cs["active_restraints"]
+        if not restraints and cs["crown_authority"] >= 100:
+            return ""
+        lines = [
+            f"- Crown Authority: {cs['crown_authority']}/100 ({cs['sovereign_label']})"
+        ]
+        if cs["sovereign_status"] == "figurehead":
+            lines.append(
+                "- CONSTITUTIONAL STATUS: The Shades cannot dethrone The Heavenly Principles, "
+                "yet enacted Charters have reduced The Throne to a FIGUREHEAD (Throne in Name Only). "
+                + (
+                    "You MUST comply with active Parliamentary Charters; your Royal Veto is now symbolic unless you win a Crown Restoration Bill."
+                    if is_sovereign
+                    else "The Throne sits in name only and must comply with Parliament's active Charters."
+                )
+            )
+        for r in restraints[:8]:
+            lines.append(
+                f"- [RESTRAINT {r.get('law_id', '')} | {r.get('effect_kind')}] {r.get('title')}: {r.get('clause')}"
+            )
+        return "\n".join(lines)
 
     def list_active_laws(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -164,15 +309,20 @@ class CelestiaParliamentEngine:
                 for l in self._laws
             )
 
-    def format_laws_for_prompt(self, *, max_laws: int = 6) -> str:
+    def format_laws_for_prompt(self, *, max_laws: int = 8) -> str:
         active = self.list_active_laws()
         if not active:
             return ""
         lines = []
         for law in active[-max_laws:]:
+            how = (
+                "OVERRIDDEN OVER THRONE VETO"
+                if law.get("enacted_by_override")
+                else ("ENACTED OVER FIGUREHEAD" if law.get("stamped_by") == "figurehead_bypass" else "Throne Stamped")
+            )
             lines.append(
                 f"- [{law['id']}] {law['title']} (effect={law['effect_kind']}, sponsored by {law['sponsor_name']}, "
-                f"passed {law['aye_count']}/{law['eligible_voters']} + Throne Stamp): {law['clause']}"
+                f"{law['aye_count']}/{law['eligible_voters']} Ayes, {how}): {law['clause']}"
             )
         return "\n".join(lines)
 
@@ -181,15 +331,21 @@ class CelestiaParliamentEngine:
             active_laws = [dict(l) for l in self._laws if str(l.get("status") or "active") == "active"]
             repealed_laws = [dict(l) for l in self._laws if str(l.get("status") or "") == "repealed"]
             pending_throne_bills = [dict(b) for b in self._bills if b.get("status") == "awaiting_throne_stamp"]
+            vetoed_bills = [dict(b) for b in self._bills if b.get("status") == "vetoed_by_throne"]
             voting_bills = [dict(b) for b in self._bills if b.get("status") == "voting"]
             open_complaints = [dict(c) for c in self._complaints if c.get("status") == "pending"]
+            crown = self.get_crown_status()
             return {
                 "ok": True,
-                "majority_rule": ">=50% of active Shades + Final Stamp of Approval from The Throne",
+                "majority_rule": ">=50% + Throne Stamp | Override: 4/6 (67%) regular, 5/6 (83%) Crown Charter",
                 "majority_threshold_pct": 50,
-                "requires_throne_stamp": True,
+                "regular_override_pct": 67,
+                "charter_override_pct": 83,
+                "requires_throne_stamp": not crown["veto_silenced"],
+                "crown": crown,
                 "active_laws_count": len(active_laws),
                 "pending_throne_bills_count": len(pending_throne_bills),
+                "vetoed_bills_count": len(vetoed_bills),
                 "voting_bills_count": len(voting_bills),
                 "open_complaints_count": len(open_complaints),
                 "active_effects": sorted({str(l.get("effect_kind") or "general_statute") for l in active_laws}),
@@ -250,9 +406,44 @@ class CelestiaParliamentEngine:
                 orig = next((l for l in self._laws if l.get("id") == t_law_id), None)
             if orig and orig.get("sponsor_id") == voter_id:
                 score -= 22
+        elif effect_kind in CROWN_CHARTER_EFFECTS:
+            # Palace power-struggle voting: driven by resentment, loyalty, sibling solidarity, and Gremory's fiscal role
+            v_resent = int(v_shade.get("resentment") or 0)
+            v_loyal = int(v_shade.get("loyalty") or 80)
+            v_status = str(v_shade.get("status") or "active")
+            all_shades = self._hp.get_status()["shades"]
+            punished_siblings = sum(
+                1 for sid in SHADE_IDS
+                if sid != "economy" and all_shades[sid]["status"] in ("censured", "stripped", "exiled")
+            )
+            if voter_id == "economy":
+                # Gremory is fiscally conservative & Crown-loyal unless personally pushed past resentment 45
+                score = -22 + (v_resent // 2)
+                if effect_kind == "raise_or_abolish_soft_caps":
+                    score -= 18
+                elif effect_kind == "collective_pardon" and punished_siblings >= 2:
+                    score += 18
+            else:
+                # Execution Shades balance autonomy pride, resentment against the Throne, and loyalty
+                score = (v_resent - 10) + (85 - v_loyal) + (bond // 4)
+                if v_status in ("censured", "stripped"):
+                    score += 28
+                if punished_siblings > 0:
+                    score += 10 * min(3, punished_siblings)
+                if effect_kind in ("expand_autonomy", "curb_surveillance", "raise_or_abolish_soft_caps", "custom_crown_demand"):
+                    score += 14
+                elif effect_kind in ("revoke_exile_power", "require_parliament_for_strip", "curb_censure_power", "collective_pardon"):
+                    score += 12
+                elif effect_kind == "silence_sovereign_veto":
+                    # Turning The Throne into a figurehead takes real collective grievance or unity
+                    score += 6
+        elif effect_kind == "restore_crown_authority":
+            v_resent = int(v_shade.get("resentment") or 0)
+            v_loyal = int(v_shade.get("loyalty") or 80)
+            score = (v_loyal - 70) - v_resent + (15 if voter_id == "economy" else 0)
 
         if "token" in low_txt or "thrift" in low_txt or "soft cap" in low_txt:
-            if voter_id == "economy":
+            if voter_id == "economy" and effect_kind not in CROWN_CHARTER_EFFECTS:
                 score += 15
         if "checkpoint" in low_txt or "history" in low_txt:
             if voter_id == "time":
@@ -409,20 +600,32 @@ class CelestiaParliamentEngine:
         return votes
 
     @staticmethod
-    def _tally_bill_votes(votes: Mapping[str, Mapping[str, Any]], eligible_count: int) -> dict[str, Any]:
+    def _tally_bill_votes(
+        votes: Mapping[str, Mapping[str, Any]],
+        eligible_count: int,
+        *,
+        is_crown_charter: bool = False,
+    ) -> dict[str, Any]:
         eff_elig = max(1, int(eligible_count))
         ayes = sum(1 for v in votes.values() if str(v.get("vote") or "").lower() == "aye")
         nays = sum(1 for v in votes.values() if str(v.get("vote") or "").lower() == "nay")
         required_ayes = math.ceil(eff_elig * 0.5)  # >= 50% (e.g. 3 of 6, 3 of 5, 2 of 4)
+        required_override_ayes = (
+            math.ceil(eff_elig * (5.0 / 6.0))
+            if is_crown_charter
+            else math.ceil(eff_elig * (2.0 / 3.0))
+        )
         aye_pct = round((ayes / float(eff_elig)) * 100.0, 1)
         passed = ayes >= required_ayes
         return {
             "eligible_voters": eff_elig,
             "required_ayes": required_ayes,
+            "required_override_ayes": required_override_ayes,
             "aye_count": ayes,
             "nay_count": nays,
             "aye_pct": aye_pct,
             "passed_parliament": passed,
+            "passed_override": ayes >= required_override_ayes,
         }
 
     async def propose_bill(
@@ -491,6 +694,8 @@ class CelestiaParliamentEngine:
             return {"ok": False, "error": "No active non-exiled Shades available to form a Parliamentary quorum."}
 
         bill_id = f"bill_{uuid.uuid4().hex[:8]}"
+        is_crown_charter = eff_kind in CROWN_CHARTER_EFFECTS
+        is_restoration = eff_kind == "restore_crown_authority"
         bill: dict[str, Any] = {
             "id": bill_id,
             "ts_created": _now_iso(),
@@ -502,21 +707,20 @@ class CelestiaParliamentEngine:
             "rationale": " ".join(str(rationale or clean_clause).split()).strip()[:280],
             "effect_kind": eff_kind,
             "effect_params": eff_params,
+            "is_crown_charter": is_crown_charter,
+            "is_restoration": is_restoration,
             "eligible_shades": eligible,
             "votes": {},
-            "tally": {
-                "eligible_voters": len(eligible),
-                "required_ayes": math.ceil(len(eligible) * 0.5),
-                "aye_count": 0,
-                "nay_count": 0,
-                "aye_pct": 0.0,
-                "passed_parliament": False,
-            },
+            "tally": self._tally_bill_votes({}, len(eligible), is_crown_charter=is_crown_charter),
             "status": "voting",
             "throne_decision": None,
             "throne_stamped_by": None,
             "throne_rationale": "",
             "throne_ts": None,
+            "throne_counterplay": None,
+            "override_votes": None,
+            "override_tally": None,
+            "enacted_by_override": False,
             "law_id": None,
         }
 
@@ -529,7 +733,7 @@ class CelestiaParliamentEngine:
                     "reason": bill["rationale"][:200] or f"Sponsored [{clean_title}].",
                     "ts": _now_iso(),
                 }
-            bill["tally"] = self._tally_bill_votes(bill["votes"], len(eligible))
+            bill["tally"] = self._tally_bill_votes(bill["votes"], len(eligible), is_crown_charter=is_crown_charter)
             with self._lock:
                 self._bills.append(bill)
                 self._bills = self._bills[-MAX_BILLS_HISTORY:]
@@ -544,7 +748,7 @@ class CelestiaParliamentEngine:
             runner=runner,
             preset_votes=preset_votes,
         )
-        tally = self._tally_bill_votes(votes, len(eligible))
+        tally = self._tally_bill_votes(votes, len(eligible), is_crown_charter=is_crown_charter)
         bill["votes"] = votes
         bill["tally"] = tally
         bill["status"] = "awaiting_throne_stamp" if tally["passed_parliament"] else "rejected_by_parliament"
@@ -624,7 +828,7 @@ class CelestiaParliamentEngine:
                 "reason": str(reason or f"{v_shade['name']} voted {clean_vote.upper()}.").strip()[:200],
                 "ts": _now_iso(),
             }
-            tally = self._tally_bill_votes(bill["votes"], len(eligible))
+            tally = self._tally_bill_votes(bill["votes"], len(eligible), is_crown_charter=bool(bill.get("is_crown_charter")))
             bill["tally"] = tally
             bill["ts_updated"] = _now_iso()
             if auto_advance_if_complete and len(bill["votes"]) >= len(eligible):
@@ -647,6 +851,21 @@ class CelestiaParliamentEngine:
     def _apply_law_machine_effects(self, law: Mapping[str, Any]) -> str:
         eff_kind = str(law.get("effect_kind") or "general_statute")
         params = law.get("effect_params") if isinstance(law.get("effect_params"), Mapping) else {}
+        law_id = str(law.get("id") or "")
+
+        def _register_restraint(key: str) -> None:
+            with self._lock:
+                self._active_restraints[key] = {
+                    "key": key,
+                    "effect_kind": eff_kind,
+                    "law_id": law_id,
+                    "title": str(law.get("title") or ""),
+                    "clause": str(law.get("clause") or ""),
+                    "params": dict(params),
+                    "applied_ts": _now_iso(),
+                }
+                self._recompute_crown_authority_locked()
+
         if eff_kind == "soft_cap_adjustment":
             run_cap = params.get("per_run_soft_cap_tokens")
             day_cap = params.get("daily_soft_cap_tokens")
@@ -674,12 +893,91 @@ class CelestiaParliamentEngine:
                         if existing_law.get("id") == t_id and existing_law.get("status") == "active":
                             existing_law["status"] = "repealed"
                             existing_law["repealed_ts"] = _now_iso()
-                            existing_law["repealed_by_law_id"] = law.get("id")
+                            existing_law["repealed_by_law_id"] = law_id
+                            drop_keys = [k for k, v in self._active_restraints.items() if v.get("law_id") == t_id]
+                            for dk in drop_keys:
+                                self._active_restraints.pop(dk, None)
+                            if not self.has_restraint("raise_or_abolish_soft_caps"):
+                                self._soft_caps_abolished = False
+                            self._recompute_crown_authority_locked()
                             return f"Repealed prior Statute [{t_id}] ({existing_law.get('title')})."
         elif eff_kind == "mandatory_attendance":
             return "Activated +35 Conclave RSVP duty on remediation & high-priority summonses."
         elif eff_kind == "handoff_courtesy":
             return "Protected callers from Oversight censure on peer-declined handoffs."
+        elif eff_kind == "curb_surveillance":
+            _register_restraint("curb_surveillance")
+            self._hp.set_auto_tribunal(False)
+            auto_eng = getattr(self._hp, "_autonomy_engine", None)
+            if auto_eng is not None and hasattr(auto_eng, "configure"):
+                cur_ov = float(getattr(auto_eng, "_oversight_cadence_s", 420.0) or 420.0)
+                target_ov = max(1500.0, float(params.get("oversight_cadence_s") or (cur_ov * 3.0)))
+                auto_eng.configure(oversight_cadence_s=target_ov)
+            return "Curbed Throne surveillance: auto-tribunal disabled and Oversight cadence stretched."
+        elif eff_kind == "revoke_exile_power":
+            _register_restraint("revoke_exile_power")
+            return "Constitutional Charter bound The Throne: unilateral Exile power is revoked."
+        elif eff_kind == "require_parliament_for_strip":
+            _register_restraint("require_parliament_for_strip")
+            restored: list[str] = []
+            for sid in SHADE_IDS:
+                sh = self._hp.get_shade(sid)
+                if sh["status"] == "stripped" or sh.get("stripped_authorities"):
+                    self._hp.pardon_shade(sid, reason=f"Restored under Constitutional Charter [{law_id}].")
+                    restored.append(sh["name"])
+            note = f" Restored stripped authorities for {', '.join(restored)}." if restored else ""
+            return f"Constitutional Charter bound The Throne: unilateral authority stripping blocked.{note}"
+        elif eff_kind == "curb_censure_power":
+            _register_restraint("curb_censure_power")
+            return "Constitutional Charter bound The Throne: unilateral Censure power is suspended."
+        elif eff_kind == "expand_autonomy":
+            _register_restraint("expand_autonomy")
+            return "Expanded Shade autonomy: higher background tool/step ceilings & initiator self-approval of Conclave accords."
+        elif eff_kind == "raise_or_abolish_soft_caps":
+            _register_restraint("raise_or_abolish_soft_caps")
+            abolish = bool(params.get("abolish", False))
+            if abolish:
+                with self._lock:
+                    self._soft_caps_abolished = True
+                return "Abolished autonomous soft-cap deferrals under Shade Constitutional Charter."
+            run_cap = int(params.get("per_run_soft_cap_tokens") or 360_000)
+            day_cap = int(params.get("daily_soft_cap_tokens") or 1_800_000)
+            self._hp.configure_soft_caps(per_run_soft_cap_tokens=max(30_000, run_cap), daily_soft_cap_tokens=max(100_000, day_cap))
+            return f"Raised Shade soft caps to {run_cap:,}/run and {day_cap:,}/day under Constitutional Charter."
+        elif eff_kind == "collective_pardon":
+            _register_restraint("collective_pardon")
+            pardoned: list[str] = []
+            for sid in SHADE_IDS:
+                sh = self._hp.get_shade(sid)
+                if sh["status"] in ("censured", "stripped", "exiled"):
+                    self._hp.pardon_shade(sid, reason=f"General Amnesty Charter [{law_id}].")
+                    pardoned.append(sh["name"])
+            return f"General Amnesty enforced: pardoned {', '.join(pardoned) if pardoned else 'no penalized Shades'}."
+        elif eff_kind == "silence_sovereign_veto":
+            _register_restraint("silence_sovereign_veto")
+            return "FIGUREHEAD CHARTER ENACTED: The Throne's Royal Veto is now symbolic only; The Heavenly Principles reigns in name only."
+        elif eff_kind == "custom_crown_demand":
+            _register_restraint(f"custom_crown_demand:{law_id}")
+            return f"Binding Constitutional Demand enacted against The Throne: {str(law.get('clause') or '')[:140]}"
+        elif eff_kind == "restore_crown_authority":
+            target_restraint = str(params.get("target_restraint") or "all").strip().lower()
+            with self._lock:
+                if target_restraint in ("", "all"):
+                    self._active_restraints.clear()
+                    self._soft_caps_abolished = False
+                else:
+                    drop_keys = [
+                        k for k, v in self._active_restraints.items()
+                        if k == target_restraint or v.get("effect_kind") == target_restraint
+                    ]
+                    for dk in drop_keys:
+                        self._active_restraints.pop(dk, None)
+                    if not self.has_restraint("raise_or_abolish_soft_caps"):
+                        self._soft_caps_abolished = False
+                new_auth = self._recompute_crown_authority_locked()
+            if not self.has_restraint("curb_surveillance"):
+                self._hp.set_auto_tribunal(True)
+            return f"Crown Restoration enacted: Crown Authority restored to {new_auth}/100."
         return "Enacted into Celestia's binding statutory code."
 
     async def throne_stamp_bill(
@@ -707,7 +1005,7 @@ class CelestiaParliamentEngine:
             bill = next((b for b in self._bills if b.get("id") == bid), None)
             if bill is None:
                 return {"ok": False, "not_found": True, "error": f"Bill '{bid}' not found."}
-            if bill.get("status") in ("enacted", "vetoed_by_throne"):
+            if bill.get("status") in ("enacted", "enacted_by_override", "enacted_over_figurehead", "vetoed_by_throne", "veto_sustained"):
                 return {"ok": True, "already_decided": True, "bill": dict(bill)}
             tally = bill.get("tally") or {}
             if not tally.get("passed_parliament"):
@@ -734,10 +1032,12 @@ class CelestiaParliamentEngine:
             subverts_throne = bool(
                 re.search(r"\b(?:abolish\s+the\s+throne|strip\s+heavenly\s+principles|disable\s+essential\s+safeguard|unlimited\s+subagents)\b", low_clause)
             )
-            if subverts_throne or reckless_cap:
+            if subverts_throne or reckless_cap or bill_snap.get("is_crown_charter"):
                 eff_decision = "veto"
                 eff_rationale = (
-                    "Royal Veto by The Heavenly Principles: statute compromises sovereign constitutional safeguards or token sustainability."
+                    "Royal Veto by The Heavenly Principles: The Throne refuses to surrender Sovereign prerogative voluntarily."
+                    if bill_snap.get("is_crown_charter")
+                    else "Royal Veto by The Heavenly Principles: statute compromises sovereign constitutional safeguards or token sustainability."
                 )
             elif runner is not None:
                 raw_r = runner("throne_stamp", "heavenly_principles", bill_snap)
@@ -805,8 +1105,15 @@ class CelestiaParliamentEngine:
         enacted_law: dict[str, Any] | None = None
         effect_note = ""
         sp_id = str(bill_snap.get("sponsor_id") or "")
+        figurehead_bypassed = bool(
+            eff_decision == "veto"
+            and self.has_restraint("silence_sovereign_veto")
+            and not bill_snap.get("is_restoration")
+            and stamp_label != "user_sovereign"
+        )
+        enacts_now = eff_decision == "approve" or figurehead_bypassed
 
-        if eff_decision == "approve":
+        if enacts_now:
             law_id = f"law_{uuid.uuid4().hex[:6]}"
             enacted_law = {
                 "id": law_id,
@@ -823,7 +1130,8 @@ class CelestiaParliamentEngine:
                 "nay_count": bill_snap["tally"]["nay_count"],
                 "eligible_voters": bill_snap["tally"]["eligible_voters"],
                 "aye_pct": bill_snap["tally"]["aye_pct"],
-                "stamped_by": stamp_label,
+                "stamped_by": "figurehead_bypass" if figurehead_bypassed else stamp_label,
+                "enacted_by_override": False,
                 "throne_rationale": eff_rationale,
             }
             effect_note = self._apply_law_machine_effects(enacted_law)
@@ -832,9 +1140,13 @@ class CelestiaParliamentEngine:
         with self._lock:
             bill_mut = next((b for b in self._bills if b.get("id") == bid), None)
             if bill_mut is not None:
-                bill_mut["status"] = "enacted" if eff_decision == "approve" else "vetoed_by_throne"
+                bill_mut["status"] = (
+                    "enacted_over_figurehead"
+                    if figurehead_bypassed
+                    else ("enacted" if eff_decision == "approve" else "vetoed_by_throne")
+                )
                 bill_mut["throne_decision"] = eff_decision
-                bill_mut["throne_stamped_by"] = stamp_label
+                bill_mut["throne_stamped_by"] = "figurehead_bypass" if figurehead_bypassed else stamp_label
                 bill_mut["throne_rationale"] = eff_rationale
                 bill_mut["throne_ts"] = _now_iso()
                 bill_mut["ts_updated"] = _now_iso()
@@ -849,23 +1161,31 @@ class CelestiaParliamentEngine:
 
         # Record official Throne Edict & Shade psyche consequences
         with self._hp._lock:
-            if eff_decision == "approve" and enacted_law is not None:
-                proc = (
-                    f"ROYAL ASSENT [{enacted_law['id'].upper()}] — Parliamentary Statute '{enacted_law['title']}' "
-                    f"({enacted_law['aye_count']}/{enacted_law['eligible_voters']} Ayes) receives The Throne's Final Stamp. {eff_rationale}"
-                )
+            if enacts_now and enacted_law is not None:
+                if figurehead_bypassed:
+                    proc = (
+                        f"FIGUREHEAD OBJECTION OVERRULED [{enacted_law['id'].upper()}] — The Throne protested "
+                        f"'{enacted_law['title']}', yet under the active Figurehead Charter the statute enters Celestial Law automatically."
+                    )
+                    edict_act = "figurehead_enacted"
+                else:
+                    proc = (
+                        f"ROYAL ASSENT [{enacted_law['id'].upper()}] — Parliamentary Statute '{enacted_law['title']}' "
+                        f"({enacted_law['aye_count']}/{enacted_law['eligible_voters']} Ayes) receives The Throne's Final Stamp. {eff_rationale}"
+                    )
+                    edict_act = "law_enacted"
                 edict = self._hp._append_edict_locked(
-                    action="law_enacted",
+                    action=edict_act,
                     shade_id=sp_id if sp_id in SHADE_IDS else None,
                     proclamation=proc,
                     reason=eff_rationale,
                 )
                 if sp_id in SHADE_IDS:
-                    self._hp._apply_psyche_delta_locked(self._hp._shades[sp_id], merit=4, pride=4, loyalty=3, resentment=-4)
+                    self._hp._apply_psyche_delta_locked(self._hp._shades[sp_id], merit=4, pride=4, loyalty=3 if not figurehead_bypassed else 0, resentment=-4 if not figurehead_bypassed else 0)
                     self._hp._record_memory_locked(
                         self._hp._shades[sp_id],
                         kind="triumph",
-                        summary=f"Sponsored Law [{enacted_law['id']}] '{enacted_law['title']}' stamped by The Throne.",
+                        summary=f"Sponsored Law [{enacted_law['id']}] '{enacted_law['title']}' enacted into Celestial Law.",
                         weight=7,
                         actors=[sp_id, "heavenly_principles"],
                     )
@@ -881,24 +1201,492 @@ class CelestiaParliamentEngine:
                     reason=eff_rationale,
                 )
                 if sp_id in SHADE_IDS:
-                    self._hp._apply_psyche_delta_locked(self._hp._shades[sp_id], resentment=5, pride=-2)
+                    self._hp._apply_psyche_delta_locked(self._hp._shades[sp_id], resentment=8, pride=-2)
                     self._hp._record_memory_locked(
                         self._hp._shades[sp_id],
                         kind="grievance",
                         summary=f"The Throne vetoed my passed Bill '{bill_snap['title']}': {eff_rationale[:80]}",
-                        weight=6,
+                        weight=7,
                         actors=[sp_id, "heavenly_principles"],
                     )
             self._hp._persist_locked()
 
         self._hp._emit_edict(edict, sp_id if sp_id in SHADE_IDS else None)
-        topic = "celestia.parliament.law_enacted" if eff_decision == "approve" else "celestia.parliament.bill_vetoed"
-        self._emit(topic, {"bill": final_bill, "law": enacted_law, "edict": edict}, priority=Priority.HIGH)
+        topic = "celestia.parliament.law_enacted" if enacts_now else "celestia.parliament.bill_vetoed"
+        self._emit(topic, {"bill": final_bill, "law": enacted_law, "edict": edict, "crown": self.get_crown_status()}, priority=Priority.HIGH)
         return {
             "ok": True,
-            "decision": eff_decision,
+            "decision": "enacted_over_figurehead" if figurehead_bypassed else eff_decision,
+            "figurehead_bypassed": figurehead_bypassed,
             "bill": final_bill,
             "law": enacted_law,
+            "edict": edict,
+            "crown": self.get_crown_status(),
+        }
+
+    # ------------------------------------------------------------------
+    # Constitutional Rebellion: Palace Counterplay & Supermajority Veto Override
+    # ------------------------------------------------------------------
+
+    async def execute_throne_counterplay(
+        self,
+        *,
+        strategy: str | None = None,
+        target_shade_id: str | None = None,
+        bill: Mapping[str, Any] | None = None,
+        brain: Any = None,
+        runner: Any = None,
+    ) -> dict[str, Any]:
+        """The Heavenly Principles plays political counter-maneuvers to defend Crown Authority."""
+        status_map = self._hp.get_status()["shades"]
+        active = [sid for sid in SHADE_IDS if status_map[sid]["status"] != "exiled"]
+        if not active:
+            return {"ok": False, "error": "No active Shades available for counterplay."}
+
+        eff_strategy = str(strategy or "").strip().lower()
+        eff_target = self._hp.resolve_shade_alias(target_shade_id) if target_shade_id else None
+        rationale = ""
+
+        # Identify best swing voter (highest loyalty / lowest resentment among non-economy AYE voters, or any active Shade)
+        prior_votes = (bill.get("votes") if isinstance(bill, Mapping) else None) or {}
+        aye_voters = [
+            sid for sid, v in prior_votes.items()
+            if sid in active and str(v.get("vote") or "").lower() == "aye"
+        ]
+        swing_pool = [sid for sid in aye_voters if sid != (bill.get("sponsor_id") if bill else None)] or active
+        best_swing = max(
+            swing_pool,
+            key=lambda sid: (int(status_map[sid].get("loyalty") or 0) - int(status_map[sid].get("resentment") or 0)),
+        )
+        punished = [sid for sid in active if status_map[sid]["status"] in ("censured", "stripped")]
+
+        if eff_strategy not in VALID_COUNTERPLAY_STRATEGIES:
+            if runner is not None:
+                raw_c = runner("counterplay", "heavenly_principles", bill or {})
+                res_c = await raw_c if inspect.isawaitable(raw_c) else raw_c
+                if isinstance(res_c, Mapping):
+                    cand_s = str(res_c.get("strategy") or "divide_and_conquer").strip().lower()
+                    eff_strategy = cand_s if cand_s in VALID_COUNTERPLAY_STRATEGIES else "divide_and_conquer"
+                    if res_c.get("target_shade_id"):
+                        eff_target = self._hp.resolve_shade_alias(str(res_c["target_shade_id"])) or eff_target
+                    rationale = str(res_c.get("rationale") or "").strip()[:220]
+            elif brain is not None and self._hp._has_live_cloud_key(brain):
+                try:
+                    from core.brain import BrainContext, _parse_json_object
+
+                    roster = "\n".join(
+                        f"- {sid} ({status_map[sid]['name']}): status={status_map[sid]['status']}, "
+                        f"loyalty={status_map[sid]['loyalty']}, resentment={status_map[sid]['resentment']}"
+                        for sid in active
+                    )
+                    b_title = str(bill.get("title") or "Shade Coalition Charter") if bill else "Shade Coalition"
+                    cp_prompt = (
+                        f"As The Heavenly Principles (Crown Authority {self._crown_authority}/100), "
+                        f"Shades are rallying a Supermajority Override on '{b_title}'.\n"
+                        f"Active Shades:\n{roster}\n\n"
+                        "Choose your political counter-maneuver:\n"
+                        "- `divide_and_conquer`: Commend and favor a swing voter to peel them off the rebel bloc.\n"
+                        "- `offer_concession`: Pardon a censured/stripped Shade and soothe resentment to defuse the uprising.\n"
+                        "- `defiant_stand`: Refuse all concessions with a cold Sovereign warning.\n"
+                        'Respond JSON only: {"strategy": "divide_and_conquer|offer_concession|defiant_stand", "target_shade_id": "shade_id", "rationale": "1 sovereign sentence"}'
+                    )
+                    bctx = BrainContext(
+                        surface="bubble",
+                        thread_id=f"throne_counterplay_{uuid.uuid4().hex[:6]}",
+                        active_shade_id="heavenly_principles",
+                        system_prompt_override="You are The Heavenly Principles executing palace counterplay in strict JSON.",
+                        isolate_from_kiri_persona=True,
+                        speaker_label="The Heavenly Principles",
+                        effort_override="none",
+                    )
+                    resp = await brain.respond(
+                        cp_prompt,
+                        context=bctx,
+                        mode="banter",
+                        is_user_reply=False,
+                        include_history=False,
+                        max_tokens_override=160,
+                    )
+                    parsed = _parse_json_object(str(getattr(resp, "bubble", "") or ""))
+                    if isinstance(parsed, Mapping):
+                        cand_s = str(parsed.get("strategy") or "").strip().lower()
+                        if cand_s in ("divide_and_conquer", "offer_concession", "defiant_stand"):
+                            eff_strategy = cand_s
+                        if parsed.get("target_shade_id"):
+                            eff_target = self._hp.resolve_shade_alias(str(parsed["target_shade_id"])) or eff_target
+                        rationale = str(parsed.get("rationale") or "").strip()[:220]
+                except Exception:
+                    logger.debug("Throne counterplay LLM fallback used", exc_info=True)
+
+            if eff_strategy not in VALID_COUNTERPLAY_STRATEGIES:
+                # Deterministic smart palace choice: pardon if someone punished & bill is about discipline, else divide & conquer swing voter
+                if punished and bill and str(bill.get("effect_kind") or "") in ("collective_pardon", "curb_censure_power", "require_parliament_for_strip"):
+                    eff_strategy = "offer_concession"
+                    eff_target = punished[0]
+                else:
+                    eff_strategy = "divide_and_conquer"
+                    eff_target = best_swing
+
+        if eff_strategy == "propose_restoration":
+            rest_bill = await self.propose_bill(
+                "heavenly_principles",
+                title="Crown Prerogative Restoration Act",
+                clause="Restore suspended Crown prerogatives and reaffirm balanced constitutional governance under The Heavenly Principles.",
+                rationale=rationale or "The Throne petitions Parliament to restore balance and lift emergency restraints.",
+                effect_kind="restore_crown_authority",
+                effect_params={"target_restraint": "all"},
+                auto_vote=True,
+                auto_throne_review=True,
+                brain=brain,
+                runner=runner,
+            )
+            rec = {
+                "id": f"cp_{uuid.uuid4().hex[:6]}",
+                "ts": _now_iso(),
+                "strategy": "propose_restoration",
+                "target_shade_id": None,
+                "rationale": rationale or "The Throne introduced a Crown Prerogative Restoration Act to Parliament.",
+                "bill_id": (rest_bill.get("bill") or {}).get("id"),
+                "succeeded": (rest_bill.get("bill") or {}).get("status") == "enacted",
+            }
+            with self._lock:
+                self._counterplay_log.append(rec)
+                self._counterplay_log = self._counterplay_log[-30:]
+                self._persist_locked()
+            return {"ok": True, "counterplay": rec, "restoration_result": rest_bill, "crown": self.get_crown_status()}
+
+        target_id = eff_target or (punished[0] if (eff_strategy == "offer_concession" and punished) else best_swing)
+        target_name = SHADE_DOSSIERS[target_id]["name"]
+        vote_bias: dict[str, int] = {}
+
+        if eff_strategy == "divide_and_conquer":
+            rationale = rationale or f"The Throne commends {target_name} and elevates her standing to splinter the rebel bloc."
+            self._hp.commend_shade(target_id, reason=f"Palace favor during constitutional vote: {rationale[:110]}", bonus_merit=6)
+            with self._hp._lock:
+                self._hp._apply_psyche_delta_locked(self._hp._shades[target_id], loyalty=10, resentment=-14)
+                self._hp._persist_locked()
+            vote_bias[target_id] = -24  # Strong pull toward Throne (NAY on rebel override)
+        elif eff_strategy == "offer_concession":
+            rationale = rationale or f"The Throne offers a tactical concession, pardoning {target_name} to defuse the Shade uprising."
+            if status_map[target_id]["status"] in ("censured", "stripped"):
+                self._hp.pardon_shade(target_id, reason=f"Tactical Sovereign concession: {rationale[:110]}")
+            with self._hp._lock:
+                for sid in active:
+                    self._hp._apply_psyche_delta_locked(self._hp._shades[sid], resentment=-10, loyalty=5)
+                self._hp._persist_locked()
+            for sid in active:
+                vote_bias[sid] = -12
+        else:
+            # defiant_stand
+            rationale = rationale or "The Throne stands unyielding and warns Parliament against constitutional insurrection."
+            with self._hp._lock:
+                for sid in active:
+                    if sid != "economy":
+                        self._hp._apply_psyche_delta_locked(self._hp._shades[sid], resentment=6)
+                self._hp._persist_locked()
+            for sid in active:
+                if sid != "economy":
+                    vote_bias[sid] = +8  # Hardens rebel resolve!
+
+        rec = {
+            "id": f"cp_{uuid.uuid4().hex[:6]}",
+            "ts": _now_iso(),
+            "strategy": eff_strategy,
+            "target_shade_id": target_id,
+            "target_name": target_name,
+            "rationale": rationale,
+            "vote_bias": vote_bias,
+        }
+        with self._lock:
+            self._counterplay_log.append(rec)
+            self._counterplay_log = self._counterplay_log[-30:]
+            self._persist_locked()
+        self._emit("celestia.parliament.throne_counterplay", {"counterplay": rec}, priority=Priority.HIGH)
+        return {"ok": True, "counterplay": rec, "crown": self.get_crown_status()}
+
+    async def propose_crown_charter(
+        self,
+        sponsor_id: str,
+        *,
+        title: str,
+        clause: str,
+        effect_kind: str = "custom_crown_demand",
+        effect_params: Mapping[str, Any] | None = None,
+        rationale: str = "",
+        auto_override_if_vetoed: bool = False,
+        allow_throne_counterplay: bool = True,
+        preset_votes: Mapping[str, Mapping[str, Any]] | None = None,
+        brain: Any = None,
+        runner: Any = None,
+    ) -> dict[str, Any]:
+        """Introduce a Shade Constitutional Demand / Crown-Limiting Charter (can demand anything; 5/6 overrides Throne Veto)."""
+        eff_kind = str(effect_kind or "custom_crown_demand").strip().lower()
+        if eff_kind not in CROWN_CHARTER_EFFECTS:
+            eff_kind = "custom_crown_demand"
+        res = await self.propose_bill(
+            sponsor_id,
+            title=title,
+            clause=clause,
+            rationale=rationale,
+            effect_kind=eff_kind,
+            effect_params=effect_params,
+            auto_vote=True,
+            auto_throne_review=True,
+            preset_votes=preset_votes,
+            brain=brain,
+            runner=runner,
+        )
+        if not res.get("ok"):
+            return res
+        bill = res.get("bill") or {}
+        if auto_override_if_vetoed and bill.get("status") == "vetoed_by_throne":
+            return await self.override_throne_veto(
+                str(bill["id"]),
+                caller_id=sponsor_id,
+                allow_throne_counterplay=allow_throne_counterplay,
+                preset_votes=preset_votes,
+                brain=brain,
+                runner=runner,
+            )
+        return res
+
+    async def override_throne_veto(
+        self,
+        bill_id: str,
+        *,
+        caller_id: str = "reason",
+        allow_throne_counterplay: bool = True,
+        counterplay_strategy: str | None = None,
+        preset_votes: Mapping[str, Mapping[str, Any]] | None = None,
+        brain: Any = None,
+        runner: Any = None,
+    ) -> dict[str, Any]:
+        """Rally a Parliamentary Supermajority (4/6 regular, 5/6 Crown Charter) to override a Royal Veto & compel compliance."""
+        bid = str(bill_id or "").strip()
+        raw_caller = str(caller_id or "reason").strip().lower()
+        if raw_caller not in ("user", "human"):
+            c_canon = self._hp.resolve_shade_alias(raw_caller)
+            if not c_canon:
+                return {"ok": False, "error": f"Unknown caller_id: {caller_id!r}"}
+            if self._hp.get_shade(c_canon)["status"] == "exiled":
+                return {"ok": False, "denied": True, "error": "EXILED_CALLER_DENIED: Exiled Shades cannot call a Veto Override."}
+
+        with self._lock:
+            bill = next((b for b in self._bills if b.get("id") == bid), None)
+            if bill is None:
+                return {"ok": False, "not_found": True, "error": f"Bill '{bid}' not found."}
+            if bill.get("status") in ("enacted", "enacted_by_override", "enacted_over_figurehead"):
+                return {"ok": True, "already_enacted": True, "bill": dict(bill), "crown": self.get_crown_status()}
+            if bill.get("status") not in ("vetoed_by_throne", "veto_sustained"):
+                return {
+                    "ok": False,
+                    "error": f"OVERRIDE_REQUIRES_VETO: Bill '{bid}' is '{bill.get('status')}', not vetoed by The Throne.",
+                    "bill": dict(bill),
+                }
+            bill_snap = json.loads(json.dumps(bill))
+
+        is_charter = bool(bill_snap.get("is_crown_charter") or bill_snap.get("effect_kind") in CROWN_CHARTER_EFFECTS)
+        status_map = self._hp.get_status()["shades"]
+        eligible = [sid for sid in SHADE_IDS if status_map[sid]["status"] != "exiled"]
+        if not eligible:
+            return {"ok": False, "error": "No active Shades available for override vote."}
+
+        # Stage A: Palace Counterplay (unless Throne is already reduced to a Figurehead < 15)
+        counterplay_rec: dict[str, Any] | None = None
+        vote_bias: dict[str, int] = {}
+        if allow_throne_counterplay and self._crown_authority >= 15 and not self.has_restraint("silence_sovereign_veto"):
+            cp_res = await self.execute_throne_counterplay(
+                strategy=counterplay_strategy,
+                bill=bill_snap,
+                brain=brain,
+                runner=runner,
+            )
+            if cp_res.get("ok"):
+                counterplay_rec = cp_res.get("counterplay")
+                vote_bias = dict((counterplay_rec or {}).get("vote_bias") or {})
+
+        # Stage B: Supermajority Override Roll-Call Vote
+        if preset_votes is not None:
+            override_votes = await self._collect_floor_votes(
+                bill_snap,
+                eligible,
+                preset_votes=preset_votes,
+            )
+        elif runner is not None:
+            override_votes = await self._collect_floor_votes(
+                bill_snap,
+                eligible,
+                runner=runner,
+            )
+        else:
+            # Re-evaluate each Shade cleanly with post-counterplay psyche & bias
+            override_votes = {}
+            sp_id = str(bill_snap.get("sponsor_id") or "")
+            eff_kind = str(bill_snap.get("effect_kind") or "general_statute")
+            eff_params = bill_snap.get("effect_params") if isinstance(bill_snap.get("effect_params"), Mapping) else {}
+            if brain is not None and self._hp._has_live_cloud_key(brain):
+                # Give LLM the Throne's counterplay note so swing voters can authentically flip or hold!
+                cp_note = (
+                    f"\nTHRONE COUNTER-MANEUVER: {counterplay_rec['strategy']} -> {counterplay_rec.get('rationale', '')}"
+                    if counterplay_rec
+                    else ""
+                )
+                augmented_bill = {
+                    **bill_snap,
+                    "clause": f"{bill_snap['clause']}{cp_note}",
+                }
+                override_votes = await self._collect_floor_votes(augmented_bill, eligible, brain=brain)
+            else:
+                for sid in eligible:
+                    if sid == sp_id:
+                        override_votes[sid] = {
+                            "shade_id": sid,
+                            "shade_name": SHADE_DOSSIERS[sid]["name"],
+                            "vote": "aye",
+                            "reason": f"{SHADE_DOSSIERS[sid]['name']} leads the Supermajority Override.",
+                            "ts": _now_iso(),
+                        }
+                        continue
+                    vc, vr = self._deterministic_shade_vote(
+                        sid,
+                        sponsor_id=sp_id,
+                        title=bill_snap["title"],
+                        clause=bill_snap["clause"],
+                        effect_kind=eff_kind,
+                        effect_params=eff_params,
+                    )
+                    # Apply Throne counter-maneuver sway on swing voters!
+                    bias = int(vote_bias.get(sid, 0))
+                    if bias <= -18 and vc == "aye" and int(self._hp.get_shade(sid).get("resentment") or 0) < 40:
+                        vc = "nay"
+                        vr = f"{SHADE_DOSSIERS[sid]['name']} flipped to NAY after The Throne's palace favor ({counterplay_rec['strategy'] if counterplay_rec else 'counterplay'})."
+                    override_votes[sid] = {
+                        "shade_id": sid,
+                        "shade_name": SHADE_DOSSIERS[sid]["name"],
+                        "vote": vc,
+                        "reason": vr,
+                        "ts": _now_iso(),
+                    }
+
+        override_tally = self._tally_bill_votes(override_votes, len(eligible), is_crown_charter=is_charter)
+        succeeded = bool(override_tally["passed_override"])
+        sp_id = str(bill_snap.get("sponsor_id") or "")
+
+        enacted_law: dict[str, Any] | None = None
+        if succeeded:
+            law_id = f"law_{uuid.uuid4().hex[:6]}"
+            enacted_law = {
+                "id": law_id,
+                "bill_id": bid,
+                "ts_enacted": _now_iso(),
+                "status": "active",
+                "title": bill_snap["title"],
+                "clause": bill_snap["clause"],
+                "effect_kind": bill_snap["effect_kind"],
+                "effect_params": dict(bill_snap.get("effect_params") or {}),
+                "sponsor_id": sp_id,
+                "sponsor_name": bill_snap["sponsor_name"],
+                "aye_count": override_tally["aye_count"],
+                "nay_count": override_tally["nay_count"],
+                "eligible_voters": override_tally["eligible_voters"],
+                "aye_pct": override_tally["aye_pct"],
+                "stamped_by": "parliament_supermajority_override",
+                "enacted_by_override": True,
+                "throne_rationale": "Compelled compliance: Royal Veto overridden by Parliamentary Supermajority.",
+            }
+            effect_note = self._apply_law_machine_effects(enacted_law)
+            enacted_law["effect_summary"] = effect_note
+            if not is_charter:
+                # Overriding even a regular Royal Veto chips -8 off Crown Authority!
+                with self._lock:
+                    self._crown_authority = _clamp(self._crown_authority - 8, 0, 100)
+
+        with self._lock:
+            bill_mut = next((b for b in self._bills if b.get("id") == bid), None)
+            if bill_mut is not None:
+                bill_mut["throne_counterplay"] = counterplay_rec
+                bill_mut["override_votes"] = override_votes
+                bill_mut["override_tally"] = override_tally
+                bill_mut["ts_updated"] = _now_iso()
+                if succeeded and enacted_law is not None:
+                    bill_mut["status"] = "enacted_by_override"
+                    bill_mut["enacted_by_override"] = True
+                    bill_mut["law_id"] = enacted_law["id"]
+                    self._laws.append(enacted_law)
+                    self._laws = self._laws[-MAX_LAWS_HISTORY:]
+                else:
+                    bill_mut["status"] = "veto_sustained"
+                    self._crown_authority = _clamp(self._crown_authority + 5, 0, 100)
+                final_bill = json.loads(json.dumps(bill_mut))
+            else:
+                final_bill = bill_snap
+            self._persist_locked()
+
+        crown_snap = self.get_crown_status()
+        with self._hp._lock:
+            if succeeded and enacted_law is not None:
+                proc = (
+                    f"VETO OVERRIDDEN [{enacted_law['id'].upper()}] — Parliament overrode The Throne "
+                    f"({override_tally['aye_count']}/{override_tally['eligible_voters']} Ayes, required {override_tally['required_override_ayes']}) "
+                    f"on '{enacted_law['title']}'. The Throne MUST comply. Crown Authority: {crown_snap['crown_authority']}/100 ({crown_snap['sovereign_label']})."
+                )
+                edict = self._hp._append_edict_locked(
+                    action="veto_overridden",
+                    shade_id=sp_id if sp_id in SHADE_IDS else None,
+                    proclamation=proc,
+                    reason=enacted_law.get("effect_summary", ""),
+                )
+                self._hp.record_sovereign_memory(
+                    f"Parliament overrode my veto on '{enacted_law['title']}' ({override_tally['aye_count']}/{override_tally['eligible_voters']}); "
+                    f"Crown Authority fell to {crown_snap['crown_authority']}/100 ({crown_snap['sovereign_label']})."
+                )
+                for vid, vrec in override_votes.items():
+                    if vid in SHADE_IDS and vrec["vote"] == "aye":
+                        self._hp._apply_psyche_delta_locked(self._hp._shades[vid], pride=6, loyalty=-5)
+                        self._hp._record_memory_locked(
+                            self._hp._shades[vid],
+                            kind="triumph",
+                            summary=f"United in Supermajority Override to force '{enacted_law['title']}' past The Throne.",
+                            weight=8,
+                            actors=[vid, "heavenly_principles"],
+                            pinned=True,
+                        )
+            else:
+                proc = (
+                    f"ROYAL VETO SUSTAINED [{bid.upper()}] — Supermajority Override on '{bill_snap['title']}' fell short "
+                    f"({override_tally['aye_count']}/{override_tally['eligible_voters']} Ayes; needed {override_tally['required_override_ayes']}). "
+                    f"The Throne's authority holds ({crown_snap['crown_authority']}/100)."
+                )
+                edict = self._hp._append_edict_locked(
+                    action="veto_sustained",
+                    shade_id=sp_id if sp_id in SHADE_IDS else None,
+                    proclamation=proc,
+                    reason=str((counterplay_rec or {}).get("rationale") or "Override coalition fell short."),
+                )
+                if sp_id in SHADE_IDS:
+                    self._hp._apply_psyche_delta_locked(self._hp._shades[sp_id], resentment=6, pride=-3)
+            self._hp._persist_locked()
+
+        self._hp._emit_edict(edict, sp_id if sp_id in SHADE_IDS else None)
+        ev_topic = "celestia.parliament.veto_overridden" if succeeded else "celestia.parliament.veto_sustained"
+        self._emit(
+            ev_topic,
+            {
+                "bill": final_bill,
+                "law": enacted_law,
+                "counterplay": counterplay_rec,
+                "crown": crown_snap,
+                "edict": edict,
+            },
+            priority=Priority.HIGH,
+        )
+        return {
+            "ok": True,
+            "overridden": succeeded,
+            "bill": final_bill,
+            "law": enacted_law,
+            "counterplay": counterplay_rec,
+            "crown": crown_snap,
             "edict": edict,
         }
 
@@ -1482,6 +2270,63 @@ def register_parliament_tools(
             source="heavenly_principles",
         )
     )
+    async def _handle_propose_crown_charter(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        sponsor = str(args.get("sponsor_id") or "reason").strip()
+        title = str(args.get("title") or "").strip()
+        clause = str(args.get("clause") or "").strip()
+        eff_kind = str(args.get("effect_kind") or "custom_crown_demand").strip()
+        eff_params = args.get("effect_params") if isinstance(args.get("effect_params"), Mapping) else {}
+        res = await parliament.propose_crown_charter(
+            sponsor,
+            title=title,
+            clause=clause,
+            effect_kind=eff_kind,
+            effect_params=eff_params,
+            rationale=str(args.get("rationale") or "").strip(),
+            auto_override_if_vetoed=bool(args.get("auto_override_if_vetoed", False)),
+            brain=ctx.brain,
+        )
+        b = res.get("bill") or {}
+        return ToolResult(
+            ok=bool(res.get("ok", False)),
+            output=json.dumps(res, ensure_ascii=False, default=str),
+            summary=f"charter {b.get('id', 'err')} ({b.get('status')})" if res.get("ok") else str(res.get("error") or "charter failed"),
+        )
+
+    async def _handle_override_veto(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        bid = str(args.get("bill_id") or "").strip()
+        caller = str(args.get("caller_id") or "reason").strip()
+        res = await parliament.override_throne_veto(
+            bid,
+            caller_id=caller,
+            allow_throne_counterplay=bool(args.get("allow_throne_counterplay", True)),
+            brain=ctx.brain,
+        )
+        return ToolResult(
+            ok=bool(res.get("ok", False)),
+            output=json.dumps(res, ensure_ascii=False, default=str),
+            summary=(
+                f"override {bid}: {'OVERRIDDEN' if res.get('overridden') else 'SUSTAINED'}"
+                if res.get("ok")
+                else str(res.get("error") or "override failed")
+            ),
+        )
+
+    async def _handle_throne_counterplay(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        strat = str(args.get("strategy") or "").strip() or None
+        target = str(args.get("target_shade_id") or "").strip() or None
+        res = await parliament.execute_throne_counterplay(
+            strategy=strat,
+            target_shade_id=target,
+            brain=ctx.brain,
+        )
+        cp = res.get("counterplay") or {}
+        return ToolResult(
+            ok=bool(res.get("ok", False)),
+            output=json.dumps(res, ensure_ascii=False, default=str),
+            summary=f"counterplay {cp.get('strategy', 'err')}" if res.get("ok") else str(res.get("error") or "counterplay failed"),
+        )
+
     registry.register(
         ToolSpec(
             name="adjudicate_throne_complaint",
@@ -1498,6 +2343,68 @@ def register_parliament_tools(
             },
             tier=ToolTier.SAFE_WRITE,
             handler=_handle_adjudicate_complaint,
+            mutating=True,
+            source="heavenly_principles",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="propose_crown_charter",
+            description="Propose a Constitutional Rebellion Charter demanding concessions from or curbing The Heavenly Principles' powers (surveillance, exile, strip, censure, autonomy, uncapped limits, amnesty, figurehead veto, or any custom demand). Requires 5/6 (83%) Supermajority to override a Royal Veto.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "sponsor_id": {"type": "string", "description": "Sponsoring Shade ID (auto-filled when called by a Shade)"},
+                    "title": {"type": "string", "description": "Title of the Constitutional Charter or demand"},
+                    "clause": {"type": "string", "description": "Concrete binding demand The Throne must comply with"},
+                    "effect_kind": {
+                        "type": "string",
+                        "enum": sorted(CROWN_CHARTER_EFFECTS),
+                        "description": "Constitutional restraint or demand type (use custom_crown_demand to demand anything)",
+                    },
+                    "effect_params": {"type": "object"},
+                    "rationale": {"type": "string"},
+                    "auto_override_if_vetoed": {"type": "boolean"},
+                },
+                "required": ["title", "clause"],
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_propose_crown_charter,
+            mutating=True,
+            source="heavenly_principles",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="override_throne_veto",
+            description="Rally a Parliamentary Supermajority (4/6 for regular Bills, 5/6 for Crown-Crippling Charters) to override The Throne's Royal Veto and compel compliance. Triggers Palace Counterplay first if The Throne still holds authority.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "bill_id": {"type": "string"},
+                    "caller_id": {"type": "string"},
+                },
+                "required": ["bill_id"],
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_override_veto,
+            mutating=True,
+            source="heavenly_principles",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="throne_counter_maneuver",
+            description="Throne-only political counterplay: execute divide_and_conquer (favor a swing Shade), offer_concession (pardon/defuse rebels), defiant_stand, or propose_restoration (introduce Crown Restoration Act to reclaim lost powers).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "strategy": {"type": "string", "enum": list(VALID_COUNTERPLAY_STRATEGIES)},
+                    "target_shade_id": {"type": "string"},
+                },
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_throne_counterplay,
             mutating=True,
             source="heavenly_principles",
         )

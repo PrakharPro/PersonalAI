@@ -1180,7 +1180,62 @@ export const api = {
       decision: string;
       bill: import("./types").ParliamentBill;
       law?: import("./types").ParliamentLaw | null;
+      crown?: import("./types").CrownStatus;
     }>(`/api/shades/parliament/bills/${encodeURIComponent(billId)}/stamp`, {
+      method: "POST",
+      body: JSON.stringify(body),
+      ...opts,
+    }),
+  proposeCrownCharter: (
+    body: {
+      sponsor_id: string;
+      title: string;
+      clause: string;
+      effect_kind?: string;
+      effect_params?: Record<string, unknown>;
+      rationale?: string;
+      auto_override_if_vetoed?: boolean;
+      allow_throne_counterplay?: boolean;
+    },
+    opts?: ReqOpts
+  ) =>
+    req<{
+      ok: boolean;
+      bill: import("./types").ParliamentBill;
+      law?: import("./types").ParliamentLaw | null;
+      overridden?: boolean;
+      crown?: import("./types").CrownStatus;
+    }>("/api/shades/parliament/charters", {
+      method: "POST",
+      body: JSON.stringify(body),
+      ...opts,
+    }),
+  overrideThroneVeto: (
+    billId: string,
+    body: { caller_id?: string; allow_throne_counterplay?: boolean; counterplay_strategy?: string } = {},
+    opts?: ReqOpts
+  ) =>
+    req<{
+      ok: boolean;
+      overridden: boolean;
+      bill: import("./types").ParliamentBill;
+      law?: import("./types").ParliamentLaw | null;
+      counterplay?: import("./types").ThroneCounterplayRecord | null;
+      crown?: import("./types").CrownStatus;
+    }>(`/api/shades/parliament/bills/${encodeURIComponent(billId)}/override`, {
+      method: "POST",
+      body: JSON.stringify(body),
+      ...opts,
+    }),
+  throneCounterManeuver: (
+    body: { strategy?: string; target_shade_id?: string } = {},
+    opts?: ReqOpts
+  ) =>
+    req<{
+      ok: boolean;
+      counterplay: import("./types").ThroneCounterplayRecord;
+      crown?: import("./types").CrownStatus;
+    }>("/api/shades/parliament/counterplay", {
       method: "POST",
       body: JSON.stringify(body),
       ...opts,

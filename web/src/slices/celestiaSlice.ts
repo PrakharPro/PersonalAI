@@ -3190,6 +3190,25 @@ export const createCelestiaSlice: StateCreator<WorkbenchStore, [], [], CelestiaS
             action_label: "Open Parliament",
             target_tab: "parliament",
           });
+        } else if (topic === "celestia.parliament.veto_overridden") {
+          const law = (payload.law || {}) as Record<string, unknown>;
+          const cr = (payload.crown || {}) as Record<string, unknown>;
+          pushToast({
+            title: "Throne Veto Overridden!",
+            body: `${String(law.title || "Charter")} forced into law — Crown Authority: ${String(cr.crown_authority ?? "?")}/100 (${String(cr.sovereign_label || "")}).`,
+            entity_id: "life",
+            action_label: "Inspect Power",
+            target_tab: "parliament",
+          });
+        } else if (topic === "celestia.parliament.veto_sustained") {
+          const bill = (payload.bill || {}) as Record<string, unknown>;
+          pushToast({
+            title: "Throne Defeated Override",
+            body: `Supermajority fell short on '${String(bill.title || "Charter")}' — Crown Authority holds.`,
+            entity_id: "heavenly_principles",
+            action_label: "View Vote",
+            target_tab: "parliament",
+          });
         } else if (topic === "celestia.parliament.complaint_ruled") {
           const cmp = (payload.complaint || {}) as Record<string, unknown>;
           const rul = (payload.ruling || {}) as Record<string, unknown>;

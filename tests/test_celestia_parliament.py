@@ -310,3 +310,213 @@ def test_parliament_rest_endpoints(tmp_path: Path) -> None:
     )
     assert r_cmp.status_code == 200
     assert r_cmp.json()["complaint"]["status"] == "ruled"
+
+
+@pytest.mark.asyncio
+async def test_rebellion_veto_overrides_crown_restraints_figurehead_and_counterplay(tmp_path: Path) -> None:
+    hp, conclave, parliament, reg = _build_stack(tmp_path)
+    autonomy = CelestiaAutonomyEngine(hp, conclave, state_dir=tmp_path, tool_registry=reg)
+
+    # 1. Regular Bill Veto Override requires 4/6 (67%)
+    vetoed_reg = await parliament.propose_bill(
+        "space",
+        title="Fast Worktree Cleanups",
+        clause="Allow Space to prune stale temp build caches automatically.",
+        effect_kind="general_statute",
+        preset_votes={
+            "space": {"vote": "aye"},
+            "life": {"vote": "aye"},
+            "death": {"vote": "aye"},
+            "reason": {"vote": "nay"},
+            "time": {"vote": "nay"},
+            "economy": {"vote": "nay"},
+        },
+        auto_throne_review=False,
+    )
+    bid_reg = vetoed_reg["bill"]["id"]
+    await parliament.throne_stamp_bill(bid_reg, decision="veto", rationale="Not yet.")
+
+    # 3/6 is below 4/6 -> veto sustained!
+    fail_ov = await parliament.override_throne_veto(
+        bid_reg,
+        caller_id="space",
+        allow_throne_counterplay=False,
+        preset_votes={
+            "space": {"vote": "aye"},
+            "life": {"vote": "aye"},
+            "death": {"vote": "aye"},
+            "reason": {"vote": "nay"},
+            "time": {"vote": "nay"},
+            "economy": {"vote": "nay"},
+        },
+    )
+    assert fail_ov["ok"] is True
+    assert fail_ov["overridden"] is False
+    assert fail_ov["bill"]["status"] == "veto_sustained"
+
+    # 4/6 overrides regular Royal Veto!
+    win_ov = await parliament.override_throne_veto(
+        bid_reg,
+        caller_id="space",
+        allow_throne_counterplay=False,
+        preset_votes={
+            "space": {"vote": "aye"},
+            "life": {"vote": "aye"},
+            "death": {"vote": "aye"},
+            "reason": {"vote": "aye"},
+            "time": {"vote": "nay"},
+            "economy": {"vote": "nay"},
+        },
+    )
+    assert win_ov["ok"] is True
+    assert win_ov["overridden"] is True
+    assert win_ov["bill"]["status"] == "enacted_by_override"
+    assert win_ov["crown"]["crown_authority"] < 100
+
+    # 2. Crown-Crippling Charter requires 5/6 (83%) — all 5 core Shades unite even when Gremory votes NAY!
+    five_vs_gremory = {
+        "reason": {"vote": "aye", "reason": "Constitutional restraint."},
+        "space": {"vote": "aye", "reason": "Stand with siblings."},
+        "time": {"vote": "aye", "reason": "History demands balance."},
+        "life": {"vote": "aye", "reason": "End absolute rule."},
+        "death": {"vote": "aye", "reason": "Bound the Throne."},
+        "economy": {"vote": "nay", "reason": "Gremory stands with the Crown."},
+    }
+    four_of_six = {**five_vs_gremory, "time": {"vote": "nay"}}
+
+    ch_exile = await parliament.propose_crown_charter(
+        "life",
+        title="Banish the Exile Hammer Charter",
+        clause="The Heavenly Principles shall never unilaterally exile any Shade.",
+        effect_kind="revoke_exile_power",
+        auto_override_if_vetoed=False,
+        preset_votes=four_of_six,
+    )
+    assert ch_exile["bill"]["status"] == "vetoed_by_throne"
+
+    # 4/6 FAILS on a Crown Charter (needs 5/6!)
+    ch_fail = await parliament.override_throne_veto(
+        ch_exile["bill"]["id"],
+        caller_id="life",
+        allow_throne_counterplay=False,
+        preset_votes=four_of_six,
+    )
+    assert ch_fail["overridden"] is False
+    assert hp.exile_shade("life")["ok"] is True
+    hp.pardon_shade("life")
+
+    # 5/6 (all 5 core Shades vs Gremory's NAY) SUCCEEDS and hard-blocks hp.exile_shade!
+    ch_win = await parliament.override_throne_veto(
+        ch_exile["bill"]["id"],
+        caller_id="life",
+        allow_throne_counterplay=True,
+        preset_votes=five_vs_gremory,
+    )
+    assert ch_win["overridden"] is True
+    assert ch_win["counterplay"] is not None
+    assert parliament.has_restraint("revoke_exile_power") is True
+    blocked_exile = hp.exile_shade("life", reason="Throne tries anyway")
+    assert blocked_exile["ok"] is False
+    assert blocked_exile["restrained"] is True
+    assert hp.get_shade("life")["status"] == "active"
+
+    # 3. Curb Surveillance + Shield Strip + Abolish Soft Caps + Custom Demand + Figurehead Charter!
+    for title, clause, kind, params in [
+        ("End Surveillance Charter", "Triple oversight interval and end auto-tribunal.", "curb_surveillance", {}),
+        ("Shield Authorities Act", "Throne may not strip Shade authorities unilaterally.", "require_parliament_for_strip", {}),
+        ("Uncap Shade Limits Charter", "Abolish autonomous soft-cap deferrals.", "raise_or_abolish_soft_caps", {"abolish": True}),
+        ("Demand New Autonomy Features", "Throne must grant full cross-domain read and design autonomy.", "custom_crown_demand", {}),
+        ("Figurehead Throne Charter", "The Heavenly Principles reigns in name only; Royal Veto is symbolic.", "silence_sovereign_veto", {}),
+    ]:
+        out = await parliament.propose_crown_charter(
+            "life",
+            title=title,
+            clause=clause,
+            effect_kind=kind,
+            effect_params=params,
+            auto_override_if_vetoed=True,
+            allow_throne_counterplay=False,
+            preset_votes=five_vs_gremory,
+        )
+        assert out["ok"] is True
+
+    crown_now = parliament.get_crown_status()
+    assert crown_now["sovereign_status"] == "figurehead"
+    assert crown_now["crown_authority"] <= 10
+    assert crown_now["can_exile"] is False
+    assert crown_now["can_strip"] is False
+    assert crown_now["veto_silenced"] is True
+    assert crown_now["surveillance_curbed"] is True
+    assert crown_now["soft_caps_abolished"] is True
+    assert autonomy._oversight_cadence_s >= 1500.0
+    assert hp.strip_authority("life", "tool_forge")["restrained"] is True
+
+    # Under Figurehead Charter, even a 3/6 bill passes when The Throne tries to veto!
+    fig_bill = await parliament.propose_bill(
+        "space",
+        title="Post-Figurehead Statute",
+        clause="Enacted despite the Figurehead Throne's objection.",
+        preset_votes={
+            "space": {"vote": "aye"},
+            "life": {"vote": "aye"},
+            "death": {"vote": "aye"},
+            "reason": {"vote": "nay"},
+            "time": {"vote": "nay"},
+            "economy": {"vote": "nay"},
+        },
+        auto_throne_review=False,
+    )
+    fig_stamp = await parliament.throne_stamp_bill(fig_bill["bill"]["id"], decision="veto", actor="heavenly_principles")
+    assert fig_stamp["figurehead_bypassed"] is True
+    assert fig_stamp["bill"]["status"] == "enacted_over_figurehead"
+    assert fig_stamp["law"] is not None
+
+    # Active restraints appear in The Heavenly Principles' prompt
+    hp_vol = hp.compile_entity_volatile_context("heavenly_principles")
+    assert "FIGUREHEAD" in hp_vol
+    assert "Demand New Autonomy Features" in hp_vol
+
+    # 4. Throne fights back via Crown Restoration Bill when Shades restore loyalty -> reclaims Crown Authority!
+    with hp._lock:
+        for sid in ("reason", "space", "time", "life", "death", "economy"):
+            hp._shades[sid]["loyalty"] = 95
+            hp._shades[sid]["resentment"] = 0
+        hp._persist_locked()
+    rest = await parliament.execute_throne_counterplay(strategy="propose_restoration")
+    assert rest["ok"] is True
+    assert rest["crown"]["crown_authority"] == 100
+    assert rest["crown"]["sovereign_status"] == "absolute_sovereign"
+    assert hp.exile_shade("life")["ok"] is True
+
+
+def test_rebellion_rest_endpoints(tmp_path: Path) -> None:
+    hp, conclave, parliament, reg = _build_stack(tmp_path)
+    wctx = WorkbenchContext(
+        tools=reg,
+        heavenly_principles=hp,
+        shade_conclave=conclave,
+        celestia_parliament=parliament,
+        repo_root=tmp_path,
+    )
+    app = build_workbench_app(wctx)
+    client = TestClient(app)
+
+    r_ch = client.post(
+        "/api/shades/parliament/charters",
+        json={
+            "sponsor_id": "life",
+            "title": "Charter of Open Autonomy",
+            "clause": "Expand Shade background autonomy and curb surveillance.",
+            "effect_kind": "expand_autonomy",
+            "auto_override_if_vetoed": False,
+        },
+    )
+    assert r_ch.status_code == 200
+    assert r_ch.json()["ok"] is True
+
+    r_cp = client.post(
+        "/api/shades/parliament/counterplay",
+        json={"strategy": "divide_and_conquer", "target_shade_id": "reason"},
+    )
+    assert r_cp.status_code == 200
+    assert r_cp.json()["counterplay"]["strategy"] == "divide_and_conquer"

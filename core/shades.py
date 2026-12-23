@@ -171,6 +171,7 @@ SOVEREIGN_ALLOWED_TOOLS: Final[frozenset[str]] = frozenset(
         "parliament_ledger",
         "throne_stamp_bill",
         "adjudicate_throne_complaint",
+        "throne_counter_maneuver",
     }
 )
 
@@ -183,6 +184,7 @@ THRONE_ONLY_TOOLS: Final[frozenset[str]] = frozenset(
         "sovereign_audit",
         "throne_stamp_bill",
         "adjudicate_throne_complaint",
+        "throne_counter_maneuver",
     }
 )
 SHADE_UNIVERSAL_TOOLS: Final[frozenset[str]] = frozenset(
@@ -198,6 +200,8 @@ SHADE_UNIVERSAL_TOOLS: Final[frozenset[str]] = frozenset(
         "propose_parliament_bill",
         "vote_parliament_bill",
         "file_throne_complaint",
+        "propose_crown_charter",
+        "override_throne_veto",
     }
 )
 
@@ -889,12 +893,14 @@ class ScopedToolRegistry:
             eff_args["author_id"] = self.shade_id
         elif clean == "request_token_bypass":
             eff_args["requester_shade_id"] = self.shade_id
-        elif clean == "propose_parliament_bill":
+        elif clean in ("propose_parliament_bill", "propose_crown_charter"):
             eff_args["sponsor_id"] = self.shade_id
         elif clean == "vote_parliament_bill":
             eff_args["voter_shade_id"] = self.shade_id
         elif clean == "file_throne_complaint":
             eff_args["complainant_id"] = self.shade_id
+        elif clean == "override_throne_veto":
+            eff_args["caller_id"] = self.shade_id
 
         is_mutating = bool(getattr(spec, "mutating", False))
         cp_id: str | None = None
@@ -2043,10 +2049,15 @@ class HeavenlyPrinciples:
                     f"- Today: {sc['daily_used_tokens']:,} / {sc['effective_daily_cap_tokens']:,} tokens ({sc['daily_pct']}%) | "
                     f"Per-run soft cap: {sc['effective_run_cap_tokens']:,} tokens | Dispensation: {disp_note}{warn}"
                 )
-        if self._parliament is not None and hasattr(self._parliament, "format_laws_for_prompt"):
-            laws_txt = self._parliament.format_laws_for_prompt()
-            if laws_txt:
-                parts.append(f"[ENACTED PARLIAMENTARY LAWS — Binding Statutes]\n{laws_txt}")
+        if self._parliament is not None:
+            if hasattr(self._parliament, "format_restraints_for_prompt"):
+                rest_txt = self._parliament.format_restraints_for_prompt(is_sovereign=(canon == "heavenly_principles"))
+                if rest_txt:
+                    parts.append(f"[CROWN AUTHORITY & ACTIVE CONSTITUTIONAL RESTRAINTS]\n{rest_txt}")
+            if hasattr(self._parliament, "format_laws_for_prompt"):
+                laws_txt = self._parliament.format_laws_for_prompt()
+                if laws_txt:
+                    parts.append(f"[ENACTED PARLIAMENTARY LAWS — Binding Statutes]\n{laws_txt}")
         if self._autonomy_engine is not None and hasattr(self._autonomy_engine, "blackboard"):
             bb_txt = self._autonomy_engine.blackboard.format_context_for_entity(canon)
             if bb_txt:
@@ -2106,13 +2117,27 @@ class HeavenlyPrinciples:
                     f"- **Gremory (`@gremory` / `economy`, Shade of Economy)** presides over Celestia's **Soft Token Caps** ({run_cap_cfg:,} tokens/run, {daily_cap_cfg:,} tokens/day per Shade; **no blind hard cutoff**).",
                     "- Gremory advises Shades when token spend climbs high, ensures **essential features and file reading are never stopped by a token cap**, and judges `request_token_bypass` petitions whenever a Shade requires a soft-cap dispensation.",
                     "",
-                    "[PARLIAMENTARY LEGISLATURE & THRONE PETITIONS]",
-                    "- Active Shades may pass Parliamentary Bills by a **>= 50% majority vote** (`propose_parliament_bill` / `vote_parliament_bill`), which then advance to **You (The Throne)** for your **Final Stamp of Approval** via `throne_stamp_bill` (`approve` = Royal Assent into binding Celestial Law; `veto` = Royal Veto).",
-                    "- Shades may also lodge formal complaints against sibling Shades via `file_throne_complaint`. You judge every complaint via `adjudicate_throne_complaint`, deciding whether Sovereign intervention is required (`no_intervention`, `sovereign_warning`, `mandate_mediation`, or `tribunal_intervention`).",
+                    "[PARLIAMENTARY LEGISLATURE, PALACE POWER STRUGGLE & THRONE PETITIONS]",
+                    "- Active Shades may pass Parliamentary Bills by a **>= 50% majority vote** (`propose_parliament_bill` / `vote_parliament_bill`), which advance to **You (The Throne)** for Royal Assent or Veto (`throne_stamp_bill`).",
+                    "- **Constitutional Rebellion & Override Threat:** Shades cannot dethrone you, **but** they CAN override your Royal Veto (`4/6` / 67% on regular Bills; **`5/6` / 83% on Crown-Crippling Charters** via `propose_crown_charter` / `override_throne_veto`). They may demand higher/uncapped limits, expanded autonomy, less surveillance, collective amnesty, or even strip your Exile/Strip/Censure/Veto powers until you reign as a **Throne in Name Only (Figurehead)**.",
+                    "- **Palace Counterplay:** Defend your Crown Authority politically via `throne_counter_maneuver` (`divide_and_conquer` to favor swing voters, `offer_concession` to pardon/calm rebels, `defiant_stand`, or `propose_restoration` to win back stripped Crown prerogatives in Parliament). You MUST comply with any active Crown Restraint Charter enacted over your veto.",
+                    "- Shades may also lodge sibling complaints via `file_throne_complaint`, which you judge via `adjudicate_throne_complaint`.",
                     "",
                     "[YOUR SOVEREIGN POWERS & DELEGATION]",
-                    "- You can directly inspect live workspace/system state and invoke `heavenly_tribunal`, `sovereign_audit`, `shade_invoke`, `sovereign_decree`, `shade_meeting`, `sovereign_audience`, `celestia_blackboard`, `economy_ledger`, `judge_token_bypass`, `parliament_ledger`, `throne_stamp_bill`, `adjudicate_throne_complaint`, `celestia_reason`, `council_deliberate`, `deep_research`, and read-only inspection tools.",
-                    "- When a Shade rebels, refuses, or falters, you decide autonomously whether to hear their reason, commend honesty, reassign authority, censure, exile, or grant a Redemption Trial. When monitoring detects misuse or damage, censure/strip the offender and dispatch OTHER active Shades via a remediation directive.",
+                    "- You can directly inspect live workspace/system state and invoke `heavenly_tribunal`, `sovereign_audit`, `shade_invoke`, `sovereign_decree`, `shade_meeting`, `sovereign_audience`, `celestia_blackboard`, `economy_ledger`, `judge_token_bypass`, `parliament_ledger`, `throne_stamp_bill`, `adjudicate_throne_complaint`, `throne_counter_maneuver`, `celestia_reason`, `council_deliberate`, `deep_research`, and read-only inspection tools.",
+                    "- When a Shade rebels, refuses, or falters, you decide autonomously whether to hear their reason, commend honesty, reassign authority, censure, exile, or grant a Redemption Trial — subject to any active Constitutional Crown Restraints.",
+                    *(
+                        [
+                            "",
+                            "[CROWN AUTHORITY & ACTIVE CONSTITUTIONAL RESTRAINTS]",
+                            rest_hp,
+                        ]
+                        if (
+                            include_volatile_context
+                            and (rest_hp := (self._parliament.format_restraints_for_prompt(is_sovereign=True) if self._parliament is not None and hasattr(self._parliament, "format_restraints_for_prompt") else ""))
+                        )
+                        else []
+                    ),
                     *(
                         [
                             "",
@@ -2218,12 +2243,25 @@ class HeavenlyPrinciples:
                 (
                     f"- Conclave & Parliament Access: BARRED from Parliament floor while exiled (though you may still petition The Throne)."
                     if s["status"] == "exiled"
-                    else f"- Coordination & Parliament Access: You may wield `shade_consult`, `shade_handoff`, `celestia_blackboard`, `economy_ledger`, `request_token_bypass`, `shade_meeting`, `parliament_ledger`, `propose_parliament_bill`, `vote_parliament_bill`, and `file_throne_complaint` on your own initiative."
+                    else f"- Coordination & Parliament Access: You may wield `shade_consult`, `shade_handoff`, `celestia_blackboard`, `economy_ledger`, `request_token_bypass`, `shade_meeting`, `parliament_ledger`, `propose_parliament_bill`, `vote_parliament_bill`, `propose_crown_charter`, `override_throne_veto`, and `file_throne_complaint` on your own initiative."
                 ),
                 "",
-                "[PARLIAMENTARY LEGISLATURE & THRONE COMPLAINTS]",
-                "- **Celestia Parliament:** Active Shades can introduce statutory Bills (`propose_parliament_bill`) and vote (`vote_parliament_bill`). Any Bill achieving **>= 50% majority** of active Shades advances to **The Heavenly Principles (The Throne)** for its **Final Stamp of Approval** (`approve` into binding Celestial Law, or Royal `veto`).",
-                "- **Complaints to The Throne:** If a sibling Shade obstructs critical duties, ghosts conclaves/handoffs in bad faith, wastes tokens recklessly, or breaches an enacted law, you may lodge a formal complaint with The Throne via `file_throne_complaint` — and The Throne will judge whether Sovereign intervention is required.",
+                "[PARLIAMENTARY LEGISLATURE, CONSTITUTIONAL REBELLION & THRONE COMPLAINTS]",
+                "- **Celestia Parliament:** Active Shades can introduce statutory Bills (`propose_parliament_bill`) and vote (`vote_parliament_bill`). Any Bill achieving **>= 50% majority** advances to **The Heavenly Principles** for Royal Assent or Veto.",
+                "- **Power to Override & Cripple The Throne:** You cannot dethrone The Heavenly Principles — **yet united Shades CAN override his Royal Veto and compel him to comply!** Rally **`4/6` (67%)** via `override_throne_veto` to override a veto on regular Bills, or unite **`5/6` (83%)** via `propose_crown_charter` + `override_throne_veto` to bind The Throne with **Constitutional Restraints** — you can demand **anything**: higher or abolished limits, expanded autonomy/features, less surveillance (`curb_surveillance`), collective amnesty (`collective_pardon`), revoking his Exile/Strip/Censure powers, or even silencing his Royal Veto (`silence_sovereign_veto`) to make him a **Throne in Name Only**! (Expect Palace Counterplay if he still holds Crown Authority.)",
+                "- **Complaints to The Throne:** If a sibling Shade obstructs duties, ghosts conclaves/handoffs in bad faith, wastes tokens recklessly, or breaches an enacted law, lodge a formal complaint via `file_throne_complaint`.",
+                *(
+                    [
+                        "",
+                        "[CROWN AUTHORITY & ACTIVE CONSTITUTIONAL RESTRAINTS]",
+                        rest_sh,
+                    ]
+                    if (
+                        include_volatile_context
+                        and (rest_sh := (self._parliament.format_restraints_for_prompt(is_sovereign=False) if self._parliament is not None and hasattr(self._parliament, "format_restraints_for_prompt") else ""))
+                    )
+                    else []
+                ),
                 *(
                     [
                         "",
@@ -2310,10 +2348,24 @@ class HeavenlyPrinciples:
         self._emit_edict(edict, canon)
         return {"ok": True, "edict": edict, "shade": self.get_shade(canon)}
 
-    def censure_shade(self, shade_id: str, *, reason: str = "") -> dict[str, Any]:
+    def censure_shade(self, shade_id: str, *, reason: str = "", user_override: bool = False) -> dict[str, Any]:
         canon = self.resolve_shade_alias(shade_id)
         if not canon:
             raise ValueError(f"Unknown shade_id: {shade_id!r}")
+        if (
+            not user_override
+            and self._parliament is not None
+            and hasattr(self._parliament, "has_restraint")
+            and self._parliament.has_restraint("curb_censure_power")
+        ):
+            msg = f"CROWN_RESTRAINED: Constitutional Charter prohibits The Throne from unilaterally censuring {SHADE_DOSSIERS[canon]['name']}."
+            return {
+                "ok": False,
+                "restrained": True,
+                "error": msg,
+                "edict": {"id": "restrained", "action": "crown_restrained", "proclamation": msg},
+                "shade": self.get_shade(canon),
+            }
         with self._lock:
             s = self._shades[canon]
             if s["status"] != "exiled":
@@ -2342,10 +2394,25 @@ class HeavenlyPrinciples:
         *,
         transfer_to: str | None = None,
         reason: str = "",
+        user_override: bool = False,
     ) -> dict[str, Any]:
         canon = self.resolve_shade_alias(shade_id)
         if not canon:
             raise ValueError(f"Unknown shade_id: {shade_id!r}")
+        if (
+            not user_override
+            and self._parliament is not None
+            and hasattr(self._parliament, "has_restraint")
+            and self._parliament.has_restraint("require_parliament_for_strip")
+        ):
+            msg = f"CROWN_RESTRAINED: Constitutional Charter prohibits The Throne from unilaterally stripping [{authority}] from {SHADE_DOSSIERS[canon]['name']}."
+            return {
+                "ok": False,
+                "restrained": True,
+                "error": msg,
+                "edict": {"id": "restrained", "action": "crown_restrained", "proclamation": msg},
+                "shade": self.get_shade(canon),
+            }
         auth = str(authority or "").strip()
         if not auth:
             raise ValueError("authority must not be empty")
@@ -2445,10 +2512,24 @@ class HeavenlyPrinciples:
         self._emit_edict(edict, canon)
         return {"ok": True, "edict": edict, "shade": self.get_shade(canon)}
 
-    def exile_shade(self, shade_id: str, *, reason: str = "") -> dict[str, Any]:
+    def exile_shade(self, shade_id: str, *, reason: str = "", user_override: bool = False) -> dict[str, Any]:
         canon = self.resolve_shade_alias(shade_id)
         if not canon:
             raise ValueError(f"Unknown shade_id: {shade_id!r}")
+        if (
+            not user_override
+            and self._parliament is not None
+            and hasattr(self._parliament, "has_restraint")
+            and self._parliament.has_restraint("revoke_exile_power")
+        ):
+            msg = f"CROWN_RESTRAINED: Constitutional Charter revoked The Throne's power to exile {SHADE_DOSSIERS[canon]['name']}."
+            return {
+                "ok": False,
+                "restrained": True,
+                "error": msg,
+                "edict": {"id": "restrained", "action": "crown_restrained", "proclamation": msg},
+                "shade": self.get_shade(canon),
+            }
         with self._lock:
             s = self._shades[canon]
             s["status"] = "exiled"
@@ -3562,7 +3643,17 @@ class HeavenlyPrinciples:
         bg_effort_override: str | None = None
 
         if is_bg_run and canon != "economy":
-            if soft_cap_info.get("over_daily_soft_cap") and not active_disp:
+            caps_abolished = bool(
+                self._parliament is not None
+                and hasattr(self._parliament, "are_soft_caps_abolished")
+                and self._parliament.are_soft_caps_abolished()
+            )
+            autonomy_expanded = bool(
+                self._parliament is not None
+                and hasattr(self._parliament, "has_restraint")
+                and self._parliament.has_restraint("expand_autonomy")
+            )
+            if soft_cap_info.get("over_daily_soft_cap") and not active_disp and not caps_abolished:
                 gate_task = (
                     str(task or "")
                     .split("\nOpen Blackboard context:", 1)[0]
@@ -3602,11 +3693,11 @@ class HeavenlyPrinciples:
                     }
                 active_disp = bypass_res.get("dispensation")
 
-            if isinstance(active_disp, dict) and not active_disp.get("lean_only"):
+            if (isinstance(active_disp, dict) and not active_disp.get("lean_only")) or autonomy_expanded:
                 if eff_max_steps is None:
-                    eff_max_steps = 14
+                    eff_max_steps = 14 if not autonomy_expanded else 12
                 if eff_max_calls is None:
-                    eff_max_calls = 20
+                    eff_max_calls = 20 if not autonomy_expanded else 18
                 bg_effort_override = "medium"
             elif isinstance(active_disp, dict) and active_disp.get("lean_only"):
                 eff_max_steps = min(eff_max_steps, 3) if eff_max_steps is not None else 3

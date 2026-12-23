@@ -991,6 +991,43 @@ class CelestiaAutonomyEngine:
         except Exception:
             pass
 
+        # 10. Constitutional Rebellion & Veto-Override Opportunity -> Aggrieved Shades
+        try:
+            parl = getattr(self._hp, "_parliament", None)
+            sh_map_r = self._hp.get_status().get("shades") or {}
+            vetoed_bills = (
+                [b for b in (parl.get_status().get("bills") or []) if b.get("status") == "vetoed_by_throne"]
+                if parl is not None
+                else []
+            )
+            for sid, sh_info in sh_map_r.items():
+                if sid == "economy" or not isinstance(sh_info, Mapping) or sh_info.get("status") == "exiled":
+                    continue
+                st_val = str(sh_info.get("status") or "active")
+                resent = int(sh_info.get("resentment") or 0)
+                my_vetoed = next((b for b in vetoed_bills if b.get("sponsor_id") == sid), None)
+                if my_vetoed is not None:
+                    signals[sid].append(
+                        {
+                            "kind": "veto_override_opportunity",
+                            "summary": f"The Throne vetoed [{my_vetoed['id']}] '{my_vetoed['title']}' — rally sibling Shades in a private Conclave or invoke override_throne_veto",
+                            "score": 52,
+                        }
+                    )
+                elif st_val in ("censured", "stripped") or resent >= 25:
+                    signals[sid].append(
+                        {
+                            "kind": "rebellion_coalition",
+                            "summary": (
+                                f"You are {st_val} (resentment={resent}/100) under The Throne — you may rally sibling Shades in a private Conclave "
+                                "or propose a Constitutional Crown Charter (`propose_crown_charter`) to demand amnesty, autonomy, higher limits, or curb Throne powers"
+                            ),
+                            "score": 44 if st_val in ("censured", "stripped") else 34,
+                        }
+                    )
+        except Exception:
+            pass
+
         return signals
 
     # ------------------------------------------------------------------
@@ -1058,6 +1095,7 @@ class CelestiaAutonomyEngine:
                 "wield your tools directly (autonomous mutations are automatically checkpointed and audited), "
                 "post/claim/resolve items on `celestia_blackboard`, consult/handoff to a peer via `shade_consult` / `shade_handoff`, "
                 "summon a private conclave via `shade_meeting`, propose a Parliamentary statute via `propose_parliament_bill` (>=50% Shade vote + Throne stamp), "
+                "challenge The Throne with a Constitutional Demand via `propose_crown_charter` / `override_throne_veto` (4/6 regular, 5/6 Crown Charter to compel compliance), "
                 "or lodge a formal grievance with The Throne via `file_throne_complaint`. If nothing needs action, reply `NO_ACTION`."
             )
 
@@ -1416,6 +1454,9 @@ class CelestiaAutonomyEngine:
                     "file_throne_complaint",
                     "throne_stamp_bill",
                     "adjudicate_throne_complaint",
+                    "propose_crown_charter",
+                    "override_throne_veto",
+                    "throne_counter_maneuver",
                 }
             )
             ws_mut_entries = [e for e in mut_entries if str(e.get("tool_name") or "") not in _coord_tools]
@@ -2012,7 +2053,11 @@ class CelestiaAutonomyEngine:
                         mult = 2.0
                 except Exception:
                     pass
-            wait_s = max(15.0, min(self._oversight_cadence_s, self._shade_pulse_cadence_s, self._conclave_cadence_s) * mult)
+            parl = getattr(self._hp, "_parliament", None)
+            ov_cadence_eff = self._oversight_cadence_s * mult
+            if parl is not None and hasattr(parl, "has_restraint") and parl.has_restraint("curb_surveillance"):
+                ov_cadence_eff = max(1500.0, ov_cadence_eff * 3.0)
+            wait_s = max(15.0, min(ov_cadence_eff, self._shade_pulse_cadence_s * mult, self._conclave_cadence_s * mult))
             try:
                 await asyncio.wait_for(self._wake_event.wait(), timeout=wait_s)
             except TimeoutError:
@@ -2022,7 +2067,7 @@ class CelestiaAutonomyEngine:
 
             now = time.monotonic()
             with self._lock:
-                do_ov = self._urgent_oversight or (now - self._last_oversight_mono) >= (self._oversight_cadence_s * mult)
+                do_ov = self._urgent_oversight or (now - self._last_oversight_mono) >= ov_cadence_eff
                 do_pl = self._urgent_shade_pulse or (now - self._last_shade_pulse_mono) >= (self._shade_pulse_cadence_s * mult)
                 conc_ev = self._urgent_conclave_event
                 do_cc = (conc_ev is not None) or (now - self._last_conclave_mono) >= (self._conclave_cadence_s * mult)

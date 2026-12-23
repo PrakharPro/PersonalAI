@@ -439,6 +439,9 @@ def test_all_preexisting_repo_toolspecs_mapped() -> None:
         "throne_stamp_bill",
         "file_throne_complaint",
         "adjudicate_throne_complaint",
+        "propose_crown_charter",
+        "override_throne_veto",
+        "throne_counter_maneuver",
         "tool_expand",
     }
     root = Path(__file__).resolve().parent.parent

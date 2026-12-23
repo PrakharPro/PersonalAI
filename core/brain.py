@@ -125,7 +125,7 @@ _EXPLICIT_TOOL_NAME_RE = re.compile(
     r"team_run|team_inspect|goal_plan_create|goal_plan_manage|workflow_manage|mission_manage|checkpoint_manage|"
     r"app_studio_publish|app_studio_manage|forge_tool|forge_manage|gui_inspect|gui_act|desktop_agent_run|remote_notify|remote_status|"
     r"ouroboros_status|ouroboros_run_cycle|immune_status|immune_heal_now|governor_status|governor_configure|sentinel_run|sentinel_history|routing_analytics|"
-    r"shade_invoke|sovereign_decree|heavenly_tribunal|shade_meeting|sovereign_audience|parliament_ledger|propose_parliament_bill|vote_parliament_bill|throne_stamp_bill|file_throne_complaint|adjudicate_throne_complaint|tool_expand|"
+    r"shade_invoke|sovereign_decree|heavenly_tribunal|shade_meeting|sovereign_audience|parliament_ledger|propose_parliament_bill|vote_parliament_bill|throne_stamp_bill|file_throne_complaint|adjudicate_throne_complaint|propose_crown_charter|override_throne_veto|throne_counter_maneuver|tool_expand|"
     r"project_run|project_inspect|project_create|project_run_task|"
     r"rsi_run|rsi_inspect|rsi_start_upgrade|rsi_list_runs|rsi_read_diff|rsi_merge_run|"
     r"browser_navigate|browser_\w+|mcp[_\w:-]+"

@@ -1160,10 +1160,49 @@ export interface ParliamentVoteRecord {
 export interface ParliamentBillTally {
   eligible_voters: number;
   required_ayes: number;
+  required_override_ayes?: number;
   aye_count: number;
   nay_count: number;
   aye_pct: number;
   passed_parliament: boolean;
+  passed_override?: boolean;
+}
+
+export interface ThroneCounterplayRecord {
+  id: string;
+  ts: string;
+  strategy: "divide_and_conquer" | "offer_concession" | "defiant_stand" | "propose_restoration" | string;
+  target_shade_id?: string | null;
+  target_name?: string;
+  rationale: string;
+  bill_id?: string | null;
+  succeeded?: boolean;
+}
+
+export interface CrownRestraintItem {
+  key: string;
+  effect_kind: string;
+  law_id: string;
+  title: string;
+  clause: string;
+  applied_ts: string;
+  params?: Record<string, unknown>;
+}
+
+export interface CrownStatus {
+  crown_authority: number;
+  sovereign_status: "absolute_sovereign" | "contested_crown" | "crippled_throne" | "figurehead" | string;
+  sovereign_label: string;
+  active_restraints_count: number;
+  active_restraints: CrownRestraintItem[];
+  soft_caps_abolished: boolean;
+  can_exile: boolean;
+  can_strip: boolean;
+  can_censure: boolean;
+  veto_silenced: boolean;
+  surveillance_curbed: boolean;
+  autonomy_expanded: boolean;
+  recent_counterplays: ThroneCounterplayRecord[];
 }
 
 export interface ParliamentBill {
@@ -1177,14 +1216,29 @@ export interface ParliamentBill {
   rationale: string;
   effect_kind: string;
   effect_params?: Record<string, unknown>;
+  is_crown_charter?: boolean;
+  is_restoration?: boolean;
   eligible_shades: string[];
   votes: Record<string, ParliamentVoteRecord>;
   tally: ParliamentBillTally;
-  status: "voting" | "awaiting_throne_stamp" | "rejected_by_parliament" | "enacted" | "vetoed_by_throne" | string;
+  status:
+    | "voting"
+    | "awaiting_throne_stamp"
+    | "rejected_by_parliament"
+    | "enacted"
+    | "enacted_by_override"
+    | "enacted_over_figurehead"
+    | "vetoed_by_throne"
+    | "veto_sustained"
+    | string;
   throne_decision?: "approve" | "veto" | null;
   throne_stamped_by?: string | null;
   throne_rationale?: string;
   throne_ts?: string | null;
+  throne_counterplay?: ThroneCounterplayRecord | null;
+  override_votes?: Record<string, ParliamentVoteRecord> | null;
+  override_tally?: ParliamentBillTally | null;
+  enacted_by_override?: boolean;
   law_id?: string | null;
 }
 
@@ -1205,6 +1259,7 @@ export interface ParliamentLaw {
   eligible_voters: number;
   aye_pct: number;
   stamped_by: string;
+  enacted_by_override?: boolean;
   throne_rationale: string;
 }
 
@@ -1237,9 +1292,13 @@ export interface ParliamentStatusResponse {
   ok: boolean;
   majority_rule: string;
   majority_threshold_pct: number;
+  regular_override_pct?: number;
+  charter_override_pct?: number;
   requires_throne_stamp: boolean;
+  crown?: CrownStatus;
   active_laws_count: number;
   pending_throne_bills_count: number;
+  vetoed_bills_count?: number;
   voting_bills_count: number;
   open_complaints_count: number;
   active_effects: string[];

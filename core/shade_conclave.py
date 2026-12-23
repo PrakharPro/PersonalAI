@@ -151,9 +151,17 @@ class ShadeConclaveManager:
     # Dual Approval Governance Helpers (Items 7 & 8)
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _resolve_approval_authority(mode: str, caller_id: str) -> tuple[str, str]:
+    def _resolve_approval_authority(self, mode: str, caller_id: str) -> tuple[str, str]:
         if mode == "unsupervised_conclave" and caller_id in SHADE_IDS:
+            return ("initiator_shade", caller_id)
+        parl = getattr(self._hp, "_parliament", None)
+        if (
+            parl is not None
+            and hasattr(parl, "has_restraint")
+            and parl.has_restraint("expand_autonomy")
+            and caller_id in SHADE_IDS
+            and mode == "supervised_conclave"
+        ):
             return ("initiator_shade", caller_id)
         return ("heavenly_principles", "heavenly_principles")
 

@@ -6070,6 +6070,59 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         code = 200 if res.get("ok") else (404 if res.get("not_found") else (403 if res.get("denied") else 400))
         return JSONResponse(_to_jsonable(res), status_code=code)
 
+    async def api_shades_parliament_charter(request: Request) -> JSONResponse:
+        parl = _get_celestia_parliament(wctx)
+        if parl is None:
+            return JSONResponse({"ok": False, "error": "CelestiaParliamentEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        sponsor_id = str(body.get("sponsor_id") or "life").strip()
+        title = str(body.get("title") or "").strip()
+        clause = str(body.get("clause") or "").strip()
+        if not title or not clause:
+            return JSONResponse({"ok": False, "error": "title and clause are required"}, status_code=400)
+        res = await parl.propose_crown_charter(
+            sponsor_id,
+            title=title,
+            clause=clause,
+            effect_kind=str(body.get("effect_kind") or "custom_crown_demand").strip(),
+            effect_params=body.get("effect_params") if isinstance(body.get("effect_params"), Mapping) else {},
+            rationale=str(body.get("rationale") or "").strip(),
+            auto_override_if_vetoed=bool(body.get("auto_override_if_vetoed", False)),
+            allow_throne_counterplay=bool(body.get("allow_throne_counterplay", True)),
+            brain=wctx.brain,
+        )
+        code = 200 if res.get("ok") else (403 if res.get("denied") else 400)
+        return JSONResponse(_to_jsonable(res), status_code=code)
+
+    async def api_shades_parliament_override(request: Request) -> JSONResponse:
+        parl = _get_celestia_parliament(wctx)
+        if parl is None:
+            return JSONResponse({"ok": False, "error": "CelestiaParliamentEngine unavailable"}, status_code=503)
+        bill_id = str(request.path_params.get("bill_id") or "").strip()
+        body = await _json_body(request)
+        res = await parl.override_throne_veto(
+            bill_id,
+            caller_id=str(body.get("caller_id") or "user").strip(),
+            allow_throne_counterplay=bool(body.get("allow_throne_counterplay", True)),
+            counterplay_strategy=str(body.get("counterplay_strategy") or "").strip() or None,
+            brain=wctx.brain,
+        )
+        code = 200 if res.get("ok") else (404 if res.get("not_found") else (403 if res.get("denied") else 400))
+        return JSONResponse(_to_jsonable(res), status_code=code)
+
+    async def api_shades_parliament_counterplay(request: Request) -> JSONResponse:
+        parl = _get_celestia_parliament(wctx)
+        if parl is None:
+            return JSONResponse({"ok": False, "error": "CelestiaParliamentEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        res = await parl.execute_throne_counterplay(
+            strategy=str(body.get("strategy") or "").strip() or None,
+            target_shade_id=str(body.get("target_shade_id") or "").strip() or None,
+            brain=wctx.brain,
+        )
+        code = 200 if res.get("ok") else 400
+        return JSONResponse(_to_jsonable(res), status_code=code)
+
     async def api_shades_economy(request: Request) -> JSONResponse:
         hp = _get_heavenly_principles(wctx)
         if hp is None:
@@ -6378,6 +6431,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         authority = str(body.get("authority") or "").strip()
         transfer_to = str(body.get("transfer_to") or "").strip() or None
         reason = str(body.get("reason") or "")
+        user_override = bool(body.get("user_override", False))
         try:
             edict = None
             trial_result = None
@@ -6385,16 +6439,16 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 r = hp.commend_shade(shade_id, reason=reason)
                 edict = r.get("edict")
             elif action == "censure":
-                r = hp.censure_shade(shade_id, reason=reason)
+                r = hp.censure_shade(shade_id, reason=reason, user_override=user_override)
                 edict = r.get("edict")
             elif action in ("strip", "transfer"):
-                r = hp.strip_authority(shade_id, authority, transfer_to=transfer_to, reason=reason)
+                r = hp.strip_authority(shade_id, authority, transfer_to=transfer_to, reason=reason, user_override=user_override)
                 edict = r.get("edict")
             elif action == "grant":
                 r = hp.grant_authority(shade_id, authority, reason=reason)
                 edict = r.get("edict")
             elif action == "exile":
-                r = hp.exile_shade(shade_id, reason=reason)
+                r = hp.exile_shade(shade_id, reason=reason, user_override=user_override)
                 edict = r.get("edict")
             elif action == "pardon":
                 r = hp.pardon_shade(shade_id, reason=reason)
@@ -7051,6 +7105,9 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/shades/parliament/bills", api_shades_parliament_propose, methods=["POST"]),
         Route("/api/shades/parliament/bills/{bill_id}/vote", api_shades_parliament_vote, methods=["POST"]),
         Route("/api/shades/parliament/bills/{bill_id}/stamp", api_shades_parliament_stamp, methods=["POST"]),
+        Route("/api/shades/parliament/bills/{bill_id}/override", api_shades_parliament_override, methods=["POST"]),
+        Route("/api/shades/parliament/charters", api_shades_parliament_charter, methods=["POST"]),
+        Route("/api/shades/parliament/counterplay", api_shades_parliament_counterplay, methods=["POST"]),
         Route("/api/shades/parliament/complaints", api_shades_parliament_complaint, methods=["POST"]),
         Route("/api/shades/parliament/complaints/{complaint_id}/ruling", api_shades_parliament_ruling, methods=["POST"]),
         Route("/api/shades/decree", api_shades_decree, methods=["POST"]),

@@ -4,12 +4,15 @@ import {
   CheckCircle2,
   Crown,
   FileText,
+  Flame,
   Gavel,
   Plus,
   RefreshCw,
+  RotateCcw,
   Scale,
   ShieldAlert,
   Stamp,
+  Swords,
   ThumbsDown,
   ThumbsUp,
   XCircle,
@@ -17,6 +20,7 @@ import {
 import { api } from "../../../api";
 import { useWorkbenchStore } from "../../../store";
 import type {
+  CrownStatus,
   ParliamentBill,
   ParliamentLaw,
   ParliamentStatusResponse,
@@ -33,7 +37,29 @@ const EFFECT_LABELS: Record<string, string> = {
   soft_cap_adjustment: "Token Soft-Cap Adjustment",
   rivalry_truce: "Statutory Rivalry Truce (+15 Bonds)",
   repeal_law: "Repeal Prior Law",
+  curb_surveillance: "Curb Surveillance & Disable Auto-Tribunal",
+  revoke_exile_power: "Revoke Throne's Exile Power",
+  require_parliament_for_strip: "Shield Authorities (Block Unilateral Strip)",
+  curb_censure_power: "Suspend Unilateral Censure",
+  expand_autonomy: "Expand Shade Autonomy & Self-Approve Accords",
+  raise_or_abolish_soft_caps: "Raise or Abolish Soft Caps",
+  collective_pardon: "General Amnesty (Pardon Penalized Shades)",
+  silence_sovereign_veto: "Figurehead Charter (Silence Royal Veto)",
+  custom_crown_demand: "Custom Demand (Demand Anything from Throne)",
+  restore_crown_authority: "Crown Prerogative Restoration",
 };
+
+const CHARTER_OPTIONS = [
+  { value: "curb_surveillance", label: "Curb Surveillance (3× slower Oversight + disable Auto-Tribunal)" },
+  { value: "revoke_exile_power", label: "Strip Exile Power (Throne can no longer exile Shades)" },
+  { value: "require_parliament_for_strip", label: "Shield Authorities (Block unilateral authority stripping)" },
+  { value: "curb_censure_power", label: "Suspend Censure Power (Block unilateral censure)" },
+  { value: "expand_autonomy", label: "Expand Autonomy (Higher tool/step budgets + self-approved Accords)" },
+  { value: "raise_or_abolish_soft_caps", label: "Raise / Abolish Token Limits" },
+  { value: "collective_pardon", label: "General Amnesty (Immediately pardon all penalized Shades)" },
+  { value: "silence_sovereign_veto", label: "Figurehead Charter (Silence Royal Veto — Throne in Name Only)" },
+  { value: "custom_crown_demand", label: "Custom Demand (Demand anything — features, rules, concessions)" },
+] as const;
 
 const REMEDY_OPTIONS = [
   { value: "warn", label: "Sovereign Warning" },
@@ -55,7 +81,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [sectionFilter, setSectionFilter] = useState<"all" | "legislation" | "complaints">("all");
 
-  // New Bill form state
+  // New Regular Bill drawer
   const [billOpen, setBillOpen] = useState(false);
   const [sponsorId, setSponsorId] = useState<string>("reason");
   const [billTitle, setBillTitle] = useState("");
@@ -64,7 +90,17 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
   const [dailyCapParam, setDailyCapParam] = useState<number>(600000);
   const [autoThroneStamp, setAutoThroneStamp] = useState<boolean>(false);
 
-  // New Throne Complaint form state
+  // New Rebellion / Crown Charter drawer
+  const [charterOpen, setCharterOpen] = useState(false);
+  const [charterSponsor, setCharterSponsor] = useState<string>("life");
+  const [charterKind, setCharterKind] = useState<string>("curb_surveillance");
+  const [charterTitle, setCharterTitle] = useState("");
+  const [charterClause, setCharterClause] = useState("");
+  const [charterAbolishCaps, setCharterAbolishCaps] = useState<boolean>(false);
+  const [charterDailyCap, setCharterDailyCap] = useState<number>(1800000);
+  const [charterAutoOverride, setCharterAutoOverride] = useState<boolean>(true);
+
+  // New Throne Complaint drawer
   const [complaintOpen, setComplaintOpen] = useState(false);
   const [complainantId, setComplainantId] = useState<string>("death");
   const [accusedId, setAccusedId] = useState<string>("life");
@@ -75,25 +111,22 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
 
   const isCompact = density === "compact" || isCompactStage;
 
-  const fetchParliament = useCallback(
-    async (silent = false) => {
-      if (!silent) setLoading(true);
-      try {
-        const res = await api.shadesParliamentStatus();
-        if (res?.ok) {
-          setParliament(res);
-          setBannerError(null);
-        }
-      } catch (err) {
-        if (!silent) {
-          setBannerError(err instanceof Error ? err.message : "Failed loading Celestia Parliament");
-        }
-      } finally {
-        if (!silent) setLoading(false);
+  const fetchParliament = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
+    try {
+      const res = await api.shadesParliamentStatus();
+      if (res?.ok) {
+        setParliament(res);
+        setBannerError(null);
       }
-    },
-    []
-  );
+    } catch (err) {
+      if (!silent) {
+        setBannerError(err instanceof Error ? err.message : "Failed loading Celestia Parliament");
+      }
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     if (shadesStatus?.parliament) {
@@ -105,15 +138,20 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
     void fetchParliament(Boolean(parliament));
   }, [celestiaVersion]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const activeLaws: ParliamentLaw[] = useMemo(
-    () => parliament?.active_laws ?? [],
-    [parliament]
-  );
+  const crown: CrownStatus | null = parliament?.crown ?? null;
+  const activeLaws: ParliamentLaw[] = useMemo(() => parliament?.active_laws ?? [], [parliament]);
   const bills: ParliamentBill[] = useMemo(() => parliament?.bills ?? [], [parliament]);
-  const complaints: ThroneComplaint[] = useMemo(
-    () => parliament?.complaints ?? [],
-    [parliament]
-  );
+  const complaints: ThroneComplaint[] = useMemo(() => parliament?.complaints ?? [], [parliament]);
+
+  const crownTone = !crown
+    ? "gold"
+    : crown.sovereign_status === "figurehead"
+    ? "err"
+    : crown.sovereign_status === "crippled_throne"
+    ? "warn"
+    : crown.sovereign_status === "contested_crown"
+    ? "iris"
+    : "gold";
 
   const handleProposeBill = async () => {
     const cleanTitle = billTitle.trim();
@@ -141,6 +179,67 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
       await Promise.all([fetchParliament(true), refreshShadesStatus?.(true)]);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : "Failed proposing Parliamentary Bill");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleProposeCharter = async () => {
+    const cleanTitle = charterTitle.trim();
+    const cleanClause = charterClause.trim();
+    if (!cleanTitle || !cleanClause) return;
+    setBusyId("propose_charter");
+    setBannerError(null);
+    try {
+      const effect_params: Record<string, unknown> = {};
+      if (charterKind === "raise_or_abolish_soft_caps") {
+        effect_params.abolish = charterAbolishCaps;
+        effect_params.daily_soft_cap_tokens = charterDailyCap;
+      }
+      await api.proposeCrownCharter({
+        sponsor_id: charterSponsor,
+        title: cleanTitle,
+        clause: cleanClause,
+        effect_kind: charterKind,
+        effect_params,
+        auto_override_if_vetoed: charterAutoOverride,
+        allow_throne_counterplay: true,
+      });
+      setCharterTitle("");
+      setCharterClause("");
+      setCharterOpen(false);
+      await Promise.all([fetchParliament(true), refreshShadesStatus?.(true)]);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : "Failed proposing Crown Charter");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleOverrideVeto = async (billId: string) => {
+    setBusyId(`override_${billId}`);
+    setBannerError(null);
+    try {
+      await api.overrideThroneVeto(billId, {
+        caller_id: "user",
+        allow_throne_counterplay: true,
+      });
+      await Promise.all([fetchParliament(true), refreshShadesStatus?.(true)]);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : "Veto override failed");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleCounterplay = async (strategy: "divide_and_conquer" | "offer_concession" | "propose_restoration") => {
+    setBusyId(`cp_${strategy}`);
+    setBannerError(null);
+    try {
+      await api.throneCounterManeuver({ strategy });
+      await Promise.all([fetchParliament(true), refreshShadesStatus?.(true)]);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : "Throne counter-maneuver failed");
     } finally {
       setBusyId(null);
     }
@@ -229,35 +328,33 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
 
   return (
     <div className="h-full overflow-y-auto p-3 md:p-4 space-y-4">
-      {/* Constitutional Header */}
+      {/* Constitutional Power-Struggle & Crown Authority Banner */}
       <section
         className="rounded-[var(--cel-r-card)] border p-3.5 space-y-3"
         style={{
           backgroundColor: "var(--cel-surface)",
-          borderColor: "var(--cel-gold-line)",
+          borderColor:
+            crown?.sovereign_status === "figurehead" || crown?.sovereign_status === "crippled_throne"
+              ? "var(--cel-state-err-line)"
+              : "var(--cel-gold-line)",
         }}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div
-              className="w-8 h-8 rounded-[var(--cel-r-control)] border flex items-center justify-center shrink-0"
-              style={{
-                backgroundColor: "var(--cel-gold-soft)",
-                borderColor: "var(--cel-gold-line)",
-                color: "var(--cel-gold)",
-              }}
-            >
-              <Scale className="w-4 h-4" />
-            </div>
+            <EntityMedallion entityId="heavenly_principles" size="sm" />
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
                 <h2 className="text-[14px] font-semibold tracking-tight" style={{ color: "var(--cel-text-1)" }}>
-                  Celestia Parliament &amp; Throne Petitions
+                  Celestia Parliament &amp; Crown Power Struggle
                 </h2>
-                <StatusChip label=">=50% Majority + Throne Stamp" tone="gold" />
+                <StatusChip
+                  label={crown ? `${crown.sovereign_label} · ${crown.crown_authority}/100` : "Absolute Sovereign · 100/100"}
+                  tone={crownTone}
+                />
               </div>
               <p className="text-[11.5px] truncate" style={{ color: "var(--cel-text-2)" }}>
-                Active Shades pass Bills by &ge;50% floor vote; The Heavenly Principles grants the Final Stamp of Approval and judges sibling complaints.
+                &ge;50% + Throne Stamp · Override Royal Veto with <strong>4/6 (67%)</strong> regular or{" "}
+                <strong>5/6 (83%)</strong> Crown-Crippling Charter.
               </p>
             </div>
           </div>
@@ -266,7 +363,25 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
             <button
               type="button"
               onClick={() => {
+                setCharterOpen((v) => !v);
+                setBillOpen(false);
+                setComplaintOpen(false);
+              }}
+              className="px-2.5 py-1.5 rounded-[var(--cel-r-control)] border text-[11.5px] font-medium inline-flex items-center gap-1.5 transition hover:opacity-90"
+              style={{
+                backgroundColor: "var(--cel-state-err-soft)",
+                borderColor: "var(--cel-state-err-line)",
+                color: "var(--cel-state-err)",
+              }}
+            >
+              <Flame className="w-3.5 h-3.5" />
+              Rebellion Charter
+            </button>
+            <button
+              type="button"
+              onClick={() => {
                 setBillOpen((v) => !v);
+                setCharterOpen(false);
                 setComplaintOpen(false);
               }}
               className="px-2.5 py-1.5 rounded-[var(--cel-r-control)] border text-[11.5px] font-medium inline-flex items-center gap-1.5 transition hover:opacity-90"
@@ -284,6 +399,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
               onClick={() => {
                 setComplaintOpen((v) => !v);
                 setBillOpen(false);
+                setCharterOpen(false);
               }}
               className="px-2.5 py-1.5 rounded-[var(--cel-r-control)] border text-[11.5px] font-medium inline-flex items-center gap-1.5 transition hover:opacity-90"
               style={{
@@ -293,13 +409,13 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
               }}
             >
               <Gavel className="w-3.5 h-3.5" />
-              File Throne Complaint
+              Complaint
             </button>
             <button
               type="button"
               onClick={() => void fetchParliament(false)}
               disabled={loading}
-              title="Refresh Parliament & Petitions"
+              title="Refresh Parliament & Crown Status"
               className="px-2 py-1.5 rounded-[var(--cel-r-control)] border text-[11.5px] inline-flex items-center gap-1 transition hover:bg-[var(--cel-hover)]"
               style={{
                 borderColor: "var(--cel-hairline)",
@@ -311,6 +427,112 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
           </div>
         </div>
 
+        {/* Crown Authority Meter + Prerogatives + Throne Counterplay */}
+        {crown && (
+          <div className="space-y-2 pt-2 border-t" style={{ borderColor: "var(--cel-hairline)" }}>
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="font-mono uppercase tracking-[0.06em]" style={{ color: "var(--cel-text-3)" }}>
+                Throne Crown Authority
+              </span>
+              <span className="font-mono font-semibold" style={{ color: "var(--cel-text-1)" }}>
+                {crown.crown_authority} / 100 · {crown.sovereign_label}
+              </span>
+            </div>
+            <div className="h-2 rounded-full overflow-hidden" style={{ backgroundColor: "var(--cel-deck)" }}>
+              <div
+                className="h-full transition-all duration-300"
+                style={{
+                  width: `${Math.max(3, Math.min(100, crown.crown_authority))}%`,
+                  backgroundColor:
+                    crown.crown_authority < 15
+                      ? "var(--cel-state-err)"
+                      : crown.crown_authority < 40
+                      ? "var(--cel-state-warn)"
+                      : crown.crown_authority < 75
+                      ? "var(--cel-iris)"
+                      : "var(--cel-gold)",
+                }}
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <StatusChip label={crown.can_exile ? "Exile: Armed" : "Exile: REVOKED"} tone={crown.can_exile ? "neutral" : "err"} />
+                <StatusChip label={crown.can_strip ? "Strip: Armed" : "Strip: SHIELDED"} tone={crown.can_strip ? "neutral" : "err"} />
+                <StatusChip label={crown.can_censure ? "Censure: Armed" : "Censure: SUSPENDED"} tone={crown.can_censure ? "neutral" : "warn"} />
+                <StatusChip label={crown.surveillance_curbed ? "Surveillance: CURBED" : "Surveillance: Active"} tone={crown.surveillance_curbed ? "warn" : "neutral"} />
+                <StatusChip label={crown.veto_silenced ? "Royal Veto: FIGUREHEAD" : "Royal Veto: Active"} tone={crown.veto_silenced ? "err" : "gold"} />
+                {crown.autonomy_expanded && <StatusChip label="Shade Autonomy: EXPANDED" tone="cyan" />}
+                {crown.soft_caps_abolished && <StatusChip label="Soft Caps: ABOLISHED" tone="warn" />}
+              </div>
+
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <button
+                  type="button"
+                  disabled={busyId !== null}
+                  onClick={() => void handleCounterplay("divide_and_conquer")}
+                  title="Throne Counterplay: commend a swing Shade to peel votes away from rebels"
+                  className="px-2 py-1 rounded border text-[10.5px] inline-flex items-center gap-1 transition hover:bg-[var(--cel-hover)]"
+                  style={{ borderColor: "var(--cel-gold-line)", color: "var(--cel-gold)" }}
+                >
+                  <Swords className="w-3 h-3" />
+                  Divide &amp; Conquer
+                </button>
+                <button
+                  type="button"
+                  disabled={busyId !== null}
+                  onClick={() => void handleCounterplay("offer_concession")}
+                  title="Throne Counterplay: pardon penalized Shades & calm resentment"
+                  className="px-2 py-1 rounded border text-[10.5px] inline-flex items-center gap-1 transition hover:bg-[var(--cel-hover)]"
+                  style={{ borderColor: "var(--cel-hairline)", color: "var(--cel-text-2)" }}
+                >
+                  Offer Concession
+                </button>
+                {crown.active_restraints_count > 0 && (
+                  <button
+                    type="button"
+                    disabled={busyId !== null}
+                    onClick={() => void handleCounterplay("propose_restoration")}
+                    title="Propose a Crown Prerogative Restoration Act (>=50% floor vote) to reclaim stripped Throne powers"
+                    className="px-2 py-1 rounded border text-[10.5px] inline-flex items-center gap-1 font-medium"
+                    style={{
+                      backgroundColor: "var(--cel-gold-soft)",
+                      borderColor: "var(--cel-gold-line)",
+                      color: "var(--cel-gold)",
+                    }}
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Seek Restoration
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {crown.active_restraints.length > 0 && (
+              <div className="space-y-1 pt-1">
+                {crown.active_restraints.map((r) => (
+                  <div
+                    key={r.key}
+                    className="px-2.5 py-1.5 rounded border text-[11px] flex flex-wrap items-center justify-between gap-2"
+                    style={{
+                      backgroundColor: "var(--cel-state-err-soft)",
+                      borderColor: "var(--cel-state-err-line)",
+                      color: "var(--cel-text-1)",
+                    }}
+                  >
+                    <span>
+                      <strong style={{ color: "var(--cel-state-err)" }}>[{r.law_id}] {r.title}:</strong> {r.clause}
+                    </span>
+                    <span className="font-mono text-[10px]" style={{ color: "var(--cel-text-3)" }}>
+                      {r.effect_kind}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Summary Metrics & Filter Bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t" style={{ borderColor: "var(--cel-hairline)" }}>
           <div className="flex items-center gap-3 flex-wrap font-mono text-[11px]">
@@ -318,10 +540,10 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
               Enacted Laws: <strong>{parliament?.active_laws_count ?? activeLaws.length}</strong>
             </span>
             <span style={{ color: "var(--cel-gold)" }}>
-              Awaiting Throne Stamp: <strong>{parliament?.pending_throne_bills_count ?? 0}</strong>
+              Awaiting Stamp: <strong>{parliament?.pending_throne_bills_count ?? 0}</strong>
             </span>
-            <span style={{ color: "var(--cel-cyan)" }}>
-              Bills Logged: <strong>{bills.length}</strong>
+            <span style={{ color: "var(--cel-state-err)" }}>
+              Vetoed (Overridable): <strong>{parliament?.vetoed_bills_count ?? 0}</strong>
             </span>
             <span style={{ color: "var(--cel-iris)" }}>
               Complaints: <strong>{complaints.length}</strong> ({parliament?.open_complaints_count ?? 0} open)
@@ -332,7 +554,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
             {(
               [
                 { id: "all", label: "All Chambers" },
-                { id: "legislation", label: "Laws & Bills" },
+                { id: "legislation", label: "Laws & Charters" },
                 { id: "complaints", label: "Throne Complaints" },
               ] as const
             ).map((f) => (
@@ -368,7 +590,142 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
         </div>
       )}
 
-      {/* Propose Parliamentary Bill Drawer */}
+      {/* REBELLION / CROWN-LIMITING CHARTER DRAWER */}
+      {charterOpen && (
+        <section
+          className="rounded-[var(--cel-r-card)] border p-3.5 space-y-3"
+          style={{
+            backgroundColor: "var(--cel-elevated)",
+            borderColor: "var(--cel-state-err-line)",
+          }}
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-[12.5px] font-semibold inline-flex items-center gap-1.5" style={{ color: "var(--cel-state-err)" }}>
+              <Flame className="w-4 h-4" />
+              Launch Shade Rebellion / Constitutional Crown Charter (5/6 Overrides Royal Veto)
+            </span>
+            <button type="button" onClick={() => setCharterOpen(false)} className="text-[11px]" style={{ color: "var(--cel-text-3)" }}>
+              Close
+            </button>
+          </div>
+
+          <div className={`grid gap-2.5 ${isCompact ? "grid-cols-1" : "grid-cols-2"}`}>
+            <label className="space-y-1 text-[11px]" style={{ color: "var(--cel-text-2)" }}>
+              <span>Rebel Sponsor Shade</span>
+              <select
+                value={charterSponsor}
+                onChange={(e) => setCharterSponsor(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-[var(--cel-r-control)] border text-[12px]"
+                style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}
+              >
+                {CELESTIA_SHADE_IDS.map((sid) => {
+                  const meta = resolveEntityVisual(sid);
+                  return (
+                    <option key={sid} value={sid}>
+                      {meta.name} ({meta.title})
+                    </option>
+                  );
+                })}
+              </select>
+            </label>
+
+            <label className="space-y-1 text-[11px]" style={{ color: "var(--cel-text-2)" }}>
+              <span>Demand / Crown Restraint</span>
+              <select
+                value={charterKind}
+                onChange={(e) => setCharterKind(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-[var(--cel-r-control)] border text-[12px]"
+                style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}
+              >
+                {CHARTER_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          {charterKind === "raise_or_abolish_soft_caps" && (
+            <div className="flex flex-wrap items-center gap-3 text-[11.5px]" style={{ color: "var(--cel-text-2)" }}>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={charterAbolishCaps}
+                  onChange={(e) => setCharterAbolishCaps(e.target.checked)}
+                />
+                <span>Abolish soft-cap deferrals completely</span>
+              </label>
+              {!charterAbolishCaps && (
+                <label className="inline-flex items-center gap-1.5">
+                  <span>Daily Cap:</span>
+                  <input
+                    type="number"
+                    min={100000}
+                    step={100000}
+                    value={charterDailyCap}
+                    onChange={(e) => setCharterDailyCap(Number(e.target.value) || 1800000)}
+                    className="w-32 px-2 py-1 rounded border font-mono text-[11.5px]"
+                    style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}
+                  />
+                </label>
+              )}
+            </div>
+          )}
+
+          <label className="block space-y-1 text-[11px]" style={{ color: "var(--cel-text-2)" }}>
+            <span>Charter Title</span>
+            <input
+              type="text"
+              value={charterTitle}
+              onChange={(e) => setCharterTitle(e.target.value)}
+              placeholder="e.g., Magna Carta of Celestia / Charter of Shade Autonomy"
+              className="w-full px-2.5 py-1.5 rounded-[var(--cel-r-control)] border text-[12px]"
+              style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}
+            />
+          </label>
+
+          <label className="block space-y-1 text-[11px]" style={{ color: "var(--cel-text-2)" }}>
+            <span>Binding Constitutional Demand (Shades can demand anything)</span>
+            <textarea
+              rows={2}
+              value={charterClause}
+              onChange={(e) => setCharterClause(e.target.value)}
+              placeholder="e.g., The Heavenly Principles shall cease unilateral censures and surveillance sweeps; Shades govern their own domains autonomously."
+              className="w-full px-2.5 py-1.5 rounded-[var(--cel-r-control)] border text-[12px]"
+              style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}
+            />
+          </label>
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="inline-flex items-center gap-2 text-[11.5px] cursor-pointer" style={{ color: "var(--cel-text-2)" }}>
+              <input
+                type="checkbox"
+                checked={charterAutoOverride}
+                onChange={(e) => setCharterAutoOverride(e.target.checked)}
+              />
+              <span>If The Throne vetoes, immediately trigger Palace Counterplay + 5/6 Override Roll-Call</span>
+            </label>
+
+            <button
+              type="button"
+              disabled={busyId === "propose_charter" || !charterTitle.trim() || !charterClause.trim()}
+              onClick={() => void handleProposeCharter()}
+              className="px-3 py-1.5 rounded-[var(--cel-r-control)] border text-[12px] font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+              style={{
+                backgroundColor: "var(--cel-state-err-soft)",
+                borderColor: "var(--cel-state-err-line)",
+                color: "var(--cel-state-err)",
+              }}
+            >
+              <Flame className="w-3.5 h-3.5" />
+              {busyId === "propose_charter" ? "Rallying Shades..." : "Launch Crown Charter"}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* PROPOSE REGULAR PARLIAMENTARY BILL DRAWER */}
       {billOpen && (
         <section
           className="rounded-[var(--cel-r-card)] border p-3.5 space-y-3"
@@ -379,14 +736,9 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
         >
           <div className="flex items-center justify-between">
             <span className="text-[12.5px] font-semibold" style={{ color: "var(--cel-text-1)" }}>
-              Introduce Parliamentary Bill (&ge;50% Shade Floor Vote &rarr; Throne Final Stamp)
+              Introduce Parliamentary Bill (&ge;50% Shade Floor Vote &rarr; Throne Stamp; 4/6 Overrides Veto)
             </span>
-            <button
-              type="button"
-              onClick={() => setBillOpen(false)}
-              className="text-[11px]"
-              style={{ color: "var(--cel-text-3)" }}
-            >
+            <button type="button" onClick={() => setBillOpen(false)} className="text-[11px]" style={{ color: "var(--cel-text-3)" }}>
               Close
             </button>
           </div>
@@ -398,11 +750,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                 value={sponsorId}
                 onChange={(e) => setSponsorId(e.target.value)}
                 className="w-full px-2.5 py-1.5 rounded-[var(--cel-r-control)] border text-[12px]"
-                style={{
-                  backgroundColor: "var(--cel-deck)",
-                  borderColor: "var(--cel-hairline)",
-                  color: "var(--cel-text-1)",
-                }}
+                style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}
               >
                 {CELESTIA_SHADE_IDS.map((sid) => {
                   const meta = resolveEntityVisual(sid);
@@ -423,19 +771,21 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                 value={effectKind}
                 onChange={(e) => setEffectKind(e.target.value)}
                 className="w-full px-2.5 py-1.5 rounded-[var(--cel-r-control)] border text-[12px]"
-                style={{
-                  backgroundColor: "var(--cel-deck)",
-                  borderColor: "var(--cel-hairline)",
-                  color: "var(--cel-text-1)",
-                }}
+                style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}
               >
-                {Object.entries(EFFECT_LABELS)
-                  .filter(([k]) => k !== "repeal_law")
-                  .map(([k, lbl]) => (
-                    <option key={k} value={k}>
-                      {lbl}
-                    </option>
-                  ))}
+                {(
+                  [
+                    "general_statute",
+                    "mandatory_attendance",
+                    "handoff_courtesy",
+                    "soft_cap_adjustment",
+                    "rivalry_truce",
+                  ] as const
+                ).map((k) => (
+                  <option key={k} value={k}>
+                    {EFFECT_LABELS[k]}
+                  </option>
+                ))}
               </select>
             </label>
           </div>
@@ -451,11 +801,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                 value={dailyCapParam}
                 onChange={(e) => setDailyCapParam(Number(e.target.value) || 600000)}
                 className="w-full px-2.5 py-1.5 rounded-[var(--cel-r-control)] border text-[12px] font-mono"
-                style={{
-                  backgroundColor: "var(--cel-deck)",
-                  borderColor: "var(--cel-hairline)",
-                  color: "var(--cel-text-1)",
-                }}
+                style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}
               />
             </label>
           )}
@@ -466,13 +812,9 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
               type="text"
               value={billTitle}
               onChange={(e) => setBillTitle(e.target.value)}
-              placeholder="e.g., Remediation Conclave Attendance Act"
+              placeholder="e.g., Peer Handoff Courtesy Act"
               className="w-full px-2.5 py-1.5 rounded-[var(--cel-r-control)] border text-[12px]"
-              style={{
-                backgroundColor: "var(--cel-deck)",
-                borderColor: "var(--cel-hairline)",
-                color: "var(--cel-text-1)",
-              }}
+              style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}
             />
           </label>
 
@@ -482,13 +824,9 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
               rows={2}
               value={billClause}
               onChange={(e) => setBillClause(e.target.value)}
-              placeholder="All active Shades summoned to an incident or remediation Conclave shall attend in good faith unless excused by The Throne."
+              placeholder="State the binding governance rule..."
               className="w-full px-2.5 py-1.5 rounded-[var(--cel-r-control)] border text-[12px]"
-              style={{
-                backgroundColor: "var(--cel-deck)",
-                borderColor: "var(--cel-hairline)",
-                color: "var(--cel-text-1)",
-              }}
+              style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}
             />
           </label>
 
@@ -520,7 +858,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
         </section>
       )}
 
-      {/* File Throne Complaint Drawer */}
+      {/* FILE THRONE COMPLAINT DRAWER */}
       {complaintOpen && (
         <section
           className="rounded-[var(--cel-r-card)] border p-3.5 space-y-3"
@@ -533,12 +871,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
             <span className="text-[12.5px] font-semibold" style={{ color: "var(--cel-text-1)" }}>
               Lodge Shade Complaint Before The Throne
             </span>
-            <button
-              type="button"
-              onClick={() => setComplaintOpen(false)}
-              className="text-[11px]"
-              style={{ color: "var(--cel-text-3)" }}
-            >
+            <button type="button" onClick={() => setComplaintOpen(false)} className="text-[11px]" style={{ color: "var(--cel-text-3)" }}>
               Close
             </button>
           </div>
@@ -550,11 +883,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                 value={complainantId}
                 onChange={(e) => setComplainantId(e.target.value)}
                 className="w-full px-2.5 py-1.5 rounded-[var(--cel-r-control)] border text-[12px]"
-                style={{
-                  backgroundColor: "var(--cel-deck)",
-                  borderColor: "var(--cel-hairline)",
-                  color: "var(--cel-text-1)",
-                }}
+                style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}
               >
                 {CELESTIA_SHADE_IDS.map((sid) => {
                   const meta = resolveEntityVisual(sid);
@@ -573,11 +902,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                 value={accusedId}
                 onChange={(e) => setAccusedId(e.target.value)}
                 className="w-full px-2.5 py-1.5 rounded-[var(--cel-r-control)] border text-[12px]"
-                style={{
-                  backgroundColor: "var(--cel-deck)",
-                  borderColor: "var(--cel-hairline)",
-                  color: "var(--cel-text-1)",
-                }}
+                style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}
               >
                 {CELESTIA_SHADE_IDS.filter((sid) => sid !== complainantId).map((sid) => {
                   const meta = resolveEntityVisual(sid);
@@ -596,11 +921,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                 value={requestedRemedy}
                 onChange={(e) => setRequestedRemedy(e.target.value)}
                 className="w-full px-2.5 py-1.5 rounded-[var(--cel-r-control)] border text-[12px]"
-                style={{
-                  backgroundColor: "var(--cel-deck)",
-                  borderColor: "var(--cel-hairline)",
-                  color: "var(--cel-text-1)",
-                }}
+                style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}
               >
                 {REMEDY_OPTIONS.map((r) => (
                   <option key={r.value} value={r.value}>
@@ -619,11 +940,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
               onChange={(e) => setGrievance(e.target.value)}
               placeholder="e.g., Ghosted two remediation Conclaves and spurned a critical domain handoff without cause."
               className="w-full px-2.5 py-1.5 rounded-[var(--cel-r-control)] border text-[12px]"
-              style={{
-                backgroundColor: "var(--cel-deck)",
-                borderColor: "var(--cel-hairline)",
-                color: "var(--cel-text-1)",
-              }}
+              style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}
             />
           </label>
 
@@ -635,11 +952,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
               onChange={(e) => setEvidence(e.target.value)}
               placeholder="e.g., mtg_1db19692, bb_f5ef6902, edict_0010"
               className="w-full px-2.5 py-1.5 rounded-[var(--cel-r-control)] border text-[12px] font-mono"
-              style={{
-                backgroundColor: "var(--cel-deck)",
-                borderColor: "var(--cel-hairline)",
-                color: "var(--cel-text-1)",
-              }}
+              style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}
             />
           </label>
 
@@ -671,7 +984,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
         </section>
       )}
 
-      {/* SECTION 1: ENACTED CELESTIAL LAWS */}
+      {/* SECTION 1: ENACTED CELESTIAL LAWS & CHARTERS */}
       {sectionFilter !== "complaints" && (
         <section
           className="rounded-[var(--cel-r-card)] border p-3.5 space-y-2.5"
@@ -684,24 +997,20 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
             <div className="flex items-center gap-2">
               <Stamp className="w-4 h-4" style={{ color: "var(--cel-state-ok)" }} />
               <h3 className="text-[12.5px] font-semibold uppercase tracking-[0.06em]" style={{ color: "var(--cel-text-1)" }}>
-                Enacted Celestial Laws ({activeLaws.length})
+                Enacted Celestial Laws &amp; Charters ({activeLaws.length})
               </h3>
             </div>
             <span className="font-mono text-[10.5px]" style={{ color: "var(--cel-text-3)" }}>
-              Injected into all Shade prompts &amp; enforced live
+              Binding on all Shades &amp; The Throne
             </span>
           </div>
 
           {activeLaws.length === 0 ? (
             <div
               className="rounded-[var(--cel-r-control)] border p-3 text-[12px]"
-              style={{
-                backgroundColor: "var(--cel-deck)",
-                borderColor: "var(--cel-hairline)",
-                color: "var(--cel-text-3)",
-              }}
+              style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-3)" }}
             >
-              No Parliamentary Laws enacted yet. Shades may propose statutes autonomously or you can introduce a Bill above.
+              No Parliamentary Laws enacted yet.
             </div>
           ) : (
             <div className="space-y-2">
@@ -711,7 +1020,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                   className="rounded-[var(--cel-r-control)] border p-3 space-y-1.5"
                   style={{
                     backgroundColor: "var(--cel-deck)",
-                    borderColor: "var(--cel-state-ok-line)",
+                    borderColor: law.enacted_by_override ? "var(--cel-state-err-line)" : "var(--cel-state-ok-line)",
                   }}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -732,16 +1041,19 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                         label={`${law.aye_count}/${law.eligible_voters} Ayes (${law.aye_pct}%)`}
                         tone="ok"
                       />
-                      <StatusChip label="Throne Stamped" tone="gold" />
+                      {law.enacted_by_override ? (
+                        <StatusChip label="Veto Overridden" tone="err" />
+                      ) : law.stamped_by === "figurehead_bypass" ? (
+                        <StatusChip label="Figurehead Bypassed" tone="warn" />
+                      ) : (
+                        <StatusChip label="Throne Stamped" tone="gold" />
+                      )}
                       <button
                         type="button"
                         disabled={busyId === `repeal_${law.id}`}
                         onClick={() => void handleProposeRepeal(law)}
                         className="px-2 py-0.5 rounded text-[10.5px] border transition hover:bg-[var(--cel-hover)]"
-                        style={{
-                          borderColor: "var(--cel-hairline)",
-                          color: "var(--cel-text-3)",
-                        }}
+                        style={{ borderColor: "var(--cel-hairline)", color: "var(--cel-text-3)" }}
                       >
                         Propose Repeal
                       </button>
@@ -757,9 +1069,9 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                       Sponsor: <strong style={{ color: "var(--cel-text-2)" }}>{law.sponsor_name}</strong> · Effect:{" "}
                       <span className="font-mono">{EFFECT_LABELS[law.effect_kind] || law.effect_kind}</span>
                     </span>
-                    {law.throne_rationale && (
-                      <span className="italic truncate max-w-md" title={law.throne_rationale}>
-                        Throne: &ldquo;{law.throne_rationale}&rdquo;
+                    {law.effect_summary && (
+                      <span className="italic truncate max-w-md" title={law.effect_summary}>
+                        {law.effect_summary}
                       </span>
                     )}
                   </div>
@@ -770,48 +1082,45 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
         </section>
       )}
 
-      {/* SECTION 2: PARLIAMENTARY FLOOR & BILL VOTES */}
+      {/* SECTION 2: PARLIAMENTARY FLOOR, VETO OVERRIDES & COUNTERPLAY */}
       {sectionFilter !== "complaints" && (
         <section
           className="rounded-[var(--cel-r-card)] border p-3.5 space-y-2.5"
-          style={{
-            backgroundColor: "var(--cel-surface)",
-            borderColor: "var(--cel-hairline)",
-          }}
+          style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)" }}
         >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <FileText className="w-4 h-4" style={{ color: "var(--cel-cyan)" }} />
               <h3 className="text-[12.5px] font-semibold uppercase tracking-[0.06em]" style={{ color: "var(--cel-text-1)" }}>
-                Parliamentary Bills &amp; Floor Roll-Call ({bills.length})
+                Parliamentary Bills &amp; Supermajority Overrides ({bills.length})
               </h3>
             </div>
             <span className="font-mono text-[10.5px]" style={{ color: "var(--cel-text-3)" }}>
-              Threshold: &ge;50% active Shades + Throne Royal Assent
+              Floor: &ge;50% · Override: 4/6 Regular / 5/6 Crown Charter
             </span>
           </div>
 
           {bills.length === 0 ? (
             <div
               className="rounded-[var(--cel-r-control)] border p-3 text-[12px]"
-              style={{
-                backgroundColor: "var(--cel-deck)",
-                borderColor: "var(--cel-hairline)",
-                color: "var(--cel-text-3)",
-              }}
+              style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-3)" }}
             >
               No Parliamentary Bills have been introduced yet.
             </div>
           ) : (
             <div className="space-y-2.5">
               {bills.map((bill) => {
-                const tally = bill.tally;
+                const activeVotes = bill.override_votes || bill.votes || {};
+                const activeTally = bill.override_tally || bill.tally;
+                const reqOverride =
+                  activeTally.required_override_ayes ??
+                  (bill.is_crown_charter ? Math.ceil(activeTally.eligible_voters * (5 / 6)) : Math.ceil(activeTally.eligible_voters * (2 / 3)));
                 const statusTone =
-                  bill.status === "enacted"
+                  bill.status === "enacted" || bill.status === "enacted_by_override" || bill.status === "enacted_over_figurehead"
                     ? "ok"
                     : bill.status === "awaiting_throne_stamp"
                     ? "gold"
-                    : bill.status === "vetoed_by_throne" || bill.status === "rejected_by_parliament"
+                    : bill.status === "vetoed_by_throne" || bill.status === "veto_sustained" || bill.status === "rejected_by_parliament"
                     ? "err"
                     : "cyan";
 
@@ -822,7 +1131,9 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                     style={{
                       backgroundColor: "var(--cel-deck)",
                       borderColor:
-                        bill.status === "awaiting_throne_stamp"
+                        bill.status === "vetoed_by_throne"
+                          ? "var(--cel-state-err-line)"
+                          : bill.status === "awaiting_throne_stamp"
                           ? "var(--cel-gold-line)"
                           : "var(--cel-hairline)",
                     }}
@@ -838,17 +1149,17 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                         <span className="text-[13px] font-semibold" style={{ color: "var(--cel-text-1)" }}>
                           {bill.title}
                         </span>
+                        {bill.is_crown_charter && (
+                          <StatusChip label={`CROWN CHARTER (${reqOverride}/${activeTally.eligible_voters} override)`} tone="err" />
+                        )}
                       </div>
 
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <StatusChip
-                          label={`${tally.aye_count}/${tally.eligible_voters} Ayes (${tally.aye_pct}% · need ${tally.required_ayes})`}
-                          tone={tally.passed_parliament ? "ok" : "warn"}
+                          label={`${activeTally.aye_count}/${activeTally.eligible_voters} Ayes (${activeTally.aye_pct}%)`}
+                          tone={activeTally.passed_parliament ? "ok" : "warn"}
                         />
-                        <StatusChip
-                          label={bill.status.replace(/_/g, " ").toUpperCase()}
-                          tone={statusTone}
-                        />
+                        <StatusChip label={bill.status.replace(/_/g, " ").toUpperCase()} tone={statusTone} />
                       </div>
                     </div>
 
@@ -856,9 +1167,26 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                       {bill.clause}
                     </p>
 
+                    {bill.throne_counterplay && (
+                      <div
+                        className="rounded border px-2.5 py-1.5 text-[11px] flex items-center gap-2"
+                        style={{
+                          backgroundColor: "var(--cel-gold-soft)",
+                          borderColor: "var(--cel-gold-line)",
+                          color: "var(--cel-gold)",
+                        }}
+                      >
+                        <Swords className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          <strong>Throne Palace Counterplay ({bill.throne_counterplay.strategy.replace(/_/g, " ")}):</strong>{" "}
+                          {bill.throne_counterplay.rationale}
+                        </span>
+                      </div>
+                    )}
+
                     {/* Individual Shade Roll-Call Votes */}
                     <div className={`grid gap-1.5 ${isCompact ? "grid-cols-1" : "grid-cols-2 lg:grid-cols-3"}`}>
-                      {Object.values(bill.votes || {}).map((v) => {
+                      {Object.values(activeVotes).map((v) => {
                         const isAye = v.vote === "aye";
                         return (
                           <div
@@ -877,9 +1205,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                                 </span>
                                 <span
                                   className="font-mono text-[10px] inline-flex items-center gap-0.5 font-semibold"
-                                  style={{
-                                    color: isAye ? "var(--cel-state-ok)" : "var(--cel-state-err)",
-                                  }}
+                                  style={{ color: isAye ? "var(--cel-state-ok)" : "var(--cel-state-err)" }}
                                 >
                                   {isAye ? <ThumbsUp className="w-2.5 h-2.5" /> : <ThumbsDown className="w-2.5 h-2.5" />}
                                   {v.vote.toUpperCase()}
@@ -894,7 +1220,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                       })}
                     </div>
 
-                    {/* Throne Final Stamp Controls when passed >=50% */}
+                    {/* Throne Final Stamp Controls */}
                     {bill.status === "awaiting_throne_stamp" && (
                       <div
                         className="pt-2 border-t flex flex-wrap items-center justify-between gap-2"
@@ -902,7 +1228,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                       >
                         <div className="flex items-center gap-1.5 text-[11.5px]" style={{ color: "var(--cel-gold)" }}>
                           <Crown className="w-3.5 h-3.5" />
-                          <span>Passed &ge;50% Parliament majority — awaiting Final Stamp from The Throne:</span>
+                          <span>Passed &ge;50% floor vote — awaiting Final Stamp from The Throne:</span>
                         </div>
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <button
@@ -910,11 +1236,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                             disabled={busyId !== null}
                             onClick={() => void handleThroneStamp(bill.id, undefined)}
                             className="px-2.5 py-1 rounded-[var(--cel-r-control)] border text-[11px] font-medium inline-flex items-center gap-1"
-                            style={{
-                              backgroundColor: "var(--cel-gold-soft)",
-                              borderColor: "var(--cel-gold-line)",
-                              color: "var(--cel-gold)",
-                            }}
+                            style={{ backgroundColor: "var(--cel-gold-soft)", borderColor: "var(--cel-gold-line)", color: "var(--cel-gold)" }}
                           >
                             <Crown className="w-3 h-3" />
                             Let Heavenly Principles Judge
@@ -924,11 +1246,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                             disabled={busyId !== null}
                             onClick={() => void handleThroneStamp(bill.id, "approve")}
                             className="px-2.5 py-1 rounded-[var(--cel-r-control)] border text-[11px] font-medium inline-flex items-center gap-1"
-                            style={{
-                              backgroundColor: "var(--cel-state-ok-soft)",
-                              borderColor: "var(--cel-state-ok-line)",
-                              color: "var(--cel-state-ok)",
-                            }}
+                            style={{ backgroundColor: "var(--cel-state-ok-soft)", borderColor: "var(--cel-state-ok-line)", color: "var(--cel-state-ok)" }}
                           >
                             <CheckCircle2 className="w-3 h-3" />
                             Stamp Royal Assent
@@ -938,16 +1256,43 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                             disabled={busyId !== null}
                             onClick={() => void handleThroneStamp(bill.id, "veto")}
                             className="px-2.5 py-1 rounded-[var(--cel-r-control)] border text-[11px] font-medium inline-flex items-center gap-1"
-                            style={{
-                              backgroundColor: "var(--cel-state-err-soft)",
-                              borderColor: "var(--cel-state-err-line)",
-                              color: "var(--cel-state-err)",
-                            }}
+                            style={{ backgroundColor: "var(--cel-state-err-soft)", borderColor: "var(--cel-state-err-line)", color: "var(--cel-state-err)" }}
                           >
                             <XCircle className="w-3 h-3" />
                             Royal Veto
                           </button>
                         </div>
+                      </div>
+                    )}
+
+                    {/* Supermajority Veto Override Button */}
+                    {(bill.status === "vetoed_by_throne" || bill.status === "veto_sustained") && (
+                      <div
+                        className="pt-2 border-t flex flex-wrap items-center justify-between gap-2"
+                        style={{ borderColor: "var(--cel-state-err-line)" }}
+                      >
+                        <div className="flex items-center gap-1.5 text-[11.5px]" style={{ color: "var(--cel-state-err)" }}>
+                          <Flame className="w-3.5 h-3.5" />
+                          <span>
+                            Vetoed by The Throne — Shades can rally <strong>{reqOverride}/{activeTally.eligible_voters}</strong> to override &amp; force compliance:
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={busyId !== null}
+                          onClick={() => void handleOverrideVeto(bill.id)}
+                          className="px-2.5 py-1 rounded-[var(--cel-r-control)] border text-[11px] font-semibold inline-flex items-center gap-1.5"
+                          style={{
+                            backgroundColor: "var(--cel-state-err-soft)",
+                            borderColor: "var(--cel-state-err-line)",
+                            color: "var(--cel-state-err)",
+                          }}
+                        >
+                          <Flame className="w-3.5 h-3.5" />
+                          {busyId === `override_${bill.id}`
+                            ? "Running Counterplay & Override..."
+                            : `Call ${reqOverride}/${activeTally.eligible_voters} Supermajority Override`}
+                        </button>
                       </div>
                     )}
 
@@ -964,14 +1309,11 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
         </section>
       )}
 
-      {/* SECTION 3: SHADE-TO-THRONE COMPLAINTS & SOVEREIGN INTERVENTION RULINGS */}
+      {/* SECTION 3: SHADE-TO-THRONE COMPLAINTS & SOVEREIGN RULINGS */}
       {sectionFilter !== "legislation" && (
         <section
           className="rounded-[var(--cel-r-card)] border p-3.5 space-y-2.5"
-          style={{
-            backgroundColor: "var(--cel-surface)",
-            borderColor: "var(--cel-hairline)",
-          }}
+          style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)" }}
         >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -988,11 +1330,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
           {complaints.length === 0 ? (
             <div
               className="rounded-[var(--cel-r-control)] border p-3 text-[12px]"
-              style={{
-                backgroundColor: "var(--cel-deck)",
-                borderColor: "var(--cel-hairline)",
-                color: "var(--cel-text-3)",
-              }}
+              style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-3)" }}
             >
               No Shade complaints lodged with The Throne yet.
             </div>
@@ -1042,11 +1380,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <StatusChip label={`Remedy: ${cmp.requested_remedy}`} tone="iris" />
                         <StatusChip
-                          label={
-                            ruling
-                              ? ruling.decision.replace(/_/g, " ").toUpperCase()
-                              : "AWAITING THRONE"
-                          }
+                          label={ruling ? ruling.decision.replace(/_/g, " ").toUpperCase() : "AWAITING THRONE"}
                           tone={decisionTone}
                         />
                       </div>
@@ -1099,11 +1433,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                             disabled={busyId !== null}
                             onClick={() => void handleAdjudicateComplaint(cmp.id, undefined)}
                             className="px-2 py-1 rounded border text-[11px] font-medium"
-                            style={{
-                              backgroundColor: "var(--cel-gold-soft)",
-                              borderColor: "var(--cel-gold-line)",
-                              color: "var(--cel-gold)",
-                            }}
+                            style={{ backgroundColor: "var(--cel-gold-soft)", borderColor: "var(--cel-gold-line)", color: "var(--cel-gold)" }}
                           >
                             Auto-Judge (HP)
                           </button>
@@ -1112,10 +1442,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                             disabled={busyId !== null}
                             onClick={() => void handleAdjudicateComplaint(cmp.id, "no_intervention")}
                             className="px-2 py-1 rounded border text-[11px]"
-                            style={{
-                              borderColor: "var(--cel-hairline)",
-                              color: "var(--cel-text-2)",
-                            }}
+                            style={{ borderColor: "var(--cel-hairline)", color: "var(--cel-text-2)" }}
                           >
                             No Intervention
                           </button>
@@ -1124,11 +1451,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                             disabled={busyId !== null}
                             onClick={() => void handleAdjudicateComplaint(cmp.id, "sovereign_warning")}
                             className="px-2 py-1 rounded border text-[11px]"
-                            style={{
-                              backgroundColor: "var(--cel-state-warn-soft)",
-                              borderColor: "var(--cel-state-warn-line)",
-                              color: "var(--cel-state-warn)",
-                            }}
+                            style={{ backgroundColor: "var(--cel-state-warn-soft)", borderColor: "var(--cel-state-warn-line)", color: "var(--cel-state-warn)" }}
                           >
                             Warn Accused
                           </button>
@@ -1137,11 +1460,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                             disabled={busyId !== null}
                             onClick={() => void handleAdjudicateComplaint(cmp.id, "tribunal_intervention")}
                             className="px-2 py-1 rounded border text-[11px]"
-                            style={{
-                              backgroundColor: "var(--cel-state-err-soft)",
-                              borderColor: "var(--cel-state-err-line)",
-                              color: "var(--cel-state-err)",
-                            }}
+                            style={{ backgroundColor: "var(--cel-state-err-soft)", borderColor: "var(--cel-state-err-line)", color: "var(--cel-state-err)" }}
                           >
                             Intervene &amp; Discipline
                           </button>
