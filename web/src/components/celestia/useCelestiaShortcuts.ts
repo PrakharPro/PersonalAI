@@ -11,6 +11,7 @@ const MODULE_BY_DIGIT: Record<string, CelestiaTab> = {
   Digit5: "evolver",
   Digit6: "arena",
   Digit7: "ouroboros",
+  Digit8: "parliament",
 };
 
 function isEditableTarget(target: EventTarget | null): boolean {

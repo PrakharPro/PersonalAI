@@ -15,6 +15,7 @@ import { ConclavesWorkspace } from "../components/celestia/modules/ConclavesWork
 import { EvolverWorkspace } from "../components/celestia/modules/EvolverWorkspace";
 import { ForesightWorkspace } from "../components/celestia/modules/ForesightWorkspace";
 import { OuroborosWorkspace } from "../components/celestia/modules/OuroborosWorkspace";
+import { ParliamentWorkspace } from "../components/celestia/modules/ParliamentWorkspace";
 import { ThroneWorkspace } from "../components/celestia/modules/ThroneWorkspace";
 import { TreeOfThoughtWorkspace } from "../components/celestia/modules/TreeOfThoughtWorkspace";
 import { PantheonChamberPane } from "../components/celestia/PantheonChamberPane";
@@ -88,7 +89,7 @@ export function CelestiaView() {
 
   // Load active module data silently when tab or workspace changes
   useEffect(() => {
-    if (tab === "throne") {
+    if (tab === "throne" || tab === "parliament") {
       void refreshShadesStatus?.(true);
     } else if (tab === "conclaves") {
       void refreshConclaves?.({ shade_id: celestiaShadeFilter || undefined }, false);
@@ -215,6 +216,8 @@ export function CelestiaView() {
         return <ThroneWorkspace {...slotProps} />;
       case "conclaves":
         return <ConclavesWorkspace {...slotProps} />;
+      case "parliament":
+        return <ParliamentWorkspace {...slotProps} />;
       case "tot":
         return <TreeOfThoughtWorkspace {...slotProps} />;
       case "foresight":

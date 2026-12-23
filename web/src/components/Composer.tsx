@@ -551,6 +551,11 @@ export function Composer() {
       setText("");
       return;
     }
+    if (lower === "/parliament" || lower === "/laws") {
+      openCelestiaTab("parliament");
+      setText("");
+      return;
+    }
     if (lower === "/dnd") {
       await setDndMode(!runtime.dnd_mode);
       setText("");

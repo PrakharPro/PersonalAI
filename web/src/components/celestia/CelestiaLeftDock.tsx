@@ -186,6 +186,8 @@ export function CelestiaLeftDock({ compact, width, isMobileDrawer = false }: Cel
       ? "Edict & Decree Archive"
       : tab === "conclaves"
       ? "Conclave Sessions"
+      : tab === "parliament"
+      ? "Laws & Petitions"
       : tab === "tot"
       ? "Reasoning Trees"
       : tab === "arena"
@@ -797,6 +799,63 @@ export function CelestiaLeftDock({ compact, width, isMobileDrawer = false }: Cel
                 </button>
               );
             })}
+          </div>
+        )}
+
+        {/* PARLIAMENT: Active Laws & Recent Petitions */}
+        {tab === "parliament" && (
+          <div className="space-y-2.5 p-0.5">
+            <div className="space-y-1">
+              <div className="font-mono text-[10px] uppercase tracking-[0.08em]" style={{ color: "var(--cel-text-3)" }}>
+                Enacted Laws ({shadesStatus?.parliament?.active_laws_count ?? 0})
+              </div>
+              {(shadesStatus?.parliament?.active_laws || []).length === 0 ? (
+                <div className="text-[11px]" style={{ color: "var(--cel-text-3)" }}>
+                  No statutes enacted yet.
+                </div>
+              ) : (
+                (shadesStatus?.parliament?.active_laws || []).slice(0, 6).map((law) => (
+                  <div
+                    key={law.id}
+                    className="p-2 rounded-[var(--cel-r-control)] border space-y-0.5"
+                    style={{
+                      backgroundColor: "var(--cel-deck)",
+                      borderColor: "var(--cel-state-ok-line)",
+                    }}
+                  >
+                    <div className="text-[11.5px] font-medium truncate" style={{ color: "var(--cel-text-1)" }}>
+                      {law.title}
+                    </div>
+                    <div className="font-mono text-[10px]" style={{ color: "var(--cel-gold)" }}>
+                      {law.aye_count}/{law.eligible_voters} Ayes · Stamped
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="space-y-1">
+              <div className="font-mono text-[10px] uppercase tracking-[0.08em]" style={{ color: "var(--cel-text-3)" }}>
+                Throne Complaints ({(shadesStatus?.parliament?.complaints || []).length})
+              </div>
+              {(shadesStatus?.parliament?.complaints || []).slice(0, 6).map((cmp) => (
+                <div
+                  key={cmp.id}
+                  className="p-2 rounded-[var(--cel-r-control)] border space-y-0.5"
+                  style={{
+                    backgroundColor: "var(--cel-deck)",
+                    borderColor: "var(--cel-hairline)",
+                  }}
+                >
+                  <div className="text-[11px] font-medium truncate" style={{ color: "var(--cel-text-1)" }}>
+                    {cmp.complainant_name} vs. {cmp.accused_name}
+                  </div>
+                  <div className="font-mono text-[10px]" style={{ color: "var(--cel-text-3)" }}>
+                    {cmp.ruling ? cmp.ruling.decision.replace(/_/g, " ") : "awaiting Throne"}
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
         )}
 

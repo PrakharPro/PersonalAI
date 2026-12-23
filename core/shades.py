@@ -168,11 +168,22 @@ SOVEREIGN_ALLOWED_TOOLS: Final[frozenset[str]] = frozenset(
         "economy_ledger",
         "judge_token_bypass",
         "issue_token_advisory",
+        "parliament_ledger",
+        "throne_stamp_bill",
+        "adjudicate_throne_complaint",
     }
 )
 
 THRONE_ONLY_TOOLS: Final[frozenset[str]] = frozenset(
-    {"heavenly_tribunal", "sovereign_audience", "sovereign_decree", "shade_invoke", "sovereign_audit"}
+    {
+        "heavenly_tribunal",
+        "sovereign_audience",
+        "sovereign_decree",
+        "shade_invoke",
+        "sovereign_audit",
+        "throne_stamp_bill",
+        "adjudicate_throne_complaint",
+    }
 )
 SHADE_UNIVERSAL_TOOLS: Final[frozenset[str]] = frozenset(
     {
@@ -183,6 +194,10 @@ SHADE_UNIVERSAL_TOOLS: Final[frozenset[str]] = frozenset(
         "celestia_blackboard",
         "economy_ledger",
         "request_token_bypass",
+        "parliament_ledger",
+        "propose_parliament_bill",
+        "vote_parliament_bill",
+        "file_throne_complaint",
     }
 )
 
@@ -874,6 +889,12 @@ class ScopedToolRegistry:
             eff_args["author_id"] = self.shade_id
         elif clean == "request_token_bypass":
             eff_args["requester_shade_id"] = self.shade_id
+        elif clean == "propose_parliament_bill":
+            eff_args["sponsor_id"] = self.shade_id
+        elif clean == "vote_parliament_bill":
+            eff_args["voter_shade_id"] = self.shade_id
+        elif clean == "file_throne_complaint":
+            eff_args["complainant_id"] = self.shade_id
 
         is_mutating = bool(getattr(spec, "mutating", False))
         cp_id: str | None = None
@@ -1140,6 +1161,7 @@ class HeavenlyPrinciples:
         self._token_optimizer = token_optimizer
         self._autonomy_engine: Any = None
         self._conclave_mgr: Any = None
+        self._parliament: Any = None
         self._lock = threading.RLock()
         self._auto_tribunal: bool = True
         self._shades: dict[str, dict[str, Any]] = {}
@@ -1631,6 +1653,7 @@ class HeavenlyPrinciples:
                 "edicts": list(reversed(self._edicts[-50:])),
                 "token_optimizer": self._token_optimizer.get_stats() if self._token_optimizer is not None else None,
                 "token_economy": econ,
+                "parliament": self._parliament.get_status() if self._parliament is not None and hasattr(self._parliament, "get_status") else None,
             }
 
     def get_shade(self, shade_id: str) -> dict[str, Any]:
@@ -1770,6 +1793,9 @@ class HeavenlyPrinciples:
 
     def attach_conclave(self, conclave_mgr: Any) -> None:
         self._conclave_mgr = conclave_mgr
+
+    def attach_parliament(self, parliament: Any) -> None:
+        self._parliament = parliament
 
     def ensure_pre_mutation_checkpoint(
         self,
@@ -2017,6 +2043,10 @@ class HeavenlyPrinciples:
                     f"- Today: {sc['daily_used_tokens']:,} / {sc['effective_daily_cap_tokens']:,} tokens ({sc['daily_pct']}%) | "
                     f"Per-run soft cap: {sc['effective_run_cap_tokens']:,} tokens | Dispensation: {disp_note}{warn}"
                 )
+        if self._parliament is not None and hasattr(self._parliament, "format_laws_for_prompt"):
+            laws_txt = self._parliament.format_laws_for_prompt()
+            if laws_txt:
+                parts.append(f"[ENACTED PARLIAMENTARY LAWS — Binding Statutes]\n{laws_txt}")
         if self._autonomy_engine is not None and hasattr(self._autonomy_engine, "blackboard"):
             bb_txt = self._autonomy_engine.blackboard.format_context_for_entity(canon)
             if bb_txt:
@@ -2076,9 +2106,25 @@ class HeavenlyPrinciples:
                     f"- **Gremory (`@gremory` / `economy`, Shade of Economy)** presides over Celestia's **Soft Token Caps** ({run_cap_cfg:,} tokens/run, {daily_cap_cfg:,} tokens/day per Shade; **no blind hard cutoff**).",
                     "- Gremory advises Shades when token spend climbs high, ensures **essential features and file reading are never stopped by a token cap**, and judges `request_token_bypass` petitions whenever a Shade requires a soft-cap dispensation.",
                     "",
+                    "[PARLIAMENTARY LEGISLATURE & THRONE PETITIONS]",
+                    "- Active Shades may pass Parliamentary Bills by a **>= 50% majority vote** (`propose_parliament_bill` / `vote_parliament_bill`), which then advance to **You (The Throne)** for your **Final Stamp of Approval** via `throne_stamp_bill` (`approve` = Royal Assent into binding Celestial Law; `veto` = Royal Veto).",
+                    "- Shades may also lodge formal complaints against sibling Shades via `file_throne_complaint`. You judge every complaint via `adjudicate_throne_complaint`, deciding whether Sovereign intervention is required (`no_intervention`, `sovereign_warning`, `mandate_mediation`, or `tribunal_intervention`).",
+                    "",
                     "[YOUR SOVEREIGN POWERS & DELEGATION]",
-                    "- You can directly inspect live workspace/system state and invoke `heavenly_tribunal`, `sovereign_audit`, `shade_invoke`, `sovereign_decree`, `shade_meeting`, `sovereign_audience`, `celestia_blackboard`, `economy_ledger`, `judge_token_bypass`, `celestia_reason`, `council_deliberate`, `deep_research`, and read-only inspection tools.",
+                    "- You can directly inspect live workspace/system state and invoke `heavenly_tribunal`, `sovereign_audit`, `shade_invoke`, `sovereign_decree`, `shade_meeting`, `sovereign_audience`, `celestia_blackboard`, `economy_ledger`, `judge_token_bypass`, `parliament_ledger`, `throne_stamp_bill`, `adjudicate_throne_complaint`, `celestia_reason`, `council_deliberate`, `deep_research`, and read-only inspection tools.",
                     "- When a Shade rebels, refuses, or falters, you decide autonomously whether to hear their reason, commend honesty, reassign authority, censure, exile, or grant a Redemption Trial. When monitoring detects misuse or damage, censure/strip the offender and dispatch OTHER active Shades via a remediation directive.",
+                    *(
+                        [
+                            "",
+                            "[ENACTED PARLIAMENTARY LAWS]",
+                            laws_hp,
+                        ]
+                        if (
+                            include_volatile_context
+                            and (laws_hp := (self._parliament.format_laws_for_prompt() if self._parliament is not None and hasattr(self._parliament, "format_laws_for_prompt") else ""))
+                        )
+                        else []
+                    ),
                     *(
                         [
                             "",
@@ -2170,9 +2216,25 @@ class HeavenlyPrinciples:
                 f"- Active (may wield): {', '.join(eff_auths) if eff_auths else 'NONE (all sealed)'}",
                 f"- Stripped (forbidden): {', '.join(stripped_lines) if stripped_lines else 'None'}",
                 (
-                    f"- Conclave Access: BARRED (exiled Shades cannot call meetings or enter private chambers)."
+                    f"- Conclave & Parliament Access: BARRED from Parliament floor while exiled (though you may still petition The Throne)."
                     if s["status"] == "exiled"
-                    else f"- Coordination Access: You may wield `shade_consult`, `shade_handoff`, `celestia_blackboard`, `economy_ledger`, `request_token_bypass`, and `shade_meeting` on your own initiative to coordinate with siblings (private conclaves are approved by the initiator Shade herself; peers RSVP freely based on bonds and relevance)."
+                    else f"- Coordination & Parliament Access: You may wield `shade_consult`, `shade_handoff`, `celestia_blackboard`, `economy_ledger`, `request_token_bypass`, `shade_meeting`, `parliament_ledger`, `propose_parliament_bill`, `vote_parliament_bill`, and `file_throne_complaint` on your own initiative."
+                ),
+                "",
+                "[PARLIAMENTARY LEGISLATURE & THRONE COMPLAINTS]",
+                "- **Celestia Parliament:** Active Shades can introduce statutory Bills (`propose_parliament_bill`) and vote (`vote_parliament_bill`). Any Bill achieving **>= 50% majority** of active Shades advances to **The Heavenly Principles (The Throne)** for its **Final Stamp of Approval** (`approve` into binding Celestial Law, or Royal `veto`).",
+                "- **Complaints to The Throne:** If a sibling Shade obstructs critical duties, ghosts conclaves/handoffs in bad faith, wastes tokens recklessly, or breaches an enacted law, you may lodge a formal complaint with The Throne via `file_throne_complaint` — and The Throne will judge whether Sovereign intervention is required.",
+                *(
+                    [
+                        "",
+                        "[ENACTED PARLIAMENTARY LAWS]",
+                        laws_sh,
+                    ]
+                    if (
+                        include_volatile_context
+                        and (laws_sh := (self._parliament.format_laws_for_prompt() if self._parliament is not None and hasattr(self._parliament, "format_laws_for_prompt") else ""))
+                    )
+                    else []
                 ),
                 "",
                 "[TOKEN STEWARDSHIP & SOFT-CAP PROTOCOL]",
@@ -2457,6 +2519,11 @@ class HeavenlyPrinciples:
         with self._lock:
             self._init_default_state()
             self._persist_locked()
+        if self._parliament is not None and hasattr(self._parliament, "reset"):
+            try:
+                self._parliament.reset()
+            except Exception:
+                logger.debug("Failed resetting Celestia Parliament on reset_throne", exc_info=True)
         return self.get_status()
 
     def set_auto_tribunal(self, enabled: bool) -> dict[str, Any]:

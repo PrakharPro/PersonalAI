@@ -579,6 +579,7 @@ async def run_backend(
 
     # v11/v12 Token Optimizer, The Heavenly Principles & Five Living Shades, Conclave Chronicle & Autonomy Daemon
     from core.celestia_autonomy import CelestiaAutonomyEngine
+    from core.celestia_parliament import CelestiaParliamentEngine
     from core.shade_conclave import ShadeConclaveManager, register_shades_tools
     from core.shades import HeavenlyPrinciples
     from core.token_optimizer import TokenOptimizer, register_token_optimizer_tools
@@ -624,7 +625,20 @@ async def run_backend(
         ouroboros_engine=ouroboros_engine,
     )
     setattr(state, "celestia_autonomy", celestia_autonomy)
-    register_shades_tools(tool_registry, heavenly_principles, shade_conclave, autonomy=celestia_autonomy)
+
+    celestia_parliament = CelestiaParliamentEngine(
+        heavenly_principles,
+        state_path=PROJECT_ROOT / "data" / "celestia_parliament.json",
+        event_bus=bus,
+    )
+    setattr(state, "celestia_parliament", celestia_parliament)
+    register_shades_tools(
+        tool_registry,
+        heavenly_principles,
+        shade_conclave,
+        autonomy=celestia_autonomy,
+        parliament=celestia_parliament,
+    )
 
     rsi_config = RSIConfig.from_mapping(rsi_cfg_raw, worker_cfg=worker_cfg)
     rsi_orchestrator: RSIOrchestrator | None = None
@@ -930,6 +944,7 @@ async def run_backend(
                     heavenly_principles=heavenly_principles,
                     shade_conclave=shade_conclave,
                     celestia_autonomy=celestia_autonomy,
+                    celestia_parliament=celestia_parliament,
                     ws_url=f"ws://{ws_host_eff}:{bound_ws_port}",
                 )
                 _wb_sig_params = _wb_inspect.signature(WorkbenchContext).parameters

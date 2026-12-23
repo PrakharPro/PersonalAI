@@ -1,7 +1,7 @@
 export type TrustMode = "plan" | "supervised" | "full_auto";
 export type ThemeId = "obsidian" | "midnight" | "daylight";
 export type NavSection = "command" | "chat" | "runs" | "capabilities" | "memory" | "celestia";
-export type CelestiaTab = "throne" | "conclaves" | "tot" | "foresight" | "evolver" | "arena" | "ouroboros";
+export type CelestiaTab = "throne" | "conclaves" | "parliament" | "tot" | "foresight" | "evolver" | "arena" | "ouroboros";
 export type CapabilitiesTab = "skills" | "mcp" | "automations" | "workflows" | "forge" | "apps";
 export type SettingsTab = "general" | "providers" | "voice" | "companion" | "remote";
 export type CanvasMode = "preview" | "code" | "edit" | "diff";
@@ -1149,6 +1149,106 @@ export interface CelestiaAutonomyStatus {
   last_conclave_pulse?: Record<string, unknown> | null;
 }
 
+export interface ParliamentVoteRecord {
+  shade_id: string;
+  shade_name: string;
+  vote: "aye" | "nay" | string;
+  reason: string;
+  ts: string;
+}
+
+export interface ParliamentBillTally {
+  eligible_voters: number;
+  required_ayes: number;
+  aye_count: number;
+  nay_count: number;
+  aye_pct: number;
+  passed_parliament: boolean;
+}
+
+export interface ParliamentBill {
+  id: string;
+  ts_created: string;
+  ts_updated: string;
+  sponsor_id: string;
+  sponsor_name: string;
+  title: string;
+  clause: string;
+  rationale: string;
+  effect_kind: string;
+  effect_params?: Record<string, unknown>;
+  eligible_shades: string[];
+  votes: Record<string, ParliamentVoteRecord>;
+  tally: ParliamentBillTally;
+  status: "voting" | "awaiting_throne_stamp" | "rejected_by_parliament" | "enacted" | "vetoed_by_throne" | string;
+  throne_decision?: "approve" | "veto" | null;
+  throne_stamped_by?: string | null;
+  throne_rationale?: string;
+  throne_ts?: string | null;
+  law_id?: string | null;
+}
+
+export interface ParliamentLaw {
+  id: string;
+  bill_id: string;
+  ts_enacted: string;
+  status: "active" | "repealed" | string;
+  title: string;
+  clause: string;
+  effect_kind: string;
+  effect_params?: Record<string, unknown>;
+  effect_summary?: string;
+  sponsor_id: string;
+  sponsor_name: string;
+  aye_count: number;
+  nay_count: number;
+  eligible_voters: number;
+  aye_pct: number;
+  stamped_by: string;
+  throne_rationale: string;
+}
+
+export interface ThroneComplaintRuling {
+  decision: "no_intervention" | "sovereign_warning" | "mandate_mediation" | "tribunal_intervention" | string;
+  intervened: boolean;
+  action: string;
+  judged_by: string;
+  rationale: string;
+  edict_id?: string | null;
+  ts: string;
+}
+
+export interface ThroneComplaint {
+  id: string;
+  ts_filed: string;
+  ts_ruled?: string | null;
+  complainant_id: string;
+  complainant_name: string;
+  accused_id: string;
+  accused_name: string;
+  grievance: string;
+  evidence?: string;
+  requested_remedy: string;
+  status: "pending" | "ruled" | string;
+  ruling?: ThroneComplaintRuling | null;
+}
+
+export interface ParliamentStatusResponse {
+  ok: boolean;
+  majority_rule: string;
+  majority_threshold_pct: number;
+  requires_throne_stamp: boolean;
+  active_laws_count: number;
+  pending_throne_bills_count: number;
+  voting_bills_count: number;
+  open_complaints_count: number;
+  active_effects: string[];
+  active_laws: ParliamentLaw[];
+  repealed_laws: ParliamentLaw[];
+  bills: ParliamentBill[];
+  complaints: ThroneComplaint[];
+}
+
 export interface ShadesStatusResponse {
   ok: boolean;
   sovereign: string;
@@ -1158,6 +1258,7 @@ export interface ShadesStatusResponse {
   edicts: TribunalEdict[];
   token_optimizer?: TokenSavingsStats | null;
   autonomy?: CelestiaAutonomyStatus | null;
+  parliament?: ParliamentStatusResponse | null;
 }
 
 export interface MeetingRsvp {

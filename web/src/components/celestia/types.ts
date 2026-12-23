@@ -201,6 +201,16 @@ export const CELESTIA_MODULES: readonly CelestiaModuleMeta[] = [
     shortcutDigit: 2,
   },
   {
+    id: "parliament",
+    label: "Parliament & Petitions",
+    shortLabel: "Parliament",
+    group: "governance",
+    shortcutDigit: 8,
+    rulingEntityId: "heavenly_principles",
+    summonAlias: "@heavenly_principles ",
+    domainNote: "Legislature",
+  },
+  {
     id: "tot",
     label: "Tree of Thought",
     shortLabel: "Tree",

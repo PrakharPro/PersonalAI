@@ -242,6 +242,15 @@ class ShadeConclaveManager:
         if int(invitee.get("loyalty") or 0) >= 85 and int(caller.get("merit_score") or 0) >= 80:
             score += 10
 
+        parliament = getattr(self._hp, "_parliament", None)
+        if parliament is not None and hasattr(parliament, "has_active_effect"):
+            if parliament.has_active_effect("mandatory_attendance") and (
+                _INCIDENT_SIGNALS_RE.search(topic) or re.search(r"\b(?:remediat|mandatory|urgent|critical|audit)\b", topic, re.I)
+            ):
+                score += 35
+            if parliament.has_active_effect("handoff_courtesy"):
+                score += 20
+
         accepted = score >= -5
         c_name = self._entity_name(c_id)
         if accepted:
@@ -1874,12 +1883,22 @@ def register_shades_tools(
     conclave: ShadeConclaveManager,
     *,
     autonomy: Any = None,
+    parliament: Any = None,
 ) -> None:
-    """Register the Heavenly Principles / Shades governance, coordination & audit tools on ToolRegistry."""
+    """Register the Heavenly Principles / Shades governance, coordination, Parliament & audit tools on ToolRegistry."""
     if hasattr(hp, "attach_conclave"):
         hp.attach_conclave(conclave)
     if autonomy is not None and hasattr(hp, "attach_autonomy"):
         hp.attach_autonomy(autonomy)
+    eff_parliament = parliament if parliament is not None else getattr(hp, "_parliament", None)
+    if eff_parliament is None:
+        from core.celestia_parliament import CelestiaParliamentEngine
+
+        hp_path = getattr(hp, "_state_path", None)
+        p_path = Path(hp_path).with_name("celestia_parliament.json") if hp_path is not None else None
+        eff_parliament = CelestiaParliamentEngine(hp, state_path=p_path, event_bus=getattr(hp, "_event_bus", None))
+    elif hasattr(hp, "attach_parliament"):
+        hp.attach_parliament(eff_parliament)
 
     def _resolve_autonomy(ctx: ToolContext) -> Any:
         if autonomy is not None:
@@ -2398,3 +2417,7 @@ def register_shades_tools(
             source="heavenly_principles",
         )
     )
+    if eff_parliament is not None and registry.get("parliament_ledger") is None:
+        from core.celestia_parliament import register_parliament_tools
+
+        register_parliament_tools(registry, eff_parliament)

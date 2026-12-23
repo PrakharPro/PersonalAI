@@ -12,6 +12,7 @@ import {
   PanelLeft,
   PanelRight,
   RotateCcw,
+  Scale,
   Search,
   Send,
   Swords,
@@ -27,6 +28,7 @@ import { CELESTIA_MODULES, type CelestiaLayoutPreset } from "./types";
 const MODULE_ICONS: Record<CelestiaTab, typeof Crown> = {
   throne: Crown,
   conclaves: MessageSquare,
+  parliament: Scale,
   tot: GitFork,
   foresight: Eye,
   evolver: Dna,
@@ -93,7 +95,9 @@ export function CelestiaCommandBar() {
   const alertCount =
     (autonomy?.unaudited_actions ?? 0) +
     (autonomy?.pending_hp_accords ?? 0) +
-    (autonomy?.last_oversight?.findings_count ?? 0);
+    (autonomy?.last_oversight?.findings_count ?? 0) +
+    (shadesStatus?.parliament?.pending_throne_bills_count ?? 0) +
+    (shadesStatus?.parliament?.open_complaints_count ?? 0);
 
   const { activeCount, erroredCount, activeTabs } = useMemo(() => {
     let active = 0;

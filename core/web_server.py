@@ -258,6 +258,7 @@ class WorkbenchContext:
     heavenly_principles: Any = None
     shade_conclave: Any = None
     celestia_autonomy: Any = None
+    celestia_parliament: Any = None
     celestia_jobs: Any = None
     ws_url: str = "ws://127.0.0.1:8765"
     web_dist_dir: Path | None = None
@@ -577,6 +578,39 @@ def _get_celestia_autonomy(wctx: WorkbenchContext) -> Any:
         return inst
     except Exception:
         logger.debug("CelestiaAutonomyEngine unavailable", exc_info=True)
+        return None
+
+
+def _get_celestia_parliament(wctx: WorkbenchContext) -> Any:
+    if wctx.celestia_parliament is not None:
+        return wctx.celestia_parliament
+    if wctx.state is not None and getattr(wctx.state, "celestia_parliament", None) is not None:
+        inst = getattr(wctx.state, "celestia_parliament")
+        wctx.celestia_parliament = inst
+        return inst
+    hp = _get_heavenly_principles(wctx)
+    if hp is None:
+        return None
+    if getattr(hp, "_parliament", None) is not None:
+        wctx.celestia_parliament = hp._parliament
+        return hp._parliament
+    try:
+        from core.celestia_parliament import CelestiaParliamentEngine
+
+        inst = CelestiaParliamentEngine(
+            hp,
+            state_path=_v11_data_dir(wctx) / "celestia_parliament.json",
+            event_bus=wctx.bus,
+        )
+        wctx.celestia_parliament = inst
+        if wctx.state is not None:
+            try:
+                setattr(wctx.state, "celestia_parliament", inst)
+            except Exception:
+                pass
+        return inst
+    except Exception:
+        logger.debug("CelestiaParliamentEngine unavailable", exc_info=True)
         return None
 
 
@@ -5921,7 +5955,120 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         st["token_optimizer"] = opt.get_stats() if opt is not None else None
         auto = _get_celestia_autonomy(wctx)
         st["autonomy"] = auto.get_status() if auto is not None else None
+        parl = _get_celestia_parliament(wctx)
+        st["parliament"] = parl.get_status() if parl is not None else None
         return JSONResponse(_to_jsonable(st))
+
+    async def api_shades_parliament(_request: Request) -> JSONResponse:
+        parl = _get_celestia_parliament(wctx)
+        if parl is None:
+            return JSONResponse({"ok": False, "error": "CelestiaParliamentEngine unavailable"}, status_code=503)
+        return JSONResponse(_to_jsonable(parl.get_status()))
+
+    async def api_shades_parliament_propose(request: Request) -> JSONResponse:
+        parl = _get_celestia_parliament(wctx)
+        if parl is None:
+            return JSONResponse({"ok": False, "error": "CelestiaParliamentEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        sponsor_id = str(body.get("sponsor_id") or "reason").strip()
+        title = str(body.get("title") or "").strip()
+        clause = str(body.get("clause") or "").strip()
+        if not title or not clause:
+            return JSONResponse({"ok": False, "error": "title and clause are required"}, status_code=400)
+        res = await parl.propose_bill(
+            sponsor_id,
+            title=title,
+            clause=clause,
+            rationale=str(body.get("rationale") or "").strip(),
+            effect_kind=str(body.get("effect_kind") or "general_statute").strip(),
+            effect_params=body.get("effect_params") if isinstance(body.get("effect_params"), Mapping) else {},
+            auto_vote=bool(body.get("auto_vote", True)),
+            auto_throne_review=bool(body.get("auto_throne_review", False)),
+            brain=wctx.brain,
+        )
+        code = 200 if res.get("ok") else (403 if res.get("denied") else 400)
+        return JSONResponse(_to_jsonable(res), status_code=code)
+
+    async def api_shades_parliament_vote(request: Request) -> JSONResponse:
+        parl = _get_celestia_parliament(wctx)
+        if parl is None:
+            return JSONResponse({"ok": False, "error": "CelestiaParliamentEngine unavailable"}, status_code=503)
+        bill_id = str(request.path_params.get("bill_id") or "").strip()
+        body = await _json_body(request)
+        voter = str(body.get("voter_shade_id") or body.get("shade_id") or "").strip()
+        vote = str(body.get("vote") or "aye").strip()
+        if not bill_id or not voter:
+            return JSONResponse({"ok": False, "error": "bill_id and voter_shade_id are required"}, status_code=400)
+        res = await parl.cast_vote(
+            bill_id,
+            voter,
+            vote=vote,
+            reason=str(body.get("reason") or "").strip(),
+            auto_throne_review=bool(body.get("auto_throne_review", False)),
+            brain=wctx.brain,
+        )
+        code = 200 if res.get("ok") else (404 if res.get("not_found") else (403 if res.get("denied") else 400))
+        return JSONResponse(_to_jsonable(res), status_code=code)
+
+    async def api_shades_parliament_stamp(request: Request) -> JSONResponse:
+        parl = _get_celestia_parliament(wctx)
+        if parl is None:
+            return JSONResponse({"ok": False, "error": "CelestiaParliamentEngine unavailable"}, status_code=503)
+        bill_id = str(request.path_params.get("bill_id") or "").strip()
+        body = await _json_body(request)
+        decision_raw = str(body.get("decision") or "").strip().lower()
+        decision = decision_raw if decision_raw in ("approve", "veto") else None
+        actor = str(body.get("actor") or "heavenly_principles").strip()
+        res = await parl.throne_stamp_bill(
+            bill_id,
+            decision=decision,
+            rationale=str(body.get("rationale") or "").strip(),
+            actor=actor,
+            brain=wctx.brain,
+        )
+        code = 200 if res.get("ok") else (404 if res.get("not_found") else (403 if res.get("denied") else 400))
+        return JSONResponse(_to_jsonable(res), status_code=code)
+
+    async def api_shades_parliament_complaint(request: Request) -> JSONResponse:
+        parl = _get_celestia_parliament(wctx)
+        if parl is None:
+            return JSONResponse({"ok": False, "error": "CelestiaParliamentEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        comp_id = str(body.get("complainant_id") or "").strip()
+        acc_id = str(body.get("accused_shade_id") or body.get("target_shade_id") or "").strip()
+        grievance = str(body.get("grievance") or "").strip()
+        if not comp_id or not acc_id or not grievance:
+            return JSONResponse({"ok": False, "error": "complainant_id, accused_shade_id, and grievance are required"}, status_code=400)
+        res = await parl.file_complaint(
+            comp_id,
+            acc_id,
+            grievance=grievance,
+            evidence=str(body.get("evidence") or "").strip(),
+            requested_remedy=str(body.get("requested_remedy") or "warn").strip(),
+            auto_adjudicate=bool(body.get("auto_adjudicate", True)),
+            brain=wctx.brain,
+        )
+        code = 200 if res.get("ok") else 400
+        return JSONResponse(_to_jsonable(res), status_code=code)
+
+    async def api_shades_parliament_ruling(request: Request) -> JSONResponse:
+        parl = _get_celestia_parliament(wctx)
+        if parl is None:
+            return JSONResponse({"ok": False, "error": "CelestiaParliamentEngine unavailable"}, status_code=503)
+        complaint_id = str(request.path_params.get("complaint_id") or "").strip()
+        body = await _json_body(request)
+        dec_raw = str(body.get("decision") or "").strip().lower()
+        decision = dec_raw if dec_raw else None
+        res = await parl.adjudicate_complaint(
+            complaint_id,
+            decision=decision,
+            action_taken=str(body.get("action") or "").strip(),
+            rationale=str(body.get("rationale") or "").strip(),
+            actor=str(body.get("actor") or "heavenly_principles").strip(),
+            brain=wctx.brain,
+        )
+        code = 200 if res.get("ok") else (404 if res.get("not_found") else (403 if res.get("denied") else 400))
+        return JSONResponse(_to_jsonable(res), status_code=code)
 
     async def api_shades_economy(request: Request) -> JSONResponse:
         hp = _get_heavenly_principles(wctx)
@@ -6900,6 +7047,12 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/shades/status", api_shades_status, methods=["GET"]),
         Route("/api/shades/economy", api_shades_economy, methods=["GET", "PATCH"]),
         Route("/api/shades/economy/bypass", api_shades_economy_bypass, methods=["POST"]),
+        Route("/api/shades/parliament", api_shades_parliament, methods=["GET"]),
+        Route("/api/shades/parliament/bills", api_shades_parliament_propose, methods=["POST"]),
+        Route("/api/shades/parliament/bills/{bill_id}/vote", api_shades_parliament_vote, methods=["POST"]),
+        Route("/api/shades/parliament/bills/{bill_id}/stamp", api_shades_parliament_stamp, methods=["POST"]),
+        Route("/api/shades/parliament/complaints", api_shades_parliament_complaint, methods=["POST"]),
+        Route("/api/shades/parliament/complaints/{complaint_id}/ruling", api_shades_parliament_ruling, methods=["POST"]),
         Route("/api/shades/decree", api_shades_decree, methods=["POST"]),
         Route("/api/shades/tribunal", api_shades_tribunal, methods=["POST"]),
         Route("/api/shades/chronicle", api_shades_chronicle, methods=["GET"]),

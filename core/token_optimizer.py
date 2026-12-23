@@ -83,16 +83,20 @@ DOMAIN_PACKS: Final[dict[str, tuple[str, ...]]] = {
     "celestia_shades": tuple(
         sorted(
             {
+                "adjudicate_throne_complaint",
                 "arena_stress_test",
                 "celestia_blackboard",
                 "celestia_reason",
                 "council_deliberate",
                 "deep_research",
                 "economy_ledger",
+                "file_throne_complaint",
                 "foresight_predict",
                 "heavenly_tribunal",
                 "issue_token_advisory",
                 "judge_token_bypass",
+                "parliament_ledger",
+                "propose_parliament_bill",
                 "request_token_bypass",
                 "shade_consult",
                 "shade_handoff",
@@ -101,6 +105,8 @@ DOMAIN_PACKS: Final[dict[str, tuple[str, ...]]] = {
                 "sovereign_audience",
                 "sovereign_audit",
                 "sovereign_decree",
+                "throne_stamp_bill",
+                "vote_parliament_bill",
             }
         )
     ),
@@ -196,7 +202,8 @@ _EXPLICIT_TOOL_RE = re.compile(
     r"web_search|web_fetch|web_download|browser_tabs|browser_navigate|browser_inspect|browser_act|remote_notify|remote_status|"
     r"ouroboros_status|ouroboros_run_cycle|immune_status|immune_heal_now|governor_status|governor_configure|sentinel_run|sentinel_history|routing_analytics|"
     r"process_manage|system_control|self_restart|shade_invoke|sovereign_decree|heavenly_tribunal|shade_meeting|sovereign_audience|sovereign_audit|"
-    r"shade_consult|shade_handoff|celestia_blackboard|economy_ledger|request_token_bypass|judge_token_bypass|issue_token_advisory|tool_expand|"
+    r"shade_consult|shade_handoff|celestia_blackboard|economy_ledger|request_token_bypass|judge_token_bypass|issue_token_advisory|"
+    r"parliament_ledger|propose_parliament_bill|vote_parliament_bill|throne_stamp_bill|file_throne_complaint|adjudicate_throne_complaint|tool_expand|"
     r"mcp[_\w:-]+"
     r")\b",
     re.I,
@@ -209,7 +216,7 @@ _TOOL_ACTION_TARGET_RE = re.compile(
     r"projects?|capabilities|features|senses|url|webpage|website|page|browser|tab|desktop|app|"
     r"missions?|council|celestia|ouroboros|immune|sentinel|governor|foresight|evolver|forge|checkpoints?|recall|clipboard|"
     r"miniapps?|workflows?|teams?|arena|research|analytics|telemetry|rag|codebase|graph|playbooks?|vitality|"
-    r"shades?|tribunal|conclaves?|audiences?|decrees?|logos|asmoday|istaroth|naberius|ronova|gremory|economy|soft\s*caps?|dispensations?|token\s*optimizer|skills?)\b",
+    r"shades?|tribunal|conclaves?|audiences?|decrees?|parliament|bills?|laws?|statutes?|complaints?|petitions?|logos|asmoday|istaroth|naberius|ronova|gremory|economy|soft\s*caps?|dispensations?|token\s*optimizer|skills?)\b",
     re.I,
 )
 _TOOL_DIRECT_PHRASE_RE = re.compile(
@@ -270,7 +277,7 @@ _DIAG_LINE_RE = re.compile(
 _PACK_SIGNALS: Final[dict[str, re.Pattern[str]]] = {
     "web_gui": re.compile(r"\b(?:web|http|url|browse|browser|tab|screen|screenshot|window|gui|uia|desktop|click|ocr|image|website|page|search\s+online)\b", re.I),
     "memory_rag": re.compile(r"\b(?:memory|memories|remember|forget|recall|clipboard|timeline|rag|@codebase|@docs|knowledge|playbook|experience|entity|graph)\b", re.I),
-    "celestia_shades": re.compile(r"\b(?:celestia|tree\s+of\s+thought|council|arena|red\s*team|blue\s*team|research|foresight|shade|logos|asmoday|istaroth|naberius|ronova|gremory|economy|soft\s*cap|dispensation|tribunal|conclave|audience|decree|heavenly)\b", re.I),
+    "celestia_shades": re.compile(r"\b(?:celestia|tree\s+of\s+thought|council|arena|red\s*team|blue\s*team|research|foresight|shade|logos|asmoday|istaroth|naberius|ronova|gremory|economy|soft\s*cap|dispensation|parliament|bill|statute|law|complaint|petition|veto|assent|tribunal|conclave|audience|decree|heavenly)\b", re.I),
     "autonomy_rsi": re.compile(r"\b(?:subagent|fanout|team|goal\s*plan|workflow|dag|mission|project|worktree|rsi|self-?upgrade|campaign|backlog)\b", re.I),
     "forge_evolve": re.compile(r"\b(?:forge|invent\s+tool|custom\s+tool|skill|evolver|evolve\s+prompt|genome|mini-?app|app\s*studio)\b", re.I),
     "vitality_os": re.compile(r"\b(?:ouroboros|immune|heal|sentinel|governor|budget|routing|telemetry|analytics|latency|cost|token|process|kill|restart|remote|telegram|discord|mobile|notify|vitality)\b", re.I),

@@ -433,6 +433,12 @@ def test_all_preexisting_repo_toolspecs_mapped() -> None:
         "celestia_blackboard",
         "sovereign_audience",
         "sovereign_decree",
+        "parliament_ledger",
+        "propose_parliament_bill",
+        "vote_parliament_bill",
+        "throne_stamp_bill",
+        "file_throne_complaint",
+        "adjudicate_throne_complaint",
         "tool_expand",
     }
     root = Path(__file__).resolve().parent.parent

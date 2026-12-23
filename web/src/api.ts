@@ -1132,6 +1132,96 @@ export const api = {
       body: JSON.stringify(body),
       ...opts,
     }),
+  shadesParliamentStatus: (opts?: ReqOpts) =>
+    req<import("./types").ParliamentStatusResponse>("/api/shades/parliament", opts),
+  proposeParliamentBill: (
+    body: {
+      sponsor_id: string;
+      title: string;
+      clause: string;
+      rationale?: string;
+      effect_kind?: string;
+      effect_params?: Record<string, unknown>;
+      auto_vote?: boolean;
+      auto_throne_review?: boolean;
+    },
+    opts?: ReqOpts
+  ) =>
+    req<{
+      ok: boolean;
+      bill: import("./types").ParliamentBill;
+      law?: import("./types").ParliamentLaw | null;
+      decision?: string;
+    }>("/api/shades/parliament/bills", {
+      method: "POST",
+      body: JSON.stringify(body),
+      ...opts,
+    }),
+  voteParliamentBill: (
+    billId: string,
+    body: { voter_shade_id: string; vote: "aye" | "nay"; reason?: string; auto_throne_review?: boolean },
+    opts?: ReqOpts
+  ) =>
+    req<{ ok: boolean; bill: import("./types").ParliamentBill }>(
+      `/api/shades/parliament/bills/${encodeURIComponent(billId)}/vote`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+        ...opts,
+      }
+    ),
+  stampParliamentBill: (
+    billId: string,
+    body: { decision?: "approve" | "veto"; rationale?: string; actor?: string } = {},
+    opts?: ReqOpts
+  ) =>
+    req<{
+      ok: boolean;
+      decision: string;
+      bill: import("./types").ParliamentBill;
+      law?: import("./types").ParliamentLaw | null;
+    }>(`/api/shades/parliament/bills/${encodeURIComponent(billId)}/stamp`, {
+      method: "POST",
+      body: JSON.stringify(body),
+      ...opts,
+    }),
+  fileThroneComplaint: (
+    body: {
+      complainant_id: string;
+      accused_shade_id: string;
+      grievance: string;
+      evidence?: string;
+      requested_remedy?: string;
+      auto_adjudicate?: boolean;
+    },
+    opts?: ReqOpts
+  ) =>
+    req<{
+      ok: boolean;
+      complaint: import("./types").ThroneComplaint;
+      ruling?: import("./types").ThroneComplaintRuling | null;
+      intervened?: boolean;
+    }>("/api/shades/parliament/complaints", {
+      method: "POST",
+      body: JSON.stringify(body),
+      ...opts,
+    }),
+  adjudicateThroneComplaint: (
+    complaintId: string,
+    body: { decision?: string; action?: string; rationale?: string; actor?: string } = {},
+    opts?: ReqOpts
+  ) =>
+    req<{
+      ok: boolean;
+      intervened: boolean;
+      decision: string;
+      complaint: import("./types").ThroneComplaint;
+      ruling: import("./types").ThroneComplaintRuling;
+    }>(`/api/shades/parliament/complaints/${encodeURIComponent(complaintId)}/ruling`, {
+      method: "POST",
+      body: JSON.stringify(body),
+      ...opts,
+    }),
   celestiaAutonomyStatus: (opts?: ReqOpts) =>
     req<{ ok: boolean; status: import("./types").CelestiaAutonomyStatus }>("/api/celestia/autonomy/status", opts),
   celestiaAutonomyConfig: (

@@ -39,6 +39,7 @@ interface QuickItem {
 const MOD_ICONS: Record<CelestiaTab, typeof Crown> = {
   throne: Crown,
   conclaves: MessageSquare,
+  parliament: Scale,
   tot: GitFork,
   foresight: Eye,
   evolver: Dna,

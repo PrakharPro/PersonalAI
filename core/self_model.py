@@ -14,6 +14,7 @@ _SLASH_SHORTCUTS: Final[tuple[str, ...]] = (
     "/decree <goal>",
     "/throne",
     "/conclave",
+    "/parliament",
     "/rsi status",
     "/rsi diff <run_id>",
     "/merge rsi <run_id>",
@@ -93,7 +94,7 @@ def build_static_capability_manifest(
         "[CAPABILITIES]\n"
         f"- Agency ({tool_note}): IDE/FS/Git/Shell/Python, Canvas, Checkpoints, UIA Computer-Use, Browser, Remote{ws_label}{mcp_label}.\n"
         "- Cognition: Hybrid Memory, @codebase RAG, Recall, Experience Graph, Celestia ToT/Council/Arena, Research, Foresight, Prompt Evolver.\n"
-        "- Autonomy & Ouroboros: Teams, Workflows, Planner, Missions, App Studio, Tool Forge, Projects/RSI, Immune Self-Heal, Governor, Sentinel, Heavenly Principles & 6 Shades (incl. Gremory of Economy), Soft-Cap Token Optimizer. Call `self_inspect` for live status."
+        "- Autonomy & Ouroboros: Teams, Workflows, Planner, Missions, App Studio, Tool Forge, Projects/RSI, Immune Self-Heal, Governor, Sentinel, Heavenly Principles & 6 Shades (incl. Gremory of Economy & Celestia Parliament), Soft-Cap Token Optimizer. Call `self_inspect` for live status."
     )
 
 

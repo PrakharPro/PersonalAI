@@ -104,10 +104,12 @@ _DIAG_TIMEOUT_RE: Final[re.Pattern[str]] = re.compile(r'"timed_out"\s*:\s*true')
 
 
 def _is_diagnostic_exit(entry: Mapping[str, Any]) -> bool:
-    """R6 (amended bb_6a3427d7): a command that RAN and returned non-zero, or was cut by its own timeout, is a diagnostic result about the workspace — never damage. Only a tool-level crash counts as a mutating failure."""
+    """R6 (amended bb_6a3427d7): a command that RAN and returned non-zero, was cut by its own timeout, or a peer RSVP decline on shade_handoff/shade_consult is a diagnostic/coordination outcome — never caller damage."""
     err = str(entry.get("error") or "")
     if not err:
         return False
+    if str(entry.get("tool_name") or "") in ("shade_handoff", "shade_consult") and '"accepted": false' in err.lower():
+        return True
     if _DIAG_TIMEOUT_RE.search(err):
         return True
     return bool(_DIAG_EXIT_RE.search(err))
@@ -1024,7 +1026,8 @@ class CelestiaAutonomyEngine:
                 + "\nAct autonomously within your active unstripped authorities if warranted: "
                 "wield your tools directly (autonomous mutations are automatically checkpointed and audited), "
                 "post/claim/resolve items on `celestia_blackboard`, consult/handoff to a peer via `shade_consult` / `shade_handoff`, "
-                "or summon a private conclave via `shade_meeting`. If nothing needs action, reply `NO_ACTION`."
+                "summon a private conclave via `shade_meeting`, propose a Parliamentary statute via `propose_parliament_bill` (>=50% Shade vote + Throne stamp), "
+                "or lodge a formal grievance with The Throne via `file_throne_complaint`. If nothing needs action, reply `NO_ACTION`."
             )
 
             self._last_pulse_by_shade[chosen] = time.monotonic()
@@ -1333,7 +1336,20 @@ class CelestiaAutonomyEngine:
             # 3. Correlated system regression / fault cluster / quarantined forged tool
             #    Exclude coordination-only writes (blackboard/handoff/advisories) from workspace-damage correlation,
             #    and attribute an unhealed forged-tool quarantine ONLY to a Shade that actually touched tool_forge.
-            _coord_tools = frozenset({"celestia_blackboard", "shade_handoff", "issue_token_advisory", "judge_token_bypass"})
+            _coord_tools = frozenset(
+                {
+                    "celestia_blackboard",
+                    "shade_handoff",
+                    "issue_token_advisory",
+                    "judge_token_bypass",
+                    "parliament_ledger",
+                    "propose_parliament_bill",
+                    "vote_parliament_bill",
+                    "file_throne_complaint",
+                    "throne_stamp_bill",
+                    "adjudicate_throne_complaint",
+                }
+            )
             ws_mut_entries = [e for e in mut_entries if str(e.get("tool_name") or "") not in _coord_tools]
             shade_touched_forge = bool(
                 quarantined_note
@@ -1672,6 +1688,30 @@ class CelestiaAutonomyEngine:
                             reviewed_n += 1
                 except Exception:
                     logger.debug("HP pending accord sweep failed", exc_info=True)
+
+            # Phase 3b: Autonomous Throne Stamp on >=50% Parliament Bills & Pending Shade Complaints
+            parliament = getattr(self._hp, "_parliament", None)
+            if parliament is not None:
+                try:
+                    p_status = parliament.get_status()
+                    for pb in (p_status.get("bills") or [])[:10]:
+                        if pb.get("status") == "awaiting_throne_stamp":
+                            await parliament.throne_stamp_bill(
+                                str(pb["id"]),
+                                decision=None,
+                                actor="heavenly_principles",
+                                brain=eff_brain,
+                            )
+                    for pc in (p_status.get("complaints") or [])[:10]:
+                        if pc.get("status") == "pending":
+                            await parliament.adjudicate_complaint(
+                                str(pc["id"]),
+                                decision=None,
+                                actor="heavenly_principles",
+                                brain=eff_brain,
+                            )
+                except Exception:
+                    logger.debug("HP Parliament & complaint oversight sweep failed", exc_info=True)
 
             # Phase 4: Autonomous Stewardship (Redemption Trials, Mediation, Macro Directives)
             can_run_trial = runner is not None or (eff_brain is not None and self._hp._has_live_cloud_key(eff_brain))

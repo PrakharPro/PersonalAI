@@ -3180,6 +3180,32 @@ export const createCelestiaSlice: StateCreator<WorkbenchStore, [], [], CelestiaS
         return true;
       }
 
+      if (topic.startsWith("celestia.parliament.")) {
+        if (topic === "celestia.parliament.law_enacted") {
+          const law = (payload.law || {}) as Record<string, unknown>;
+          pushToast({
+            title: "Celestial Law Enacted",
+            body: `${String(law.title || "Parliamentary Statute")} stamped by The Throne.`,
+            entity_id: "heavenly_principles",
+            action_label: "Open Parliament",
+            target_tab: "parliament",
+          });
+        } else if (topic === "celestia.parliament.complaint_ruled") {
+          const cmp = (payload.complaint || {}) as Record<string, unknown>;
+          const rul = (payload.ruling || {}) as Record<string, unknown>;
+          pushToast({
+            title: "Throne Complaint Ruling",
+            body: `${String(cmp.complainant_name || "Shade")} vs ${String(cmp.accused_name || "Shade")}: ${String(rul.decision || "ruled").replace(/_/g, " ")}.`,
+            entity_id: "heavenly_principles",
+            action_label: "View Ruling",
+            target_tab: "parliament",
+          });
+        } else {
+          set((s) => ({ celestiaVersion: s.celestiaVersion + 1 }));
+        }
+        return true;
+      }
+
       if (
         topic.startsWith("celestia.oversight.") ||
         topic.startsWith("celestia.autonomy.") ||
