@@ -2794,7 +2794,17 @@ class HeavenlyPrinciples:
         req = str(requester or "user").strip().lower()
         if src in ("interactive", "remediation") or req == "user":
             return True
-        txt = str(task or "").lower()
+        # Strip appended Blackboard / boilerplate prompt sections so an old critical
+        # blackboard note cannot falsely promote a routine autonomous pulse to essential.
+        core_task = str(task or "")
+        for marker in (
+            "\nOpen Blackboard context:",
+            "[CELESTIA SHARED BLACKBOARD]",
+            "\nAct autonomously within your active",
+        ):
+            if marker in core_task:
+                core_task = core_task.split(marker, 1)[0]
+        txt = core_task.lower()
         return bool(
             re.search(
                 r"\b(?:immune|auto_heal|heal_now|syntaxerror|regression|sentinel_regression|"
@@ -2959,6 +2969,18 @@ class HeavenlyPrinciples:
             rationale = (
                 f"Gremory denied full bypass for {req_name}: petition lacks concrete justification "
                 f"({sc['daily_used_tokens']:,}/{sc['effective_daily_cap_tokens']:,} tok used today). Stay lean with direct `fs_read`."
+            )
+        elif (
+            str(execution_source or "").strip().lower() == "autonomous_pulse"
+            and sc["daily_used_tokens"] >= int(sc["effective_daily_cap_tokens"] * 1.5)
+            and re.search(r"\b(?:playbook_ready|fixes_for_evolution|idle_reflection|periodic)\b", clean_reason, re.I)
+            and runner is None
+            and (brain is None or not self._has_live_cloud_key(brain) or gremory_exiled)
+        ):
+            decision = "deny"
+            rationale = (
+                f"Gremory deferred routine non-essential pulse for {req_name} at {sc['daily_pct']}% of daily soft cap "
+                f"({sc['daily_used_tokens']:,}/{sc['effective_daily_cap_tokens']:,} tok); reserve budget for essential work."
             )
         elif runner is not None:
             raw_j = runner("economy", clean_reason)
@@ -3541,12 +3563,18 @@ class HeavenlyPrinciples:
 
         if is_bg_run and canon != "economy":
             if soft_cap_info.get("over_daily_soft_cap") and not active_disp:
+                gate_task = (
+                    str(task or "")
+                    .split("\nOpen Blackboard context:", 1)[0]
+                    .split("\nAct autonomously within your active", 1)[0]
+                    .strip()
+                )
                 bypass_res = await self.request_token_bypass(
                     canon,
-                    reason=f"Autonomous {execution_source}: {str(task or '')[:200]}",
-                    task=task,
+                    reason=f"Autonomous {execution_source}: {gate_task[:260]}",
+                    task=gate_task[:400],
                     execution_source=execution_source,
-                    is_essential=self.is_essential_workload(task, execution_source=execution_source, requester=requester),
+                    is_essential=self.is_essential_workload(gate_task, execution_source=execution_source, requester=requester),
                     brain=brain,
                 )
                 if not bypass_res.get("approved"):

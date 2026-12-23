@@ -220,3 +220,57 @@ async def test_oversight_ignores_already_healed_quarantine_and_coord_writes(tmp_
     assert rep["disciplined"] == []
     assert hp.get_shade("time")["status"] == "active"
 
+
+@pytest.mark.asyncio
+async def test_gremory_wakes_for_overcap_siblings_ignores_blackboard_false_essential_and_dedupes_conclaves(tmp_path: Path) -> None:
+    hp = HeavenlyPrinciples(state_path=tmp_path / "hp.json")
+    conclave = ShadeConclaveManager(hp, archive_path=tmp_path / "conclaves.jsonl")
+    auto = CelestiaAutonomyEngine(hp, conclave, state_dir=tmp_path)
+
+    # 1. False-essential regression: routine playbook_ready pulse with an old 'critical' Blackboard footnote
+    #    must NOT be misclassified as essential_workload!
+    routine_pulse_prompt = (
+        "[AUTONOMOUS SHADE INITIATIVE | trigger=event_or_scheduled]\n"
+        "Inspect these live signals in your domain:\n"
+        "- [playbook_ready] Proven playbook ready for skill synthesis\n\n"
+        "Open Blackboard context:\n"
+        "- [bb_old12345] (remediation/critical) Old resolved-context note\n\n"
+        "Act autonomously within your active unstripped authorities if warranted."
+    )
+    assert hp.is_essential_workload(routine_pulse_prompt, execution_source="autonomous_pulse", requester="life") is False
+
+    # Push Naberius to 160% of daily soft cap (960K / 600K) — record_shade_token_usage sets advisories_count >= 1
+    hp.record_shade_token_usage("life", input_tokens=950_000, cached_tokens=700_000, output_tokens=10_000, execution_source="autonomous_pulse")
+    assert hp.get_shade("life")["soft_cap"]["over_daily_soft_cap"] is True
+    assert hp.get_shade("life")["soft_cap"]["advisories_count"] >= 1
+
+    # Routine non-essential pulse at 160% cap is deferred (NOT rubber-stamped as essential!)
+    res_deferred = await hp.invoke_shade(
+        "life",
+        routine_pulse_prompt,
+        execution_source="autonomous_pulse",
+        requester="life",
+        runner=lambda *_a: "should not run",
+    )
+    assert res_deferred.get("deferred_soft_cap") is True
+
+    # 2. Gremory's economy signal fires EVEN THOUGH advisories_count >= 1, with high score (>= 70)
+    signals = auto.collect_domain_signals()
+    econ_sigs = signals.get("economy") or []
+    assert len(econ_sigs) >= 1
+    assert econ_sigs[0]["kind"] == "soft_cap_exceeded"
+    assert econ_sigs[0]["score"] >= 70
+
+    # 3. Routine 4 unaudited actions from a normal pulse do NOT trigger Ronova's unaudited_actions signal
+    for i in range(4):
+        auto.audit_ledger.record_action(shade_id="life", tool_name="fs_read", ok=True, summary=f"read {i}")
+    signals_after_4 = auto.collect_domain_signals()
+    assert not any(s.get("kind") == "unaudited_actions" for s in (signals_after_4.get("death") or []))
+
+    # 4. Conclave planner skips a topic already convened in the last 2 meetings (no identical repeat spam)
+    caller1, invs1, _kind1, topic1 = auto._derive_organic_conclave_plan(signals_after_4)
+    assert caller1 == "economy"
+    await conclave.call_meeting(caller1, invs1, topic1, supervised=False, max_rounds=1)
+    _caller2, _invs2, _kind2, topic2 = auto._derive_organic_conclave_plan(signals_after_4)
+    assert auto._normalize_conclave_topic(topic2) != auto._normalize_conclave_topic(topic1)
+

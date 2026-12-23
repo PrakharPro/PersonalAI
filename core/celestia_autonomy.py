@@ -589,6 +589,7 @@ class CelestiaAutonomyEngine:
         self._lock = threading.RLock()
         self._cp_cache: dict[tuple[str, str], tuple[float, str]] = {}
         self._last_pulse_by_shade: dict[str, float] = {sid: 0.0 for sid in SHADE_IDS}
+        self._last_economy_intervention_tokens: dict[str, int] = {sid: 0 for sid in SHADE_IDS}
         self._last_oversight_mono: float = 0.0
         self._last_shade_pulse_mono: float = 0.0
         self._last_conclave_mono: float = 0.0
@@ -923,10 +924,12 @@ class CelestiaAutonomyEngine:
                 pass
 
         # 7. Unaudited Shade mutations -> Ronova (death)
+        #    Routine 1–11 tool calls from a single normal pulse wait for the 7-min Oversight sweep;
+        #    only raise a live backlog signal once unaudited entries accumulate (>= 12).
         unaud = self.audit_ledger.count_unaudited()
-        if unaud > 0:
+        if unaud >= 12:
             signals["death"].append(
-                {"kind": "unaudited_actions", "summary": f"{unaud} unaudited Shade tool action(s) in ledger", "score": min(45, 10 + unaud * 5)}
+                {"kind": "unaudited_actions", "summary": f"{unaud} unaudited Shade tool action(s) in ledger", "score": min(45, 14 + (unaud - 10) * 2)}
             )
 
         # 8. High-confidence foresight hint -> Logos (reason) / Istaroth (time)
@@ -943,18 +946,46 @@ class CelestiaAutonomyEngine:
                 pass
 
         # 9. Token Soft-Cap Watch -> Gremory (economy)
+        #    Trigger whenever a sibling crosses their soft cap (or burns another +150K over cap
+        #    since Gremory's last pulse) — never gated on advisories_count == 0 because
+        #    record_shade_token_usage auto-increments advisories_count immediately.
         try:
             sh_map = self._hp.get_status().get("shades") or {}
             for sid, sh_info in sh_map.items():
                 if sid == "economy" or not isinstance(sh_info, Mapping):
                     continue
                 sc = sh_info.get("soft_cap") or {}
-                if sc.get("over_daily_soft_cap") and not sc.get("active_dispensation") and int(sc.get("advisories_count") or 0) == 0:
+                used = int(sc.get("daily_used_tokens") or 0)
+                eff_cap = max(1, int(sc.get("effective_daily_cap_tokens") or 600_000))
+                pct = float(sc.get("daily_pct") or round((used / float(eff_cap)) * 100.0, 1))
+                last_mark = int(self._last_economy_intervention_tokens.get(sid, 0) or 0)
+                if used < last_mark:
+                    # Daily rollover or reset_throne cleared usage
+                    self._last_economy_intervention_tokens[sid] = 0
+                    last_mark = 0
+                if sc.get("over_daily_soft_cap") and not sc.get("active_dispensation"):
+                    if last_mark == 0 or (used - last_mark) >= 150_000:
+                        ov_score = min(85, 50 + int(max(0.0, pct - 100.0) / 3.0))
+                        signals["economy"].append(
+                            {
+                                "kind": "soft_cap_exceeded",
+                                "summary": (
+                                    f"{sh_info.get('name', sid)} exceeded daily soft cap "
+                                    f"({used:,}/{eff_cap:,} tok, {pct:.0f}%) — inspect economy_ledger, counsel thrift via "
+                                    f"issue_token_advisory, convene a Conclave, propose a thrift Bill, or file_throne_complaint if ignored"
+                                ),
+                                "score": ov_score,
+                            }
+                        )
+                elif pct >= 80.0 and not sc.get("active_dispensation") and last_mark == 0:
                     signals["economy"].append(
                         {
-                            "kind": "soft_cap_exceeded",
-                            "summary": f"{sh_info.get('name', sid)} exceeded daily soft cap ({sc.get('daily_used_tokens', 0):,}/{sc.get('effective_daily_cap_tokens', 600000):,} tok) — advise thrift via issue_token_advisory",
-                            "score": 38,
+                            "kind": "soft_cap_approaching",
+                            "summary": (
+                                f"{sh_info.get('name', sid)} is approaching daily soft cap "
+                                f"({used:,}/{eff_cap:,} tok, {pct:.0f}%) — offer proactive thrift guidance via issue_token_advisory"
+                            ),
+                            "score": 35,
                         }
                     )
         except Exception:
@@ -1032,6 +1063,15 @@ class CelestiaAutonomyEngine:
 
             self._last_pulse_by_shade[chosen] = time.monotonic()
             self._last_shade_pulse_mono = time.monotonic()
+            if chosen == "economy":
+                for other_sid, other_sh in status_map.items():
+                    if other_sid == "economy" or not isinstance(other_sh, Mapping):
+                        continue
+                    other_sc = other_sh.get("soft_cap") or {}
+                    other_used = int(other_sc.get("daily_used_tokens") or 0)
+                    other_pct = float(other_sc.get("daily_pct") or 0.0)
+                    if other_sc.get("over_daily_soft_cap") or other_pct >= 80.0:
+                        self._last_economy_intervention_tokens[other_sid] = other_used
             res = await self._hp.invoke_shade(
                 chosen,
                 prompt,
@@ -1066,29 +1106,57 @@ class CelestiaAutonomyEngine:
     # Unobserved Private Shade Discussion Loop (Item 3)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _normalize_conclave_topic(topic: str) -> str:
+        low = str(topic or "").strip().lower()
+        low = re.sub(r"\b\d+\b", "#", low)
+        low = re.sub(r"\s+", " ", low)
+        return low[:90]
+
     def _derive_organic_conclave_plan(self, signals: Mapping[str, list[dict[str, Any]]]) -> tuple[str, list[str], str, str]:
         status_map = self._hp.get_status()["shades"]
         active = [sid for sid in SHADE_IDS if status_map[sid]["status"] != "exiled" and not status_map[sid].get("autonomy_paused")]
         if len(active) < 2:
             return ("reason", [], "insufficient_shades", "Standing watch")
 
-        # 1. Cross-domain signal pair
+        recent_topics: set[str] = set()
+        try:
+            recent_mtgs = (self._conclave.query_meetings(limit=2) or {}).get("meetings") or []
+            for rm in recent_mtgs:
+                nt = self._normalize_conclave_topic(str(rm.get("topic") or ""))
+                if nt:
+                    recent_topics.add(nt)
+        except Exception:
+            pass
+
+        # 1. Cross-domain signal pair (skip topics already convened in the last 2 Conclaves)
         ranked = sorted(
             ((sum(int(s.get("score") or 0) for s in signals.get(sid, [])), sid) for sid in active),
             reverse=True,
         )
-        if ranked[0][0] >= 25:
-            caller = ranked[0][1]
-            top_sig = signals[caller][0]["summary"]
-            invitees = [sid for _, sid in ranked[1:3] if sid != caller]
+        for score, caller in ranked:
+            if score < 25:
+                break
+            fresh_sig = next(
+                (
+                    s for s in signals.get(caller, [])
+                    if self._normalize_conclave_topic(str(s.get("summary") or "")) not in recent_topics
+                ),
+                None,
+            )
+            if fresh_sig is None:
+                continue
+            top_sig = str(fresh_sig["summary"])
+            invitees = [sid for _, sid in ranked if sid != caller][:2]
             if not invitees:
                 invitees = [sid for sid in active if sid != caller][:2]
             return (caller, invitees, "signal_sync", top_sig[:120])
 
-        # 2. Active Blackboard open actionable debate/directive (skip already-published finding receipts)
+        # 2. Active Blackboard open actionable debate/directive (skip already-published finding receipts & recent repeats)
         bb_open = [
             it for it in self.blackboard.list_items(status="open", limit=15)
             if str(it.get("kind") or "finding").lower() != "finding"
+            and self._normalize_conclave_topic(f"Align on [{it['id']}]: {it['title']}") not in recent_topics
         ]
         if bb_open:
             item = bb_open[0]
