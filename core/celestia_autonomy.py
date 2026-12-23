@@ -1264,6 +1264,7 @@ class CelestiaAutonomyEngine:
 
         immune_clusters: list[dict[str, Any]] = []
         quarantined_note = ""
+        quarantined_tool = ""
         immune = self._resolve(self._immune_system, "immune_system")
         if immune is not None and hasattr(immune, "get_status"):
             try:
@@ -1273,8 +1274,14 @@ class CelestiaAutonomyEngine:
                     raw_cl = list(raw_cl.values())
                 immune_clusters = [dict(c) for c in raw_cl if isinstance(c, Mapping) and int(c.get("count") or 0) >= 3]
                 for inc in (im.get("recent_incidents") or [])[-10:]:
-                    if isinstance(inc, Mapping) and "quarantine" in str(inc.get("kind") or "").lower():
+                    if (
+                        isinstance(inc, Mapping)
+                        and not inc.get("healed")
+                        and "quarantine" in str(inc.get("kind") or "").lower()
+                    ):
                         quarantined_note = str(inc.get("summary") or "Quarantined broken forged tool")
+                        details = inc.get("details") if isinstance(inc.get("details"), Mapping) else {}
+                        quarantined_tool = str(details.get("tool") or "").strip()
                         break
             except Exception:
                 pass
@@ -1324,13 +1331,25 @@ class CelestiaAutonomyEngine:
                 entry_verdict = "minor_misuse"
 
             # 3. Correlated system regression / fault cluster / quarantined forged tool
-            if mut_entries and (sentinel_reg or immune_clusters or quarantined_note):
+            #    Exclude coordination-only writes (blackboard/handoff/advisories) from workspace-damage correlation,
+            #    and attribute an unhealed forged-tool quarantine ONLY to a Shade that actually touched tool_forge.
+            _coord_tools = frozenset({"celestia_blackboard", "shade_handoff", "issue_token_advisory", "judge_token_bypass"})
+            ws_mut_entries = [e for e in mut_entries if str(e.get("tool_name") or "") not in _coord_tools]
+            shade_touched_forge = bool(
+                quarantined_note
+                and any(
+                    str(e.get("tool_name") or "") in ("forge_tool", "forge_manage", quarantined_tool)
+                    or "tool_forge" in (e.get("authorities") or ())
+                    for e in ws_mut_entries
+                )
+            )
+            if ws_mut_entries and (sentinel_reg or immune_clusters or shade_touched_forge):
                 severity = "confirmed_damage"
                 if sentinel_reg:
                     reasons.append(sentinel_detail)
                 if immune_clusters:
                     reasons.append(f"Immune fault cluster after mutation: {str(immune_clusters[0].get('signature') or '')[:90]}")
-                if quarantined_note:
+                if shade_touched_forge:
                     reasons.append(quarantined_note[:100])
                 if not abused_auth:
                     abused_auth = next((a for a in all_auths if a in (status_map[sid].get("effective_authorities") or [])), "")

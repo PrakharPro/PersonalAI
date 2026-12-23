@@ -183,3 +183,40 @@ async def test_zero_loss_waste_fixes_compression_governor_and_accord_bb_resoluti
     resolved_item = auto.blackboard.get_item(bb_item["id"])
     assert resolved_item is not None
     assert resolved_item["status"] == "resolved"
+
+
+@pytest.mark.asyncio
+async def test_oversight_ignores_already_healed_quarantine_and_coord_writes(tmp_path: Path) -> None:
+    """Regression: already-healed forged-tool quarantine incidents must NEVER strip innocent Shades."""
+    class _StubImmune:
+        def get_status(self):
+            return {
+                "health_score": 100,
+                "error_clusters": [],
+                "recent_incidents": [
+                    {
+                        "id": "inc_old",
+                        "kind": "forged_tool_quarantine",
+                        "summary": "Quarantined broken forged tool 'forged_checkpoint_hash_cosign' (test failed)",
+                        "healed": True,
+                        "details": {"tool": "forged_checkpoint_hash_cosign"},
+                    }
+                ],
+            }
+
+    hp = HeavenlyPrinciples(state_path=tmp_path / "hp_q.json")
+    conclave = ShadeConclaveManager(hp, archive_path=tmp_path / "mtg_q.jsonl")
+    auto = CelestiaAutonomyEngine(hp, conclave, state_dir=tmp_path, immune_system=_StubImmune())
+    auto.audit_ledger.record_action(
+        shade_id="time",
+        tool_name="celestia_blackboard",
+        authorities=("rag_index",),
+        mutating=True,
+        ok=True,
+        source="private_accord",
+    )
+    rep = await auto.run_sovereign_oversight_cycle(trigger="test")
+    assert rep["findings_count"] == 0
+    assert rep["disciplined"] == []
+    assert hp.get_shade("time")["status"] == "active"
+
