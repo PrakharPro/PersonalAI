@@ -22,6 +22,10 @@ DEFAULT_TELEMETRY_DB = PROJECT_ROOT / "data" / "telemetry.db"
 
 # Approximate USD per 1M tokens: (input_per_1m, cached_input_per_1m, output_per_1m)
 MODEL_PRICING_PER_1M: dict[str, tuple[float, float, float]] = {
+    # NVIDIA NIM (Free developer tier)
+    "nvidia/nemotron-3.5-super-vl-120b-a12b": (0.0, 0.0, 0.0),
+    "nvidia/nemotron-3.5-lightning-30b-a3b": (0.0, 0.0, 0.0),
+    "nemotron": (0.0, 0.0, 0.0),
     # Gemini
     "gemini-flash-lite": (0.10, 0.025, 0.40),
     "gemini-2.5-flash-lite": (0.10, 0.025, 0.40),
@@ -53,6 +57,7 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float, float]] = {
 }
 
 _PROVIDER_DEFAULT_PRICING: dict[str, tuple[float, float, float]] = {
+    "nvidia": (0.0, 0.0, 0.0),
     "gemini": (0.30, 0.075, 1.20),
     "deepseek": (0.27, 0.07, 1.10),
     "anthropic": (3.00, 0.30, 15.00),

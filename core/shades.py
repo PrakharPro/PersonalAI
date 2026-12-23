@@ -3289,13 +3289,17 @@ class HeavenlyPrinciples:
                 p_hit = int(getattr(j_resp, "cache_hit_tokens", 0) or 0)
                 p_out = int(getattr(j_resp, "completion_tokens", 0) or 0)
                 if p_in > 0 or p_out > 0:
+                    from core.providers import resolve_provider_tier_model
+
+                    fb_prov = str(getattr(getattr(brain, "config", None), "primary_provider", "nvidia") or "nvidia").strip().lower()
+                    fb_mod = resolve_provider_tier_model(fb_prov, tier="fast", brain_config=getattr(brain, "config", None))
                     self.record_shade_token_usage(
                         "economy",
                         input_tokens=p_in,
                         cached_tokens=p_hit,
                         output_tokens=p_out,
-                        provider=str(getattr(j_resp, "provider", "deepseek") or "deepseek"),
-                        model=str(getattr(j_resp, "model", "deepseek-flash") or "deepseek-flash"),
+                        provider=str(getattr(j_resp, "provider", "") or fb_prov),
+                        model=str(getattr(j_resp, "model", "") or fb_mod),
                         execution_source="economy_judgment",
                         task=f"Judge bypass for {req_name}",
                     )
@@ -3420,8 +3424,8 @@ class HeavenlyPrinciples:
         input_tokens: int = 0,
         cached_tokens: int = 0,
         output_tokens: int = 0,
-        provider: str = "deepseek",
-        model: str = "deepseek-flash",
+        provider: str = "nvidia",
+        model: str = "nvidia/nemotron-3.5-super-vl-120b-a12b",
         execution_source: str = "interactive",
         task: str = "",
     ) -> dict[str, Any]:
@@ -3603,6 +3607,7 @@ class HeavenlyPrinciples:
         on_tool_start: Callable[[str], None] | None = None,
         record_chamber: bool = False,
         include_history: bool = True,
+        provider_override: str = "",
         cancel_event: asyncio.Event | None = None,
     ) -> dict[str, Any]:
         """Converse directly with The Heavenly Principles — autonomous AI Supreme Ruler of Celestia."""
@@ -3646,6 +3651,7 @@ class HeavenlyPrinciples:
             base_ctx = context if context is not None else BrainContext(thread_id=thread_id)
             eff_refs = (*base_ctx.context_refs, f"[SHADE: LIVE PANTHEON LEDGER]\n{vol_ctx}") if vol_ctx else base_ctx.context_refs
             want_stream = bool(getattr(base_ctx, "stream_mode", False) or on_text_delta or on_reasoning_delta)
+            eff_prov_ov = str(provider_override or getattr(base_ctx, "provider_override", "") or "").strip()
             eff_ctx = replace(
                 base_ctx,
                 thread_id=thread_id,
@@ -3656,6 +3662,7 @@ class HeavenlyPrinciples:
                 speaker_label="The Heavenly Principles",
                 surface=str(getattr(base_ctx, "surface", "chat_window") or "chat_window"),
                 persona_settings=None,
+                provider_override=eff_prov_ov,
                 model_override="",
                 stream_mode=want_stream,
                 cancel_event=eff_cancel,
@@ -3783,6 +3790,7 @@ class HeavenlyPrinciples:
         meeting_id: str | None = None,
         coordination_depth: int = 0,
         model_tier_override: str | None = None,
+        provider_override: str = "",
         cancel_event: asyncio.Event | None = None,
     ) -> dict[str, Any]:
         eff_cancel = cancel_event or getattr(context, "cancel_event", None)
@@ -3992,6 +4000,7 @@ class HeavenlyPrinciples:
             base_ctx = context if context is not None else BrainContext(thread_id=thread_id)
             eff_refs = (*base_ctx.context_refs, f"[SHADE: LIVE LEDGER]\n{vol_ctx}") if vol_ctx else base_ctx.context_refs
             want_stream = bool(getattr(base_ctx, "stream_mode", False) or on_text_delta or on_reasoning_delta)
+            eff_prov_ov = str(provider_override or getattr(base_ctx, "provider_override", "") or "").strip()
             eff_ctx = replace(
                 base_ctx,
                 thread_id=thread_id,
@@ -4002,6 +4011,7 @@ class HeavenlyPrinciples:
                 speaker_label=f"{shade['name']} ({shade['title']})",
                 trust_mode=eff_trust,
                 surface=str(getattr(base_ctx, "surface", "chat_window") or "chat_window"),
+                provider_override=eff_prov_ov,
                 stream_mode=want_stream,
                 cancel_event=eff_cancel,
             )
@@ -4033,12 +4043,13 @@ class HeavenlyPrinciples:
             resp = await brain.respond_with_tools(task, **rwt_kw)
             if sanitizer:
                 sanitizer.flush()
+            fb_sh_prov = str(getattr(getattr(brain, "config", None), "primary_provider", "nvidia") or "nvidia").strip().lower()
             self.record_shade_token_usage(
                 canon,
                 input_tokens=int(getattr(resp, "prompt_tokens", 0) or 0),
                 cached_tokens=int(getattr(resp, "cache_hit_tokens", 0) or 0),
                 output_tokens=int(getattr(resp, "completion_tokens", 0) or 0),
-                provider=str(getattr(resp, "raw_provider", "") or getattr(resp, "provider", "") or "deepseek"),
+                provider=str(getattr(resp, "raw_provider", "") or getattr(resp, "provider", "") or fb_sh_prov),
                 model=str(getattr(resp, "raw_model", "") or getattr(resp, "model", "") or eff_tier),
                 execution_source=execution_source,
                 task=task,
@@ -4396,6 +4407,7 @@ class HeavenlyPrinciples:
         on_stage_delta: Callable[[int, str, str], None] | None = None,
         on_stage_thinking: Callable[[int, str, str], None] | None = None,
         on_stage_tool: Callable[[int, str, str], None] | None = None,
+        provider_override: str = "",
         cancel_event: asyncio.Event | None = None,
     ) -> dict[str, Any]:
         eff_cancel = cancel_event or getattr(context, "cancel_event", None)
@@ -4532,6 +4544,7 @@ class HeavenlyPrinciples:
                 mode="remediation" if is_remediation else ("decree" if decree_mode == "decree" else "multi_shade"),
                 requester="heavenly_principles" if decree_mode in ("decree", "remediation") else "user",
                 execution_source="remediation" if is_remediation else ("hp_directive" if decree_mode == "decree" else "interactive"),
+                provider_override=provider_override,
                 on_text_delta=stage_delta_cb,
                 on_reasoning_delta=stage_think_cb,
                 on_tool_start=stage_tool_cb,
@@ -4858,6 +4871,7 @@ class HeavenlyPrinciples:
         on_stage_delta: Callable[[int, str, str], None] | None = None,
         on_stage_thinking: Callable[[int, str, str], None] | None = None,
         on_stage_tool: Callable[[int, str, str], None] | None = None,
+        provider_override: str = "",
         cancel_event: asyncio.Event | None = None,
     ) -> dict[str, Any]:
         return await self.issue_targeted_decree(

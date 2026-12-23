@@ -86,7 +86,7 @@ _LEADING_FENCE_RE = re.compile(r"^\s*```(?:[A-Za-z0-9_-]+)?[ \t]*(?:\r?\n)?", fl
 _TRAILING_FENCE_RE = re.compile(r"(?:\r?\n)?[ \t]*```\s*$")
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+", flags=re.IGNORECASE)
 _DIAG_SECRET_RE = re.compile(
-    r"(?:\b(?:sk|rk|pk|ghp|gho|AIza)[A-Za-z0-9_\-]{8,}\b|(?<![A-Za-z0-9_])AQ\.[A-Za-z0-9._\-]{12,})"
+    r"(?:\b(?:sk|rk|pk|nvapi|ghp|gho|AIza)[A-Za-z0-9_\-]{8,}\b|(?<![A-Za-z0-9_])AQ\.[A-Za-z0-9._\-]{12,})"
 )
 _CLOUD_PROVIDERS: Final[tuple[str, ...]] = CLOUD_PROVIDERS
 _GEMINI_MIN_THINKING_TOKENS: Final[dict[str, int]] = {
@@ -312,8 +312,18 @@ class BrainConfig:
     """Configuration for HybridBrain loaded from [brain] in plugins.toml."""
 
     enabled: bool = True
-    primary_provider: str = "deepseek"
-    backup_provider: str = ""
+    primary_provider: str = "nvidia"
+    backup_provider: str = "deepseek"
+    critical_provider: str = "deepseek"
+    nvidia_base_url: str = "https://integrate.api.nvidia.com/v1/chat/completions"
+    nvidia_nano_model: str = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    nvidia_model: str = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    nvidia_fast_model: str = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    nvidia_agent_model: str = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    nvidia_deep_model: str = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    nvidia_api_key_env: str = "NVIDIA_API_KEY"
+    nvidia_timeout_s: float = 30.0
+    nvidia_retry_429_attempts: int = 1
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
     gemini_model: str = "gemini-flash-lite-latest"
     gemini_fast_model: str = "gemini-flash-lite-latest"
@@ -411,10 +421,14 @@ class BrainConfig:
         agent = dict(agent_cfg or {})
         raw_policy = str(raw.get("local_fallback_policy", "emergency_only")).strip().lower()
         policy = raw_policy if raw_policy in ("emergency_only", "always", "never") else "emergency_only"
-        raw_primary = str(raw.get("primary_provider", "deepseek")).strip().lower()
-        primary = raw_primary if raw_primary in _CLOUD_PROVIDERS else "deepseek"
-        raw_backup = str(raw.get("backup_provider", "")).strip().lower()
+        has_explicit_primary = "primary_provider" in raw and bool(str(raw.get("primary_provider") or "").strip())
+        raw_primary = str(raw.get("primary_provider", "nvidia")).strip().lower()
+        primary = raw_primary if raw_primary in _CLOUD_PROVIDERS else "nvidia"
+        default_backup = "deepseek" if not has_explicit_primary else ""
+        raw_backup = str(raw.get("backup_provider", default_backup)).strip().lower()
         backup = raw_backup if (raw_backup in _CLOUD_PROVIDERS and raw_backup != primary) else ""
+        raw_critical = str(raw.get("critical_provider", "deepseek")).strip().lower()
+        critical_prov = raw_critical if raw_critical in _CLOUD_PROVIDERS else ""
 
         def _norm_gemini_effort(val: Any, default: str) -> str:
             cleaned = str(val or default).strip().lower()
@@ -424,10 +438,25 @@ class BrainConfig:
         vis_detail = raw_vis_detail if raw_vis_detail in ("auto", "low", "high", "none") else "auto"
         g_cd = max(0.0, float(raw.get("gemini_cooldown_s", 45.0)))
         g_hcd = max(0.0, float(raw.get("gemini_hard_cooldown_s", 300.0)))
+        nv_default_model = PROVIDER_SPECS["nvidia"].agent_model or "nvidia/nemotron-3.5-super-vl-120b-a12b"
         return cls(
             enabled=bool(raw.get("enabled", True)),
             primary_provider=primary,
             backup_provider=backup,
+            critical_provider=critical_prov,
+            nvidia_base_url=str(raw.get("nvidia_base_url", PROVIDER_SPECS["nvidia"].default_base_url)).strip()
+            or PROVIDER_SPECS["nvidia"].default_base_url,
+            nvidia_nano_model=str(raw.get("nvidia_nano_model", nv_default_model)).strip() or nv_default_model,
+            nvidia_model=str(raw.get("nvidia_model", nv_default_model)).strip() or nv_default_model,
+            nvidia_fast_model=str(raw.get("nvidia_fast_model", raw.get("nvidia_model", nv_default_model))).strip()
+            or nv_default_model,
+            nvidia_agent_model=str(raw.get("nvidia_agent_model", raw.get("nvidia_model", nv_default_model))).strip()
+            or nv_default_model,
+            nvidia_deep_model=str(raw.get("nvidia_deep_model", raw.get("nvidia_model", nv_default_model))).strip()
+            or nv_default_model,
+            nvidia_api_key_env=str(raw.get("nvidia_api_key_env", "NVIDIA_API_KEY")).strip() or "NVIDIA_API_KEY",
+            nvidia_timeout_s=max(0.0, float(raw.get("nvidia_timeout_s", 30.0))),
+            nvidia_retry_429_attempts=max(0, int(raw.get("nvidia_retry_429_attempts", 1))),
             gemini_base_url=str(raw.get("gemini_base_url", PROVIDER_SPECS["gemini"].default_base_url)).strip()
             or PROVIDER_SPECS["gemini"].default_base_url,
             gemini_model=str(raw.get("gemini_model", "gemini-flash-lite-latest")).strip() or "gemini-flash-lite-latest",
@@ -1279,6 +1308,7 @@ class HybridBrain:
         self._ollama_stop_tasks: set[asyncio.Task[Any]] = set()
         self._ollama_inflight: int = 0
         self._privacy_mode: bool = bool(self.config.privacy_mode)
+        self._nvidia_api_key: str = os.environ.get(self.config.nvidia_api_key_env, "").strip()
         self._api_key: str = os.environ.get(self.config.api_key_env, "").strip()
         self._gemini_api_key: str = os.environ.get(self.config.gemini_api_key_env, "").strip()
         self._provider_cooldown_until: dict[str, float] = {}
@@ -1306,6 +1336,9 @@ class HybridBrain:
             self.set_static_capability_manifest(capability_manifest)
         self.stats: dict[str, int] = {
             "requests": 0,
+            "nvidia_calls": 0,
+            "nvidia_failures": 0,
+            "nvidia_retries": 0,
             "gemini_calls": 0,
             "gemini_failures": 0,
             "gemini_retries": 0,
@@ -1340,6 +1373,7 @@ class HybridBrain:
         return (
             f"HybridBrain(primary_provider={self.config.primary_provider!r}, "
             f"backup_provider={self.config.backup_provider!r}, "
+            f"nvidia_model={self.config.nvidia_model!r}, "
             f"gemini_model={self.config.gemini_model!r}, "
             f"deepseek_model={self.config.deepseek_model!r}, "
             f"privacy_mode={self._privacy_mode}, "
@@ -1454,6 +1488,8 @@ class HybridBrain:
         prov = str(provider or "").strip().lower()
         spec = PROVIDER_SPECS.get(prov)
         default_url = spec.default_base_url if spec is not None else self.config.deepseek_base_url
+        if prov == "nvidia":
+            return self.config.nvidia_base_url or default_url
         if prov == "gemini":
             return self.config.gemini_base_url or default_url
         if prov == "deepseek":
@@ -1470,6 +1506,8 @@ class HybridBrain:
 
     def _resolve_provider_api_key(self, provider: str) -> str:
         prov = str(provider or "").strip().lower()
+        if prov == "nvidia":
+            return os.environ.get(self.config.nvidia_api_key_env, "").strip() or self._nvidia_api_key
         if prov == "gemini":
             return os.environ.get(self.config.gemini_api_key_env, "").strip() or self._gemini_api_key
         if prov == "deepseek":
@@ -1491,6 +1529,13 @@ class HybridBrain:
             key = self._resolve_provider_api_key(prov)
             if key:
                 return key
+        return ""
+
+    def resolve_critical_provider(self) -> str:
+        """Return configured critical_provider (e.g., 'deepseek') only when its API key is live."""
+        crit = str(getattr(self.config, "critical_provider", "") or "").strip().lower()
+        if crit and crit in _CLOUD_PROVIDERS and self._resolve_provider_api_key(crit):
+            return crit
         return ""
 
     def list_available_models(self) -> list[dict[str, Any]]:
@@ -2380,11 +2425,11 @@ class HybridBrain:
         timeout_s = max(0.05, float(timeout_override_s)) if timeout_override_s is not None else (self.config.tutor_timeout_s if is_tutor else self.config.timeout_s)
         req_messages = self._prepare_messages_for_provider(messages, provider=provider, effort=effort, mode=mode)
         payload: dict[str, Any] = {"model": model_name, "messages": req_messages}
-        if provider in ("gemini", "deepseek", "anthropic") or (provider == "openai" and model_name.startswith("o")):
+        if provider in ("nvidia", "gemini", "deepseek", "anthropic") or (provider == "openai" and model_name.startswith("o")):
             payload["reasoning_effort"] = effort
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
-        if is_gemini or effort == "none":
+        if is_gemini or provider == "nvidia" or effort == "none":
             if affect_modulation is not None and not is_worker:
                 payload["temperature"] = round(float(affect_modulation.temperature), 4)
                 payload["top_p"] = round(float(affect_modulation.top_p), 4)
@@ -2407,17 +2452,22 @@ class HybridBrain:
         want_stream = bool(stream_mode and (callable(on_text_delta) or callable(on_reasoning_delta)))
         parser = StreamTextFilter(unwrap_json_envelope=True)
         client = self._get_client()
-        max_retries = (
-            max(0, int(self.config.gemini_retry_429_attempts if is_gemini else self.config.deepseek_retry_429_attempts))
-            if allow_retries
-            else 0
-        )
+        if not allow_retries:
+            max_retries = 0
+        elif is_gemini:
+            max_retries = max(0, int(self.config.gemini_retry_429_attempts))
+        elif provider == "nvidia":
+            max_retries = max(0, int(self.config.nvidia_retry_429_attempts))
+        else:
+            max_retries = max(0, int(self.config.deepseek_retry_429_attempts))
         backoff_base_s = float(self.config.gemini_retry_backoff_base_s if is_gemini else self.config.deepseek_retry_backoff_base_s)
 
         def _on_attempt() -> None:
             self.stats["cloud_calls"] += 1
             if is_gemini:
                 self.stats["gemini_calls"] += 1
+            elif provider == "nvidia":
+                self.stats["nvidia_calls"] += 1
             elif provider == "deepseek":
                 self.stats["deepseek_calls"] += 1
 
@@ -2425,6 +2475,8 @@ class HybridBrain:
             self.stats["cloud_retries"] += 1
             if is_gemini:
                 self.stats["gemini_retries"] += 1
+            elif provider == "nvidia":
+                self.stats["nvidia_retries"] += 1
             elif provider == "deepseek":
                 self.stats["deepseek_retries"] += 1
 
@@ -2576,6 +2628,12 @@ class HybridBrain:
                 per_provider_timeout = min(rem, eff_total_timeout * 0.65) if idx == 0 else rem
             elif provider == "gemini" and has_backup and mode == "banter" and not is_worker and self.config.gemini_banter_timeout_s > 0.0:
                 per_provider_timeout = min(eff_total_timeout, float(self.config.gemini_banter_timeout_s))
+            elif provider == "nvidia" and has_backup and self.config.nvidia_timeout_s > 0.0:
+                nv_cap = max(
+                    float(self.config.nvidia_timeout_s),
+                    45.0 if (is_worker or eff_tier == "deep" or bool(tools)) else float(self.config.nvidia_timeout_s),
+                )
+                per_provider_timeout = min(eff_total_timeout, nv_cap)
             try:
                 eff_call_effort = effort_override
                 if eff_call_effort is None and provider == "deepseek" and eff_tier == "deep" and mode == "tutor":
@@ -2609,7 +2667,12 @@ class HybridBrain:
                 raise
             except Exception as exc:
                 self.stats["cloud_failures"] += 1
-                self.stats["gemini_failures" if provider == "gemini" else "deepseek_failures"] += 1
+                if provider == "gemini":
+                    self.stats["gemini_failures"] += 1
+                elif provider == "nvidia":
+                    self.stats["nvidia_failures"] += 1
+                elif provider == "deepseek":
+                    self.stats["deepseek_failures"] += 1
                 self._mark_provider_failure(provider, exc)
                 last_err = exc
                 last_provider = provider
@@ -2898,6 +2961,8 @@ class HybridBrain:
         is_user_reply: bool = True,
         tools_required: bool = False,
         effort_override: str | None = None,
+        max_tokens_override: int | None = None,
+        model_tier: str | None = None,
         untrusted_vision: bool = False,
         include_history: bool = True,
     ) -> BrainResponse:
@@ -2920,16 +2985,27 @@ class HybridBrain:
 
         if not privacy_active and has_cloud_key:
             try:
-                eff_effort = self._resolve_effective_effort(mode=eff_mode, effort_override=effort_override)
+                eff_effort_in = (
+                    effort_override
+                    if (effort_override is not None and str(effort_override).strip())
+                    else (str(getattr(ctx, "effort_override", "") or "").strip() or None)
+                )
+                eff_effort = self._resolve_effective_effort(mode=eff_mode, effort_override=eff_effort_in)
                 timeout_ov = max(self.config.chat_timeout_s, self.config.tutor_timeout_s if eff_mode == "tutor" else self.config.timeout_s) if eff_surface == "chat_window" else None
+                eff_max_tok = (
+                    int(max_tokens_override)
+                    if max_tokens_override is not None
+                    else self._resolve_turn_max_tokens(mode=eff_mode, surface=eff_surface)
+                )
                 used_provider, used_model, raw_text, _, _, p_tok, c_tok, hit_tok = await self._call_cloud_full(
                     messages,
                     mode=eff_mode,
                     timeout_override_s=timeout_ov,
                     effort_override=eff_effort,
-                    max_tokens_override=self._resolve_turn_max_tokens(mode=eff_mode, surface=eff_surface),
+                    max_tokens_override=eff_max_tok,
                     affect_modulation=eff_mod,
                     surface=eff_surface,
+                    model_tier=model_tier,
                     persona_settings=getattr(ctx, "persona_settings", None),
                     provider_override=str(getattr(ctx, "provider_override", "") or "").strip() or None,
                     model_override=str(getattr(ctx, "model_override", "") or "").strip() or None,

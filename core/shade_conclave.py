@@ -917,15 +917,21 @@ class ShadeConclaveManager:
                         },
                     )
             else:
+                from core.providers import resolve_provider_tier_model
+
                 eff_rounds = max(1, min(4, int(record.get("max_rounds") or max_rounds or 3)))
                 speakers = list(record["attendees"])
                 total_in = 0
                 total_out = 0
                 last_provider = (
-                    str(getattr(getattr(brain, "config", None), "primary_provider", "") or "deepseek").strip().lower()
-                    or "deepseek"
+                    str(getattr(getattr(brain, "config", None), "primary_provider", "") or "nvidia").strip().lower()
+                    or "nvidia"
                 )
-                last_model = "deepseek-flash"
+                last_model = resolve_provider_tier_model(
+                    last_provider,
+                    tier="fast",
+                    brain_config=getattr(brain, "config", None),
+                )
                 last_intervention_note = ""
                 last_intervention_actor = "heavenly_principles"
 
@@ -1002,7 +1008,7 @@ class ShadeConclaveManager:
                         total_out += int(turn.get("tokens_out") or 0)
                         if turn.get("provider") not in (None, "", "offline", "runner"):
                             last_provider = str(turn["provider"]).strip().lower()
-                        last_model = str(turn.get("model") or "deepseek-flash")
+                        last_model = str(turn.get("model") or last_model)
                         self._emit(
                             "celestia.meeting.turn",
                             {

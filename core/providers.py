@@ -13,6 +13,7 @@ import httpx
 logger = logging.getLogger(__name__)
 
 ALL_CLOUD_PROVIDERS: Final[tuple[str, ...]] = (
+    "nvidia",
     "deepseek",
     "gemini",
     "anthropic",
@@ -40,6 +41,8 @@ class ProviderSpec:
 
 
 MODEL_LABELS: Final[dict[str, str]] = {
+    "nvidia/nemotron-3.5-super-vl-120b-a12b": "Nemotron 3.5 Super VL 120B (NVIDIA Free)",
+    "nvidia/nemotron-3.5-lightning-30b-a3b": "Nemotron 3.5 Lightning 30B (NVIDIA Free)",
     "gemini-flash-lite-latest": "Gemini Flash-Lite (Quick)",
     "gemini-4-helium": "Gemini 4 Helium",
     "gemini-4-neon": "Gemini 4 Neon",
@@ -64,6 +67,20 @@ MODEL_LABELS: Final[dict[str, str]] = {
 }
 
 PROVIDER_SPECS: Final[dict[str, ProviderSpec]] = {
+    "nvidia": ProviderSpec(
+        id="nvidia",
+        label="NVIDIA NIM (Free)",
+        default_base_url="https://integrate.api.nvidia.com/v1/chat/completions",
+        default_api_key_env="NVIDIA_API_KEY",
+        models=(
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "nvidia/nemotron-3.5-lightning-30b-a3b",
+        ),
+        nano_model="nvidia/nemotron-3.5-super-vl-120b-a12b",
+        fast_model="nvidia/nemotron-3.5-super-vl-120b-a12b",
+        agent_model="nvidia/nemotron-3.5-super-vl-120b-a12b",
+        deep_model="nvidia/nemotron-3.5-super-vl-120b-a12b",
+    ),
     "gemini": ProviderSpec(
         id="gemini",
         label="Google Gemini",
@@ -161,6 +178,9 @@ def normalize_model_name(provider: str, model: str) -> str:
 
 def _resolve_provider_key(provider: str, brain_config: Any) -> str:
     prov = str(provider or "").strip().lower()
+    if prov == "nvidia":
+        env_name = str(getattr(brain_config, "nvidia_api_key_env", "NVIDIA_API_KEY") or "NVIDIA_API_KEY")
+        return os.environ.get(env_name, "").strip()
     if prov == "gemini":
         env_name = str(getattr(brain_config, "gemini_api_key_env", "GEMINI_API_KEY") or "GEMINI_API_KEY")
         return os.environ.get(env_name, "").strip()
@@ -208,11 +228,13 @@ def resolve_provider_tier_model(
         )
         if override:
             ov_low = override.lower()
+            is_nv_ov = "nemotron" in ov_low or ov_low.startswith("nvidia/")
             cross_mismatch = (
-                (prov == "gemini" and ("deepseek" in ov_low or "claude" in ov_low or "gpt-" in ov_low))
-                or (prov == "deepseek" and ("gemini" in ov_low or "claude" in ov_low or "gpt-" in ov_low))
-                or (prov == "anthropic" and ("gemini" in ov_low or "deepseek" in ov_low or "gpt-" in ov_low))
-                or (prov == "openai" and ("gemini" in ov_low or "deepseek" in ov_low or "claude" in ov_low))
+                (prov == "nvidia" and ("deepseek" in ov_low or "gemini" in ov_low or "claude" in ov_low or "gpt-" in ov_low))
+                or (prov == "gemini" and ("deepseek" in ov_low or "claude" in ov_low or "gpt-" in ov_low or is_nv_ov))
+                or (prov == "deepseek" and ("gemini" in ov_low or "claude" in ov_low or "gpt-" in ov_low or is_nv_ov))
+                or (prov == "anthropic" and ("gemini" in ov_low or "deepseek" in ov_low or "gpt-" in ov_low or is_nv_ov))
+                or (prov == "openai" and ("gemini" in ov_low or "deepseek" in ov_low or "claude" in ov_low or is_nv_ov))
             )
             if not cross_mismatch:
                 return normalize_model_name(prov, override)
@@ -228,6 +250,12 @@ def resolve_provider_tier_model(
                 return normalize_model_name(prov, explicit_nano)
             if spec is not None and spec.nano_model:
                 return normalize_model_name(prov, spec.nano_model)
+        if prov == "nvidia":
+            if eff_tier == "deep":
+                return str(getattr(brain_config, "nvidia_deep_model", "") or spec.deep_model)
+            if eff_tier == "agent":
+                return str(getattr(brain_config, "nvidia_agent_model", "") or spec.agent_model)
+            return str(getattr(brain_config, "nvidia_fast_model", "") or getattr(brain_config, "nvidia_model", "") or spec.fast_model)
         if prov == "gemini":
             if eff_tier == "deep":
                 return str(getattr(brain_config, "gemini_deep_model", "") or spec.deep_model)
@@ -585,7 +613,7 @@ async def stream_openai_compat(
     prov_low = str(provider or "").strip().lower()
     if stream:
         req_payload["stream"] = True
-        if prov_low in ("openai", "openrouter", "deepseek") and "stream_options" not in req_payload:
+        if prov_low in ("nvidia", "openai", "openrouter", "deepseek") and "stream_options" not in req_payload:
             req_payload["stream_options"] = {"include_usage": True}
 
     eff_retries = max(0, int(max_retries))
@@ -610,6 +638,12 @@ async def stream_openai_compat(
                     await sleep_fn(delay)
                     continue
                 raise
+
+            if resp.status_code in (400, 422) and "response_format" in req_payload:
+                err_txt_ns = resp.text.lower()
+                if "response_format" in err_txt_ns or prov_low == "nvidia":
+                    req_payload.pop("response_format", None)
+                    continue
 
             if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < eff_retries:
                 delay = _compute_retry_delay(resp, attempt, backoff_base_s)
@@ -636,11 +670,14 @@ async def stream_openai_compat(
                 json=req_payload,
                 timeout=timeout_s,
             ) as resp:
-                if resp.status_code == 400 and "stream_options" in req_payload:
+                if resp.status_code in (400, 422) and ("stream_options" in req_payload or "response_format" in req_payload):
                     err_bytes = await resp.aread()
                     err_txt = err_bytes.decode("utf-8", errors="replace").lower()
-                    if "stream_options" in err_txt:
+                    if "stream_options" in req_payload and "stream_options" in err_txt:
                         req_payload.pop("stream_options", None)
+                        continue
+                    if "response_format" in req_payload and ("response_format" in err_txt or prov_low == "nvidia"):
+                        req_payload.pop("response_format", None)
                         continue
                     resp.raise_for_status()
 
@@ -1034,6 +1071,18 @@ async def stream_provider_completion(
         return
 
     req_payload = dict(payload)
+    raw_effort = str(req_payload.get("reasoning_effort") or "").strip().lower()
+    model_low = str(req_payload.get("model") or "").strip().lower()
+    if prov == "nvidia" and "nemotron" in model_low and "chat_template_kwargs" not in req_payload:
+        raw_max = req_payload.get("max_tokens")
+        has_json_fmt = bool(req_payload.get("response_format"))
+        short_max = isinstance(raw_max, int) and 0 < raw_max <= 384
+        if raw_effort in ("", "none", "minimal", "low") or short_max or has_json_fmt:
+            req_payload["chat_template_kwargs"] = {"enable_thinking": False}
+        else:
+            req_payload["chat_template_kwargs"] = {"enable_thinking": True}
+            if isinstance(raw_max, int) and raw_max > 0:
+                req_payload["max_tokens"] = max(raw_max, 4096)
     if prov not in ("gemini", "deepseek") and not (prov == "openai" and str(req_payload.get("model") or "").startswith("o")):
         req_payload.pop("reasoning_effort", None)
 

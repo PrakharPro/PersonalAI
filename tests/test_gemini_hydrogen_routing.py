@@ -45,11 +45,15 @@ def test_plugins_toml_gemini_hydrogen_wiring_and_secret_hygiene(
     toml_text = (PROJECT_ROOT / "plugins.toml").read_text(encoding="utf-8")
     assert "AQ." not in toml_text
     assert "sk-" not in toml_text
+    assert "nvapi-" not in toml_text
 
     cfg = tomllib.loads(toml_text)
     brain_toml = cfg["brain"]
-    assert brain_toml["primary_provider"] == "deepseek"
-    assert brain_toml["backup_provider"] == ""
+    assert brain_toml["primary_provider"] == "nvidia"
+    assert brain_toml["backup_provider"] == "deepseek"
+    assert brain_toml["critical_provider"] == "deepseek"
+    assert brain_toml["nvidia_model"] == "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    assert brain_toml["nvidia_api_key_env"] == "NVIDIA_API_KEY"
     assert brain_toml["gemini_model"] == "gemini-flash-lite-latest"
     assert brain_toml["gemini_api_key_env"] == "GEMINI_API_KEY"
     assert brain_toml["gemini_banter_reasoning_effort"] == "minimal"
@@ -62,28 +66,35 @@ def test_plugins_toml_gemini_hydrogen_wiring_and_secret_hygiene(
     assert brain_toml["deepseek_deep_model"] == "deepseek-flash"
 
     parsed = BrainConfig.from_mapping(brain_toml, agent_cfg=cfg.get("agent"))
-    assert parsed.primary_provider == "deepseek"
-    assert parsed.backup_provider == ""
+    assert parsed.primary_provider == "nvidia"
+    assert parsed.backup_provider == "deepseek"
+    assert parsed.critical_provider == "deepseek"
+    assert parsed.nvidia_model == "nvidia/nemotron-3.5-super-vl-120b-a12b"
     assert parsed.deepseek_model == "deepseek-flash"
     assert parsed.deepseek_deep_model == "deepseek-flash"
     assert parsed.gemini_model == "gemini-flash-lite-latest"
     assert parsed.gemini_banter_reasoning_effort == "minimal"
     assert parsed.gemini_banter_timeout_s == 15.0
 
+    fake_nv = "nvapi-FakeNvidiaSecretKey1234567890"
     fake_gem = "AQ.FakeGeminiSecretKey1234567890"
     fake_ds = "sk-fake-deepseek-secret-987654"
+    monkeypatch.setenv("TEST_NV_HYG_KEY", fake_nv)
     monkeypatch.setenv("TEST_GEM_HYG_KEY", fake_gem)
     monkeypatch.setenv("TEST_DS_HYG_KEY", fake_ds)
     brain = HybridBrain(
         {
             **brain_toml,
+            "nvidia_api_key_env": "TEST_NV_HYG_KEY",
             "gemini_api_key_env": "TEST_GEM_HYG_KEY",
             "api_key_env": "TEST_DS_HYG_KEY",
         }
     )
+    assert fake_nv not in repr(brain)
     assert fake_gem not in repr(brain)
     assert fake_ds not in repr(brain)
-    scrubbed = brain._scrub_secret(f"Bearer {fake_gem} raw={fake_gem} ds={fake_ds}")
+    scrubbed = brain._scrub_secret(f"Bearer {fake_gem} nv={fake_nv} raw={fake_gem} ds={fake_ds}")
+    assert fake_nv not in scrubbed
     assert fake_gem not in scrubbed
     assert fake_ds not in scrubbed
 

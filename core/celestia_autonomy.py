@@ -1732,11 +1732,25 @@ class CelestiaAutonomyEngine:
 
         return findings, verdicts
 
+    @staticmethod
+    def _resolve_critical_provider(brain: Any) -> str:
+        """Resolve rare/critical fallback provider (e.g. 'deepseek') only when configured with a live API key."""
+        if brain is None:
+            return ""
+        crit_fn = getattr(brain, "resolve_critical_provider", None)
+        if callable(crit_fn):
+            try:
+                return str(crit_fn() or "").strip().lower()
+            except Exception:
+                return ""
+        return ""
+
     async def _refine_finding_with_hp(
         self,
         finding: dict[str, Any],
         *,
         brain: Any = None,
+        provider_override: str = "",
     ) -> dict[str, Any]:
         if brain is None or not self._hp._has_live_cloud_key(brain):
             return finding
@@ -1760,6 +1774,7 @@ class CelestiaAutonomyEngine:
                 brain=brain,
                 registry=None,
                 include_history=False,
+                provider_override=provider_override,
             )
             parsed = _parse_json_obj(str(res.get("reply") or ""))
             if isinstance(parsed, Mapping):
@@ -1826,7 +1841,16 @@ class CelestiaAutonomyEngine:
 
             # Phase 2: Graduated Discipline + Peer Remediation Directives (politically smart when Crown is threatened)
             for raw_f in findings:
-                f = await self._refine_finding_with_hp(dict(raw_f), brain=eff_brain)
+                init_crit_prov = (
+                    self._resolve_critical_provider(eff_brain)
+                    if str(raw_f.get("severity") or "").strip().lower() == "confirmed_damage"
+                    else ""
+                )
+                f = await self._refine_finding_with_hp(
+                    dict(raw_f),
+                    brain=eff_brain,
+                    provider_override=init_crit_prov,
+                )
                 offender = f["offending_shade_id"]
                 sev = f["severity"]
                 auth = str(f.get("abused_authority") or "")
@@ -1923,6 +1947,7 @@ class CelestiaAutonomyEngine:
                 if self._auto_remediate and peers and disc_action != "advisory_warning":
                     rem_shades = peers[:2] if sev == "minor_misuse" else peers[:3]
                     rem_goal = str(f.get("remediation_goal") or f"Verify and repair damage from {offender}: {summary}")
+                    rem_crit_prov = self._resolve_critical_provider(eff_brain) if sev == "confirmed_damage" else ""
                     rem_res = await self._hp.issue_targeted_decree(
                         rem_shades,
                         rem_goal,
@@ -1932,6 +1957,7 @@ class CelestiaAutonomyEngine:
                         runner=runner,
                         sovereign_authorized=True,
                         decree_mode="remediation",
+                        provider_override=rem_crit_prov,
                     )
                     rem_rec = {
                         "offending_shade_id": offender,
@@ -1940,6 +1966,7 @@ class CelestiaAutonomyEngine:
                         "verdict": rem_res.get("verdict"),
                         "ok": bool(rem_res.get("ok", True)),
                         "checkpoint_id": f.get("checkpoint_id"),
+                        "critical_provider_used": rem_crit_prov or None,
                     }
                     remediations.append(rem_rec)
                     _emit_bus(
@@ -2040,7 +2067,15 @@ class CelestiaAutonomyEngine:
                                 )
 
                         # 2. Break rebel unity before attempting restoration (purely political maneuvers)
-                        swings = list(threat.get("weakest_swing_voters") or [])
+                        raw_swings = list(threat.get("weakest_swing_voters") or [])
+                        swings = [
+                            sw
+                            for sw in raw_swings
+                            if not (
+                                int(self._hp.get_shade(sw).get("loyalty") or 0) >= 98
+                                and int(self._hp.get_shade(sw).get("resentment") or 0) == 0
+                            )
+                        ]
                         punished_v = list(threat.get("punished_voting_shades") or [])
                         needs_rift = bool(
                             threat.get("imminent_charter_shades")
