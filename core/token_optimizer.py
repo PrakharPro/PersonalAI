@@ -97,6 +97,7 @@ DOMAIN_PACKS: Final[dict[str, tuple[str, ...]]] = {
                 "judge_token_bypass",
                 "override_throne_veto",
                 "parliament_ledger",
+                "political_calculus",
                 "propose_crown_charter",
                 "propose_parliament_bill",
                 "request_token_bypass",
@@ -206,7 +207,7 @@ _EXPLICIT_TOOL_RE = re.compile(
     r"ouroboros_status|ouroboros_run_cycle|immune_status|immune_heal_now|governor_status|governor_configure|sentinel_run|sentinel_history|routing_analytics|"
     r"process_manage|system_control|self_restart|shade_invoke|sovereign_decree|heavenly_tribunal|shade_meeting|sovereign_audience|sovereign_audit|"
     r"shade_consult|shade_handoff|celestia_blackboard|economy_ledger|request_token_bypass|judge_token_bypass|issue_token_advisory|"
-    r"parliament_ledger|propose_parliament_bill|vote_parliament_bill|throne_stamp_bill|file_throne_complaint|adjudicate_throne_complaint|"
+    r"parliament_ledger|political_calculus|propose_parliament_bill|vote_parliament_bill|throne_stamp_bill|file_throne_complaint|adjudicate_throne_complaint|"
     r"propose_crown_charter|override_throne_veto|throne_counter_maneuver|tool_expand|"
     r"mcp[_\w:-]+"
     r")\b",

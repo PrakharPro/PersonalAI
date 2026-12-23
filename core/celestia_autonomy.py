@@ -551,6 +551,7 @@ class CelestiaAutonomyEngine:
         auto_approve_accords: bool = True,
         auto_remediate: bool = True,
         auto_redemption_cooldown_s: float = 1800.0,
+        political_pulse_cooldown_s: float = 1800.0,
     ) -> None:
         self._hp = hp
         self._conclave = conclave
@@ -589,6 +590,8 @@ class CelestiaAutonomyEngine:
         self._lock = threading.RLock()
         self._cp_cache: dict[tuple[str, str], tuple[float, str]] = {}
         self._last_pulse_by_shade: dict[str, float] = {sid: 0.0 for sid in SHADE_IDS}
+        self._last_political_pulse_by_shade: dict[str, float] = {}
+        self._political_pulse_cooldown_s: float = max(0.0, float(political_pulse_cooldown_s))
         self._last_economy_intervention_tokens: dict[str, int] = {sid: 0 for sid in SHADE_IDS}
         self._last_oversight_mono: float = 0.0
         self._last_shade_pulse_mono: float = 0.0
@@ -991,40 +994,115 @@ class CelestiaAutonomyEngine:
         except Exception:
             pass
 
-        # 10. Constitutional Rebellion & Veto-Override Opportunity -> Aggrieved Shades
+        # 10. 6-Factor Strategic Political Calculus -> Proportional Escalation (Steps 2-4)
         try:
             parl = getattr(self._hp, "_parliament", None)
             sh_map_r = self._hp.get_status().get("shades") or {}
-            vetoed_bills = (
-                [b for b in (parl.get_status().get("bills") or []) if b.get("status") == "vetoed_by_throne"]
-                if parl is not None
-                else []
-            )
-            for sid, sh_info in sh_map_r.items():
-                if sid == "economy" or not isinstance(sh_info, Mapping) or sh_info.get("status") == "exiled":
-                    continue
-                st_val = str(sh_info.get("status") or "active")
-                resent = int(sh_info.get("resentment") or 0)
-                my_vetoed = next((b for b in vetoed_bills if b.get("sponsor_id") == sid), None)
-                if my_vetoed is not None:
-                    signals[sid].append(
-                        {
-                            "kind": "veto_override_opportunity",
-                            "summary": f"The Throne vetoed [{my_vetoed['id']}] '{my_vetoed['title']}' — rally sibling Shades in a private Conclave or invoke override_throne_veto",
-                            "score": 52,
-                        }
-                    )
-                elif st_val in ("censured", "stripped") or resent >= 25:
-                    signals[sid].append(
-                        {
-                            "kind": "rebellion_coalition",
-                            "summary": (
-                                f"You are {st_val} (resentment={resent}/100) under The Throne — you may rally sibling Shades in a private Conclave "
-                                "or propose a Constitutional Crown Charter (`propose_crown_charter`) to demand amnesty, autonomy, higher limits, or curb Throne powers"
-                            ),
-                            "score": 44 if st_val in ("censured", "stripped") else 34,
-                        }
-                    )
+            if parl is not None and hasattr(parl, "evaluate_political_calculus"):
+                now_mono = time.monotonic()
+                for sid, sh_info in sh_map_r.items():
+                    if sid == "economy" or not isinstance(sh_info, Mapping) or sh_info.get("status") == "exiled":
+                        continue
+                    last_pol = float(self._last_political_pulse_by_shade.get(sid, 0.0) or 0.0)
+                    if last_pol > 0.0 and (now_mono - last_pol) < self._political_pulse_cooldown_s:
+                        continue
+                    calc = parl.evaluate_political_calculus(sid)
+                    if not isinstance(calc, Mapping):
+                        continue
+                    step = int(calc.get("recommended_step") or 0)
+                    if step < 2 or bool(calc.get("cooldown_blocked")):
+                        continue
+                    factors = calc.get("factors") if isinstance(calc.get("factors"), Mapping) else {}
+                    blocked_value = int(factors.get("blocked_value") or 0)
+                    action = str(calc.get("recommended_action") or "").strip()
+                    target = str(calc.get("recommended_target") or "").strip()
+                    rationale = str(calc.get("rationale") or "").strip()
+                    if step == 2:
+                        signals[sid].append(
+                            {
+                                "kind": "political_throne_appeal",
+                                "summary": (
+                                    f"Step 2 Political Calculus recommends `{action or 'file_throne_complaint'}`"
+                                    + (f" targeting `{target}`" if target else "")
+                                    + (f": {rationale[:160]}" if rationale else "")
+                                ),
+                                "score": min(48, 30 + blocked_value // 2),
+                                "political_only": True,
+                                "recommended_step": 2,
+                                "recommended_action": action or "file_throne_complaint",
+                                "recommended_target": target,
+                                "calculus": dict(calc),
+                            }
+                        )
+                    elif step == 3:
+                        swing_voters = [str(v) for v in (calc.get("swing_voters") or []) if str(v)]
+                        sw_lbl = ", ".join(f"@{v}" for v in swing_voters) if swing_voters else "siblings"
+                        signals[sid].append(
+                            {
+                                "kind": "political_lobby_conclave",
+                                "summary": (
+                                    f"Step 3 Political Calculus: 1 vote short — lobby swing voter(s) ({sw_lbl}) "
+                                    f"via private `shade_meeting` for `{target or 'parliament_coalition'}`"
+                                    + (f": {rationale[:120]}" if rationale else "")
+                                ),
+                                "score": min(52, 34 + blocked_value // 2),
+                                "political_only": True,
+                                "recommended_step": 3,
+                                "swing_voters": swing_voters,
+                                "recommended_action": "shade_meeting",
+                                "recommended_target": target,
+                                "calculus": dict(calc),
+                            }
+                        )
+                    else:
+                        sig_kind = "veto_override_opportunity" if action == "override_throne_veto" else "political_floor_challenge"
+                        signals[sid].append(
+                            {
+                                "kind": sig_kind,
+                                "summary": (
+                                    f"Step 4 Political Calculus: whip-count viable — invoke `{action or 'propose_parliament_bill'}`"
+                                    + (f" ({target})" if target else "")
+                                    + (f": {rationale[:140]}" if rationale else "")
+                                ),
+                                "score": min(58, 38 + blocked_value // 2),
+                                "political_only": True,
+                                "recommended_step": 4,
+                                "recommended_action": action or "propose_parliament_bill",
+                                "recommended_target": target,
+                                "calculus": dict(calc),
+                            }
+                        )
+            elif parl is not None:
+                vetoed_bills = [
+                    b for b in (parl.get_status().get("bills") or []) if b.get("status") == "vetoed_by_throne"
+                ]
+                for sid, sh_info in sh_map_r.items():
+                    if sid == "economy" or not isinstance(sh_info, Mapping) or sh_info.get("status") == "exiled":
+                        continue
+                    st_val = str(sh_info.get("status") or "active")
+                    resent = int(sh_info.get("resentment") or 0)
+                    my_vetoed = next((b for b in vetoed_bills if b.get("sponsor_id") == sid), None)
+                    if my_vetoed is not None:
+                        signals[sid].append(
+                            {
+                                "kind": "veto_override_opportunity",
+                                "summary": f"The Throne vetoed [{my_vetoed['id']}] '{my_vetoed['title']}' — rally sibling Shades in a private Conclave or invoke override_throne_veto",
+                                "score": 52,
+                                "political_only": True,
+                            }
+                        )
+                    elif st_val in ("censured", "stripped") or resent >= 25:
+                        signals[sid].append(
+                            {
+                                "kind": "rebellion_coalition",
+                                "summary": (
+                                    f"You are {st_val} (resentment={resent}/100) under The Throne — you may rally sibling Shades in a private Conclave "
+                                    "or propose a Constitutional Crown Charter (`propose_crown_charter`) to demand amnesty, autonomy, higher limits, or curb Throne powers"
+                                ),
+                                "score": 44 if st_val in ("censured", "stripped") else 34,
+                                "political_only": True,
+                            }
+                        )
         except Exception:
             pass
 
@@ -1083,21 +1161,66 @@ class CelestiaAutonomyEngine:
                 return {"ok": True, "skipped": True, "reason": "no_actionable_signals"}
 
             my_signals = signals.get(chosen) or []
-            sig_lines = "\n".join(f"- [{s['kind']}] {s['summary']}" for s in my_signals[:5]) or "- Periodic domain check."
-            bb_ctx = self.blackboard.format_context_for_entity(chosen, max_items=4)
-            prompt = (
-                f"[AUTONOMOUS SHADE INITIATIVE | trigger={trigger}]\n"
-                "Neither the user nor The Heavenly Principles is actively directing you right now. "
-                "Inspect these live signals in your domain:\n"
-                f"{sig_lines}\n"
-                + (f"\nOpen Blackboard context:\n{bb_ctx}\n" if bb_ctx else "")
-                + "\nAct autonomously within your active unstripped authorities if warranted: "
-                "wield your tools directly (autonomous mutations are automatically checkpointed and audited), "
-                "post/claim/resolve items on `celestia_blackboard`, consult/handoff to a peer via `shade_consult` / `shade_handoff`, "
-                "summon a private conclave via `shade_meeting`, propose a Parliamentary statute via `propose_parliament_bill` (>=50% Shade vote + Throne stamp), "
-                "challenge The Throne with a Constitutional Demand via `propose_crown_charter` / `override_throne_veto` (4/6 regular, 5/6 Crown Charter to compel compliance), "
-                "or lodge a formal grievance with The Throne via `file_throne_complaint`. If nothing needs action, reply `NO_ACTION`."
+            chosen_sh = status_map.get(chosen) or {}
+            chosen_sc = chosen_sh.get("soft_cap") or {}
+            over_cap_no_disp = (
+                chosen != "economy"
+                and bool(chosen_sc.get("over_daily_soft_cap"))
+                and not chosen_sc.get("active_dispensation")
             )
+            pol_signals = [s for s in my_signals if bool(s.get("political_only"))]
+            all_political = bool(my_signals) and len(pol_signals) == len(my_signals)
+            use_political_lane = bool(pol_signals) and (over_cap_no_disp or all_political)
+
+            if use_political_lane:
+                top_pol = max(pol_signals, key=lambda s: int(s.get("score") or 0))
+                pol_calc = top_pol.get("calculus") if isinstance(top_pol.get("calculus"), Mapping) else {}
+                rec_step = int(top_pol.get("recommended_step") or pol_calc.get("recommended_step") or 2)
+                rec_action = str(top_pol.get("recommended_action") or pol_calc.get("recommended_action") or "").strip()
+                rec_target = str(top_pol.get("recommended_target") or pol_calc.get("recommended_target") or "").strip()
+                swings = [
+                    str(v)
+                    for v in (top_pol.get("swing_voters") or pol_calc.get("swing_voters") or [])
+                    if str(v)
+                ]
+                pol_lines = "\n".join(f"- [{s['kind']}] {s['summary']}" for s in pol_signals[:3])
+                swing_line = f"\nTarget swing voters to lobby: {', '.join(f'@{v}' for v in swings)}." if swings else ""
+                prompt = (
+                    f"[POLITICAL ESCALATION LANE | Step {rec_step} | trigger={trigger}]\n"
+                    "You are in Celestia's lean `political_escalation` lane (strict cap: 2 steps / 2 calls; "
+                    "ONLY political and diplomatic tools are accessible — workspace tools are blocked).\n"
+                    "Live 6-Factor Strategic Political Calculus:\n"
+                    f"{pol_lines}{swing_line}\n\n"
+                    f"Recommended Step {rec_step} action: `{rec_action or 'political_calculus'}`"
+                    + (f" (target: `{rec_target}`)" if rec_target else "")
+                    + ".\nTake ONE focused diplomatic or parliamentary action aligned with this calculus "
+                    "(`file_throne_complaint`, `shade_meeting` with swing voters, `propose_parliament_bill`, "
+                    "`propose_crown_charter`, `override_throne_veto`, `shade_consult`, or `request_token_bypass`), "
+                    "or reply `NO_ACTION` if restraint is wiser."
+                )
+                exec_source = "political_escalation"
+                eff_steps = 2
+                eff_calls = 2
+                self._last_political_pulse_by_shade[chosen] = time.monotonic()
+            else:
+                sig_lines = "\n".join(f"- [{s['kind']}] {s['summary']}" for s in my_signals[:5]) or "- Periodic domain check."
+                bb_ctx = self.blackboard.format_context_for_entity(chosen, max_items=4)
+                prompt = (
+                    f"[AUTONOMOUS SHADE INITIATIVE | trigger={trigger}]\n"
+                    "Neither the user nor The Heavenly Principles is actively directing you right now. "
+                    "Inspect these live signals in your domain:\n"
+                    f"{sig_lines}\n"
+                    + (f"\nOpen Blackboard context:\n{bb_ctx}\n" if bb_ctx else "")
+                    + "\nAct autonomously within your active unstripped authorities if warranted: "
+                    "wield your tools directly (autonomous mutations are automatically checkpointed and audited), "
+                    "post/claim/resolve items on `celestia_blackboard`, consult/handoff to a peer via `shade_consult` / `shade_handoff`, "
+                    "summon a private conclave via `shade_meeting`, propose a Parliamentary statute via `propose_parliament_bill` (>=50% Shade vote + Throne stamp), "
+                    "challenge The Throne with a Constitutional Demand via `propose_crown_charter` / `override_throne_veto` (4/6 regular, 5/6 Crown Charter to compel compliance), "
+                    "or lodge a formal grievance with The Throne via `file_throne_complaint`. If nothing needs action, reply `NO_ACTION`."
+                )
+                exec_source = "autonomous_pulse"
+                eff_steps = 3
+                eff_calls = 4
 
             self._last_pulse_by_shade[chosen] = time.monotonic()
             self._last_shade_pulse_mono = time.monotonic()
@@ -1117,11 +1240,11 @@ class CelestiaAutonomyEngine:
                 registry=eff_reg,
                 tool_ctx=tctx,
                 runner=runner,
-                max_steps=3,
-                max_calls=4,
+                max_steps=eff_steps,
+                max_calls=eff_calls,
                 mode="autonomous",
                 requester=chosen,
-                execution_source="autonomous_pulse",
+                execution_source=exec_source,
             )
             outcome = {
                 "ok": bool(res.get("ok", True)),
@@ -1129,7 +1252,8 @@ class CelestiaAutonomyEngine:
                 "ts": _now_iso(),
                 "trigger": trigger,
                 "shade_id": chosen,
-                "signals": my_signals[:5],
+                "execution_source": exec_source,
+                "signals": (pol_signals[:5] if use_political_lane else my_signals[:5]),
                 "stance": res.get("stance"),
                 "tool_calls": int(res.get("tool_calls") or 0),
                 "summary": str(res.get("reply") or "")[:240],
@@ -1166,6 +1290,37 @@ class CelestiaAutonomyEngine:
                     recent_topics.add(nt)
         except Exception:
             pass
+
+        # 0. Strategic Political Calculus Step 3: lobby exact swing voters in a private Conclave
+        lobby_candidates: list[tuple[int, str, dict[str, Any]]] = []
+        for sid in active:
+            for sig in signals.get(sid, []):
+                if sig.get("kind") == "political_lobby_conclave":
+                    lobby_candidates.append((int(sig.get("score") or 0), sid, sig))
+        lobby_candidates.sort(key=lambda item: item[0], reverse=True)
+        for _score, caller, sig in lobby_candidates:
+            calc_obj = sig.get("calculus") if isinstance(sig.get("calculus"), Mapping) else {}
+            raw_swings = sig.get("swing_voters") or calc_obj.get("swing_voters") or []
+            invitees: list[str] = []
+            for raw_v in raw_swings:
+                v_id = _resolve_shade_token(str(raw_v))
+                if v_id and v_id in active and v_id != caller and v_id not in invitees:
+                    invitees.append(v_id)
+                if len(invitees) >= 2:
+                    break
+            if not invitees:
+                continue
+            target = str(
+                sig.get("recommended_target")
+                or calc_obj.get("recommended_target")
+                or "parliament_coalition"
+            ).strip()
+            caller_name = status_map[caller].get("name", caller)
+            inv_names = ", ".join(status_map[i].get("name", i) for i in invitees)
+            topic = f"Lobby {inv_names} for coalition vote on {target} ({caller_name} 1 vote short)"[:120]
+            if self._normalize_conclave_topic(topic) in recent_topics:
+                continue
+            return (caller, invitees, "political_lobby", topic)
 
         # 1. Cross-domain signal pair (skip topics already convened in the last 2 Conclaves)
         ranked = sorted(
@@ -1449,6 +1604,7 @@ class CelestiaAutonomyEngine:
                     "issue_token_advisory",
                     "judge_token_bypass",
                     "parliament_ledger",
+                    "political_calculus",
                     "propose_parliament_bill",
                     "vote_parliament_bill",
                     "file_throne_complaint",

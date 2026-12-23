@@ -1134,6 +1134,17 @@ export const api = {
     }),
   shadesParliamentStatus: (opts?: ReqOpts) =>
     req<import("./types").ParliamentStatusResponse>("/api/shades/parliament", opts),
+  shadesParliamentCalculus: (shadeId?: string, opts?: ReqOpts) => {
+    const clean = shadeId?.trim();
+    const qs = clean ? `?shade_id=${encodeURIComponent(clean)}` : "";
+    return req<{
+      ok: boolean;
+      calculus:
+        | Record<string, import("./types").ShadePoliticalCalculus>
+        | import("./types").ShadePoliticalCalculus;
+      shade_id?: string;
+    }>(`/api/shades/parliament/calculus${qs}`, opts);
+  },
   proposeParliamentBill: (
     body: {
       sponsor_id: string;

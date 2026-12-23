@@ -5965,6 +5965,27 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": False, "error": "CelestiaParliamentEngine unavailable"}, status_code=503)
         return JSONResponse(_to_jsonable(parl.get_status()))
 
+    async def api_shades_parliament_calculus(request: Request) -> JSONResponse:
+        parl = _get_celestia_parliament(wctx)
+        if parl is None:
+            return JSONResponse({"ok": False, "error": "CelestiaParliamentEngine unavailable"}, status_code=503)
+        shade_id = str(request.query_params.get("shade_id") or "").strip()
+        if shade_id and shade_id.lower() != "all":
+            target_action = str(request.query_params.get("target_action") or "").strip() or None
+            target_effect_kind = str(request.query_params.get("target_effect_kind") or "").strip() or None
+            target_shade_id = str(request.query_params.get("target_shade_id") or "").strip() or None
+            res = parl.evaluate_political_calculus(
+                shade_id,
+                target_action=target_action,
+                target_effect_kind=target_effect_kind,
+                target_shade_id=target_shade_id,
+            )
+            if not res.get("ok"):
+                return JSONResponse(_to_jsonable(res), status_code=400)
+            return JSONResponse(_to_jsonable({"ok": True, "shade_id": res["shade_id"], "calculus": res}))
+        all_calc = parl.get_all_political_calculus()
+        return JSONResponse(_to_jsonable({"ok": True, "calculus": all_calc}))
+
     async def api_shades_parliament_propose(request: Request) -> JSONResponse:
         parl = _get_celestia_parliament(wctx)
         if parl is None:
@@ -5986,7 +6007,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             auto_throne_review=bool(body.get("auto_throne_review", False)),
             brain=wctx.brain,
         )
-        code = 200 if res.get("ok") else (403 if res.get("denied") else 400)
+        code = 200 if res.get("ok") else (429 if res.get("cooldown_blocked") else (403 if res.get("denied") else 400))
         return JSONResponse(_to_jsonable(res), status_code=code)
 
     async def api_shades_parliament_vote(request: Request) -> JSONResponse:
@@ -6048,7 +6069,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             auto_adjudicate=bool(body.get("auto_adjudicate", True)),
             brain=wctx.brain,
         )
-        code = 200 if res.get("ok") else 400
+        code = 200 if res.get("ok") else (429 if res.get("cooldown_blocked") else (403 if res.get("denied") else 400))
         return JSONResponse(_to_jsonable(res), status_code=code)
 
     async def api_shades_parliament_ruling(request: Request) -> JSONResponse:
@@ -6091,7 +6112,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             allow_throne_counterplay=bool(body.get("allow_throne_counterplay", True)),
             brain=wctx.brain,
         )
-        code = 200 if res.get("ok") else (403 if res.get("denied") else 400)
+        code = 200 if res.get("ok") else (429 if res.get("cooldown_blocked") else (403 if res.get("denied") else 400))
         return JSONResponse(_to_jsonable(res), status_code=code)
 
     async def api_shades_parliament_override(request: Request) -> JSONResponse:
@@ -6107,7 +6128,15 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             counterplay_strategy=str(body.get("counterplay_strategy") or "").strip() or None,
             brain=wctx.brain,
         )
-        code = 200 if res.get("ok") else (404 if res.get("not_found") else (403 if res.get("denied") else 400))
+        code = (
+            200
+            if res.get("ok")
+            else (
+                429
+                if res.get("cooldown_blocked")
+                else (404 if res.get("not_found") else (403 if res.get("denied") else 400))
+            )
+        )
         return JSONResponse(_to_jsonable(res), status_code=code)
 
     async def api_shades_parliament_counterplay(request: Request) -> JSONResponse:
@@ -7102,6 +7131,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/shades/economy", api_shades_economy, methods=["GET", "PATCH"]),
         Route("/api/shades/economy/bypass", api_shades_economy_bypass, methods=["POST"]),
         Route("/api/shades/parliament", api_shades_parliament, methods=["GET"]),
+        Route("/api/shades/parliament/calculus", api_shades_parliament_calculus, methods=["GET"]),
         Route("/api/shades/parliament/bills", api_shades_parliament_propose, methods=["POST"]),
         Route("/api/shades/parliament/bills/{bill_id}/vote", api_shades_parliament_vote, methods=["POST"]),
         Route("/api/shades/parliament/bills/{bill_id}/stamp", api_shades_parliament_stamp, methods=["POST"]),

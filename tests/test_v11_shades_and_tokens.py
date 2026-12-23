@@ -434,6 +434,7 @@ def test_all_preexisting_repo_toolspecs_mapped() -> None:
         "sovereign_audience",
         "sovereign_decree",
         "parliament_ledger",
+        "political_calculus",
         "propose_parliament_bill",
         "vote_parliament_bill",
         "throne_stamp_bill",

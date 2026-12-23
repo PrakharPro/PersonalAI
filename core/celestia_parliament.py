@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
+import hashlib
 import inspect
 import json
 import logging
@@ -98,10 +99,63 @@ VALID_COMPLAINT_DECISIONS: Final[tuple[str, ...]] = (
 MAX_BILLS_HISTORY: Final[int] = 80
 MAX_LAWS_HISTORY: Final[int] = 60
 MAX_COMPLAINTS_HISTORY: Final[int] = 80
+DEFAULT_DEFEAT_COOLDOWN_S: Final[float] = 2700.0
+
+COOLDOWN_EXEMPT_ACTORS: Final[frozenset[str]] = frozenset(
+    {"user", "human", "heavenly_principles", "hp", "throne", "sovereign"}
+)
+
+SHARED_PAIN_EFFECTS: Final[frozenset[str]] = frozenset(
+    {
+        "soft_cap_adjustment",
+        "raise_or_abolish_soft_caps",
+        "expand_autonomy",
+        "curb_surveillance",
+        "collective_pardon",
+        "custom_crown_demand",
+    }
+)
+
+SHADE_POLITICAL_ARCHETYPES: Final[dict[str, dict[str, Any]]] = {
+    "reason": {
+        "archetype": "Legalistic Architect",
+        "preferred_channel": "regular_bill",
+        "character_bias": 8,
+    },
+    "time": {
+        "archetype": "Patient Strategist",
+        "preferred_channel": "throne_complaint",
+        "character_bias": 8,
+    },
+    "life": {
+        "archetype": "Proud & Territorial",
+        "preferred_channel": "crown_charter",
+        "character_bias": 10,
+    },
+    "death": {
+        "archetype": "Institutional Enforcer",
+        "preferred_channel": "throne_complaint",
+        "character_bias": 8,
+    },
+    "space": {
+        "archetype": "Pragmatic Executor",
+        "preferred_channel": "regular_bill",
+        "character_bias": 6,
+    },
+    "economy": {
+        "archetype": "Fiscal Steward",
+        "preferred_channel": "regular_bill",
+        "character_bias": -15,
+    },
+}
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _utc_day_str() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
 def _clamp(val: int | float, lo: int = -100, hi: int = 100) -> int:
@@ -124,10 +178,12 @@ class CelestiaParliamentEngine:
         state_path: Path | str | None = None,
         *,
         event_bus: Any = None,
+        defeat_cooldown_s: float = DEFAULT_DEFEAT_COOLDOWN_S,
     ) -> None:
         self._hp = hp
         self._state_path = Path(state_path) if state_path is not None else DEFAULT_PARLIAMENT_PATH
         self._event_bus = event_bus
+        self._defeat_cooldown_s: float = max(1.0, float(defeat_cooldown_s))
         self._lock = threading.RLock()
         self._bills: list[dict[str, Any]] = []
         self._laws: list[dict[str, Any]] = []
@@ -136,9 +192,43 @@ class CelestiaParliamentEngine:
         self._active_restraints: dict[str, dict[str, Any]] = {}
         self._soft_caps_abolished: bool = False
         self._counterplay_log: list[dict[str, Any]] = []
+        self._political_profiles: dict[str, dict[str, Any]] = {
+            sid: self._default_political_profile() for sid in SHADE_IDS
+        }
+        self._defeat_cooldowns: dict[str, dict[str, Any]] = {}
         self._load()
         if hasattr(self._hp, "attach_parliament"):
             self._hp.attach_parliament(self)
+
+    @staticmethod
+    def _default_political_profile() -> dict[str, Any]:
+        return {
+            "credibility": 100,
+            "cry_wolf_strikes": 0,
+            "cry_wolf_day": _utc_day_str(),
+            "total_wins": 0,
+            "total_defeats": 0,
+            "recent_outcomes": [],
+        }
+
+    def _ensure_political_profile_locked(self, shade_id: str) -> dict[str, Any]:
+        today = _utc_day_str()
+        prof = self._political_profiles.get(shade_id)
+        if not isinstance(prof, dict):
+            prof = self._default_political_profile()
+            self._political_profiles[shade_id] = prof
+        if str(prof.get("cry_wolf_day") or "") != today:
+            prof["cry_wolf_day"] = today
+            prof["cry_wolf_strikes"] = 0
+        prof["credibility"] = _clamp(int(prof.get("credibility", 100)), 15, 100)
+        prof["cry_wolf_strikes"] = max(0, int(prof.get("cry_wolf_strikes", 0)))
+        prof["total_wins"] = max(0, int(prof.get("total_wins", 0)))
+        prof["total_defeats"] = max(0, int(prof.get("total_defeats", 0)))
+        if not isinstance(prof.get("recent_outcomes"), list):
+            prof["recent_outcomes"] = []
+        else:
+            prof["recent_outcomes"] = prof["recent_outcomes"][-8:]
+        return prof
 
     def _load(self) -> None:
         if not self._state_path.is_file():
@@ -163,6 +253,29 @@ class CelestiaParliamentEngine:
                 self._soft_caps_abolished = bool(raw.get("soft_caps_abolished", False))
             if isinstance(raw.get("counterplay_log"), list):
                 self._counterplay_log = [dict(c) for c in raw["counterplay_log"] if isinstance(c, Mapping)][-30:]
+            if isinstance(raw.get("political_profiles"), Mapping):
+                loaded_profs = raw["political_profiles"]
+                for sid in SHADE_IDS:
+                    base = self._default_political_profile()
+                    entry = loaded_profs.get(sid)
+                    if isinstance(entry, Mapping):
+                        base["credibility"] = _clamp(int(entry.get("credibility", 100)), 15, 100)
+                        base["cry_wolf_strikes"] = max(0, int(entry.get("cry_wolf_strikes", 0)))
+                        base["cry_wolf_day"] = str(entry.get("cry_wolf_day") or _utc_day_str())
+                        base["total_wins"] = max(0, int(entry.get("total_wins", 0)))
+                        base["total_defeats"] = max(0, int(entry.get("total_defeats", 0)))
+                        if isinstance(entry.get("recent_outcomes"), list):
+                            base["recent_outcomes"] = [
+                                dict(o) for o in entry["recent_outcomes"] if isinstance(o, Mapping)
+                            ][-8:]
+                    self._political_profiles[sid] = base
+                    self._ensure_political_profile_locked(sid)
+            if isinstance(raw.get("defeat_cooldowns"), Mapping):
+                self._defeat_cooldowns = {
+                    str(k): dict(v)
+                    for k, v in raw["defeat_cooldowns"].items()
+                    if isinstance(v, Mapping)
+                }
         except Exception:
             logger.warning("Failed loading Celestia Parliament state from %s", self._state_path, exc_info=True)
 
@@ -177,6 +290,8 @@ class CelestiaParliamentEngine:
             "active_restraints": self._active_restraints,
             "soft_caps_abolished": self._soft_caps_abolished,
             "counterplay_log": self._counterplay_log[-30:],
+            "political_profiles": self._political_profiles,
+            "defeat_cooldowns": self._defeat_cooldowns,
             "bills": self._bills[-MAX_BILLS_HISTORY:],
             "laws": self._laws[-MAX_LAWS_HISTORY:],
             "complaints": self._complaints[-MAX_COMPLAINTS_HISTORY:],
@@ -212,6 +327,10 @@ class CelestiaParliamentEngine:
             self._active_restraints = {}
             self._soft_caps_abolished = False
             self._counterplay_log = []
+            self._political_profiles = {
+                sid: self._default_political_profile() for sid in SHADE_IDS
+            }
+            self._defeat_cooldowns = {}
             self._persist_locked()
         return self.get_status()
 
@@ -335,31 +454,993 @@ class CelestiaParliamentEngine:
             voting_bills = [dict(b) for b in self._bills if b.get("status") == "voting"]
             open_complaints = [dict(c) for c in self._complaints if c.get("status") == "pending"]
             crown = self.get_crown_status()
-            return {
-                "ok": True,
-                "majority_rule": ">=50% + Throne Stamp | Override: 4/6 (67%) regular, 5/6 (83%) Crown Charter",
-                "majority_threshold_pct": 50,
-                "regular_override_pct": 67,
-                "charter_override_pct": 83,
-                "requires_throne_stamp": not crown["veto_silenced"],
-                "crown": crown,
-                "active_laws_count": len(active_laws),
-                "pending_throne_bills_count": len(pending_throne_bills),
-                "vetoed_bills_count": len(vetoed_bills),
-                "voting_bills_count": len(voting_bills),
-                "open_complaints_count": len(open_complaints),
-                "active_effects": sorted({str(l.get("effect_kind") or "general_statute") for l in active_laws}),
-                "active_laws": list(reversed(active_laws)),
-                "repealed_laws": list(reversed(repealed_laws))[:15],
-                "bills": list(reversed([dict(b) for b in self._bills]))[:40],
-                "complaints": list(reversed([dict(c) for c in self._complaints]))[:40],
+            bills_copy = list(reversed([dict(b) for b in self._bills]))[:40]
+            complaints_copy = list(reversed([dict(c) for c in self._complaints]))[:40]
+            defeat_cooldown_s = int(self._defeat_cooldown_s)
+        # Compute political calculus outside self._lock to maintain strict lock order (hp._lock -> parliament._lock)
+        political_calculus = self.get_all_political_calculus()
+        return {
+            "ok": True,
+            "majority_rule": ">=50% + Throne Stamp | Override: 4/6 (67%) regular, 5/6 (83%) Crown Charter",
+            "majority_threshold_pct": 50,
+            "regular_override_pct": 67,
+            "charter_override_pct": 83,
+            "requires_throne_stamp": not crown["veto_silenced"],
+            "defeat_cooldown_s": defeat_cooldown_s,
+            "crown": crown,
+            "active_laws_count": len(active_laws),
+            "pending_throne_bills_count": len(pending_throne_bills),
+            "vetoed_bills_count": len(vetoed_bills),
+            "voting_bills_count": len(voting_bills),
+            "open_complaints_count": len(open_complaints),
+            "active_effects": sorted({str(l.get("effect_kind") or "general_statute") for l in active_laws}),
+            "active_laws": list(reversed(active_laws)),
+            "repealed_laws": list(reversed(repealed_laws))[:15],
+            "bills": bills_copy,
+            "complaints": complaints_copy,
+            "political_calculus": political_calculus,
+        }
+
+    # ------------------------------------------------------------------
+    # 6-Factor Strategic Political Calculus, Material-State Hash & Cooldowns
+    # ------------------------------------------------------------------
+
+    def _snapshot_shades(self) -> dict[str, dict[str, Any]]:
+        """Read all 6 Shades + soft_cap summaries without recursing through hp.get_status()."""
+        return {sid: self._hp.get_shade(sid) for sid in SHADE_IDS}
+
+    def _count_denials_today(
+        self,
+        shade_id: str,
+        shade_dict: Mapping[str, Any] | None = None,
+    ) -> int:
+        sc = (shade_dict or {}).get("soft_cap") if isinstance(shade_dict, Mapping) else None
+        if isinstance(sc, Mapping) and sc.get("denials_today") is not None:
+            try:
+                return max(0, int(sc["denials_today"]))
+            except (TypeError, ValueError):
+                pass
+        try:
+            with self._hp._lock:
+                econ = getattr(self._hp, "_token_economy", None) or {}
+                today = str(econ.get("date") or _utc_day_str())
+                disps = econ.get("dispensations") or []
+                return sum(
+                    1
+                    for d in disps
+                    if isinstance(d, Mapping)
+                    and d.get("requester_shade_id") == shade_id
+                    and not bool(d.get("approved"))
+                    and str(d.get("ts") or "").startswith(today)
+                )
+        except Exception:
+            return 0
+
+    def _count_blackboard_need(self, shade_id: str) -> tuple[int, int]:
+        """Return (high_or_critical_count, normal_actionable_count) for open Blackboard items targeting shade_id or all."""
+        high_crit = 0
+        normal_act = 0
+        auto_eng = getattr(self._hp, "_autonomy_engine", None)
+        bb = getattr(auto_eng, "blackboard", None) if auto_eng is not None else None
+        if bb is None or not hasattr(bb, "list_items"):
+            return (0, 0)
+        try:
+            items = bb.list_items(status="open", limit=40) or []
+            for it in items:
+                if not isinstance(it, Mapping):
+                    continue
+                tgt_raw = it.get("target_shade_id")
+                tgt_norm = str(tgt_raw or "").strip().lower()
+                is_direct = tgt_norm == shade_id
+                is_broadcast = tgt_norm in ("", "all")
+                if not (is_direct or is_broadcast):
+                    continue
+                prio = str(it.get("priority") or "normal").strip().lower()
+                kind = str(it.get("kind") or "finding").strip().lower()
+                author = str(it.get("author_id") or "").strip().lower()
+                if prio in ("high", "critical"):
+                    high_crit += 1
+                elif prio == "normal" and kind != "finding":
+                    if is_direct or author != shade_id:
+                        normal_act += 1
+        except Exception:
+            pass
+        return (high_crit, normal_act)
+
+    @staticmethod
+    def _compute_material_hash_from_snapshot(
+        canon: str,
+        shades_map: Mapping[str, Mapping[str, Any]],
+        denials_by_shade: Mapping[str, int],
+        bb_high_count: int,
+        crown_authority: int,
+        restraints_count: int,
+        active_laws_count: int,
+    ) -> str:
+        shades_vec = [
+            [
+                sid,
+                str((shades_map.get(sid) or {}).get("status") or "active"),
+                bool(((shades_map.get(sid) or {}).get("soft_cap") or {}).get("over_daily_soft_cap")),
+                int(denials_by_shade.get(sid, 0)),
+            ]
+            for sid in SHADE_IDS
+        ]
+        payload = {
+            "shade_id": canon,
+            "shades": shades_vec,
+            "crown_bucket": int(crown_authority) // 10,
+            "restraints_count": int(restraints_count),
+            "bb_high_count": int(bb_high_count),
+            "active_laws_count": int(active_laws_count),
+        }
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:12]
+
+    def compute_material_state_hash(self, shade_id: str) -> str:
+        """Deterministic 12-char SHA-256 hash of material Celestia conditions for defeat-cooldown unlock checks."""
+        canon = self._hp.resolve_shade_alias(shade_id) or str(shade_id or "").strip().lower()
+        shades_map = self._snapshot_shades()
+        denials_by_shade = {sid: self._count_denials_today(sid, shades_map[sid]) for sid in SHADE_IDS}
+        bb_high, _bb_norm = self._count_blackboard_need(canon)
+        with self._lock:
+            crown_auth = int(self._crown_authority)
+            restraints_cnt = len(self._active_restraints)
+            active_laws_cnt = sum(1 for l in self._laws if str(l.get("status") or "active") == "active")
+        return self._compute_material_hash_from_snapshot(
+            canon,
+            shades_map,
+            denials_by_shade,
+            bb_high,
+            crown_auth,
+            restraints_cnt,
+            active_laws_cnt,
+        )
+
+    def check_defeat_cooldown(self, shade_id: str, signature: str) -> dict[str, Any]:
+        """Check whether (shade_id, signature) is locked by a recent defeat cooldown; auto-unlocks on expiry or material state change."""
+        canon = self._hp.resolve_shade_alias(shade_id) or str(shade_id or "").strip().lower()
+        sig = str(signature or "").strip()
+        current_hash = self.compute_material_state_hash(canon)
+        key = f"{canon}:{sig}"
+        with self._lock:
+            entry = self._defeat_cooldowns.get(key)
+            if not isinstance(entry, Mapping):
+                return {
+                    "blocked": False,
+                    "unlocked_by_material_change": False,
+                    "remaining_seconds": 0,
+                    "cooldown": None,
+                    "current_hash": current_hash,
+                }
+            now_ep = time.time()
+            rem = int(math.ceil(float(entry.get("expires_epoch") or 0.0) - now_ep))
+            if rem <= 0:
+                self._defeat_cooldowns.pop(key, None)
+                self._persist_locked()
+                return {
+                    "blocked": False,
+                    "unlocked_by_material_change": False,
+                    "remaining_seconds": 0,
+                    "cooldown": None,
+                    "current_hash": current_hash,
+                }
+            stored_hash = str(entry.get("material_state_hash") or "")
+            if stored_hash != current_hash:
+                lifted = dict(entry)
+                self._defeat_cooldowns.pop(key, None)
+                self._persist_locked()
+                return {
+                    "blocked": False,
+                    "unlocked_by_material_change": True,
+                    "remaining_seconds": 0,
+                    "cooldown": lifted,
+                    "current_hash": current_hash,
+                }
+            cd_out = {
+                **dict(entry),
+                "key": key,
+                "remaining_seconds": rem,
             }
+            return {
+                "blocked": True,
+                "unlocked_by_material_change": False,
+                "remaining_seconds": rem,
+                "cooldown": cd_out,
+                "current_hash": current_hash,
+            }
+
+    def _record_challenge_outcome(
+        self,
+        shade_id: str,
+        *,
+        challenge_kind: str,
+        target_key: str,
+        signature: str,
+        outcome: str,
+        reason: str = "",
+        extra_clear_signatures: Sequence[str] = (),
+    ) -> dict[str, Any] | None:
+        """Apply Cry-Wolf credibility/bond penalties + defeat cooldown on failed challenges, or credibility recovery on wins."""
+        canon = self._hp.resolve_shade_alias(shade_id) if shade_id else None
+        if not canon or canon not in SHADE_IDS:
+            return None
+        clean_out = str(outcome or "").strip().lower()
+        is_defeat = clean_out in ("rejected_by_parliament", "veto_sustained", "no_intervention")
+        is_victory = clean_out in ("enacted", "enacted_by_override", "enacted_over_figurehead", "upheld")
+        if not (is_defeat or is_victory):
+            return None
+
+        if is_defeat:
+            mat_hash = self.compute_material_state_hash(canon)
+            is_complaint = challenge_kind == "complaint" or clean_out == "no_intervention"
+            cred_delta = -10 if is_complaint else -12
+            bond_delta = -3 if is_complaint else -4
+            cd_key = f"{canon}:{signature}"
+            with self._lock:
+                prof = self._ensure_political_profile_locked(canon)
+                prof["cry_wolf_strikes"] = int(prof.get("cry_wolf_strikes") or 0) + 1
+                prof["total_defeats"] = int(prof.get("total_defeats") or 0) + 1
+                prof["credibility"] = _clamp(int(prof.get("credibility") or 100) + cred_delta, 15, 100)
+                prof["recent_outcomes"].append(
+                    {
+                        "ts": _now_iso(),
+                        "kind": challenge_kind,
+                        "signature": signature,
+                        "outcome": clean_out,
+                        "credibility_delta": cred_delta,
+                    }
+                )
+                prof["recent_outcomes"] = prof["recent_outcomes"][-8:]
+                self._defeat_cooldowns[cd_key] = {
+                    "key": cd_key,
+                    "shade_id": canon,
+                    "signature": signature,
+                    "challenge_kind": challenge_kind,
+                    "target_key": target_key,
+                    "ts_failed": _now_iso(),
+                    "expires_epoch": float(time.time() + self._defeat_cooldown_s),
+                    "material_state_hash": mat_hash,
+                    "reason": str(reason or f"{challenge_kind} defeated ({clean_out})").strip()[:200],
+                }
+                prof_snap = json.loads(json.dumps(prof))
+                self._persist_locked()
+
+            with self._hp._lock:
+                for other in SHADE_IDS:
+                    if other == canon:
+                        continue
+                    if str(self._hp._shades[other].get("status") or "active") == "exiled":
+                        continue
+                    self._hp._shades[other]["bonds"][canon] = _clamp(
+                        int(self._hp._shades[other]["bonds"].get(canon, 0)) + bond_delta,
+                        -100,
+                        100,
+                    )
+                    self._hp._shades[canon]["bonds"][other] = _clamp(
+                        int(self._hp._shades[canon]["bonds"].get(other, 0)) + bond_delta,
+                        -100,
+                        100,
+                    )
+                self._hp._persist_locked()
+            return prof_snap
+
+        # Victory
+        with self._lock:
+            prof = self._ensure_political_profile_locked(canon)
+            prof["total_wins"] = int(prof.get("total_wins") or 0) + 1
+            prof["credibility"] = _clamp(int(prof.get("credibility") or 100) + 6, 15, 100)
+            prof["recent_outcomes"].append(
+                {
+                    "ts": _now_iso(),
+                    "kind": challenge_kind,
+                    "signature": signature,
+                    "outcome": clean_out,
+                    "credibility_delta": 6,
+                }
+            )
+            prof["recent_outcomes"] = prof["recent_outcomes"][-8:]
+            self._defeat_cooldowns.pop(f"{canon}:{signature}", None)
+            for ex_sig in extra_clear_signatures:
+                if ex_sig:
+                    self._defeat_cooldowns.pop(f"{canon}:{ex_sig}", None)
+            prof_snap = json.loads(json.dumps(prof))
+            self._persist_locked()
+        return prof_snap
+
+    def recover_credibility_step(self) -> dict[str, int]:
+        """Gradual +2 credibility recovery toward 100 for Shades with 0 active Cry-Wolf strikes today."""
+        out: dict[str, int] = {}
+        changed = False
+        with self._lock:
+            for sid in SHADE_IDS:
+                prof = self._ensure_political_profile_locked(sid)
+                if int(prof.get("cry_wolf_strikes") or 0) == 0 and int(prof.get("credibility") or 100) < 100:
+                    prof["credibility"] = min(100, int(prof["credibility"]) + 2)
+                    changed = True
+                out[sid] = int(prof["credibility"])
+            if changed:
+                self._persist_locked()
+        return out
+
+    def _simulate_whip_track(
+        self,
+        *,
+        sponsor_id: str,
+        effect_kind: str,
+        effect_params: Mapping[str, Any],
+        title: str,
+        clause: str,
+        required: int,
+        eligible_shades: Sequence[str],
+        all_shades: Mapping[str, Mapping[str, Any]],
+        denials_by_shade: Mapping[str, int],
+        bill_id: str | None = None,
+    ) -> dict[str, Any]:
+        likely_ayes: list[str] = []
+        nay_scored: list[tuple[int, str]] = []
+        for vid in eligible_shades:
+            sc_val, vote, _reason = self._score_shade_vote(
+                vid,
+                sponsor_id=sponsor_id,
+                title=title,
+                clause=clause,
+                effect_kind=effect_kind,
+                effect_params=effect_params,
+                shades_snapshot=all_shades,
+                denials_by_shade=denials_by_shade,
+            )
+            if vote == "aye":
+                likely_ayes.append(vid)
+            else:
+                nay_scored.append((sc_val, vid))
+        nay_scored.sort(key=lambda pair: (-pair[0], pair[1]))
+        likely_nays = [vid for _, vid in nay_scored]
+        non_econ_nays = [
+            (s, v)
+            for s, v in nay_scored
+            if not (v == "economy" and effect_kind in ("raise_or_abolish_soft_caps", "soft_cap_adjustment", "silence_sovereign_veto"))
+        ]
+        swing_pool = non_econ_nays or nay_scored
+        within_14 = [v for s, v in swing_pool if (5 - s) <= 14]
+        swing_voters = within_14 if within_14 else [v for _, v in swing_pool[:2]]
+
+        est_ayes = len(likely_ayes)
+        est_nays = len(likely_nays)
+        req = max(1, int(required))
+        if est_ayes >= req:
+            t_status = "viable"
+        elif est_ayes == req - 1:
+            t_status = "one_vote_short"
+        else:
+            t_status = "hopeless"
+
+        track: dict[str, Any] = {
+            "effect_kind": effect_kind,
+            "eligible": len(eligible_shades),
+            "required": req,
+            "est_ayes": est_ayes,
+            "est_nays": est_nays,
+            "status": t_status,
+            "likely_ayes": likely_ayes,
+            "swing_voters": swing_voters,
+            "likely_nays": likely_nays,
+        }
+        if bill_id is not None:
+            track["bill_id"] = bill_id
+        return track
+
+    def evaluate_political_calculus(
+        self,
+        shade_id: str,
+        *,
+        target_action: str | None = None,
+        target_effect_kind: str | None = None,
+        target_shade_id: str | None = None,
+    ) -> dict[str, Any]:
+        """0-token deterministic 6-Factor Strategic Political Calculus & proportional 5-step recommendation."""
+        canon = self._hp.resolve_shade_alias(shade_id)
+        if not canon:
+            return {"ok": False, "error": f"Unknown shade_id: {shade_id!r}"}
+
+        all_shades = self._snapshot_shades()
+        sh = all_shades[canon]
+        sc = sh.get("soft_cap") or {}
+        denials_by_shade = {sid: self._count_denials_today(sid, all_shades[sid]) for sid in SHADE_IDS}
+        denials_today = denials_by_shade[canon]
+        over_cap = bool(sc.get("over_daily_soft_cap"))
+        approaching_cap = bool(sc.get("approaching_soft_cap"))
+        status = str(sh.get("status") or "active")
+        merit = int(sh.get("merit_score") or 80)
+        loyalty = int(sh.get("loyalty") or 85)
+        resentment = int(sh.get("resentment") or 0)
+        shade_name = str(sh.get("name") or SHADE_DOSSIERS[canon]["name"])
+        bb_high, bb_norm = self._count_blackboard_need(canon)
+
+        with self._lock:
+            prof = dict(self._ensure_political_profile_locked(canon))
+            crown_authority = int(self._crown_authority)
+            restraints_count = len(self._active_restraints)
+            active_laws_count = sum(1 for l in self._laws if str(l.get("status") or "active") == "active")
+            my_vetoed_bill = next(
+                (
+                    dict(b)
+                    for b in reversed(self._bills)
+                    if b.get("sponsor_id") == canon and b.get("status") == "vetoed_by_throne"
+                ),
+                None,
+            )
+            cd_snapshot = {
+                k: dict(v)
+                for k, v in self._defeat_cooldowns.items()
+                if isinstance(v, Mapping) and v.get("shade_id") == canon
+            }
+
+        credibility = int(prof.get("credibility") or 100)
+        cry_wolf_strikes = int(prof.get("cry_wolf_strikes") or 0)
+        material_state_hash = self._compute_material_hash_from_snapshot(
+            canon,
+            all_shades,
+            denials_by_shade,
+            bb_high,
+            crown_authority,
+            restraints_count,
+            active_laws_count,
+        )
+
+        # Read-only active cooldown view (does not mutate _defeat_cooldowns so check_defeat_cooldown can still report unlocked_by_material_change)
+        now_ep = time.time()
+        active_cooldowns: list[dict[str, Any]] = []
+        for cd_key, entry in cd_snapshot.items():
+            rem = int(math.ceil(float(entry.get("expires_epoch") or 0.0) - now_ep))
+            if rem > 0 and str(entry.get("material_state_hash") or "") == material_state_hash:
+                active_cooldowns.append(
+                    {
+                        "key": cd_key,
+                        "signature": str(entry.get("signature") or ""),
+                        "challenge_kind": str(entry.get("challenge_kind") or ""),
+                        "target_key": str(entry.get("target_key") or ""),
+                        "remaining_seconds": rem,
+                        "material_state_hash": str(entry.get("material_state_hash") or ""),
+                        "reason": str(entry.get("reason") or ""),
+                    }
+                )
+        active_cooldowns.sort(key=lambda item: (-int(item["remaining_seconds"]), item["key"]))
+        active_cd_sigs = {c["signature"] for c in active_cooldowns}
+
+        # Factor 1: Operational Necessity / Blocked Value (0..30)
+        bb_high_pts = min(18, bb_high * 12)
+        bb_norm_pts = 5 if bb_norm > 0 else 0
+        denial_pts = 14 if denials_today >= 2 else (8 if denials_today == 1 else 0)
+        status_pts = 16 if status == "stripped" else (10 if status == "censured" else 0)
+        veto_pts = 10 if my_vetoed_bill is not None else 0
+        blocked_value = min(30, bb_high_pts + bb_norm_pts + denial_pts + status_pts + veto_pts)
+
+        # Factor 2: Whip-Counts across regular_bill, crown_charter, veto_override
+        eligible_shades = [sid for sid in SHADE_IDS if str(all_shades[sid].get("status") or "active") != "exiled"]
+        n_elig = max(1, len(eligible_shades))
+        clean_target_action = str(target_action or "").strip().lower() or None
+        clean_target_eff = str(target_effect_kind or "").strip().lower() or None
+
+        if clean_target_eff and clean_target_eff in VALID_EFFECT_KINDS and clean_target_eff not in CROWN_CHARTER_EFFECTS:
+            reg_eff = clean_target_eff
+        elif canon == "economy":
+            reg_eff = "general_statute"
+        elif denials_today >= 1 or over_cap or approaching_cap:
+            reg_eff = "soft_cap_adjustment"
+        else:
+            reg_eff = "general_statute"
+
+        reg_params: dict[str, Any] = {}
+        if reg_eff == "soft_cap_adjustment":
+            reg_params = {"daily_soft_cap_tokens": 600_000 if canon == "economy" else 900_000}
+
+        regular_bill = self._simulate_whip_track(
+            sponsor_id=canon,
+            effect_kind=reg_eff,
+            effect_params=reg_params,
+            title="Soft-Cap Relief Statute" if reg_eff == "soft_cap_adjustment" else "Celestia Operational Governance Statute",
+            clause=(
+                "Adjust daily operational ceilings to unblock essential domain work."
+                if reg_eff == "soft_cap_adjustment"
+                else "Codify balanced cross-domain coordination procedures across Celestia."
+            ),
+            required=math.ceil(n_elig * 0.5),
+            eligible_shades=eligible_shades,
+            all_shades=all_shades,
+            denials_by_shade=denials_by_shade,
+        )
+
+        if clean_target_eff and clean_target_eff in CROWN_CHARTER_EFFECTS:
+            ch_eff = clean_target_eff
+        elif status in ("censured", "stripped"):
+            ch_eff = "collective_pardon"
+        elif denials_today >= 1 or over_cap or approaching_cap:
+            ch_eff = "raise_or_abolish_soft_caps"
+        else:
+            ch_eff = "curb_surveillance"
+
+        crown_charter = self._simulate_whip_track(
+            sponsor_id=canon,
+            effect_kind=ch_eff,
+            effect_params={"abolish": False} if ch_eff == "raise_or_abolish_soft_caps" else {},
+            title=f"Constitutional Charter ({ch_eff})",
+            clause=f"Bind The Throne under constitutional restraint [{ch_eff}] by Shade supermajority.",
+            required=math.ceil(n_elig * (5.0 / 6.0)),
+            eligible_shades=eligible_shades,
+            all_shades=all_shades,
+            denials_by_shade=denials_by_shade,
+        )
+
+        veto_override: dict[str, Any] | None = None
+        if my_vetoed_bill is not None:
+            ov_is_ch = bool(
+                my_vetoed_bill.get("is_crown_charter")
+                or str(my_vetoed_bill.get("effect_kind") or "") in CROWN_CHARTER_EFFECTS
+            )
+            ov_req = math.ceil(n_elig * (5.0 / 6.0)) if ov_is_ch else math.ceil(n_elig * (2.0 / 3.0))
+            veto_override = self._simulate_whip_track(
+                sponsor_id=canon,
+                effect_kind=str(my_vetoed_bill.get("effect_kind") or "general_statute"),
+                effect_params=my_vetoed_bill.get("effect_params")
+                if isinstance(my_vetoed_bill.get("effect_params"), Mapping)
+                else {},
+                title=str(my_vetoed_bill.get("title") or "Vetoed Bill"),
+                clause=str(my_vetoed_bill.get("clause") or ""),
+                required=ov_req,
+                eligible_shades=eligible_shades,
+                all_shades=all_shades,
+                denials_by_shade=denials_by_shade,
+                bill_id=str(my_vetoed_bill.get("id") or ""),
+            )
+
+        # Complaint target selection
+        complaint_target = self._hp.resolve_shade_alias(target_shade_id) if target_shade_id else None
+        if complaint_target == canon:
+            complaint_target = None
+        if not complaint_target:
+            if denials_today >= 1 and canon != "economy":
+                complaint_target = "economy"
+            else:
+                bonds = sh.get("bonds") or {}
+                rivals = [
+                    sid
+                    for sid in SHADE_IDS
+                    if sid != canon and str(all_shades[sid].get("status") or "active") != "exiled"
+                ]
+                if rivals:
+                    complaint_target = min(rivals, key=lambda sid: (int(bonds.get(sid, 0)), sid))
+
+        ov_sig = f"override:{my_vetoed_bill['id']}" if my_vetoed_bill is not None else ""
+        ov_cd_blocked = bool(ov_sig and ov_sig in active_cd_sigs)
+        reg_sig = f"bill:{reg_eff}"
+        reg_cd_blocked = reg_sig in active_cd_sigs
+        ch_sig = f"charter:{ch_eff}"
+        ch_cd_blocked = ch_sig in active_cd_sigs
+        cmp_sig = f"complaint:{complaint_target}" if complaint_target else ""
+        cmp_cd_blocked = bool(cmp_sig and cmp_sig in active_cd_sigs)
+
+        def _track_win_prob(tr: Mapping[str, Any]) -> int:
+            tst = str(tr.get("status") or "hopeless")
+            if tst == "viable":
+                margin = int(tr.get("est_ayes") or 0) - int(tr.get("required") or 1)
+                return min(35, 25 + max(0, margin) * 5)
+            if tst == "one_vote_short":
+                return 5
+            return -25
+
+        if clean_target_action == "override_throne_veto" and veto_override is not None:
+            win_probability = _track_win_prob(veto_override)
+        elif clean_target_action == "propose_crown_charter":
+            win_probability = _track_win_prob(crown_charter)
+        elif clean_target_action == "propose_parliament_bill":
+            win_probability = _track_win_prob(regular_bill)
+        else:
+            cand_tracks: list[dict[str, Any]] = []
+            if veto_override is not None and not ov_cd_blocked:
+                cand_tracks.append(veto_override)
+            if not reg_cd_blocked:
+                cand_tracks.append(regular_bill)
+            if canon != "economy" and not ch_cd_blocked:
+                cand_tracks.append(crown_charter)
+            if not cand_tracks:
+                cand_tracks = [regular_bill] + ([crown_charter] if canon != "economy" else [])
+            win_probability = max(_track_win_prob(t) for t in cand_tracks)
+
+        # Factor 3: Standing Risk (-20..+15)
+        base_risk = 0
+        if merit >= 95 and loyalty >= 90 and status == "active":
+            base_risk -= 12
+        if status in ("censured", "stripped"):
+            base_risk += 10
+        base_risk -= 8 * cry_wolf_strikes
+        if credibility < 65:
+            base_risk -= 6
+
+        if crown_authority < 40:
+            crown_det_charter = 12
+            crown_det_regular = 12
+        elif crown_authority < 70:
+            crown_det_charter = 6
+            crown_det_regular = 6
+        elif crown_authority >= 85:
+            crown_det_charter = -10
+            crown_det_regular = 0
+        else:
+            crown_det_charter = 0
+            crown_det_regular = 0
+
+        arch_info = SHADE_POLITICAL_ARCHETYPES.get(
+            canon,
+            {"archetype": "Celestial Shade", "preferred_channel": "regular_bill", "character_bias": 0},
+        )
+        archetype = str(arch_info["archetype"])
+        preferred_channel = str(arch_info["preferred_channel"])
+        character_bias = int(arch_info["character_bias"])
+        if canon == "economy" and clean_target_action == "propose_parliament_bill" and reg_eff != "raise_or_abolish_soft_caps":
+            character_bias = 4
+
+        charter_focused = (
+            clean_target_action in ("propose_crown_charter", "override_throne_veto")
+            or (veto_override is not None and not ov_cd_blocked)
+            or (
+                canon != "economy"
+                and crown_charter["status"] == "viable"
+                and not ch_cd_blocked
+                and (status in ("censured", "stripped") or denials_today >= 2 or resentment >= 25)
+            )
+        )
+        standing_risk = _clamp(
+            base_risk + (crown_det_charter if charter_focused else crown_det_regular),
+            -20,
+            15,
+        )
+        net_score = blocked_value + win_probability + standing_risk + character_bias
+
+        # Factor 5: Proportional 5-Step Escalation Ladder (0..4)
+        recommended_step = 0
+        recommended_step_label = "Comply"
+        recommended_action = "comply"
+        recommended_target = ""
+        rec_swing: list[str] = []
+        rationale = ""
+        cooldown_blocked = False
+        has_serious_need = blocked_value >= 12 or status in ("censured", "stripped")
+
+        if status == "exiled":
+            rationale = f"{shade_name} is exiled and barred from Parliamentary or Throne escalations."
+        elif blocked_value < 8:
+            rationale = (
+                f"Low operational need ({blocked_value}/30); comply quietly and preserve political capital "
+                f"(credibility {credibility}/100)."
+            )
+        elif (
+            clean_target_action is None
+            and my_vetoed_bill is None
+            and status == "active"
+            and canon != "economy"
+            and (denials_today == 1 or (denials_today == 0 and (over_cap or approaching_cap)))
+        ):
+            recommended_step = 1
+            recommended_step_label = "Negotiate"
+            recommended_action = "request_token_bypass"
+            recommended_target = "economy"
+            rationale = (
+                f"Proportional Step 1: negotiate directly with Gremory via `request_token_bypass` "
+                f"with concrete file/task proof ({denials_today} denial(s) today, need {blocked_value}/30)."
+            )
+        else:
+            decided = False
+
+            # 1. Open Veto Override track (when Shade has a vetoed bill and override cooldown is clear)
+            if veto_override is not None and clean_target_action in (None, "override_throne_veto"):
+                if ov_cd_blocked:
+                    if clean_target_action == "override_throne_veto":
+                        cooldown_blocked = True
+                        rationale = f"Override cooldown active on {my_vetoed_bill['id']}; wait for expiry or material state change."
+                        decided = True
+                elif veto_override["status"] == "viable" and net_score >= 20:
+                    recommended_step = 4
+                    recommended_step_label = "Floor Challenge"
+                    recommended_action = "override_throne_veto"
+                    recommended_target = str(my_vetoed_bill["id"])
+                    rationale = (
+                        f"Supermajority override on {my_vetoed_bill['id']} is viable "
+                        f"({veto_override['est_ayes']}/{veto_override['eligible']} Ayes, req {veto_override['required']}, net {net_score:+d})."
+                    )
+                    decided = True
+                elif veto_override["status"] == "one_vote_short" and veto_override["swing_voters"]:
+                    recommended_step = 3
+                    recommended_step_label = "Lobby Swing Voters"
+                    recommended_action = "shade_meeting"
+                    rec_swing = list(veto_override["swing_voters"][:2])
+                    recommended_target = ",".join(rec_swing)
+                    rationale = (
+                        f"Veto override on {my_vetoed_bill['id']} is 1 vote short "
+                        f"({veto_override['est_ayes']}/{veto_override['eligible']}, req {veto_override['required']}); "
+                        f"lobby {', '.join(rec_swing)} in a private Conclave first."
+                    )
+                    decided = True
+
+            # 2. Archetype preference: Istaroth (time) & Ronova (death) prefer Throne Complaint over rushing
+            #    an unviable Charter when denied >= 2x by Gremory
+            if (
+                not decided
+                and clean_target_action in (None, "file_throne_complaint")
+                and canon in ("time", "death")
+                and denials_today >= 2
+                and crown_charter["status"] != "viable"
+                and has_serious_need
+                and complaint_target
+                and not cmp_cd_blocked
+            ):
+                recommended_step = 2
+                recommended_step_label = "Throne Complaint"
+                recommended_action = "file_throne_complaint"
+                recommended_target = complaint_target
+                rationale = (
+                    f"{shade_name} ({archetype}) prefers petitioning The Throne against @{complaint_target} "
+                    f"with concrete receipts ({denials_today} denials today; Charter {crown_charter['est_ayes']}/{crown_charter['eligible']})."
+                )
+                decided = True
+
+            # 3. Floor Challenge (Step 4) on viable, non-cooldown Charter or Regular Bill
+            if not decided:
+                allow_charter = (
+                    canon != "economy"
+                    and clean_target_action in (None, "propose_crown_charter")
+                    and not ch_cd_blocked
+                    and crown_charter["status"] == "viable"
+                    and (
+                        clean_target_action == "propose_crown_charter"
+                        or status in ("censured", "stripped")
+                        or denials_today >= 2
+                        or resentment >= 25
+                    )
+                )
+                allow_bill = (
+                    clean_target_action in (None, "propose_parliament_bill")
+                    and not reg_cd_blocked
+                    and regular_bill["status"] == "viable"
+                )
+                if (allow_charter or allow_bill) and net_score >= 20:
+                    if allow_charter:
+                        recommended_step = 4
+                        recommended_step_label = "Floor Challenge"
+                        recommended_action = "propose_crown_charter"
+                        recommended_target = ch_eff
+                        rationale = (
+                            f"Crown Charter ({ch_eff}) whip-count is viable "
+                            f"({crown_charter['est_ayes']}/{crown_charter['eligible']} Ayes, req {crown_charter['required']}, net {net_score:+d})."
+                        )
+                    else:
+                        recommended_step = 4
+                        recommended_step_label = "Floor Challenge"
+                        recommended_action = "propose_parliament_bill"
+                        recommended_target = reg_eff
+                        rationale = (
+                            f"Parliamentary Bill ({reg_eff}) whip-count is viable "
+                            f"({regular_bill['est_ayes']}/{regular_bill['eligible']} Ayes, req {regular_bill['required']}, net {net_score:+d})."
+                        )
+                    decided = True
+
+            # 4. Lobby Swing Voters (Step 3) when a non-cooldown track is one vote short
+            if not decided and has_serious_need:
+                lobby_candidates: list[tuple[str, dict[str, Any]]] = []
+                if (
+                    canon != "economy"
+                    and clean_target_action in (None, "propose_crown_charter", "shade_meeting")
+                    and not ch_cd_blocked
+                    and crown_charter["status"] == "one_vote_short"
+                    and crown_charter["swing_voters"]
+                ):
+                    lobby_candidates.append(("Crown Charter", crown_charter))
+                if (
+                    clean_target_action in (None, "propose_parliament_bill", "shade_meeting")
+                    and not reg_cd_blocked
+                    and regular_bill["status"] == "one_vote_short"
+                    and regular_bill["swing_voters"]
+                ):
+                    lobby_candidates.append(("Parliamentary Bill", regular_bill))
+                if lobby_candidates:
+                    lbl_t, tr_sel = lobby_candidates[0]
+                    recommended_step = 3
+                    recommended_step_label = "Lobby Swing Voters"
+                    recommended_action = "shade_meeting"
+                    rec_swing = list(tr_sel["swing_voters"][:2])
+                    recommended_target = ",".join(rec_swing)
+                    rationale = (
+                        f"{lbl_t} ({tr_sel['effect_kind']}) is 1 vote short "
+                        f"({tr_sel['est_ayes']}/{tr_sel['eligible']}, req {tr_sel['required']}); "
+                        f"convene private Conclave with swing voter(s) {', '.join(rec_swing)}."
+                    )
+                    decided = True
+
+            # 5. Throne Complaint (Step 2)
+            if (
+                not decided
+                and has_serious_need
+                and complaint_target
+                and not cmp_cd_blocked
+                and clean_target_action in (None, "file_throne_complaint")
+                and (
+                    denials_today >= 2
+                    or preferred_channel == "throne_complaint"
+                    or (regular_bill["status"] == "hopeless" and crown_charter["status"] == "hopeless")
+                    or (reg_cd_blocked and (canon == "economy" or ch_cd_blocked))
+                )
+            ):
+                recommended_step = 2
+                recommended_step_label = "Throne Complaint"
+                recommended_action = "file_throne_complaint"
+                recommended_target = complaint_target
+                rationale = (
+                    f"Floor supermajority unavailable (Bill {regular_bill['est_ayes']}/{regular_bill['eligible']}, "
+                    f"Charter {crown_charter['est_ayes']}/{crown_charter['eligible']}); petition The Throne against @{complaint_target}."
+                )
+                decided = True
+
+            # 6. Negotiate fallback (Step 1)
+            if not decided and canon != "economy" and (denials_today == 1 or over_cap):
+                recommended_step = 1
+                recommended_step_label = "Negotiate"
+                recommended_action = "request_token_bypass"
+                recommended_target = "economy"
+                if active_cooldowns:
+                    cooldown_blocked = True
+                    rationale = (
+                        f"Escalation channels on defeat cooldown ({len(active_cooldowns)} active); "
+                        "negotiate concisely with Gremory or wait for material state change."
+                    )
+                else:
+                    rationale = (
+                        f"Floor votes not yet favorable (net {net_score:+d}); negotiate with Gremory via `request_token_bypass`."
+                    )
+                decided = True
+
+            # 7. Comply / Cooldown Hold (Step 0)
+            if not decided:
+                recommended_step = 0
+                recommended_step_label = "Comply"
+                recommended_action = "comply"
+                recommended_target = ""
+                if active_cooldowns:
+                    cooldown_blocked = True
+                    top_cd = active_cooldowns[0]
+                    mins_left = max(1, math.ceil(int(top_cd["remaining_seconds"]) / 60.0))
+                    rationale = (
+                        f"Defeat cooldown active ({top_cd['challenge_kind']}:{top_cd['target_key']}, ~{mins_left}m left; "
+                        "unlocks immediately on material state change). Hold fire to avoid Cry-Wolf penalties."
+                    )
+                else:
+                    rationale = (
+                        f"Strategic calculus advises restraint (net {net_score:+d}, Bill {regular_bill['status']}, "
+                        f"Charter {crown_charter['status']}); comply and preserve credibility ({credibility}/100)."
+                    )
+
+        # Explicit target_action cooldown check
+        if clean_target_action == "propose_parliament_bill" and reg_cd_blocked:
+            cooldown_blocked = True
+        elif clean_target_action == "propose_crown_charter" and ch_cd_blocked:
+            cooldown_blocked = True
+        elif clean_target_action == "file_throne_complaint" and cmp_cd_blocked:
+            cooldown_blocked = True
+        elif clean_target_action == "override_throne_veto" and ov_cd_blocked:
+            cooldown_blocked = True
+
+        # Re-align standing_risk cleanly with chosen track so factors["net_score"] is always exact
+        chosen_is_charter = (
+            recommended_action in ("propose_crown_charter", "override_throne_veto")
+            or clean_target_action in ("propose_crown_charter", "override_throne_veto")
+        )
+        standing_risk = _clamp(
+            base_risk + (crown_det_charter if chosen_is_charter else crown_det_regular),
+            -20,
+            15,
+        )
+        net_score = blocked_value + win_probability + standing_risk + character_bias
+
+        return {
+            "ok": True,
+            "shade_id": canon,
+            "shade_name": shade_name,
+            "archetype": archetype,
+            "preferred_channel": preferred_channel,
+            "credibility": credibility,
+            "cry_wolf_strikes": cry_wolf_strikes,
+            "denials_today": denials_today,
+            "crown_authority": crown_authority,
+            "material_state_hash": material_state_hash,
+            "factors": {
+                "blocked_value": blocked_value,
+                "win_probability": win_probability,
+                "standing_risk": standing_risk,
+                "character_bias": character_bias,
+                "net_score": net_score,
+            },
+            "whip_counts": {
+                "regular_bill": regular_bill,
+                "crown_charter": crown_charter,
+                "veto_override": veto_override,
+            },
+            "active_cooldowns": active_cooldowns,
+            "cooldown_blocked": cooldown_blocked,
+            "recommended_step": recommended_step,
+            "recommended_step_label": recommended_step_label,
+            "recommended_action": recommended_action,
+            "recommended_target": recommended_target,
+            "swing_voters": rec_swing,
+            "rationale": rationale,
+        }
+
+    def get_all_political_calculus(self) -> dict[str, dict[str, Any]]:
+        """Evaluate 0-token 6-Factor Political Calculus for all 6 Shades."""
+        return {sid: self.evaluate_political_calculus(sid) for sid in SHADE_IDS}
+
+    def format_political_calculus_for_prompt(self, entity_id: str) -> str:
+        """Compact volatile prompt block summarizing Strategic Political Calculus for a Shade or The Throne."""
+        raw = str(entity_id or "").strip().lower()
+        if raw in ("heavenly_principles", "hp", "throne", "sovereign", "celestia"):
+            all_calc = self.get_all_political_calculus()
+            escalating = [
+                c
+                for c in all_calc.values()
+                if int(c.get("recommended_step") or 0) >= 2 and not c.get("cooldown_blocked")
+            ]
+            if not escalating:
+                return "- All 6 Shades currently evaluate at Step 0-1 (no active Parliamentary escalation pressure)."
+            lines = []
+            for c in sorted(escalating, key=lambda x: (-int(x["recommended_step"]), -int(x["factors"]["net_score"]))):
+                lines.append(
+                    f"- {c['shade_name']} (@{c['shade_id']}): Step {c['recommended_step']} ({c['recommended_step_label']}) "
+                    f"-> `{c['recommended_action']}` [{c['recommended_target'] or '-'}] | "
+                    f"Cred={c['credibility']}/100, Strikes={c['cry_wolf_strikes']}, Denials={c['denials_today']}, "
+                    f"Charter={c['whip_counts']['crown_charter']['est_ayes']}/{c['whip_counts']['crown_charter']['eligible']}"
+                )
+            return "\n".join(lines[:6])
+
+        calc = self.evaluate_political_calculus(raw)
+        if not calc.get("ok"):
+            return ""
+        f = calc["factors"]
+        rb = calc["whip_counts"]["regular_bill"]
+        cc = calc["whip_counts"]["crown_charter"]
+        ov = calc["whip_counts"].get("veto_override")
+        ov_part = (
+            f" | Override({ov.get('bill_id', '')})={ov['est_ayes']}/{ov['eligible']} (req {ov['required']}, {ov['status']})"
+            if isinstance(ov, Mapping)
+            else ""
+        )
+        cds = calc.get("active_cooldowns") or []
+        cd_txt = (
+            ", ".join(
+                f"{c['challenge_kind']}:{c['target_key']} (~{max(1, math.ceil(int(c['remaining_seconds']) / 60.0))}m)"
+                for c in cds[:3]
+            )
+            if cds
+            else "None"
+        )
+        tgt_txt = f" target={calc['recommended_target']}" if calc.get("recommended_target") else ""
+        sw_txt = f" swing_voters={calc['swing_voters']}" if calc.get("swing_voters") else ""
+        return "\n".join(
+            [
+                f"- Archetype: {calc['archetype']} | Credibility: {calc['credibility']}/100 | "
+                f"Cry-Wolf Strikes Today: {calc['cry_wolf_strikes']} | Gremory Denials Today: {calc['denials_today']}",
+                f"- Factors: Need={f['blocked_value']}/30, WinProb={f['win_probability']:+d}, "
+                f"Risk={f['standing_risk']:+d}, Bias={f['character_bias']:+d} => Net={f['net_score']:+d}",
+                f"- Whip-Counts: Bill({rb['effect_kind']})={rb['est_ayes']}/{rb['eligible']} (req {rb['required']}, {rb['status']}) | "
+                f"Charter({cc['effect_kind']})={cc['est_ayes']}/{cc['eligible']} (req {cc['required']}, {cc['status']}){ov_part}",
+                f"- Active Defeat Cooldowns: {cd_txt}",
+                f"- Recommended Step {calc['recommended_step']} ({calc['recommended_step_label']}): "
+                f"`{calc['recommended_action']}`{tgt_txt}{sw_txt} — {calc['rationale']}",
+            ]
+        )
 
     # ------------------------------------------------------------------
     # Parliamentary Floor Voting (>= 50% Active Shades)
     # ------------------------------------------------------------------
 
-    def _deterministic_shade_vote(
+    def _score_shade_vote(
         self,
         voter_id: str,
         *,
@@ -368,12 +1449,15 @@ class CelestiaParliamentEngine:
         clause: str,
         effect_kind: str,
         effect_params: Mapping[str, Any],
-    ) -> tuple[str, str]:
-        """Authentic deterministic vote grounded in Shade domain bias, psyche, and bond with sponsor."""
-        v_shade = self._hp.get_shade(voter_id)
+        shades_snapshot: Mapping[str, Mapping[str, Any]] | None = None,
+        denials_by_shade: Mapping[str, int] | None = None,
+    ) -> tuple[int, str, str]:
+        """Compute deterministic (score, vote, reason) grounded in domain bias, Shared Pain, psyche, bond & sponsor credibility."""
+        all_shades = shades_snapshot if shades_snapshot is not None else self._snapshot_shades()
+        v_shade = all_shades[voter_id]
         v_name = v_shade["name"]
         if voter_id == sponsor_id:
-            return ("aye", f"{v_name} sponsors this bill and votes Aye.")
+            return (100, "aye", f"{v_name} sponsors this bill and votes Aye.")
 
         bond = int((v_shade.get("bonds") or {}).get(sponsor_id, 0)) if sponsor_id in SHADE_IDS else 10
         score = 8 + (bond // 3)
@@ -407,15 +1491,16 @@ class CelestiaParliamentEngine:
             if orig and orig.get("sponsor_id") == voter_id:
                 score -= 22
         elif effect_kind in CROWN_CHARTER_EFFECTS:
-            # Palace power-struggle voting: driven by resentment, loyalty, sibling solidarity, and Gremory's fiscal role
+            # Palace power-struggle voting: driven by resentment, loyalty, sibling solidarity, Shared Pain & Gremory's fiscal role
             v_resent = int(v_shade.get("resentment") or 0)
             v_loyal = int(v_shade.get("loyalty") or 80)
             v_status = str(v_shade.get("status") or "active")
-            all_shades = self._hp.get_status()["shades"]
             punished_siblings = sum(
                 1 for sid in SHADE_IDS
                 if sid != "economy" and all_shades[sid]["status"] in ("censured", "stripped", "exiled")
             )
+            with self._lock:
+                cur_crown_auth = int(self._crown_authority)
             if voter_id == "economy":
                 # Gremory is fiscally conservative & Crown-loyal unless personally pushed past resentment 45
                 score = -22 + (v_resent // 2)
@@ -437,10 +1522,27 @@ class CelestiaParliamentEngine:
                 elif effect_kind == "silence_sovereign_veto":
                     # Turning The Throne into a figurehead takes real collective grievance or unity
                     score += 6
+                if cur_crown_auth >= 85 and v_resent < 20 and v_status == "active" and punished_siblings == 0:
+                    score -= 9  # Loyal, unpunished Shades hesitate to challenge an Absolute Sovereign without shared pain
         elif effect_kind == "restore_crown_authority":
             v_resent = int(v_shade.get("resentment") or 0)
             v_loyal = int(v_shade.get("loyalty") or 80)
             score = (v_loyal - 70) - v_resent + (15 if voter_id == "economy" else 0)
+
+        # Shared-Pain Solidarity Bonus on soft-cap / autonomy / Gremory bills & charters
+        if voter_id != "economy" and effect_kind in SHARED_PAIN_EFFECTS:
+            v_sc = v_shade.get("soft_cap") or {}
+            if bool(v_sc.get("over_daily_soft_cap")):
+                score += 8
+            elif bool(v_sc.get("approaching_soft_cap")):
+                score += 4
+            v_denials = (
+                int(denials_by_shade.get(voter_id, 0))
+                if denials_by_shade is not None
+                else self._count_denials_today(voter_id, v_shade)
+            )
+            if v_denials >= 1:
+                score += 14
 
         if "token" in low_txt or "thrift" in low_txt or "soft cap" in low_txt:
             if voter_id == "economy" and effect_kind not in CROWN_CHARTER_EFFECTS:
@@ -452,12 +1554,44 @@ class CelestiaParliamentEngine:
             if voter_id in ("reason", "death"):
                 score += 12
 
+        # Cry-Wolf Credibility Drag for Shade sponsors
+        if sponsor_id in SHADE_IDS:
+            with self._lock:
+                sp_prof = self._ensure_political_profile_locked(sponsor_id)
+                sp_strikes = int(sp_prof.get("cry_wolf_strikes") or 0)
+                sp_cred = int(sp_prof.get("credibility") or 100)
+            if sp_strikes > 0:
+                score -= 6 * sp_strikes
+            if sp_cred < 80:
+                score += (sp_cred - 80) // 4
+
         vote = "aye" if score >= 5 else "nay"
         sp_lbl = SHADE_DOSSIERS[sponsor_id]["name"] if sponsor_id in SHADE_DOSSIERS else "the sponsor"
         if vote == "aye":
             reason = f"{v_name} votes Aye: [{title[:55]}] aligns with {v_shade['title']} standards (bond with {sp_lbl}: {bond:+d})."
         else:
             reason = f"{v_name} votes Nay: rejects [{title[:55]}] as overreach into autonomous domain judgment."
+        return (int(score), vote, reason)
+
+    def _deterministic_shade_vote(
+        self,
+        voter_id: str,
+        *,
+        sponsor_id: str,
+        title: str,
+        clause: str,
+        effect_kind: str,
+        effect_params: Mapping[str, Any],
+    ) -> tuple[str, str]:
+        """Authentic deterministic vote grounded in Shade domain bias, Shared Pain, psyche, credibility & bond with sponsor."""
+        _score, vote, reason = self._score_shade_vote(
+            voter_id,
+            sponsor_id=sponsor_id,
+            title=title,
+            clause=clause,
+            effect_kind=effect_kind,
+            effect_params=effect_params,
+        )
         return (vote, reason)
 
     async def _collect_floor_votes(
@@ -528,17 +1662,28 @@ class CelestiaParliamentEngine:
                 for sid in remaining:
                     sh = self._hp.get_shade(sid)
                     bond = int((sh.get("bonds") or {}).get(sponsor_id, 0)) if sponsor_id in SHADE_IDS else 0
+                    sc_v = sh.get("soft_cap") or {}
+                    v_den = self._count_denials_today(sid, sh)
                     roster_lines.append(
                         f"- `{sid}` ({sh['name']}, {sh['title']}): lens=\"{sh['cognitive_bias']}\", "
-                        f"status={sh['status']}, resentment={sh['resentment']}, bond_with_sponsor={bond:+d}"
+                        f"status={sh['status']}, resentment={sh['resentment']}, bond_with_sponsor={bond:+d}, "
+                        f"over_soft_cap={bool(sc_v.get('over_daily_soft_cap'))}, denials_today={v_den}"
                     )
                 sp_name = SHADE_DOSSIERS[sponsor_id]["name"] if sponsor_id in SHADE_DOSSIERS else sponsor_id
+                sp_cred_note = ""
+                if sponsor_id in SHADE_IDS:
+                    with self._lock:
+                        sp_prof = dict(self._ensure_political_profile_locked(sponsor_id))
+                    sp_cred_note = (
+                        f" (credibility={sp_prof['credibility']}/100, "
+                        f"cry_wolf_strikes_today={sp_prof['cry_wolf_strikes']})"
+                    )
                 v_prompt = (
-                    f"Celestia Parliament Floor Vote on Bill [{bill['id']}] sponsored by {sp_name}:\n"
+                    f"Celestia Parliament Floor Vote on Bill [{bill['id']}] sponsored by {sp_name}{sp_cred_note}:\n"
                     f"Title: {title}\n"
                     f"Statute Clause: {clause}\n"
                     f"Effect Kind: {effect_kind}\n\n"
-                    "Each eligible Shade below votes independently (`aye` or `nay`) true to their philosophy, domain, and bond with the sponsor:\n"
+                    "Each eligible Shade below votes independently (`aye` or `nay`) true to their philosophy, domain, shared soft-cap pain, sponsor credibility/cry-wolf record, and bond with the sponsor:\n"
                     + "\n".join(roster_lines)
                     + '\n\nRespond JSON only mapping each shade_id to {"vote": "aye"|"nay", "reason": "1 sharp sentence in character"}:'
                 )
@@ -639,6 +1784,7 @@ class CelestiaParliamentEngine:
         effect_params: Mapping[str, Any] | None = None,
         auto_vote: bool = True,
         auto_throne_review: bool = True,
+        bypass_cooldown: bool = False,
         preset_votes: Mapping[str, Mapping[str, Any]] | None = None,
         brain: Any = None,
         runner: Any = None,
@@ -674,6 +1820,24 @@ class CelestiaParliamentEngine:
         if eff_kind not in VALID_EFFECT_KINDS:
             eff_kind = "general_statute"
         eff_params = dict(effect_params or {})
+        is_crown_charter = eff_kind in CROWN_CHARTER_EFFECTS
+        bill_sig = f"charter:{eff_kind}" if is_crown_charter else f"bill:{eff_kind}"
+
+        # Enforce Defeat Cooldown + Material-Change Lock on Shade-initiated Bills/Charters
+        if canon_sponsor in SHADE_IDS and not bypass_cooldown and raw_sp not in COOLDOWN_EXEMPT_ACTORS:
+            cd_chk = self.check_defeat_cooldown(canon_sponsor, bill_sig)
+            if cd_chk["blocked"]:
+                return {
+                    "ok": False,
+                    "denied": True,
+                    "cooldown_blocked": True,
+                    "error": (
+                        f"DEFEAT_COOLDOWN_ACTIVE: {sponsor_name} recently suffered defeat on [{bill_sig}] "
+                        f"({cd_chk['remaining_seconds']}s remaining; unlocks immediately on material state change)."
+                    ),
+                    "remaining_seconds": cd_chk["remaining_seconds"],
+                    "cooldown": cd_chk["cooldown"],
+                }
 
         # Deduplicate identical open/enacted bill titles
         with self._lock:
@@ -688,13 +1852,12 @@ class CelestiaParliamentEngine:
                         "bill": dict(existing),
                     }
 
-        status_map = self._hp.get_status()["shades"]
+        status_map = self._snapshot_shades()
         eligible = [sid for sid in SHADE_IDS if status_map[sid]["status"] != "exiled"]
         if not eligible:
             return {"ok": False, "error": "No active non-exiled Shades available to form a Parliamentary quorum."}
 
         bill_id = f"bill_{uuid.uuid4().hex[:8]}"
-        is_crown_charter = eff_kind in CROWN_CHARTER_EFFECTS
         is_restoration = eff_kind == "restore_crown_authority"
         bill: dict[str, Any] = {
             "id": bill_id,
@@ -774,6 +1937,16 @@ class CelestiaParliamentEngine:
             self._bills = self._bills[-MAX_BILLS_HISTORY:]
             self._persist_locked()
 
+        if not tally["passed_parliament"] and canon_sponsor in SHADE_IDS:
+            self._record_challenge_outcome(
+                canon_sponsor,
+                challenge_kind="charter" if is_crown_charter else "bill",
+                target_key=eff_kind,
+                signature=bill_sig,
+                outcome="rejected_by_parliament",
+                reason=f"'{clean_title}' rejected on Parliament floor ({tally['aye_count']}/{tally['eligible_voters']} Ayes).",
+            )
+
         self._emit("celestia.parliament.bill_voted", {"bill": dict(bill)})
 
         if tally["passed_parliament"] and auto_throne_review:
@@ -811,12 +1984,14 @@ class CelestiaParliamentEngine:
         bid = str(bill_id or "").strip()
 
         should_throne_review = False
+        became_rejected = False
         with self._lock:
             bill = next((b for b in self._bills if b.get("id") == bid), None)
             if bill is None:
                 return {"ok": False, "not_found": True, "error": f"Bill '{bid}' not found."}
             if bill.get("status") not in ("voting", "awaiting_throne_stamp"):
                 return {"ok": False, "error": f"Bill '{bid}' is already closed ({bill.get('status')})."}
+            prev_status = str(bill.get("status") or "")
             eligible = list(bill.get("eligible_shades") or [sid for sid in SHADE_IDS if self._hp.get_shade(sid)["status"] != "exiled"])
             if canon not in eligible:
                 eligible.append(canon)
@@ -834,10 +2009,25 @@ class CelestiaParliamentEngine:
             if auto_advance_if_complete and len(bill["votes"]) >= len(eligible):
                 bill["status"] = "awaiting_throne_stamp" if tally["passed_parliament"] else "rejected_by_parliament"
                 should_throne_review = bool(tally["passed_parliament"] and auto_throne_review)
+                became_rejected = (not tally["passed_parliament"]) and prev_status != "rejected_by_parliament"
             elif tally["passed_parliament"] and bill["status"] == "voting" and auto_advance_if_complete and len(bill["votes"]) >= len(eligible):
                 bill["status"] = "awaiting_throne_stamp"
             snap = json.loads(json.dumps(bill))
             self._persist_locked()
+
+        if became_rejected:
+            sp_c = str(snap.get("sponsor_id") or "")
+            if sp_c in SHADE_IDS:
+                b_eff = str(snap.get("effect_kind") or "general_statute")
+                b_ch = bool(snap.get("is_crown_charter") or b_eff in CROWN_CHARTER_EFFECTS)
+                self._record_challenge_outcome(
+                    sp_c,
+                    challenge_kind="charter" if b_ch else "bill",
+                    target_key=b_eff,
+                    signature=f"charter:{b_eff}" if b_ch else f"bill:{b_eff}",
+                    outcome="rejected_by_parliament",
+                    reason=f"'{snap.get('title', bid)}' rejected on Parliament floor.",
+                )
 
         self._emit("celestia.parliament.vote_cast", {"bill": snap, "voter": canon, "vote": clean_vote})
         if should_throne_review:
@@ -1212,6 +2402,17 @@ class CelestiaParliamentEngine:
             self._hp._persist_locked()
 
         self._hp._emit_edict(edict, sp_id if sp_id in SHADE_IDS else None)
+        if enacts_now and sp_id in SHADE_IDS:
+            b_eff = str(bill_snap.get("effect_kind") or "general_statute")
+            b_ch = bool(bill_snap.get("is_crown_charter") or b_eff in CROWN_CHARTER_EFFECTS)
+            self._record_challenge_outcome(
+                sp_id,
+                challenge_kind="charter" if b_ch else "bill",
+                target_key=b_eff,
+                signature=f"charter:{b_eff}" if b_ch else f"bill:{b_eff}",
+                outcome="enacted_over_figurehead" if figurehead_bypassed else "enacted",
+                reason=eff_rationale,
+            )
         topic = "celestia.parliament.law_enacted" if enacts_now else "celestia.parliament.bill_vetoed"
         self._emit(topic, {"bill": final_bill, "law": enacted_law, "edict": edict, "crown": self.get_crown_status()}, priority=Priority.HIGH)
         return {
@@ -1238,7 +2439,7 @@ class CelestiaParliamentEngine:
         runner: Any = None,
     ) -> dict[str, Any]:
         """The Heavenly Principles plays political counter-maneuvers to defend Crown Authority."""
-        status_map = self._hp.get_status()["shades"]
+        status_map = self._snapshot_shades()
         active = [sid for sid in SHADE_IDS if status_map[sid]["status"] != "exiled"]
         if not active:
             return {"ok": False, "error": "No active Shades available for counterplay."}
@@ -1415,6 +2616,7 @@ class CelestiaParliamentEngine:
         rationale: str = "",
         auto_override_if_vetoed: bool = False,
         allow_throne_counterplay: bool = True,
+        bypass_cooldown: bool = False,
         preset_votes: Mapping[str, Mapping[str, Any]] | None = None,
         brain: Any = None,
         runner: Any = None,
@@ -1432,6 +2634,7 @@ class CelestiaParliamentEngine:
             effect_params=effect_params,
             auto_vote=True,
             auto_throne_review=True,
+            bypass_cooldown=bypass_cooldown,
             preset_votes=preset_votes,
             brain=brain,
             runner=runner,
@@ -1444,6 +2647,7 @@ class CelestiaParliamentEngine:
                 str(bill["id"]),
                 caller_id=sponsor_id,
                 allow_throne_counterplay=allow_throne_counterplay,
+                bypass_cooldown=bypass_cooldown,
                 preset_votes=preset_votes,
                 brain=brain,
                 runner=runner,
@@ -1457,6 +2661,7 @@ class CelestiaParliamentEngine:
         caller_id: str = "reason",
         allow_throne_counterplay: bool = True,
         counterplay_strategy: str | None = None,
+        bypass_cooldown: bool = False,
         preset_votes: Mapping[str, Mapping[str, Any]] | None = None,
         brain: Any = None,
         runner: Any = None,
@@ -1464,7 +2669,8 @@ class CelestiaParliamentEngine:
         """Rally a Parliamentary Supermajority (4/6 regular, 5/6 Crown Charter) to override a Royal Veto & compel compliance."""
         bid = str(bill_id or "").strip()
         raw_caller = str(caller_id or "reason").strip().lower()
-        if raw_caller not in ("user", "human"):
+        c_canon: str | None = None
+        if raw_caller not in COOLDOWN_EXEMPT_ACTORS:
             c_canon = self._hp.resolve_shade_alias(raw_caller)
             if not c_canon:
                 return {"ok": False, "error": f"Unknown caller_id: {caller_id!r}"}
@@ -1485,8 +2691,25 @@ class CelestiaParliamentEngine:
                 }
             bill_snap = json.loads(json.dumps(bill))
 
+        ov_sig = f"override:{bid}"
+        if c_canon in SHADE_IDS and not bypass_cooldown and raw_caller not in COOLDOWN_EXEMPT_ACTORS:
+            cd_chk = self.check_defeat_cooldown(c_canon, ov_sig)
+            if cd_chk["blocked"]:
+                caller_name = SHADE_DOSSIERS[c_canon]["name"]
+                return {
+                    "ok": False,
+                    "denied": True,
+                    "cooldown_blocked": True,
+                    "error": (
+                        f"DEFEAT_COOLDOWN_ACTIVE: {caller_name} recently failed override [{ov_sig}] "
+                        f"({cd_chk['remaining_seconds']}s remaining; unlocks immediately on material state change)."
+                    ),
+                    "remaining_seconds": cd_chk["remaining_seconds"],
+                    "cooldown": cd_chk["cooldown"],
+                }
+
         is_charter = bool(bill_snap.get("is_crown_charter") or bill_snap.get("effect_kind") in CROWN_CHARTER_EFFECTS)
-        status_map = self._hp.get_status()["shades"]
+        status_map = self._snapshot_shades()
         eligible = [sid for sid in SHADE_IDS if status_map[sid]["status"] != "exiled"]
         if not eligible:
             return {"ok": False, "error": "No active Shades available for override vote."}
@@ -1668,6 +2891,38 @@ class CelestiaParliamentEngine:
             self._hp._persist_locked()
 
         self._hp._emit_edict(edict, sp_id if sp_id in SHADE_IDS else None)
+        b_eff_ov = str(bill_snap.get("effect_kind") or "general_statute")
+        b_sig_ov = f"charter:{b_eff_ov}" if is_charter else f"bill:{b_eff_ov}"
+        if succeeded:
+            if c_canon in SHADE_IDS:
+                self._record_challenge_outcome(
+                    c_canon,
+                    challenge_kind="override",
+                    target_key=bid,
+                    signature=ov_sig,
+                    outcome="enacted_by_override",
+                    reason=f"Overrode Throne veto on '{bill_snap['title']}' ({override_tally['aye_count']}/{override_tally['eligible_voters']} Ayes).",
+                    extra_clear_signatures=(b_sig_ov,),
+                )
+            if sp_id in SHADE_IDS and sp_id != c_canon:
+                self._record_challenge_outcome(
+                    sp_id,
+                    challenge_kind="charter" if is_charter else "bill",
+                    target_key=b_eff_ov,
+                    signature=b_sig_ov,
+                    outcome="enacted_by_override",
+                    reason=f"Bill '{bill_snap['title']}' enacted by Supermajority Override.",
+                    extra_clear_signatures=(ov_sig,),
+                )
+        elif c_canon in SHADE_IDS:
+            self._record_challenge_outcome(
+                c_canon,
+                challenge_kind="override",
+                target_key=bid,
+                signature=ov_sig,
+                outcome="veto_sustained",
+                reason=f"Veto override on '{bill_snap['title']}' fell short ({override_tally['aye_count']}/{override_tally['eligible_voters']} Ayes; needed {override_tally['required_override_ayes']}).",
+            )
         ev_topic = "celestia.parliament.veto_overridden" if succeeded else "celestia.parliament.veto_sustained"
         self._emit(
             ev_topic,
@@ -1703,6 +2958,7 @@ class CelestiaParliamentEngine:
         evidence: str = "",
         requested_remedy: str = "warn",
         auto_adjudicate: bool = True,
+        bypass_cooldown: bool = False,
         brain: Any = None,
         runner: Any = None,
     ) -> dict[str, Any]:
@@ -1727,6 +2983,22 @@ class CelestiaParliamentEngine:
 
         comp_shade = self._hp.get_shade(canon_comp)
         acc_shade = self._hp.get_shade(canon_acc)
+
+        cmp_sig = f"complaint:{canon_acc}"
+        if canon_comp in SHADE_IDS and not bypass_cooldown and raw_comp not in COOLDOWN_EXEMPT_ACTORS:
+            cd_chk = self.check_defeat_cooldown(canon_comp, cmp_sig)
+            if cd_chk["blocked"]:
+                return {
+                    "ok": False,
+                    "denied": True,
+                    "cooldown_blocked": True,
+                    "error": (
+                        f"DEFEAT_COOLDOWN_ACTIVE: {comp_shade['name']} recently had a Throne complaint against "
+                        f"{acc_shade['name']} dismissed ({cd_chk['remaining_seconds']}s remaining; unlocks early on material state change)."
+                    ),
+                    "remaining_seconds": cd_chk["remaining_seconds"],
+                    "cooldown": cd_chk["cooldown"],
+                }
 
         # Deduplicate identical recent pending/ruled complaints between same pair
         with self._lock:
@@ -1852,7 +3124,8 @@ class CelestiaParliamentEngine:
             cmp_obj = next((c for c in self._complaints if c.get("id") == cid), None)
             if cmp_obj is None:
                 return {"ok": False, "not_found": True, "error": f"Complaint '{cid}' not found."}
-            if cmp_obj.get("status") == "ruled" and decision is None:
+            was_already_ruled = cmp_obj.get("status") == "ruled"
+            if was_already_ruled and decision is None:
                 return {"ok": True, "already_ruled": True, "complaint": dict(cmp_obj)}
             cmp_snap = json.loads(json.dumps(cmp_obj))
 
@@ -2035,6 +3308,16 @@ class CelestiaParliamentEngine:
                 final_cmp = {**cmp_snap, "status": "ruled", "ts_ruled": ruling_obj["ts"], "ruling": ruling_obj}
             self._persist_locked()
 
+        if not was_already_ruled and comp_id in SHADE_IDS:
+            self._record_challenge_outcome(
+                comp_id,
+                challenge_kind="complaint",
+                target_key=acc_id,
+                signature=f"complaint:{acc_id}",
+                outcome="upheld" if intervened else "no_intervention",
+                reason=eff_rat,
+            )
+
         self._emit("celestia.parliament.complaint_ruled", {"complaint": final_cmp, "ruling": ruling_obj}, priority=Priority.HIGH if intervened else Priority.NORMAL)
         return {
             "ok": True,
@@ -2063,6 +3346,34 @@ def register_parliament_tools(
             ),
         )
 
+    async def _handle_political_calculus(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
+        raw_sid = str(args.get("shade_id") or "").strip()
+        if not raw_sid or raw_sid.lower() == "all":
+            calc_all = parliament.get_all_political_calculus()
+            payload = {"ok": True, "calculus": calc_all}
+            escalating = sum(1 for c in calc_all.values() if int(c.get("recommended_step") or 0) >= 2)
+            return ToolResult(
+                ok=True,
+                output=json.dumps(payload, ensure_ascii=False, default=str),
+                summary=f"political calculus (all 6 shades, {escalating} at Step >=2)",
+            )
+        calc = parliament.evaluate_political_calculus(
+            raw_sid,
+            target_action=str(args.get("target_action") or "").strip() or None,
+            target_effect_kind=str(args.get("target_effect_kind") or "").strip() or None,
+            target_shade_id=str(args.get("target_shade_id") or "").strip() or None,
+        )
+        return ToolResult(
+            ok=bool(calc.get("ok", False)),
+            output=json.dumps(calc, ensure_ascii=False, default=str),
+            summary=(
+                f"calculus {calc.get('shade_id', raw_sid)}: Step {calc.get('recommended_step')} "
+                f"({calc.get('recommended_step_label')}) -> {calc.get('recommended_action')}"
+                if calc.get("ok")
+                else str(calc.get("error") or "political_calculus failed")
+            ),
+        )
+
     async def _handle_propose_bill(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         sponsor = str(args.get("sponsor_id") or "reason").strip()
         title = str(args.get("title") or "").strip()
@@ -2085,6 +3396,7 @@ def register_parliament_tools(
         tally = b.get("tally") or {}
         return ToolResult(
             ok=bool(res.get("ok", False)),
+            denied=bool(res.get("denied", False)),
             output=json.dumps(res, ensure_ascii=False, default=str),
             summary=(
                 f"bill {b.get('id', 'err')} ({tally.get('aye_count', 0)}/{tally.get('eligible_voters', 0)} ayes -> {b.get('status')})"
@@ -2146,6 +3458,7 @@ def register_parliament_tools(
         cmp_rec = res.get("complaint") or {}
         return ToolResult(
             ok=bool(res.get("ok", False)),
+            denied=bool(res.get("denied", False)),
             output=json.dumps(res, ensure_ascii=False, default=str),
             summary=(
                 f"complaint {cmp_rec.get('id')} -> {res.get('decision', cmp_rec.get('status'))}"
@@ -2180,6 +3493,45 @@ def register_parliament_tools(
             parameters={"type": "object", "properties": {}},
             tier=ToolTier.READ_ONLY,
             handler=_handle_parliament_ledger,
+            mutating=False,
+            source="heavenly_principles",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="political_calculus",
+            description="0-token deterministic 6-Factor Strategic Political Calculus: evaluates operational need, live sibling whip-counts, swing voters, standing risk, Cry-Wolf credibility, defeat cooldowns, and proportional Step 0-4 escalation advice.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "shade_id": {
+                        "type": "string",
+                        "description": "Target Shade ID or alias (auto-filled when called by a Shade; omit or pass 'all' for all 6 Shades)",
+                    },
+                    "target_action": {
+                        "type": "string",
+                        "enum": [
+                            "propose_parliament_bill",
+                            "propose_crown_charter",
+                            "override_throne_veto",
+                            "file_throne_complaint",
+                            "shade_meeting",
+                            "request_token_bypass",
+                        ],
+                        "description": "Optional specific action to evaluate",
+                    },
+                    "target_effect_kind": {
+                        "type": "string",
+                        "description": "Optional specific bill or charter effect_kind to whip-count",
+                    },
+                    "target_shade_id": {
+                        "type": "string",
+                        "description": "Optional target Shade ID for a Throne complaint",
+                    },
+                },
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_political_calculus,
             mutating=False,
             source="heavenly_principles",
         )
@@ -2289,6 +3641,7 @@ def register_parliament_tools(
         b = res.get("bill") or {}
         return ToolResult(
             ok=bool(res.get("ok", False)),
+            denied=bool(res.get("denied", False)),
             output=json.dumps(res, ensure_ascii=False, default=str),
             summary=f"charter {b.get('id', 'err')} ({b.get('status')})" if res.get("ok") else str(res.get("error") or "charter failed"),
         )
@@ -2304,6 +3657,7 @@ def register_parliament_tools(
         )
         return ToolResult(
             ok=bool(res.get("ok", False)),
+            denied=bool(res.get("denied", False)),
             output=json.dumps(res, ensure_ascii=False, default=str),
             summary=(
                 f"override {bid}: {'OVERRIDDEN' if res.get('overridden') else 'SUSTAINED'}"

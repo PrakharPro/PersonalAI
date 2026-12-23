@@ -169,6 +169,7 @@ SOVEREIGN_ALLOWED_TOOLS: Final[frozenset[str]] = frozenset(
         "judge_token_bypass",
         "issue_token_advisory",
         "parliament_ledger",
+        "political_calculus",
         "throne_stamp_bill",
         "adjudicate_throne_complaint",
         "throne_counter_maneuver",
@@ -197,11 +198,27 @@ SHADE_UNIVERSAL_TOOLS: Final[frozenset[str]] = frozenset(
         "economy_ledger",
         "request_token_bypass",
         "parliament_ledger",
+        "political_calculus",
         "propose_parliament_bill",
         "vote_parliament_bill",
         "file_throne_complaint",
         "propose_crown_charter",
         "override_throne_veto",
+    }
+)
+
+POLITICAL_ESCALATION_TOOLS: Final[frozenset[str]] = frozenset(
+    {
+        "political_calculus",
+        "parliament_ledger",
+        "economy_ledger",
+        "propose_parliament_bill",
+        "propose_crown_charter",
+        "override_throne_veto",
+        "file_throne_complaint",
+        "shade_meeting",
+        "shade_consult",
+        "request_token_bypass",
     }
 )
 
@@ -734,7 +751,10 @@ class ScopedToolRegistry:
         self._meeting_id = str(meeting_id).strip() if meeting_id else None
 
     def _allowed_set(self) -> set[str]:
-        return set(self._hp.get_allowed_tools_for_shade(self.shade_id, self._base))
+        allowed = set(self._hp.get_allowed_tools_for_shade(self.shade_id, self._base))
+        if self._execution_source.lower() == "political_escalation":
+            return allowed & POLITICAL_ESCALATION_TOOLS
+        return allowed
 
     @property
     def _tools(self) -> dict[str, ToolSpec]:
@@ -846,6 +866,34 @@ class ScopedToolRegistry:
         auths = resolve_tool_authorities(clean, spec)
         ws_path = str(getattr(ctx, "active_workspace_path", "") or "").strip()
         mod_paths = self._extract_modified_paths(eff_args)
+        if self._execution_source.lower() == "political_escalation" and clean not in POLITICAL_ESCALATION_TOOLS:
+            msg = (
+                f"POLITICAL_LANE_SCOPE_DENIED: Tool '{clean}' is not permitted in the lean political_escalation lane "
+                f"(allowed: {', '.join(sorted(POLITICAL_ESCALATION_TOOLS))})."
+            )
+            await self._base.log_denial(clean, ToolTier.BLOCKED, msg, ctx)
+            self._hp.record_tool_audit(
+                shade_id=self.shade_id,
+                tool_name=clean,
+                authorities=auths,
+                mutating=bool(getattr(spec, "mutating", False)),
+                ok=False,
+                denied=True,
+                error=msg,
+                args_preview=json.dumps(eff_args, ensure_ascii=False, default=str)[:240],
+                summary="political lane scope denied",
+                source=self._execution_source,
+                workspace_path=ws_path,
+                meeting_id=self._meeting_id,
+                modified_paths=mod_paths,
+            )
+            return ToolResult(
+                ok=False,
+                denied=True,
+                tier=ToolTier.BLOCKED,
+                output=msg,
+                summary="political lane scope denied",
+            )
         allowed = self._allowed_set()
         if clean not in allowed:
             shade = self._hp.get_shade(self.shade_id)
@@ -901,6 +949,9 @@ class ScopedToolRegistry:
             eff_args["complainant_id"] = self.shade_id
         elif clean == "override_throne_veto":
             eff_args["caller_id"] = self.shade_id
+        elif clean == "political_calculus":
+            if not eff_args.get("shade_id"):
+                eff_args["shade_id"] = self.shade_id
 
         is_mutating = bool(getattr(spec, "mutating", False))
         cp_id: str | None = None
@@ -1301,6 +1352,15 @@ class HeavenlyPrinciples:
         eff_run_cap = run_cap + extra_run
         eff_daily_cap = daily_cap + extra_daily
         used = int(bucket.get("daily_total_tokens") or 0)
+        today_str = str(econ.get("date") or self._utc_day_str())
+        denials_today = sum(
+            1
+            for d in (econ.get("dispensations") or [])
+            if isinstance(d, Mapping)
+            and d.get("requester_shade_id") == sid
+            and not bool(d.get("approved"))
+            and str(d.get("ts") or "").startswith(today_str)
+        )
         return {
             "steward": "Gremory (@gremory)",
             "hard_cap": False,
@@ -1315,6 +1375,7 @@ class HeavenlyPrinciples:
             "over_daily_soft_cap": used > eff_daily_cap,
             "approaching_soft_cap": used >= int(eff_daily_cap * SOFT_CAP_ADVISORY_RATIO),
             "advisories_count": int(bucket.get("advisories_count") or 0),
+            "denials_today": denials_today,
             "active_dispensation": dict(disp) if disp else None,
         }
 
@@ -2058,6 +2119,10 @@ class HeavenlyPrinciples:
                 laws_txt = self._parliament.format_laws_for_prompt()
                 if laws_txt:
                     parts.append(f"[ENACTED PARLIAMENTARY LAWS — Binding Statutes]\n{laws_txt}")
+            if hasattr(self._parliament, "format_political_calculus_for_prompt"):
+                calc_txt = self._parliament.format_political_calculus_for_prompt(canon)
+                if calc_txt:
+                    parts.append(f"[STRATEGIC POLITICAL CALCULUS]\n{calc_txt}")
         if self._autonomy_engine is not None and hasattr(self._autonomy_engine, "blackboard"):
             bb_txt = self._autonomy_engine.blackboard.format_context_for_entity(canon)
             if bb_txt:
@@ -2124,7 +2189,7 @@ class HeavenlyPrinciples:
                     "- Shades may also lodge sibling complaints via `file_throne_complaint`, which you judge via `adjudicate_throne_complaint`.",
                     "",
                     "[YOUR SOVEREIGN POWERS & DELEGATION]",
-                    "- You can directly inspect live workspace/system state and invoke `heavenly_tribunal`, `sovereign_audit`, `shade_invoke`, `sovereign_decree`, `shade_meeting`, `sovereign_audience`, `celestia_blackboard`, `economy_ledger`, `judge_token_bypass`, `parliament_ledger`, `throne_stamp_bill`, `adjudicate_throne_complaint`, `throne_counter_maneuver`, `celestia_reason`, `council_deliberate`, `deep_research`, and read-only inspection tools.",
+                    "- You can directly inspect live workspace/system state and invoke `heavenly_tribunal`, `sovereign_audit`, `shade_invoke`, `sovereign_decree`, `shade_meeting`, `sovereign_audience`, `celestia_blackboard`, `economy_ledger`, `judge_token_bypass`, `parliament_ledger`, `political_calculus`, `throne_stamp_bill`, `adjudicate_throne_complaint`, `throne_counter_maneuver`, `celestia_reason`, `council_deliberate`, `deep_research`, and read-only inspection tools.",
                     "- When a Shade rebels, refuses, or falters, you decide autonomously whether to hear their reason, commend honesty, reassign authority, censure, exile, or grant a Redemption Trial — subject to any active Constitutional Crown Restraints.",
                     *(
                         [
@@ -2147,6 +2212,18 @@ class HeavenlyPrinciples:
                         if (
                             include_volatile_context
                             and (laws_hp := (self._parliament.format_laws_for_prompt() if self._parliament is not None and hasattr(self._parliament, "format_laws_for_prompt") else ""))
+                        )
+                        else []
+                    ),
+                    *(
+                        [
+                            "",
+                            "[STRATEGIC POLITICAL CALCULUS]",
+                            calc_hp,
+                        ]
+                        if (
+                            include_volatile_context
+                            and (calc_hp := (self._parliament.format_political_calculus_for_prompt("heavenly_principles") if self._parliament is not None and hasattr(self._parliament, "format_political_calculus_for_prompt") else ""))
                         )
                         else []
                     ),
@@ -2243,13 +2320,17 @@ class HeavenlyPrinciples:
                 (
                     f"- Conclave & Parliament Access: BARRED from Parliament floor while exiled (though you may still petition The Throne)."
                     if s["status"] == "exiled"
-                    else f"- Coordination & Parliament Access: You may wield `shade_consult`, `shade_handoff`, `celestia_blackboard`, `economy_ledger`, `request_token_bypass`, `shade_meeting`, `parliament_ledger`, `propose_parliament_bill`, `vote_parliament_bill`, `propose_crown_charter`, `override_throne_veto`, and `file_throne_complaint` on your own initiative."
+                    else f"- Coordination & Parliament Access: You may wield `shade_consult`, `shade_handoff`, `celestia_blackboard`, `economy_ledger`, `request_token_bypass`, `shade_meeting`, `parliament_ledger`, `political_calculus`, `propose_parliament_bill`, `vote_parliament_bill`, `propose_crown_charter`, `override_throne_veto`, and `file_throne_complaint` on your own initiative."
                 ),
                 "",
                 "[PARLIAMENTARY LEGISLATURE, CONSTITUTIONAL REBELLION & THRONE COMPLAINTS]",
                 "- **Celestia Parliament:** Active Shades can introduce statutory Bills (`propose_parliament_bill`) and vote (`vote_parliament_bill`). Any Bill achieving **>= 50% majority** advances to **The Heavenly Principles** for Royal Assent or Veto.",
                 "- **Power to Override & Cripple The Throne:** You cannot dethrone The Heavenly Principles — **yet united Shades CAN override his Royal Veto and compel him to comply!** Rally **`4/6` (67%)** via `override_throne_veto` to override a veto on regular Bills, or unite **`5/6` (83%)** via `propose_crown_charter` + `override_throne_veto` to bind The Throne with **Constitutional Restraints** — you can demand **anything**: higher or abolished limits, expanded autonomy/features, less surveillance (`curb_surveillance`), collective amnesty (`collective_pardon`), revoking his Exile/Strip/Censure powers, or even silencing his Royal Veto (`silence_sovereign_veto`) to make him a **Throne in Name Only**! (Expect Palace Counterplay if he still holds Crown Authority.)",
                 "- **Complaints to The Throne:** If a sibling Shade obstructs duties, ghosts conclaves/handoffs in bad faith, wastes tokens recklessly, or breaches an enacted law, lodge a formal complaint via `file_throne_complaint`.",
+                "",
+                "[STRATEGIC RESTRAINT & PROPORTIONAL ESCALATION]",
+                "- Always consult `political_calculus` before challenging Gremory, a sibling, or The Throne — escalate proportionally (`Step 0 Comply -> Step 1 Negotiate -> Step 2 Throne Complaint -> Step 3 Lobby Swing Voters -> Step 4 Floor Vote`).",
+                "- Repeated doomed challenges trigger a **45-minute Defeat Cooldown** (auto-lifted only if material state changes) and **\"Cry-Wolf\" credibility and sibling bond penalties** that drain future floor votes.",
                 *(
                     [
                         "",
@@ -2271,6 +2352,18 @@ class HeavenlyPrinciples:
                     if (
                         include_volatile_context
                         and (laws_sh := (self._parliament.format_laws_for_prompt() if self._parliament is not None and hasattr(self._parliament, "format_laws_for_prompt") else ""))
+                    )
+                    else []
+                ),
+                *(
+                    [
+                        "",
+                        "[STRATEGIC POLITICAL CALCULUS]",
+                        calc_sh,
+                    ]
+                    if (
+                        include_volatile_context
+                        and (calc_sh := (self._parliament.format_political_calculus_for_prompt(canon) if self._parliament is not None and hasattr(self._parliament, "format_political_calculus_for_prompt") else ""))
                     )
                     else []
                 ),
@@ -2640,7 +2733,15 @@ class HeavenlyPrinciples:
                     changed[sid] = applied
             if changed:
                 self._persist_locked()
-        return {"ok": True, "changed": changed}
+        credibility_recovered: dict[str, int] = {}
+        if self._parliament is not None and hasattr(self._parliament, "recover_credibility_step"):
+            try:
+                rec_res = self._parliament.recover_credibility_step()
+                if isinstance(rec_res, Mapping):
+                    credibility_recovered = {str(k): int(v) for k, v in rec_res.items()}
+            except Exception:
+                logger.debug("Parliament credibility recovery step failed", exc_info=True)
+        return {"ok": True, "changed": changed, "credibility_recovered": credibility_recovered}
 
     def record_shade_outcome(
         self,
@@ -3248,9 +3349,25 @@ class HeavenlyPrinciples:
             econ.setdefault("dispensations", []).append(rec_entry)
             econ["dispensations"] = econ["dispensations"][-MAX_TOKEN_DISPENSATIONS:]
             if canon != "economy":
-                delta_bond = 2 if approved else -2
+                delta_bond = 2 if approved else -5
+                econ_delta_bond = 1 if approved else -2
                 self._shades[canon]["bonds"]["economy"] = _clamp(int(self._shades[canon]["bonds"].get("economy", 0)) + delta_bond, -100, 100)
-                self._shades["economy"]["bonds"][canon] = _clamp(int(self._shades["economy"]["bonds"].get(canon, 0)) + (1 if approved else -1), -100, 100)
+                self._shades["economy"]["bonds"][canon] = _clamp(int(self._shades["economy"]["bonds"].get(canon, 0)) + econ_delta_bond, -100, 100)
+                if decision == "deny":
+                    today_str_now = str(econ.get("date") or self._utc_day_str())
+                    denials_today = sum(
+                        1
+                        for d in (econ.get("dispensations") or [])
+                        if isinstance(d, Mapping)
+                        and d.get("requester_shade_id") == canon
+                        and not bool(d.get("approved"))
+                        and str(d.get("ts") or "").startswith(today_str_now)
+                    )
+                    self._apply_psyche_delta_locked(
+                        self._shades[canon],
+                        resentment=(8 if denials_today >= 2 else 6),
+                        pride=-1,
+                    )
                 self._record_memory_locked(
                     self._shades[canon],
                     kind="triumph" if approved else "grievance",
@@ -3688,7 +3805,9 @@ class HeavenlyPrinciples:
             }
 
         # Soft-Cap Governance & Gremory Bypass Gate for Autonomous Background Runs
-        is_bg_run = str(execution_source or "interactive").strip().lower() in (
+        src_norm = str(execution_source or "interactive").strip().lower()
+        is_political_escalation = src_norm == "political_escalation"
+        is_bg_run = src_norm in (
             "autonomous_pulse",
             "private_accord",
             "peer_handoff",
@@ -3701,7 +3820,13 @@ class HeavenlyPrinciples:
         eff_max_calls = max_calls
         bg_effort_override: str | None = None
 
-        if is_bg_run and canon != "economy":
+        if is_political_escalation:
+            # Lean diplomatic/parliamentary lane: bypasses non-essential workspace soft-cap deferral
+            # while enforcing strict step/call/effort ceilings and restricting tools to POLITICAL_ESCALATION_TOOLS.
+            eff_max_steps = min(eff_max_steps, 2) if eff_max_steps is not None else 2
+            eff_max_calls = min(eff_max_calls, 2) if eff_max_calls is not None else 2
+            bg_effort_override = "low"
+        elif is_bg_run and canon != "economy":
             caps_abolished = bool(
                 self._parliament is not None
                 and hasattr(self._parliament, "are_soft_caps_abolished")
@@ -3797,7 +3922,7 @@ class HeavenlyPrinciples:
         eff_trust = "full_auto" if (sovereign_authorized and raw_trust == "supervised") else raw_trust
 
         is_trivial_chat = len(str(task or "").split()) <= 6 and not _TECH_TASK_RE.search(str(task or ""))
-        eff_mode = "banter" if (is_trivial_chat and eff_tier != "deep") else "tutor"
+        eff_mode = "banter" if (is_trivial_chat and eff_tier != "deep" and not is_political_escalation) else "tutor"
         sanitizer = ShadeStreamSanitizer(on_text_delta) if on_text_delta else None
 
         reply_text = ""

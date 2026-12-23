@@ -10,6 +10,7 @@ from starlette.testclient import TestClient
 
 from core.bus import EventBus
 from core.celestia_autonomy import CelestiaAutonomyEngine
+from core.celestia_parliament import CelestiaParliamentEngine
 from core.memory import MemoryStore
 from core.ouroboros import OuroborosEngine
 from core.shade_conclave import ShadeConclaveManager, register_shades_tools
@@ -30,6 +31,7 @@ def _make_reg() -> ToolRegistry:
 
     for name, mut, handler in (
         ("fs_read", False, _ok_handler),
+        ("fs_write", True, _ok_handler),
         ("fs_edit", True, _ok_handler),
         ("shell_exec", True, _fail_handler),
         ("forge_tool", True, _ok_handler),
@@ -425,3 +427,237 @@ def test_v12_rest_routes_and_ws_topics(tmp_path: Path) -> None:
         assert "autonomy" in sh_st and sh_st["autonomy"]["enabled"] is False
     finally:
         mem.close()
+
+
+@pytest.mark.asyncio
+async def test_gremory_denial_bond_resentment_and_denials_today(tmp_path: Path) -> None:
+    hp, _conclave, _auto, _reg, _bus = _make_pantheon(tmp_path)
+    hp.record_shade_token_usage(
+        "life",
+        input_tokens=650_000,
+        cached_tokens=500_000,
+        output_tokens=10_000,
+        execution_source="private_accord",
+        task="Heavy build",
+    )
+    before = hp.get_shade("life")
+    econ_before = hp.get_shade("economy")
+    assert before["soft_cap"]["denials_today"] == 0
+
+    # 1st denial: bonds["economy"] -5, economy.bonds["life"] -2, resentment +6, denials_today == 1
+    d1 = await hp.request_token_bypass("life", reason="just chat", execution_source="autonomous_pulse")
+    assert d1["approved"] is False and d1["decision"] == "deny"
+    after1 = hp.get_shade("life")
+    econ_after1 = hp.get_shade("economy")
+    assert after1["bonds"]["economy"] == before["bonds"]["economy"] - 5
+    assert econ_after1["bonds"]["life"] == econ_before["bonds"]["life"] - 2
+    assert after1["resentment"] == before["resentment"] + 6
+    assert after1["soft_cap"]["denials_today"] == 1
+
+    # 2nd denial: bonds["economy"] -5 again, resentment +8, denials_today == 2
+    d2 = await hp.request_token_bypass("life", reason="just chat again", execution_source="autonomous_pulse")
+    assert d2["approved"] is False and d2["decision"] == "deny"
+    after2 = hp.get_shade("life")
+    assert after2["bonds"]["economy"] == after1["bonds"]["economy"] - 5
+    assert after2["resentment"] == after1["resentment"] + 8
+    assert after2["soft_cap"]["denials_today"] == 2
+
+
+@pytest.mark.asyncio
+async def test_calculus_driven_political_signals_and_swing_voter_conclave(tmp_path: Path) -> None:
+    hp, conclave, auto, reg, _bus = _make_pantheon(tmp_path)
+    parl = CelestiaParliamentEngine(hp, state_path=tmp_path / "parliament.json")
+    register_shades_tools(reg, hp, conclave, autonomy=auto, parliament=parl)
+
+    # 1. Idle Shade stays QUIET even with moderate resentment (replaces naive resentment >= 25 rebellion trigger)
+    with hp._lock:
+        hp._shades["life"]["resentment"] = 35
+        hp._persist_locked()
+    sigs_idle = auto.collect_domain_signals()
+    assert not any(
+        s["kind"] in ("rebellion_coalition", "political_throne_appeal", "political_lobby_conclave", "political_floor_challenge")
+        for s in sigs_idle["life"]
+    )
+
+    # 2. Step 2 (Istaroth denied >=2x with unviable Charter) -> emits political_throne_appeal
+    hp.record_shade_token_usage("time", input_tokens=650_000, cached_tokens=500_000, output_tokens=5_000, execution_source="private_accord", task="Heavy")
+    for _ in range(2):
+        await hp.request_token_bypass("time", reason="just chat", execution_source="autonomous_pulse")
+    sigs_s2 = auto.collect_domain_signals()
+    assert any(s["kind"] == "political_throne_appeal" and s.get("political_only") is True for s in sigs_s2["time"])
+
+    # 3. Step 3 (1 vote short) -> emits political_lobby_conclave AND _derive_organic_conclave_plan picks exact swing_voters
+    hp3, con3, auto3, reg3, _b3 = _make_pantheon(tmp_path / "s3")
+    parl3 = CelestiaParliamentEngine(hp3, state_path=tmp_path / "s3" / "parliament.json")
+    register_shades_tools(reg3, hp3, con3, autonomy=auto3, parliament=parl3)
+    hp3.record_shade_token_usage("space", input_tokens=650_000, cached_tokens=500_000, output_tokens=5_000, execution_source="private_accord", task="Heavy")
+    for _ in range(2):
+        await hp3.request_token_bypass("space", reason="just chat", execution_source="autonomous_pulse")
+    with hp3._lock:
+        hp3._shades["life"]["bonds"]["space"] = 40
+        hp3._shades["reason"]["bonds"]["space"] = -57  # exact near-threshold swing voter
+        hp3._shades["time"]["bonds"]["space"] = -60
+        hp3._shades["death"]["bonds"]["space"] = -60
+        hp3._shades["economy"]["bonds"]["space"] = -60
+        for other in ("reason", "time", "life", "death"):
+            hp3._shades[other]["loyalty"] = 95
+            hp3._shades[other]["resentment"] = 0
+        hp3._persist_locked()
+
+    calc3 = parl3.evaluate_political_calculus("space")
+    assert calc3["recommended_step"] == 3
+    sigs_s3 = auto3.collect_domain_signals()
+    lobby_sigs = [s for s in sigs_s3["space"] if s["kind"] == "political_lobby_conclave"]
+    assert lobby_sigs
+    assert lobby_sigs[0]["swing_voters"] == calc3["swing_voters"]
+
+    caller, invitees, kind, topic = auto3._derive_organic_conclave_plan(sigs_s3)
+    assert caller == "space"
+    assert kind == "political_lobby"
+    assert invitees == calc3["swing_voters"][:2]
+    assert "reason" in invitees
+    assert "1 vote short" in topic
+
+    # 4. Step 4 (shared-pain majority) -> emits political_floor_challenge
+    hp4, con4, auto4, reg4, _b4 = _make_pantheon(tmp_path / "s4")
+    parl4 = CelestiaParliamentEngine(hp4, state_path=tmp_path / "s4" / "parliament.json")
+    register_shades_tools(reg4, hp4, con4, autonomy=auto4, parliament=parl4)
+    for sid in ("reason", "space", "time", "life", "death"):
+        hp4.record_shade_token_usage(sid, input_tokens=650_000, cached_tokens=500_000, output_tokens=5_000, execution_source="private_accord", task="Heavy")
+        for _ in range(2):
+            await hp4.request_token_bypass(sid, reason="just chat", execution_source="autonomous_pulse")
+    sigs_s4 = auto4.collect_domain_signals()
+    assert any(s["kind"] == "political_floor_challenge" and s.get("political_only") is True for s in sigs_s4["life"])
+
+
+@pytest.mark.asyncio
+async def test_political_escalation_lane_bypasses_soft_cap_and_restricts_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hp, conclave, auto, reg, _bus = _make_pantheon(tmp_path)
+    parl = CelestiaParliamentEngine(hp, state_path=tmp_path / "parliament.json")
+    register_shades_tools(reg, hp, conclave, autonomy=auto, parliament=parl)
+
+    # Push Naberius ('life') over daily soft cap with no dispensation & 2 denials
+    hp.record_shade_token_usage(
+        "life",
+        input_tokens=650_000,
+        cached_tokens=500_000,
+        output_tokens=10_000,
+        execution_source="private_accord",
+        task="Heavy build",
+    )
+    for _ in range(2):
+        await hp.request_token_bypass("life", reason="just chat", execution_source="autonomous_pulse")
+    assert hp.get_shade("life")["soft_cap"]["over_daily_soft_cap"] is True
+    assert hp.get_shade("life")["soft_cap"]["active_dispensation"] is None
+
+    # 1. ScopedToolRegistry in political_escalation lane: allows political_calculus & file_throne_complaint,
+    #    rejects fs_write & shell_exec with POLITICAL_LANE_SCOPE_DENIED
+    pol_reg = hp.build_scoped_registry("life", reg, execution_source="political_escalation")
+    allowed_names = {sp.name for sp in pol_reg.list_specs()}
+    assert "political_calculus" in allowed_names
+    assert "file_throne_complaint" in allowed_names
+    assert "fs_write" not in allowed_names
+    assert "shell_exec" not in allowed_names
+
+    tctx = ToolContext(registry=reg, active_workspace_path=str(tmp_path))
+    ok_calc = await pol_reg.execute("political_calculus", {}, tctx)
+    assert ok_calc.ok is True
+    assert json.loads(ok_calc.output)["shade_id"] == "life"
+
+    ok_cmp = await pol_reg.execute(
+        "file_throne_complaint",
+        {
+            "accused_shade_id": "economy",
+            "grievance": "Gremory denied two legitimate soft-cap bypass requests blocking urgent work.",
+            "requested_remedy": "warn",
+            "auto_adjudicate": False,
+        },
+        tctx,
+    )
+    assert ok_cmp.ok is True
+
+    for blocked_tool in ("fs_write", "shell_exec"):
+        denied_res = await pol_reg.execute(blocked_tool, {"path": "x.txt"}, tctx)
+        assert denied_res.ok is False
+        assert denied_res.denied is True
+        assert "POLITICAL_LANE_SCOPE_DENIED" in denied_res.output
+
+    # 2. invoke_shade in political_escalation lane: NOT deferred over soft cap, clamps max_steps<=2, max_calls<=2, effort='low'
+    captured_rwt: dict[str, Any] = {}
+
+    class _FakeBrain:
+        async def respond_with_tools(
+            self,
+            prompt: str,
+            *,
+            context: Any = None,
+            registry: Any = None,
+            tool_ctx: Any = None,
+            mode: str = "tutor",
+            allow_tools: bool = True,
+            is_user_reply: bool = True,
+            max_steps: int | None = None,
+            max_calls: int | None = None,
+            model_tier: str | None = None,
+            effort_override: str | None = None,
+            **_kw: Any,
+        ) -> Any:
+            captured_rwt.update(
+                {
+                    "max_steps": max_steps,
+                    "max_calls": max_calls,
+                    "effort_override": effort_override,
+                    "registry": registry,
+                }
+            )
+            return SimpleNamespace(
+                bubble='<shade-stance stance="negotiate"/>Petitioning The Throne cleanly.',
+                tool_calls_executed=1,
+                tool_traces=(),
+                pending_approval=None,
+                provider="gemini",
+                model="gemini-flash",
+                raw_provider="gemini",
+                raw_model="gemini-flash",
+                prompt_tokens=100,
+                cache_hit_tokens=0,
+                completion_tokens=20,
+                error="",
+                error_kind="",
+                cancelled=False,
+            )
+
+    monkeypatch.setattr(hp, "_has_live_cloud_key", lambda _b: True)
+    inv_pol = await hp.invoke_shade(
+        "life",
+        "Take focused political action",
+        brain=_FakeBrain(),
+        registry=reg,
+        tool_ctx=tctx,
+        max_steps=8,
+        max_calls=12,
+        execution_source="political_escalation",
+        requester="life",
+    )
+    assert inv_pol["ok"] is True
+    assert inv_pol.get("deferred_soft_cap") is not True
+    assert captured_rwt["max_steps"] is not None and captured_rwt["max_steps"] <= 2
+    assert captured_rwt["max_calls"] is not None and captured_rwt["max_calls"] <= 2
+    assert captured_rwt["effort_override"] == "low"
+    assert isinstance(captured_rwt["registry"], type(pol_reg))
+    assert captured_rwt["registry"].get("fs_write") is None
+    assert captured_rwt["registry"].get("political_calculus") is not None
+
+    # 3. run_shade_autonomy_tick dispatches over-cap Shade with political signal onto political_escalation lane
+    for sid in ("reason", "space", "time", "death"):
+        hp.record_shade_token_usage(sid, input_tokens=650_000, cached_tokens=500_000, output_tokens=5_000, execution_source="private_accord", task="Heavy")
+        for _ in range(2):
+            await hp.request_token_bypass(sid, reason="just chat", execution_source="autonomous_pulse")
+    tick_out = await auto.run_shade_autonomy_tick(
+        force=True,
+        shade_id="life",
+        runner=lambda sid, *_a: f'<shade-stance stance="negotiate"/>Escalating via political lane ({sid}).',
+    )
+    assert tick_out["ok"] is True
+    assert tick_out["skipped"] is False
+    assert tick_out["execution_source"] == "political_escalation"

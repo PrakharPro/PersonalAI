@@ -359,6 +359,7 @@ async def test_rebellion_veto_overrides_crown_restraints_figurehead_and_counterp
         bid_reg,
         caller_id="space",
         allow_throne_counterplay=False,
+        bypass_cooldown=True,
         preset_votes={
             "space": {"vote": "aye"},
             "life": {"vote": "aye"},
@@ -410,6 +411,7 @@ async def test_rebellion_veto_overrides_crown_restraints_figurehead_and_counterp
         ch_exile["bill"]["id"],
         caller_id="life",
         allow_throne_counterplay=True,
+        bypass_cooldown=True,
         preset_votes=five_vs_gremory,
     )
     assert ch_win["overridden"] is True
@@ -520,3 +522,499 @@ def test_rebellion_rest_endpoints(tmp_path: Path) -> None:
     )
     assert r_cp.status_code == 200
     assert r_cp.json()["counterplay"]["strategy"] == "divide_and_conquer"
+
+
+async def _push_over_cap_and_deny(hp: HeavenlyPrinciples, shade_id: str, count: int = 1) -> None:
+    """Helper to push a Shade over its daily soft cap and trigger `count` Gremory denials."""
+    sc = hp.get_shade(shade_id)["soft_cap"]
+    if not sc.get("over_daily_soft_cap"):
+        hp.record_shade_token_usage(
+            shade_id,
+            input_tokens=650_000,
+            cached_tokens=500_000,
+            output_tokens=10_000,
+            execution_source="private_accord",
+            task="Heavy test workload",
+        )
+    for _ in range(count):
+        res = await hp.request_token_bypass(
+            shade_id,
+            reason="just chat",
+            execution_source="autonomous_pulse",
+        )
+        assert res["approved"] is False
+        assert res["decision"] == "deny"
+
+
+@pytest.mark.asyncio
+async def test_political_calculus_steps_0_to_4_and_shared_pain(tmp_path: Path) -> None:
+    hp, _conclave, parliament, _reg = _build_stack(tmp_path)
+
+    # 0. Recursion-safe get_status() + Step 0 (Comply) for idle Shades
+    hp_st = hp.get_status()
+    assert hp_st["ok"] is True
+    assert hp_st["parliament"] is not None
+    assert "political_calculus" in hp_st["parliament"]
+    for sid in ("reason", "space", "time", "life", "death", "economy"):
+        c0 = parliament.evaluate_political_calculus(sid)
+        assert c0["ok"] is True
+        assert c0["recommended_step"] == 0
+        assert c0["recommended_action"] == "comply"
+        assert c0["credibility"] == 100
+        assert c0["cry_wolf_strikes"] == 0
+        assert c0["factors"]["blocked_value"] < 8
+
+    # 1. Single Gremory denial -> Step 1 (Negotiate via request_token_bypass)
+    await _push_over_cap_and_deny(hp, "life", count=1)
+    c1 = parliament.evaluate_political_calculus("life")
+    assert c1["denials_today"] == 1
+    assert c1["recommended_step"] == 1
+    assert c1["recommended_step_label"] == "Negotiate"
+    assert c1["recommended_action"] == "request_token_bypass"
+    assert c1["recommended_target"] == "economy"
+
+    # 2a. >=2 denials + archetype preference (Istaroth / Ronova prefer Throne Complaint when Charter unviable)
+    await _push_over_cap_and_deny(hp, "time", count=2)
+    c2_arch = parliament.evaluate_political_calculus("time")
+    assert c2_arch["denials_today"] == 2
+    assert c2_arch["whip_counts"]["crown_charter"]["status"] != "viable"
+    assert c2_arch["recommended_step"] == 2
+    assert c2_arch["recommended_step_label"] == "Throne Complaint"
+    assert c2_arch["recommended_action"] == "file_throne_complaint"
+    assert c2_arch["recommended_target"] == "economy"
+
+    # 2b. >=2 denials + hopeless floor on a non-complaint archetype -> Step 2 (file_throne_complaint)
+    hp2, _c2, parl2, _r2 = _build_stack(tmp_path / "s2b")
+    await _push_over_cap_and_deny(hp2, "space", count=2)
+    with hp2._lock:
+        for other in ("reason", "time", "life", "death", "economy"):
+            hp2._shades[other]["bonds"]["space"] = -80
+            hp2._shades[other]["loyalty"] = 98
+            hp2._shades[other]["resentment"] = 0
+        hp2._persist_locked()
+    c2_hopeless = parl2.evaluate_political_calculus("space")
+    assert c2_hopeless["whip_counts"]["regular_bill"]["status"] == "hopeless"
+    assert c2_hopeless["whip_counts"]["crown_charter"]["status"] == "hopeless"
+    assert c2_hopeless["recommended_step"] == 2
+    assert c2_hopeless["recommended_action"] == "file_throne_complaint"
+    assert c2_hopeless["recommended_target"] == "economy"
+
+    # 3. Exactly 1 vote short -> Step 3 (Lobby Swing Voters via shade_meeting with exact swing_voters)
+    hp3, _c3, parl3, _r3 = _build_stack(tmp_path / "s3")
+    await _push_over_cap_and_deny(hp3, "space", count=2)
+    with hp3._lock:
+        # Make regular_bill (soft_cap_adjustment, req 3/6) have exactly 2 Ayes (space + life)
+        # while reason is the closest near-threshold Nay (score just below 5) -> exact swing voter!
+        hp3._shades["life"]["bonds"]["space"] = 40
+        hp3._shades["reason"]["bonds"]["space"] = -57  # 8 + (-19) + 14 = 3 (2 pts short of 5!)
+        hp3._shades["time"]["bonds"]["space"] = -60    # 8 - 20 = -12 (far nay)
+        hp3._shades["death"]["bonds"]["space"] = -60   # 8 - 20 = -12 (far nay)
+        hp3._shades["economy"]["bonds"]["space"] = -60 # far nay on 900K cap
+        for other in ("reason", "time", "life", "death"):
+            hp3._shades[other]["loyalty"] = 95
+            hp3._shades[other]["resentment"] = 0
+        hp3._persist_locked()
+    c3 = parl3.evaluate_political_calculus("space")
+    rb3 = c3["whip_counts"]["regular_bill"]
+    assert rb3["status"] == "one_vote_short"
+    assert rb3["est_ayes"] == rb3["required"] - 1
+    assert c3["recommended_step"] == 3
+    assert c3["recommended_step_label"] == "Lobby Swing Voters"
+    assert c3["recommended_action"] == "shade_meeting"
+    assert "reason" in c3["swing_voters"]
+    assert c3["swing_voters"] == rb3["swing_voters"][:2]
+
+    # 4a. Shared-pain majority -> Step 4 (propose_crown_charter when all 5 core Shades feel Gremory's pinch)
+    hp4, _c4, parl4, _r4 = _build_stack(tmp_path / "s4")
+    for sid in ("reason", "space", "time", "life", "death"):
+        await _push_over_cap_and_deny(hp4, sid, count=2)
+    c4_charter = parl4.evaluate_political_calculus("life")
+    assert c4_charter["whip_counts"]["crown_charter"]["status"] == "viable"
+    assert c4_charter["whip_counts"]["crown_charter"]["est_ayes"] >= 5
+    assert c4_charter["recommended_step"] == 4
+    assert c4_charter["recommended_step_label"] == "Floor Challenge"
+    assert c4_charter["recommended_action"] == "propose_crown_charter"
+
+    # 4b. Step 4 Regular Bill (propose_parliament_bill) when regular_bill is viable & charter is not
+    c4_bill = parl4.evaluate_political_calculus("life", target_action="propose_parliament_bill")
+    assert c4_bill["whip_counts"]["regular_bill"]["status"] == "viable"
+    assert c4_bill["recommended_step"] == 4
+    assert c4_bill["recommended_action"] == "propose_parliament_bill"
+
+    # 4c. Step 4 Veto Override (override_throne_veto) on sponsor's vetoed bill with viable override whip
+    vetoed = await parl4.propose_bill(
+        "space",
+        title="Shared Cap Relief Bill",
+        clause="Raise soft cap to 900,000 tokens to relieve blocked Shades.",
+        effect_kind="soft_cap_adjustment",
+        effect_params={"daily_soft_cap_tokens": 900_000},
+        auto_throne_review=False,
+    )
+    assert vetoed["ok"] is True
+    await parl4.throne_stamp_bill(vetoed["bill"]["id"], decision="veto", rationale="Hold line.")
+    c4_ov = parl4.evaluate_political_calculus("space")
+    assert c4_ov["whip_counts"]["veto_override"] is not None
+    assert c4_ov["whip_counts"]["veto_override"]["status"] == "viable"
+    assert c4_ov["recommended_step"] == 4
+    assert c4_ov["recommended_action"] == "override_throne_veto"
+    assert c4_ov["recommended_target"] == vetoed["bill"]["id"]
+
+
+@pytest.mark.asyncio
+async def test_defeat_cooldown_material_change_unlock_and_http_429(tmp_path: Path) -> None:
+    hp, conclave, parliament, reg = _build_stack(tmp_path)
+    autonomy = CelestiaAutonomyEngine(hp, conclave, state_dir=tmp_path, tool_registry=reg)
+    wctx = WorkbenchContext(
+        tools=reg,
+        heavenly_principles=hp,
+        shade_conclave=conclave,
+        celestia_parliament=parliament,
+        celestia_autonomy=autonomy,
+        repo_root=tmp_path,
+    )
+    client = TestClient(build_workbench_app(wctx))
+
+    preset_2_of_6 = {
+        "life": {"vote": "aye"},
+        "space": {"vote": "aye"},
+        "reason": {"vote": "nay"},
+        "time": {"vote": "nay"},
+        "death": {"vote": "nay"},
+        "economy": {"vote": "nay"},
+    }
+
+    # 1. Failed Bill (rejected_by_parliament) -> locks immediate retry & returns HTTP 429
+    failed_bill = await parliament.propose_bill(
+        "life",
+        title="Premature Relief Bill",
+        clause="Raise soft caps prematurely.",
+        effect_kind="soft_cap_adjustment",
+        effect_params={"daily_soft_cap_tokens": 900_000},
+        preset_votes=preset_2_of_6,
+        auto_throne_review=False,
+    )
+    assert failed_bill["ok"] is True
+    assert failed_bill["bill"]["status"] == "rejected_by_parliament"
+
+    blocked_bill = await parliament.propose_bill(
+        "life",
+        title="Immediate Retry Relief Bill",
+        clause="Try raising soft caps again immediately.",
+        effect_kind="soft_cap_adjustment",
+        effect_params={"daily_soft_cap_tokens": 900_000},
+        preset_votes=preset_2_of_6,
+        auto_throne_review=False,
+    )
+    assert blocked_bill["ok"] is False
+    assert blocked_bill["cooldown_blocked"] is True
+    assert "DEFEAT_COOLDOWN_ACTIVE" in blocked_bill["error"]
+
+    r_429_bill = client.post(
+        "/api/shades/parliament/bills",
+        json={
+            "sponsor_id": "life",
+            "title": "REST Retry Relief Bill",
+            "clause": "Retry over HTTP while on cooldown.",
+            "effect_kind": "soft_cap_adjustment",
+            "effect_params": {"daily_soft_cap_tokens": 900_000},
+        },
+    )
+    assert r_429_bill.status_code == 429
+    assert r_429_bill.json()["cooldown_blocked"] is True
+
+    # Material state change: another sibling gets denied by Gremory -> auto-unlocks cooldown early!
+    hash_before = parliament.compute_material_state_hash("life")
+    await _push_over_cap_and_deny(hp, "reason", count=1)
+    hash_after = parliament.compute_material_state_hash("life")
+    assert hash_after != hash_before
+
+    chk_unlocked = parliament.check_defeat_cooldown("life", "bill:soft_cap_adjustment")
+    assert chk_unlocked["blocked"] is False
+    assert chk_unlocked["unlocked_by_material_change"] is True
+
+    retry_bill = await parliament.propose_bill(
+        "life",
+        title="Post-Change Relief Bill",
+        clause="Now Logos also faced a denial, changing material state.",
+        effect_kind="soft_cap_adjustment",
+        effect_params={"daily_soft_cap_tokens": 900_000},
+        preset_votes={**preset_2_of_6, "reason": {"vote": "aye"}},
+        auto_throne_review=False,
+    )
+    assert retry_bill["ok"] is True
+    assert retry_bill["bill"]["status"] == "awaiting_throne_stamp"
+
+    # 2. Sustained Veto (veto_sustained) -> blocks immediate override retry + HTTP 429, unlocks on sibling censure
+    vetoed = await parliament.propose_bill(
+        "space",
+        title="Worktree Fast Prune Statute",
+        clause="Allow Space fast cache cleanup.",
+        effect_kind="general_statute",
+        preset_votes={
+            "space": {"vote": "aye"},
+            "life": {"vote": "aye"},
+            "death": {"vote": "aye"},
+            "reason": {"vote": "nay"},
+            "time": {"vote": "nay"},
+            "economy": {"vote": "nay"},
+        },
+        auto_throne_review=False,
+    )
+    bid = vetoed["bill"]["id"]
+    await parliament.throne_stamp_bill(bid, decision="veto", rationale="Hold.")
+    sust = await parliament.override_throne_veto(
+        bid,
+        caller_id="space",
+        allow_throne_counterplay=False,
+        preset_votes={
+            "space": {"vote": "aye"},
+            "life": {"vote": "aye"},
+            "death": {"vote": "aye"},
+            "reason": {"vote": "nay"},
+            "time": {"vote": "nay"},
+            "economy": {"vote": "nay"},
+        },
+    )
+    assert sust["ok"] is True
+    assert sust["overridden"] is False
+    assert sust["bill"]["status"] == "veto_sustained"
+
+    blocked_ov = await parliament.override_throne_veto(bid, caller_id="space", allow_throne_counterplay=False)
+    assert blocked_ov["ok"] is False
+    assert blocked_ov["cooldown_blocked"] is True
+    assert "DEFEAT_COOLDOWN_ACTIVE" in blocked_ov["error"]
+
+    r_429_ov = client.post(
+        f"/api/shades/parliament/bills/{bid}/override",
+        json={"caller_id": "space", "allow_throne_counterplay": False},
+    )
+    assert r_429_ov.status_code == 429
+    assert r_429_ov.json()["cooldown_blocked"] is True
+
+    # Material change: another sibling censured -> unlocks override cooldown early!
+    hp.censure_shade("death", reason="Material change event")
+    chk_ov = parliament.check_defeat_cooldown("space", f"override:{bid}")
+    assert chk_ov["blocked"] is False
+    assert chk_ov["unlocked_by_material_change"] is True
+
+    # 3. Dismissed Complaint (no_intervention) -> blocks retry + HTTP 429, unlocks on critical Blackboard item
+    petty = await parliament.file_complaint(
+        "space",
+        "reason",
+        grievance="Logos used a sharp tone about my shell syntax.",
+        requested_remedy="censure",
+        auto_adjudicate=True,
+    )
+    assert petty["ok"] is True
+    assert petty["decision"] == "no_intervention"
+
+    blocked_cmp = await parliament.file_complaint(
+        "space",
+        "reason",
+        grievance="Filing a second petty complaint against Logos right away.",
+        requested_remedy="warn",
+        auto_adjudicate=True,
+    )
+    assert blocked_cmp["ok"] is False
+    assert blocked_cmp["cooldown_blocked"] is True
+    assert "DEFEAT_COOLDOWN_ACTIVE" in blocked_cmp["error"]
+
+    r_429_cmp = client.post(
+        "/api/shades/parliament/complaints",
+        json={
+            "complainant_id": "space",
+            "accused_shade_id": "reason",
+            "grievance": "REST retry of dismissed complaint while locked.",
+            "requested_remedy": "warn",
+            "auto_adjudicate": True,
+        },
+    )
+    assert r_429_cmp.status_code == 429
+    assert r_429_cmp.json()["cooldown_blocked"] is True
+
+    # Material change: critical Blackboard item posted targeting space -> unlocks early!
+    autonomy.blackboard.post(
+        "death",
+        "Critical workspace failure",
+        "Urgent build failure requires Space.",
+        kind="alert",
+        target_shade_id="space",
+        priority="critical",
+    )
+    chk_cmp = parliament.check_defeat_cooldown("space", "complaint:reason")
+    assert chk_cmp["blocked"] is False
+    assert chk_cmp["unlocked_by_material_change"] is True
+
+    # 4. Failed Crown Charter -> HTTP 429 on REST /charters + persistence across reload
+    failed_ch = await parliament.propose_crown_charter(
+        "life",
+        title="Unpopular Charter",
+        clause="Curb surveillance without support.",
+        effect_kind="curb_surveillance",
+        preset_votes=preset_2_of_6,
+    )
+    assert failed_ch["bill"]["status"] == "rejected_by_parliament"
+
+    r_429_ch = client.post(
+        "/api/shades/parliament/charters",
+        json={
+            "sponsor_id": "life",
+            "title": "Immediate Charter Retry",
+            "clause": "Retry curbing surveillance while locked.",
+            "effect_kind": "curb_surveillance",
+        },
+    )
+    assert r_429_ch.status_code == 429
+    assert r_429_ch.json()["cooldown_blocked"] is True
+
+    reloaded = CelestiaParliamentEngine(hp, state_path=tmp_path / "parliament.json")
+    chk_reload = reloaded.check_defeat_cooldown("life", "charter:curb_surveillance")
+    assert chk_reload["blocked"] is True
+
+
+@pytest.mark.asyncio
+async def test_cry_wolf_credibility_penalty_vote_drag_and_homeostasis_recovery(tmp_path: Path) -> None:
+    hp, _conclave, parliament, _reg = _build_stack(tmp_path)
+
+    base_score, _v0, _r0 = parliament._score_shade_vote(
+        "reason",
+        sponsor_id="life",
+        title="Baseline Statute",
+        clause="General coordination.",
+        effect_kind="general_statute",
+        effect_params={},
+    )
+    bond_reason_before = hp.get_shade("reason")["bonds"]["life"]
+    bond_life_reason_before = hp.get_shade("life")["bonds"]["reason"]
+    bond_space_before = hp.get_shade("space")["bonds"]["life"]
+    bond_time_before = hp.get_shade("time")["bonds"]["life"]
+
+    # 1. Failed Bill (-12 credibility, +1 strike, -4 sibling bonds on top of floor-vote -1/-2 nay & +1 aye alignment)
+    await parliament.propose_bill(
+        "life",
+        title="Doomed Bill One",
+        clause="Unbacked proposal.",
+        effect_kind="general_statute",
+        preset_votes={
+            "life": {"vote": "aye"},
+            "space": {"vote": "aye"},
+            "reason": {"vote": "nay"},
+            "time": {"vote": "nay"},
+            "death": {"vote": "nay"},
+            "economy": {"vote": "nay"},
+        },
+        auto_throne_review=False,
+    )
+    calc1 = parliament.evaluate_political_calculus("life")
+    assert calc1["cry_wolf_strikes"] == 1
+    assert calc1["credibility"] == 88
+    assert hp.get_shade("reason")["bonds"]["life"] == bond_reason_before - 1 - 4
+    assert hp.get_shade("life")["bonds"]["reason"] == bond_life_reason_before - 2 - 4
+    assert hp.get_shade("space")["bonds"]["life"] == bond_space_before + 1 - 4
+
+    # 2. Dismissed Complaint (-10 credibility, +1 strike, exact -3 sibling bonds across non-exiled siblings)
+    bond_reason_mid = hp.get_shade("reason")["bonds"]["life"]
+    bond_life_reason_mid = hp.get_shade("life")["bonds"]["reason"]
+    bond_time_mid = hp.get_shade("time")["bonds"]["life"]
+    assert bond_time_mid == bond_time_before - 1 - 4
+    cmp_res = await parliament.file_complaint(
+        "life",
+        "reason",
+        grievance="Logos disagreed with my draft.",
+        requested_remedy="warn",
+        auto_adjudicate=True,
+    )
+    assert cmp_res["decision"] == "no_intervention"
+    calc2 = parliament.evaluate_political_calculus("life")
+    assert calc2["cry_wolf_strikes"] == 2
+    assert calc2["credibility"] == 78
+    assert hp.get_shade("reason")["bonds"]["life"] == bond_reason_mid - 3
+    assert hp.get_shade("life")["bonds"]["reason"] == bond_life_reason_mid - 3
+    assert hp.get_shade("time")["bonds"]["life"] == bond_time_mid - 3
+
+    # Subsequent floor vote score is dragged down by strikes (-6*2), credibility (<80), and lower bonds
+    dragged_score, _v1, _r1 = parliament._score_shade_vote(
+        "reason",
+        sponsor_id="life",
+        title="Baseline Statute",
+        clause="General coordination.",
+        effect_kind="general_statute",
+        effect_params={},
+    )
+    assert dragged_score <= base_score - 14
+
+    # 3. Homeostasis credibility recovery: does NOT recover while strikes > 0; gently restores +2 once strikes == 0
+    rec_blocked = parliament.recover_credibility_step()
+    assert rec_blocked["life"] == 78
+
+    with parliament._lock:
+        parliament._political_profiles["life"]["cry_wolf_strikes"] = 0
+        parliament._persist_locked()
+
+    homeo = hp.apply_ouroboros_homeostasis()
+    assert homeo["ok"] is True
+    assert homeo["credibility_recovered"]["life"] == 80
+    assert parliament.evaluate_political_calculus("life")["credibility"] == 80
+
+
+@pytest.mark.asyncio
+async def test_political_calculus_tool_and_rest_endpoint(tmp_path: Path) -> None:
+    hp, conclave, parliament, reg = _build_stack(tmp_path)
+    tctx = ToolContext(bus=None, state=None, memory=None, brain=None, global_config={}, registry=reg)
+
+    # Read-only tool available to both Shades (auto-filled shade_id) and Sovereign
+    spec = reg.get("political_calculus")
+    assert spec is not None
+    assert spec.mutating is False
+
+    life_reg = hp.build_scoped_registry("life", reg)
+    assert life_reg.get("political_calculus") is not None
+    t_res = await life_reg.execute("political_calculus", {}, tctx)
+    assert t_res.ok is True
+    import json
+
+    parsed_life = json.loads(t_res.output)
+    assert parsed_life["ok"] is True
+    assert parsed_life["shade_id"] == "life"
+    assert "factors" in parsed_life and "whip_counts" in parsed_life
+
+    sov_reg = hp.build_sovereign_registry(reg)
+    assert sov_reg.get("political_calculus") is not None
+    s_res = await sov_reg.execute("political_calculus", {"shade_id": "all"}, tctx)
+    assert s_res.ok is True
+    parsed_all = json.loads(s_res.output)
+    assert parsed_all["ok"] is True
+    assert set(parsed_all["calculus"].keys()) == {"reason", "space", "time", "life", "death", "economy"}
+
+    # REST endpoints: GET /api/shades/parliament/calculus (all + ?shade_id=life + invalid) & /api/shades/parliament
+    wctx = WorkbenchContext(
+        tools=reg,
+        heavenly_principles=hp,
+        shade_conclave=conclave,
+        celestia_parliament=parliament,
+        repo_root=tmp_path,
+    )
+    client = TestClient(build_workbench_app(wctx))
+
+    r_all = client.get("/api/shades/parliament/calculus")
+    assert r_all.status_code == 200
+    body_all = r_all.json()
+    assert body_all["ok"] is True
+    assert set(body_all["calculus"].keys()) == {"reason", "space", "time", "life", "death", "economy"}
+
+    r_life = client.get("/api/shades/parliament/calculus?shade_id=life")
+    assert r_life.status_code == 200
+    body_life = r_life.json()
+    assert body_life["ok"] is True
+    assert body_life["shade_id"] == "life"
+    assert body_life["calculus"]["shade_id"] == "life"
+    assert body_life["calculus"]["recommended_step"] == 0
+
+    r_bad = client.get("/api/shades/parliament/calculus?shade_id=unknown_entity")
+    assert r_bad.status_code == 400
+
+    r_parl = client.get("/api/shades/parliament")
+    assert r_parl.status_code == 200
+    parl_json = r_parl.json()
+    assert parl_json["defeat_cooldown_s"] == 2700
+    assert set(parl_json["political_calculus"].keys()) == {"reason", "space", "time", "life", "death", "economy"}

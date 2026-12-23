@@ -1288,6 +1288,64 @@ export interface ThroneComplaint {
   ruling?: ThroneComplaintRuling | null;
 }
 
+export interface PoliticalWhipTrack {
+  effect_kind: string;
+  eligible: number;
+  required: number;
+  est_ayes: number;
+  est_nays: number;
+  status: "viable" | "one_vote_short" | "hopeless" | string;
+  likely_ayes: string[];
+  swing_voters: string[];
+  likely_nays: string[];
+  bill_id?: string | null;
+}
+
+export interface PoliticalCooldownItem {
+  key: string;
+  signature: string;
+  challenge_kind: string;
+  target_key: string;
+  remaining_seconds: number;
+  material_state_hash: string;
+  reason: string;
+}
+
+export interface PoliticalFactors {
+  blocked_value: number;
+  win_probability: number;
+  standing_risk: number;
+  character_bias: number;
+  net_score: number;
+}
+
+export interface ShadePoliticalCalculus {
+  ok: boolean;
+  shade_id: string;
+  shade_name: string;
+  archetype: string;
+  preferred_channel: string;
+  credibility: number;
+  cry_wolf_strikes: number;
+  denials_today: number;
+  crown_authority: number;
+  material_state_hash: string;
+  factors: PoliticalFactors;
+  whip_counts: {
+    regular_bill: PoliticalWhipTrack;
+    crown_charter: PoliticalWhipTrack;
+    veto_override?: PoliticalWhipTrack | null;
+  };
+  active_cooldowns: PoliticalCooldownItem[];
+  cooldown_blocked: boolean;
+  recommended_step: number; // 0..4
+  recommended_step_label: string;
+  recommended_action: string;
+  recommended_target: string;
+  swing_voters: string[];
+  rationale: string;
+}
+
 export interface ParliamentStatusResponse {
   ok: boolean;
   majority_rule: string;
@@ -1295,6 +1353,7 @@ export interface ParliamentStatusResponse {
   regular_override_pct?: number;
   charter_override_pct?: number;
   requires_throne_stamp: boolean;
+  defeat_cooldown_s?: number;
   crown?: CrownStatus;
   active_laws_count: number;
   pending_throne_bills_count: number;
@@ -1306,6 +1365,7 @@ export interface ParliamentStatusResponse {
   repealed_laws: ParliamentLaw[];
   bills: ParliamentBill[];
   complaints: ThroneComplaint[];
+  political_calculus?: Record<string, ShadePoliticalCalculus>;
 }
 
 export interface ShadesStatusResponse {

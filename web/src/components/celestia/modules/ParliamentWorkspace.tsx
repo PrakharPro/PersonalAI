@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  Clock,
+  Compass,
   Crown,
   FileText,
   Flame,
@@ -15,6 +17,7 @@ import {
   Swords,
   ThumbsDown,
   ThumbsUp,
+  Users,
   XCircle,
 } from "lucide-react";
 import { api } from "../../../api";
@@ -24,10 +27,12 @@ import type {
   ParliamentBill,
   ParliamentLaw,
   ParliamentStatusResponse,
+  PoliticalWhipTrack,
+  ShadePoliticalCalculus,
   ThroneComplaint,
 } from "../../../types";
 import { EntityMedallion, resolveEntityVisual } from "../../EntityVisuals";
-import { StatusChip } from "../CelestiaPrimitives";
+import { StatusChip, type CelestiaTone } from "../CelestiaPrimitives";
 import { CELESTIA_SHADE_IDS, type CelestiaModuleSlotProps } from "../types";
 
 const EFFECT_LABELS: Record<string, string> = {
@@ -68,6 +73,66 @@ const REMEDY_OPTIONS = [
   { value: "pardon_complainant", label: "Restore Complainant & Warn Accused" },
 ] as const;
 
+const CALCULUS_STEP_META: Record<number, { label: string; tone: CelestiaTone; borderVar: string }> = {
+  0: { label: "Comply", tone: "neutral", borderVar: "var(--cel-hairline)" },
+  1: { label: "Negotiate", tone: "cyan", borderVar: "var(--cel-cyan-line)" },
+  2: { label: "Throne Complaint", tone: "gold", borderVar: "var(--cel-gold-line)" },
+  3: { label: "Lobby Swing Voters", tone: "iris", borderVar: "var(--cel-iris-line)" },
+  4: { label: "Floor Challenge", tone: "err", borderVar: "var(--cel-state-err-line)" },
+};
+
+function formatArchetypeLabel(raw?: string): string {
+  if (!raw) return "";
+  if (!raw.includes("_")) return raw;
+  return raw
+    .split("_")
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}
+
+function getWhipTrackStyle(status?: string): {
+  color: string;
+  backgroundColor: string;
+  borderColor: string;
+} {
+  if (status === "viable") {
+    return {
+      color: "var(--cel-state-ok)",
+      backgroundColor: "var(--cel-state-ok-soft)",
+      borderColor: "var(--cel-state-ok-line)",
+    };
+  }
+  if (status === "one_vote_short") {
+    return {
+      color: "var(--cel-state-warn)",
+      backgroundColor: "var(--cel-state-warn-soft)",
+      borderColor: "var(--cel-state-warn-line)",
+    };
+  }
+  return {
+    color: "var(--cel-text-2)",
+    backgroundColor: "var(--cel-surface)",
+    borderColor: "var(--cel-hairline)",
+  };
+}
+
+function formatWhipTrackTooltip(label: string, track: PoliticalWhipTrack): string {
+  const lines = [
+    `${label} (${track.effect_kind}): ${track.est_ayes}/${track.eligible} est. ayes (req ${track.required}) · ${track.status.replace(/_/g, " ")}`,
+  ];
+  if (track.likely_ayes?.length) {
+    lines.push(`Likely Ayes: ${track.likely_ayes.map((id) => `@${id.replace(/^@/, "")}`).join(", ")}`);
+  }
+  if (track.swing_voters?.length) {
+    lines.push(`Swing Voters: ${track.swing_voters.map((id) => `@${id.replace(/^@/, "")}`).join(", ")}`);
+  }
+  if (track.likely_nays?.length) {
+    lines.push(`Likely Nays: ${track.likely_nays.map((id) => `@${id.replace(/^@/, "")}`).join(", ")}`);
+  }
+  return lines.join("\n");
+}
+
 export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleSlotProps) {
   const shadesStatus = useWorkbenchStore((s) => s.shadesStatus);
   const celestiaVersion = useWorkbenchStore((s) => s.celestiaVersion);
@@ -79,7 +144,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
-  const [sectionFilter, setSectionFilter] = useState<"all" | "legislation" | "complaints">("all");
+  const [sectionFilter, setSectionFilter] = useState<"all" | "legislation" | "complaints" | "calculus">("all");
 
   // New Regular Bill drawer
   const [billOpen, setBillOpen] = useState(false);
@@ -142,6 +207,38 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
   const activeLaws: ParliamentLaw[] = useMemo(() => parliament?.active_laws ?? [], [parliament]);
   const bills: ParliamentBill[] = useMemo(() => parliament?.bills ?? [], [parliament]);
   const complaints: ThroneComplaint[] = useMemo(() => parliament?.complaints ?? [], [parliament]);
+  const politicalCalculus = parliament?.political_calculus ?? null;
+
+  const orderedCalculus: ShadePoliticalCalculus[] = useMemo(() => {
+    if (!politicalCalculus) return [];
+    const seen = new Set<string>();
+    const list: ShadePoliticalCalculus[] = [];
+    for (const sid of CELESTIA_SHADE_IDS) {
+      const entry = politicalCalculus[sid];
+      if (entry) {
+        list.push(entry);
+        seen.add(sid);
+      }
+    }
+    for (const [sid, entry] of Object.entries(politicalCalculus)) {
+      if (!seen.has(sid) && entry) {
+        list.push(entry);
+      }
+    }
+    return list;
+  }, [politicalCalculus]);
+
+  const calculusSummary = useMemo(() => {
+    let escalating = 0;
+    let activeCooldowns = 0;
+    let cryWolfStrikes = 0;
+    for (const item of orderedCalculus) {
+      if (item.recommended_step >= 2) escalating += 1;
+      activeCooldowns += item.active_cooldowns?.length ?? 0;
+      cryWolfStrikes += item.cry_wolf_strikes ?? 0;
+    }
+    return { escalating, activeCooldowns, cryWolfStrikes };
+  }, [orderedCalculus]);
 
   const crownTone = !crown
     ? "gold"
@@ -550,12 +647,13 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
             </span>
           </div>
 
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1 flex-wrap">
             {(
               [
                 { id: "all", label: "All Chambers" },
                 { id: "legislation", label: "Laws & Charters" },
                 { id: "complaints", label: "Throne Complaints" },
+                { id: "calculus", label: "Political Calculus" },
               ] as const
             ).map((f) => (
               <button
@@ -984,8 +1082,326 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
         </section>
       )}
 
+      {/* SECTION 0: 6-FACTOR STRATEGIC POLITICAL CALCULUS & WHIP-COUNT MATRIX */}
+      {(sectionFilter === "calculus" || (sectionFilter === "all" && orderedCalculus.length > 0)) && (
+        <section
+          className="rounded-[var(--cel-r-card)] border p-3.5 space-y-3"
+          style={{
+            backgroundColor: "var(--cel-surface)",
+            borderColor: "var(--cel-hairline)",
+          }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Compass className="w-4 h-4 shrink-0" style={{ color: "var(--cel-iris)" }} />
+              <div className="min-w-0">
+                <h3 className="text-[12.5px] font-semibold uppercase tracking-[0.06em]" style={{ color: "var(--cel-text-1)" }}>
+                  6-Factor Strategic Calculus &middot; 0-Token Whip-Count
+                </h3>
+                <p className="text-[10.5px]" style={{ color: "var(--cel-text-3)" }}>
+                  Deterministic escalation posture, floor vote projections, credibility drag &amp; defeat cooldown locks
+                </p>
+              </div>
+            </div>
+
+            {orderedCalculus.length > 0 && (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <StatusChip
+                  label={`Escalating (Step ≥2): ${calculusSummary.escalating}/${orderedCalculus.length}`}
+                  tone={calculusSummary.escalating > 0 ? "warn" : "ok"}
+                  dot={calculusSummary.escalating > 0}
+                />
+                <StatusChip
+                  label={`Cooldowns: ${calculusSummary.activeCooldowns}`}
+                  tone={calculusSummary.activeCooldowns > 0 ? "iris" : "neutral"}
+                />
+                <StatusChip
+                  label={`Cry-Wolf: ${calculusSummary.cryWolfStrikes}`}
+                  tone={calculusSummary.cryWolfStrikes > 0 ? "err" : "neutral"}
+                />
+                {typeof parliament?.defeat_cooldown_s === "number" && parliament.defeat_cooldown_s > 0 && (
+                  <StatusChip
+                    label={`Lock: ${Math.max(1, Math.round(parliament.defeat_cooldown_s / 60))}m`}
+                    tone="neutral"
+                  />
+                )}
+              </div>
+            )}
+          </div>
+
+          {orderedCalculus.length === 0 ? (
+            <div
+              className="rounded-[var(--cel-r-control)] border p-3 text-[12px]"
+              style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-3)" }}
+            >
+              No strategic political calculus snapshot loaded yet. Refresh Parliament status to populate Shade whip-counts.
+            </div>
+          ) : (
+            <div
+              className={`grid gap-2.5 ${
+                isCompact ? "grid-cols-1" : "grid-cols-1 md:grid-cols-2 xl:grid-cols-3"
+              }`}
+            >
+              {orderedCalculus.map((calc) => {
+                const visual = resolveEntityVisual(calc.shade_id);
+                const stepNum = Math.max(0, Math.min(4, Math.round(calc.recommended_step ?? 0)));
+                const stepMeta = CALCULUS_STEP_META[stepNum] ?? CALCULUS_STEP_META[0];
+                const stepLabel = calc.recommended_step_label || stepMeta.label;
+                const credibilityPct = Math.max(0, Math.min(100, Math.round(calc.credibility ?? 0)));
+                const credibilityColor =
+                  credibilityPct >= 75
+                    ? "var(--cel-state-ok)"
+                    : credibilityPct >= 50
+                    ? "var(--cel-state-warn)"
+                    : "var(--cel-state-err)";
+
+                const factors = calc.factors ?? {
+                  blocked_value: 0,
+                  win_probability: 0,
+                  standing_risk: 0,
+                  character_bias: 0,
+                  net_score: 0,
+                };
+                const billTrack = calc.whip_counts?.regular_bill;
+                const charterTrack = calc.whip_counts?.crown_charter;
+                const overrideTrack = calc.whip_counts?.veto_override ?? null;
+                const billStyle = getWhipTrackStyle(billTrack?.status);
+                const charterStyle = getWhipTrackStyle(charterTrack?.status);
+                const overrideStyle = overrideTrack ? getWhipTrackStyle(overrideTrack.status) : null;
+                const swingVoters = calc.swing_voters ?? [];
+                const activeCooldowns = calc.active_cooldowns ?? [];
+
+                const needHighlight =
+                  factors.blocked_value >= 20
+                    ? {
+                        color: "var(--cel-gold)",
+                        backgroundColor: "var(--cel-gold-soft)",
+                        borderColor: "var(--cel-gold-line)",
+                      }
+                    : {
+                        color: "var(--cel-text-1)",
+                        backgroundColor: "var(--cel-surface)",
+                        borderColor: "var(--cel-hairline)",
+                      };
+
+                const riskToneStyle =
+                  calc.denials_today >= 2 || factors.standing_risk <= -10
+                    ? {
+                        color: "var(--cel-state-warn)",
+                        backgroundColor: "var(--cel-state-warn-soft)",
+                        borderColor: "var(--cel-state-warn-line)",
+                      }
+                    : {
+                        color: "var(--cel-text-2)",
+                        backgroundColor: "var(--cel-surface)",
+                        borderColor: "var(--cel-hairline)",
+                      };
+
+                return (
+                  <div
+                    key={calc.shade_id}
+                    className="rounded-[var(--cel-r-control)] border p-3 space-y-2.5 flex flex-col justify-between"
+                    style={{
+                      backgroundColor: "var(--cel-deck)",
+                      borderColor: stepMeta.borderVar,
+                    }}
+                  >
+                    <div className="space-y-2.5">
+                      {/* Card Top Row: Medallion + Shade/Archetype + Step Badge */}
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <EntityMedallion entityId={calc.shade_id} size={isCompact ? "xs" : "sm"} />
+                          <div className="min-w-0">
+                            <div className="text-[12.5px] font-semibold truncate" style={{ color: "var(--cel-text-1)" }}>
+                              {calc.shade_name || visual.name}
+                            </div>
+                            <div
+                              className="text-[10.5px] truncate"
+                              style={{ color: "var(--cel-text-3)" }}
+                              title={`${formatArchetypeLabel(calc.archetype)}${
+                                calc.preferred_channel ? ` · Prefers ${calc.preferred_channel.replace(/_/g, " ")}` : ""
+                              }`}
+                            >
+                              {formatArchetypeLabel(calc.archetype) || visual.title}
+                            </div>
+                          </div>
+                        </div>
+
+                        <StatusChip
+                          label={`Step ${stepNum} · ${stepLabel}`}
+                          tone={stepMeta.tone}
+                          dot={stepNum >= 2}
+                          pulse={stepNum >= 4}
+                          title={`Action: ${calc.recommended_action}${
+                            calc.recommended_target ? ` -> ${calc.recommended_target}` : ""
+                          } · Net Score: ${factors.net_score}`}
+                        />
+                      </div>
+
+                      {/* Credibility Bar + Cry-Wolf Warning */}
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                          <span
+                            className="text-[10px] font-mono uppercase tracking-[0.05em]"
+                            style={{ color: "var(--cel-text-3)" }}
+                          >
+                            Credibility
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            {calc.cry_wolf_strikes > 0 && (
+                              <StatusChip label={`Cry-Wolf: ${calc.cry_wolf_strikes}x`} tone="warn" />
+                            )}
+                            <span
+                              className="font-mono text-[10.5px] font-semibold tabular-nums"
+                              style={{ color: credibilityColor }}
+                            >
+                              {credibilityPct}/100
+                            </span>
+                          </div>
+                        </div>
+                        <div
+                          className="h-1.5 rounded-full overflow-hidden"
+                          style={{ backgroundColor: "var(--cel-surface)" }}
+                        >
+                          <div
+                            className="h-full rounded-full transition-all duration-300"
+                            style={{
+                              width: `${Math.max(4, credibilityPct)}%`,
+                              backgroundColor: credibilityColor,
+                            }}
+                          />
+                        </div>
+                      </div>
+
+                      {/* Strategic Telemetry Pills */}
+                      <div className="flex flex-wrap gap-1.5 font-mono text-[10.5px] tabular-nums">
+                        <div
+                          className="rounded-[var(--cel-r-chip)] border px-2 py-1 whitespace-nowrap"
+                          style={needHighlight}
+                          title={`Blocked Value: ${factors.blocked_value}/30 · Win Prob: ${factors.win_probability} · Character Bias: ${
+                            factors.character_bias >= 0 ? "+" : ""
+                          }${factors.character_bias} · Net Score: ${factors.net_score}`}
+                        >
+                          Need: <strong>{factors.blocked_value}/30</strong>
+                        </div>
+
+                        <div
+                          className="rounded-[var(--cel-r-chip)] border px-2 py-1 whitespace-nowrap"
+                          style={billStyle}
+                          title={billTrack ? formatWhipTrackTooltip("Regular Bill Whip", billTrack) : undefined}
+                        >
+                          Bill Whip:{" "}
+                          <strong>
+                            {billTrack ? `${billTrack.est_ayes}/${billTrack.eligible}` : "—"}
+                          </strong>
+                          {billTrack ? ` (req ${billTrack.required})` : ""}
+                        </div>
+
+                        <div
+                          className="rounded-[var(--cel-r-chip)] border px-2 py-1 whitespace-nowrap"
+                          style={charterStyle}
+                          title={charterTrack ? formatWhipTrackTooltip("Crown Charter Whip", charterTrack) : undefined}
+                        >
+                          Charter Whip:{" "}
+                          <strong>
+                            {charterTrack ? `${charterTrack.est_ayes}/${charterTrack.eligible}` : "—"}
+                          </strong>
+                          {charterTrack ? ` (req ${charterTrack.required})` : ""}
+                        </div>
+
+                        <div
+                          className="rounded-[var(--cel-r-chip)] border px-2 py-1 whitespace-nowrap"
+                          style={riskToneStyle}
+                          title={`Standing Risk: ${factors.standing_risk >= 0 ? "+" : ""}${factors.standing_risk} · Token Denials Today: ${calc.denials_today} · Net Score: ${factors.net_score}`}
+                        >
+                          Risk: <strong>{factors.standing_risk >= 0 ? "+" : ""}{factors.standing_risk}</strong> &middot; Denials:{" "}
+                          <strong>{calc.denials_today}</strong>
+                        </div>
+
+                        {overrideTrack && overrideStyle && (
+                          <div
+                            className="rounded-[var(--cel-r-chip)] border px-2 py-1 whitespace-nowrap"
+                            style={overrideStyle}
+                            title={formatWhipTrackTooltip("Veto Override Whip", overrideTrack)}
+                          >
+                            Override Whip:{" "}
+                            <strong>
+                              {overrideTrack.est_ayes}/{overrideTrack.eligible}
+                            </strong>{" "}
+                            (req {overrideTrack.required})
+                            {overrideTrack.bill_id ? ` · [${overrideTrack.bill_id}]` : ""}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 1-2 Line Rationale */}
+                      {calc.rationale && (
+                        <p
+                          className="text-[11px] leading-snug line-clamp-2"
+                          style={{ color: "var(--cel-text-2)" }}
+                          title={calc.rationale}
+                        >
+                          {calc.rationale}
+                        </p>
+                      )}
+                    </div>
+
+                    {/* Footer Alerts: Lobby Targets (Step 3) & Active Defeat Cooldowns */}
+                    {((stepNum === 3 && swingVoters.length > 0) || activeCooldowns.length > 0) && (
+                      <div className="space-y-1.5 pt-1 border-t" style={{ borderColor: "var(--cel-hairline)" }}>
+                        {stepNum === 3 && swingVoters.length > 0 && (
+                          <div
+                            className="rounded-[var(--cel-r-chip)] border px-2 py-1 text-[10.5px] flex items-center gap-1.5 flex-wrap"
+                            style={{
+                              backgroundColor: "var(--cel-iris-soft)",
+                              borderColor: "var(--cel-iris-line)",
+                              color: "var(--cel-iris)",
+                            }}
+                          >
+                            <Users className="w-3 h-3 shrink-0" />
+                            <span className="font-mono font-semibold">Lobby targets:</span>
+                            <span className="font-mono">
+                              {swingVoters.map((sv) => `@${sv.replace(/^@/, "")}`).join(", ")}
+                            </span>
+                          </div>
+                        )}
+
+                        {activeCooldowns.length > 0 && (
+                          <div className="space-y-1">
+                            {activeCooldowns.map((cd) => {
+                              const minsLeft = Math.max(0, Math.ceil((cd.remaining_seconds ?? 0) / 60));
+                              return (
+                                <div
+                                  key={cd.key || `${cd.signature}_${cd.target_key}`}
+                                  title={cd.reason || `Material state hash: ${cd.material_state_hash}`}
+                                  className="rounded-[var(--cel-r-chip)] border px-2 py-1 text-[10px] font-mono flex items-start gap-1.5 leading-snug"
+                                  style={{
+                                    backgroundColor: "var(--cel-state-warn-soft)",
+                                    borderColor: "var(--cel-state-warn-line)",
+                                    color: "var(--cel-state-warn)",
+                                  }}
+                                >
+                                  <Clock className="w-3 h-3 shrink-0 mt-[1px]" />
+                                  <span className="break-words min-w-0">
+                                    {cd.challenge_kind}:{cd.target_key} &middot; {minsLeft}m left (unlocks on material change)
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
       {/* SECTION 1: ENACTED CELESTIAL LAWS & CHARTERS */}
-      {sectionFilter !== "complaints" && (
+      {(sectionFilter === "all" || sectionFilter === "legislation") && (
         <section
           className="rounded-[var(--cel-r-card)] border p-3.5 space-y-2.5"
           style={{
@@ -1083,7 +1499,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
       )}
 
       {/* SECTION 2: PARLIAMENTARY FLOOR, VETO OVERRIDES & COUNTERPLAY */}
-      {sectionFilter !== "complaints" && (
+      {(sectionFilter === "all" || sectionFilter === "legislation") && (
         <section
           className="rounded-[var(--cel-r-card)] border p-3.5 space-y-2.5"
           style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)" }}
@@ -1310,7 +1726,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
       )}
 
       {/* SECTION 3: SHADE-TO-THRONE COMPLAINTS & SOVEREIGN RULINGS */}
-      {sectionFilter !== "legislation" && (
+      {(sectionFilter === "all" || sectionFilter === "complaints") && (
         <section
           className="rounded-[var(--cel-r-card)] border p-3.5 space-y-2.5"
           style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)" }}
