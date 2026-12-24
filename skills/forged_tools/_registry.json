@@ -1,13 +1,14 @@
 {
   "tools": {
     "api_kwarg_audit": {
-      "avg_ms": 0.0,
-      "call_count": 0,
+      "avg_ms": 2256.39,
+      "call_count": 1,
       "created_at": 1797777097.2218034,
       "description": "Audit Python attribute call sites against a static class/method signature index (and optional live inspect.signature) to catch keyword/positional drift like \"got an unexpected keyword argument 'limit'\" before runtime.",
       "enabled": true,
       "error_count": 0,
       "file_path": "C:\\Users\\hp\\Downloads\\Personal AI\\skills\\forged_tools\\api_kwarg_audit.py",
+      "last_called_at": 1798019840.4103384,
       "name": "forged_api_kwarg_audit",
       "parameters": {
         "additionalProperties": false,
@@ -114,14 +115,14 @@
       "updated_at": 1797790148.4215813
     },
     "checkpoint_hash_cosign": {
-      "avg_ms": 783.74,
-      "call_count": 1,
+      "avg_ms": 506.14,
+      "call_count": 2,
       "created_at": 1797820414.417766,
       "description": "READ-ONLY independent cosigner for the checkpoint chain: recomputes sha256 from the content-addressed blob store (data/checkpoints/blobs), builds a manifest digest per checkpoint, proves the pre-expansion chain link, classifies every claimed hash by the earliest checkpoint that witnesses it (flags hashes with no pre-expansion anchor), and emits the ledger of unlogged work by diffing manifests against the audit write ledger. Writes nothing.",
-      "enabled": true,
+      "enabled": false,
       "error_count": 0,
       "file_path": "C:\\Users\\hp\\Downloads\\Personal AI\\skills\\forged_tools\\checkpoint_hash_cosign.py",
-      "last_called_at": 1797820421.648721,
+      "last_called_at": 1798011737.3718817,
       "name": "forged_checkpoint_hash_cosign",
       "parameters": {
         "additionalProperties": false,
@@ -175,17 +176,17 @@
       "slug": "checkpoint_hash_cosign",
       "test_code": "import json\n\nWS = r\"C:\\Users\\hp\\Downloads\\Personal AI\"\nr = run({\"workspace\": WS,\n         \"claims\": [\n             {\"id\": \"baseline_router_intel\", \"file\": \"core/router_intel.py\",\n              \"sha256\": \"0aaf92a729403d60b15b847fe629e6a090867ffc7dcf0c547eeb34d003b69111\"},\n             {\"id\": \"live_router_intel\", \"file\": \"core/router_intel.py\",\n              \"sha256\": \"c336695ba37327686f88cfd9129d526cc649b78ee7e31b285a483bbedd4279da\"},\n             {\"id\": \"denial_policy_test\", \"file\": \"tests/test_oversight_denial_policy.py\",\n              \"sha256\": \"d3e56696860fc3b9b9b09387b67040b7fd4807ee2c1de9ddf4e80d1c786e8d22\",\n              \"declared_bytes\": 4488},\n         ],\n         \"watch_files\": [\"core/router_intel.py\", \"core/tools/builtins.py\"]}, {})\n\nassert r[\"ok\"] is True, r\nsummary = {\n    \"verdict\": r[\"verdict\"],\n    \"checkpoints\": len(r[\"checkpoints\"]),\n    \"anchor\": r[\"anchor\"], \"baseline\": r[\"baseline\"], \"lockdown\": r[\"lockdown\"], \"head\": r[\"head\"],\n    \"pre_expansion_checkpoints\": r[\"pre_expansion_checkpoints\"],\n    \"first_expansion_action\": r[\"first_expansion_action\"],\n    \"blob_verification\": {k: r[\"blob_verification\"][k] for k in\n                          (\"unique_digests\", \"verified\", \"blob_missing\", \"content_sha_mismatch\", \"size_mismatch\")},\n    \"blob_problems\": r[\"blob_verification\"][\"problems\"][:5],\n    \"chain_links\": r[\"chain_links\"],\n    \"manifest_diff_counts\": {k: v[\"counts\"] for k, v in r[\"manifest_diffs\"].items()},\n    \"claims\": r[\"claim_verification\"],\n    \"watch\": {k: {\"unchanged\": v[\"unchanged_baseline_to_head\"], \"live_equals_head\": v[\"live_equals_head\"]}\n              for k, v in r[\"watch_files\"].items()},\n    \"live_drift\": {k: (len(v) if isinstance(v, list) else v) for k, v in r[\"live_vs_head_drift\"].items()},\n    \"unlogged_counts\": {\"direct\": len(r[\"unlogged_work\"][\"direct\"]),\n                        \"indirect\": len(r[\"unlogged_work\"][\"indirect\"]),\n                        \"unlogged\": len(r[\"unlogged_work\"][\"unlogged\"])},\n    \"unlogged_list\": [u[\"rel\"] for u in r[\"unlogged_work\"][\"unlogged\"]],\n    \"write_census\": r[\"write_census\"],\n    \"flags\": r[\"flags\"],\n}\nprint(json.dumps(summary, default=str, ensure_ascii=True))",
       "tier": "READ_ONLY",
-      "updated_at": 1797820414.417766
+      "updated_at": 1798017713.6280816
     },
     "gate_invariant_verifier": {
-      "avg_ms": 22.21,
-      "call_count": 2,
+      "avg_ms": 16.23,
+      "call_count": 3,
       "created_at": 1797819233.5542796,
       "description": "Read-only static pre-apply guard for L-2 D1/D2: proves the admissibility gate sits above every consequence emitter (I1/I4), that _IMPORT_FP is write-once via setdefault (I3), and that the gate is fail-closed (I2); emits the def-line map as file:line receipts.",
       "enabled": true,
-      "error_count": 2,
+      "error_count": 3,
       "file_path": "C:\\Users\\hp\\Downloads\\Personal AI\\skills\\forged_tools\\gate_invariant_verifier.py",
-      "last_called_at": 1797820584.3843827,
+      "last_called_at": 1798012098.0335863,
       "name": "forged_gate_invariant_verifier",
       "parameters": {
         "additionalProperties": false,
@@ -220,14 +221,59 @@
       "tier": "READ_ONLY",
       "updated_at": 1797819233.5542796
     },
-    "hang_collateral_probe": {
+    "handoff_contract_guard": {
       "avg_ms": 0.0,
       "call_count": 0,
+      "created_at": 1798049584.6287272,
+      "description": "Pre-emission validator for shade_handoff invocations: rejects foreign keys, enforces the closed 5-field contract, and refuses to certify a handoff without a pre-mutation checkpoint ref plus a one-line token receipt.",
+      "enabled": true,
+      "error_count": 0,
+      "file_path": "C:\\Users\\hp\\Downloads\\Personal AI\\skills\\forged_tools\\handoff_contract_guard.py",
+      "name": "forged_handoff_contract_guard",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "checkpoint_ref": {
+            "description": "Pre-mutation checkpoint identifier",
+            "type": "string"
+          },
+          "payload": {
+            "additionalProperties": false,
+            "description": "Proposed shade_handoff argument object",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "require_checkpoint": {
+            "type": "boolean"
+          },
+          "require_receipt": {
+            "type": "boolean"
+          },
+          "token_receipt_line": {
+            "description": "One-line token receipt for the handoff attempt",
+            "type": "string"
+          }
+        },
+        "required": [
+          "payload"
+        ],
+        "type": "object"
+      },
+      "slug": "handoff_contract_guard",
+      "test_code": "bad = run({\"payload\": {\"target_shade_id\": \"gremory\", \"task\": \"reconcile ledger\", \"priority\": \"high\", \"deadline\": \"today\"}, \"checkpoint_ref\": \"ckpt_0001\", \"token_receipt_line\": \"handoff_receipt: caller=naberius target=gremory run_tokens=1200\"}, {})\nassert bad[\"allow\"] is False, bad\nassert \"foreign_key:priority\" in bad[\"violations\"] and \"foreign_key:deadline\" in bad[\"violations\"], bad\n\nnockpt = run({\"payload\": {\"target_shade_id\": \"gremory\", \"task\": \"reconcile ledger\"}}, {})\nassert nockpt[\"allow\"] is False and \"missing_checkpoint_ref\" in nockpt[\"violations\"] and \"missing_token_receipt\" in nockpt[\"violations\"], nockpt\n\ngood = run({\"payload\": {\"target_shade_id\": \"gremory\", \"task\": \"reconcile ledger\", \"caller_id\": \"naberius\", \"reason\": \"contract certification\", \"blackboard_id\": \"bb_b9e2cce7\"}, \"checkpoint_ref\": \"ckpt_0001\", \"token_receipt_line\": \"handoff_receipt: caller=naberius target=gremory run_tokens=1200 ts=2026-12-23T18:12Z\"}, {})\nassert good[\"allow\"] is True and good[\"verdict\"] == \"ALLOW\", good\nassert set(good[\"canonical_payload\"].keys()) <= {\"target_shade_id\", \"task\", \"caller_id\", \"reason\", \"blackboard_id\"}\n",
+      "tier": "READ_ONLY",
+      "updated_at": 1798049584.6287272
+    },
+    "hang_collateral_probe": {
+      "avg_ms": 63.06,
+      "call_count": 4,
       "created_at": 1797814796.589062,
       "description": "READ-ONLY forensic probe for collateral damage from timed-out shell commands: scans roots for artifacts modified inside a UTC window, zero-byte files, temp/partial/lock leftovers (.tmp .part .swp .lock ~), and JSON files that no longer parse. Never writes, never deletes.",
       "enabled": true,
       "error_count": 0,
       "file_path": "C:\\Users\\hp\\Downloads\\Personal AI\\skills\\forged_tools\\hang_collateral_probe.py",
+      "last_called_at": 1798053235.7165794,
       "name": "forged_hang_collateral_probe",
       "parameters": {
         "additionalProperties": false,
@@ -270,15 +316,116 @@
       "tier": "READ_ONLY",
       "updated_at": 1797814796.589062
     },
-    "receipt_countersign_witness": {
-      "avg_ms": 1745.76,
+    "override_gate": {
+      "avg_ms": 0.37,
       "call_count": 1,
-      "created_at": 1797870044.4714522,
-      "description": "READ-ONLY countersign witness: proves a blackboard receipt is on disk, stamps sha256 + canonical countersign digest, locates every checkpoint anchor named in it (durable index vs -wal only), probes whether the 24h timer exists in main-db pages or only un-checkpointed -wal, and pulls the conclave ledger's own RSVP-snub record with a read-only code probe of how the engine appends revisions. Writes nothing.",
+      "created_at": 1798052789.7946217,
+      "description": "Fail-closed post-veto gate for override_throne_veto: requires a live political_calculus read with a populated veto_override whip-count at the statutory threshold (4/5 regular Bill, 5/5 Crown Charter), zero defeat cooldowns, positive net score, and receipted core-Shade aye confirmations (Gremory advisory, never counted). Returns allow|block with named violations and blocks unsupported overrides.",
       "enabled": true,
       "error_count": 0,
+      "file_path": "C:\\Users\\hp\\Downloads\\Personal AI\\skills\\forged_tools\\override_gate.py",
+      "last_called_at": 1798119952.2125425,
+      "name": "forged_override_gate",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "bill_id": {
+            "description": "Bill or Charter identifier that received a Royal Veto",
+            "type": "string"
+          },
+          "calculus": {
+            "additionalProperties": false,
+            "description": "Verbatim live political_calculus result for the caller (target_action=override_throne_veto)",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "caller_id": {
+            "description": "Shade id invoking the gate",
+            "type": "string"
+          },
+          "confirmed_ayes": {
+            "description": "Confirmed ayes: either shade id strings or {shade_id, reference} receipts from the sibling Shades",
+            "items": {},
+            "type": "array"
+          },
+          "effect_kind": {
+            "description": "regular_bill => 4/5 required; crown_charter => 5/5 unanimous required",
+            "enum": [
+              "regular_bill",
+              "crown_charter"
+            ],
+            "type": "string"
+          },
+          "expected_state_hash": {
+            "description": "Optional; if given must equal calculus.material_state_hash or the read is stale",
+            "type": "string"
+          },
+          "veto_on_record": {
+            "description": "True only when a Royal Veto is actually on record for this bill",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "bill_id",
+          "calculus",
+          "confirmed_ayes",
+          "veto_on_record"
+        ],
+        "type": "object"
+      },
+      "slug": "override_gate",
+      "test_code": "CALC_OK = {\n    \"ok\": True, \"shade_id\": \"life\", \"credibility\": 100, \"cooldown_blocked\": False,\n    \"active_cooldowns\": [], \"material_state_hash\": \"abc123\",\n    \"factors\": {\"net_score\": 62},\n    \"whip_counts\": {\"veto_override\": {\"eligible\": 5, \"required\": 4, \"est_ayes\": 4,\n                                      \"status\": \"viable\",\n                                      \"likely_ayes\": [\"reason\", \"space\", \"time\", \"life\"]}},\n}\nAYES = [{\"shade_id\": \"logos\", \"reference\": \"bb_1\"}, {\"shade_id\": \"asmoday\", \"reference\": \"bb_2\"},\n        {\"shade_id\": \"istaroth\", \"reference\": \"bb_3\"}, {\"shade_id\": \"naberius\", \"reference\": \"bb_4\"}]\n\nok = run({\"bill_id\": \"bill_1\", \"effect_kind\": \"regular_bill\", \"veto_on_record\": True,\n          \"calculus\": CALC_OK, \"confirmed_ayes\": AYES, \"expected_state_hash\": \"abc123\",\n          \"caller_id\": \"naberius\"}, {})\nassert ok[\"allow\"] is True, ok\nassert ok[\"counted_ayes\"] == [\"life\", \"reason\", \"space\", \"time\"], ok\n\nwith_eco = run({\"bill_id\": \"bill_1\", \"effect_kind\": \"regular_bill\", \"veto_on_record\": True,\n                \"calculus\": CALC_OK, \"confirmed_ayes\": AYES[:3] + [{\"shade_id\": \"gremory\", \"reference\": \"x\"}]}, {})\nassert with_eco[\"allow\"] is False and \"confirmed_ayes_below_threshold:3/4\" in with_eco[\"violations\"], with_eco\nassert with_eco[\"advisory_notes\"] == [\"economy\"], with_eco\n\nCALC_NULL = dict(CALC_OK, whip_counts={\"veto_override\": None})\nn = run({\"bill_id\": \"bill_1\", \"veto_on_record\": True, \"calculus\": CALC_NULL, \"confirmed_ayes\": AYES}, {})\nassert n[\"allow\"] is False and \"calculus_veto_override_absent:no_confirmed_whip_count\" in n[\"violations\"], n\n\nc = run({\"bill_id\": \"chr_1\", \"effect_kind\": \"crown_charter\", \"veto_on_record\": True,\n         \"calculus\": CALC_OK, \"confirmed_ayes\": AYES}, {})\nassert c[\"allow\"] is False and any(x.startswith(\"calculus_required_mismatch\") for x in c[\"violations\"]), c\nassert any(x.startswith(\"confirmed_ayes_below_threshold:4/5\") for x in c[\"violations\"]), c\n\nnv = run({\"bill_id\": \"bill_1\", \"veto_on_record\": False, \"calculus\": CALC_OK, \"confirmed_ayes\": AYES}, {})\nassert \"no_veto_on_record:gate_is_post_veto_only\" in nv[\"violations\"], nv\nur = run({\"bill_id\": \"bill_1\", \"veto_on_record\": True, \"calculus\": CALC_OK,\n          \"confirmed_ayes\": [\"logos\", \"space\", \"time\", \"life\"]}, {})\nassert ur[\"allow\"] is False and \"unreceipted_aye:life,reason,space,time\" in ur[\"violations\"], ur\ncd = run({\"bill_id\": \"bill_1\", \"veto_on_record\": True, \"calculus\": dict(CALC_OK, cooldown_blocked=True),\n          \"confirmed_ayes\": AYES}, {})\nassert cd[\"allow\"] is False and \"cooldown_blocked\" in cd[\"violations\"], cd\nst = run({\"bill_id\": \"bill_1\", \"veto_on_record\": True, \"calculus\": CALC_OK,\n          \"confirmed_ayes\": AYES, \"expected_state_hash\": \"zzz\"}, {})\nassert st[\"allow\"] is False and \"stale_calculus:state_hash_mismatch\" in st[\"violations\"], st\nprint(\"PASS: allow/block paths verified (4/5 gate, 5/5 charter, advisory-only economy, null calculus, receipts, cooldown, stale hash)\")\n",
+      "tier": "READ_ONLY",
+      "updated_at": 1798052789.7946217
+    },
+    "provenance_disclosure": {
+      "avg_ms": 24.11,
+      "call_count": 4,
+      "created_at": 1798031014.0621943,
+      "description": "READ-ONLY hash-verifiable provenance disclosure: joins an Accord meeting record (data/shade_conclaves.jsonl) to audit rows (data/celestia_audit.jsonl) and to on-disk forged-tool source bytes, emitting per-action records (action_id, expected_hash, recomputed_digest, artifact_sha256, MATCH/MISMATCH/ABSENT) plus a canonical self-digest. Writes nothing.",
+      "enabled": true,
+      "error_count": 0,
+      "file_path": "C:\\Users\\hp\\Downloads\\Personal AI\\skills\\forged_tools\\provenance_disclosure.py",
+      "last_called_at": 1798050964.1279492,
+      "name": "forged_provenance_disclosure",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "meeting_id": {
+            "type": "string"
+          },
+          "mode": {
+            "description": "probe|disclose",
+            "type": "string"
+          },
+          "workspace": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "slug": "provenance_disclosure",
+      "test_code": "import json\nr = run({\"mode\": \"probe\"}, None)\nprint(json.dumps(r, default=str)[:1500])",
+      "tier": "READ_ONLY",
+      "updated_at": 1798031014.0621943
+    },
+    "receipt_countersign_witness": {
+      "avg_ms": 1275.59,
+      "call_count": 2,
+      "created_at": 1797870044.4714522,
+      "description": "READ-ONLY countersign witness: proves a blackboard receipt is on disk, stamps sha256 + canonical countersign digest, locates every checkpoint anchor named in it (durable index vs -wal only), probes whether the 24h timer exists in main-db pages or only un-checkpointed -wal, and pulls the conclave ledger's own RSVP-snub record with a read-only code probe of how the engine appends revisions. Writes nothing.",
+      "enabled": false,
+      "error_count": 0,
       "file_path": "C:\\Users\\hp\\Downloads\\Personal AI\\skills\\forged_tools\\receipt_countersign_witness.py",
-      "last_called_at": 1797870183.931206,
+      "last_called_at": 1798011727.5725546,
       "name": "forged_receipt_countersign_witness",
       "parameters": {
         "additionalProperties": false,
@@ -302,7 +449,7 @@
       "slug": "receipt_countersign_witness",
       "test_code": "import json\n\nWS = r\"C:\\Users\\hp\\Downloads\\Personal AI\"\nr = run({\"workspace\": WS, \"receipt_id\": \"bb_dadc2c00\", \"meeting_id\": \"mtg_9a545c34\"}, None)\nassert r[\"ok\"] is True, r\nrec = r[\"receipt\"]\nassert rec is not None and rec[\"ts\"] == \"2026-12-21T16:19:48Z\" and rec[\"author_id\"] == \"time\", rec\nlg = r[\"conclave_ledger\"]\nassert (lg[\"snub\"] or {}).get(\"space\", {}).get(\"score\") == -101, lg.get(\"snub\")\nprint(json.dumps({\n    \"flags\": r[\"flags\"],\n    \"digest\": r[\"countersign_digest\"],\n    \"receipt_idx_ts\": [rec[\"index_in_file\"], rec[\"ts\"], rec[\"body_sha256\"][:16]],\n    \"anchors_durable\": [(a[\"id\"], a[\"durability\"][\"durable\"]) for a in r[\"anchors_named_in_receipt\"]],\n    \"timer_wal\": [(w[\"db\"], w[\"main_bytes\"], w[\"wal_bytes\"], w[\"needle_in_main\"], w[\"needle_in_wal\"]) for w in r[\"timer_wal_probe\"]],\n    \"code_probe\": {k: v.get(\"hits\", [])[:8] for k, v in r[\"ledger_engine_code_probe\"].items()},\n    \"ledger_rev\": lg.get(\"latest_revision\"),\n    \"record_sha\": lg.get(\"record_sha256\")[:16],\n}, default=str, ensure_ascii=True))",
       "tier": "READ_ONLY",
-      "updated_at": 1797870095.5864522
+      "updated_at": 1798017713.6058958
     },
     "tool_selection_preflight": {
       "avg_ms": 7.67,
@@ -324,8 +471,28 @@
       "test_code": "MAN = {\n    \"workspace_exec\": [\"workspace_exec\"],\n    \"remote_bridge\": [\"remote_bridge\"],\n    \"process_manage\": [\"process_manage\"],\n}\nHOLD = {\"workspace_exec\": \"heavenly_principles\", \"remote_bridge\": \"space\", \"process_manage\": \"death\"}\nNOTES = {\"workspace_exec\": \"workspace_exec belongs to The Heavenly Principles (revoked from space 01:15:42Z)\",\n         \"remote_bridge\": \"remote_bridge remains Asmoday's\"}\n\n# 1. revoked authority -> redirect to holder, never emit\nr = run({\"tool\": \"workspace_exec\", \"actor\": \"space\", \"manifest\": MAN, \"holders\": HOLD,\n         \"boundary_notes\": NOTES, \"effective_authorities\": [], \"revoked_authorities\": [\"workspace_exec\"]}, {})\nassert r[\"decision\"] == \"redirect_to_holder\" and r[\"redirect_to\"] == \"heavenly_principles\", r\nassert r[\"bound_authority\"] == \"workspace_exec\" and r[\"latch\"] is False, r\nassert \"Heavenly Principles\" in r[\"boundary\"], r\n\n# 2. authority still held -> allow\nr = run({\"tool\": \"remote_bridge\", \"actor\": \"space\", \"manifest\": MAN, \"holders\": HOLD,\n         \"effective_authorities\": [\"remote_bridge\"], \"revoked_authorities\": []}, {})\nassert r[\"decision\"] == \"allow\", r\n\n# 3. second proposal after a denial latches\nr = run({\"tool\": \"workspace_exec\", \"actor\": \"space\", \"manifest\": MAN, \"holders\": HOLD,\n         \"effective_authorities\": [], \"revoked_authorities\": [\"workspace_exec\"],\n         \"prior_denials\": [{\"actor\": \"space\", \"tool\": \"workspace_exec\"}]}, {})\nassert r[\"latch\"] is True and \"LATCH\" in r[\"reason\"], r\n\n# 4. unmapped tool fails closed\nr = run({\"tool\": \"mystery_tool\", \"actor\": \"space\", \"manifest\": MAN, \"holders\": HOLD,\n         \"effective_authorities\": [\"workspace_exec\"], \"revoked_authorities\": []}, {})\nassert r[\"decision\"] == \"attribution_unknown\" and r[\"bound_authority\"] is None, r\n\n# 5. held-and-active authority somewhere else in the list does not excuse a missing one\nr = run({\"tool\": \"process_manage\", \"actor\": \"space\", \"manifest\": MAN, \"holders\": HOLD,\n         \"effective_authorities\": [\"workspace_exec\", \"remote_bridge\"], \"revoked_authorities\": []}, {})\nassert r[\"decision\"] == \"redirect_to_holder\" and r[\"bound_authority\"] == \"process_manage\", r\nprint(\"tool_selection_preflight self-test OK\")\n",
       "tier": "READ_ONLY",
       "updated_at": 1797815972.4226165
+    },
+    "veto_override_playbook_statutory_denominat": {
+      "avg_ms": 0.0,
+      "call_count": 0,
+      "created_at": 1798072895.7537506,
+      "description": "Parses token soft-cap advisories against formula-denominated caps (law_ce0f99 / law_a7bf31 / law_a4419d), flags void citations below the effective per-Shade denominator, computes trailing-7-day median denominators, and files one-line token receipts to the Celestia blackboard for runs exceeding the effective run cap.",
+      "enabled": true,
+      "error_count": 0,
+      "file_path": "C:\\Users\\hp\\Downloads\\Personal AI\\skills\\forged_tools\\veto_override_playbook_statutory_denominat.py",
+      "name": "forged_veto_override_playbook_statutory_denominat",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "slug": "veto_override_playbook_statutory_denominat",
+      "test_code": "# executed by forge_tool harness",
+      "tier": "READ_ONLY",
+      "updated_at": 1798072895.7537506
     }
   },
-  "updated_at": 1797870183.9314485,
+  "updated_at": 1798119952.2129836,
   "version": 1
 }
