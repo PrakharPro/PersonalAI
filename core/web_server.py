@@ -4341,6 +4341,8 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             "celestia.shade.*",
             "celestia.edict.*",
             "celestia.meeting.*",
+            "celestia.parliament.*",
+            "celestia.economy.*",
             "celestia.autonomy.*",
             "celestia.oversight.*",
             "celestia.blackboard.*",

@@ -24,6 +24,8 @@ logger = logging.getLogger("desktop_friend.shade_conclave")
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONCLAVE_ARCHIVE_PATH = PROJECT_ROOT / "data" / "shade_conclaves.jsonl"
+DEFAULT_CONCLAVE_TURN_TIMEOUT_S = 60.0
+DEFAULT_CONCLAVE_ACCORD_TIMEOUT_S = 45.0
 
 _INCIDENT_SIGNALS_RE = re.compile(
     r"\b(?:regression|crash|broken|rollback|leak|sentinel|failed|failure|corrupt|deadlock|outage|bug|error)\b",
@@ -376,6 +378,7 @@ class ShadeConclaveManager:
         run_id: str | None = None,
         cancel_event: asyncio.Event | None = None,
         on_turn_delta: Any = None,
+        turn_timeout_s: float | None = None,
     ) -> dict[str, Any]:
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("Conclave turn cancelled")
@@ -452,6 +455,12 @@ class ShadeConclaveManager:
                     stream_mode=want_stream,
                     cancel_event=cancel_event,
                 )
+                eff_turn_timeout = max(
+                    0.05,
+                    float(turn_timeout_s)
+                    if turn_timeout_s is not None
+                    else float(getattr(self, "_turn_timeout_s", DEFAULT_CONCLAVE_TURN_TIMEOUT_S)),
+                )
                 if want_stream:
                     sanitizer = ShadeStreamSanitizer(on_turn_delta)
                     rwt_kw: dict[str, Any] = {
@@ -468,15 +477,23 @@ class ShadeConclaveManager:
                             rwt_kw["model_tier"] = tier
                     except (TypeError, ValueError):
                         pass
-                    resp = await brain.respond_with_tools(prompt, **rwt_kw)
-                    sanitizer.flush()
+                    try:
+                        resp = await asyncio.wait_for(
+                            brain.respond_with_tools(prompt, **rwt_kw),
+                            timeout=eff_turn_timeout,
+                        )
+                    finally:
+                        sanitizer.flush()
                 else:
-                    resp = await brain.respond(
-                        prompt,
-                        context=bctx,
-                        mode="tutor" if is_hp else "banter",
-                        is_user_reply=False,
-                        include_history=False,
+                    resp = await asyncio.wait_for(
+                        brain.respond(
+                            prompt,
+                            context=bctx,
+                            mode="tutor" if is_hp else "banter",
+                            is_user_reply=False,
+                            include_history=False,
+                        ),
+                        timeout=eff_turn_timeout,
                     )
                 if getattr(resp, "cancelled", False) or (cancel_event is not None and cancel_event.is_set()):
                     raise asyncio.CancelledError("Conclave turn cancelled")
@@ -503,6 +520,26 @@ class ShadeConclaveManager:
                     model_label = str(getattr(resp, "model", tier) or tier)
             except asyncio.CancelledError:
                 raise
+            except TimeoutError:
+                logger.warning(
+                    "Conclave turn timed out after %.1fs for %s in %s; using fallback",
+                    eff_turn_timeout,
+                    speaker_id,
+                    meeting_id,
+                )
+                text = (
+                    self._hp.offline_sovereign_reply(topic)
+                    if is_hp
+                    else self._offline_turn_text(
+                        speaker_id,
+                        topic=topic,
+                        caller_id=caller_id,
+                        round_num=round_num,
+                        purpose=purpose,
+                        intervention_note=intervention_note,
+                        rejected_names=rejected_names,
+                    )
+                )
             except Exception:
                 text = (
                     self._hp.offline_sovereign_reply(topic)
@@ -559,6 +596,7 @@ class ShadeConclaveManager:
         caller_id: str = "heavenly_principles",
         transcript: Sequence[dict[str, Any]] = (),
         brain: Any = None,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         base = self._build_accord(meeting_id, topic, attendees, mode, caller_id=caller_id)
         if not transcript or brain is None or not self._hp._has_live_cloud_key(brain):
@@ -585,7 +623,16 @@ class ShadeConclaveManager:
                 speaker_label="The Heavenly Principles",
                 key_lane="pantheon" if mode != "sovereign_audience" else "crown",
             )
-            resp = await brain.respond(prompt, context=bctx, mode="tutor", is_user_reply=False, include_history=False)
+            eff_accord_timeout = max(
+                0.05,
+                float(timeout_s)
+                if timeout_s is not None
+                else float(getattr(self, "_accord_timeout_s", DEFAULT_CONCLAVE_ACCORD_TIMEOUT_S)),
+            )
+            resp = await asyncio.wait_for(
+                brain.respond(prompt, context=bctx, mode="tutor", is_user_reply=False, include_history=False),
+                timeout=eff_accord_timeout,
+            )
             parsed = _parse_json_object(str(getattr(resp, "bubble", "") or ""))
             if isinstance(parsed, Mapping) and str(parsed.get("summary") or "").strip():
                 cand_lead = self._hp.resolve_shade_alias(str(parsed.get("lead_shade") or ""))

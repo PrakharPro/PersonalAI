@@ -311,7 +311,11 @@ class OuroborosEngine:
                         )
                         if isinstance(ev_res, Mapping):
                             promoted = bool(ev_res.get("promoted", False))
-                            evolve_details.append({"domain": dom, "promoted": promoted, "fitness": ev_res.get("fitness")})
+                            champ = ev_res.get("champion") if isinstance(ev_res.get("champion"), Mapping) else {}
+                            fitness_val = ev_res.get("fitness")
+                            if fitness_val is None:
+                                fitness_val = champ.get("fitness_score")
+                            evolve_details.append({"domain": dom, "promoted": promoted, "fitness": fitness_val})
                             if promoted:
                                 domains_evolved.append(dom)
                 phases["evolve"] = {

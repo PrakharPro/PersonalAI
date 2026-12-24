@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import json
 import logging
 import os
+import time
 from typing import Any, Final
 
 import httpx
@@ -738,8 +739,21 @@ async def stream_openai_compat(
                 tc_acc: dict[int, dict[str, Any]] = {}
                 finish_reason = "stop"
                 usage_tuple = (0, 0, 0)
+                stall_timeout_s = max(0.05, float(timeout_s or 60.0))
+                last_progress = time.monotonic()
+                line_iter = resp.aiter_lines().__aiter__()
 
-                async for raw_line in resp.aiter_lines():
+                while True:
+                    rem = stall_timeout_s - (time.monotonic() - last_progress)
+                    if rem <= 0.0:
+                        raise httpx.ReadTimeout("SSE stream stalled without content progress")
+                    try:
+                        raw_line = await asyncio.wait_for(line_iter.__anext__(), timeout=rem)
+                    except StopAsyncIteration:
+                        break
+                    except TimeoutError as exc:
+                        raise httpx.ReadTimeout("SSE stream stalled without content progress") from exc
+
                     line = raw_line.strip()
                     if not line or line.startswith(":"):
                         continue
@@ -779,11 +793,13 @@ async def stream_openai_compat(
 
                     r_chunk = delta.get("reasoning_content") or delta.get("reasoning")
                     if isinstance(r_chunk, str) and r_chunk:
+                        last_progress = time.monotonic()
                         reasoning_parts.append(r_chunk)
                         yield {"type": "reasoning_delta", "delta": r_chunk}
 
                     t_chunk = delta.get("content")
                     if isinstance(t_chunk, str) and t_chunk:
+                        last_progress = time.monotonic()
                         content_parts.append(t_chunk)
                         yield {"type": "text_delta", "delta": t_chunk}
 
@@ -792,6 +808,7 @@ async def stream_openai_compat(
                         for item in raw_tcs:
                             if not isinstance(item, Mapping):
                                 continue
+                            last_progress = time.monotonic()
                             idx = int(item.get("index", 0) or 0)
                             slot = tc_acc.setdefault(
                                 idx,
@@ -977,8 +994,21 @@ async def stream_anthropic(
                 p_tok = 0
                 c_tok = 0
                 hit_tok = 0
+                stall_timeout_s = max(0.05, float(timeout_s or 60.0))
+                last_progress = time.monotonic()
+                line_iter = resp.aiter_lines().__aiter__()
 
-                async for raw_line in resp.aiter_lines():
+                while True:
+                    rem = stall_timeout_s - (time.monotonic() - last_progress)
+                    if rem <= 0.0:
+                        raise httpx.ReadTimeout("Anthropic SSE stream stalled without content progress")
+                    try:
+                        raw_line = await asyncio.wait_for(line_iter.__anext__(), timeout=rem)
+                    except StopAsyncIteration:
+                        break
+                    except TimeoutError as exc:
+                        raise httpx.ReadTimeout("Anthropic SSE stream stalled without content progress") from exc
+
                     line = raw_line.strip()
                     if not line.startswith("data:"):
                         continue
@@ -1001,12 +1031,14 @@ async def stream_anthropic(
                         idx = int(evt.get("index", 0) or 0)
                         blk = evt.get("content_block") if isinstance(evt.get("content_block"), Mapping) else {}
                         if blk.get("type") == "tool_use":
+                            last_progress = time.monotonic()
                             tool_blocks[idx] = {
                                 "id": str(blk.get("id") or f"toolu_{idx}"),
                                 "type": "function",
                                 "function": {"name": str(blk.get("name") or ""), "arguments": ""},
                             }
                         elif blk.get("type") == "thinking" and blk.get("thinking"):
+                            last_progress = time.monotonic()
                             th_init = str(blk["thinking"])
                             reasoning_parts.append(th_init)
                             yield {"type": "reasoning_delta", "delta": th_init}
@@ -1017,14 +1049,17 @@ async def stream_anthropic(
                         if dtype == "thinking_delta":
                             th = str(delta.get("thinking") or "")
                             if th:
+                                last_progress = time.monotonic()
                                 reasoning_parts.append(th)
                                 yield {"type": "reasoning_delta", "delta": th}
                         elif dtype == "text_delta":
                             txt = str(delta.get("text") or "")
                             if txt:
+                                last_progress = time.monotonic()
                                 content_parts.append(txt)
                                 yield {"type": "text_delta", "delta": txt}
                         elif dtype == "input_json_delta" and idx in tool_blocks:
+                            last_progress = time.monotonic()
                             tool_blocks[idx]["function"]["arguments"] += str(delta.get("partial_json") or "")
                     elif etype == "message_delta":
                         delta = evt.get("delta") if isinstance(evt.get("delta"), Mapping) else {}

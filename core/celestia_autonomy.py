@@ -561,6 +561,8 @@ class CelestiaAutonomyEngine:
         political_pulse_cooldown_s: float = 1800.0,
         sovereign_statecraft_cooldown_s: float = 1200.0,
         tempo_mode: str = "standard",
+        shade_pulse_timeout_s: float = 180.0,
+        conclave_tick_timeout_s: float = 240.0,
     ) -> None:
         self._hp = hp
         self._conclave = conclave
@@ -583,6 +585,8 @@ class CelestiaAutonomyEngine:
         self._oversight_cadence_s = max(30.0, float(oversight_cadence_s))
         self._shade_pulse_cadence_s = max(30.0, float(shade_pulse_cadence_s))
         self._conclave_cadence_s = max(30.0, float(conclave_cadence_s))
+        self._shade_pulse_timeout_s = max(0.05, float(shade_pulse_timeout_s))
+        self._conclave_tick_timeout_s = max(0.05, float(conclave_tick_timeout_s))
         self._auto_approve_accords = bool(auto_approve_accords)
         self._auto_remediate = bool(auto_remediate)
         self._base_auto_redemption_cooldown_s = max(60.0, float(auto_redemption_cooldown_s))
@@ -1300,19 +1304,43 @@ class CelestiaAutonomyEngine:
                     other_pct = float(other_sc.get("daily_pct") or 0.0)
                     if other_sc.get("over_daily_soft_cap") or other_pct >= 80.0:
                         self._last_economy_intervention_tokens[other_sid] = other_used
-            res = await self._hp.invoke_shade(
-                chosen,
-                prompt,
-                brain=eff_brain,
-                registry=eff_reg,
-                tool_ctx=tctx,
-                runner=runner,
-                max_steps=eff_steps,
-                max_calls=eff_calls,
-                mode="autonomous",
-                requester=chosen,
-                execution_source=exec_source,
-            )
+            try:
+                res = await asyncio.wait_for(
+                    self._hp.invoke_shade(
+                        chosen,
+                        prompt,
+                        brain=eff_brain,
+                        registry=eff_reg,
+                        tool_ctx=tctx,
+                        runner=runner,
+                        max_steps=eff_steps,
+                        max_calls=eff_calls,
+                        mode="autonomous",
+                        requester=chosen,
+                        execution_source=exec_source,
+                    ),
+                    timeout=self._shade_pulse_timeout_s,
+                )
+            except TimeoutError:
+                logger.warning(
+                    "Autonomous Shade pulse timed out after %.1fs for %s",
+                    self._shade_pulse_timeout_s,
+                    chosen,
+                )
+                outcome = {
+                    "ok": False,
+                    "timed_out": True,
+                    "skipped": False,
+                    "ts": _now_iso(),
+                    "trigger": trigger,
+                    "shade_id": chosen,
+                    "execution_source": exec_source,
+                    "signals": (pol_signals[:5] if use_political_lane else my_signals[:5]),
+                    "error": f"Shade pulse timed out after {self._shade_pulse_timeout_s:.0f}s",
+                }
+                self._last_shade_pulse = outcome
+                _emit_bus(self._bus, "celestia.autonomy.shade_pulse", outcome)
+                return outcome
             outcome = {
                 "ok": bool(res.get("ok", True)),
                 "skipped": False,
@@ -1487,19 +1515,47 @@ class CelestiaAutonomyEngine:
             return {"ok": True, "skipped": True, "reason": "caller_exiled_or_paused"}
 
         self._last_conclave_mono = time.monotonic()
-        mtg = await self._conclave.call_meeting(
-            c_id,
-            invs,
-            topic,
-            supervised=False,
-            max_rounds=2,
-            trigger=f"auto:{e_kind}",
-            brain=eff_brain,
-            runner=runner,
-            registry=eff_reg,
-            tool_ctx=tctx,
-            auto_approve=self._auto_approve_accords,
-        )
+        try:
+            mtg = await asyncio.wait_for(
+                self._conclave.call_meeting(
+                    c_id,
+                    invs,
+                    topic,
+                    supervised=False,
+                    max_rounds=2,
+                    trigger=f"auto:{e_kind}",
+                    brain=eff_brain,
+                    runner=runner,
+                    registry=eff_reg,
+                    tool_ctx=tctx,
+                    auto_approve=self._auto_approve_accords,
+                ),
+                timeout=self._conclave_tick_timeout_s,
+            )
+        except TimeoutError:
+            logger.warning(
+                "Autonomous private conclave timed out after %.1fs (caller=%s, topic=%s)",
+                self._conclave_tick_timeout_s,
+                c_id,
+                topic[:80],
+            )
+            outcome = {
+                "ok": False,
+                "timed_out": True,
+                "skipped": False,
+                "ts": _now_iso(),
+                "meeting_id": None,
+                "caller_id": c_id,
+                "invitee_ids": invs,
+                "event_kind": e_kind,
+                "topic": topic,
+                "status": "timed_out",
+                "accord_approved": False,
+                "accord_approved_by": None,
+            }
+            self._last_conclave_pulse = outcome
+            _emit_bus(self._bus, "celestia.autonomy.conclave_triggered", outcome)
+            return outcome
         outcome = {
             "ok": True,
             "skipped": False,
@@ -2441,9 +2497,18 @@ class CelestiaAutonomyEngine:
             if topic in ("tool.failed", "worker.job.failed") or topic.endswith(".error"):
                 _wake("oversight")
                 return
-            if topic.startswith("immune.incident"):
+            if topic.startswith("immune.incident") or topic == "immune.fault_cluster":
                 _wake("oversight")
-                _wake("conclave", {"event_kind": "immune_incident", "summary": str(pl.get("summary") or topic)})
+                _wake(
+                    "conclave",
+                    {
+                        "event_kind": "immune_incident",
+                        "summary": str(pl.get("summary") or pl.get("signature") or topic),
+                    },
+                )
+                return
+            if topic == "immune.healed":
+                _wake("oversight")
                 return
             if topic == "sentinel.run.finished" and pl.get("regression_detected"):
                 _wake("oversight")
@@ -2467,6 +2532,8 @@ class CelestiaAutonomyEngine:
             "worker.job.failed",
             "*.error",
             "immune.incident.*",
+            "immune.fault_cluster",
+            "immune.healed",
             "sentinel.run.finished",
             "ouroboros.cycle.finished",
             "sense.system.high_load",

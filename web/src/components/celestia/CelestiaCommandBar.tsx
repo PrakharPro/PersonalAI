@@ -387,7 +387,7 @@ export function CelestiaCommandBar() {
             const Icon = MODULE_ICONS[m.id];
             const active = tab === m.id;
             const hasActiveOp = activeTabs.has(m.id);
-            const showDivider = idx === 2 || idx === 6;
+            const showDivider = idx > 0 && CELESTIA_MODULES[idx - 1].group !== m.group;
             const activeAccent =
               m.group === "governance"
                 ? "var(--cel-gold)"

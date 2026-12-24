@@ -3226,6 +3226,7 @@ export const createCelestiaSlice: StateCreator<WorkbenchStore, [], [], CelestiaS
       }
 
       if (
+        topic.startsWith("celestia.economy.") ||
         topic.startsWith("celestia.oversight.") ||
         topic.startsWith("celestia.autonomy.") ||
         topic.startsWith("celestia.blackboard.")
@@ -3413,7 +3414,7 @@ export const createCelestiaSlice: StateCreator<WorkbenchStore, [], [], CelestiaS
         return true;
       }
 
-      if (topic === "celestia.meeting.intervention") {
+      if (topic === "celestia.meeting.intervened" || topic === "celestia.meeting.intervention") {
         const mid = String(payload.meeting_id || "");
         const iv = (payload.intervention || payload) as Record<string, unknown>;
         if (mid) {
@@ -3612,9 +3613,12 @@ export const createCelestiaSlice: StateCreator<WorkbenchStore, [], [], CelestiaS
       }
 
       if (
+        topic === "ouroboros.cycle.finished" ||
         topic === "ouroboros.cycle.complete" ||
         topic === "immune.healed" ||
+        topic === "governor.mode.changed" ||
         topic === "governor.updated" ||
+        topic === "sentinel.run.finished" ||
         topic === "sentinel.complete"
       ) {
         void get().refreshOuroboros(true);
