@@ -1,5 +1,28 @@
 import { useWorkbenchStore } from "./store";
 
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+export function resolveAvatarWsUrl(configuredUrl: string, preferSameOriginProxy = false): string {
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const sameOriginUrl = `${proto}//${window.location.host}/ws`;
+  const raw = String(configuredUrl || "").trim();
+  if (!raw) return sameOriginUrl;
+  if (raw.startsWith("/")) return `${proto}//${window.location.host}${raw}`;
+
+  try {
+    const parsed = new URL(raw);
+    const targetIsLoopback = LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+    const pageIsLoopback = LOOPBACK_HOSTS.has(window.location.hostname.toLowerCase());
+    const pageIsHttps = window.location.protocol === "https:";
+    if (targetIsLoopback && (preferSameOriginProxy || pageIsHttps || !pageIsLoopback)) {
+      return sameOriginUrl;
+    }
+  } catch {
+    return sameOriginUrl;
+  }
+  return raw;
+}
+
 class WorkbenchWsClient {
   private ws: WebSocket | null = null;
   private eventsWs: WebSocket | null = null;
@@ -11,15 +34,20 @@ class WorkbenchWsClient {
   private eventsAttempt = 0;
   private hadConnectedBefore = false;
   private hadEventsConnectedBefore = false;
+  private preferSameOriginProxy = false;
 
   connect(url: string) {
     this.stopped = false;
     this.closeSocket();
     this.connectV6Events();
+    const targetUrl = resolveAvatarWsUrl(url, this.preferSameOriginProxy);
+    const proxyUrl = resolveAvatarWsUrl(url, true);
+    let openedThisAttempt = false;
     try {
-      const ws = new WebSocket(url);
+      const ws = new WebSocket(targetUrl);
       this.ws = ws;
       ws.onopen = () => {
+        openedThisAttempt = true;
         const isReconnect = this.hadConnectedBefore;
         this.hadConnectedBefore = true;
         this.attempt = 0;
@@ -56,6 +84,9 @@ class WorkbenchWsClient {
         }
       };
       ws.onclose = () => {
+        if (!openedThisAttempt && targetUrl !== proxyUrl) {
+          this.preferSameOriginProxy = true;
+        }
         useWorkbenchStore.getState().setWsConnected(false);
         this.scheduleReconnect(url);
       };
@@ -63,6 +94,9 @@ class WorkbenchWsClient {
         ws.close();
       };
     } catch {
+      if (targetUrl !== proxyUrl) {
+        this.preferSameOriginProxy = true;
+      }
       useWorkbenchStore.getState().setWsConnected(false);
       this.scheduleReconnect(url);
     }

@@ -4240,6 +4240,61 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 except BaseException:
                     pass
 
+    async def ws_avatar_proxy(websocket: WebSocket) -> None:
+        target_url = str(wctx.ws_url or "ws://127.0.0.1:8765").strip()
+        await websocket.accept()
+        try:
+            from websockets.asyncio.client import connect as ws_connect
+        except Exception:
+            await websocket.close(code=1011)
+            return
+
+        try:
+            async with ws_connect(
+                target_url,
+                open_timeout=5.0,
+                max_size=16 * 1024 * 1024,
+                ping_interval=20.0,
+                ping_timeout=20.0,
+            ) as upstream:
+                async def _client_to_upstream() -> None:
+                    while True:
+                        msg = await websocket.receive()
+                        if msg.get("type") == "websocket.disconnect":
+                            break
+                        text_data = msg.get("text")
+                        bytes_data = msg.get("bytes")
+                        if text_data is not None:
+                            await upstream.send(text_data)
+                        elif bytes_data is not None:
+                            await upstream.send(bytes_data)
+
+                async def _upstream_to_client() -> None:
+                    async for frame in upstream:
+                        if isinstance(frame, bytes):
+                            await websocket.send_bytes(frame)
+                        else:
+                            await websocket.send_text(str(frame))
+
+                t_in = asyncio.create_task(_client_to_upstream())
+                t_out = asyncio.create_task(_upstream_to_client())
+                done, pending = await asyncio.wait(
+                    {t_in, t_out},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*done, *pending, return_exceptions=True)
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            logger.debug("Avatar WebSocket proxy closed", exc_info=True)
+        finally:
+            try:
+                await websocket.close()
+            except Exception:
+                pass
+
     async def ws_v6_events(websocket: WebSocket) -> None:
         await websocket.accept()
         topics = (
@@ -7082,6 +7137,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/terminal/exec", api_terminal_exec, methods=["POST"]),
         WebSocketRoute("/ws/terminal", ws_terminal),
         WebSocketRoute("/ws/events", ws_v6_events),
+        WebSocketRoute("/ws", ws_avatar_proxy),
         Route("/api/knowledge/status", api_knowledge_status, methods=["GET"]),
         Route("/api/knowledge/index", api_knowledge_index, methods=["POST"]),
         Route("/api/knowledge/search", api_knowledge_search, methods=["POST"]),
