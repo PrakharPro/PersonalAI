@@ -218,6 +218,44 @@ class CelestiaParliamentEngine:
         if hasattr(self._hp, "attach_parliament"):
             self._hp.attach_parliament(self)
 
+    def configure_cooldowns(
+        self,
+        *,
+        defeat_cooldown_s: float | None = None,
+        enacted_effect_cooldown_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Dynamically adjust Parliamentary defeat & enacted-effect cooldowns and clamp any active locks immediately."""
+        now = time.time()
+        with self._lock:
+            changed = False
+            if defeat_cooldown_s is not None:
+                self._defeat_cooldown_s = max(1.0, float(defeat_cooldown_s))
+                max_exp = now + self._defeat_cooldown_s
+                for entry in self._defeat_cooldowns.values():
+                    if isinstance(entry, dict):
+                        cur_exp = float(entry.get("expires_epoch") or 0.0)
+                        if cur_exp > max_exp:
+                            entry["expires_epoch"] = max_exp
+                            entry["cooldown_seconds"] = int(self._defeat_cooldown_s)
+                changed = True
+            if enacted_effect_cooldown_s is not None:
+                self._enacted_effect_cooldown_s = max(1.0, float(enacted_effect_cooldown_s))
+                max_en_exp = now + self._enacted_effect_cooldown_s
+                for entry in self._enacted_effect_cooldowns.values():
+                    if isinstance(entry, dict):
+                        cur_exp = float(entry.get("expires_epoch") or 0.0)
+                        if cur_exp > max_en_exp:
+                            entry["expires_epoch"] = max_en_exp
+                            entry["cooldown_seconds"] = int(self._enacted_effect_cooldown_s)
+                changed = True
+            if changed:
+                self._persist_locked()
+            return {
+                "ok": True,
+                "defeat_cooldown_s": int(self._defeat_cooldown_s),
+                "enacted_effect_cooldown_s": int(self._enacted_effect_cooldown_s),
+            }
+
     @staticmethod
     def _default_political_profile() -> dict[str, Any]:
         return {
@@ -2073,6 +2111,7 @@ class CelestiaParliamentEngine:
                     isolate_from_kiri_persona=True,
                     speaker_label="Celestia Parliament Clerk",
                     effort_override="none",
+                    key_lane="crown",
                 )
                 resp = await brain.respond(
                     v_prompt,
@@ -2715,6 +2754,7 @@ class CelestiaParliamentEngine:
                         isolate_from_kiri_persona=True,
                         speaker_label="The Heavenly Principles",
                         effort_override="none",
+                        key_lane="crown",
                     )
                     resp = await brain.respond(
                         t_prompt,
@@ -2961,6 +3001,7 @@ class CelestiaParliamentEngine:
                         isolate_from_kiri_persona=True,
                         speaker_label="The Heavenly Principles",
                         effort_override="none",
+                        key_lane="crown",
                     )
                     resp = await brain.respond(
                         cp_prompt,
@@ -3677,6 +3718,7 @@ class CelestiaParliamentEngine:
                         isolate_from_kiri_persona=True,
                         speaker_label="The Heavenly Principles",
                         effort_override="none",
+                        key_lane="crown",
                     )
                     resp = await brain.respond(
                         c_prompt,

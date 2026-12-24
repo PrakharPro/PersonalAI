@@ -1857,12 +1857,22 @@ class HeavenlyPrinciples:
 
     def attach_autonomy(self, autonomy_engine: Any) -> None:
         self._autonomy_engine = autonomy_engine
+        if hasattr(autonomy_engine, "sync_parliament_tempo"):
+            try:
+                autonomy_engine.sync_parliament_tempo()
+            except Exception:
+                pass
 
     def attach_conclave(self, conclave_mgr: Any) -> None:
         self._conclave_mgr = conclave_mgr
 
     def attach_parliament(self, parliament: Any) -> None:
         self._parliament = parliament
+        if self._autonomy_engine is not None and hasattr(self._autonomy_engine, "sync_parliament_tempo"):
+            try:
+                self._autonomy_engine.sync_parliament_tempo()
+            except Exception:
+                pass
 
     def ensure_pre_mutation_checkpoint(
         self,
@@ -3268,6 +3278,7 @@ class HeavenlyPrinciples:
                     isolate_from_kiri_persona=True,
                     speaker_label="Gremory (Shade of Economy)",
                     effort_override="none",
+                    key_lane="crown",
                 )
                 j_resp = await brain.respond(
                     j_prompt,
@@ -3664,6 +3675,7 @@ class HeavenlyPrinciples:
                 persona_settings=None,
                 provider_override=eff_prov_ov,
                 model_override="",
+                key_lane=str(getattr(base_ctx, "key_lane", "") or "crown"),
                 stream_mode=want_stream,
                 cancel_event=eff_cancel,
             )
@@ -4001,6 +4013,10 @@ class HeavenlyPrinciples:
             eff_refs = (*base_ctx.context_refs, f"[SHADE: LIVE LEDGER]\n{vol_ctx}") if vol_ctx else base_ctx.context_refs
             want_stream = bool(getattr(base_ctx, "stream_mode", False) or on_text_delta or on_reasoning_delta)
             eff_prov_ov = str(provider_override or getattr(base_ctx, "provider_override", "") or "").strip()
+            eff_lane = str(
+                getattr(base_ctx, "key_lane", "")
+                or ("crown" if src_norm == "interactive" else "pantheon")
+            )
             eff_ctx = replace(
                 base_ctx,
                 thread_id=thread_id,
@@ -4012,6 +4028,7 @@ class HeavenlyPrinciples:
                 trust_mode=eff_trust,
                 surface=str(getattr(base_ctx, "surface", "chat_window") or "chat_window"),
                 provider_override=eff_prov_ov,
+                key_lane=eff_lane,
                 stream_mode=want_stream,
                 cancel_event=eff_cancel,
             )
@@ -4714,6 +4731,7 @@ class HeavenlyPrinciples:
                 thread_id=f"council_{council_id}_{sid}",
                 workspace_path=str(getattr(context, "workspace_path", "") or ""),
                 trust_mode=str(getattr(context, "trust_mode", "full_auto") or "full_auto"),
+                key_lane=f"stripe_{idx % 2}",
                 stream_mode=bool(getattr(context, "stream_mode", False)),
                 cancel_event=getattr(context, "cancel_event", None),
             )

@@ -549,6 +549,7 @@ def _get_celestia_autonomy(wctx: WorkbenchContext) -> Any:
     conclave = _get_shade_conclave(wctx)
     if hp is None or conclave is None:
         return None
+    _get_celestia_parliament(wctx)
     try:
         from core.celestia_autonomy import CelestiaAutonomyEngine
 
@@ -6876,6 +6877,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         body = await _json_body(request)
         st = auto.configure(
             enabled=body.get("enabled") if "enabled" in body else None,
+            tempo_mode=body.get("tempo_mode") if "tempo_mode" in body else None,
             oversight_cadence_s=body.get("oversight_cadence_s") if "oversight_cadence_s" in body else None,
             shade_pulse_cadence_s=body.get("shade_pulse_cadence_s") if "shade_pulse_cadence_s" in body else None,
             conclave_cadence_s=body.get("conclave_cadence_s") if "conclave_cadence_s" in body else None,

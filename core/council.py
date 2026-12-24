@@ -401,6 +401,7 @@ class CouncilEngine:
                     provider_override=seat.provider,
                     model_override=seat.model,
                     effort_override=seat.effort,
+                    key_lane="auto",
                 ),
                 mode="tutor",
                 is_user_reply=False,

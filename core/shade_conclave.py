@@ -448,6 +448,7 @@ class ShadeConclaveManager:
                     system_prompt_override=sys_prompt,
                     isolate_from_kiri_persona=True,
                     speaker_label=self._entity_name(speaker_id),
+                    key_lane="crown" if is_hp else f"stripe_{int(turn_seq) % 2}",
                     stream_mode=want_stream,
                     cancel_event=cancel_event,
                 )
@@ -582,6 +583,7 @@ class ShadeConclaveManager:
                 system_prompt_override=self._hp.compile_entity_system_prompt("heavenly_principles", task=topic),
                 isolate_from_kiri_persona=True,
                 speaker_label="The Heavenly Principles",
+                key_lane="pantheon" if mode != "sovereign_audience" else "crown",
             )
             resp = await brain.respond(prompt, context=bctx, mode="tutor", is_user_reply=False, include_history=False)
             parsed = _parse_json_object(str(getattr(resp, "bubble", "") or ""))
@@ -1291,6 +1293,7 @@ class ShadeConclaveManager:
                     system_prompt_override=self._hp.compile_entity_system_prompt(eff_reviewer, task=str(record.get("topic") or "")),
                     isolate_from_kiri_persona=True,
                     speaker_label=self._entity_name(eff_reviewer),
+                    key_lane="crown" if eff_reviewer == "heavenly_principles" else "pantheon",
                 )
                 resp = await brain.respond(prompt, context=bctx, mode="tutor" if eff_reviewer == "heavenly_principles" else "banter", is_user_reply=False, include_history=False)
                 parsed = _parse_json_object(str(getattr(resp, "bubble", "") or ""))

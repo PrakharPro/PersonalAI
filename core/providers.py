@@ -176,31 +176,50 @@ def normalize_model_name(provider: str, model: str) -> str:
     return m
 
 
-def _resolve_provider_key(provider: str, brain_config: Any) -> str:
+def _resolve_provider_keys(provider: str, brain_config: Any) -> list[str]:
     prov = str(provider or "").strip().lower()
     if prov == "nvidia":
-        env_name = str(getattr(brain_config, "nvidia_api_key_env", "NVIDIA_API_KEY") or "NVIDIA_API_KEY")
-        return os.environ.get(env_name, "").strip()
+        keys: list[str] = []
+        env1 = str(getattr(brain_config, "nvidia_api_key_env", "NVIDIA_API_KEY") or "NVIDIA_API_KEY").strip()
+        env2 = str(getattr(brain_config, "nvidia_secondary_api_key_env", "NVIDIA_API_KEY_2") or "").strip()
+        for env_name in (env1, env2):
+            if env_name:
+                val = os.environ.get(env_name, "").strip()
+                if val and val not in keys:
+                    keys.append(val)
+        extra_csv = os.environ.get("NVIDIA_API_KEYS", "").strip()
+        if extra_csv:
+            for part in extra_csv.split(","):
+                clean = part.strip()
+                if clean and clean not in keys:
+                    keys.append(clean)
+        return keys
+    single = ""
     if prov == "gemini":
         env_name = str(getattr(brain_config, "gemini_api_key_env", "GEMINI_API_KEY") or "GEMINI_API_KEY")
-        return os.environ.get(env_name, "").strip()
-    if prov == "deepseek":
+        single = os.environ.get(env_name, "").strip()
+    elif prov == "deepseek":
         env_name = str(getattr(brain_config, "api_key_env", "DEEPSEEK_API_KEY") or "DEEPSEEK_API_KEY")
-        return os.environ.get(env_name, "").strip()
-    if prov == "openrouter":
+        single = os.environ.get(env_name, "").strip()
+    elif prov == "openrouter":
         env_name = str(getattr(brain_config, "openrouter_api_key_env", "OPENROUTER_API_KEY") or "OPENROUTER_API_KEY")
-        return os.environ.get(env_name, "").strip()
-    if prov == "openai":
+        single = os.environ.get(env_name, "").strip()
+    elif prov == "openai":
         env_name = str(getattr(brain_config, "openai_api_key_env", "OPENAI_API_KEY") or "OPENAI_API_KEY")
-        return os.environ.get(env_name, "").strip()
-    if prov == "anthropic":
+        single = os.environ.get(env_name, "").strip()
+    elif prov == "anthropic":
         env_name = str(getattr(brain_config, "anthropic_api_key_env", "ANTHROPIC_API_KEY") or "ANTHROPIC_API_KEY")
-        return os.environ.get(env_name, "").strip()
-    if prov == "custom":
+        single = os.environ.get(env_name, "").strip()
+    elif prov == "custom":
         env_name = str(getattr(brain_config, "custom_api_key_env", "CUSTOM_LLM_API_KEY") or "CUSTOM_LLM_API_KEY")
         base_url = str(getattr(brain_config, "custom_base_url", "") or "").strip()
-        return os.environ.get(env_name, "").strip() or ("custom-local" if base_url else "")
-    return ""
+        single = os.environ.get(env_name, "").strip() or ("custom-local" if base_url else "")
+    return [single] if single else []
+
+
+def _resolve_provider_key(provider: str, brain_config: Any) -> str:
+    keys = _resolve_provider_keys(provider, brain_config)
+    return keys[0] if keys else ""
 
 
 def resolve_provider_tier_model(
@@ -345,7 +364,9 @@ def list_provider_catalog(brain_config: Any, persona_settings: Any = None) -> li
             )
             continue
 
-        key = _resolve_provider_key(pid, brain_config)
+        keys = _resolve_provider_keys(pid, brain_config)
+        key = keys[0] if keys else ""
+        key_count = len(keys)
         models = list(spec.models)
         tiers = {
             "nano": resolve_provider_tier_model(pid, tier="nano", brain_config=brain_config, persona_settings=persona_settings),
@@ -376,13 +397,19 @@ def list_provider_catalog(brain_config: Any, persona_settings: Any = None) -> li
                     "tier": m_tier,
                 }
             )
+        eff_label = (
+            f"{spec.label} · {key_count} Keys ({key_count * 40} RPM)"
+            if (pid == "nvidia" and key_count >= 2)
+            else spec.label
+        )
         out.append(
             {
                 "id": pid,
-                "label": spec.label,
+                "label": eff_label,
                 "protocol": spec.protocol,
                 "base_url": base_url,
                 "configured": bool(key),
+                "key_count": key_count,
                 "models": models,
                 "tiers": tiers,
                 "model_options": model_options,

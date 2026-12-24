@@ -322,6 +322,8 @@ class BrainConfig:
     nvidia_agent_model: str = "nvidia/nemotron-3.5-super-vl-120b-a12b"
     nvidia_deep_model: str = "nvidia/nemotron-3.5-super-vl-120b-a12b"
     nvidia_api_key_env: str = "NVIDIA_API_KEY"
+    nvidia_secondary_api_key_env: str = "NVIDIA_API_KEY_2"
+    nvidia_key_cooldown_s: float = 15.0
     nvidia_timeout_s: float = 30.0
     nvidia_retry_429_attempts: int = 1
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
@@ -455,6 +457,8 @@ class BrainConfig:
             nvidia_deep_model=str(raw.get("nvidia_deep_model", raw.get("nvidia_model", nv_default_model))).strip()
             or nv_default_model,
             nvidia_api_key_env=str(raw.get("nvidia_api_key_env", "NVIDIA_API_KEY")).strip() or "NVIDIA_API_KEY",
+            nvidia_secondary_api_key_env=str(raw.get("nvidia_secondary_api_key_env", "NVIDIA_API_KEY_2")).strip(),
+            nvidia_key_cooldown_s=max(0.0, float(raw.get("nvidia_key_cooldown_s", 15.0))),
             nvidia_timeout_s=max(0.0, float(raw.get("nvidia_timeout_s", 30.0))),
             nvidia_retry_429_attempts=max(0, int(raw.get("nvidia_retry_429_attempts", 1))),
             gemini_base_url=str(raw.get("gemini_base_url", PROVIDER_SPECS["gemini"].default_base_url)).strip()
@@ -666,6 +670,7 @@ class BrainContext:
     provider_override: str = ""
     model_override: str = ""
     effort_override: str = ""
+    key_lane: str = ""
     stream_mode: bool = False
     skills_summary: str = ""
     triggered_skills: tuple[dict[str, Any], ...] = ()
@@ -1309,6 +1314,12 @@ class HybridBrain:
         self._ollama_inflight: int = 0
         self._privacy_mode: bool = bool(self.config.privacy_mode)
         self._nvidia_api_key: str = os.environ.get(self.config.nvidia_api_key_env, "").strip()
+        self._nvidia_secondary_api_key: str = (
+            os.environ.get(self.config.nvidia_secondary_api_key_env, "").strip()
+            if self.config.nvidia_secondary_api_key_env
+            else ""
+        )
+        self._nvidia_rr_counter: int = 0
         self._api_key: str = os.environ.get(self.config.api_key_env, "").strip()
         self._gemini_api_key: str = os.environ.get(self.config.gemini_api_key_env, "").strip()
         self._provider_cooldown_until: dict[str, float] = {}
@@ -1337,6 +1348,9 @@ class HybridBrain:
         self.stats: dict[str, int] = {
             "requests": 0,
             "nvidia_calls": 0,
+            "nvidia_key1_calls": 0,
+            "nvidia_key2_calls": 0,
+            "nvidia_key_failovers": 0,
             "nvidia_failures": 0,
             "nvidia_retries": 0,
             "gemini_calls": 0,
@@ -1504,10 +1518,49 @@ class HybridBrain:
             return self.config.custom_base_url
         return default_url
 
+    def _resolve_provider_api_keys(self, provider: str) -> list[str]:
+        prov = str(provider or "").strip().lower()
+        if prov == "nvidia":
+            keys: list[str] = []
+            k1 = os.environ.get(self.config.nvidia_api_key_env, "").strip() or self._nvidia_api_key
+            if k1:
+                keys.append(k1)
+            k2 = (
+                os.environ.get(self.config.nvidia_secondary_api_key_env, "").strip()
+                if self.config.nvidia_secondary_api_key_env
+                else ""
+            ) or self._nvidia_secondary_api_key
+            if k2 and k2 not in keys:
+                keys.append(k2)
+            extra_csv = os.environ.get("NVIDIA_API_KEYS", "").strip()
+            if extra_csv:
+                for part in extra_csv.split(","):
+                    clean = part.strip()
+                    if clean and clean not in keys:
+                        keys.append(clean)
+            return keys
+        single = self._resolve_provider_api_key(prov)
+        return [single] if single else []
+
     def _resolve_provider_api_key(self, provider: str) -> str:
         prov = str(provider or "").strip().lower()
         if prov == "nvidia":
-            return os.environ.get(self.config.nvidia_api_key_env, "").strip() or self._nvidia_api_key
+            k1 = os.environ.get(self.config.nvidia_api_key_env, "").strip() or self._nvidia_api_key
+            if k1:
+                return k1
+            k2 = (
+                os.environ.get(self.config.nvidia_secondary_api_key_env, "").strip()
+                if self.config.nvidia_secondary_api_key_env
+                else ""
+            ) or self._nvidia_secondary_api_key
+            if k2:
+                return k2
+            extra_csv = os.environ.get("NVIDIA_API_KEYS", "").strip()
+            if extra_csv:
+                for part in extra_csv.split(","):
+                    if part.strip():
+                        return part.strip()
+            return ""
         if prov == "gemini":
             return os.environ.get(self.config.gemini_api_key_env, "").strip() or self._gemini_api_key
         if prov == "deepseek":
@@ -1541,13 +1594,41 @@ class HybridBrain:
     def list_available_models(self) -> list[dict[str, Any]]:
         return list_provider_catalog(self.config)
 
+    def _cooldown_slot_id(self, provider: str, api_key: str = "") -> str:
+        prov = str(provider or "").strip().lower()
+        if prov == "nvidia" and api_key:
+            nv_keys = self._resolve_provider_api_keys("nvidia")
+            if len(nv_keys) >= 2 and api_key in nv_keys:
+                return f"nvidia#{nv_keys.index(api_key)}"
+        return prov
+
+    def _order_nvidia_keys_for_lane(self, nv_keys: list[str], key_lane: str | None = None) -> list[str]:
+        if len(nv_keys) <= 1:
+            return nv_keys
+        lane = str(key_lane or "").strip().lower()
+        n = len(nv_keys)
+        if lane == "pantheon":
+            offset = 1 % n
+        elif lane.startswith("stripe_"):
+            try:
+                offset = int(lane.split("_", 1)[1]) % n
+            except (TypeError, ValueError):
+                offset = 0
+        elif lane == "auto":
+            offset = self._nvidia_rr_counter % n
+            self._nvidia_rr_counter += 1
+        else:
+            offset = 0
+        return nv_keys[offset:] + nv_keys[:offset]
+
     def _ordered_cloud_providers(
         self,
         *,
         count_cooldown_skip: bool = False,
         provider_override: str | None = None,
+        key_lane: str | None = None,
     ) -> list[tuple[str, str]]:
-        """Chain ALL configured keyed cloud providers with universal per-provider circuit-breaker cooldowns."""
+        """Chain ALL configured keyed cloud providers (and multi-key NVIDIA lanes) with per-slot circuit-breaker cooldowns."""
         configured: list[tuple[str, str]] = []
         seen: set[str] = set()
         order: list[str] = []
@@ -1561,6 +1642,11 @@ class HybridBrain:
             seen.add(p)
             if p == "custom" and not self.config.custom_base_url:
                 continue
+            if p == "nvidia":
+                nv_keys = self._order_nvidia_keys_for_lane(self._resolve_provider_api_keys("nvidia"), key_lane)
+                for k in nv_keys:
+                    configured.append(("nvidia", k))
+                continue
             key = self._resolve_provider_api_key(p)
             if key:
                 configured.append((p, key))
@@ -1569,28 +1655,38 @@ class HybridBrain:
 
         now = self._monotonic_clock()
         healthy: list[tuple[str, str]] = []
-        cooled: list[tuple[str, str]] = []
+        cooled: list[tuple[float, str, str]] = []
         for prov, key in configured:
-            until = self._provider_cooldown_until.get(prov, 0.0)
+            slot_id = self._cooldown_slot_id(prov, key)
+            until = self._provider_cooldown_until.get(slot_id, 0.0)
             if until > now:
-                cooled.append((prov, key))
+                cooled.append((until, prov, key))
             else:
                 if until:
-                    self._provider_cooldown_until.pop(prov, None)
+                    self._provider_cooldown_until.pop(slot_id, None)
                 healthy.append((prov, key))
         if healthy:
-            if count_cooldown_skip and any(p == "gemini" for p, _ in cooled):
+            if count_cooldown_skip and any(p == "gemini" for _, p, _ in cooled):
                 self.stats["gemini_cooldown_skips"] += 1
             return healthy
-        return configured
+        cooled.sort(key=lambda item: item[0])
+        return [(p, k) for _, p, k in cooled]
 
-    def _mark_provider_success(self, provider: str) -> None:
-        self._provider_cooldown_until.pop(provider, None)
+    def _mark_provider_success(self, provider: str, *, api_key: str = "") -> None:
+        slot_id = self._cooldown_slot_id(provider, api_key)
+        self._provider_cooldown_until.pop(slot_id, None)
+        if slot_id != provider:
+            self._provider_cooldown_until.pop(provider, None)
 
-    def _mark_provider_failure(self, provider: str, exc: Exception) -> None:
-        """All-provider circuit breaker: temporarily cool down any failing cloud endpoint when alternatives exist."""
+    def _mark_provider_failure(self, provider: str, exc: Exception, *, api_key: str = "") -> None:
+        """Per-slot / all-provider circuit breaker: temporarily cool down any failing endpoint or key slot when alternatives exist."""
         cooldown_s = 0.0
-        base_cd = float(self.config.provider_cooldown_s or self.config.gemini_cooldown_s or 45.0)
+        is_multi_nv = str(provider or "").strip().lower() == "nvidia" and len(self._resolve_provider_api_keys("nvidia")) >= 2
+        base_cd = (
+            float(self.config.nvidia_key_cooldown_s or 15.0)
+            if is_multi_nv
+            else float(self.config.provider_cooldown_s or self.config.gemini_cooldown_s or 45.0)
+        )
         hard_cd = float(self.config.provider_hard_cooldown_s or self.config.gemini_hard_cooldown_s or 300.0)
         if isinstance(exc, httpx.HTTPStatusError):
             code = exc.response.status_code if exc.response is not None else 0
@@ -1601,14 +1697,15 @@ class HybridBrain:
         elif isinstance(exc, (httpx.TimeoutException, TimeoutError, httpx.RequestError)):
             cooldown_s = base_cd
         if cooldown_s > 0.0:
-            self._provider_cooldown_until[provider] = self._monotonic_clock() + cooldown_s
+            slot_id = self._cooldown_slot_id(provider, api_key)
+            self._provider_cooldown_until[slot_id] = self._monotonic_clock() + cooldown_s
 
     def _scrub_secret(self, text: str) -> str:
         scrubbed = str(text)
         for prov in _CLOUD_PROVIDERS:
-            key = self._resolve_provider_api_key(prov)
-            if key and key != "custom-local":
-                scrubbed = scrubbed.replace(key, "***")
+            for key in self._resolve_provider_api_keys(prov):
+                if key and key != "custom-local":
+                    scrubbed = scrubbed.replace(key, "***")
         scrubbed = _BEARER_RE.sub(r"\1***", scrubbed)
         return _DIAG_SECRET_RE.sub("***", scrubbed)
 
@@ -2462,12 +2559,18 @@ class HybridBrain:
             max_retries = max(0, int(self.config.deepseek_retry_429_attempts))
         backoff_base_s = float(self.config.gemini_retry_backoff_base_s if is_gemini else self.config.deepseek_retry_backoff_base_s)
 
+        nv_pool_for_stats = self._resolve_provider_api_keys("nvidia") if provider == "nvidia" else []
+
         def _on_attempt() -> None:
             self.stats["cloud_calls"] += 1
             if is_gemini:
                 self.stats["gemini_calls"] += 1
             elif provider == "nvidia":
                 self.stats["nvidia_calls"] += 1
+                if nv_pool_for_stats and api_key == nv_pool_for_stats[0]:
+                    self.stats["nvidia_key1_calls"] += 1
+                elif len(nv_pool_for_stats) >= 2 and api_key == nv_pool_for_stats[1]:
+                    self.stats["nvidia_key2_calls"] += 1
             elif provider == "deepseek":
                 self.stats["deepseek_calls"] += 1
 
@@ -2580,13 +2683,18 @@ class HybridBrain:
         persona_settings: Any = None,
         provider_override: str | None = None,
         model_override: str | None = None,
+        key_lane: str | None = None,
         stream_mode: bool = False,
         on_text_delta: Callable[[str], None] | None = None,
         on_reasoning_delta: Callable[[str], None] | None = None,
         on_meta: Callable[[dict[str, Any]], None] | None = None,
         cancel_event: asyncio.Event | None = None,
     ) -> tuple[str, str, str, list[dict[str, Any]], str | None, int, int, int]:
-        candidates = self._ordered_cloud_providers(count_cooldown_skip=True, provider_override=provider_override)
+        candidates = self._ordered_cloud_providers(
+            count_cooldown_skip=True,
+            provider_override=provider_override,
+            key_lane=key_lane,
+        )
         if not candidates:
             raise RuntimeError("No cloud LLM API key configured.")
 
@@ -2613,6 +2721,8 @@ class HybridBrain:
             )
             if idx > 0:
                 self.stats["provider_failovers"] += 1
+                if last_provider == "nvidia" and provider == "nvidia":
+                    self.stats["nvidia_key_failovers"] += 1
                 logger.warning(
                     "Cloud provider %s failed (%s); failing over to %s (%s).",
                     last_provider,
@@ -2638,6 +2748,11 @@ class HybridBrain:
                 eff_call_effort = effort_override
                 if eff_call_effort is None and provider == "deepseek" and eff_tier == "deep" and mode == "tutor":
                     eff_call_effort = self.config.deepseek_deep_reasoning_effort
+                has_instant_sibling_key = (
+                    provider == "nvidia"
+                    and (idx + 1) < len(candidates)
+                    and candidates[idx + 1][0] == "nvidia"
+                )
                 content, tool_calls, reasoning_content, p_tok, c_tok, hit_tok = await self._call_provider_full(
                     messages,
                     provider=provider,
@@ -2653,7 +2768,7 @@ class HybridBrain:
                     affect_modulation=affect_modulation,
                     surface=surface,
                     is_worker=is_worker,
-                    allow_retries=not short_budget,
+                    allow_retries=(not short_budget) and (not has_instant_sibling_key),
                     model_override=model_name,
                     stream_mode=stream_mode,
                     on_text_delta=on_text_delta,
@@ -2661,7 +2776,7 @@ class HybridBrain:
                     on_meta=on_meta,
                     cancel_event=cancel_event,
                 )
-                self._mark_provider_success(provider)
+                self._mark_provider_success(provider, api_key=api_key)
                 return provider, model_name, content, tool_calls, reasoning_content, p_tok, c_tok, hit_tok
             except _TurnCancelledError:
                 raise
@@ -2673,7 +2788,7 @@ class HybridBrain:
                     self.stats["nvidia_failures"] += 1
                 elif provider == "deepseek":
                     self.stats["deepseek_failures"] += 1
-                self._mark_provider_failure(provider, exc)
+                self._mark_provider_failure(provider, exc, api_key=api_key)
                 last_err = exc
                 last_provider = provider
                 self._last_provider_used = provider
@@ -3009,6 +3124,7 @@ class HybridBrain:
                     persona_settings=getattr(ctx, "persona_settings", None),
                     provider_override=str(getattr(ctx, "provider_override", "") or "").strip() or None,
                     model_override=str(getattr(ctx, "model_override", "") or "").strip() or None,
+                    key_lane=str(getattr(ctx, "key_lane", "") or "").strip() or None,
                     cancel_event=getattr(ctx, "cancel_event", None),
                 )
                 if not raw_text.strip() and self._last_finish_reason == "length":
@@ -3193,7 +3309,12 @@ class HybridBrain:
         eff_mod = context.affect_modulation if isolated_loop else _apply_personality_modulation(context.affect_modulation, context.personality, base_temp=self.config.banter_temperature, custom_personalities=custom_p)
         privacy_active = bool(self._privacy_mode or context.privacy_mode)
         eff_surface = "chat_window" if str(context.surface).strip().lower() == "chat_window" else "bubble"
-        has_cloud_key = bool(self._ordered_cloud_providers(provider_override=str(getattr(context, "provider_override", "") or "").strip() or None))
+        has_cloud_key = bool(
+            self._ordered_cloud_providers(
+                provider_override=str(getattr(context, "provider_override", "") or "").strip() or None,
+                key_lane=str(getattr(context, "key_lane", "") or "").strip() or None,
+            )
+        )
         eff_trust_mode = normalize_trust_mode(
             getattr(context, "trust_mode", None) or (getattr(tool_ctx, "trust_mode", "full_auto") if tool_ctx is not None else "full_auto")
         )
@@ -3635,6 +3756,7 @@ class HybridBrain:
                     persona_settings=getattr(context, "persona_settings", None),
                     provider_override=str(getattr(context, "provider_override", "") or "").strip() or None,
                     model_override=str(getattr(context, "model_override", "") or "").strip() or None,
+                    key_lane=str(getattr(context, "key_lane", "") or "").strip() or None,
                     stream_mode=bool(getattr(context, "stream_mode", False)) and (callable(on_text_delta) or callable(on_reasoning_delta)),
                     on_text_delta=on_text_delta if bool(getattr(context, "stream_mode", False)) else None,
                     on_reasoning_delta=on_reasoning_delta if bool(getattr(context, "stream_mode", False)) else None,

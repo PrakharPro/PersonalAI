@@ -13,6 +13,8 @@ def _isolate_live_workbench_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("KIRI_WORKBENCH_LOG_PATH", str(tmp_path / "workbench_host.log"))
     for env_key in (
         "NVIDIA_API_KEY",
+        "NVIDIA_API_KEY_2",
+        "NVIDIA_API_KEYS",
         "DEEPSEEK_API_KEY",
         "GEMINI_API_KEY",
         "OPENAI_API_KEY",

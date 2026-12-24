@@ -47,6 +47,13 @@ MAX_OVERSIGHT_REPORTS: Final[int] = 50
 CHECKPOINT_DEBOUNCE_S: Final[float] = 60.0
 EVENT_WAKE_DEBOUNCE_S: Final[float] = 10.0
 MEDIATION_COOLDOWN_S: Final[float] = 3600.0
+VALID_TEMPO_MODES: Final[tuple[str, ...]] = ("standard", "turbo")
+TURBO_DEFEAT_COOLDOWN_S: Final[float] = 360.0
+TURBO_ENACTED_EFFECT_COOLDOWN_S: Final[float] = 360.0
+TURBO_POLITICAL_PULSE_COOLDOWN_S: Final[float] = 180.0
+TURBO_SOVEREIGN_STATECRAFT_COOLDOWN_S: Final[float] = 180.0
+TURBO_AUTO_REDEMPTION_COOLDOWN_S: Final[float] = 360.0
+TURBO_MEDIATION_COOLDOWN_S: Final[float] = 600.0
 
 
 def _now_iso() -> str:
@@ -553,6 +560,7 @@ class CelestiaAutonomyEngine:
         auto_redemption_cooldown_s: float = 1800.0,
         political_pulse_cooldown_s: float = 1800.0,
         sovereign_statecraft_cooldown_s: float = 1200.0,
+        tempo_mode: str = "standard",
     ) -> None:
         self._hp = hp
         self._conclave = conclave
@@ -573,11 +581,13 @@ class CelestiaAutonomyEngine:
 
         self._enabled = bool(enabled)
         self._oversight_cadence_s = max(30.0, float(oversight_cadence_s))
-        self._shade_pulse_cadence_s = max(60.0, float(shade_pulse_cadence_s))
-        self._conclave_cadence_s = max(60.0, float(conclave_cadence_s))
+        self._shade_pulse_cadence_s = max(30.0, float(shade_pulse_cadence_s))
+        self._conclave_cadence_s = max(30.0, float(conclave_cadence_s))
         self._auto_approve_accords = bool(auto_approve_accords)
         self._auto_remediate = bool(auto_remediate)
-        self._auto_redemption_cooldown_s = max(60.0, float(auto_redemption_cooldown_s))
+        self._base_auto_redemption_cooldown_s = max(60.0, float(auto_redemption_cooldown_s))
+        self._auto_redemption_cooldown_s = self._base_auto_redemption_cooldown_s
+        self._mediation_cooldown_s: float = MEDIATION_COOLDOWN_S
 
         self.blackboard = CelestiaBlackboard(
             self._state_dir / "celestia_blackboard.json",
@@ -592,8 +602,12 @@ class CelestiaAutonomyEngine:
         self._cp_cache: dict[tuple[str, str], tuple[float, str]] = {}
         self._last_pulse_by_shade: dict[str, float] = {sid: 0.0 for sid in SHADE_IDS}
         self._last_political_pulse_by_shade: dict[str, float] = {}
-        self._political_pulse_cooldown_s: float = max(0.0, float(political_pulse_cooldown_s))
-        self._sovereign_statecraft_cooldown_s: float = max(0.0, float(sovereign_statecraft_cooldown_s))
+        self._base_political_pulse_cooldown_s: float = max(0.0, float(political_pulse_cooldown_s))
+        self._base_sovereign_statecraft_cooldown_s: float = max(0.0, float(sovereign_statecraft_cooldown_s))
+        self._political_pulse_cooldown_s: float = self._base_political_pulse_cooldown_s
+        self._sovereign_statecraft_cooldown_s: float = self._base_sovereign_statecraft_cooldown_s
+        raw_tm = str(tempo_mode or "standard").strip().lower()
+        self._tempo_mode: str = raw_tm if raw_tm in VALID_TEMPO_MODES else "standard"
         self._last_statecraft_mono: float = 0.0
         self._last_economy_intervention_tokens: dict[str, int] = {sid: 0 for sid in SHADE_IDS}
         self._last_oversight_mono: float = 0.0
@@ -616,6 +630,8 @@ class CelestiaAutonomyEngine:
         self._wake_event = asyncio.Event()
 
         self._load_config()
+        with self._lock:
+            self._apply_tempo_profile_locked(force_parliament=(self._tempo_mode == "turbo"))
         if hasattr(self._hp, "attach_autonomy"):
             self._hp.attach_autonomy(self)
         if hasattr(self._hp, "attach_conclave"):
@@ -635,15 +651,52 @@ class CelestiaAutonomyEngine:
             if "oversight_cadence_s" in raw:
                 self._oversight_cadence_s = max(30.0, float(raw["oversight_cadence_s"]))
             if "shade_pulse_cadence_s" in raw:
-                self._shade_pulse_cadence_s = max(60.0, float(raw["shade_pulse_cadence_s"]))
+                self._shade_pulse_cadence_s = max(30.0, float(raw["shade_pulse_cadence_s"]))
             if "conclave_cadence_s" in raw:
-                self._conclave_cadence_s = max(60.0, float(raw["conclave_cadence_s"]))
+                self._conclave_cadence_s = max(30.0, float(raw["conclave_cadence_s"]))
             if "auto_approve_accords" in raw:
                 self._auto_approve_accords = bool(raw["auto_approve_accords"])
             if "auto_remediate" in raw:
                 self._auto_remediate = bool(raw["auto_remediate"])
+            if "tempo_mode" in raw:
+                tm = str(raw.get("tempo_mode") or "standard").strip().lower()
+                if tm in VALID_TEMPO_MODES:
+                    self._tempo_mode = tm
         except Exception:
             logger.warning("Failed loading celestia_autonomy config from %s", self._config_path, exc_info=True)
+
+    def _apply_tempo_profile_locked(self, *, force_parliament: bool = False) -> None:
+        if self._tempo_mode == "turbo":
+            self._political_pulse_cooldown_s = min(self._base_political_pulse_cooldown_s, TURBO_POLITICAL_PULSE_COOLDOWN_S)
+            self._sovereign_statecraft_cooldown_s = min(
+                self._base_sovereign_statecraft_cooldown_s,
+                TURBO_SOVEREIGN_STATECRAFT_COOLDOWN_S,
+            )
+            self._auto_redemption_cooldown_s = min(self._base_auto_redemption_cooldown_s, TURBO_AUTO_REDEMPTION_COOLDOWN_S)
+            self._mediation_cooldown_s = TURBO_MEDIATION_COOLDOWN_S
+            self.sync_parliament_tempo()
+        else:
+            self._political_pulse_cooldown_s = self._base_political_pulse_cooldown_s
+            self._sovereign_statecraft_cooldown_s = self._base_sovereign_statecraft_cooldown_s
+            self._auto_redemption_cooldown_s = self._base_auto_redemption_cooldown_s
+            self._mediation_cooldown_s = MEDIATION_COOLDOWN_S
+            if force_parliament:
+                self.sync_parliament_tempo(restore_standard=True)
+
+    def sync_parliament_tempo(self, *, restore_standard: bool = False) -> None:
+        parl = getattr(self._hp, "_parliament", None)
+        if parl is None or not hasattr(parl, "configure_cooldowns"):
+            return
+        if self._tempo_mode == "turbo":
+            parl.configure_cooldowns(
+                defeat_cooldown_s=TURBO_DEFEAT_COOLDOWN_S,
+                enacted_effect_cooldown_s=TURBO_ENACTED_EFFECT_COOLDOWN_S,
+            )
+        elif restore_standard:
+            parl.configure_cooldowns(
+                defeat_cooldown_s=2700.0,
+                enacted_effect_cooldown_s=2700.0,
+            )
 
     def _persist_config(self) -> None:
         try:
@@ -651,6 +704,7 @@ class CelestiaAutonomyEngine:
                 self._config_path,
                 {
                     "enabled": self._enabled,
+                    "tempo_mode": self._tempo_mode,
                     "oversight_cadence_s": self._oversight_cadence_s,
                     "shade_pulse_cadence_s": self._shade_pulse_cadence_s,
                     "conclave_cadence_s": self._conclave_cadence_s,
@@ -714,6 +768,7 @@ class CelestiaAutonomyEngine:
         self,
         *,
         enabled: bool | None = None,
+        tempo_mode: str | None = None,
         oversight_cadence_s: float | None = None,
         shade_pulse_cadence_s: float | None = None,
         conclave_cadence_s: float | None = None,
@@ -723,12 +778,18 @@ class CelestiaAutonomyEngine:
         with self._lock:
             if enabled is not None:
                 self._enabled = bool(enabled)
+            if tempo_mode is not None:
+                was_turbo = self._tempo_mode == "turbo"
+                tm = str(tempo_mode).strip().lower()
+                if tm in VALID_TEMPO_MODES:
+                    self._tempo_mode = tm
+                    self._apply_tempo_profile_locked(force_parliament=(self._tempo_mode == "turbo" or was_turbo))
             if oversight_cadence_s is not None:
                 self._oversight_cadence_s = max(30.0, float(oversight_cadence_s))
             if shade_pulse_cadence_s is not None:
-                self._shade_pulse_cadence_s = max(60.0, float(shade_pulse_cadence_s))
+                self._shade_pulse_cadence_s = max(30.0, float(shade_pulse_cadence_s))
             if conclave_cadence_s is not None:
-                self._conclave_cadence_s = max(60.0, float(conclave_cadence_s))
+                self._conclave_cadence_s = max(30.0, float(conclave_cadence_s))
             if auto_approve_accords is not None:
                 self._auto_approve_accords = bool(auto_approve_accords)
             if auto_remediate is not None:
@@ -757,12 +818,15 @@ class CelestiaAutonomyEngine:
             pass
         return {
             "enabled": self._enabled,
+            "tempo_mode": self._tempo_mode,
             "daemon_active": bool(self._task is not None and not self._task.done()),
             "running_oversight": self._running_oversight,
             "running_pulse": self._running_pulse,
             "oversight_cadence_s": self._oversight_cadence_s,
             "shade_pulse_cadence_s": self._shade_pulse_cadence_s,
             "conclave_cadence_s": self._conclave_cadence_s,
+            "political_pulse_cooldown_s": self._political_pulse_cooldown_s,
+            "sovereign_statecraft_cooldown_s": self._sovereign_statecraft_cooldown_s,
             "auto_approve_accords": self._auto_approve_accords,
             "auto_remediate": self._auto_remediate,
             "open_blackboard_count": self.blackboard.count_open(),
@@ -2221,7 +2285,7 @@ class CelestiaAutonomyEngine:
 
             # Proactive rivalry mediation audience (rate-limited)
             now_mono = time.monotonic()
-            if (now_mono - self._last_mediation_mono) >= MEDIATION_COOLDOWN_S:
+            if (now_mono - self._last_mediation_mono) >= self._mediation_cooldown_s:
                 status_now = self._hp.get_status()["shades"]
                 worst: tuple[int, str, str] = (0, "", "")
                 for a in SHADE_IDS:
@@ -2456,28 +2520,46 @@ class CelestiaAutonomyEngine:
                 self._urgent_shade_pulse = False
                 self._urgent_conclave_event = None
 
-            if do_ov:
+            eff_brain_loop = self._resolve(self._brain, "brain")
+            dual_lane_ready = False
+            if eff_brain_loop is not None and hasattr(eff_brain_loop, "_ordered_cloud_providers"):
                 try:
-                    await self.run_sovereign_oversight_cycle(trigger="event_or_scheduled")
+                    dual_lane_ready = len(eff_brain_loop._ordered_cloud_providers()) >= 2
                 except Exception:
-                    logger.warning("Autonomous HP oversight cycle failed", exc_info=True)
-            if do_pl:
-                try:
-                    await self.run_shade_autonomy_tick(trigger="event_or_scheduled")
-                except Exception:
-                    logger.warning("Autonomous Shade pulse failed", exc_info=True)
-            if do_cc:
-                try:
-                    if conc_ev is not None:
-                        await self.run_autonomous_conclave_tick(trigger="event", event_kind=conc_ev[0], summary=conc_ev[1])
-                    else:
-                        await self.run_autonomous_conclave_tick(trigger="scheduled")
-                except Exception:
-                    logger.warning("Autonomous private conclave failed", exc_info=True)
+                    dual_lane_ready = False
+
+            async def _run_crown_lane() -> None:
+                if do_ov:
+                    try:
+                        await self.run_sovereign_oversight_cycle(trigger="event_or_scheduled")
+                    except Exception:
+                        logger.warning("Autonomous HP oversight cycle failed", exc_info=True)
+
+            async def _run_pantheon_lane() -> None:
+                if do_pl:
+                    try:
+                        await self.run_shade_autonomy_tick(trigger="event_or_scheduled")
+                    except Exception:
+                        logger.warning("Autonomous Shade pulse failed", exc_info=True)
+                if do_cc:
+                    try:
+                        if conc_ev is not None:
+                            await self.run_autonomous_conclave_tick(trigger="event", event_kind=conc_ev[0], summary=conc_ev[1])
+                        else:
+                            await self.run_autonomous_conclave_tick(trigger="scheduled")
+                    except Exception:
+                        logger.warning("Autonomous private conclave failed", exc_info=True)
+
+            if dual_lane_ready and do_ov and (do_pl or do_cc):
+                await asyncio.gather(_run_crown_lane(), _run_pantheon_lane(), return_exceptions=True)
+            else:
+                await _run_crown_lane()
+                await _run_pantheon_lane()
 
     async def start(self) -> None:
         if self._task is not None and not self._task.done():
             return
+        self.sync_parliament_tempo()
         self._stop_event.clear()
         now = time.monotonic()
         if self._last_oversight_mono == 0.0:

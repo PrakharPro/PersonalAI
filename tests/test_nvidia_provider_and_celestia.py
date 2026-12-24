@@ -385,3 +385,221 @@ async def test_nvidia_429_fails_over_to_deepseek_and_confirmed_damage_uses_criti
 
 async def _noop_sleep() -> None:
     return None
+
+
+@pytest.mark.asyncio
+async def test_nvidia_dual_key_lanes_striping_and_secret_scrubbing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key1 = "nvapi-CrownKeyOneSecret111111111111"
+    key2 = "nvapi-PantheonKeyTwoSecret2222222"
+    monkeypatch.setenv("NVIDIA_API_KEY", key1)
+    monkeypatch.setenv("NVIDIA_API_KEY_2", key2)
+
+    cfg = BrainConfig.from_mapping({})
+    catalog = list_provider_catalog(cfg)
+    nv_cat = next(c for c in catalog if c["id"] == "nvidia")
+    assert nv_cat["configured"] is True
+    assert nv_cat["key_count"] == 2
+    assert "2 Keys (80 RPM)" in nv_cat["label"]
+
+    auth_headers_seen: list[str] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        auth_headers_seen.append(str(req.headers.get("authorization") or ""))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": '<shade-stance stance="accept"/>Dual-key turn verified.'},
+                    }
+                ],
+                "usage": {"prompt_tokens": 250, "completion_tokens": 20},
+            },
+        )
+
+    brain = HybridBrain({}, transport=httpx.MockTransport(_handler))
+    hp = HeavenlyPrinciples(state_path=tmp_path / "hp_dual.json")
+    conclave = ShadeConclaveManager(hp, archive_path=tmp_path / "conc_dual.jsonl")
+    try:
+        # Both secrets must be scrubbed completely
+        leaked = brain._scrub_secret(f"k1={key1} k2={key2}")
+        assert key1 not in leaked
+        assert key2 not in leaked
+
+        # 1) Default / Crown lane (Kiri user chat & Sovereign) prefers Key 1
+        r_crown = await brain.respond("Hello Kiri", context=BrainContext(key_lane="crown"), include_history=False)
+        assert r_crown.provider == "nvidia"
+        assert auth_headers_seen[-1] == f"Bearer {key1}"
+
+        sov_res = await hp.invoke_sovereign("State your will", brain=brain, include_history=False)
+        assert sov_res["ok"] is True
+        assert auth_headers_seen[-1] == f"Bearer {key1}"
+
+        # 2) Pantheon lane (autonomous Shade pulse) prefers Key 2
+        sh_auto = await hp.invoke_shade(
+            "reason",
+            "Routine autonomous audit",
+            brain=brain,
+            execution_source="autonomous_pulse",
+        )
+        assert sh_auto["ok"] is True
+        assert auth_headers_seen[-1] == f"Bearer {key2}"
+
+        # 3) Interactive user @shade invocation stays on Crown lane (Key 1)
+        sh_user = await hp.invoke_shade(
+            "reason",
+            "Direct user query",
+            brain=brain,
+            execution_source="interactive",
+        )
+        assert sh_user["ok"] is True
+        assert auth_headers_seen[-1] == f"Bearer {key1}"
+
+        # 4) Multi-Shade Conclave stripes consecutive speakers ping-pong across Key 2 -> Key 1 -> Key 2
+        auth_headers_seen.clear()
+        mtg = await conclave.call_meeting(
+            "reason",
+            ["space", "time"],
+            "Coordinate Dual-Key Conclave",
+            supervised=True,
+            max_rounds=1,
+            brain=brain,
+        )
+        assert mtg["status"] in ("completed", "awaiting_accord_approval")
+        # Speakers 1, 2, 3 stripe across Key 2, Key 1, Key 2 (followed by accord synthesis)
+        assert auth_headers_seen[:3] == [
+            f"Bearer {key2}",
+            f"Bearer {key1}",
+            f"Bearer {key2}",
+        ]
+        assert brain.stats["nvidia_key1_calls"] >= 3
+        assert brain.stats["nvidia_key2_calls"] >= 3
+    finally:
+        await brain.close()
+
+
+@pytest.mark.asyncio
+async def test_nvidia_dual_key_zero_wait_cross_failover_and_per_key_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key1 = "nvapi-CrownKeyFailover1111111111"
+    key2 = "nvapi-PantheonKeyFailover2222222"
+    monkeypatch.setenv("NVIDIA_API_KEY", key1)
+    monkeypatch.setenv("NVIDIA_API_KEY_2", key2)
+
+    hits: list[str] = []
+    throttled_key2 = True
+    sleeps: list[float] = []
+
+    async def _track_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        auth = str(req.headers.get("authorization") or "")
+        used = "key1" if key1 in auth else "key2"
+        hits.append(used)
+        if used == "key2" and throttled_key2:
+            return httpx.Response(429, json={"error": {"message": "40 RPM exceeded on key2"}})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"finish_reason": "stop", "message": {"content": f"Handled by {used}"}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 12},
+            },
+        )
+
+    clock = [5000.0]
+    brain = HybridBrain(
+        {"nvidia_key_cooldown_s": 15.0, "nvidia_retry_429_attempts": 2},
+        transport=httpx.MockTransport(_handler),
+        monotonic_clock=lambda: clock[0],
+        sleep_fn=_track_sleep,
+    )
+    try:
+        # Pantheon call tries Key 2 -> gets 429 -> immediately fails over in 0ms (0 sleeps!) to Key 1
+        r1 = await brain.respond(
+            "Autonomous pulse",
+            context=BrainContext(key_lane="pantheon"),
+            include_history=False,
+        )
+        assert r1.provider == "nvidia"
+        assert "Handled by key1" in r1.bubble
+        assert hits == ["key2", "key1"]
+        assert sleeps == [], "Cross-key failover must happen immediately with 0 backoff sleep!"
+        assert brain.stats["nvidia_key_failovers"] == 1
+
+        # Within the 15s per-key cooldown, Pantheon calls skip cooled Key 2 straight to healthy Key 1
+        hits.clear()
+        clock[0] += 8.0
+        r2 = await brain.respond(
+            "Second pulse during key2 cooldown",
+            context=BrainContext(key_lane="pantheon"),
+            include_history=False,
+        )
+        assert "Handled by key1" in r2.bubble
+        assert hits == ["key1"]
+
+        # After 15s expires, Key 2 automatically rejoins the Pantheon lane!
+        hits.clear()
+        clock[0] += 10.0
+        throttled_key2 = False
+        r3 = await brain.respond(
+            "Third pulse after key2 recovery",
+            context=BrainContext(key_lane="pantheon"),
+            include_history=False,
+        )
+        assert "Handled by key2" in r3.bubble
+        assert hits == ["key2"]
+    finally:
+        await brain.close()
+
+
+def test_turbo_tempo_mode_cooldown_compression_and_clamp(tmp_path: Path) -> None:
+    import time as _time
+
+    hp = HeavenlyPrinciples(state_path=tmp_path / "hp_turbo.json")
+    conclave = ShadeConclaveManager(hp, archive_path=tmp_path / "conc_turbo.jsonl")
+    parl = CelestiaParliamentEngine(hp, state_path=tmp_path / "parl_turbo.json")
+
+    # Seed a legacy 45-minute defeat cooldown & enacted-effect cooldown
+    now = _time.time()
+    parl._defeat_cooldowns["life:bill:soft_cap_adjustment"] = {
+        "shade_id": "life",
+        "signature": "bill:soft_cap_adjustment",
+        "challenge_kind": "bill",
+        "target_key": "soft_cap_adjustment",
+        "cooldown_seconds": 2700,
+        "expires_epoch": now + 2600.0,
+    }
+    parl._enacted_effect_cooldowns["soft_cap_adjustment"] = {
+        "effect_kind": "soft_cap_adjustment",
+        "cooldown_seconds": 2700,
+        "expires_epoch": now + 2600.0,
+    }
+
+    # Standard default preserves 2700s for backward test compatibility
+    auto = CelestiaAutonomyEngine(hp, conclave, state_dir=tmp_path / "auto_turbo")
+    assert auto.get_status()["tempo_mode"] == "standard"
+    assert parl.get_status()["defeat_cooldown_s"] == 2700
+
+    # Switching to turbo + 45s cadence compresses all cooldowns and clamps active 45m locks <= 360s!
+    st = auto.configure(
+        tempo_mode="turbo",
+        oversight_cadence_s=45.0,
+        shade_pulse_cadence_s=45.0,
+        conclave_cadence_s=45.0,
+    )
+    assert st["tempo_mode"] == "turbo"
+    assert st["oversight_cadence_s"] == 45.0
+    assert st["shade_pulse_cadence_s"] == 45.0
+    assert st["conclave_cadence_s"] == 45.0
+    assert st["political_pulse_cooldown_s"] == 180.0
+    assert st["sovereign_statecraft_cooldown_s"] == 180.0
+    assert parl.get_status()["defeat_cooldown_s"] == 360
+    assert parl._defeat_cooldowns["life:bill:soft_cap_adjustment"]["expires_epoch"] <= _time.time() + 361.0
+    assert parl._enacted_effect_cooldowns["soft_cap_adjustment"]["expires_epoch"] <= _time.time() + 361.0
+
