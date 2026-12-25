@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import calendar
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta
 import fnmatch
 import json
@@ -20,8 +20,112 @@ from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec,
 logger = logging.getLogger(__name__)
 
 _VALID_TRIGGER_TYPES: frozenset[str] = frozenset(
-    {"cron", "file_created", "app_event", "system_threshold"}
+    {"cron", "file_created", "app_event", "system_threshold", "manual"}
 )
+_SKILL_SLUG_RE = re.compile(r"[^a-z0-9_-]+")
+
+
+def _normalize_skill_slug_for_shortcut(raw: Any) -> str:
+    return _SKILL_SLUG_RE.sub("-", str(raw or "").strip().lower()).strip("-_")[:60]
+
+
+def _dedupe_str_list(items: Iterable[str] | None, *, limit: int) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in items or ():
+        s = str(raw or "").strip()
+        low = s.lower()
+        if not s or low in seen:
+            continue
+        seen.add(low)
+        out.append(s)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def upsert_skill_shortcut_record(
+    memory: Any,
+    skill_slug: str,
+    *,
+    name: str,
+    action_prompt: str,
+    description: str = "",
+    triggers: Iterable[str] = (),
+    params: Iterable[str] = (),
+    shortcut_label: str = "",
+    playbook_signature: str = "",
+    enabled: bool = True,
+) -> tuple[dict[str, Any], bool]:
+    """Idempotently create or update a `manual` 1-click skill shortcut automation in `memory`.
+
+    Returns `(automation_record, created)`.
+    """
+    clean_slug = _normalize_skill_slug_for_shortcut(skill_slug)
+    if not clean_slug:
+        raise ValueError("skill_slug must be a non-empty valid slug.")
+    clean_name = str(name or "").strip()[:120]
+    if not clean_name:
+        raise ValueError("name must be a non-empty string.")
+    clean_prompt = str(action_prompt or "").strip()
+    if not clean_prompt:
+        raise ValueError("action_prompt must be a non-empty string.")
+
+    triggers_list = _dedupe_str_list(triggers, limit=8)
+    params_list = _dedupe_str_list(params, limit=12)
+    clean_desc = str(description or "").strip()[:240]
+    clean_label = str(shortcut_label or clean_name).strip()[:80]
+    clean_sig = str(playbook_signature or "").strip()[:160]
+
+    trigger_config: dict[str, Any] = {
+        "skill_slug": clean_slug,
+        "shortcut_label": clean_label,
+        "one_click": True,
+        "description": clean_desc,
+        "triggers": triggers_list,
+        "params": params_list,
+    }
+    if clean_sig:
+        trigger_config["playbook_signature"] = clean_sig
+
+    existing_items = memory.list_automations(enabled_only=False)
+    matched: Mapping[str, Any] | None = None
+    sig_match: Mapping[str, Any] | None = None
+    for item in existing_items or ():
+        if not isinstance(item, Mapping) or item.get("trigger_type") != "manual":
+            continue
+        cfg = item.get("trigger_config")
+        if not isinstance(cfg, Mapping):
+            continue
+        if str(cfg.get("skill_slug") or "").strip().lower() == clean_slug:
+            matched = item
+            break
+        if clean_sig and sig_match is None and str(cfg.get("playbook_signature") or "").strip() == clean_sig:
+            sig_match = item
+
+    target = matched or sig_match
+    if target is not None:
+        aid = _parse_automation_id(target.get("id"))
+        if aid is not None and hasattr(memory, "update_automation"):
+            updated = memory.update_automation(
+                aid,
+                name=clean_name,
+                trigger_type="manual",
+                trigger_config=trigger_config,
+                action_prompt=clean_prompt,
+                enabled=bool(enabled),
+            )
+            if isinstance(updated, Mapping):
+                return dict(updated), False
+
+    created = memory.create_automation(
+        name=clean_name,
+        trigger_type="manual",
+        trigger_config=trigger_config,
+        action_prompt=clean_prompt,
+        enabled=bool(enabled),
+    )
+    return dict(created), True
 _DIGITS_RE = re.compile(r"^\d+$")
 _GLOB_META_RE = re.compile(r"[*?[]")
 
@@ -628,6 +732,72 @@ class AutomationEngine:
         await asyncio.to_thread(self._memory.record_automation_run, aid, status="running" if job_id else "triggered", output=status_note)
         return {"ok": True, "id": aid, "name": auto["name"], "thread_id": auto_thread_id, "job_id": job_id}
 
+    async def upsert_skill_shortcut(
+        self,
+        skill_slug: str,
+        *,
+        name: str,
+        action_prompt: str,
+        description: str = "",
+        triggers: Iterable[str] = (),
+        params: Iterable[str] = (),
+        shortcut_label: str = "",
+        playbook_signature: str = "",
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        """Idempotently register or update an on-demand `manual` 1-click skill shortcut (0.00% idle CPU)."""
+        if self._memory is None or not (
+            hasattr(self._memory, "list_automations") and hasattr(self._memory, "create_automation")
+        ):
+            return {"ok": False, "error": "Memory store unavailable"}
+        clean_slug = _normalize_skill_slug_for_shortcut(skill_slug)
+        try:
+            item, created = await asyncio.to_thread(
+                upsert_skill_shortcut_record,
+                self._memory,
+                skill_slug,
+                name=name,
+                action_prompt=action_prompt,
+                description=description,
+                triggers=triggers,
+                params=params,
+                shortcut_label=shortcut_label,
+                playbook_signature=playbook_signature,
+                enabled=enabled,
+            )
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+
+        aid = _parse_automation_id(item.get("id"))
+        cfg = item.get("trigger_config") if isinstance(item.get("trigger_config"), Mapping) else {}
+        ev = Event(
+            topic="automation.shortcut.registered",
+            payload={
+                "automation_id": aid,
+                "skill_slug": clean_slug,
+                "name": item.get("name", name),
+                "shortcut_label": cfg.get("shortcut_label", shortcut_label or name),
+                "created": created,
+                "triggers": list(cfg.get("triggers") or []),
+                "params": list(cfg.get("params") or []),
+            },
+            source="automations",
+            priority=Priority.NORMAL,
+        )
+        if self._bus is not None:
+            if hasattr(self._bus, "publish"):
+                await self._bus.publish(ev)
+            elif hasattr(self._bus, "emit_nowait"):
+                self._bus.emit_nowait(ev)
+
+        return {
+            "ok": True,
+            "created": created,
+            "automation_id": aid,
+            "skill_slug": clean_slug,
+            "automation": item,
+        }
+
 
 async def _handle_automation_create(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     if ctx.memory is None or not hasattr(ctx.memory, "create_automation"):
@@ -698,6 +868,24 @@ async def _handle_automation_create(args: dict[str, Any], ctx: ToolContext) -> T
             )
         if isinstance(pat, str):
             trigger_config["pattern"] = pat.strip()
+    elif trigger_type == "manual":
+        raw_slug = trigger_config.get("skill_slug")
+        if raw_slug is not None:
+            if not isinstance(raw_slug, str) or not _normalize_skill_slug_for_shortcut(raw_slug):
+                return ToolResult(
+                    ok=False,
+                    output=json.dumps({"ok": False, "error": "manual trigger_config.skill_slug must be a non-empty valid slug."}),
+                    summary="invalid skill_slug",
+                )
+            trigger_config["skill_slug"] = _normalize_skill_slug_for_shortcut(raw_slug)
+        for list_key in ("triggers", "params"):
+            val = trigger_config.get(list_key)
+            if val is not None and not isinstance(val, list):
+                return ToolResult(
+                    ok=False,
+                    output=json.dumps({"ok": False, "error": f"manual trigger_config.{list_key} must be a list."}),
+                    summary=f"invalid {list_key}",
+                )
 
     raw_enabled = args.get("enabled")
     if raw_enabled is None:
@@ -779,12 +967,12 @@ def register_automation_tools(registry: ToolRegistry) -> None:
     registry.register(
         ToolSpec(
             name="automation_create",
-            description="Create a persistent cron or event-driven background automation (cron, file_created, app_event, system_threshold).",
+            description="Create a persistent cron, event-driven, or manual 1-click shortcut automation (cron, file_created, app_event, system_threshold, manual).",
             parameters={
                 "type": "object",
                 "properties": {
                     "name": {"type": "string"},
-                    "trigger_type": {"type": "string", "enum": ["cron", "file_created", "app_event", "system_threshold"]},
+                    "trigger_type": {"type": "string", "enum": ["cron", "file_created", "app_event", "system_threshold", "manual"]},
                     "trigger_config": {
                         "type": "object",
                         "properties": {

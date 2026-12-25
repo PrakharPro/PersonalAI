@@ -373,6 +373,9 @@ def _default_stats(date_str: str) -> dict[str, Any]:
         "ghost_shifts_run": 0,
         "shadow_patches_verified": 0,
         "shadow_patches_applied": 0,
+        "speculative_solves_attempted": 0,
+        "speculative_solves_verified": 0,
+        "speculative_solves_suppressed": 0,
         "visual_diagnoses": 0,
         "proposals_approved": 0,
         "proposals_dismissed": 0,
@@ -456,6 +459,90 @@ def discover_targeted_tests(
                     break
 
     return found[: max(1, int(max_tests))]
+
+
+def discover_imported_source_files(
+    ws_root: Path,
+    test_rel_paths: Sequence[str],
+    *,
+    max_files: int = 6,
+) -> list[str]:
+    """Resolve workspace Python source files imported by failing test files via AST scan."""
+    found: list[str] = []
+    seen: set[str] = set()
+    root_resolved = ws_root.resolve(strict=False)
+
+    def _is_test_rel(rel_p: str) -> bool:
+        nm = Path(rel_p).name.lower()
+        return nm.startswith("test_") or nm.endswith("_test.py")
+
+    def _try_module(mod_name: str) -> str | None:
+        clean = str(mod_name or "").strip().strip(".")
+        if not clean:
+            return None
+        parts = clean.split(".")
+        candidates = (
+            Path(*parts).with_suffix(".py"),
+            Path(*parts) / "__init__.py",
+        )
+        for cand_rel in candidates:
+            rel_posix = cand_rel.as_posix()
+            if _is_test_rel(rel_posix):
+                continue
+            parts_low = [p.lower() for p in rel_posix.split("/")]
+            if any(p in (".kiri_shadow", ".venv", "venv", "site-packages", "__pycache__") for p in parts_low):
+                continue
+            abs_p = (root_resolved / cand_rel).resolve(strict=False)
+            try:
+                norm_rel = abs_p.relative_to(root_resolved).as_posix()
+            except ValueError:
+                continue
+            if abs_p.is_file() and not abs_p.is_symlink():
+                return norm_rel
+        return None
+
+    for rel in test_rel_paths:
+        if len(found) >= max_files:
+            break
+        norm = str(rel or "").replace("\\", "/").lstrip("./")
+        if not norm.endswith(".py"):
+            continue
+        tf = (root_resolved / norm).resolve(strict=False)
+        try:
+            tf.relative_to(root_resolved)
+        except ValueError:
+            continue
+        if not tf.is_file():
+            continue
+        try:
+            tree = ast.parse(tf.read_text(encoding="utf-8", errors="replace"), filename=norm)
+        except Exception:
+            continue
+        for node in ast.walk(tree):
+            if len(found) >= max_files:
+                break
+            mod_cands: list[str] = []
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    nm = str(alias.name or "")
+                    if nm:
+                        mod_cands.append(nm)
+            elif isinstance(node, ast.ImportFrom):
+                base_mod = str(node.module or "")
+                if base_mod:
+                    mod_cands.append(base_mod)
+                    for alias in node.names:
+                        an = str(alias.name or "")
+                        if an and an != "*":
+                            mod_cands.append(f"{base_mod}.{an}")
+            for mc in mod_cands:
+                resolved = _try_module(mc)
+                if resolved and resolved not in seen:
+                    seen.add(resolved)
+                    found.append(resolved)
+                    if len(found) >= max_files:
+                        break
+    return found[: max(1, int(max_files))]
 
 
 def _parse_patch_candidates(raw_text: str) -> list[dict[str, str]]:
@@ -632,6 +719,8 @@ class StewardEngine:
         dev_port_medic_enabled: bool = True,
         ghost_shift_enabled: bool = True,
         auto_apply_verified_patches: bool = False,
+        speculative_solver_enabled: bool = True,
+        speculative_solver_cooldown_s: float = 180.0,
         visual_struggle_enabled: bool = True,
         visual_cooldown_s: float = 600.0,
         dirty_checkpoint_idle_s: float = 900.0,
@@ -644,6 +733,7 @@ class StewardEngine:
         process_killer: Callable[[int, str], tuple[bool, str]] | None = None,
         port_scanner: Callable[[], list[dict[str, Any]]] | None = None,
         screen_capturer: Callable[[], Any] | None = None,
+        screen_ocr_fn: Callable[..., Any] | None = None,
     ) -> None:
         self._state_path = Path(state_path)
         self._quarantine_dir = Path(quarantine_dir)
@@ -666,6 +756,7 @@ class StewardEngine:
         self._process_killer = process_killer or default_process_killer
         self._port_scanner = port_scanner or default_dev_port_scanner
         self._screen_capturer = screen_capturer or _default_screen_capturer
+        self._screen_ocr_fn = screen_ocr_fn
         self._explicit_workspaces: list[Path] | None = (
             [Path(p).resolve(strict=False) for p in known_workspaces] if known_workspaces is not None else None
         )
@@ -685,6 +776,8 @@ class StewardEngine:
             "dev_port_medic_enabled": bool(dev_port_medic_enabled),
             "ghost_shift_enabled": bool(ghost_shift_enabled),
             "auto_apply_verified_patches": bool(auto_apply_verified_patches),
+            "speculative_solver_enabled": bool(speculative_solver_enabled),
+            "speculative_solver_cooldown_s": max(10.0, float(speculative_solver_cooldown_s)),
             "visual_struggle_enabled": bool(visual_struggle_enabled),
             "visual_cooldown_s": max(30.0, float(visual_cooldown_s)),
             "dirty_checkpoint_idle_s": max(60.0, float(dirty_checkpoint_idle_s)),
@@ -698,6 +791,7 @@ class StewardEngine:
         self._handover: dict[str, Any] | None = None
         self._stats: dict[str, Any] = _default_stats(today)
         self._dirty_fingerprints: dict[str, str] = {}
+        self._speculative_fingerprints: dict[str, str] = {}
         self._indexed_downloads: dict[str, float] = {}
         self._current_regime: str = "other"
 
@@ -706,6 +800,7 @@ class StewardEngine:
         self._last_regime_change_mono: float = 0.0
         self._last_idle_ghost_mono: float = 0.0
         self._last_visual_capture_mono: float = -1e9
+        self._last_speculative_solve_mono: float = -1e9
         self._last_window_title: str = ""
         self._last_process_name: str = ""
         self._last_url: str = ""
@@ -745,6 +840,9 @@ class StewardEngine:
                 self._config["max_rpm"] = max(1, int(self._config["max_rpm"]))
                 self._config["daily_call_cap"] = max(1, int(self._config["daily_call_cap"]))
                 self._config["stale_temp_age_hours"] = max(24.0, float(self._config["stale_temp_age_hours"]))
+                self._config["speculative_solver_cooldown_s"] = max(
+                    10.0, float(self._config.get("speculative_solver_cooldown_s", 180.0))
+                )
             if isinstance(raw.get("thresholds"), Mapping):
                 self._thresholds = {
                     str(k): max(MIN_THRESHOLD, min(MAX_THRESHOLD, float(v)))
@@ -764,6 +862,9 @@ class StewardEngine:
                 self._stats = base
             if isinstance(raw.get("dirty_fingerprints"), Mapping):
                 self._dirty_fingerprints = {str(k): str(v) for k, v in raw["dirty_fingerprints"].items()}
+            if isinstance(raw.get("speculative_fingerprints"), Mapping):
+                items = list(raw["speculative_fingerprints"].items())[-100:]
+                self._speculative_fingerprints = {str(k): str(v) for k, v in items}
             if isinstance(raw.get("indexed_downloads"), Mapping):
                 self._indexed_downloads = {str(k): float(v) for k, v in raw["indexed_downloads"].items()}
             if raw.get("current_regime"):
@@ -783,6 +884,7 @@ class StewardEngine:
                 "handover": dict(self._handover) if isinstance(self._handover, Mapping) else None,
                 "stats": dict(self._stats),
                 "dirty_fingerprints": dict(self._dirty_fingerprints),
+                "speculative_fingerprints": dict(self._speculative_fingerprints),
                 "indexed_downloads": dict(self._indexed_downloads),
                 "current_regime": self._current_regime,
             }
@@ -1840,6 +1942,521 @@ class StewardEngine:
         )
         return {"ok": True, "target_file": rel_file, "checkpoint_id": cp_id, "ledger_entry": entry}
 
+    async def _run_shadow_patch_furnace(
+        self,
+        ws: Path,
+        *,
+        target_py_files: Sequence[str],
+        dirty_py_files: Sequence[str] = (),
+        error_text: str = "",
+        error_context: Mapping[str, Any] | None = None,
+        image_b64: str | None = None,
+        worktree_prefix: str = "shift",
+        source: str = "ghost_shift",
+        run_llm: bool = True,
+        allow_furnace_when_blocked: bool = False,
+    ) -> dict[str, Any]:
+        """Isolate target Python files in a detached `.kiri_shadow/` git worktree and verify candidate fixes."""
+        ws_resolved = ws.resolve(strict=False)
+        all_py: list[str] = []
+        seen_py: set[str] = set()
+        for rel in (*list(target_py_files), *list(dirty_py_files)):
+            norm = str(rel or "").replace("\\", "/").lstrip("./")
+            if not norm or not norm.endswith(".py") or norm in seen_py:
+                continue
+            if norm.startswith(".kiri_shadow/") or "/.kiri_shadow/" in norm:
+                continue
+            src = (ws_resolved / norm).resolve(strict=False)
+            try:
+                norm_rel = src.relative_to(ws_resolved).as_posix()
+            except ValueError:
+                continue
+            if norm_rel in seen_py or not src.is_file() or src.is_symlink():
+                continue
+            seen_py.add(norm_rel)
+            all_py.append(norm_rel)
+            if len(all_py) >= 20:
+                break
+
+        result: dict[str, Any] = {
+            "ok": True,
+            "worktree_created": False,
+            "compile_checked": 0,
+            "compile_failures": [],
+            "targeted_tests": [],
+            "shadow_pytest_ran": False,
+            "shadow_pytest_passed": None,
+            "reproduced": False,
+            "llm_res": {},
+            "candidates_count": 0,
+            "candidates_tested": 0,
+            "winner_payload": None,
+            "shadow_cleaned": True,
+            "error": "",
+        }
+        if not all_py:
+            return result
+
+        furnace_allowed = allow_furnace_when_blocked or self._can_run_shadow_furnace()
+        run_id = f"{worktree_prefix}_{uuid.uuid4().hex[:8]}"
+        shadow_dir = ws_resolved / ".kiri_shadow" / run_id
+        compile_failures: list[str] = []
+        compile_checked = 0
+        targeted_tests: list[str] = []
+        shadow_pytest_ran = False
+        shadow_pytest_passed: bool | None = None
+        shadow_cleaned = True
+
+        try:
+            shadow_dir.parent.mkdir(parents=True, exist_ok=True)
+            wt_add = await asyncio.to_thread(
+                subprocess.run,
+                ["git", "worktree", "add", "--detach", str(shadow_dir), "HEAD"],
+                cwd=str(ws_resolved),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10.0,
+                check=False,
+                **hidden_window_creationflags(),
+            )
+            if wt_add.returncode != 0:
+                result["ok"] = False
+                result["error"] = (wt_add.stderr or wt_add.stdout or "git_worktree_add_failed").strip()[:240]
+                return result
+
+            result["worktree_created"] = True
+            shadow_resolved = shadow_dir.resolve(strict=False)
+            orig_texts: dict[str, str] = {}
+            orig_shas: dict[str, str] = {}
+            for rel in all_py:
+                src = ws_resolved / rel
+                dst = (shadow_resolved / rel).resolve(strict=False)
+                try:
+                    dst.relative_to(shadow_resolved)
+                except ValueError:
+                    continue
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                raw_b = src.read_bytes()
+                orig_shas[rel] = hashlib.sha256(raw_b).hexdigest()
+                orig_texts[rel] = raw_b.decode("utf-8", errors="replace").replace("\r\n", "\n")
+                compile_checked += 1
+                try:
+                    py_compile.compile(str(dst), doraise=True)
+                except py_compile.PyCompileError as exc:
+                    compile_failures.append(f"{rel}: {exc.msg}")
+
+            # Build targeted tests from AST reverse-import discovery + explicit error context test files
+            discovered_tests = await asyncio.to_thread(discover_targeted_tests, shadow_resolved, all_py)
+            seen_tests: set[str] = set()
+            for t_rel in discovered_tests:
+                if t_rel not in seen_tests and (shadow_resolved / t_rel).is_file():
+                    seen_tests.add(t_rel)
+                    targeted_tests.append(t_rel)
+            if isinstance(error_context, Mapping):
+                extra_tests: list[str] = []
+                for ft in error_context.get("failed_tests") or ():
+                    extra_tests.append(str(ft).split("::", 1)[0])
+                for ef in error_context.get("files") or ():
+                    bn = Path(str(ef)).name.lower()
+                    if bn.startswith("test_") or bn.endswith("_test.py"):
+                        extra_tests.append(str(ef))
+                for et in extra_tests:
+                    et_norm = et.replace("\\", "/").lstrip("./")
+                    if et_norm and et_norm not in seen_tests and (shadow_resolved / et_norm).is_file():
+                        seen_tests.add(et_norm)
+                        targeted_tests.append(et_norm)
+                    if len(targeted_tests) >= 6:
+                        break
+
+            failure_trace = "\n".join(compile_failures)
+            if not compile_failures and targeted_tests and furnace_allowed:
+                shadow_pytest_ran = True
+                ok_pt, pt_out = await asyncio.to_thread(_run_pytest_in_shadow, shadow_resolved, targeted_tests)
+                shadow_pytest_passed = ok_pt
+                if not ok_pt:
+                    failure_trace = pt_out
+
+            reproduced = bool(compile_failures or (shadow_pytest_ran and shadow_pytest_passed is False))
+            result["compile_checked"] = compile_checked
+            result["compile_failures"] = compile_failures
+            result["targeted_tests"] = targeted_tests
+            result["shadow_pytest_ran"] = shadow_pytest_ran
+            result["shadow_pytest_passed"] = shadow_pytest_passed
+            result["reproduced"] = reproduced
+
+            if run_llm and failure_trace and furnace_allowed:
+                editable_rels = [
+                    r for r in all_py
+                    if r in orig_texts and not (Path(r).name.startswith("test_") or Path(r).name.endswith("_test.py"))
+                ][:6] or [r for r in all_py if r in orig_texts][:3]
+                files_blob = "\n\n".join(
+                    f"=== FILE: {r} ===\n{orig_texts.get(r, '')[:6000]}"
+                    for r in editable_rels
+                )
+                err_ctx_block = ""
+                if error_text.strip():
+                    err_ctx_block = f"Observed IDE/terminal error:\n{error_text.strip()[:1200]}\n\n"
+                furnace_prompt = (
+                    "You are Kiri's Shadow Patch Furnace running inside a detached git worktree on NVIDIA Key-2. "
+                    "Propose up to 2 orthogonal minimal fixes for the failing Python build/test below. "
+                    "Return STRICT JSON ONLY:\n"
+                    '{"candidates": [{"rationale": "...", "file": "rel/path.py", "search": "exact existing snippet", "replace": "fixed snippet"}]}\n\n'
+                    f"{err_ctx_block}"
+                    f"Failing output:\n{failure_trace[:1500]}\n\n{files_blob}"
+                )
+                cand_llm = await self._call_subconscious_llm(
+                    furnace_prompt,
+                    deep=True,
+                    max_tokens=1600,
+                    image_b64=image_b64,
+                )
+                result["llm_res"] = cand_llm
+                candidates = _parse_patch_candidates(cand_llm.get("text") or "") if cand_llm.get("ok") else []
+                result["candidates_count"] = len(candidates)
+
+                for cand in candidates:
+                    c_rel = cand["file"]
+                    if c_rel not in orig_texts:
+                        continue
+                    # Reset all copied workspace files in shadow_dir to clean baseline before testing candidate
+                    for r_reset, txt_reset in orig_texts.items():
+                        (shadow_resolved / r_reset).write_text(txt_reset, encoding="utf-8")
+                    base_txt = orig_texts[c_rel]
+                    if cand["search"] not in base_txt:
+                        continue
+                    c_dst = (shadow_resolved / c_rel).resolve(strict=False)
+                    try:
+                        c_dst.relative_to(shadow_resolved)
+                    except ValueError:
+                        continue
+                    result["candidates_tested"] = int(result["candidates_tested"]) + 1
+                    patched_txt = base_txt.replace(cand["search"], cand["replace"], 1)
+                    c_dst.write_text(patched_txt, encoding="utf-8")
+
+                    # Gate 1: py_compile across all isolated files
+                    comp_ok = True
+                    for r_chk in all_py:
+                        try:
+                            py_compile.compile(str(shadow_resolved / r_chk), doraise=True)
+                        except py_compile.PyCompileError:
+                            comp_ok = False
+                            break
+                    if not comp_ok:
+                        continue
+
+                    # Gate 2: targeted pytest must pass when tests exist
+                    if targeted_tests:
+                        pt_win, _pt_win_out = await asyncio.to_thread(
+                            _run_pytest_in_shadow,
+                            shadow_resolved,
+                            targeted_tests,
+                        )
+                        if not pt_win:
+                            continue
+
+                    # Gate 3: non-empty unified diff
+                    diff_lines = list(
+                        difflib.unified_diff(
+                            base_txt.splitlines(),
+                            patched_txt.splitlines(),
+                            fromfile=f"a/{c_rel}",
+                            tofile=f"b/{c_rel}",
+                            lineterm="",
+                        )
+                    )
+                    unified_diff = "\n".join(diff_lines)
+                    if not unified_diff.strip():
+                        continue
+
+                    winner_payload: dict[str, Any] = {
+                        "workspace": str(ws_resolved),
+                        "target_file": c_rel,
+                        "expected_sha256": orig_shas[c_rel],
+                        "patched_content": patched_txt,
+                        "unified_diff": unified_diff[:8000],
+                        "tests_passed": list(targeted_tests),
+                        "rationale": cand["rationale"],
+                        "source": source,
+                    }
+                    if isinstance(error_context, Mapping):
+                        if error_context.get("fingerprint"):
+                            winner_payload["error_fingerprint"] = str(error_context["fingerprint"])
+                        if error_context.get("error_signature"):
+                            winner_payload["error_signature"] = str(error_context["error_signature"])
+                    result["winner_payload"] = winner_payload
+                    break
+        except Exception as exc:
+            logger.debug("Shadow patch furnace error (%s): %s", source, exc)
+            result["ok"] = False
+            result["error"] = str(exc)[:240]
+        finally:
+            try:
+                await asyncio.to_thread(
+                    subprocess.run,
+                    ["git", "worktree", "remove", "--force", str(shadow_dir)],
+                    cwd=str(ws_resolved),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=8.0,
+                    check=False,
+                    **hidden_window_creationflags(),
+                )
+            except Exception:
+                pass
+            shutil.rmtree(shadow_dir, ignore_errors=True)
+            if shadow_dir.parent.is_dir():
+                try:
+                    if not any(shadow_dir.parent.iterdir()):
+                        shadow_dir.parent.rmdir()
+                except OSError:
+                    pass
+            shadow_cleaned = not shadow_dir.exists()
+            result["shadow_cleaned"] = shadow_cleaned
+
+        return result
+
+    async def solve_error_speculatively(
+        self,
+        error_text: str = "",
+        *,
+        workspace_path: str | Path | None = None,
+        image_b64: str | None = None,
+        source: str = "debug_spiral",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Silently isolate, reproduce, and verify a minimal patch for an observed error on NVIDIA Key-2."""
+        from core.vision import extract_error_context_from_text
+
+        ws = self._default_workspace_path(workspace_path)
+        err_ctx = extract_error_context_from_text(error_text, workspace_root=ws)
+        base_out: dict[str, Any] = {
+            "ok": True,
+            "attempted": False,
+            "verified": False,
+            "suppressed": False,
+            "skipped": True,
+            "reason": "",
+            "source": source,
+            "workspace": str(ws),
+            "fingerprint": str(err_ctx.get("fingerprint") or ""),
+            "error_context": err_ctx,
+            "proposal": None,
+            "auto_applied_patch": None,
+            "shadow_cleaned": True,
+            "targeted_tests": [],
+            "compile_failures": [],
+        }
+
+        if not force and not bool(self._config.get("speculative_solver_enabled", True)):
+            base_out["reason"] = "speculative_solver_disabled"
+            return base_out
+
+        blocked, b_reason = self._current_privacy_context()
+        if blocked:
+            with self._lock:
+                self._stats["privacy_blackouts"] = int(self._stats.get("privacy_blackouts", 0)) + 1
+            self._persist()
+            base_out["ok"] = False
+            base_out["reason"] = f"privacy_blackout:{b_reason}"
+            return base_out
+
+        if not force and not self._can_run_shadow_furnace():
+            base_out["reason"] = "shadow_furnace_blocked"
+            return base_out
+
+        now_m = self._clock()
+        cd_s = max(10.0, float(self._config.get("speculative_solver_cooldown_s", 180.0)))
+        if not force and (now_m - self._last_speculative_solve_mono) < cd_s:
+            base_out["reason"] = "speculative_cooldown"
+            return base_out
+
+        is_git, dirty_files, _porcelain, _diff_stat = await asyncio.to_thread(_git_status_dirty, ws)
+        if not is_git:
+            base_out["reason"] = "not_git_repo"
+            return base_out
+
+        # Resolve both traceback-referenced workspace files (even if clean in git) and git-dirty Python files
+        ref_candidates: list[str] = []
+        for f_rel in err_ctx.get("files") or ():
+            ref_candidates.append(str(f_rel))
+        for ft in err_ctx.get("failed_tests") or ():
+            ref_candidates.append(str(ft).split("::", 1)[0])
+
+        ref_src: list[str] = []
+        ref_tests: list[str] = []
+        seen_ref: set[str] = set()
+        for rc in ref_candidates:
+            norm = rc.replace("\\", "/").lstrip("./")
+            if not norm or not norm.endswith(".py") or norm in seen_ref:
+                continue
+            cand = (ws / norm).resolve(strict=False)
+            try:
+                norm_rel = cand.relative_to(ws.resolve(strict=False)).as_posix()
+            except ValueError:
+                continue
+            if norm_rel in seen_ref or not cand.is_file() or cand.is_symlink():
+                continue
+            seen_ref.add(norm_rel)
+            bn = Path(norm_rel).name.lower()
+            if bn.startswith("test_") or bn.endswith("_test.py"):
+                ref_tests.append(norm_rel)
+            else:
+                ref_src.append(norm_rel)
+
+        imported_src = await asyncio.to_thread(discover_imported_source_files, ws, ref_tests) if ref_tests else []
+        dirty_py = [f for f in dirty_files if f.endswith(".py") and (ws / f).is_file()]
+
+        target_py: list[str] = []
+        seen_target: set[str] = set()
+        for item in (*ref_src, *imported_src, *dirty_py, *ref_tests):
+            if item not in seen_target:
+                seen_target.add(item)
+                target_py.append(item)
+        if not target_py:
+            base_out["reason"] = "no_target_python_files"
+            return base_out
+
+        fp = str(err_ctx.get("fingerprint") or "")
+        if not fp:
+            h = hashlib.sha256()
+            for tp in sorted(target_py[:10]):
+                h.update(tp.encode("utf-8", errors="replace"))
+                try:
+                    h.update((ws / tp).read_bytes()[:4096])
+                except OSError:
+                    pass
+            fp = h.hexdigest()[:16]
+        base_out["fingerprint"] = fp
+
+        fp_key = f"{ws}:{fp}"
+        with self._lock:
+            if not force and fp_key in self._speculative_fingerprints:
+                base_out["reason"] = "duplicate_error_fingerprint"
+                return base_out
+
+        gov = self._resolve(self._compute_governor, "compute_governor")
+        if gov is not None and str(getattr(gov, "mode", "") or "").lower() == "survival_offline":
+            base_out["reason"] = "survival_offline"
+            return base_out
+
+        brain = self._resolve(self._brain, "brain")
+        if brain is not None:
+            nv_key_count = 0
+            if hasattr(brain, "_resolve_provider_api_keys"):
+                try:
+                    nv_key_count = len(brain._resolve_provider_api_keys("nvidia"))
+                except Exception:
+                    nv_key_count = 0
+            if bool(getattr(brain, "is_foreground_busy", False)) and nv_key_count < 2:
+                with self._lock:
+                    self._stats["foreground_yields"] = int(self._stats.get("foreground_yields", 0)) + 1
+                self._persist()
+                base_out["ok"] = False
+                base_out["reason"] = "foreground_busy_single_key"
+                return base_out
+
+        furnace = await self._run_shadow_patch_furnace(
+            ws,
+            target_py_files=target_py,
+            dirty_py_files=dirty_py,
+            error_text=error_text,
+            error_context={**err_ctx, "fingerprint": fp},
+            image_b64=image_b64,
+            worktree_prefix="solve",
+            source=source,
+            run_llm=True,
+            allow_furnace_when_blocked=bool(force),
+        )
+        base_out["shadow_cleaned"] = bool(furnace["shadow_cleaned"])
+        base_out["targeted_tests"] = list(furnace["targeted_tests"])
+        base_out["compile_failures"] = list(furnace["compile_failures"])
+
+        if not furnace["reproduced"]:
+            base_out["reason"] = "no_reproducible_failure" if furnace["worktree_created"] else (furnace["error"] or "worktree_failed")
+            return base_out
+
+        with self._lock:
+            self._stats["speculative_solves_attempted"] = int(self._stats.get("speculative_solves_attempted", 0)) + 1
+            self._last_speculative_solve_mono = now_m
+            self._speculative_fingerprints[fp_key] = self._now_iso()
+            if len(self._speculative_fingerprints) > 100:
+                oldest_keys = list(self._speculative_fingerprints.keys())[:-100]
+                for ok_k in oldest_keys:
+                    self._speculative_fingerprints.pop(ok_k, None)
+
+        base_out["attempted"] = True
+        base_out["skipped"] = False
+
+        winner = furnace["winner_payload"]
+        if winner is not None:
+            with self._lock:
+                self._stats["shadow_patches_verified"] = int(self._stats.get("shadow_patches_verified", 0)) + 1
+                self._stats["speculative_solves_verified"] = int(self._stats.get("speculative_solves_verified", 0)) + 1
+
+            prop: dict[str, Any] | None = None
+            auto_applied: dict[str, Any] | None = None
+            if bool(self._config.get("auto_apply_verified_patches", False)):
+                auto_applied = await asyncio.to_thread(
+                    self._apply_verified_shadow_patch_sync,
+                    winner,
+                    ring=0,
+                    proposal_id="auto_speculative",
+                )
+            else:
+                tests_passed = list(winner.get("tests_passed") or [])
+                prop, _ = self._stage_proposal(
+                    kind="apply_shadow_patch",
+                    dedupe_key=f"shadow_patch:{ws}:{winner['target_file']}:{winner['expected_sha256'][:12]}",
+                    title=f"Verified patch ready for {winner['target_file']}",
+                    summary=f"{winner['rationale']} (Verified via py_compile"
+                    + (f" + {len(tests_passed)} pytest suite(s)" if tests_passed else "")
+                    + ").",
+                    payload=winner,
+                    verified_value=0.93,
+                    flow_depth=0.15,
+                )
+            self._persist()
+            base_out["verified"] = True
+            base_out["proposal"] = prop
+            base_out["auto_applied_patch"] = auto_applied
+            self._emit(
+                "steward.speculative_fix.verified",
+                {
+                    "workspace": str(ws),
+                    "target_file": winner["target_file"],
+                    "fingerprint": fp,
+                    "error_signature": str(err_ctx.get("error_signature") or ""),
+                    "source": source,
+                    "tests_passed": list(winner.get("tests_passed") or []),
+                    "unified_diff": winner["unified_diff"],
+                    "proposal": prop,
+                    "auto_applied_patch": auto_applied,
+                },
+            )
+            return base_out
+
+        # Suppress unverified guesses completely: ZERO proposals or nudges staged!
+        with self._lock:
+            self._stats["speculative_solves_suppressed"] = int(self._stats.get("speculative_solves_suppressed", 0)) + 1
+        self._persist()
+        llm_res = furnace.get("llm_res") if isinstance(furnace.get("llm_res"), Mapping) else {}
+        if not llm_res.get("ok") and llm_res.get("reason"):
+            suppressed_reason = str(llm_res["reason"])
+        elif not llm_res.get("ok") and llm_res.get("error"):
+            suppressed_reason = str(llm_res["error"])
+        elif int(furnace.get("candidates_count") or 0) == 0:
+            suppressed_reason = "no_valid_candidates"
+        else:
+            suppressed_reason = "candidate_verification_failed"
+        base_out["suppressed"] = True
+        base_out["reason"] = suppressed_reason
+        return base_out
+
     async def run_ghost_shift(
         self,
         workspace_path: str | Path | None = None,
@@ -1862,177 +2479,44 @@ class StewardEngine:
         shadow_cleaned = True
 
         if is_git and dirty_py:
-            shift_id = f"shift_{uuid.uuid4().hex[:8]}"
-            shadow_dir = ws / ".kiri_shadow" / shift_id
-            try:
-                shadow_dir.parent.mkdir(parents=True, exist_ok=True)
-                wt_add = await asyncio.to_thread(
-                    subprocess.run,
-                    ["git", "worktree", "add", "--detach", str(shadow_dir), "HEAD"],
-                    cwd=str(ws),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=10.0,
-                    check=False,
-                    **hidden_window_creationflags(),
-                )
-                if wt_add.returncode == 0:
-                    orig_texts: dict[str, str] = {}
-                    orig_shas: dict[str, str] = {}
-                    for rel in dirty_py[:15]:
-                        src = ws / rel
-                        dst = shadow_dir / rel
-                        dst.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(src, dst)
-                        raw_b = src.read_bytes()
-                        orig_shas[rel] = hashlib.sha256(raw_b).hexdigest()
-                        orig_texts[rel] = raw_b.decode("utf-8", errors="replace").replace("\r\n", "\n")
-                        compile_checked += 1
-                        try:
-                            py_compile.compile(str(dst), doraise=True)
-                        except py_compile.PyCompileError as exc:
-                            compile_failures.append(f"{rel}: {exc.msg}")
-
-                    targeted_tests = await asyncio.to_thread(discover_targeted_tests, shadow_dir, dirty_py)
-                    failure_trace = "\n".join(compile_failures)
-                    if not compile_failures and targeted_tests and self._can_run_shadow_furnace():
-                        shadow_pytest_ran = True
-                        ok_pt, pt_out = await asyncio.to_thread(_run_pytest_in_shadow, shadow_dir, targeted_tests)
-                        shadow_pytest_passed = ok_pt
-                        if not ok_pt:
-                            failure_trace = pt_out
-
-                    # Shadow Patch Furnace: generate & verify up to 2 candidate fixes on Key-2
-                    if failure_trace and self._can_run_shadow_furnace():
-                        editable_rels = [
-                            r for r in dirty_py[:6]
-                            if not Path(r).name.startswith("test_")
-                        ] or dirty_py[:3]
-                        files_blob = "\n\n".join(
-                            f"=== FILE: {r} ===\n{orig_texts.get(r, '')[:6000]}"
-                            for r in editable_rels
-                        )
-                        furnace_prompt = (
-                            "You are Kiri's Shadow Patch Furnace running inside a detached git worktree on NVIDIA Key-2. "
-                            "Propose up to 2 orthogonal minimal fixes for the failing Python build/test below. "
-                            "Return STRICT JSON ONLY:\n"
-                            '{"candidates": [{"rationale": "...", "file": "rel/path.py", "search": "exact existing snippet", "replace": "fixed snippet"}]}\n\n'
-                            f"Failing output:\n{failure_trace[:1500]}\n\n{files_blob}"
-                        )
-                        cand_llm = await self._call_subconscious_llm(furnace_prompt, deep=True, max_tokens=1600)
-                        candidates = _parse_patch_candidates(cand_llm.get("text") or "") if cand_llm.get("ok") else []
-
-                        for cand in candidates:
-                            c_rel = cand["file"]
-                            if c_rel not in orig_texts:
-                                continue
-                            # Reset all dirty files in shadow_dir to clean baseline before testing candidate
-                            for r_reset, txt_reset in orig_texts.items():
-                                (shadow_dir / r_reset).write_text(txt_reset, encoding="utf-8")
-                            base_txt = orig_texts[c_rel]
-                            if cand["search"] not in base_txt:
-                                continue
-                            patched_txt = base_txt.replace(cand["search"], cand["replace"], 1)
-                            c_dst = (shadow_dir / c_rel).resolve(strict=False)
-                            try:
-                                c_dst.relative_to(shadow_dir.resolve(strict=False))
-                            except ValueError:
-                                continue
-                            c_dst.write_text(patched_txt, encoding="utf-8")
-
-                            # Gate 1: py_compile across all dirty files
-                            comp_ok = True
-                            for r_chk in dirty_py[:15]:
-                                try:
-                                    py_compile.compile(str(shadow_dir / r_chk), doraise=True)
-                                except py_compile.PyCompileError:
-                                    comp_ok = False
-                                    break
-                            if not comp_ok:
-                                continue
-
-                            # Gate 2: targeted pytest must pass when tests exist
-                            if targeted_tests:
-                                pt_win, _pt_win_out = await asyncio.to_thread(
-                                    _run_pytest_in_shadow,
-                                    shadow_dir,
-                                    targeted_tests,
-                                )
-                                if not pt_win:
-                                    continue
-
-                            diff_lines = list(
-                                difflib.unified_diff(
-                                    base_txt.splitlines(),
-                                    patched_txt.splitlines(),
-                                    fromfile=f"a/{c_rel}",
-                                    tofile=f"b/{c_rel}",
-                                    lineterm="",
-                                )
-                            )
-                            unified_diff = "\n".join(diff_lines)
-                            if not unified_diff.strip():
-                                continue
-
-                            with self._lock:
-                                self._stats["shadow_patches_verified"] = int(self._stats.get("shadow_patches_verified", 0)) + 1
-                            patch_payload = {
-                                "workspace": str(ws),
-                                "target_file": c_rel,
-                                "expected_sha256": orig_shas[c_rel],
-                                "patched_content": patched_txt,
-                                "unified_diff": unified_diff[:8000],
-                                "tests_passed": list(targeted_tests),
-                                "rationale": cand["rationale"],
-                            }
-                            if bool(self._config.get("auto_apply_verified_patches", False)):
-                                auto_applied_patch = await asyncio.to_thread(
-                                    self._apply_verified_shadow_patch_sync,
-                                    patch_payload,
-                                    ring=0,
-                                    proposal_id="auto_furnace",
-                                )
-                            else:
-                                verified_patch_proposal, _ = self._stage_proposal(
-                                    kind="apply_shadow_patch",
-                                    dedupe_key=f"shadow_patch:{ws}:{c_rel}:{orig_shas[c_rel][:12]}",
-                                    title=f"Verified patch ready for {c_rel}",
-                                    summary=f"{cand['rationale']} (Verified via py_compile"
-                                    + (f" + {len(targeted_tests)} pytest suite(s)" if targeted_tests else "")
-                                    + ").",
-                                    payload=patch_payload,
-                                    verified_value=0.92,
-                                    flow_depth=0.15,
-                                )
-                            break
-            except Exception as exc:
-                logger.debug("Ghost-shift shadow worktree error: %s", exc)
-            finally:
-                try:
-                    await asyncio.to_thread(
-                        subprocess.run,
-                        ["git", "worktree", "remove", "--force", str(shadow_dir)],
-                        cwd=str(ws),
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=8.0,
-                        check=False,
-                        **hidden_window_creationflags(),
+            furnace = await self._run_shadow_patch_furnace(
+                ws,
+                target_py_files=dirty_py,
+                dirty_py_files=dirty_py,
+                worktree_prefix="shift",
+                source="ghost_shift",
+                run_llm=True,
+            )
+            compile_checked = int(furnace["compile_checked"])
+            compile_failures = list(furnace["compile_failures"])
+            targeted_tests = list(furnace["targeted_tests"])
+            shadow_pytest_ran = bool(furnace["shadow_pytest_ran"])
+            shadow_pytest_passed = furnace["shadow_pytest_passed"]
+            shadow_cleaned = bool(furnace["shadow_cleaned"])
+            winner = furnace["winner_payload"]
+            if winner is not None:
+                with self._lock:
+                    self._stats["shadow_patches_verified"] = int(self._stats.get("shadow_patches_verified", 0)) + 1
+                if bool(self._config.get("auto_apply_verified_patches", False)):
+                    auto_applied_patch = await asyncio.to_thread(
+                        self._apply_verified_shadow_patch_sync,
+                        winner,
+                        ring=0,
+                        proposal_id="auto_furnace",
                     )
-                except Exception:
-                    pass
-                shutil.rmtree(shadow_dir, ignore_errors=True)
-                if shadow_dir.parent.is_dir():
-                    try:
-                        if not any(shadow_dir.parent.iterdir()):
-                            shadow_dir.parent.rmdir()
-                    except OSError:
-                        pass
-                shadow_cleaned = not shadow_dir.exists()
+                else:
+                    tests_passed = list(winner.get("tests_passed") or [])
+                    verified_patch_proposal, _ = self._stage_proposal(
+                        kind="apply_shadow_patch",
+                        dedupe_key=f"shadow_patch:{ws}:{winner['target_file']}:{winner['expected_sha256'][:12]}",
+                        title=f"Verified patch ready for {winner['target_file']}",
+                        summary=f"{winner['rationale']} (Verified via py_compile"
+                        + (f" + {len(tests_passed)} pytest suite(s)" if tests_passed else "")
+                        + ").",
+                        payload=winner,
+                        verified_value=0.92,
+                        flow_depth=0.15,
+                    )
 
         # Reconstruct unfinished intent (privacy-filtered)
         recall_snippets: list[str] = []
@@ -2134,7 +2618,27 @@ class StewardEngine:
         return out
 
     async def on_debug_spiral_event(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        """Event-driven RAM-only visual struggle interception via Nemotron 120B VL on Key-2."""
+        """Event-driven speculative error solver + RAM-only 120B VL visual diagnosis fallback on Key-2."""
+        from core.vision import capture_error_screen_context
+
+        p = dict(payload or {})
+        ws = self._default_workspace_path(p.get("workspace_path") or p.get("workspace"))
+        force = bool(p.get("force", False))
+        explicit_err = "\n".join(
+            str(p.get(k) or "").strip()
+            for k in ("error_text", "traceback", "stderr", "error")
+            if str(p.get(k) or "").strip()
+        )
+        if explicit_err:
+            img_ov = str(p.get("image_b64") or "").strip() or None
+            return await self.solve_error_speculatively(
+                explicit_err,
+                workspace_path=ws,
+                image_b64=img_ov,
+                source="debug_spiral",
+                force=force,
+            )
+
         if not bool(self._config.get("visual_struggle_enabled", True)):
             return {"ok": True, "skipped": True, "reason": "visual_struggle_disabled"}
 
@@ -2150,27 +2654,44 @@ class StewardEngine:
             self._persist()
             return {"ok": False, "skipped": True, "reason": f"privacy_blackout:{b_reason}"}
 
-        try:
-            cap = await asyncio.to_thread(self._screen_capturer)
-        except Exception as exc:
-            return {"ok": False, "skipped": True, "reason": f"capture_failed:{exc}"}
-        if cap is None or not getattr(cap, "b64_jpeg", ""):
-            return {"ok": False, "skipped": True, "reason": "empty_capture"}
-
-        cap_title = str(getattr(cap, "target_title", "") or getattr(cap, "window_title", "") or "")
-        cap_proc = str(getattr(cap, "process", "") or "")
-        cap_blocked, cap_reason = check_privacy_blackout(window_title=cap_title, process_name=cap_proc)
-        if cap_blocked:
-            del cap
+        target_hwnd = p.get("target_hwnd")
+        screen_ctx = await capture_error_screen_context(
+            target_hwnd=int(target_hwnd) if isinstance(target_hwnd, int) and not isinstance(target_hwnd, bool) else None,
+            workspace_root=ws,
+            ocr_fn=self._screen_ocr_fn,
+            capture_fn=self._screen_capturer,
+            privacy_check_fn=lambda t, pr: check_privacy_blackout(window_title=t, process_name=pr),
+        )
+        if screen_ctx.get("privacy_blocked"):
             with self._lock:
                 self._stats["privacy_blackouts"] = int(self._stats.get("privacy_blackouts", 0)) + 1
             self._persist()
-            return {"ok": False, "skipped": True, "reason": f"privacy_blackout:{cap_reason}"}
+            return {"ok": False, "skipped": True, "reason": str(screen_ctx.get("reason") or "privacy_blackout")}
+        if not screen_ctx.get("ok") or not screen_ctx.get("image_b64"):
+            return {"ok": False, "skipped": True, "reason": str(screen_ctx.get("reason") or "empty_capture")}
+
+        cap_title = str(screen_ctx.get("window_title") or "")
+        cap_proc = str(screen_ctx.get("process") or "")
+        b64_frame = str(screen_ctx.get("image_b64") or "")
+        err_ctx = screen_ctx.get("error_context") if isinstance(screen_ctx.get("error_context"), Mapping) else {}
+        screen_ctx["capture"] = None
+        screen_ctx["image_b64"] = ""
+
+        if err_ctx.get("has_error"):
+            try:
+                return await self.solve_error_speculatively(
+                    str(screen_ctx.get("ocr_text") or ""),
+                    workspace_path=ws,
+                    image_b64=b64_frame,
+                    source="debug_spiral",
+                    force=force,
+                )
+            finally:
+                del b64_frame
 
         self._last_visual_capture_mono = now_m
-        ws = self._default_workspace_path()
         _is_git, dirty_files, _porc, diff_stat = await asyncio.to_thread(_git_status_dirty, ws)
-        alternations = int((payload or {}).get("alternations") or 0)
+        alternations = int(p.get("alternations") or 0)
 
         vis_prompt = (
             "You are Kiri's visual subconscious Steward on NVIDIA Key-2 (`Nemotron 120B VL`). "
@@ -2180,8 +2701,6 @@ class StewardEngine:
             f"- Workspace: {ws.name}, dirty files: {', '.join(dirty_files[:8]) or 'none'}\n"
             f"- Git diff stat:\n{diff_stat[:500] or '(none)'}"
         )
-        b64_frame = str(cap.b64_jpeg)
-        del cap
         vis_res = await self._call_subconscious_llm(
             vis_prompt,
             deep=True,
@@ -2263,38 +2782,86 @@ class StewardEngine:
         return {"ok": True, "handover": ho, "notified": gate["notify"]}
 
     async def on_struggle_signal(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        from core.vision import extract_error_context_from_text
+
         now_m = self._clock()
-        err_txt = str(payload.get("error") or payload.get("message") or payload.get("tool_name") or "error")[:160]
+        full_err_txt = "\n".join(
+            str(payload.get(k) or "").strip()
+            for k in ("traceback", "error_text", "stderr", "error", "message", "output", "tool_name")
+            if str(payload.get(k) or "").strip()
+        )
+        short_err = (
+            str(payload.get("error") or payload.get("message") or payload.get("tool_name") or full_err_txt or "error")
+        )[:160]
         with self._lock:
-            self._error_events.append((now_m, err_txt))
+            self._error_events.append((now_m, short_err))
             while self._error_events and (now_m - self._error_events[0][0]) > 1200.0:
                 self._error_events.popleft()
             count = len(self._error_events)
             recent_errs = [e[1] for e in list(self._error_events)[-4:]]
         late = _is_late_night(self._now_dt_provider())
         threshold = 2 if late else 3
+
+        ws = self._default_workspace_path(payload.get("workspace_path") or payload.get("workspace"))
+        err_ctx = extract_error_context_from_text(full_err_txt, workspace_root=ws)
+        force = bool(payload.get("force", False))
+        img_ov = str(payload.get("image_b64") or "").strip() or None
+
+        if err_ctx.get("has_error"):
+            cp_res: dict[str, Any] | None = None
+            if count >= threshold:
+                cp_res = await self.run_dirty_repo_insurance(
+                    ws,
+                    force=False,
+                    idle_s=float(self._config.get("dirty_checkpoint_idle_s", 900.0)),
+                )
+            solve_res = await self.solve_error_speculatively(
+                full_err_txt,
+                workspace_path=ws,
+                image_b64=img_ov,
+                source="struggle_signal",
+                force=force,
+            )
+            return {
+                "ok": bool(solve_res.get("ok", True)),
+                "triggered": True,
+                "error_count": count,
+                "verified": bool(solve_res.get("verified")),
+                "suppressed": bool(solve_res.get("suppressed")),
+                "skipped": bool(solve_res.get("skipped")),
+                "reason": str(solve_res.get("reason") or ""),
+                "proposal": solve_res.get("proposal"),
+                "solve_result": solve_res,
+                "checkpoint": cp_res,
+            }
+
         if count < threshold:
             return {"ok": True, "triggered": False, "error_count": count}
 
-        cp_res = await self.run_dirty_repo_insurance(force=False, idle_s=float(self._config.get("dirty_checkpoint_idle_s", 900.0)))
-        diag = await self._call_subconscious_llm(
-            "Diagnose the recurring error pattern in 2 crisp sentences (root cause + next step):\n"
-            + "\n".join(f"- {e}" for e in recent_errs),
-            deep=False,
-            max_tokens=200,
+        cp_res = await self.run_dirty_repo_insurance(
+            ws,
+            force=False,
+            idle_s=float(self._config.get("dirty_checkpoint_idle_s", 900.0)),
         )
-        summary = diag["text"] if (diag.get("ok") and diag.get("text")) else f"Detected {count} recent errors: {recent_errs[-1]}"
-        kind = "burnout_takeover" if late else "shadow_fix"
-        prop, _ = self._stage_proposal(
-            kind=kind,
-            dedupe_key=f"struggle:{kind}:{self._today_str()}",
-            title="High-friction spiral detected — tree checkpointed" if late else f"Recurring error spike ({count}x)",
-            summary=summary[:300],
-            payload={"errors": recent_errs, "checkpoint": cp_res.get("checkpoint_id", "")},
-            verified_value=0.88 if late else 0.78,
-            flow_depth=0.35,
+        solve_res = await self.solve_error_speculatively(
+            "\n".join(recent_errs),
+            workspace_path=ws,
+            image_b64=img_ov,
+            source="struggle_signal",
+            force=force,
         )
-        return {"ok": True, "triggered": True, "error_count": count, "proposal": prop, "checkpoint": cp_res}
+        return {
+            "ok": bool(solve_res.get("ok", True)),
+            "triggered": True,
+            "error_count": count,
+            "verified": bool(solve_res.get("verified")),
+            "suppressed": bool(solve_res.get("suppressed")),
+            "skipped": bool(solve_res.get("skipped")),
+            "reason": str(solve_res.get("reason") or ""),
+            "proposal": solve_res.get("proposal"),
+            "solve_result": solve_res,
+            "checkpoint": cp_res,
+        }
 
     def on_window_changed(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         proc = str(payload.get("process") or payload.get("process_name") or payload.get("app") or "")
@@ -2446,6 +3013,7 @@ class StewardEngine:
         *,
         kind: str = "all",
         workspace_path: str | None = None,
+        error_text: str = "",
         force: bool = False,
     ) -> dict[str, Any]:
         k = str(kind or "all").strip().lower()
@@ -2473,6 +3041,13 @@ class StewardEngine:
                             memory_store=self._resolve(self._memory_store, "memory_store", "memory"),
                             steward_engine=self,
                         )
+            if k in ("speculative_solve", "speculative"):
+                results["speculative_solve"] = await self.solve_error_speculatively(
+                    error_text=error_text,
+                    workspace_path=workspace_path,
+                    source="manual_sweep",
+                    force=force,
+                )
             if k in ("ghost_shift", "ghost") or (k == "all" and force and bool(self._config.get("ghost_shift_enabled", True))):
                 results["ghost_shift"] = await self.run_ghost_shift(workspace_path, trigger="manual_sweep", force=force)
             return {"ok": True, "kind": k, "results": results, "status": self.get_status()}
@@ -2490,10 +3065,13 @@ class StewardEngine:
                 "dev_port_medic_enabled",
                 "ghost_shift_enabled",
                 "auto_apply_verified_patches",
+                "speculative_solver_enabled",
                 "visual_struggle_enabled",
             ):
                 if k in kwargs and kwargs[k] is not None:
                     self._config[k] = bool(kwargs[k])
+            if "speculative_solver_cooldown_s" in kwargs and kwargs["speculative_solver_cooldown_s"] is not None:
+                self._config["speculative_solver_cooldown_s"] = max(10.0, float(kwargs["speculative_solver_cooldown_s"]))
             if "visual_cooldown_s" in kwargs and kwargs["visual_cooldown_s"] is not None:
                 self._config["visual_cooldown_s"] = max(30.0, float(kwargs["visual_cooldown_s"]))
             if "cadence_s" in kwargs and kwargs["cadence_s"] is not None:
@@ -2553,7 +3131,8 @@ def register_steward_tools(registry: ToolRegistry, steward: StewardEngine) -> No
         kind = str(args.get("kind") or "all").strip().lower()
         force = bool(args.get("force", True))
         ws = str(args.get("workspace_path") or getattr(ctx, "active_workspace_path", "") or "").strip() or None
-        res = await steward.run_sweep(kind=kind, workspace_path=ws, force=force)
+        err_txt = str(args.get("error_text") or "")
+        res = await steward.run_sweep(kind=kind, workspace_path=ws, error_text=err_txt, force=force)
         return ToolResult(
             ok=bool(res.get("ok", False)),
             output=json.dumps(res, ensure_ascii=False, indent=2),
@@ -2594,12 +3173,13 @@ def register_steward_tools(registry: ToolRegistry, steward: StewardEngine) -> No
     registry.register(
         ToolSpec(
             name="steward_run_sweep",
-            description="Run an Autonomous Steward sweep (all, repo, downloads, system, or ghost_shift) using the isolated Key-2 subconscious lane.",
+            description="Run an Autonomous Steward sweep (all, repo, downloads, system, ghost_shift, or speculative_solve) using the isolated Key-2 subconscious lane.",
             parameters={
                 "type": "object",
                 "properties": {
-                    "kind": {"type": "string", "enum": ["all", "repo", "downloads", "system", "ghost_shift"]},
+                    "kind": {"type": "string", "enum": ["all", "repo", "downloads", "system", "ghost_shift", "speculative_solve"]},
                     "workspace_path": {"type": "string"},
+                    "error_text": {"type": "string"},
                     "force": {"type": "boolean"},
                 },
             },
