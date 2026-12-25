@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
+import hashlib
 import inspect
 import json
 import logging
@@ -19,6 +20,7 @@ from core.bus import Event, Priority
 from core.router_intel import estimate_cost_usd
 from core.shades import (
     HeavenlyPrinciples,
+    SHADE_ALIASES,
     SHADE_DOSSIERS,
     SHADE_IDS,
     Shade,
@@ -39,6 +41,33 @@ logger = logging.getLogger("desktop_friend.shade_conclave")
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONCLAVE_ARCHIVE_PATH = PROJECT_ROOT / "data" / "shade_conclaves.jsonl"
+DEFAULT_QUORUM_LEDGER_PATH = PROJECT_ROOT / "data" / "celestia_quorum_ledger.jsonl"
+CORE_SHADE_IDS: Final[tuple[str, ...]] = ("reason", "space", "time", "life", "death")
+HANDOFF_COURTESY_STATUTE_ID: Final[str] = "law_1cf06b"
+_VALID_VOTE_POSITIONS: Final[dict[str, str]] = {
+    "aye": "aye",
+    "yes": "aye",
+    "for": "aye",
+    "nay": "nay",
+    "no": "nay",
+    "against": "nay",
+    "abstain": "abstain",
+}
+_EXPLICIT_ROUND_NUM_RE = re.compile(r"^(?:(?:round|rnd|r)[_\-\s]*)?(\d+)$", re.I)
+_QUORUM_PATH_LOCKS_GUARD = threading.Lock()
+_QUORUM_PATH_LOCKS: dict[Path, threading.RLock] = {}
+
+
+def _get_quorum_path_lock(path: Path) -> threading.RLock:
+    resolved = path.resolve()
+    with _QUORUM_PATH_LOCKS_GUARD:
+        lock = _QUORUM_PATH_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.RLock()
+            _QUORUM_PATH_LOCKS[resolved] = lock
+        return lock
+
+
 DEFAULT_CONCLAVE_TURN_TIMEOUT_S = 60.0
 DEFAULT_CONCLAVE_ACCORD_TIMEOUT_S = 45.0
 
@@ -411,6 +440,856 @@ class Conclave:
         return self.evaluate_oversight()
 
 
+class ConclaveQuorumLedger:
+    """Append-only, hash-chained JSONL quorum & Handoff Courtesy Statute (law_1cf06b) ledger."""
+
+    def __init__(
+        self,
+        ledger_path: Path | str | None = None,
+        *,
+        core_shades: Sequence[str] = CORE_SHADE_IDS,
+        quorum_threshold: int | None = None,
+        event_bus: Any = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._ledger_path = Path(ledger_path) if ledger_path is not None else DEFAULT_QUORUM_LEDGER_PATH
+        canon_core: list[str] = []
+        for raw_sid in core_shades:
+            sid = self._resolve_shade_id(raw_sid)
+            if sid not in canon_core:
+                canon_core.append(sid)
+        if not canon_core:
+            raise ValueError("core_shades must contain at least one Shade id.")
+        self._core_shades: tuple[str, ...] = tuple(canon_core)
+        self._quorum_threshold = (
+            max(1, int(quorum_threshold))
+            if quorum_threshold is not None
+            else (len(self._core_shades) // 2) + 1
+        )
+        self._event_bus = event_bus
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._lock = _get_quorum_path_lock(self._ledger_path.resolve())
+        with self._lock:
+            self._reset_state_locked()
+            self._sync_from_disk_locked()
+
+    @property
+    def ledger_path(self) -> Path:
+        return self._ledger_path
+
+    @property
+    def core_shades(self) -> tuple[str, ...]:
+        return self._core_shades
+
+    @property
+    def quorum_threshold(self) -> int:
+        return self._quorum_threshold
+
+    def _reset_state_locked(self) -> None:
+        self._file_offset: int = 0
+        self._last_hash: str = "GENESIS"
+        self._seen_keys: dict[str, dict[str, Any]] = {}
+        self._round_order: dict[str, int] = {}
+        self._recorded_rounds: set[str] = set()
+        self._max_recorded_round_ordinal: int = 0
+        self._current_round_id: str | None = None
+        self._round_attendance: dict[str, set[str]] = {}
+        self._round_votes: dict[str, dict[str, dict[str, str]]] = {}
+        self._handoffs_issued_counts: dict[str, int] = {}
+        self._handoffs_completed_counts: dict[str, int] = {}
+        self._handoffs_by_id: dict[str, dict[str, Any]] = {}
+
+    @staticmethod
+    def _resolve_shade_id(raw: str) -> str:
+        clean = str(raw or "").strip().lstrip("@").lower()
+        if not clean:
+            raise ValueError("shade_id must not be empty.")
+        return SHADE_ALIASES.get(clean, clean)
+
+    @staticmethod
+    def _normalize_round_id(round_id: str | int) -> str:
+        rid = str(round_id if round_id is not None else "").strip()
+        if not rid:
+            raise ValueError("round_id must not be empty.")
+        return rid
+
+    def _ts_now(self) -> str:
+        return self._clock().astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+    @staticmethod
+    def _compute_entry_hash(entry: Mapping[str, Any]) -> str:
+        payload = {k: v for k, v in entry.items() if k != "entry_hash"}
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        return hashlib.sha256(canonical).hexdigest()
+
+    def _peek_ordinal_locked(self, rid: str) -> int:
+        if rid in self._round_order:
+            return self._round_order[rid]
+        match = _EXPLICIT_ROUND_NUM_RE.match(rid)
+        if match:
+            num = int(match.group(1))
+            if num > 0:
+                return num
+        return max(self._max_recorded_round_ordinal, max(self._round_order.values(), default=0)) + 1
+
+    def _allocate_ordinal_locked(self, rid: str) -> int:
+        if rid in self._round_order:
+            return self._round_order[rid]
+        ordinal = self._peek_ordinal_locked(rid)
+        self._round_order[rid] = ordinal
+        return ordinal
+
+    def _next_auto_round_id_locked(self) -> str:
+        n = self._max_recorded_round_ordinal + 1
+        while f"round_{n}" in self._recorded_rounds:
+            n += 1
+        return f"round_{n}"
+
+    def _last_vote_for_locked(self, rid: str, sid: str) -> str | None:
+        votes = self._round_votes.get(rid, {}).get(sid)
+        if not votes:
+            return None
+        return next(reversed(votes.values()))
+
+    def _emit(self, topic: str, payload: dict[str, Any], priority: Priority = Priority.NORMAL) -> None:
+        bus = self._event_bus
+        if bus is None:
+            return
+        ev = Event(topic=topic, payload=payload, source="shade_conclave_quorum_ledger", priority=priority)
+        if hasattr(bus, "emit_nowait"):
+            try:
+                bus.emit_nowait(ev)
+                return
+            except Exception:
+                pass
+        if hasattr(bus, "publish"):
+            try:
+                asyncio.get_running_loop().create_task(bus.publish(ev))
+            except Exception:
+                pass
+
+    def _sync_from_disk_locked(self) -> None:
+        if not self._ledger_path.is_file():
+            if self._file_offset > 0 or self._seen_keys:
+                self._reset_state_locked()
+            return
+        st_size = self._ledger_path.stat().st_size
+        if st_size < self._file_offset:
+            self._reset_state_locked()
+        elif st_size == self._file_offset:
+            return
+        with self._ledger_path.open("rb") as fh:
+            fh.seek(self._file_offset)
+            chunk = fh.read()
+            self._file_offset = fh.tell()
+        if not chunk:
+            return
+        for raw_line in chunk.decode("utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                logger.warning("Skipping malformed quorum ledger line in %s", self._ledger_path)
+                continue
+            if isinstance(rec, dict):
+                self._apply_record_locked(rec)
+
+    def _apply_record_locked(self, rec: dict[str, Any]) -> None:
+        if rec.get("entry_hash"):
+            self._last_hash = str(rec["entry_hash"])
+        ikey = str(rec.get("idempotency_key") or "")
+        if ikey:
+            if ikey in self._seen_keys:
+                return
+            self._seen_keys[ikey] = rec
+
+        rtype = str(rec.get("record_type") or "")
+        if rtype == "round_attendance":
+            rid = str(rec.get("round_id") or "").strip()
+            sid = str(rec.get("shade_id") or "").strip()
+            if not rid or not sid:
+                return
+            raw_idx = rec.get("round_index")
+            if isinstance(raw_idx, int) and raw_idx > 0:
+                r_idx = raw_idx
+                self._round_order[rid] = r_idx
+            else:
+                r_idx = self._allocate_ordinal_locked(rid)
+            self._recorded_rounds.add(rid)
+            if r_idx >= self._max_recorded_round_ordinal:
+                self._max_recorded_round_ordinal = r_idx
+                self._current_round_id = rid
+            att = self._round_attendance.setdefault(rid, set())
+            if bool(rec.get("attended")):
+                att.add(sid)
+            if rec.get("vote_cast") is not None:
+                self._round_votes.setdefault(rid, {}).setdefault(sid, {}).setdefault("_round", str(rec["vote_cast"]))
+        elif rtype == "vote":
+            rid = str(rec.get("round_id") or "").strip()
+            sid = str(rec.get("shade_id") or "").strip()
+            bid = str(rec.get("bill_id") or "_round").strip()
+            pos = str(rec.get("position") or rec.get("vote_cast") or "").strip()
+            if not rid or not sid or not pos:
+                return
+            raw_idx = rec.get("round_index")
+            if isinstance(raw_idx, int) and raw_idx > 0:
+                r_idx = raw_idx
+                self._round_order[rid] = r_idx
+            else:
+                r_idx = self._allocate_ordinal_locked(rid)
+            self._recorded_rounds.add(rid)
+            if r_idx >= self._max_recorded_round_ordinal:
+                self._max_recorded_round_ordinal = r_idx
+                self._current_round_id = rid
+            self._round_attendance.setdefault(rid, set()).add(sid)
+            self._round_votes.setdefault(rid, {}).setdefault(sid, {})[bid] = pos
+        elif rtype == "handoff_ack":
+            hid = str(rec.get("handoff_id") or "").strip()
+            from_sid = str(rec.get("from_shade") or rec.get("shade_id") or "").strip()
+            to_sid = str(rec.get("to_shade") or "").strip()
+            due_rid = str(rec.get("due_round") or "").strip()
+            if not hid or not from_sid or not to_sid or not due_rid:
+                return
+            raw_due_idx = rec.get("due_round_index")
+            if isinstance(raw_due_idx, int) and raw_due_idx > 0:
+                due_idx = raw_due_idx
+                self._round_order[due_rid] = due_idx
+            else:
+                due_idx = self._allocate_ordinal_locked(due_rid)
+            self._handoffs_issued_counts[from_sid] = self._handoffs_issued_counts.get(from_sid, 0) + 1
+            self._handoffs_by_id[hid] = {
+                "handoff_id": hid,
+                "statute_id": str(rec.get("statute_id") or HANDOFF_COURTESY_STATUTE_ID),
+                "from_shade": from_sid,
+                "to_shade": to_sid,
+                "topic": str(rec.get("topic") or ""),
+                "round_id": str(rec.get("round_id") or due_rid),
+                "due_round": due_rid,
+                "due_round_index": due_idx,
+                "status": "acked",
+                "courtesy_satisfied": False,
+                "sla_breached": False,
+                "completed_round": None,
+                "completed_round_index": None,
+                "timestamp": rec.get("timestamp"),
+                "completed_timestamp": None,
+                "handoffs_issued": self._handoffs_issued_counts[from_sid],
+                "handoffs_completed": self._handoffs_completed_counts.get(to_sid, 0),
+            }
+        elif rtype == "handoff_complete":
+            hid = str(rec.get("handoff_id") or "").strip()
+            to_sid = str(rec.get("to_shade") or rec.get("shade_id") or "").strip()
+            if not hid or not to_sid:
+                return
+            self._handoffs_completed_counts[to_sid] = self._handoffs_completed_counts.get(to_sid, 0) + 1
+            target = self._handoffs_by_id.get(hid)
+            comp_rid = str(rec.get("completed_round") or rec.get("round_id") or "")
+            raw_comp_idx = rec.get("completed_round_index")
+            comp_idx = int(raw_comp_idx) if isinstance(raw_comp_idx, int) and raw_comp_idx > 0 else None
+            if comp_rid and comp_idx is not None:
+                self._round_order[comp_rid] = comp_idx
+            courtesy_ok = bool(rec.get("courtesy_satisfied"))
+            breached = bool(rec.get("sla_breached"))
+            if target is not None:
+                target["status"] = str(rec.get("status") or ("completed" if courtesy_ok else "completed_late"))
+                target["completed_round"] = comp_rid or target["due_round"]
+                target["completed_round_index"] = comp_idx
+                target["courtesy_satisfied"] = courtesy_ok
+                target["sla_breached"] = breached
+                target["completed_timestamp"] = rec.get("timestamp")
+                target["handoffs_completed"] = self._handoffs_completed_counts[to_sid]
+
+    def _append_entries_locked(self, entries: list[dict[str, Any]]) -> None:
+        if not entries:
+            return
+        self._ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        prev_hash = self._last_hash
+        encoded_lines: list[str] = []
+        for entry in entries:
+            entry["prev_hash"] = prev_hash
+            entry_hash = self._compute_entry_hash(entry)
+            entry["entry_hash"] = entry_hash
+            prev_hash = entry_hash
+            encoded_lines.append(json.dumps(entry, ensure_ascii=False) + "\n")
+        payload = "".join(encoded_lines).encode("utf-8")
+        with self._ledger_path.open("ab") as fh:
+            fh.write(payload)
+            fh.flush()
+            new_offset = fh.tell()
+        self._file_offset = new_offset
+        for entry in entries:
+            self._apply_record_locked(entry)
+
+    def record_round(
+        self,
+        shade_ids: Sequence[str],
+        *,
+        round_id: str | int | None = None,
+        meeting_id: str | None = None,
+        topic: str = "",
+        votes: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        attended_list: list[str] = []
+        for raw_sid in shade_ids:
+            sid = self._resolve_shade_id(raw_sid)
+            if sid not in attended_list:
+                attended_list.append(sid)
+        attended_set = set(attended_list)
+
+        norm_votes: dict[str, str] = {}
+        if votes:
+            for raw_sid, raw_pos in votes.items():
+                sid = self._resolve_shade_id(raw_sid)
+                pos = _VALID_VOTE_POSITIONS.get(str(raw_pos or "").strip().lower())
+                if pos is None:
+                    raise ValueError(f"Invalid vote position {raw_pos!r} for shade {raw_sid!r}.")
+                norm_votes[sid] = pos
+
+        emit_payload: dict[str, Any] | None = None
+        with self._lock:
+            self._sync_from_disk_locked()
+            rid = self._normalize_round_id(round_id) if round_id is not None else self._next_auto_round_id_locked()
+            round_idx = self._allocate_ordinal_locked(rid)
+            ts = self._ts_now()
+
+            roster = list(self._core_shades)
+            for sid in attended_list:
+                if sid not in roster:
+                    roster.append(sid)
+
+            new_entries: list[dict[str, Any]] = []
+            for sid in roster:
+                ikey = f"round_attendance:{rid}:{sid}"
+                if ikey in self._seen_keys:
+                    continue
+                vote_cast = norm_votes.get(sid)
+                if vote_cast is None:
+                    vote_cast = self._last_vote_for_locked(rid, sid)
+                new_entries.append(
+                    {
+                        "record_type": "round_attendance",
+                        "idempotency_key": ikey,
+                        "round_id": rid,
+                        "round_index": round_idx,
+                        "shade_id": sid,
+                        "attended": sid in attended_set,
+                        "vote_cast": vote_cast,
+                        "handoffs_issued": self._handoffs_issued_counts.get(sid, 0),
+                        "handoffs_completed": self._handoffs_completed_counts.get(sid, 0),
+                        "meeting_id": str(meeting_id) if meeting_id else None,
+                        "topic": str(topic or "").strip(),
+                        "timestamp": ts,
+                    }
+                )
+
+            if new_entries:
+                self._append_entries_locked(new_entries)
+
+            present = self._round_attendance.get(rid, set())
+            core_attended = [sid for sid in self._core_shades if sid in present]
+            absent_core = [sid for sid in self._core_shades if sid not in present]
+            extra_attended = sorted(sid for sid in present if sid not in self._core_shades)
+            quorum_met = len(core_attended) >= self._quorum_threshold
+            result = {
+                "ok": True,
+                "round_id": rid,
+                "round_index": round_idx,
+                "attended_shades": core_attended + extra_attended,
+                "core_attended": core_attended,
+                "absent_core_shades": absent_core,
+                "quorum_met": quorum_met,
+                "quorum_threshold": self._quorum_threshold,
+                "core_total": len(self._core_shades),
+                "records_appended": len(new_entries),
+                "idempotent": len(new_entries) == 0,
+                "timestamp": ts,
+            }
+            if new_entries:
+                emit_payload = {
+                    "round_id": rid,
+                    "round_index": round_idx,
+                    "core_attended": core_attended,
+                    "absent_core_shades": absent_core,
+                    "quorum_met": quorum_met,
+                    "records_appended": len(new_entries),
+                }
+
+        if emit_payload is not None:
+            self._emit("celestia.conclave.quorum_round_recorded", emit_payload)
+        return result
+
+    def record_vote(
+        self,
+        shade_id: str,
+        round_id: str | int,
+        bill_id: str,
+        position: str,
+    ) -> dict[str, Any]:
+        sid = self._resolve_shade_id(shade_id)
+        rid = self._normalize_round_id(round_id)
+        bid = str(bill_id or "").strip()
+        if not bid:
+            raise ValueError("bill_id must not be empty.")
+        pos = _VALID_VOTE_POSITIONS.get(str(position or "").strip().lower())
+        if pos is None:
+            raise ValueError(f"Invalid vote position: {position!r} (expected aye|nay|abstain).")
+
+        with self._lock:
+            self._sync_from_disk_locked()
+            ikey = f"vote:{rid}:{bid}:{sid}"
+            existing = self._seen_keys.get(ikey)
+            if existing is not None:
+                prev_pos = existing.get("vote_cast")
+                if prev_pos == pos:
+                    return {
+                        "ok": True,
+                        "idempotent": True,
+                        "round_id": rid,
+                        "round_index": existing.get("round_index", self._round_order.get(rid)),
+                        "shade_id": sid,
+                        "bill_id": bid,
+                        "position": pos,
+                        "vote_cast": pos,
+                        "timestamp": existing.get("timestamp"),
+                    }
+                raise ValueError(
+                    f"Conflicting vote for shade={sid!r} on bill={bid!r} in round={rid!r}: "
+                    f"already recorded {prev_pos!r}."
+                )
+
+            round_idx = self._allocate_ordinal_locked(rid)
+            ts = self._ts_now()
+            entry = {
+                "record_type": "vote",
+                "idempotency_key": ikey,
+                "round_id": rid,
+                "round_index": round_idx,
+                "shade_id": sid,
+                "attended": True,
+                "vote_cast": pos,
+                "bill_id": bid,
+                "position": pos,
+                "handoffs_issued": self._handoffs_issued_counts.get(sid, 0),
+                "handoffs_completed": self._handoffs_completed_counts.get(sid, 0),
+                "timestamp": ts,
+            }
+            self._append_entries_locked([entry])
+            return {
+                "ok": True,
+                "idempotent": False,
+                "round_id": rid,
+                "round_index": round_idx,
+                "shade_id": sid,
+                "bill_id": bid,
+                "position": pos,
+                "vote_cast": pos,
+                "timestamp": ts,
+            }
+
+    def ack_handoff(
+        self,
+        from_shade: str,
+        to_shade: str,
+        topic: str,
+        due_round: str | int,
+        *,
+        round_id: str | int | None = None,
+    ) -> dict[str, Any]:
+        from_sid = self._resolve_shade_id(from_shade)
+        to_sid = self._resolve_shade_id(to_shade)
+        if from_sid == to_sid:
+            raise ValueError(f"Self-handoff is not permitted for shade {from_sid!r}.")
+        clean_topic = str(topic or "").strip()
+        if not clean_topic:
+            raise ValueError("topic must not be empty.")
+        due_rid = self._normalize_round_id(due_round)
+        topic_key = clean_topic.lower()
+        ikey = f"handoff_ack:{from_sid}:{to_sid}:{due_rid}:{topic_key}"
+
+        emit_payload: dict[str, Any] | None = None
+        with self._lock:
+            self._sync_from_disk_locked()
+            if ikey in self._seen_keys:
+                handoff_id = str(self._seen_keys[ikey].get("handoff_id") or "")
+                existing = self._handoffs_by_id.get(handoff_id)
+                if existing is not None:
+                    return {**dict(existing), "ok": True, "idempotent": True}
+
+            due_idx = self._allocate_ordinal_locked(due_rid)
+            issued_rid = (
+                self._normalize_round_id(round_id)
+                if round_id is not None
+                else (self._current_round_id or due_rid)
+            )
+            self._allocate_ordinal_locked(issued_rid)
+            handoff_id = "ho_" + hashlib.sha256(ikey.encode("utf-8")).hexdigest()[:10]
+            next_issued_count = self._handoffs_issued_counts.get(from_sid, 0) + 1
+            attended_now = (
+                (from_sid in self._round_attendance.get(issued_rid, set()))
+                if issued_rid in self._recorded_rounds
+                else True
+            )
+            ts = self._ts_now()
+            entry = {
+                "record_type": "handoff_ack",
+                "idempotency_key": ikey,
+                "statute_id": HANDOFF_COURTESY_STATUTE_ID,
+                "handoff_id": handoff_id,
+                "shade_id": from_sid,
+                "round_id": issued_rid,
+                "attended": attended_now,
+                "vote_cast": self._last_vote_for_locked(issued_rid, from_sid),
+                "handoffs_issued": next_issued_count,
+                "handoffs_completed": self._handoffs_completed_counts.get(from_sid, 0),
+                "from_shade": from_sid,
+                "to_shade": to_sid,
+                "topic": clean_topic,
+                "due_round": due_rid,
+                "due_round_index": due_idx,
+                "status": "acked",
+                "courtesy_satisfied": False,
+                "sla_breached": False,
+                "timestamp": ts,
+            }
+            self._append_entries_locked([entry])
+            snap = dict(self._handoffs_by_id[handoff_id])
+            emit_payload = {
+                "handoff_id": handoff_id,
+                "statute_id": HANDOFF_COURTESY_STATUTE_ID,
+                "from_shade": from_sid,
+                "to_shade": to_sid,
+                "topic": clean_topic,
+                "due_round": due_rid,
+            }
+
+        if emit_payload is not None:
+            self._emit("celestia.conclave.handoff_acked", emit_payload)
+        return {**snap, "ok": True, "idempotent": False}
+
+    def complete_handoff(
+        self,
+        from_shade: str,
+        to_shade: str,
+        topic: str,
+        *,
+        round_id: str | int | None = None,
+        due_round: str | int | None = None,
+    ) -> dict[str, Any]:
+        from_sid = self._resolve_shade_id(from_shade)
+        to_sid = self._resolve_shade_id(to_shade)
+        clean_topic = str(topic or "").strip()
+        if not clean_topic:
+            raise ValueError("topic must not be empty.")
+        topic_key = clean_topic.lower()
+        due_filter = self._normalize_round_id(due_round) if due_round is not None else None
+
+        emit_payload: dict[str, Any] | None = None
+        emit_breached = False
+        with self._lock:
+            self._sync_from_disk_locked()
+            matches = [
+                h
+                for h in self._handoffs_by_id.values()
+                if h["from_shade"] == from_sid
+                and h["to_shade"] == to_sid
+                and h["topic"].lower() == topic_key
+                and (due_filter is None or h["due_round"] == due_filter)
+            ]
+            open_match = next((h for h in matches if h["status"] == "acked"), None)
+            if open_match is None:
+                done_match = next((h for h in matches if h["status"] in ("completed", "completed_late")), None)
+                if done_match is not None:
+                    return {**dict(done_match), "ok": True, "idempotent": True, "already_completed": True}
+                raise KeyError(
+                    f"No acknowledged handoff found for {from_sid}->{to_sid} on topic {clean_topic!r}."
+                )
+
+            comp_rid = (
+                self._normalize_round_id(round_id)
+                if round_id is not None
+                else (self._current_round_id or str(open_match["due_round"]))
+            )
+            comp_idx = self._allocate_ordinal_locked(comp_rid)
+            due_idx = int(open_match["due_round_index"])
+            courtesy_satisfied = comp_idx <= due_idx
+            sla_breached = not courtesy_satisfied
+            status = "completed" if courtesy_satisfied else "completed_late"
+            hid = str(open_match["handoff_id"])
+            ikey = f"handoff_complete:{hid}"
+            next_completed_count = self._handoffs_completed_counts.get(to_sid, 0) + 1
+            attended_now = (
+                (to_sid in self._round_attendance.get(comp_rid, set()))
+                if comp_rid in self._recorded_rounds
+                else True
+            )
+            ts = self._ts_now()
+            entry = {
+                "record_type": "handoff_complete",
+                "idempotency_key": ikey,
+                "statute_id": HANDOFF_COURTESY_STATUTE_ID,
+                "handoff_id": hid,
+                "shade_id": to_sid,
+                "round_id": comp_rid,
+                "attended": attended_now,
+                "vote_cast": self._last_vote_for_locked(comp_rid, to_sid),
+                "handoffs_issued": self._handoffs_issued_counts.get(to_sid, 0),
+                "handoffs_completed": next_completed_count,
+                "from_shade": from_sid,
+                "to_shade": to_sid,
+                "topic": str(open_match["topic"]),
+                "due_round": str(open_match["due_round"]),
+                "due_round_index": due_idx,
+                "completed_round": comp_rid,
+                "completed_round_index": comp_idx,
+                "status": status,
+                "courtesy_satisfied": courtesy_satisfied,
+                "sla_breached": sla_breached,
+                "timestamp": ts,
+            }
+            self._append_entries_locked([entry])
+            snap = dict(self._handoffs_by_id[hid])
+            emit_breached = sla_breached
+            emit_payload = {
+                "handoff_id": hid,
+                "statute_id": HANDOFF_COURTESY_STATUTE_ID,
+                "from_shade": from_sid,
+                "to_shade": to_sid,
+                "topic": snap["topic"],
+                "due_round": snap["due_round"],
+                "completed_round": comp_rid,
+                "courtesy_satisfied": courtesy_satisfied,
+                "sla_breached": sla_breached,
+            }
+
+        if emit_payload is not None:
+            self._emit(
+                "celestia.conclave.handoff_completed",
+                emit_payload,
+                priority=Priority.HIGH if emit_breached else Priority.NORMAL,
+            )
+        return {**snap, "ok": True, "idempotent": False, "already_completed": False}
+
+    def ghosting_shades(self, round_id: str | int) -> list[str]:
+        rid = self._normalize_round_id(round_id)
+        with self._lock:
+            self._sync_from_disk_locked()
+            if rid not in self._recorded_rounds:
+                raise KeyError(f"Round {rid!r} has not been recorded in the quorum ledger.")
+            present = self._round_attendance.get(rid, set())
+            return [sid for sid in self._core_shades if sid not in present]
+
+    ghosted_shades = ghosting_shades
+    ghost_shades = ghosting_shades
+    absent_shades = ghosting_shades
+
+    def overdue_handovers(
+        self,
+        shade_id: str | None = None,
+        *,
+        current_round: str | int | None = None,
+        include_completed_late: bool = True,
+    ) -> list[dict[str, Any]]:
+        target_sid = self._resolve_shade_id(shade_id) if shade_id is not None else None
+        with self._lock:
+            self._sync_from_disk_locked()
+            ref_ordinal = self._max_recorded_round_ordinal
+            if current_round is not None:
+                explicit_ord = self._peek_ordinal_locked(self._normalize_round_id(current_round))
+                ref_ordinal = max(ref_ordinal, explicit_ord)
+
+            overdue: list[dict[str, Any]] = []
+            for h in self._handoffs_by_id.values():
+                if target_sid is not None and h["to_shade"] != target_sid:
+                    continue
+                due_idx = int(h["due_round_index"])
+                if h["status"] == "acked" and ref_ordinal > due_idx:
+                    overdue.append(
+                        {
+                            **dict(h),
+                            "status": "overdue",
+                            "completed": False,
+                            "sla_breached": True,
+                            "courtesy_satisfied": False,
+                            "rounds_overdue": ref_ordinal - due_idx,
+                            "statute_id": HANDOFF_COURTESY_STATUTE_ID,
+                        }
+                    )
+                elif include_completed_late and h["status"] == "completed_late":
+                    comp_idx = int(h.get("completed_round_index") or ref_ordinal)
+                    overdue.append(
+                        {
+                            **dict(h),
+                            "status": "completed_late",
+                            "completed": True,
+                            "sla_breached": True,
+                            "courtesy_satisfied": False,
+                            "rounds_overdue": max(1, comp_idx - due_idx),
+                            "statute_id": HANDOFF_COURTESY_STATUTE_ID,
+                        }
+                    )
+            return overdue
+
+    def has_quorum(self, round_id: str | int) -> bool:
+        missing = self.ghosting_shades(round_id)
+        return (len(self._core_shades) - len(missing)) >= self._quorum_threshold
+
+    def get_round_summary(self, round_id: str | int) -> dict[str, Any]:
+        rid = self._normalize_round_id(round_id)
+        with self._lock:
+            self._sync_from_disk_locked()
+            if rid not in self._recorded_rounds:
+                raise KeyError(f"Round {rid!r} has not been recorded in the quorum ledger.")
+            present = self._round_attendance.get(rid, set())
+            core_attended = [sid for sid in self._core_shades if sid in present]
+            absent_core = [sid for sid in self._core_shades if sid not in present]
+            extra = sorted(sid for sid in present if sid not in self._core_shades)
+            votes_copy = {
+                sid: dict(bill_map)
+                for sid, bill_map in self._round_votes.get(rid, {}).items()
+            }
+            return {
+                "round_id": rid,
+                "round_index": self._round_order.get(rid),
+                "attended_shades": core_attended + extra,
+                "core_attended": core_attended,
+                "absent_core_shades": absent_core,
+                "quorum_met": len(core_attended) >= self._quorum_threshold,
+                "quorum_threshold": self._quorum_threshold,
+                "core_total": len(self._core_shades),
+                "votes": votes_copy,
+            }
+
+    def get_shade_attendance_record(self, shade_id: str) -> dict[str, Any]:
+        sid = self._resolve_shade_id(shade_id)
+        with self._lock:
+            self._sync_from_disk_locked()
+            ordered_rounds = sorted(
+                self._recorded_rounds,
+                key=lambda r: (self._round_order.get(r, 0), r),
+            )
+            rounds_attended: list[str] = []
+            rounds_ghosted: list[str] = []
+            votes_cast: list[dict[str, str]] = []
+            for rid in ordered_rounds:
+                if sid in self._round_attendance.get(rid, set()):
+                    rounds_attended.append(rid)
+                else:
+                    rounds_ghosted.append(rid)
+                for bid, pos in self._round_votes.get(rid, {}).get(sid, {}).items():
+                    votes_cast.append({"round_id": rid, "bill_id": bid, "position": pos})
+            return {
+                "shade_id": sid,
+                "is_core_shade": sid in self._core_shades,
+                "total_recorded_rounds": len(ordered_rounds),
+                "rounds_attended": rounds_attended,
+                "rounds_ghosted": rounds_ghosted,
+                "attendance_rate": (
+                    round(len(rounds_attended) / float(len(ordered_rounds)), 4)
+                    if ordered_rounds
+                    else 1.0
+                ),
+                "votes_cast": votes_cast,
+                "handoffs_issued": self._handoffs_issued_counts.get(sid, 0),
+                "handoffs_completed": self._handoffs_completed_counts.get(sid, 0),
+            }
+
+    def verify_integrity(self) -> dict[str, Any]:
+        with self._lock:
+            if not self._ledger_path.is_file():
+                return {
+                    "ok": True,
+                    "valid": True,
+                    "entries_checked": 0,
+                    "corrupted_lines": [],
+                    "head_hash": "GENESIS",
+                }
+            expected_prev = "GENESIS"
+            entries_checked = 0
+            corrupted_lines: list[int] = []
+            raw_text = self._ledger_path.read_text(encoding="utf-8", errors="replace")
+            for line_num, raw_line in enumerate(raw_text.splitlines(), start=1):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                entries_checked += 1
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    corrupted_lines.append(line_num)
+                    continue
+                if not isinstance(rec, dict):
+                    corrupted_lines.append(line_num)
+                    continue
+                recorded_prev = rec.get("prev_hash")
+                recorded_hash = rec.get("entry_hash")
+                computed_hash = self._compute_entry_hash(rec)
+                if recorded_prev != expected_prev or recorded_hash != computed_hash:
+                    corrupted_lines.append(line_num)
+                if isinstance(recorded_hash, str) and recorded_hash:
+                    expected_prev = recorded_hash
+            valid = len(corrupted_lines) == 0
+            return {
+                "ok": valid,
+                "valid": valid,
+                "entries_checked": entries_checked,
+                "corrupted_lines": corrupted_lines,
+                "head_hash": expected_prev,
+            }
+
+    def read_entries(self) -> list[dict[str, Any]]:
+        with self._lock:
+            if not self._ledger_path.is_file():
+                return []
+            out: list[dict[str, Any]] = []
+            for raw_line in self._ledger_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict):
+                    out.append(rec)
+            return out
+
+    def build_complaint_evidence(
+        self,
+        accused_shade: str,
+        *,
+        round_id: str | int | None = None,
+    ) -> dict[str, Any]:
+        acc_sid = self._resolve_shade_id(accused_shade)
+        attendance = self.get_shade_attendance_record(acc_sid)
+        if round_id is not None:
+            rid = self._normalize_round_id(round_id)
+            ghosted = [rid] if acc_sid in self.ghosting_shades(rid) else []
+        else:
+            ghosted = list(attendance["rounds_ghosted"])
+        overdue = self.overdue_handovers(acc_sid)
+        integrity = self.verify_integrity()
+        parts: list[str] = [f"Ledger integrity={'valid' if integrity['valid'] else 'CORRUPTED'} (head={integrity['head_hash'][:12]})"]
+        if ghosted:
+            parts.append(f"ghosted round(s): {', '.join(ghosted)}")
+        if overdue:
+            ho_desc = ", ".join(f"{h['handoff_id']}({h['topic']}, due={h['due_round']}, {h['status']})" for h in overdue)
+            parts.append(f"{HANDOFF_COURTESY_STATUTE_ID} breach(es): {ho_desc}")
+        if not ghosted and not overdue:
+            parts.append("no ghosting or handoff SLA breaches recorded")
+        return {
+            "accused_shade": acc_sid,
+            "statute_id": HANDOFF_COURTESY_STATUTE_ID,
+            "ghosted_rounds": ghosted,
+            "overdue_handovers": overdue,
+            "attendance_record": attendance,
+            "integrity": integrity,
+            "has_actionable_breach": bool(ghosted or overdue),
+            "evidence_summary": "; ".join(parts),
+        }
+
+
 class ShadeConclaveManager:
     """Inter-Shade Conclaves, RSVPs, Sovereign Audiences, Reactive 'Step In', Accords & Revisioned JSONL Archive."""
 
@@ -419,12 +1298,22 @@ class ShadeConclaveManager:
         hp: HeavenlyPrinciples,
         archive_path: Path | str | None = None,
         *,
+        quorum_ledger_path: Path | str | None = None,
         event_bus: Any = None,
         token_optimizer: Any = None,
         auto_conclave_cooldown_s: float = 900.0,
     ) -> None:
         self._hp = hp
         self._archive_path = Path(archive_path) if archive_path is not None else DEFAULT_CONCLAVE_ARCHIVE_PATH
+        if quorum_ledger_path is not None:
+            eff_ql_path = Path(quorum_ledger_path)
+        elif archive_path is not None:
+            ap = Path(archive_path)
+            eff_ql_path = ap.with_name(f"{ap.stem}_quorum_ledger.jsonl")
+        elif getattr(hp, "_state_path", None) is not None:
+            eff_ql_path = Path(getattr(hp, "_state_path")).with_name("celestia_quorum_ledger.jsonl")
+        else:
+            eff_ql_path = DEFAULT_QUORUM_LEDGER_PATH
         self._event_bus = event_bus
         self._token_optimizer = token_optimizer
         self._auto_cooldown_s = max(0.0, float(auto_conclave_cooldown_s))
@@ -432,6 +1321,7 @@ class ShadeConclaveManager:
         self._last_auto_ts: float = 0.0
         self._active_meetings: dict[str, ActiveMeetingHandle] = {}
         self._meetings_by_id: dict[str, dict[str, Any]] = {}
+        self.quorum_ledger = ConclaveQuorumLedger(eff_ql_path, event_bus=event_bus)
         self.economy_arbiter = Conclave(
             budget_manager=getattr(hp, "token_budget", None),
             hp=hp,
@@ -440,6 +1330,9 @@ class ShadeConclaveManager:
         if hasattr(hp, "attach_economy_arbiter"):
             hp.attach_economy_arbiter(self.economy_arbiter)
         self._load_archive()
+
+    def get_quorum_ledger(self) -> ConclaveQuorumLedger:
+        return self.quorum_ledger
 
     def get_economy_oversight(self) -> dict[str, Any]:
         return self.economy_arbiter.get_economy_snapshot()
@@ -1883,6 +2776,16 @@ class ShadeConclaveManager:
             record["ts_end"] = _now_iso()
             record["duration_ms"] = int((time.monotonic() - t0_mono) * 1000)
             self._append_revision(record)
+            try:
+                shade_att = [a for a in (record.get("attendees") or []) if a in SHADE_IDS]
+                self.quorum_ledger.record_round(
+                    shade_att,
+                    round_id=meeting_id,
+                    meeting_id=meeting_id,
+                    topic=clean_topic,
+                )
+            except Exception:
+                logger.debug("Failed recording quorum ledger round for %s", meeting_id, exc_info=True)
             self._emit(
                 "celestia.meeting.closed",
                 {
