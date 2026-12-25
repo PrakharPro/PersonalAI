@@ -263,6 +263,7 @@ class _ActiveRunHandle:
     campaign_id: int | None = None
     builder_backend: str = "agy"
     cancel_requested: bool = False
+    last_step_at: float = field(default_factory=time.monotonic)
     steps: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=_MAX_LIVE_STEPS))
     task: asyncio.Task[dict[str, Any]] | None = None
 
@@ -368,6 +369,7 @@ class RSIOrchestrator:
         h = self._active_runs.get(int(run_id))
         if h is None:
             return None
+        latest_step = str(h.steps[-1].get("summary") or "") if h.steps else ""
         return {
             "run_id": h.run_id,
             "title": h.title,
@@ -376,6 +378,9 @@ class RSIOrchestrator:
             "thread_id": h.thread_id,
             "campaign_id": h.campaign_id,
             "builder_backend": h.builder_backend,
+            "step_count": len(h.steps),
+            "last_step_age_seconds": round(max(0.0, time.monotonic() - h.last_step_at), 1),
+            "latest_step": latest_step,
             "steps": list(h.steps),
         }
 
@@ -989,6 +994,7 @@ class RSIOrchestrator:
             if text_chunk:
                 step_dict["text_delta"] = text_chunk
             if handle is not None and summary:
+                handle.last_step_at = time.monotonic()
                 handle.steps.append(step_dict)
             self._emit_rsi_event(
                 "rsi.run.progress",
@@ -1019,6 +1025,7 @@ class RSIOrchestrator:
                 _flush_deltas()
                 step_dict = step_ev.to_dict()
                 if handle is not None:
+                    handle.last_step_at = time.monotonic()
                     handle.steps.append(step_dict)
                 clean_summary = sanitize_rsi_text(step_ev.summary, max_len=220, single_line=True) or f"tool:{step_ev.tool_name}"
                 self._emit_rsi_event(
@@ -1068,6 +1075,7 @@ class RSIOrchestrator:
                 _flush_deltas()
                 step_dict = step_ev.to_dict()
                 if handle is not None:
+                    handle.last_step_at = time.monotonic()
                     handle.steps.append(step_dict)
                 self._emit_rsi_event(
                     "rsi.run.progress",
