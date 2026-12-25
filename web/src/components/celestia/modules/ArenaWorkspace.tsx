@@ -19,6 +19,7 @@ import { MarkdownRenderer } from "../../MarkdownRenderer";
 import { useCelestiaLayoutStore } from "../celestiaLayoutStore";
 import {
   PhaseTelemetryRibbon,
+  sanitizeCelestiaDisplayText,
   StatusChip,
   type CelestiaTone,
 } from "../CelestiaPrimitives";
@@ -506,7 +507,7 @@ export function ArenaWorkspace({ density, isCompactStage }: CelestiaModuleSlotPr
                 <span>DEFENSE</span>
               </div>
               <div className="p-3.5 flex-1 overflow-y-auto">
-                <MarkdownRenderer content={blueMarkdown} />
+                <MarkdownRenderer content={sanitizeCelestiaDisplayText(blueMarkdown)} />
               </div>
             </div>
 
@@ -537,7 +538,7 @@ export function ArenaWorkspace({ density, isCompactStage }: CelestiaModuleSlotPr
                 <span>ATTACK</span>
               </div>
               <div className="p-3.5 flex-1 overflow-y-auto">
-                <MarkdownRenderer content={redMarkdown} />
+                <MarkdownRenderer content={sanitizeCelestiaDisplayText(redMarkdown)} />
               </div>
             </div>
           </div>
@@ -672,7 +673,7 @@ export function ArenaWorkspace({ density, isCompactStage }: CelestiaModuleSlotPr
                   className="px-3.5 py-3 border-t max-w-[80ch]"
                   style={{ borderColor: "var(--cel-hairline)" }}
                 >
-                  <MarkdownRenderer content={currentArena.summary_md} />
+                  <MarkdownRenderer content={sanitizeCelestiaDisplayText(currentArena.summary_md)} />
                 </div>
               )}
             </div>

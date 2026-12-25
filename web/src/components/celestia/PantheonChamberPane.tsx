@@ -17,6 +17,7 @@ import { MarkdownRenderer } from "../MarkdownRenderer";
 import { useCelestiaLayoutStore } from "./celestiaLayoutStore";
 import {
   PhaseTelemetryRibbon,
+  sanitizeCelestiaDisplayText,
   StatusChip,
   StreamingSurface,
   type CelestiaTone,
@@ -373,7 +374,7 @@ export function PantheonChamberPane({
                     </div>
                   ) : (
                     <div className="select-text">
-                      <MarkdownRenderer content={m.content} />
+                      <MarkdownRenderer content={sanitizeCelestiaDisplayText(m.content)} />
                     </div>
                   )}
                 </article>

@@ -174,6 +174,41 @@ _LEAKED_TOOL_TOKENS_TAIL_RE = re.compile(
     r"<[|｜]+tool[_▁ ]?calls?[_▁ ]?begin[|｜]+[\s\S]*$",
     flags=re.IGNORECASE,
 )
+_NEMOTRON_CALL_PAIR_RE = re.compile(
+    r"<\|open\|>\s*call\b[\s\S]*?<\|close\|>\s*call(?:\s*<\|sep\|>)?",
+    flags=re.IGNORECASE,
+)
+_NEMOTRON_SUB_PAIR_RE = re.compile(
+    r"<\|open\|>\s*(?:argument|thought)\b[\s\S]*?<\|close\|>\s*(?:argument|thought)(?:\s*<\|sep\|>)?",
+    flags=re.IGNORECASE,
+)
+_NEMOTRON_CALL_TAIL_RE = re.compile(
+    r"<\|open\|>\s*(?:call|argument)\b[\s\S]*$",
+    flags=re.IGNORECASE,
+)
+_NEMOTRON_FRAME_RE = re.compile(
+    r"<\|(?:open|close)\|>\s*(?:response|message|call|argument|thought)\b(?:\s*<\|sep\|>)?",
+    flags=re.IGNORECASE,
+)
+_SPECIAL_CTRL_TOKEN_RE = re.compile(
+    r"<[|｜][a-zA-Z0-9_▁ -]{1,32}[|｜]>",
+    flags=re.IGNORECASE,
+)
+_THINK_BLOCK_RE = re.compile(
+    r"<think\b[^>]*>[\s\S]*?</think>\s*",
+    flags=re.IGNORECASE,
+)
+_THINK_TAG_ONLY_RE = re.compile(r"</?think\b[^>]*>", flags=re.IGNORECASE)
+_SHADE_STANCE_COUNT_RE = re.compile(r"<shade-stance\b[^>]*\/?>", flags=re.IGNORECASE)
+_TRAILING_REPEAT_BLOCK_RE = re.compile(r"(.{18,140}?)\1{3,}$", flags=re.DOTALL)
+_STREAM_CTRL_PREFIXES: Final[tuple[str, ...]] = (
+    "<kiri-meta",
+    "<shade-stance",
+    "<think",
+    "</think",
+    "<|",
+    "<｜",
+)
 _TOOL_BUDGET_SYNTHESIS_NOTE: Final[str] = (
     "[TOOL BUDGET REACHED] You have used all available tool calls for this turn. "
     "Do NOT invoke any tool calls. Summarize what you found so far and answer directly now."
@@ -216,7 +251,48 @@ def _strip_leaked_tool_markup(text: Any) -> str:
     cleaned = _LEAKED_DSML_TAIL_RE.sub("", cleaned)
     cleaned = _LEAKED_TOOL_TOKENS_PAIR_RE.sub("", cleaned)
     cleaned = _LEAKED_TOOL_TOKENS_TAIL_RE.sub("", cleaned)
+    cleaned = _NEMOTRON_CALL_PAIR_RE.sub("", cleaned)
+    cleaned = _NEMOTRON_SUB_PAIR_RE.sub("", cleaned)
+    cleaned = _NEMOTRON_CALL_TAIL_RE.sub("", cleaned)
+    cleaned = _NEMOTRON_FRAME_RE.sub("", cleaned)
+    cleaned = _SPECIAL_CTRL_TOKEN_RE.sub("", cleaned)
+    without_think = _THINK_BLOCK_RE.sub("", cleaned)
+    cleaned = without_think if without_think.strip() else _THINK_TAG_ONLY_RE.sub("", cleaned)
     return cleaned.strip()
+
+
+def _detect_degenerate_stream_loop(raw_text: str) -> tuple[bool, str]:
+    """Detect runaway control-tag or verbatim repetition loops in live SSE output."""
+    txt = str(raw_text or "")
+    if not txt:
+        return (False, "")
+    if len(_SHADE_STANCE_COUNT_RE.findall(txt)) >= 4:
+        return (True, _SHADE_STANCE_COUNT_RE.sub("", txt).strip())
+    non_empty = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    if len(non_empty) >= 5:
+        tail_5 = non_empty[-5:]
+        if len(tail_5[0]) >= 12 and all(ln == tail_5[0] for ln in tail_5[1:]):
+            # Keep lines before the repeating tail
+            keep_end = len(non_empty) - 5
+            return (True, "\n".join(non_empty[:keep_end]).strip())
+    window = txt[-700:]
+    m = _TRAILING_REPEAT_BLOCK_RE.search(window)
+    if m and m.group(1).strip():
+        prefix_len = len(txt) - len(window) + m.start()
+        return (True, txt[:prefix_len].strip())
+    return (False, "")
+
+
+def _is_partial_ctrl_prefix(tail: str) -> bool:
+    low = tail.lower()
+    if low == "<":
+        return True
+    if low.startswith(("<|", "<｜")):
+        return True
+    for pref in _STREAM_CTRL_PREFIXES:
+        if pref.startswith(low) or low.startswith(pref):
+            return True
+    return False
 
 
 def _strip_meta_prefix(text: str, *, default_mood: str = "chill") -> tuple[str, str, str]:
@@ -741,7 +817,7 @@ class _TurnCancelledError(BaseException):
 
 
 class StreamTextFilter:
-    """Zero-latency streaming filter supporting native Markdown/text, optional `<kiri-meta .../>`, and legacy JSON envelopes."""
+    """Zero-latency streaming filter supporting native Markdown/text, `<kiri-meta .../>`, Nemotron/DSML stripping, and legacy JSON envelopes."""
 
     def __init__(self, *, unwrap_json_envelope: bool = True) -> None:
         self._buf: str = ""
@@ -752,6 +828,8 @@ class StreamTextFilter:
         self._emitted_mood: str = ""
         self._emitted_text: list[str] = []
         self._unwrap_json = unwrap_json_envelope
+        self._native_pending: str = ""
+        self._in_ignored_block: str = ""  # "" | "think" | "nemotron_call" | "nemotron_sub" | "dsml" | "tool_begin"
 
     @property
     def raw_buffer(self) -> str:
@@ -771,6 +849,120 @@ class StreamTextFilter:
                     return {"mood": candidate}
         return None
 
+    def _filter_native_chunk(self, chunk: str) -> str:
+        if not chunk and not self._native_pending:
+            return ""
+        if not self._native_pending and not self._in_ignored_block and "<" not in chunk:
+            return chunk
+
+        data = self._native_pending + chunk
+        self._native_pending = ""
+        out: list[str] = []
+
+        while data:
+            if self._in_ignored_block:
+                kind = self._in_ignored_block
+                if kind == "think":
+                    end_m = re.search(r"</think>\s*", data, flags=re.IGNORECASE)
+                elif kind == "nemotron_call":
+                    end_m = re.search(r"<\|close\|>\s*call(?:\s*<\|sep\|>)?", data, flags=re.IGNORECASE)
+                elif kind == "nemotron_sub":
+                    end_m = re.search(r"<\|close\|>\s*(?:argument|thought)(?:\s*<\|sep\|>)?", data, flags=re.IGNORECASE)
+                elif kind == "dsml":
+                    end_m = re.search(r"</[|｜]+DSML[|｜]+\s*(?:function_calls|calls)\s*>", data, flags=re.IGNORECASE)
+                else:
+                    end_m = re.search(r"<[|｜]+tool[_▁ ]?calls?[_▁ ]?end[|｜]+>", data, flags=re.IGNORECASE)
+                if end_m is None:
+                    self._native_pending = data[-256:]
+                    break
+                data = data[end_m.end():]
+                self._in_ignored_block = ""
+                continue
+
+            lt = data.find("<")
+            if lt == -1:
+                out.append(data)
+                break
+            if lt > 0:
+                out.append(data[:lt])
+                data = data[lt:]
+
+            # Check complete inline control tokens & block openers
+            m_call = re.match(r"^<\|open\|>\s*call\b", data, flags=re.IGNORECASE)
+            if m_call:
+                self._in_ignored_block = "nemotron_call"
+                data = data[m_call.end():]
+                continue
+            m_sub = re.match(r"^<\|open\|>\s*(?:argument|thought)\b", data, flags=re.IGNORECASE)
+            if m_sub:
+                self._in_ignored_block = "nemotron_sub"
+                data = data[m_sub.end():]
+                continue
+            m_think = re.match(r"^<think\b[^>]*>", data, flags=re.IGNORECASE)
+            if m_think:
+                self._in_ignored_block = "think"
+                data = data[m_think.end():]
+                continue
+            m_dsml_open = re.match(r"^<[|｜]+DSML[|｜]+\s*(?:function_calls|calls)\b[^>]*>", data, flags=re.IGNORECASE)
+            if m_dsml_open:
+                self._in_ignored_block = "dsml"
+                data = data[m_dsml_open.end():]
+                continue
+            m_tbegin = re.match(r"^<[|｜]+tool[_▁ ]?calls?[_▁ ]?begin[|｜]+>", data, flags=re.IGNORECASE)
+            if m_tbegin:
+                self._in_ignored_block = "tool_begin"
+                data = data[m_tbegin.end():]
+                continue
+            m_frame = _NEMOTRON_FRAME_RE.match(data)
+            if m_frame:
+                data = data[m_frame.end():]
+                continue
+            m_oc = re.match(r"^<\|(?:open|close)\|>\s*([a-z]{0,9})$", data, flags=re.IGNORECASE)
+            if m_oc:
+                self._native_pending = data
+                break
+            m_ctrl = _SPECIAL_CTRL_TOKEN_RE.match(data)
+            if m_ctrl:
+                data = data[m_ctrl.end():]
+                continue
+            m_meta = re.match(r"^<kiri-meta\b[^>]*/?>\s*", data, flags=re.IGNORECASE)
+            if m_meta:
+                data = data[m_meta.end():]
+                continue
+            m_stance = _SHADE_STANCE_COUNT_RE.match(data)
+            if m_stance:
+                data = data[m_stance.end():]
+                continue
+            m_think_close = re.match(r"^</think>\s*", data, flags=re.IGNORECASE)
+            if m_think_close:
+                data = data[m_think_close.end():]
+                continue
+
+            # Partial control tag at end of buffer — hold briefly until tag closes
+            if len(data) <= 140 and _is_partial_ctrl_prefix(data):
+                # Extra guard: if we already see "<|open|>" or "<|close|>" wait for next few chars ("call", "message", etc.)
+                self._native_pending = data
+                break
+
+            # Ordinary '<' (e.g. "x < 5" or HTML/code) — emit immediately!
+            out.append("<")
+            data = data[1:]
+
+        return "".join(out)
+
+    def flush(self) -> str:
+        if not self._native_pending:
+            return ""
+        rem = self._native_pending
+        self._native_pending = ""
+        if self._in_ignored_block:
+            self._in_ignored_block = ""
+            return ""
+        if _is_partial_ctrl_prefix(rem):
+            return ""
+        self._emitted_text.append(rem)
+        return rem
+
     def feed(self, chunk: str) -> str:
         if not chunk:
             return ""
@@ -786,15 +978,18 @@ class StreamTextFilter:
                     self._mode = "native"
                     rest = stripped[end_idx + 2 :].lstrip()
                     self._cursor = len(self._buf)
-                    if rest:
-                        self._emitted_text.append(rest)
-                        return rest
+                    cleaned = self._filter_native_chunk(rest) if rest else ""
+                    if cleaned:
+                        self._emitted_text.append(cleaned)
+                        return cleaned
                     return ""
                 if len(stripped) > 128:
                     self._mode = "native"
                     self._cursor = len(self._buf)
-                    self._emitted_text.append(self._buf)
-                    return self._buf
+                    cleaned = self._filter_native_chunk(self._buf)
+                    if cleaned:
+                        self._emitted_text.append(cleaned)
+                    return cleaned
                 return ""
             if self._unwrap_json and (stripped.startswith('{"') or stripped.startswith('{\n') or stripped.startswith("```json")):
                 self._mode = "json_pre"
@@ -802,19 +997,25 @@ class StreamTextFilter:
                 if len(stripped) >= 8:
                     self._mode = "native"
                     self._cursor = len(self._buf)
-                    self._emitted_text.append(self._buf)
-                    return self._buf
+                    cleaned = self._filter_native_chunk(self._buf)
+                    if cleaned:
+                        self._emitted_text.append(cleaned)
+                    return cleaned
                 return ""
             else:
                 self._mode = "native"
                 self._cursor = len(self._buf)
-                self._emitted_text.append(self._buf)
-                return self._buf
+                cleaned = self._filter_native_chunk(self._buf)
+                if cleaned:
+                    self._emitted_text.append(cleaned)
+                return cleaned
 
         if self._mode == "native":
             self._cursor = len(self._buf)
-            self._emitted_text.append(chunk)
-            return chunk
+            cleaned = self._filter_native_chunk(chunk)
+            if cleaned:
+                self._emitted_text.append(cleaned)
+            return cleaned
 
         if self._mode == "json_pre":
             m = _BUBBLE_KEY_RE.search(self._buf)
@@ -2604,6 +2805,8 @@ class HybridBrain:
         s_p_tok = 0
         s_c_tok = 0
         s_hit_tok = 0
+        raw_stream_chunks: list[str] = []
+        loop_aborted = False
 
         stream_iter = stream_provider_completion(
             client,
@@ -2638,20 +2841,35 @@ class HybridBrain:
                             pass
                 elif etype == "text_delta":
                     raw_chunk = str(ev.get("delta") or "")
-                    if raw_chunk and callable(on_text_delta):
-                        visible = parser.feed(raw_chunk)
-                        if callable(on_meta):
-                            meta = parser.extract_meta()
-                            if meta:
+                    if raw_chunk:
+                        raw_stream_chunks.append(raw_chunk)
+                        if len(raw_stream_chunks) > 80:
+                            raw_stream_chunks = raw_stream_chunks[-80:]
+                        if callable(on_text_delta):
+                            visible = parser.feed(raw_chunk)
+                            if callable(on_meta):
+                                meta = parser.extract_meta()
+                                if meta:
+                                    try:
+                                        on_meta(meta)
+                                    except Exception:
+                                        pass
+                            if visible:
                                 try:
-                                    on_meta(meta)
+                                    on_text_delta(visible)
                                 except Exception:
                                     pass
-                        if visible:
-                            try:
-                                on_text_delta(visible)
-                            except Exception:
-                                pass
+                        is_loop, cleaned_prefix = _detect_degenerate_stream_loop("".join(raw_stream_chunks))
+                        if is_loop:
+                            logger.warning(
+                                "Degenerate repetition loop detected on %s/%s; aborting stream early.",
+                                provider,
+                                model_name,
+                            )
+                            loop_aborted = True
+                            s_finish_reason = "degenerate_loop"
+                            s_content = _strip_leaked_tool_markup(cleaned_prefix)
+                            break
                 elif etype == "done":
                     s_content = str(ev.get("content") or "")
                     s_tool_calls = list(ev.get("tool_calls") or [])
@@ -2665,6 +2883,14 @@ class HybridBrain:
             if callable(aclose):
                 try:
                     await aclose()
+                except Exception:
+                    pass
+
+        if not loop_aborted and callable(on_text_delta):
+            tail = parser.flush()
+            if tail:
+                try:
+                    on_text_delta(tail)
                 except Exception:
                     pass
 
@@ -3922,6 +4148,25 @@ class HybridBrain:
             if not tool_calls or not allow_tools or registry is None or tool_ctx is None or step >= step_limit or budget_exhausted:
                 eff_content = _strip_leaked_tool_markup(content)
                 if not eff_content:
+                    if self._last_finish_reason == "degenerate_loop":
+                        return BrainResponse(
+                            mood="grounded" if context.snark_locked else ("copilot" if is_worker else "chill"),
+                            delay_seconds=0.0,
+                            bubble="",
+                            follow_up_mode="none",
+                            provider=step_provider,
+                            model=step_model,
+                            used_vision=used_vision,
+                            prompt_tokens=total_p_tok,
+                            completion_tokens=total_c_tok,
+                            cache_hit_tokens=total_hit_tok,
+                            tool_calls_executed=calls_used,
+                            used_dev_tools=used_dev_tools,
+                            tool_traces=tuple(turn_tool_traces),
+                            error="Stream aborted after detecting degenerate repetition loop",
+                            error_kind="degenerate_loop",
+                            finish_reason="degenerate_loop",
+                        )
                     if self._last_finish_reason == "length":
                         eff_content = _TRUNCATED_NOTICE_WORKER if is_worker else _TRUNCATED_NOTICE_CHAT
                     elif budget_exhausted or tools_executed:

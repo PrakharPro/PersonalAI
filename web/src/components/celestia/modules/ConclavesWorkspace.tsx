@@ -35,6 +35,7 @@ import { useCelestiaLayoutStore } from "../celestiaLayoutStore";
 import {
   OrbitalBeacon,
   PhaseTelemetryRibbon,
+  sanitizeCelestiaDisplayText,
   StatusChip,
   StreamingSurface,
   type CelestiaTone,
@@ -1335,7 +1336,7 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
                             )}
                           </div>
                           <div className="max-w-[76ch]">
-                            <MarkdownRenderer content={t.text} />
+                            <MarkdownRenderer content={sanitizeCelestiaDisplayText(t.text)} />
                           </div>
                         </div>
                       </div>

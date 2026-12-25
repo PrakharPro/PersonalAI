@@ -3104,7 +3104,27 @@ class CelestiaParliamentEngine:
             return "Expanded Shade autonomy: higher background tool/step ceilings & initiator self-approval of Conclave accords."
         elif eff_kind == "raise_or_abolish_soft_caps":
             _register_restraint("raise_or_abolish_soft_caps")
-            abolish = bool(params.get("abolish", False))
+            has_numeric_cap = any(
+                params.get(k) is not None
+                for k in (
+                    "per_run_soft_cap_tokens",
+                    "per_run_soft_cap",
+                    "per_run_ceiling",
+                    "daily_soft_cap_tokens",
+                    "daily_soft_cap",
+                    "daily_ceiling",
+                )
+            )
+            if "abolish" in params:
+                abolish = bool(params.get("abolish", False))
+            elif not has_numeric_cap and re.search(
+                r"\b(?:abolish\w*|abolition|eliminate|uncap)\b",
+                f"{law.get('title', '')} {law.get('clause', '')}",
+                re.I,
+            ):
+                abolish = True
+            else:
+                abolish = False
             if abolish:
                 with self._lock:
                     self._soft_caps_abolished = True

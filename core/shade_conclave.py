@@ -439,7 +439,7 @@ class ShadeConclaveManager:
                 + (
                     "Speak directly in 1–3 crisp sentences with sovereign authority (zero *asterisk* actions)."
                     if is_hp
-                    else "Begin with `<shade-stance stance=\"accept|obey|negotiate|reluctant|refuse|rebel|appeal\"/>` then reply in 1–2 crisp sentences strictly in your voice (<= 65 words, zero *asterisk* actions, zero fluff)."
+                    else "Begin with at most one `<shade-stance stance=\"accept|obey|negotiate|reluctant|refuse|rebel|appeal\"/>` tag (never repeat it, never emit `<|...|>`), then reply in 1–2 crisp sentences strictly in your voice (<= 65 words, zero *asterisk* actions, zero fluff)."
                 )
             )
             try:

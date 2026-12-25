@@ -661,6 +661,31 @@ function CollapsibleTraceRail({
   );
 }
 
+export function sanitizeCelestiaDisplayText(text: string, isStreaming = false): string {
+  if (!text) return "";
+  let out = String(text);
+  // Strip Nemotron nested call blocks, argument/thought blocks, framing & special tokens
+  out = out.replace(/<\|open\|>\s*call\b[\s\S]*?<\|close\|>\s*call(?:\s*<\|sep\|>)?/gi, "");
+  out = out.replace(/<\|open\|>\s*(?:argument|thought)\b[\s\S]*?<\|close\|>\s*(?:argument|thought)(?:\s*<\|sep\|>)?/gi, "");
+  out = out.replace(/<\|open\|>\s*(?:call|argument)\b[\s\S]*$/gi, "");
+  out = out.replace(/<\|(?:open|close)\|>\s*(?:response|message|call|argument|thought)\b(?:\s*<\|sep\|>)?/gi, "");
+  out = out.replace(/<[|｜][a-zA-Z0-9_▁ -]{1,32}[|｜]>/gi, "");
+  // Strip DeepSeek DSML & legacy tool markup
+  out = out.replace(/<[|｜]+DSML[|｜]+[\s\S]*$/gi, "");
+  out = out.replace(/<[|｜]+tool[_▁ ]?calls?[_▁ ]?begin[|｜]+>[\s\S]*?<[|｜]+tool[_▁ ]?calls?[_▁ ]?end[|｜]+>/gi, "");
+  // Strip reasoning, stance, and meta XML tags
+  out = out.replace(/<think\b[^>]*>[\s\S]*?<\/think>\s*/gi, "");
+  out = out.replace(/<\/?think\b[^>]*>/gi, "");
+  out = out.replace(/<shade-stance\b[^>]*\/?>/gi, "");
+  out = out.replace(/<kiri-meta\b[^>]*\/?>/gi, "");
+  if (isStreaming) {
+    out = out.replace(/<think\b[^>]*>[\s\S]*$/gi, "");
+    out = out.replace(/<(?:shade-stance|kiri-meta|\/?think|[|｜])[^>\n]*$/gi, "");
+  }
+  out = out.replace(/\n{3,}/g, "\n\n").replace(/^\s+/, "");
+  return isStreaming ? out : out.trimEnd();
+}
+
 export function StreamingSurface({
   entityId,
   run,
@@ -683,7 +708,11 @@ export function StreamingSurface({
   const active = isStreaming || isWaitingFirstToken;
   const effectiveThinking = thinking ?? run?.streamThinking;
   const effectiveTraces = traces ?? run?.liveTraces;
-  const hasProse = Boolean(text && text.trim());
+  const displayText = useMemo(
+    () => sanitizeCelestiaDisplayText(text || "", isStreaming),
+    [text, isStreaming]
+  );
+  const hasProse = Boolean(displayText && displayText.trim());
   const tone = resolvePhaseTone(run?.phase, waitTier);
 
   const containerCls = reticle
@@ -755,7 +784,7 @@ export function StreamingSurface({
         ) : (
           <div className="max-w-[72ch]">
             {/* V2 Single Cursor Guarantee: passes streaming directly to MarkdownRenderer */}
-            <MarkdownRenderer content={text || ""} streaming={isStreaming} />
+            <MarkdownRenderer content={displayText} streaming={isStreaming} />
           </div>
         )}
 

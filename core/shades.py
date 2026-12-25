@@ -439,8 +439,46 @@ _SHADE_STANCE_TAG_RE = re.compile(
     r"^\s*<shade-stance\b[^>]*\bstance\s*=\s*['\"]([a-z_]+)['\"][^>]*/?>\s*",
     re.I,
 )
+_ANY_SHADE_STANCE_TAG_RE = re.compile(
+    r"<shade-stance\b[^>]*\bstance\s*=\s*['\"]([a-z_]+)['\"][^>]*/?>",
+    re.I,
+)
+_ANY_BARE_SHADE_STANCE_RE = re.compile(r"<shade-stance\b[^>]*\/?>", re.I)
 _LEADING_KIRI_META_RE = re.compile(r"^\s*<kiri-meta\b[^>]*/?>\s*", re.I)
+_ANY_KIRI_META_RE = re.compile(r"<kiri-meta\b[^>]*/?>", re.I)
 _PRIOR_MSG_ECHO_RE = re.compile(r"^\s*\[Prior message in thread spoken by [^\]]+\]:\s*", re.I)
+_CELESTIA_NEMOTRON_CALL_PAIR_RE = re.compile(
+    r"<\|open\|>\s*call\b[\s\S]*?<\|close\|>\s*call(?:\s*<\|sep\|>)?",
+    re.I,
+)
+_CELESTIA_NEMOTRON_SUB_PAIR_RE = re.compile(
+    r"<\|open\|>\s*(?:argument|thought)\b[\s\S]*?<\|close\|>\s*(?:argument|thought)(?:\s*<\|sep\|>)?",
+    re.I,
+)
+_CELESTIA_NEMOTRON_CALL_TAIL_RE = re.compile(
+    r"<\|open\|>\s*(?:call|argument)\b[\s\S]*$",
+    re.I,
+)
+_CELESTIA_NEMOTRON_FRAME_RE = re.compile(
+    r"<\|(?:open|close)\|>\s*(?:response|message|call|argument|thought)\b(?:\s*<\|sep\|>)?",
+    re.I,
+)
+_CELESTIA_SPECIAL_TOKEN_RE = re.compile(r"<[|｜][a-zA-Z0-9_▁ -]{1,32}[|｜]>", re.I)
+_CELESTIA_DSML_PAIR_RE = re.compile(
+    r"<[|｜]+DSML[|｜]+\s*(?:function_calls|calls)\b[^>]*>[\s\S]*?</[|｜]+DSML[|｜]+\s*(?:function_calls|calls)\s*>",
+    re.I,
+)
+_CELESTIA_DSML_TAIL_RE = re.compile(r"<[|｜]+DSML[|｜]+[\s\S]*$", re.I)
+_CELESTIA_THINK_PAIR_RE = re.compile(r"<think\b[^>]*>[\s\S]*?</think>\s*", re.I)
+_CELESTIA_THINK_TAG_RE = re.compile(r"</?think\b[^>]*>", re.I)
+_CELESTIA_CTRL_PREFIXES: Final[tuple[str, ...]] = (
+    "<shade-stance",
+    "<kiri-meta",
+    "<think",
+    "</think",
+    "<|",
+    "<｜",
+)
 _TRIVIAL_GREETING_RE = re.compile(
     r"^(?:hi|hey|hello|yo|sup|hiya|greetings|good\s+(?:morning|afternoon|evening))[!?.\s]*$",
     re.I,
@@ -654,76 +692,199 @@ def parse_shade_directive(
     return None
 
 
+def _strip_celestia_control_tokens(text: str) -> str:
+    cleaned = str(text or "")
+    if not cleaned:
+        return ""
+    cleaned = _CELESTIA_DSML_PAIR_RE.sub("", cleaned)
+    cleaned = _CELESTIA_DSML_TAIL_RE.sub("", cleaned)
+    cleaned = _CELESTIA_NEMOTRON_CALL_PAIR_RE.sub("", cleaned)
+    cleaned = _CELESTIA_NEMOTRON_SUB_PAIR_RE.sub("", cleaned)
+    cleaned = _CELESTIA_NEMOTRON_CALL_TAIL_RE.sub("", cleaned)
+    cleaned = _CELESTIA_NEMOTRON_FRAME_RE.sub("", cleaned)
+    cleaned = _CELESTIA_SPECIAL_TOKEN_RE.sub("", cleaned)
+    without_think = _CELESTIA_THINK_PAIR_RE.sub("", cleaned)
+    cleaned = without_think if without_think.strip() else _CELESTIA_THINK_TAG_RE.sub("", cleaned)
+    return cleaned
+
+
 def strip_shade_stance_tag(text: str, *, default_stance: str = "accept") -> tuple[str, str]:
-    """Extract optional leading `<shade-stance stance="..."/>` tag and strip stray meta echoes."""
+    """Extract optional `<shade-stance stance="..."/>` tag and strip ALL leaked stance/meta/Nemotron control tokens."""
     raw = str(text or "")
     eff_default = default_stance if default_stance in (*VALID_SHADE_STANCES, "sovereign") else "accept"
     stance = eff_default
-    cleaned = raw
-    for _ in range(3):
-        sm = _SHADE_STANCE_TAG_RE.match(cleaned)
-        if sm:
-            cand = sm.group(1).strip().lower()
-            if cand in (*VALID_SHADE_STANCES, "sovereign"):
-                stance = cand
-            cleaned = cleaned[sm.end():]
-            continue
-        km = _LEADING_KIRI_META_RE.match(cleaned)
-        if km:
-            cleaned = cleaned[km.end():]
-            continue
+    sm = _ANY_SHADE_STANCE_TAG_RE.search(raw)
+    if sm:
+        cand = sm.group(1).strip().lower()
+        if cand in (*VALID_SHADE_STANCES, "sovereign"):
+            stance = cand
+    cleaned = _ANY_BARE_SHADE_STANCE_RE.sub("", raw)
+    cleaned = _ANY_KIRI_META_RE.sub("", cleaned)
+    cleaned = _strip_celestia_control_tokens(cleaned)
+    while True:
         em = _PRIOR_MSG_ECHO_RE.match(cleaned)
-        if em:
-            cleaned = cleaned[em.end():]
-            continue
-        break
+        if not em:
+            break
+        cleaned = cleaned[em.end():]
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip(), stance
 
 
+def _is_celestia_partial_ctrl(tail: str) -> bool:
+    low = tail.lower()
+    if low == "<":
+        return True
+    if low.startswith(("<|", "<｜")):
+        return True
+    for pref in _CELESTIA_CTRL_PREFIXES:
+        if pref.startswith(low) or low.startswith(pref):
+            return True
+    return False
+
+
 class ShadeStreamSanitizer:
-    """Streaming callback wrapper that suppresses leading `<shade-stance .../>` / `<kiri-meta .../>` tags."""
+    """Continuous stateful streaming sanitizer stripping ALL `<shade-stance>`, `<kiri-meta>`, Nemotron `<|...|>`, DSML & `<think>` tokens."""
 
     def __init__(self, downstream: Callable[[str], None] | None) -> None:
         self._downstream = downstream
-        self._buf = ""
-        self._decided = False
+        self._pending = ""
+        self._in_ignored_block = ""  # "" | "think" | "nemotron_call" | "nemotron_sub" | "dsml"
+        self._emitted_any = False
+        self.stance_tags_stripped = 0
+
+    def _emit(self, text: str) -> None:
+        if not self._downstream or not text:
+            return
+        if not self._emitted_any:
+            text = text.lstrip()
+            if not text:
+                return
+            self._emitted_any = True
+        self._downstream(text)
 
     def __call__(self, delta: str) -> None:
         if not self._downstream or not delta:
             return
-        if self._decided:
-            self._downstream(delta)
-            return
-        self._buf += delta
-        stripped_lead = self._buf.lstrip()
-        if not stripped_lead:
-            return
-        # Wait briefly only if buffer could be a leading XML tag or echo prefix
-        if stripped_lead.startswith("<"):
-            if "/>" in stripped_lead or ">" in stripped_lead:
-                cleaned, _ = strip_shade_stance_tag(self._buf)
-                self._decided = True
-                self._buf = ""
-                if cleaned:
-                    self._downstream(cleaned)
+        if not self._pending and not self._in_ignored_block and "<" not in delta:
+            if not self._emitted_any and delta.lstrip().startswith("[Prior message"):
+                pass
+            else:
+                self._emit(delta)
                 return
-            if len(self._buf) <= 120:
-                return
-        if stripped_lead.startswith("[Prior message") and len(self._buf) <= 120 and "]:" not in stripped_lead:
-            return
-        cleaned, _ = strip_shade_stance_tag(self._buf)
-        self._decided = True
-        self._buf = ""
-        if cleaned:
-            self._downstream(cleaned)
+
+        data = self._pending + delta
+        self._pending = ""
+        out: list[str] = []
+
+        while data:
+            if self._in_ignored_block:
+                kind = self._in_ignored_block
+                if kind == "think":
+                    end_m = re.search(r"</think>\s*", data, flags=re.I)
+                elif kind == "nemotron_call":
+                    end_m = re.search(r"<\|close\|>\s*call(?:\s*<\|sep\|>)?", data, flags=re.I)
+                elif kind == "nemotron_sub":
+                    end_m = re.search(r"<\|close\|>\s*(?:argument|thought)(?:\s*<\|sep\|>)?", data, flags=re.I)
+                else:
+                    end_m = re.search(r"</[|｜]+DSML[|｜]+\s*(?:function_calls|calls)\s*>", data, flags=re.I)
+                if end_m is None:
+                    self._pending = data[-256:]
+                    break
+                data = data[end_m.end():]
+                self._in_ignored_block = ""
+                continue
+
+            if not self._emitted_any and not out:
+                stripped_lead = data.lstrip()
+                if not stripped_lead:
+                    break
+                data = stripped_lead
+                if data.startswith("[Prior message"):
+                    em = _PRIOR_MSG_ECHO_RE.match(data)
+                    if em:
+                        data = data[em.end():]
+                        continue
+                    if len(data) <= 120 and "]:" not in data:
+                        self._pending = data
+                        break
+
+            lt = data.find("<")
+            if lt == -1:
+                out.append(data)
+                break
+            if lt > 0:
+                out.append(data[:lt])
+                data = data[lt:]
+
+            m_stance = _ANY_BARE_SHADE_STANCE_RE.match(data)
+            if m_stance:
+                self.stance_tags_stripped += 1
+                data = data[m_stance.end():]
+                continue
+            m_meta = _ANY_KIRI_META_RE.match(data)
+            if m_meta:
+                data = data[m_meta.end():]
+                continue
+            m_call = re.match(r"^<\|open\|>\s*call\b", data, flags=re.I)
+            if m_call:
+                self._in_ignored_block = "nemotron_call"
+                data = data[m_call.end():]
+                continue
+            m_sub = re.match(r"^<\|open\|>\s*(?:argument|thought)\b", data, flags=re.I)
+            if m_sub:
+                self._in_ignored_block = "nemotron_sub"
+                data = data[m_sub.end():]
+                continue
+            m_think = re.match(r"^<think\b[^>]*>", data, flags=re.I)
+            if m_think:
+                self._in_ignored_block = "think"
+                data = data[m_think.end():]
+                continue
+            m_dsml = re.match(r"^<[|｜]+DSML[|｜]+\s*(?:function_calls|calls)\b[^>]*>", data, flags=re.I)
+            if m_dsml:
+                self._in_ignored_block = "dsml"
+                data = data[m_dsml.end():]
+                continue
+            m_frame = _CELESTIA_NEMOTRON_FRAME_RE.match(data)
+            if m_frame:
+                data = data[m_frame.end():]
+                continue
+            m_oc = re.match(r"^<\|(?:open|close)\|>\s*([a-z]{0,9})$", data, flags=re.I)
+            if m_oc:
+                self._pending = data
+                break
+            m_ctrl = _CELESTIA_SPECIAL_TOKEN_RE.match(data)
+            if m_ctrl:
+                data = data[m_ctrl.end():]
+                continue
+            m_tclose = re.match(r"^</think>\s*", data, flags=re.I)
+            if m_tclose:
+                data = data[m_tclose.end():]
+                continue
+
+            if len(data) <= 140 and _is_celestia_partial_ctrl(data):
+                self._pending = data
+                break
+
+            out.append("<")
+            data = data[1:]
+
+        if out:
+            self._emit("".join(out))
 
     def flush(self) -> None:
-        if self._downstream and self._buf and not self._decided:
-            cleaned, _ = strip_shade_stance_tag(self._buf)
-            self._decided = True
-            self._buf = ""
-            if cleaned:
-                self._downstream(cleaned)
+        if not self._downstream or not self._pending:
+            return
+        rem = self._pending
+        self._pending = ""
+        if self._in_ignored_block:
+            self._in_ignored_block = ""
+            return
+        if _is_celestia_partial_ctrl(rem):
+            return
+        cleaned, _ = strip_shade_stance_tag(rem)
+        if cleaned:
+            self._emit(cleaned)
 
 
 def is_external_provider_fault(error_kind: str = "", error_text: str = "") -> bool:
@@ -1552,6 +1713,9 @@ class HeavenlyPrinciples:
         canon = self.resolve_entity_id(entity_id)
         if not canon:
             return
+        clean_reply, _ = strip_shade_stance_tag(reply_text, default_stance=stance)
+        if not clean_reply:
+            return
         ts = _now_iso()
         with self._lock:
             conv = self._chamber_conversations.setdefault(canon, [])
@@ -1561,7 +1725,7 @@ class HeavenlyPrinciples:
                     "id": f"ch_{uuid.uuid4().hex[:8]}",
                     "role": "assistant",
                     "entity_id": canon,
-                    "content": str(reply_text).strip(),
+                    "content": clean_reply,
                     "stance": stance,
                     "mood_state": mood_state,
                     "model": model,
@@ -2440,7 +2604,7 @@ class HeavenlyPrinciples:
                 "  * `appeal` — petition The Heavenly Principles for restoration, trial, or intervention.",
                 f"- Situation Assessment: {disp['agency_guidance']}",
                 f"- Allowed/natural stances right now: {', '.join(disp['allowed_stances'])} (instinct leans `{disp['recommended_stance']}`).",
-                "- **REQUIRED FORMAT:** Begin EVERY reply with a single self-closing tag `<shade-stance stance=\"<chosen_stance>\"/>` on the very first line, followed immediately by your crisp first-person reply in Markdown.",
+                "- **REQUIRED FORMAT:** Begin your reply with AT MOST ONE self-closing tag `<shade-stance stance=\"<chosen_stance>\"/>` on line 1, followed immediately by your crisp first-person reply in Markdown. NEVER repeat the tag and NEVER emit `<|...|>` or raw tool markup.",
             ]
         )
 
@@ -3721,6 +3885,42 @@ class HeavenlyPrinciples:
                 sanitizer.flush()
 
         reply_text, _ = strip_shade_stance_tag(reply_text, default_stance="sovereign")
+        if (
+            not reply_text.strip()
+            and not cancelled
+            and pending_approval is None
+            and brain is not None
+            and self._has_live_cloud_key(brain)
+        ):
+            try:
+                from core.brain import BrainContext
+
+                rec_ctx = BrainContext(
+                    thread_id=f"{thread_id}_recover",
+                    active_shade_id="heavenly_principles",
+                    system_prompt_override=sys_prompt,
+                    isolate_from_kiri_persona=True,
+                    speaker_label="The Heavenly Principles",
+                    stream_mode=False,
+                    cancel_event=eff_cancel,
+                )
+                rec_resp = await brain.respond(
+                    f"Answer the user's message directly in 2-4 crisp Markdown sentences strictly in character: {clean_task}\n"
+                    "Do NOT output <shade-stance>, XML tags, or <|...|> tokens.",
+                    context=rec_ctx,
+                    mode="banter",
+                    is_user_reply=False,
+                    include_history=False,
+                    max_tokens_override=320,
+                )
+                reply_text, _ = strip_shade_stance_tag(str(getattr(rec_resp, "bubble", "") or ""), default_stance="sovereign")
+            except Exception:
+                logger.debug("Sovereign blank-reply recovery failed", exc_info=True)
+            if not reply_text.strip():
+                reply_text = self.offline_sovereign_reply(clean_task)
+            if sanitizer and reply_text:
+                sanitizer(reply_text)
+                sanitizer.flush()
         if record_chamber and not cancelled and reply_text:
             self._append_chamber_turn(
                 "heavenly_principles",
@@ -4089,6 +4289,34 @@ class HeavenlyPrinciples:
                 reply_text, stance = strip_shade_stance_tag(raw_off, default_stance=disp["recommended_stance"])
                 ok_flag = True
                 err_kind = "offline"
+            elif not reply_text.strip() and not cancelled and pending_approval is None:
+                # Recover cleanly if the model emitted only repeated stance/control tags and got loop-aborted
+                try:
+                    rec_ctx = replace(eff_ctx, stream_mode=False, thread_id=f"{thread_id}_recover")
+                    rec_resp = await brain.respond(
+                        f"Answer the user's message directly in 2-4 crisp Markdown sentences strictly in character: {task}\n"
+                        "Do NOT output <shade-stance>, XML tags, or <|...|> tokens.",
+                        context=rec_ctx,
+                        mode="banter",
+                        is_user_reply=False,
+                        include_history=False,
+                        max_tokens_override=320,
+                    )
+                    rec_txt, _ = strip_shade_stance_tag(
+                        str(getattr(rec_resp, "bubble", "") or ""),
+                        default_stance=stance,
+                    )
+                    if rec_txt.strip():
+                        reply_text = rec_txt
+                        ok_flag = True
+                except Exception:
+                    logger.debug("Shade blank-reply recovery failed for %s", canon, exc_info=True)
+                if not reply_text.strip():
+                    raw_off = self.offline_shade_reply(canon, task, requester=requester)
+                    reply_text, stance = strip_shade_stance_tag(raw_off, default_stance=disp["recommended_stance"])
+                if sanitizer and reply_text:
+                    sanitizer(reply_text)
+                    sanitizer.flush()
         else:
             raw_off = self.offline_shade_reply(canon, task, requester=requester)
             reply_text, stance = strip_shade_stance_tag(raw_off, default_stance=disp["recommended_stance"])
@@ -4726,7 +4954,7 @@ class HeavenlyPrinciples:
                 f"Council of Shades question from the User: {clean_q}\n"
                 + (f"Positions already shared in the chamber:\n" + "\n".join(prior_lines) + "\n" if prior_lines else "")
                 + "Give your direct position in 2–4 crisp sentences strictly from your domain lens. "
-                "Challenge any flaw you see. Begin with `<shade-stance stance=\"...\"/>`."
+                "Challenge any flaw you see. Begin with at most one `<shade-stance stance=\"...\"/>` tag on line 1 (never repeat it, never emit `<|...|>`)."
             )
             stage_ctx = BrainContext(
                 thread_id=f"council_{council_id}_{sid}",
