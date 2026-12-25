@@ -5,6 +5,7 @@ import base64
 import inspect
 import json
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -1840,6 +1841,120 @@ async def _json_body(request: Request) -> dict[str, Any]:
         return {}
 
 
+def _safe_int_param(
+    raw: Any,
+    *,
+    default: int,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    if raw is None or isinstance(raw, bool) or isinstance(raw, float):
+        val = default
+    elif isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            val = default
+        else:
+            try:
+                val = int(s)
+            except ValueError:
+                val = default
+    else:
+        val = default
+    if min_value is not None:
+        val = max(min_value, val)
+    if max_value is not None:
+        val = min(max_value, val)
+    return val
+
+
+def _safe_float_param(
+    raw: Any,
+    *,
+    default: float,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
+    if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        val = default
+    elif isinstance(raw, str) and not raw.strip():
+        val = default
+    else:
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            val = default
+        if not math.isfinite(val):
+            val = default
+    if min_value is not None:
+        val = max(min_value, val)
+    if max_value is not None:
+        val = min(max_value, val)
+    return val
+
+
+def _parse_strict_int(
+    raw: Any,
+    *,
+    field: str,
+    default: int | None = None,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        if default is not None:
+            val = default
+        else:
+            raise ValueError(f"Invalid {field}: expected integer")
+    elif isinstance(raw, bool) or isinstance(raw, float):
+        raise ValueError(f"Invalid {field}: expected integer")
+    elif isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str):
+        try:
+            val = int(raw.strip())
+        except ValueError as exc:
+            raise ValueError(f"Invalid {field}: expected integer") from exc
+    else:
+        raise ValueError(f"Invalid {field}: expected integer")
+    if min_value is not None:
+        val = max(min_value, val)
+    if max_value is not None:
+        val = min(max_value, val)
+    return val
+
+
+def _parse_strict_float(
+    raw: Any,
+    *,
+    field: str,
+    default: float | None = None,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        if default is not None:
+            val = default
+        else:
+            raise ValueError(f"Invalid {field}: expected finite number")
+    elif isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        raise ValueError(f"Invalid {field}: expected finite number")
+    else:
+        try:
+            val = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid {field}: expected finite number") from exc
+        if not math.isfinite(val):
+            raise ValueError(f"Invalid {field}: expected finite number")
+    if min_value is not None:
+        val = max(min_value, val)
+    if max_value is not None:
+        val = min(max_value, val)
+    return val
+
+
 def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
     """Create the Starlette ASGI application for Kiri Workbench REST API + static React SPA."""
     cfg = wctx.config or {}
@@ -2355,7 +2470,10 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         if not mem or not hasattr(mem, "list_thread_messages"):
             return JSONResponse({"ok": False, "error": "Memory unavailable"}, status_code=503)
         body = await _json_body(request)
-        keep_count = max(0, int(body.get("keep_count", 0)))
+        try:
+            keep_count = _parse_strict_int(body.get("keep_count"), field="keep_count", default=0, min_value=0)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
         def _truncate_sync() -> list[dict[str, Any]]:
             existing = mem.list_thread_messages(tid, limit=1000)
@@ -3140,7 +3258,16 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             if not content:
                 return JSONResponse({"ok": False, "error": "Memory content required"}, status_code=400)
             category = str(body.get("category") or "facts").strip()
-            importance = max(1, min(10, int(body.get("importance") or 6)))
+            try:
+                importance = _parse_strict_int(
+                    body.get("importance"),
+                    field="importance",
+                    default=6,
+                    min_value=1,
+                    max_value=10,
+                )
+            except ValueError as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
             pinned = bool(body.get("pinned", False))
 
             def _create_mem_sync() -> dict[str, Any]:
@@ -3215,6 +3342,17 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": bool(ok), "id": mid})
 
         body = await _json_body(request)
+        parsed_importance: int | None = None
+        if "importance" in body:
+            try:
+                parsed_importance = _parse_strict_int(
+                    body["importance"],
+                    field="importance",
+                    min_value=1,
+                    max_value=10,
+                )
+            except ValueError as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
         def _update_mem_sync() -> dict[str, Any] | None:
             if "pinned" in body and hasattr(mem, "pin_memory"):
@@ -3224,7 +3362,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 kw: dict[str, Any] = {}
                 for k in ("content", "category", "importance", "pinned"):
                     if k in body and k in sig.parameters:
-                        kw[k] = body[k]
+                        kw[k] = parsed_importance if (k == "importance" and parsed_importance is not None) else body[k]
                 res = mem.update_memory(mid, **kw)
                 if isinstance(res, Mapping):
                     return dict(res)
@@ -3243,9 +3381,9 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                     if "category" in body and str(body["category"]).strip():
                         sets.append("category = ?")
                         vals.append(str(body["category"]).strip())
-                    if "importance" in body:
+                    if parsed_importance is not None:
                         sets.append("importance = ?")
-                        vals.append(max(1, min(10, int(body["importance"]))))
+                        vals.append(parsed_importance)
                     if "pinned" in body:
                         if "pinned" in cols:
                             sets.append("pinned = ?")
@@ -3364,12 +3502,18 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         if not mgr or not hasattr(mgr, "create_skill"):
             return JSONResponse({"ok": False, "error": "Skill manager unavailable"}, status_code=503)
         body = await _json_body(request)
-        skill = mgr.create_skill(
-            name=str(body.get("name") or "Custom Skill"),
-            description=str(body.get("description") or ""),
-            instructions=str(body.get("instructions") or ""),
-            triggers=body.get("triggers") if isinstance(body.get("triggers"), list) else [],
-        )
+        raw_triggers = body.get("triggers")
+        if raw_triggers is not None and not isinstance(raw_triggers, list):
+            return JSONResponse({"ok": False, "error": "triggers must be a list of strings"}, status_code=400)
+        try:
+            skill = mgr.create_skill(
+                name=str(body.get("name") or "Custom Skill"),
+                description=str(body.get("description") or ""),
+                instructions=str(body.get("instructions") or ""),
+                triggers=raw_triggers if isinstance(raw_triggers, list) else [],
+            )
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         return JSONResponse({"ok": True, "skill": skill})
 
     async def api_skill_item(request: Request) -> JSONResponse:
@@ -3384,14 +3528,22 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": bool(ok), "slug": slug})
 
         body = await _json_body(request)
+        raw_triggers = body.get("triggers")
+        if raw_triggers is not None and not isinstance(raw_triggers, list):
+            return JSONResponse({"ok": False, "error": "triggers must be a list of strings"}, status_code=400)
         if hasattr(mgr, "edit_skill"):
-            updated = mgr.edit_skill(
-                slug,
-                name=body.get("name"),
-                description=body.get("description"),
-                instructions=body.get("instructions"),
-                triggers=body.get("triggers") if isinstance(body.get("triggers"), list) else None,
-            )
+            try:
+                updated = mgr.edit_skill(
+                    slug,
+                    name=body.get("name"),
+                    description=body.get("description"),
+                    instructions=body.get("instructions"),
+                    triggers=raw_triggers if isinstance(raw_triggers, list) else None,
+                )
+            except KeyError:
+                return JSONResponse({"ok": False, "error": f"Skill not found: {slug}"}, status_code=404)
+            except ValueError as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
             if updated is None:
                 return JSONResponse({"ok": False, "error": f"Skill not found: {slug}"}, status_code=404)
             return JSONResponse({"ok": True, "skill": updated})
@@ -3404,16 +3556,19 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         next_desc = str(body.get("description") if body.get("description") is not None else base.get("description") or "")
         next_inst = str(body.get("instructions") if body.get("instructions") is not None else base.get("instructions") or "")
         next_trig = (
-            [str(t) for t in body["triggers"] if str(t).strip()]
-            if isinstance(body.get("triggers"), list)
+            [str(t) for t in raw_triggers if str(t).strip()]
+            if isinstance(raw_triggers, list)
             else list(base.get("triggers") or [])
         )
-        saved = mgr.create_skill(
-            name=next_name,
-            description=next_desc,
-            instructions=next_inst,
-            triggers=next_trig,
-        )
+        try:
+            saved = mgr.create_skill(
+                name=next_name,
+                description=next_desc,
+                instructions=next_inst,
+                triggers=next_trig,
+            )
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         if saved.get("slug") != slug and hasattr(mgr, "delete_skill"):
             mgr.delete_skill(slug)
         return JSONResponse({"ok": True, "skill": saved})
@@ -4055,10 +4210,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
     async def api_workspace_tree(request: Request) -> JSONResponse:
         raw_ws = str(request.query_params.get("workspace") or "").strip() or None
         raw_sub = str(request.query_params.get("path") or "").strip()
-        try:
-            depth = max(1, min(4, int(request.query_params.get("depth") or 2)))
-        except ValueError:
-            depth = 2
+        depth = _safe_int_param(request.query_params.get("depth"), default=2, min_value=1, max_value=4)
         ws_root = _resolve_workspace_root(wctx, raw_ws)
         if raw_sub:
             resolved = _resolve_workspace_file_path(ws_root, raw_sub)
@@ -4189,7 +4341,16 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": False, "error": "Missing command"}, status_code=400)
         raw_ws = str(body.get("workspace") or "").strip() or None
         ws_root = _resolve_workspace_root(wctx, raw_ws)
-        timeout_s = max(1.0, min(120.0, float(body.get("timeout") or 30.0)))
+        try:
+            timeout_s = _parse_strict_float(
+                body.get("timeout"),
+                field="timeout",
+                default=30.0,
+                min_value=1.0,
+                max_value=120.0,
+            )
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
         def _run_sync() -> dict[str, Any]:
             if sys.platform == "win32":
@@ -4588,7 +4749,10 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": True, "results": []})
         scope = str(body.get("scope") or "all").strip() or "all"
         raw_ws = str(body.get("workspace") or "").strip() or None
-        top_k = max(1, min(30, int(body.get("top_k") or 10)))
+        try:
+            top_k = _parse_strict_int(body.get("top_k"), field="top_k", default=10, min_value=1, max_value=30)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         ws_path = str(_resolve_workspace_root(wctx, raw_ws)) if raw_ws else None
         try:
             sig = inspect.signature(idx.search)
@@ -4787,7 +4951,16 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         depth = str(body.get("depth") or "standard").strip().lower()
         if depth not in ("standard", "deep"):
             depth = "standard"
-        max_sources = max(2, min(20, int(body.get("max_sources") or 10)))
+        try:
+            max_sources = _parse_strict_int(
+                body.get("max_sources"),
+                field="max_sources",
+                default=10,
+                min_value=2,
+                max_value=20,
+            )
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         tid = str(body.get("thread_id") or (getattr(wctx.state, "active_thread_id", "default") if wctx.state else "default"))
 
         async def _on_artifact(art: Mapping[str, Any]) -> None:
@@ -4922,13 +5095,17 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         ws_raw = str(body.get("workspace_path") or body.get("workspace") or "").strip()
         if not ws_raw and wctx.state is not None:
             ws_raw = str(getattr(wctx.state, "active_workspace_path", "") or "")
+        try:
+            cadence_s = _parse_strict_int(body.get("cadence_s"), field="cadence_s", default=1800, min_value=30)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         created = await asyncio.to_thread(
             me.create_mission,
             name,
             goal,
             objective_criteria=str(body.get("objective_criteria") or ""),
             workspace_path=ws_raw,
-            cadence_s=max(30, int(body.get("cadence_s") or 1800)),
+            cadence_s=cadence_s,
             status=str(body.get("status") or "active"),
         )
         return JSONResponse({"ok": True, "mission": _to_jsonable(created)})
@@ -4944,6 +5121,11 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": bool(deleted), "id": mid})
         body = await _json_body(request)
         allowed = {k: v for k, v in body.items() if k in ("name", "goal", "objective_criteria", "workspace_path", "cadence_s", "status", "scratchpad_md")}
+        if "cadence_s" in allowed and allowed["cadence_s"] is not None:
+            try:
+                allowed["cadence_s"] = _parse_strict_int(allowed["cadence_s"], field="cadence_s", min_value=30)
+            except ValueError as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         updated = await asyncio.to_thread(me.update_mission, mid, **allowed)
         if updated is None:
             return JSONResponse({"ok": False, "error": f"Mission not found: {mid}"}, status_code=404)
@@ -4971,7 +5153,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": True, "findings": []})
         raw_mid = str(request.query_params.get("mission_id") or "").strip()
         mid: Any = int(raw_mid) if raw_mid.isdigit() else (raw_mid or None)
-        limit = max(1, min(100, int(request.query_params.get("limit") or 40)))
+        limit = _safe_int_param(request.query_params.get("limit"), default=40, min_value=1, max_value=100)
         findings = await asyncio.to_thread(me.list_findings, mid, limit=limit)
         return JSONResponse({"ok": True, "findings": _to_jsonable(findings)})
 
@@ -5062,7 +5244,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                     "stats": {"total_fixes": 0, "total_playbooks": 0, "total_nodes": 0, "total_edges": 0},
                 }
             )
-        limit_nodes = max(10, min(150, int(request.query_params.get("limit") or 60)))
+        limit_nodes = _safe_int_param(request.query_params.get("limit"), default=60, min_value=10, max_value=150)
         snap = await asyncio.to_thread(ee.get_graph_snapshot, limit_nodes=limit_nodes)
         snap_d = _to_jsonable(snap) if isinstance(snap, Mapping) else {}
         return JSONResponse({"ok": True, "available": True, **snap_d})
@@ -5088,7 +5270,10 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         body = await _json_body(request)
         query = str(body.get("query") or "").strip()
         ws = str(body.get("workspace") or "").strip() or None
-        limit = max(1, min(30, int(body.get("limit") or 8)))
+        try:
+            limit = _parse_strict_int(body.get("limit"), field="limit", default=8, min_value=1, max_value=30)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         res = await asyncio.to_thread(ee.query_experience, query, workspace_scope=ws, limit=limit)
         res_d = _to_jsonable(res) if isinstance(res, Mapping) else {}
         return JSONResponse({"ok": True, "query": query, **res_d})
@@ -5199,7 +5384,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         if request.method == "GET":
             raw_ws = str(request.query_params.get("workspace") or "").strip() or None
             ws_f = str(_resolve_workspace_root(wctx, raw_ws)) if raw_ws else None
-            limit = max(1, min(100, int(request.query_params.get("limit") or 30)))
+            limit = _safe_int_param(request.query_params.get("limit"), default=30, min_value=1, max_value=100)
             items = await asyncio.to_thread(cm.list_checkpoints, ws_f, limit=limit)
             return JSONResponse({"ok": True, "available": True, "checkpoints": _to_jsonable(items)})
         body = await _json_body(request)
@@ -5259,8 +5444,13 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         if re_eng is None:
             return JSONResponse({"ok": True, "available": False, "snapshots": []})
         kind = str(request.query_params.get("kind") or "").strip() or None
-        since_hours = max(0.5, min(24.0 * 365, float(request.query_params.get("since_hours") or 24.0)))
-        limit = max(1, min(200, int(request.query_params.get("limit") or 60)))
+        since_hours = _safe_float_param(
+            request.query_params.get("since_hours"),
+            default=24.0,
+            min_value=0.5,
+            max_value=24.0 * 365,
+        )
+        limit = _safe_int_param(request.query_params.get("limit"), default=60, min_value=1, max_value=200)
         items = await asyncio.to_thread(re_eng.get_timeline, kind=kind, since_hours=since_hours, limit=limit)
         return JSONResponse({"ok": True, "available": True, "snapshots": _to_jsonable(items)})
 
@@ -5270,8 +5460,13 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": True, "results": []})
         q = str(request.query_params.get("q") or request.query_params.get("query") or "").strip()
         kind = str(request.query_params.get("kind") or "").strip() or None
-        since_hours = max(0.5, min(24.0 * 365, float(request.query_params.get("since_hours") or 168.0)))
-        limit = max(1, min(100, int(request.query_params.get("limit") or 20)))
+        since_hours = _safe_float_param(
+            request.query_params.get("since_hours"),
+            default=168.0,
+            min_value=0.5,
+            max_value=24.0 * 365,
+        )
+        limit = _safe_int_param(request.query_params.get("limit"), default=20, min_value=1, max_value=100)
         if not q:
             items = await asyncio.to_thread(re_eng.get_timeline, kind=kind, since_hours=since_hours, limit=limit)
             return JSONResponse({"ok": True, "query": "", "results": _to_jsonable(items)})
@@ -5282,7 +5477,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         re_eng = _resolve_recall_engine(wctx)
         if re_eng is None:
             return JSONResponse({"ok": True, "items": []})
-        limit = max(1, min(100, int(request.query_params.get("limit") or 30)))
+        limit = _safe_int_param(request.query_params.get("limit"), default=30, min_value=1, max_value=100)
         items = await asyncio.to_thread(re_eng.get_clipboard_history, limit=limit)
         return JSONResponse({"ok": True, "items": _to_jsonable(items)})
 
@@ -5290,7 +5485,12 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         re_eng = _resolve_recall_engine(wctx)
         if re_eng is None:
             return JSONResponse({"ok": True, "summary": {"total_snapshots": 0, "by_kind": {}, "top_apps": [], "top_domains": [], "recent_highlights": []}})
-        hours = max(0.5, min(24.0 * 365, float(request.query_params.get("hours") or 24.0)))
+        hours = _safe_float_param(
+            request.query_params.get("hours"),
+            default=24.0,
+            min_value=0.5,
+            max_value=24.0 * 365,
+        )
         summary = await asyncio.to_thread(re_eng.summarize_activity, hours=hours)
         return JSONResponse({"ok": True, "summary": _to_jsonable(summary)})
 
@@ -5303,14 +5503,17 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         content = str(body.get("content") or "").strip()
         if not content:
             return JSONResponse({"ok": False, "error": "Missing snapshot content"}, status_code=400)
-        row = await asyncio.to_thread(
-            re_eng.record_snapshot,
-            kind,
-            content,
-            app_name=str(body.get("app_name") or ""),
-            window_title=str(body.get("window_title") or ""),
-            url=str(body.get("url") or ""),
-        )
+        try:
+            row = await asyncio.to_thread(
+                re_eng.record_snapshot,
+                kind,
+                content,
+                app_name=str(body.get("app_name") or ""),
+                window_title=str(body.get("window_title") or ""),
+                url=str(body.get("url") or ""),
+            )
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         return JSONResponse({"ok": True, "snapshot": _to_jsonable(row)})
 
     # --- App Studio ---
@@ -5417,7 +5620,16 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": False, "error": "GoalPlannerEngine unavailable"}, status_code=503)
         pid = str(request.path_params.get("plan_id") or "").strip()
         body = await _json_body(request)
-        max_parallel = max(1, min(6, int(body.get("max_parallel") or 3)))
+        try:
+            max_parallel = _parse_strict_int(
+                body.get("max_parallel"),
+                field="max_parallel",
+                default=3,
+                min_value=1,
+                max_value=6,
+            )
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         try:
             res = planner.execute_plan(pid, max_parallel=max_parallel)
             if inspect.isawaitable(res):
@@ -5468,7 +5680,12 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                     },
                 }
             )
-        hours = max(1.0, min(24.0 * 365, float(request.query_params.get("hours") or 168.0)))
+        hours = _safe_float_param(
+            request.query_params.get("hours"),
+            default=168.0,
+            min_value=1.0,
+            max_value=24.0 * 365,
+        )
         analytics = await asyncio.to_thread(tel.get_analytics, hours=hours)
         return JSONResponse({"ok": True, "available": True, "analytics": _to_jsonable(analytics)})
 
@@ -5487,7 +5704,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         rb = _resolve_remote_bridge(wctx)
         if rb is None:
             return JSONResponse({"ok": True, "available": False, "info": {}})
-        port = int(request.url.port or 8768)
+        port = _safe_int_param(request.url.port, default=8768, min_value=1, max_value=65535)
         info = await asyncio.to_thread(rb.get_remote_info, port=port)
         return JSONResponse({"ok": True, "available": True, "info": _to_jsonable(info)})
 
@@ -5498,8 +5715,11 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         body = await _json_body(request)
         sig = inspect.signature(rb.configure)
         kw = {k: v for k, v in body.items() if k in sig.parameters}
-        await asyncio.to_thread(rb.configure, **kw)
-        port = int(request.url.port or 8768)
+        try:
+            await asyncio.to_thread(rb.configure, **kw)
+        except (ValueError, TypeError) as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        port = _safe_int_param(request.url.port, default=8768, min_value=1, max_value=65535)
         info = await asyncio.to_thread(rb.get_remote_info, port=port)
         return JSONResponse({"ok": True, "info": _to_jsonable(info)})
 
@@ -5525,8 +5745,11 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         problem = str(body.get("problem") or body.get("question") or body.get("prompt") or "").strip()
         if not problem:
             return JSONResponse({"ok": False, "error": "Missing reasoning problem"}, status_code=400)
-        branches = max(2, min(5, int(body.get("branches") or 3)))
-        depth = max(1, min(3, int(body.get("depth") or 2)))
+        try:
+            branches = _parse_strict_int(body.get("branches"), field="branches", default=3, min_value=2, max_value=5)
+            depth = _parse_strict_int(body.get("depth"), field="depth", default=2, min_value=1, max_value=3)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         verify_code = bool(body.get("verify_code", True))
         raw_ws = str(body.get("workspace") or "").strip() or None
         ws_root = str(_resolve_workspace_root(wctx, raw_ws))
@@ -5648,7 +5871,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         eng = _resolve_celestia_reasoner(wctx)
         if eng is None:
             return JSONResponse({"ok": True, "available": False, "runs": []})
-        limit = max(1, min(50, int(request.query_params.get("limit") or 20)))
+        limit = _safe_int_param(request.query_params.get("limit"), default=20, min_value=1, max_value=50)
         runs = eng.list_runs(limit=limit) if hasattr(eng, "list_runs") else []
         return JSONResponse({"ok": True, "available": True, "runs": _to_jsonable(runs)})
 
@@ -5742,7 +5965,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         arena = _resolve_simulation_arena(wctx)
         if arena is None:
             return JSONResponse({"ok": True, "available": False, "runs": []})
-        limit = max(1, min(50, int(request.query_params.get("limit") or 20)))
+        limit = _safe_int_param(request.query_params.get("limit"), default=20, min_value=1, max_value=50)
         runs = arena.list_runs(limit=limit) if hasattr(arena, "list_runs") else []
         return JSONResponse({"ok": True, "available": True, "runs": _to_jsonable(runs)})
 
@@ -5752,7 +5975,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": True, "available": False, "predictions": [], "weights": []})
         raw_ws = str(request.query_params.get("workspace") or "").strip() or None
         ws_root = str(_resolve_workspace_root(wctx, raw_ws))
-        limit = max(1, min(12, int(request.query_params.get("limit") or 6)))
+        limit = _safe_int_param(request.query_params.get("limit"), default=6, min_value=1, max_value=12)
         try:
             sig = inspect.signature(fe.predict)
             kw: dict[str, Any] = {}
@@ -6013,7 +6236,10 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         if "enabled" in body:
             kw["enabled"] = bool(body["enabled"])
         if "cadence_s" in body and body["cadence_s"] is not None:
-            kw["cadence_s"] = max(60.0, float(body["cadence_s"]))
+            try:
+                kw["cadence_s"] = _parse_strict_float(body["cadence_s"], field="cadence_s", min_value=60.0)
+            except ValueError as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         res = ob.configure(**kw) if hasattr(ob, "configure") else {}
         return JSONResponse({"ok": True, "status": _to_jsonable(res)})
 
@@ -6029,7 +6255,23 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         if st_eng is None:
             return JSONResponse({"ok": False, "error": "StewardEngine unavailable"}, status_code=503)
         body = await _json_body(request)
-        status = st_eng.configure(**dict(body))
+        cfg_payload = dict(body)
+        try:
+            for fk in (
+                "visual_cooldown_s",
+                "cadence_s",
+                "dirty_checkpoint_idle_s",
+                "handover_min_idle_s",
+                "stale_temp_age_hours",
+            ):
+                if fk in cfg_payload and cfg_payload[fk] is not None:
+                    cfg_payload[fk] = _parse_strict_float(cfg_payload[fk], field=fk)
+            for ik in ("max_rpm", "daily_call_cap"):
+                if ik in cfg_payload and cfg_payload[ik] is not None:
+                    cfg_payload[ik] = _parse_strict_int(cfg_payload[ik], field=ik)
+            status = st_eng.configure(**cfg_payload)
+        except (ValueError, TypeError) as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         return JSONResponse({"ok": True, "status": _to_jsonable(status)})
 
     async def api_steward_sweep(request: Request) -> JSONResponse:
@@ -6173,9 +6415,13 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         kw: dict[str, Any] = {}
         if "mode" in body and body["mode"]:
             kw["mode"] = str(body["mode"]).strip().lower()
-        if "daily_budget_usd" in body and body["daily_budget_usd"] is not None:
-            kw["daily_budget_usd"] = max(0.0, float(body["daily_budget_usd"]))
         try:
+            if "daily_budget_usd" in body and body["daily_budget_usd"] is not None:
+                kw["daily_budget_usd"] = _parse_strict_float(
+                    body["daily_budget_usd"],
+                    field="daily_budget_usd",
+                    min_value=0.0,
+                )
             res = gov.configure(**kw)
             return JSONResponse({"ok": True, "status": _to_jsonable(res)})
         except Exception as exc:
@@ -6236,7 +6482,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         sen = _resolve_capability_sentinel(wctx)
         if sen is None:
             return JSONResponse({"ok": True, "available": False, "latest": None, "trend": [], "runs": []})
-        limit = max(1, min(50, int(request.query_params.get("limit") or 25)))
+        limit = _safe_int_param(request.query_params.get("limit"), default=25, min_value=1, max_value=50)
         hist = sen.get_history(limit=limit)
         hist_d = _to_jsonable(hist) if isinstance(hist, Mapping) else {}
         return JSONResponse({"ok": True, "available": True, **hist_d})
@@ -6526,9 +6772,22 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": False, "error": "HeavenlyPrinciples unavailable"}, status_code=503)
         if request.method == "PATCH":
             body = await _json_body(request)
+            try:
+                per_run_cap = (
+                    _parse_strict_int(body["per_run_soft_cap_tokens"], field="per_run_soft_cap_tokens")
+                    if body.get("per_run_soft_cap_tokens") is not None
+                    else None
+                )
+                daily_cap = (
+                    _parse_strict_int(body["daily_soft_cap_tokens"], field="daily_soft_cap_tokens")
+                    if body.get("daily_soft_cap_tokens") is not None
+                    else None
+                )
+            except ValueError as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
             st = hp.configure_soft_caps(
-                per_run_soft_cap_tokens=int(body["per_run_soft_cap_tokens"]) if body.get("per_run_soft_cap_tokens") is not None else None,
-                daily_soft_cap_tokens=int(body["daily_soft_cap_tokens"]) if body.get("daily_soft_cap_tokens") is not None else None,
+                per_run_soft_cap_tokens=per_run_cap,
+                daily_soft_cap_tokens=daily_cap,
             )
             return JSONResponse(_to_jsonable(st))
         return JSONResponse(_to_jsonable(hp.get_economy_status()))
@@ -6542,10 +6801,18 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         reason = str(body.get("reason") or body.get("rationale") or "").strip()
         if not shade_id or not reason:
             return JSONResponse({"ok": False, "error": "shade_id and reason are required"}, status_code=400)
+        try:
+            requested_extra = _parse_strict_int(
+                body.get("requested_extra_tokens"),
+                field="requested_extra_tokens",
+                default=180_000,
+            )
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         res = await hp.request_token_bypass(
             shade_id,
             reason=reason,
-            requested_extra_tokens=int(body.get("requested_extra_tokens") or 180_000),
+            requested_extra_tokens=requested_extra,
             is_essential=bool(body.get("is_essential", False)),
             brain=wctx.brain,
         )
@@ -6930,8 +7197,8 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             has_rejections=hr,
             has_interventions=hi,
             search=str(qp.get("search") or ""),
-            limit=int(qp.get("limit") or 50),
-            offset=int(qp.get("offset") or 0),
+            limit=_safe_int_param(qp.get("limit"), default=50, min_value=1, max_value=200),
+            offset=_safe_int_param(qp.get("offset"), default=0, min_value=0),
         )
         return JSONResponse(_to_jsonable(res))
 
@@ -6941,10 +7208,22 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": False, "error": "ShadeConclaveManager unavailable"}, status_code=503)
         body = await _json_body(request)
         caller_id = str(body.get("caller_id") or "reason")
-        invitee_ids = body.get("invitee_ids") or ["space", "time"]
+        raw_invitees = body.get("invitee_ids")
+        if raw_invitees is not None and not isinstance(raw_invitees, list):
+            return JSONResponse({"ok": False, "error": "invitee_ids must be a list"}, status_code=400)
+        invitee_ids = raw_invitees if raw_invitees is not None else ["space", "time"]
         topic = str(body.get("topic") or "Architecture alignment")
         supervised = bool(body.get("supervised", False))
-        max_rounds = int(body.get("max_rounds") or 3)
+        try:
+            max_rounds = _parse_strict_int(
+                body.get("max_rounds"),
+                field="max_rounds",
+                default=3,
+                min_value=1,
+                max_value=20,
+            )
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         auto_approve = bool(body.get("auto_approve", False))
         async_mode = bool(body.get("async_mode", False))
         req_run_id = str(body.get("run_id") or "").strip() or None
@@ -7207,7 +7486,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": False, "error": "ShadeConclaveManager unavailable"}, status_code=503)
         qp = request.query_params
         events = conclave.get_event_chronicle(
-            limit=int(qp.get("limit") or 100),
+            limit=_safe_int_param(qp.get("limit"), default=100, min_value=1, max_value=500),
             kind=(qp.get("kind") or None),
             shade_id=(qp.get("shade_id") or None),
         )
@@ -7224,12 +7503,30 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         if auto is None:
             return JSONResponse({"ok": False, "error": "CelestiaAutonomyEngine unavailable"}, status_code=503)
         body = await _json_body(request)
+        try:
+            oversight_cadence_s = (
+                _parse_strict_float(body.get("oversight_cadence_s"), field="oversight_cadence_s", min_value=30.0)
+                if "oversight_cadence_s" in body and body.get("oversight_cadence_s") is not None
+                else None
+            )
+            shade_pulse_cadence_s = (
+                _parse_strict_float(body.get("shade_pulse_cadence_s"), field="shade_pulse_cadence_s", min_value=30.0)
+                if "shade_pulse_cadence_s" in body and body.get("shade_pulse_cadence_s") is not None
+                else None
+            )
+            conclave_cadence_s = (
+                _parse_strict_float(body.get("conclave_cadence_s"), field="conclave_cadence_s", min_value=30.0)
+                if "conclave_cadence_s" in body and body.get("conclave_cadence_s") is not None
+                else None
+            )
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         st = auto.configure(
             enabled=body.get("enabled") if "enabled" in body else None,
             tempo_mode=body.get("tempo_mode") if "tempo_mode" in body else None,
-            oversight_cadence_s=body.get("oversight_cadence_s") if "oversight_cadence_s" in body else None,
-            shade_pulse_cadence_s=body.get("shade_pulse_cadence_s") if "shade_pulse_cadence_s" in body else None,
-            conclave_cadence_s=body.get("conclave_cadence_s") if "conclave_cadence_s" in body else None,
+            oversight_cadence_s=oversight_cadence_s,
+            shade_pulse_cadence_s=shade_pulse_cadence_s,
+            conclave_cadence_s=conclave_cadence_s,
             auto_approve_accords=body.get("auto_approve_accords") if "auto_approve_accords" in body else None,
             auto_remediate=body.get("auto_remediate") if "auto_remediate" in body else None,
         )
@@ -7346,7 +7643,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             status=(qp.get("status") or None),
             target_shade_id=(qp.get("target_shade_id") or None),
             kind=(qp.get("kind") or None),
-            limit=int(qp.get("limit") or 40),
+            limit=_safe_int_param(qp.get("limit"), default=40, min_value=1, max_value=200),
         )
         return JSONResponse({"ok": True, "items": _to_jsonable(items)})
 
@@ -7359,14 +7656,16 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             shade_id=(qp.get("shade_id") or None),
             unaudited_only=qp.get("unaudited_only") in ("1", "true", "yes"),
             flagged_only=qp.get("flagged_only") in ("1", "true", "yes"),
-            limit=int(qp.get("limit") or 60),
+            limit=_safe_int_param(qp.get("limit"), default=60, min_value=1, max_value=200),
         )
-        reports = auto.audit_ledger.list_oversight_reports(limit=int(qp.get("reports_limit") or 20))
+        reports = auto.audit_ledger.list_oversight_reports(
+            limit=_safe_int_param(qp.get("reports_limit"), default=20, min_value=1, max_value=100),
+        )
         return JSONResponse({"ok": True, "entries": _to_jsonable(entries), "reports": _to_jsonable(reports)})
 
     async def api_celestia_jobs(request: Request) -> JSONResponse:
         jobs = _get_celestia_jobs(wctx)
-        limit = max(1, min(100, int(request.query_params.get("limit") or 40)))
+        limit = _safe_int_param(request.query_params.get("limit"), default=40, min_value=1, max_value=100)
         snaps = jobs.snapshot_all(limit=limit)
         conclave = _get_shade_conclave(wctx)
         if conclave is not None:

@@ -5,9 +5,11 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -15,6 +17,7 @@ from typing import Any
 import uuid
 
 from core.bus import Event, Priority
+from core.tools.catastrophic_fuse import is_catastrophic_command
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.workflows")
@@ -72,6 +75,75 @@ class WorkflowNode:
         )
 
 
+def _parse_finite_timestamp(raw: Any, fallback: float) -> float:
+    if raw is None or isinstance(raw, bool):
+        return fallback
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return fallback
+    return val if math.isfinite(val) else fallback
+
+
+def _parse_timeout_s(
+    raw: Any,
+    *,
+    default: float = 120.0,
+    minimum: float = 1.0,
+    maximum: float = 3600.0,
+) -> float:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        raise ValueError("Invalid timeout_s: expected positive finite number.")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid timeout_s: expected positive finite number.") from exc
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError("Invalid timeout_s: expected positive finite number.")
+    return max(minimum, min(maximum, val))
+
+
+def _parse_positive_int(raw: Any, *, name: str) -> int:
+    if raw is None or isinstance(raw, bool) or isinstance(raw, float):
+        raise ValueError(f"Invalid {name}: expected positive integer.")
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            val = int(raw.strip())
+        except ValueError as exc:
+            raise ValueError(f"Invalid {name}: expected positive integer.") from exc
+    else:
+        raise ValueError(f"Invalid {name}: expected positive integer.")
+    if val < 1:
+        raise ValueError(f"Invalid {name}: must be >= 1.")
+    return val
+
+
+def _resolve_node_cwd(raw_cwd: Any, workspace_path: str) -> str:
+    for candidate in (raw_cwd, workspace_path):
+        if not isinstance(candidate, (str, Path)):
+            continue
+        raw_str = str(candidate).strip()
+        if not raw_str or "\x00" in raw_str:
+            continue
+        try:
+            cand_path = Path(raw_str)
+            if cand_path.is_dir():
+                return str(cand_path)
+        except (OSError, ValueError):
+            continue
+    return str(PROJECT_ROOT)
+
+
+def _build_shell_argv(command: str) -> list[str]:
+    if sys.platform == "win32":
+        return ["cmd.exe", "/c", command]
+    return [shutil.which("sh") or "/bin/sh", "-c", command]
+
+
 @dataclass(slots=True)
 class WorkflowDefinition:
     id: str
@@ -99,7 +171,13 @@ class WorkflowDefinition:
         name = str(raw.get("name") or "Untitled Workflow").strip() or "Untitled Workflow"
         raw_nodes = raw.get("nodes") if isinstance(raw.get("nodes"), list) else []
         nodes = [WorkflowNode.from_dict(n, index=i) for i, n in enumerate(raw_nodes) if isinstance(n, Mapping)]
-        tags = [str(t).strip() for t in (raw.get("tags") or []) if str(t).strip()]
+        raw_tags = raw.get("tags")
+        if isinstance(raw_tags, str):
+            tags = [raw_tags.strip()] if raw_tags.strip() else []
+        elif isinstance(raw_tags, (list, tuple, set)):
+            tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+        else:
+            tags = []
         now = time.time()
         return cls(
             id=wf_id,
@@ -107,8 +185,8 @@ class WorkflowDefinition:
             description=str(raw.get("description") or "").strip(),
             nodes=nodes,
             tags=tags,
-            created_at=float(raw.get("created_at") or now),
-            updated_at=float(raw.get("updated_at") or now),
+            created_at=_parse_finite_timestamp(raw.get("created_at"), now),
+            updated_at=_parse_finite_timestamp(raw.get("updated_at"), now),
         )
 
 
@@ -272,8 +350,15 @@ def _build_starter_templates() -> list[dict[str, Any]]:
 def _write_json_atomic(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _interpolate_string(text: str, *, initial_input: str, prev_output: str, step_outputs: Mapping[str, str], workspace: str) -> str:
@@ -345,8 +430,15 @@ class WorkflowEngine:
                 items = raw if isinstance(raw, list) else (raw.get("workflows") if isinstance(raw, Mapping) else [])
                 for item in items or []:
                     if isinstance(item, Mapping):
-                        wf = WorkflowDefinition.from_dict(item)
-                        self._workflows[wf.id] = wf
+                        try:
+                            wf = WorkflowDefinition.from_dict(item)
+                            self._workflows[wf.id] = wf
+                        except Exception:
+                            logger.warning(
+                                "Skipping invalid workflow entry in %s",
+                                self._workflows_path,
+                                exc_info=True,
+                            )
             except Exception:
                 logger.warning("Failed reading %s; reseeding starter workflows", self._workflows_path, exc_info=True)
         if not self._workflows:
@@ -414,25 +506,31 @@ class WorkflowEngine:
         return True
 
     def list_runs(self, limit: int = 30) -> list[dict[str, Any]]:
-        lim = max(1, int(limit))
+        lim = _parse_positive_int(limit, name="limit")
         return list(reversed(self._runs[-lim:]))
 
     async def _run_shell_node(self, cfg: Mapping[str, Any], *, workspace_path: str) -> tuple[bool, str]:
         command = str(cfg.get("command") or "").strip()
         if not command:
             return False, "Shell node missing command."
-        timeout_s = max(1.0, float(cfg.get("timeout_s") or 120.0))
-        cwd = str(cfg.get("cwd") or workspace_path or PROJECT_ROOT)
-        if not Path(cwd).is_dir():
-            cwd = str(PROJECT_ROOT)
+        blocked, reason = is_catastrophic_command(command)
+        if blocked:
+            return False, f"Blocked catastrophic shell command: {reason}"
+        try:
+            timeout_s = _parse_timeout_s(cfg.get("timeout_s"), default=120.0)
+        except ValueError as exc:
+            return False, str(exc)
+        cwd = _resolve_node_cwd(cfg.get("cwd"), workspace_path)
+        argv = _build_shell_argv(command)
 
         def _exec() -> subprocess.CompletedProcess[str]:
             return subprocess.run(
-                command,
-                shell=True,
+                argv,
                 cwd=cwd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout_s,
                 check=False,
                 **_hidden_flags(),
@@ -446,10 +544,11 @@ class WorkflowEngine:
         code = str(cfg.get("code") or "").strip()
         if not code:
             return False, "Python node missing code."
-        timeout_s = max(1.0, float(cfg.get("timeout_s") or 120.0))
-        cwd = str(cfg.get("cwd") or workspace_path or PROJECT_ROOT)
-        if not Path(cwd).is_dir():
-            cwd = str(PROJECT_ROOT)
+        try:
+            timeout_s = _parse_timeout_s(cfg.get("timeout_s"), default=120.0)
+        except ValueError as exc:
+            return False, str(exc)
+        cwd = _resolve_node_cwd(cfg.get("cwd"), workspace_path)
 
         def _exec() -> subprocess.CompletedProcess[str]:
             return subprocess.run(
@@ -457,6 +556,8 @@ class WorkflowEngine:
                 cwd=cwd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout_s,
                 check=False,
                 **_hidden_flags(),
@@ -727,6 +828,8 @@ class WorkflowEngine:
 
 def register_workflow_tools(registry: ToolRegistry, engine: WorkflowEngine | None = None) -> None:
     """Register `workflow_manage` (`list|create|update|delete|run|runs`) on `ToolRegistry`."""
+    if registry is None:
+        raise ValueError("registry must not be None")
 
     def _resolve_engine(ctx: ToolContext) -> WorkflowEngine | None:
         if engine is not None:
@@ -738,23 +841,35 @@ def register_workflow_tools(registry: ToolRegistry, engine: WorkflowEngine | Non
         return None
 
     async def _handle_workflow_manage(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        safe_args = args if isinstance(args, Mapping) else {}
         eng = _resolve_engine(ctx)
         if eng is None:
             return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "WorkflowEngine unavailable."}), summary="workflows unavailable")
-        action = str(args.get("action") or "list").strip().lower()
+        action = str(safe_args.get("action") or "list").strip().lower()
         if action == "list":
             items = eng.list_workflows()
             return ToolResult(ok=True, output=json.dumps({"ok": True, "workflows": items}, ensure_ascii=False), summary=f"{len(items)} workflows")
         if action == "runs":
-            limit = int(args.get("limit") or 20)
+            raw_limit = safe_args.get("limit")
+            if raw_limit is None:
+                limit = 20
+            else:
+                try:
+                    limit = _parse_positive_int(raw_limit, name="limit")
+                except ValueError as exc:
+                    return ToolResult(
+                        ok=False,
+                        output=json.dumps({"ok": False, "error": str(exc)}),
+                        summary="invalid limit",
+                    )
             runs = eng.list_runs(limit=limit)
             return ToolResult(ok=True, output=json.dumps({"ok": True, "runs": runs}, ensure_ascii=False), summary=f"{len(runs)} workflow runs")
         if action in ("create", "update"):
-            wf_data = args.get("workflow") if isinstance(args.get("workflow"), Mapping) else {}
+            wf_data = safe_args.get("workflow") if isinstance(safe_args.get("workflow"), Mapping) else {}
             merged = dict(wf_data)
             for k in ("id", "name", "description", "nodes", "tags"):
-                if k in args and args[k] is not None:
-                    merged[k] = args[k]
+                if k in safe_args and safe_args[k] is not None:
+                    merged[k] = safe_args[k]
             if action == "update" and not merged.get("id"):
                 return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "id is required for update."}), summary="missing id")
             try:
@@ -763,15 +878,15 @@ def register_workflow_tools(registry: ToolRegistry, engine: WorkflowEngine | Non
                 return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary="invalid workflow")
             return ToolResult(ok=True, output=json.dumps({"ok": True, "workflow": saved}, ensure_ascii=False), summary=f"saved {saved['id']}")
         if action == "delete":
-            wf_id = str(args.get("workflow_id") or args.get("id") or "").strip()
+            wf_id = str(safe_args.get("workflow_id") or safe_args.get("id") or "").strip()
             ok = eng.delete_workflow(wf_id)
             return ToolResult(ok=ok, output=json.dumps({"ok": ok, "workflow_id": wf_id}), summary=f"delete {wf_id}: {ok}")
         if action == "run":
-            wf_id = str(args.get("workflow_id") or args.get("id") or "").strip()
+            wf_id = str(safe_args.get("workflow_id") or safe_args.get("id") or "").strip()
             res = await eng.run_workflow(
                 wf_id,
-                initial_input=str(args.get("input") or args.get("initial_input") or ""),
-                workspace_path=str(args.get("workspace_path") or ctx.active_workspace_path or ""),
+                initial_input=str(safe_args.get("input") or safe_args.get("initial_input") or ""),
+                workspace_path=str(safe_args.get("workspace_path") or ctx.active_workspace_path or ""),
                 thread_id=ctx.thread_id,
             )
             return ToolResult(
