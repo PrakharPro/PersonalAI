@@ -44,6 +44,117 @@ def _dedupe_str_list(items: Iterable[str] | None, *, limit: int) -> list[str]:
     return out
 
 
+def upsert_proactive_automation_record(
+    memory: Any,
+    *,
+    name: str,
+    trigger_type: str,
+    trigger_config: Mapping[str, Any] | None = None,
+    action_prompt: str,
+    dedupe_signature: str = "",
+    source: str = "steward",
+    enabled: bool = True,
+) -> tuple[dict[str, Any], bool]:
+    """Idempotently validate and create or update a proactive automation suggested by Steward.
+
+    Returns `(automation_record, created)`.
+    """
+    clean_name = str(name or "").strip()[:120]
+    if not clean_name:
+        raise ValueError("name must be a non-empty string.")
+    clean_trigger = str(trigger_type or "").strip()
+    if clean_trigger not in _VALID_TRIGGER_TYPES:
+        allowed = ", ".join(sorted(_VALID_TRIGGER_TYPES))
+        raise ValueError(f"Invalid trigger_type (expected one of: {allowed}).")
+    clean_prompt = str(action_prompt or "").strip()
+    if not clean_prompt:
+        raise ValueError("action_prompt must be a non-empty string.")
+
+    cfg: dict[str, Any] = dict(trigger_config or {})
+    if clean_trigger == "cron":
+        ok_cron, cron_err = validate_cron_expr(cfg.get("expr"))
+        if not ok_cron:
+            raise ValueError(cron_err)
+        cfg["expr"] = str(cfg["expr"]).strip()
+    elif clean_trigger == "app_event":
+        pat = cfg.get("pattern")
+        if not isinstance(pat, str) or not pat.strip():
+            raise ValueError("app_event requires a non-empty trigger_config.pattern.")
+        cfg["pattern"] = pat.strip()
+    elif clean_trigger == "file_created":
+        pat = cfg.get("pattern")
+        watch_path = cfg.get("path")
+        if not ((isinstance(pat, str) and pat.strip()) or (isinstance(watch_path, str) and watch_path.strip())):
+            raise ValueError("file_created requires trigger_config.pattern or trigger_config.path.")
+        if isinstance(pat, str):
+            cfg["pattern"] = pat.strip()
+        if isinstance(watch_path, str):
+            cfg["path"] = watch_path.strip()
+    elif clean_trigger == "system_threshold":
+        pat = cfg.get("pattern")
+        if pat is not None and not isinstance(pat, str):
+            raise ValueError("system_threshold trigger_config.pattern must be a string or null.")
+        if isinstance(pat, str):
+            cfg["pattern"] = pat.strip()
+    elif clean_trigger == "manual":
+        raw_slug = cfg.get("skill_slug")
+        if raw_slug is not None:
+            if not isinstance(raw_slug, str) or not _normalize_skill_slug_for_shortcut(raw_slug):
+                raise ValueError("manual trigger_config.skill_slug must be a non-empty valid slug.")
+            cfg["skill_slug"] = _normalize_skill_slug_for_shortcut(raw_slug)
+
+    clean_source = str(source or "steward").strip()[:40]
+    clean_sig = str(dedupe_signature or "").strip()[:160]
+    cfg["source"] = clean_source
+    if clean_sig:
+        cfg["steward_signature"] = clean_sig
+
+    existing_items = memory.list_automations(enabled_only=False)
+    sig_match: Mapping[str, Any] | None = None
+    name_match: Mapping[str, Any] | None = None
+    for item in existing_items or ():
+        if not isinstance(item, Mapping):
+            continue
+        item_cfg = item.get("trigger_config")
+        if (
+            clean_sig
+            and isinstance(item_cfg, Mapping)
+            and str(item_cfg.get("steward_signature") or "").strip() == clean_sig
+        ):
+            sig_match = item
+            break
+        if (
+            name_match is None
+            and str(item.get("trigger_type") or "").strip() == clean_trigger
+            and str(item.get("name") or "").strip().lower() == clean_name.lower()
+        ):
+            name_match = item
+
+    target = sig_match or name_match
+    if target is not None:
+        aid = _parse_automation_id(target.get("id"))
+        if aid is not None and hasattr(memory, "update_automation"):
+            updated = memory.update_automation(
+                aid,
+                name=clean_name,
+                trigger_type=clean_trigger,
+                trigger_config=cfg,
+                action_prompt=clean_prompt,
+                enabled=bool(enabled),
+            )
+            if isinstance(updated, Mapping):
+                return dict(updated), False
+
+    created = memory.create_automation(
+        name=clean_name,
+        trigger_type=clean_trigger,
+        trigger_config=cfg,
+        action_prompt=clean_prompt,
+        enabled=bool(enabled),
+    )
+    return dict(created), True
+
+
 def upsert_skill_shortcut_record(
     memory: Any,
     skill_slug: str,
@@ -795,6 +906,65 @@ class AutomationEngine:
             "created": created,
             "automation_id": aid,
             "skill_slug": clean_slug,
+            "automation": item,
+        }
+
+    async def upsert_proactive_automation(
+        self,
+        *,
+        name: str,
+        trigger_type: str,
+        trigger_config: Mapping[str, Any] | None = None,
+        action_prompt: str,
+        dedupe_signature: str = "",
+        source: str = "steward",
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        """Idempotently register or update a Steward-suggested proactive automation and wake engine loops."""
+        if self._memory is None or not (
+            hasattr(self._memory, "list_automations") and hasattr(self._memory, "create_automation")
+        ):
+            return {"ok": False, "error": "Memory store unavailable"}
+        try:
+            item, created = await asyncio.to_thread(
+                upsert_proactive_automation_record,
+                self._memory,
+                name=name,
+                trigger_type=trigger_type,
+                trigger_config=trigger_config,
+                action_prompt=action_prompt,
+                dedupe_signature=dedupe_signature,
+                source=source,
+                enabled=enabled,
+            )
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+
+        self.wake()
+        aid = _parse_automation_id(item.get("id"))
+        ev = Event(
+            topic="automation.proactive.registered",
+            payload={
+                "automation_id": aid,
+                "name": item.get("name", name),
+                "trigger_type": item.get("trigger_type", trigger_type),
+                "source": str(source or "steward").strip()[:40],
+                "dedupe_signature": str(dedupe_signature or "").strip()[:160],
+                "created": created,
+            },
+            source="automations",
+            priority=Priority.NORMAL,
+        )
+        if self._bus is not None:
+            if hasattr(self._bus, "publish"):
+                await self._bus.publish(ev)
+            elif hasattr(self._bus, "emit_nowait"):
+                self._bus.emit_nowait(ev)
+
+        return {
+            "ok": True,
+            "created": created,
+            "automation_id": aid,
             "automation": item,
         }
 
