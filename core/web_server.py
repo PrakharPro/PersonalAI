@@ -2228,6 +2228,544 @@ def _parse_strict_float(
     return val
 
 
+_REPLAY_WORD_RE = re.compile(r"[a-z0-9_]{3,}")
+_REPLAY_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the", "and", "for", "that", "this", "with", "from", "have", "has", "had",
+        "was", "were", "are", "but", "not", "you", "your", "our", "their", "they",
+        "them", "she", "his", "her", "its", "can", "could", "would", "should",
+        "will", "into", "about", "what", "when", "where", "which", "who", "how",
+        "why", "just", "like", "know", "some", "more", "than", "then", "there",
+        "here", "very", "also", "been", "being", "does", "did", "done", "use",
+        "used", "using", "make", "made", "want", "need", "let", "one", "two",
+    }
+)
+
+
+def _extract_replay_keywords(text: str) -> set[str]:
+    return {
+        tok
+        for tok in _REPLAY_WORD_RE.findall(str(text or "").lower())
+        if tok not in _REPLAY_STOPWORDS and not tok.isdigit()
+    }
+
+
+def _build_memory_replay_payload(
+    wctx: WorkbenchContext,
+    memory_id: int,
+    *,
+    window_minutes: int = 120,
+    chunk_limit: int = 6,
+) -> dict[str, Any] | None:
+    mem = wctx.memory
+    if mem is None:
+        return None
+
+    rec: Any = None
+    if hasattr(mem, "get_memory"):
+        try:
+            rec = mem.get_memory(memory_id)
+        except Exception:
+            rec = None
+    if rec is None and hasattr(mem, "list_active_memories"):
+        try:
+            for item in mem.list_active_memories(limit=500) or []:
+                d = item.to_dict() if hasattr(item, "to_dict") else (dict(item) if isinstance(item, Mapping) else {})
+                if int(d.get("id") or -1) == memory_id:
+                    rec = d
+                    break
+        except Exception:
+            rec = None
+    if rec is None:
+        return None
+
+    mem_dict = rec.to_dict() if hasattr(rec, "to_dict") else (dict(rec) if isinstance(rec, Mapping) else {})
+    if not mem_dict:
+        return None
+
+    raw_meta = mem_dict.get("metadata")
+    meta_dict: dict[str, Any] = {}
+    if isinstance(raw_meta, Mapping):
+        meta_dict = dict(raw_meta)
+    elif isinstance(raw_meta, str) and raw_meta.strip():
+        try:
+            parsed_meta = json.loads(raw_meta)
+            if isinstance(parsed_meta, Mapping):
+                meta_dict = dict(parsed_meta)
+        except (ValueError, TypeError):
+            meta_dict = {}
+    mem_dict["metadata"] = meta_dict
+
+    raw_mem_ts = mem_dict.get("created_at")
+    if raw_mem_ts is None:
+        raw_mem_ts = mem_dict.get("valid_from") or mem_dict.get("updated_at")
+    mem_epoch, mem_iso = _parse_activity_ts(raw_mem_ts)
+    date_key = mem_iso[:10]
+    mem_dict["iso_ts"] = mem_iso
+    mem_dict["date_key"] = date_key
+
+    mem_content = str(mem_dict.get("content") or "")
+    mem_keywords = _extract_replay_keywords(mem_content)
+    hint_thread_id = str(meta_dict.get("thread_id") or "").strip()
+    hint_workspace = str(meta_dict.get("workspace_path") or meta_dict.get("workspace") or "").strip()
+    scope_val = str(mem_dict.get("scope") or "global").strip()
+    if not hint_workspace and scope_val.lower().startswith("workspace:"):
+        hint_workspace = scope_val[len("workspace:"):].strip()
+
+    window_s = float(max(5, int(window_minutes))) * 60.0
+    id_markers = (f'"id": {memory_id}', f'"id":{memory_id}', f"#{memory_id}")
+
+    # 1. Score threads and extract turn-by-turn conversation window
+    best_thread: dict[str, Any] | None = None
+    best_messages: list[dict[str, Any]] = []
+    best_anchor_msg_id: Any = None
+    best_score = 0.0
+
+    if hasattr(mem, "list_threads") and hasattr(mem, "list_thread_messages"):
+        try:
+            threads = list(mem.list_threads(limit=30) or [])
+        except Exception:
+            threads = []
+        for th in threads:
+            if not isinstance(th, Mapping):
+                continue
+            tid = str(th.get("id") or "").strip()
+            if not tid:
+                continue
+            try:
+                msgs = list(mem.list_thread_messages(tid, limit=120) or [])
+            except Exception:
+                continue
+            score = 0.0
+            if hint_thread_id and tid == hint_thread_id:
+                score += 1000.0
+            min_delta: float | None = None
+            direct_anchor_id: Any = None
+            overlap_tokens: set[str] = set()
+            for m in msgs:
+                if not isinstance(m, Mapping):
+                    continue
+                m_epoch, _ = _parse_activity_ts(m.get("created_at") or m.get("ts"))
+                delta = abs(m_epoch - mem_epoch)
+                if delta <= window_s and (min_delta is None or delta < min_delta):
+                    min_delta = delta
+                traces = m.get("tool_traces") if isinstance(m.get("tool_traces"), list) else []
+                trace_text_parts: list[str] = []
+                for tr in traces:
+                    if not isinstance(tr, Mapping):
+                        continue
+                    tname = str(tr.get("tool_name") or "").strip()
+                    args_p = str(tr.get("args_preview") or "")
+                    sum_p = str(tr.get("summary") or "")
+                    out_p = str(tr.get("output_preview") or "")
+                    trace_text_parts.append(f"{args_p} {sum_p} {out_p}")
+                    if tname in _MEMORY_TOOL_NAMES:
+                        matched_id = any(marker in out_p or marker in sum_p for marker in id_markers)
+                        tr_kw = _extract_replay_keywords(f"{args_p} {out_p}")
+                        if matched_id or len(mem_keywords & tr_kw) >= 2:
+                            score += 400.0
+                            direct_anchor_id = m.get("id")
+                msg_kw = _extract_replay_keywords(f"{m.get('content') or ''} {' '.join(trace_text_parts)}")
+                overlap_tokens.update(mem_keywords & msg_kw)
+            if min_delta is not None:
+                score += 200.0 * (1.0 - min_delta / max(window_s, 1.0))
+            if overlap_tokens:
+                score += min(160.0, len(overlap_tokens) * 20.0)
+            if score > best_score:
+                best_score = score
+                best_thread = {
+                    "id": tid,
+                    "title": str(th.get("title") or tid),
+                    "workspace_path": str(th.get("workspace_path") or ""),
+                }
+                best_messages = [dict(m) for m in msgs if isinstance(m, Mapping)]
+                best_anchor_msg_id = direct_anchor_id
+
+    raw_turns: list[dict[str, Any]] = []
+    if best_thread is not None and best_messages:
+        in_window = [
+            m
+            for m in best_messages
+            if abs(_parse_activity_ts(m.get("created_at") or m.get("ts"))[0] - mem_epoch) <= window_s
+        ]
+        if in_window:
+            raw_turns = in_window
+        else:
+            center_idx = 0
+            if best_anchor_msg_id is not None:
+                for i, m in enumerate(best_messages):
+                    if m.get("id") == best_anchor_msg_id:
+                        center_idx = i
+                        break
+            else:
+                center_idx = min(
+                    range(len(best_messages)),
+                    key=lambda i: abs(_parse_activity_ts(best_messages[i].get("created_at") or best_messages[i].get("ts"))[0] - mem_epoch),
+                )
+            start_i = max(0, center_idx - 12)
+            end_i = min(len(best_messages), start_i + 24)
+            raw_turns = best_messages[start_i:end_i]
+        if len(raw_turns) > 40:
+            center_idx = 0
+            if best_anchor_msg_id is not None:
+                for i, m in enumerate(raw_turns):
+                    if m.get("id") == best_anchor_msg_id:
+                        center_idx = i
+                        break
+            else:
+                center_idx = min(
+                    range(len(raw_turns)),
+                    key=lambda i: abs(_parse_activity_ts(raw_turns[i].get("created_at") or raw_turns[i].get("ts"))[0] - mem_epoch),
+                )
+            start_i = max(0, center_idx - 20)
+            raw_turns = raw_turns[start_i : start_i + 40]
+    elif hasattr(mem, "get_recent_chat_turns"):
+        try:
+            fallback_turns = list(mem.get_recent_chat_turns(limit=40, max_age_hours=None) or [])
+        except Exception:
+            fallback_turns = []
+        raw_turns = [
+            dict(t)
+            for t in fallback_turns
+            if isinstance(t, Mapping)
+            and abs(_parse_activity_ts(t.get("created_at") or t.get("ts"))[0] - mem_epoch) <= window_s
+        ]
+
+    turns: list[dict[str, Any]] = []
+    closest_idx: int | None = None
+    closest_delta: float | None = None
+    anchor_idx: int | None = None
+    for idx, m in enumerate(raw_turns):
+        t_epoch, t_iso = _parse_activity_ts(m.get("created_at") or m.get("ts"))
+        delta = abs(t_epoch - mem_epoch)
+        if closest_delta is None or delta < closest_delta:
+            closest_delta = delta
+            closest_idx = idx
+        if best_anchor_msg_id is not None and m.get("id") == best_anchor_msg_id:
+            anchor_idx = idx
+        traces = m.get("tool_traces") if isinstance(m.get("tool_traces"), list) else []
+        atts = m.get("attachments") if isinstance(m.get("attachments"), list) else []
+        turns.append(
+            {
+                "id": m.get("id"),
+                "thread_id": str(m.get("thread_id") or (best_thread["id"] if best_thread else "default")),
+                "role": str(m.get("role") or "user"),
+                "content": str(m.get("content") or m.get("text") or ""),
+                "created_at": m.get("created_at") or t_iso,
+                "iso_ts": t_iso,
+                "ts": t_epoch,
+                "provider": str(m.get("provider") or ""),
+                "model": str(m.get("model") or ""),
+                "pose": str(m.get("pose") or "") or None,
+                "mood": str(m.get("mood") or "") or None,
+                "subvocal": str(m.get("subvocal") or ""),
+                "thinking": str(m.get("thinking") or ""),
+                "source": str(m.get("source") or "chat"),
+                "tool_traces": [dict(tr) for tr in traces if isinstance(tr, Mapping)],
+                "attachments": [dict(a) for a in atts if isinstance(a, Mapping)],
+                "is_anchor": False,
+            }
+        )
+    if turns:
+        chosen_anchor = anchor_idx if anchor_idx is not None else closest_idx
+        if chosen_anchor is not None and 0 <= chosen_anchor < len(turns):
+            turns[chosen_anchor]["is_anchor"] = True
+
+    # 2. Collect deduplicated tool calls from matched turns
+    tool_calls: list[dict[str, Any]] = []
+    seen_trace_ids: set[str] = set()
+    for t_idx, turn in enumerate(turns):
+        for tr in turn["tool_traces"]:
+            trace_id = str(tr.get("trace_id") or "").strip()
+            if trace_id:
+                if trace_id in seen_trace_ids:
+                    continue
+                seen_trace_ids.add(trace_id)
+            raw_dur = tr.get("duration_ms", 0)
+            try:
+                dur = max(0, int(raw_dur or 0))
+            except (TypeError, ValueError):
+                dur = 0
+            tool_calls.append(
+                {
+                    "turn_index": t_idx,
+                    "turn_id": turn["id"],
+                    "turn_role": turn["role"],
+                    "created_at": turn["iso_ts"],
+                    "trace_id": trace_id,
+                    "tool_name": str(tr.get("tool_name") or ""),
+                    "status": str(tr.get("status") or ""),
+                    "args_preview": str(tr.get("args_preview") or ""),
+                    "summary": str(tr.get("summary") or ""),
+                    "output_preview": str(tr.get("output_preview") or ""),
+                    "duration_ms": dur,
+                }
+            )
+
+    # 3. Activity log events linked to this memory or window
+    activity_events: list[dict[str, Any]] = []
+    raw_activity: list[Any] = []
+    if hasattr(mem, "get_activity_log"):
+        try:
+            raw_activity = list(mem.get_activity_log(days=None, limit=120) or [])
+        except Exception:
+            raw_activity = []
+    elif hasattr(mem, "list_activity_log"):
+        try:
+            raw_activity = list(mem.list_activity_log(days=None, limit=120) or [])
+        except Exception:
+            raw_activity = []
+    for ev in raw_activity:
+        if not isinstance(ev, Mapping):
+            continue
+        target_ids = ev.get("target_ids") if isinstance(ev.get("target_ids"), list) else []
+        action_type = str(ev.get("action_type") or "").strip()
+        ev_epoch, ev_iso = _parse_activity_ts(ev.get("created_at"))
+        in_targets = any(int(tid) == memory_id for tid in target_ids if isinstance(tid, (int, str)) and str(tid).isdigit())
+        in_time_ctx = abs(ev_epoch - mem_epoch) <= window_s and (
+            action_type.startswith("memory_") or action_type in ("tool_call", "tool_denied")
+        )
+        if in_targets or in_time_ctx:
+            activity_events.append(
+                {
+                    "id": ev.get("id"),
+                    "action_type": action_type,
+                    "summary": str(ev.get("summary") or ""),
+                    "target_ids": list(target_ids),
+                    "trigger_source": str(ev.get("trigger_source") or ""),
+                    "created_at": ev.get("created_at") or ev_iso,
+                    "iso_ts": ev_iso,
+                    "ts": ev_epoch,
+                }
+            )
+
+    # 4. Retrieved chunks from RAG tool traces and existing KnowledgeIndexer
+    retrieved_chunks: list[dict[str, Any]] = []
+    seen_chunks: set[tuple[str, int, str]] = set()
+
+    def _add_chunk(raw_hit: Mapping[str, Any], source: str) -> None:
+        if len(retrieved_chunks) >= chunk_limit:
+            return
+        fp = str(raw_hit.get("file_path") or "").strip()
+        sym = str(raw_hit.get("symbol") or "").strip()
+        try:
+            s_line = int(raw_hit.get("start_line") or 0)
+        except (TypeError, ValueError):
+            s_line = 0
+        try:
+            e_line = int(raw_hit.get("end_line") or s_line)
+        except (TypeError, ValueError):
+            e_line = s_line
+        dedup_key = (fp, s_line, sym)
+        if dedup_key in seen_chunks:
+            return
+        seen_chunks.add(dedup_key)
+        score_val = raw_hit.get("score")
+        parsed_score: float | None = None
+        if isinstance(score_val, (int, float)) and not isinstance(score_val, bool) and math.isfinite(float(score_val)):
+            parsed_score = round(float(score_val), 4)
+        retrieved_chunks.append(
+            {
+                "file_path": fp,
+                "symbol": sym,
+                "start_line": s_line,
+                "end_line": e_line,
+                "content": str(raw_hit.get("content") or "")[:1200],
+                "score": parsed_score,
+                "source": source,
+            }
+        )
+
+    for tc in tool_calls:
+        if tc["tool_name"] in _RAG_TOOL_NAMES:
+            preview = tc["output_preview"].strip()
+            if preview.startswith("{"):
+                try:
+                    parsed_out = json.loads(preview)
+                except (ValueError, TypeError):
+                    parsed_out = None
+                if isinstance(parsed_out, Mapping) and isinstance(parsed_out.get("results"), list):
+                    for hit in parsed_out["results"]:
+                        if isinstance(hit, Mapping):
+                            _add_chunk(hit, "turn_trace")
+
+    if len(retrieved_chunks) < chunk_limit and mem_content.strip():
+        idx = wctx.indexer
+        if idx is None and wctx.state is not None:
+            idx = getattr(wctx.state, "indexer", None)
+        if idx is None:
+            mem_db = getattr(mem, "db_path", None)
+            if mem_db is not None and str(mem_db) != ":memory:":
+                expected_idx_db = Path(mem_db).resolve(strict=False).parent / "knowledge_index.db"
+            else:
+                expected_idx_db = _get_repo_root(wctx) / "data" / "knowledge_index.db"
+            if expected_idx_db.is_file():
+                idx = _resolve_indexer(wctx)
+        if idx is not None and hasattr(idx, "search"):
+            try:
+                sig = inspect.signature(idx.search)
+                kw: dict[str, Any] = {}
+                if "top_k" in sig.parameters:
+                    kw["top_k"] = chunk_limit
+                if "scope" in sig.parameters:
+                    kw["scope"] = "all"
+                hits: list[Any] = []
+                if hint_workspace and "workspace_path" in sig.parameters:
+                    hits = list(idx.search(mem_content, workspace_path=hint_workspace, **kw) or [])
+                if not hits:
+                    hits = list(idx.search(mem_content, **kw) or [])
+                for hit in hits:
+                    if isinstance(hit, Mapping):
+                        _add_chunk(hit, "knowledge_indexer")
+            except Exception:
+                logger.debug("Replay knowledge_indexer search failed", exc_info=True)
+
+    # 5. Reasoning trace synthesis
+    trace_entries: list[tuple[float, int, dict[str, Any]]] = []
+    seq = 0
+
+    def _push_step(epoch: float, kind: str, label: str, detail: str, ts_iso: str, turn_index: int | None = None) -> None:
+        nonlocal seq
+        entry: dict[str, Any] = {
+            "kind": kind,
+            "label": label,
+            "detail": detail,
+            "ts": ts_iso,
+        }
+        if turn_index is not None:
+            entry["turn_index"] = turn_index
+        trace_entries.append((epoch, seq, entry))
+        seq += 1
+
+    provenance = str(mem_dict.get("provenance") or "user_explicit")
+    category = str(mem_dict.get("category") or "facts")
+    importance = mem_dict.get("importance", 5)
+    _push_step(
+        mem_epoch,
+        "provenance",
+        f"Memory captured ({provenance})",
+        f"Category: {category} • Importance: {importance}/10 • Scope: {scope_val}",
+        mem_iso,
+    )
+    for t_idx, turn in enumerate(turns):
+        thought = turn["subvocal"].strip() or turn["thinking"].strip()
+        if thought:
+            _push_step(
+                float(turn["ts"]),
+                "subvocal",
+                f"Assistant reasoning (Turn #{t_idx + 1})",
+                thought[:500],
+                turn["iso_ts"],
+                turn_index=t_idx,
+            )
+    for tc in tool_calls:
+        tc_epoch, tc_iso = _parse_activity_ts(tc["created_at"])
+        _push_step(
+            tc_epoch,
+            "tool_reasoning",
+            f"Tool: {tc['tool_name']} ({tc['status'] or 'ok'})",
+            (tc["summary"] or tc["args_preview"])[:400],
+            tc_iso,
+            turn_index=tc["turn_index"],
+        )
+    for ev in activity_events:
+        _push_step(
+            float(ev["ts"]),
+            "memory_event",
+            f"Activity: {ev['action_type']}",
+            ev["summary"][:400],
+            ev["iso_ts"],
+        )
+    if hasattr(mem, "list_diary_entries"):
+        try:
+            diary_rows = list(mem.list_diary_entries(limit=30) or [])
+        except Exception:
+            diary_rows = []
+        for dr in diary_rows:
+            if not isinstance(dr, Mapping):
+                continue
+            d_key = str(dr.get("diary_date") or dr.get("day_key") or "").strip()
+            d_created = str(dr.get("created_at") or "").strip()
+            if d_key == date_key or d_created.startswith(date_key):
+                d_epoch, d_iso = _parse_activity_ts(d_created or date_key)
+                _push_step(
+                    d_epoch,
+                    "diary_context",
+                    f"Episodic diary ({date_key})",
+                    str(dr.get("entry_text") or dr.get("summary") or dr.get("content") or "")[:400],
+                    d_iso,
+                )
+                break
+    if retrieved_chunks:
+        chunk_names = ", ".join(Path(c["file_path"]).name for c in retrieved_chunks[:4] if c["file_path"])
+        _push_step(
+            mem_epoch,
+            "rag_retrieval",
+            f"Knowledge context ({len(retrieved_chunks)} chunk{'s' if len(retrieved_chunks) != 1 else ''})",
+            chunk_names or f"{len(retrieved_chunks)} retrieved chunk(s)",
+            mem_iso,
+        )
+
+    trace_entries.sort(key=lambda item: (item[0], item[1]))
+    reasoning_trace: list[dict[str, Any]] = []
+    for step_num, (_ep, _sq, entry) in enumerate(trace_entries, start=1):
+        reasoning_trace.append({"step": step_num, **entry})
+
+    # 6. Same-day related memories
+    related_memories: list[dict[str, Any]] = []
+    if hasattr(mem, "list_active_memories"):
+        try:
+            all_active = list(mem.list_active_memories(limit=100) or [])
+        except Exception:
+            all_active = []
+        candidates: list[tuple[float, dict[str, Any]]] = []
+        for other in all_active:
+            od = other.to_dict() if hasattr(other, "to_dict") else (dict(other) if isinstance(other, Mapping) else {})
+            if not od:
+                continue
+            try:
+                oid = int(od.get("id"))
+            except (TypeError, ValueError):
+                continue
+            if oid == memory_id:
+                continue
+            o_epoch, o_iso = _parse_activity_ts(od.get("created_at") or od.get("valid_from"))
+            o_date_key = o_iso[:10]
+            if o_date_key == date_key:
+                candidates.append(
+                    (
+                        abs(o_epoch - mem_epoch),
+                        {
+                            "id": oid,
+                            "category": str(od.get("category") or "facts"),
+                            "content": str(od.get("content") or ""),
+                            "created_at": od.get("created_at"),
+                            "iso_ts": o_iso,
+                            "date_key": o_date_key,
+                        },
+                    )
+                )
+        candidates.sort(key=lambda pair: pair[0])
+        related_memories = [c for _d, c in candidates[:5]]
+
+    return {
+        "memory": mem_dict,
+        "thread": best_thread,
+        "turns": turns,
+        "retrieved_chunks": retrieved_chunks,
+        "tool_calls": tool_calls,
+        "reasoning_trace": reasoning_trace,
+        "activity_events": activity_events,
+        "related_memories": related_memories,
+        "stats": {
+            "turn_count": len(turns),
+            "chunk_count": len(retrieved_chunks),
+            "tool_call_count": len(tool_calls),
+            "reasoning_step_count": len(reasoning_trace),
+        },
+    }
+
+
 def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
     """Create the Starlette ASGI application for Kiri Workbench REST API + static React SPA."""
     cfg = wctx.config or {}
@@ -3745,6 +4283,44 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": False, "error": "Memory unavailable"}, status_code=503)
         ok = await asyncio.to_thread(mem.restore_memory, mid)
         return JSONResponse({"ok": bool(ok), "id": mid})
+
+    async def api_memory_replay(request: Request) -> JSONResponse:
+        raw_id = str(request.path_params.get("memory_id", "") or "").strip()
+        try:
+            mid = _parse_strict_int(raw_id, field="memory_id")
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "Invalid memory ID"}, status_code=400)
+        if mid <= 0:
+            return JSONResponse({"ok": False, "error": "Invalid memory ID"}, status_code=400)
+        try:
+            window_minutes = _parse_strict_int(
+                request.query_params.get("window_minutes"),
+                field="window_minutes",
+                default=120,
+                min_value=5,
+                max_value=10080,
+            )
+            chunk_limit = _parse_strict_int(
+                request.query_params.get("chunk_limit"),
+                field="chunk_limit",
+                default=6,
+                min_value=1,
+                max_value=15,
+            )
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        if wctx.memory is None:
+            return JSONResponse({"ok": False, "error": "Memory unavailable"}, status_code=503)
+        payload = await asyncio.to_thread(
+            _build_memory_replay_payload,
+            wctx,
+            mid,
+            window_minutes=window_minutes,
+            chunk_limit=chunk_limit,
+        )
+        if payload is None:
+            return JSONResponse({"ok": False, "error": "Memory not found"}, status_code=404)
+        return JSONResponse({"ok": True, **_to_jsonable(payload)})
 
     async def api_resolve_open_loop(request: Request) -> JSONResponse:
         mem = wctx.memory
@@ -8537,6 +9113,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/models", api_models, methods=["GET"]),
         Route("/api/settings", api_settings, methods=["GET", "POST"]),
         Route("/api/memory", api_memory, methods=["GET", "POST"]),
+        Route("/api/memory/replay/{memory_id}", api_memory_replay, methods=["GET"]),
         Route("/api/memory/{mem_id}", api_memory_item, methods=["PATCH", "DELETE"]),
         Route("/api/memory/{mem_id}/restore", api_restore_memory, methods=["POST"]),
         Route("/api/open-loops/{loop_id}/resolve", api_resolve_open_loop, methods=["POST"]),

@@ -1,17 +1,27 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
+  Calendar,
   Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Cpu,
   Database,
+  FileCode2,
   FolderPlus,
+  History,
   Loader2,
+  MessageSquare,
   Pencil,
   Pin,
   Plus,
   RefreshCw,
   RotateCcw,
   Search,
+  Sparkles,
   Trash2,
+  Wrench,
   X,
 } from "lucide-react";
 import { api } from "../api";
@@ -20,18 +30,712 @@ import { RecallTimelineView } from "../components/RecallTimelineView";
 import { useWorkbenchStore } from "../store";
 import type { KnowledgeFolder, KnowledgeSearchHit, KnowledgeStatus, MemoryRecordItem, OpenLoopItem } from "../types";
 
+// --- PURE REPLAY HELPERS START ---
+export interface ReplayMemorySummary {
+  id: number;
+  category?: string;
+  content: string;
+  importance?: number;
+  pinned?: boolean | number;
+  provenance?: string;
+  created_at?: string | number;
+  iso_ts?: string;
+  date_key?: string;
+  scope?: string;
+}
+
+export interface ReplayTurn {
+  id?: number | string | null;
+  thread_id?: string;
+  role: string;
+  content: string;
+  created_at?: string | number;
+  iso_ts?: string;
+  ts?: number;
+  provider?: string;
+  model?: string;
+  pose?: string | null;
+  mood?: string | null;
+  subvocal?: string;
+  thinking?: string;
+  source?: string;
+  tool_traces?: Array<Record<string, unknown>>;
+  attachments?: Array<Record<string, unknown>>;
+  is_anchor?: boolean;
+}
+
+export interface ReplayChunk {
+  file_path: string;
+  symbol?: string;
+  start_line?: number;
+  end_line?: number;
+  content: string;
+  score?: number | null;
+  source?: string;
+}
+
+export interface ReplayToolCall {
+  turn_index?: number;
+  turn_id?: number | string | null;
+  turn_role?: string;
+  created_at?: string;
+  trace_id?: string;
+  tool_name: string;
+  status?: string;
+  args_preview?: string;
+  summary?: string;
+  output_preview?: string;
+  duration_ms?: number;
+}
+
+export interface ReplayReasoningStep {
+  step: number;
+  kind: string;
+  label: string;
+  detail: string;
+  ts?: string;
+  turn_index?: number;
+}
+
+export interface ReplayRelatedMemory {
+  id: number;
+  category: string;
+  content: string;
+  created_at?: string | number;
+  iso_ts?: string;
+  date_key?: string;
+}
+
+export interface MemoryReplayPayload {
+  ok?: boolean;
+  memory: ReplayMemorySummary;
+  thread: { id: string; title: string; workspace_path?: string } | null;
+  turns: ReplayTurn[];
+  retrieved_chunks: ReplayChunk[];
+  tool_calls: ReplayToolCall[];
+  reasoning_trace: ReplayReasoningStep[];
+  activity_events?: Array<Record<string, unknown>>;
+  related_memories: ReplayRelatedMemory[];
+  stats: {
+    turn_count: number;
+    chunk_count: number;
+    tool_call_count: number;
+    reasoning_step_count: number;
+  };
+}
+
+export interface DateTimelineChip {
+  key: string;
+  label: string;
+  count: number;
+}
+
+export type ReplayDrawerTab = "conversation" | "chunks" | "tools" | "reasoning";
+
+export interface ReplayDrawerState {
+  open: boolean;
+  memory: ReplayMemorySummary | null;
+  loading: boolean;
+  error: string | null;
+  data: MemoryReplayPayload | null;
+  activeTab: ReplayDrawerTab;
+}
+
+export type ReplayDrawerAction =
+  | { type: "OPEN"; memory: ReplayMemorySummary }
+  | { type: "LOAD_SUCCESS"; data: MemoryReplayPayload }
+  | { type: "LOAD_ERROR"; error: string }
+  | { type: "CLOSE" }
+  | { type: "SET_TAB"; tab: ReplayDrawerTab };
+
+const UTC_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const DATE_KEY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const DAY_MS = 86_400_000;
+
+export function toMemoryEpochMs(raw: string | number | undefined): number | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    return raw >= 1e12 ? raw : raw * 1000;
+  }
+  const text = String(raw).trim();
+  if (!text) return null;
+  const numeric = Number(text);
+  if (Number.isFinite(numeric) && numeric > 0) {
+    return numeric >= 1e12 ? numeric : numeric * 1000;
+  }
+  const parsed = Date.parse(text);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+export function toMemoryDateKey(raw: string | number | undefined): string {
+  const ms = toMemoryEpochMs(raw);
+  if (ms === null) return "";
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+export function formatShortDateLabel(dateKey: string): string {
+  const match = DATE_KEY_RE.exec(String(dateKey || "").trim());
+  if (!match) return dateKey;
+  const monthIdx = Number(match[2]) - 1;
+  const day = Number(match[3]);
+  const monthName = UTC_MONTHS[monthIdx];
+  return monthName ? `${monthName} ${day}` : dateKey;
+}
+
+export function formatMemoryTimestamp(raw: string | number | undefined): string {
+  const ms = toMemoryEpochMs(raw);
+  if (ms === null) return "";
+  const iso = new Date(ms).toISOString();
+  return `${iso.slice(0, 10)} ${iso.slice(11, 16)}`;
+}
+
+export function collectMemoryDateChips(
+  memories: ReadonlyArray<{ created_at?: string | number }>
+): DateTimelineChip[] {
+  const counts = new Map<string, number>();
+  for (const m of memories) {
+    const key = toMemoryDateKey(m.created_at);
+    if (!key) continue;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return Array.from(counts.entries())
+    .sort((a, b) => b[0].localeCompare(a[0]))
+    .map(([key, count]) => ({
+      key,
+      label: formatShortDateLabel(key),
+      count,
+    }));
+}
+
+export function filterMemoriesByDate<T extends { created_at?: string | number }>(
+  memories: ReadonlyArray<T>,
+  dateFilter: string,
+  nowMs: number = Date.now()
+): T[] {
+  const mode = String(dateFilter || "all").trim();
+  if (!mode || mode === "all") return memories.slice();
+  if (mode === "today") {
+    const todayKey = new Date(nowMs).toISOString().slice(0, 10);
+    return memories.filter((m) => toMemoryDateKey(m.created_at) === todayKey);
+  }
+  if (mode === "7d") {
+    const cutoff = nowMs - 7 * DAY_MS;
+    return memories.filter((m) => {
+      const ms = toMemoryEpochMs(m.created_at);
+      return ms !== null && ms >= cutoff;
+    });
+  }
+  if (mode === "30d") {
+    const cutoff = nowMs - 30 * DAY_MS;
+    return memories.filter((m) => {
+      const ms = toMemoryEpochMs(m.created_at);
+      return ms !== null && ms >= cutoff;
+    });
+  }
+  return memories.filter((m) => toMemoryDateKey(m.created_at) === mode);
+}
+
+export const INITIAL_REPLAY_DRAWER_STATE: ReplayDrawerState = {
+  open: false,
+  memory: null,
+  loading: false,
+  error: null,
+  data: null,
+  activeTab: "conversation",
+};
+
+export function replayDrawerReducer(
+  state: ReplayDrawerState,
+  action: ReplayDrawerAction
+): ReplayDrawerState {
+  switch (action.type) {
+    case "OPEN":
+      return {
+        open: true,
+        memory: action.memory,
+        loading: true,
+        error: null,
+        data: null,
+        activeTab: "conversation",
+      };
+    case "LOAD_SUCCESS":
+      return {
+        ...state,
+        loading: false,
+        error: null,
+        data: action.data,
+        memory: action.data.memory ?? state.memory,
+      };
+    case "LOAD_ERROR":
+      return {
+        ...state,
+        loading: false,
+        error: action.error,
+        data: null,
+      };
+    case "CLOSE":
+      return {
+        ...INITIAL_REPLAY_DRAWER_STATE,
+      };
+    case "SET_TAB":
+      return {
+        ...state,
+        activeTab: action.tab,
+      };
+    default:
+      return state;
+  }
+}
+// --- PURE REPLAY HELPERS END ---
+
 type MemoryTab = "facts" | "loops" | "diary" | "activity" | "knowledge" | "graph" | "recall";
 
 const CATEGORIES = ["facts", "preferences", "goals", "projects", "decisions", "workflows", "habits", "entities"];
+
+interface MemoryReplayDrawerProps {
+  state: ReplayDrawerState;
+  onClose: () => void;
+  onRetry: () => void;
+  onSelectTab: (tab: ReplayDrawerTab) => void;
+  onSelectMemoryId: (mem: ReplayMemorySummary) => void;
+  onFilterDate: (dateKey: string) => void;
+  onPrev?: () => void;
+  onNext?: () => void;
+  positionLabel?: string;
+}
+
+function MemoryReplayDrawer({
+  state,
+  onClose,
+  onRetry,
+  onSelectTab,
+  onSelectMemoryId,
+  onFilterDate,
+  onPrev,
+  onNext,
+  positionLabel,
+}: MemoryReplayDrawerProps) {
+  if (!state.open || !state.memory) return null;
+
+  const activeMemory = state.data?.memory ?? state.memory;
+  const dateKey = activeMemory.date_key || toMemoryDateKey(activeMemory.created_at);
+  const turns = state.data?.turns ?? [];
+  const chunks = state.data?.retrieved_chunks ?? [];
+  const toolCalls = state.data?.tool_calls ?? [];
+  const reasoning = state.data?.reasoning_trace ?? [];
+  const related = state.data?.related_memories ?? [];
+
+  const drawerTabs: Array<{ id: ReplayDrawerTab; label: string; count: number; icon: typeof MessageSquare }> = [
+    { id: "conversation", label: "Conversation", count: turns.length, icon: MessageSquare },
+    { id: "chunks", label: "Retrieved Chunks", count: chunks.length, icon: FileCode2 },
+    { id: "tools", label: "Tool Calls", count: toolCalls.length, icon: Wrench },
+    { id: "reasoning", label: "Reasoning Trace", count: reasoning.length, icon: Cpu },
+  ];
+
+  const stepTone = (kind: string) => {
+    if (kind === "provenance") return "text-[var(--accent)] bg-[var(--accent-soft)] border-[var(--accent)]/30";
+    if (kind === "tool_reasoning") return "text-[var(--warn)] bg-[var(--warn)]/10 border-[var(--warn)]/30";
+    if (kind === "rag_retrieval") return "text-[var(--accent-2)] bg-[var(--accent-2)]/10 border-[var(--accent-2)]/30";
+    if (kind === "diary_context") return "text-[var(--ok)] bg-[var(--ok)]/10 border-[var(--ok)]/30";
+    return "text-[var(--text-secondary)] bg-[var(--bg-panel)] border-[var(--border-subtle)]";
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end">
+      <div
+        className="fixed inset-0 bg-black/55 backdrop-blur-xs"
+        onClick={onClose}
+        aria-hidden="true"
+      />
+      <aside
+        role="dialog"
+        aria-modal="true"
+        aria-label="Memory Scenario Replay Drawer"
+        className="relative z-10 w-full max-w-2xl h-full bg-[var(--bg-elevated)] border-l border-[var(--border-subtle)] shadow-2xl flex flex-col text-xs"
+      >
+        {/* Header */}
+        <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex items-start justify-between gap-3 shrink-0">
+          <div className="space-y-1.5 min-w-0">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <History className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+              <span className="font-semibold text-[var(--text-primary)]">Scenario Replay</span>
+              <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] text-[10px] font-mono capitalize">
+                {activeMemory.category || "facts"}
+              </span>
+              {activeMemory.provenance && (
+                <span className="px-1.5 py-0.5 rounded bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-[10px] font-mono text-[var(--text-secondary)]">
+                  {activeMemory.provenance}
+                </span>
+              )}
+              {typeof activeMemory.importance === "number" && (
+                <span className="px-1.5 py-0.5 rounded bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-[10px] font-mono text-[var(--text-muted)]">
+                  imp {activeMemory.importance}/10
+                </span>
+              )}
+              {dateKey && (
+                <span className="px-1.5 py-0.5 rounded bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-[10px] font-mono text-[var(--text-muted)] inline-flex items-center gap-1">
+                  <Calendar className="w-2.5 h-2.5" />
+                  {dateKey}
+                </span>
+              )}
+            </div>
+            {state.data?.thread && (
+              <div className="text-[11px] text-[var(--text-muted)] inline-flex items-center gap-1.5">
+                <MessageSquare className="w-3 h-3" />
+                <span>Thread:</span>
+                <span className="text-[var(--text-secondary)] font-medium truncate max-w-[320px]">
+                  {state.data.thread.title}
+                </span>
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            {positionLabel && (
+              <span className="text-[10px] font-mono text-[var(--text-muted)] mr-1">{positionLabel}</span>
+            )}
+            <button
+              type="button"
+              disabled={!onPrev}
+              onClick={onPrev}
+              aria-label="Previous memory"
+              title="Previous memory"
+              className="p-1.5 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] disabled:opacity-35"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={!onNext}
+              onClick={onNext}
+              aria-label="Next memory"
+              title="Next memory"
+              className="p-1.5 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] disabled:opacity-35"
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close replay drawer"
+              title="Close replay drawer"
+              className="p-1.5 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Highlighted Memory Callout */}
+        <div className="px-4 py-3 border-b border-[var(--border-subtle)] bg-[var(--bg-base)]/60 shrink-0">
+          <div className="p-3 rounded-xl border border-[var(--accent)]/35 bg-[var(--accent-soft)]/40 space-y-1">
+            <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-[var(--accent)]">
+              <span>MEMORY #{activeMemory.id}</span>
+              <span>{formatMemoryTimestamp(activeMemory.iso_ts || activeMemory.created_at)}</span>
+            </div>
+            <div className="text-[var(--text-primary)] leading-relaxed select-text">{activeMemory.content}</div>
+          </div>
+        </div>
+
+        {/* Drawer Tabs */}
+        <div className="px-4 py-2 border-b border-[var(--border-subtle)] flex items-center gap-1 overflow-x-auto shrink-0">
+          {drawerTabs.map((t) => {
+            const Icon = t.icon;
+            const active = state.activeTab === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => onSelectTab(t.id)}
+                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium inline-flex items-center gap-1.5 shrink-0 transition border ${
+                  active
+                    ? "bg-[var(--accent-soft)] border-[var(--accent)]/40 text-[var(--accent)]"
+                    : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                {t.label}
+                <span className="font-mono text-[10px] opacity-75">{t.count}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Drawer Body */}
+        <div className="flex-1 overflow-y-auto p-4 space-y-3">
+          {state.loading && (
+            <div className="p-10 flex items-center justify-center gap-2 text-[var(--text-muted)]">
+              <Loader2 className="w-4 h-4 animate-spin text-[var(--accent)]" />
+              Reconstructing scenario replay...
+            </div>
+          )}
+
+          {!state.loading && state.error && (
+            <div className="p-4 rounded-xl bg-[var(--danger)]/15 border border-[var(--danger)]/35 text-[var(--danger)] flex items-center justify-between gap-3">
+              <span>{state.error}</span>
+              <button
+                type="button"
+                onClick={onRetry}
+                className="px-2.5 py-1 rounded-lg bg-[var(--danger)] text-white text-[11px] font-semibold shrink-0"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {!state.loading && !state.error && state.activeTab === "conversation" && (
+            turns.length === 0 ? (
+              <div className="p-8 rounded-xl glass-card text-center text-[var(--text-muted)]">
+                No conversation turns were recorded near this memory.
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {turns.map((turn, idx) => {
+                  const isUser = turn.role === "user";
+                  const isAnchor = Boolean(turn.is_anchor);
+                  const turnTools = Array.isArray(turn.tool_traces) ? turn.tool_traces : [];
+                  return (
+                    <div
+                      key={`${turn.id ?? idx}-${idx}`}
+                      className={`p-3 rounded-xl border space-y-1.5 ${
+                        isAnchor
+                          ? "border-[var(--accent)]/60 bg-[var(--accent-soft)]/30"
+                          : isUser
+                            ? "border-[var(--border-subtle)] bg-[var(--bg-panel)]"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-base)]"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase ${
+                              isUser
+                                ? "bg-[var(--accent-2)]/15 text-[var(--accent-2)]"
+                                : turn.role === "assistant"
+                                  ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                                  : "bg-[var(--bg-hover)] text-[var(--text-muted)]"
+                            }`}
+                          >
+                            {isUser ? "User" : turn.role === "assistant" ? "Kiri" : turn.role}
+                          </span>
+                          {turn.model && (
+                            <span className="text-[10px] font-mono text-[var(--text-muted)]">{turn.model}</span>
+                          )}
+                          {isAnchor && (
+                            <span className="px-1.5 py-0.5 rounded-full bg-[var(--accent)] text-white text-[9.5px] font-semibold inline-flex items-center gap-1">
+                              <Sparkles className="w-2.5 h-2.5" />
+                              Memory formed here
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-[10px] font-mono text-[var(--text-muted)] inline-flex items-center gap-1">
+                          <Clock className="w-2.5 h-2.5" />
+                          {formatMemoryTimestamp(turn.iso_ts || turn.created_at)}
+                        </span>
+                      </div>
+
+                      <div className="text-[var(--text-primary)] whitespace-pre-wrap leading-relaxed select-text">
+                        {turn.content}
+                      </div>
+
+                      {(turn.subvocal || turnTools.length > 0) && (
+                        <div className="pt-1 flex flex-wrap gap-1.5">
+                          {turn.subvocal && (
+                            <span className="px-2 py-0.5 rounded bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-[10px] text-[var(--text-secondary)] italic">
+                              Thought: {turn.subvocal}
+                            </span>
+                          )}
+                          {turnTools.map((tr, ti) => (
+                            <span
+                              key={`${String(tr.trace_id || ti)}-${ti}`}
+                              className="px-1.5 py-0.5 rounded bg-[var(--warn)]/10 border border-[var(--warn)]/25 text-[10px] font-mono text-[var(--warn)]"
+                            >
+                              {String(tr.tool_name || "tool")} ({String(tr.status || "ok")})
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )
+          )}
+
+          {!state.loading && !state.error && state.activeTab === "chunks" && (
+            chunks.length === 0 ? (
+              <div className="p-8 rounded-xl glass-card text-center text-[var(--text-muted)]">
+                No retrieved knowledge chunks matched this memory.
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {chunks.map((hit, i) => (
+                  <div
+                    key={`${hit.file_path}:${hit.start_line}:${i}`}
+                    className="p-3 rounded-xl bg-[var(--bg-base)] border border-[var(--border-subtle)] space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono">
+                      <span className="text-[var(--accent-2)] truncate">
+                        {hit.file_path || "chunk"}
+                        {hit.symbol ? ` :: ${hit.symbol}` : ""}
+                        {hit.start_line ? ` (L${hit.start_line}-${hit.end_line || hit.start_line})` : ""}
+                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {typeof hit.score === "number" && (
+                          <span className="text-[var(--text-muted)]">{hit.score.toFixed(3)}</span>
+                        )}
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-[9.5px] text-[var(--text-secondary)]">
+                          {hit.source || "indexer"}
+                        </span>
+                      </div>
+                    </div>
+                    <pre className="font-mono text-[11px] text-[var(--text-secondary)] whitespace-pre-wrap max-h-40 overflow-y-auto select-text">
+                      {hit.content}
+                    </pre>
+                  </div>
+                ))}
+              </div>
+            )
+          )}
+
+          {!state.loading && !state.error && state.activeTab === "tools" && (
+            toolCalls.length === 0 ? (
+              <div className="p-8 rounded-xl glass-card text-center text-[var(--text-muted)]">
+                No tool calls recorded in the matched conversation turns.
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {toolCalls.map((tc, i) => (
+                  <div
+                    key={`${tc.trace_id || tc.tool_name}-${i}`}
+                    className="p-3 rounded-xl bg-[var(--bg-base)] border border-[var(--border-subtle)] space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="font-semibold text-[var(--text-primary)] truncate">{tc.tool_name}</span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[9.5px] uppercase ${
+                            tc.status === "err" || tc.status === "error"
+                              ? "bg-[var(--danger)]/15 text-[var(--danger)]"
+                              : "bg-[var(--ok)]/15 text-[var(--ok)]"
+                          }`}
+                        >
+                          {tc.status || "ok"}
+                        </span>
+                      </div>
+                      <span className="text-[10px] text-[var(--text-muted)] shrink-0">
+                        {tc.duration_ms ? `${tc.duration_ms}ms` : ""}
+                      </span>
+                    </div>
+                    {tc.summary && (
+                      <div className="text-[11px] text-[var(--text-secondary)]">{tc.summary}</div>
+                    )}
+                    {tc.args_preview && (
+                      <pre className="p-2 rounded-lg bg-[var(--bg-panel)] font-mono text-[10.5px] text-[var(--text-muted)] whitespace-pre-wrap max-h-24 overflow-y-auto select-text">
+                        {tc.args_preview}
+                      </pre>
+                    )}
+                    {tc.output_preview && (
+                      <pre className="p-2 rounded-lg bg-[var(--bg-panel)] font-mono text-[10.5px] text-[var(--text-secondary)] whitespace-pre-wrap max-h-36 overflow-y-auto select-text">
+                        {tc.output_preview}
+                      </pre>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )
+          )}
+
+          {!state.loading && !state.error && state.activeTab === "reasoning" && (
+            reasoning.length === 0 ? (
+              <div className="p-8 rounded-xl glass-card text-center text-[var(--text-muted)]">
+                No reasoning trace available for this memory.
+              </div>
+            ) : (
+              <ol className="space-y-2 border-l border-[var(--border-subtle)] pl-4 ml-2">
+                {reasoning.map((step) => (
+                  <li key={`${step.step}-${step.kind}`} className="relative space-y-1">
+                    <span className="absolute -left-[22px] top-1 w-4 h-4 rounded-full bg-[var(--bg-elevated)] border border-[var(--accent)]/60 text-[9px] font-mono text-[var(--accent)] flex items-center justify-center">
+                      {step.step}
+                    </span>
+                    <div className="p-2.5 rounded-xl bg-[var(--bg-panel)] border border-[var(--border-subtle)] space-y-1">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-1.5">
+                          <span className={`px-1.5 py-0.5 rounded border text-[9.5px] font-mono ${stepTone(step.kind)}`}>
+                            {step.kind}
+                          </span>
+                          <span className="font-semibold text-[var(--text-primary)]">{step.label}</span>
+                        </div>
+                        {step.ts && (
+                          <span className="text-[10px] font-mono text-[var(--text-muted)]">
+                            {formatMemoryTimestamp(step.ts)}
+                          </span>
+                        )}
+                      </div>
+                      {step.detail && (
+                        <div className="text-[11px] text-[var(--text-secondary)] whitespace-pre-wrap leading-relaxed select-text">
+                          {step.detail}
+                        </div>
+                      )}
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            )
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="px-4 py-2.5 border-t border-[var(--border-subtle)] bg-[var(--bg-base)]/60 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+            {related.length > 0 && (
+              <>
+                <span className="text-[10px] font-mono text-[var(--text-muted)]">Same day:</span>
+                {related.map((rm) => (
+                  <button
+                    key={rm.id}
+                    type="button"
+                    onClick={() => onSelectMemoryId(rm)}
+                    className="px-2 py-0.5 rounded-full bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-[10.5px] text-[var(--text-secondary)] hover:border-[var(--accent)]/40 hover:text-[var(--accent)] truncate max-w-[160px]"
+                    title={rm.content}
+                  >
+                    #{rm.id} {rm.content}
+                  </button>
+                ))}
+              </>
+            )}
+          </div>
+          {dateKey && (
+            <button
+              type="button"
+              onClick={() => {
+                onFilterDate(dateKey);
+                onClose();
+              }}
+              className="px-2.5 py-1 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] text-[10.5px] font-medium inline-flex items-center gap-1 shrink-0 hover:opacity-90"
+            >
+              <Calendar className="w-3 h-3" />
+              Filter to {dateKey}
+            </button>
+          )}
+        </div>
+      </aside>
+    </div>
+  );
+}
 
 export function MemoryJournalView() {
   const [tab, setTab] = useState<MemoryTab>("facts");
   const [query, setQuery] = useState("");
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
+  const [dateFilter, setDateFilter] = useState<string>("all");
   const [memories, setMemories] = useState<MemoryRecordItem[]>([]);
   const [openLoops, setOpenLoops] = useState<OpenLoopItem[]>([]);
   const [diary, setDiary] = useState<Array<Record<string, unknown>>>([]);
   const [activity, setActivity] = useState<Array<Record<string, unknown>>>([]);
+  const [drawer, dispatchDrawer] = useReducer(replayDrawerReducer, INITIAL_REPLAY_DRAWER_STATE);
+  const replayAbortRef = useRef<AbortController | null>(null);
 
   const [newContent, setNewContent] = useState("");
   const [newCategory, setNewCategory] = useState("facts");
@@ -128,18 +832,86 @@ export function MemoryJournalView() {
     return () => window.clearTimeout(t);
   }, [query]);
 
+  const openReplay = useCallback(async (memory: ReplayMemorySummary) => {
+    if (replayAbortRef.current) {
+      replayAbortRef.current.abort();
+    }
+    const ctrl = new AbortController();
+    replayAbortRef.current = ctrl;
+    dispatchDrawer({ type: "OPEN", memory });
+    try {
+      const res = await fetch(`/api/memory/replay/${encodeURIComponent(String(memory.id))}`, {
+        signal: ctrl.signal,
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => res.statusText);
+        throw new Error(`HTTP ${res.status}: ${errText || res.statusText}`);
+      }
+      const data = (await res.json()) as MemoryReplayPayload & { error?: string };
+      if (!data.ok) {
+        throw new Error(data.error || "Failed to load memory replay");
+      }
+      if (!ctrl.signal.aborted) {
+        dispatchDrawer({ type: "LOAD_SUCCESS", data });
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (!ctrl.signal.aborted) {
+        dispatchDrawer({
+          type: "LOAD_ERROR",
+          error: err instanceof Error ? err.message : "Failed to load memory replay",
+        });
+      }
+    }
+  }, []);
+
+  const closeReplay = useCallback(() => {
+    if (replayAbortRef.current) {
+      replayAbortRef.current.abort();
+      replayAbortRef.current = null;
+    }
+    dispatchDrawer({ type: "CLOSE" });
+  }, []);
+
+  useEffect(() => {
+    if (!drawer.open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeReplay();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [drawer.open, closeReplay]);
+
+  useEffect(() => {
+    return () => {
+      if (replayAbortRef.current) {
+        replayAbortRef.current.abort();
+      }
+    };
+  }, []);
+
   const categoriesPresent = useMemo(
     () => Array.from(new Set(memories.map((m) => m.category || "facts"))),
     [memories]
   );
 
-  const visibleMemories = useMemo(
-    () =>
-      memories
-        .filter((m) => categoryFilter === "all" || (m.category || "facts") === categoryFilter)
-        .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))),
-    [memories, categoryFilter]
-  );
+  const dateChips = useMemo(() => collectMemoryDateChips(memories), [memories]);
+
+  const visibleMemories = useMemo(() => {
+    const byCat = memories.filter(
+      (m) => categoryFilter === "all" || (m.category || "facts") === categoryFilter
+    );
+    return filterMemoriesByDate(byCat, dateFilter).sort((a, b) => {
+      const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+      if (pinDiff !== 0) return pinDiff;
+      return (toMemoryEpochMs(b.created_at) ?? 0) - (toMemoryEpochMs(a.created_at) ?? 0);
+    });
+  }, [memories, categoryFilter, dateFilter]);
+
+  const activeReplayIdx = useMemo(() => {
+    if (!drawer.open || !drawer.memory) return -1;
+    return visibleMemories.findIndex((m) => m.id === drawer.memory?.id);
+  }, [drawer.open, drawer.memory, visibleMemories]);
 
   const addFact = async () => {
     if (!newContent.trim()) return;
@@ -249,88 +1021,191 @@ export function MemoryJournalView() {
               </div>
             )}
 
-            <div className="space-y-1.5">
-              {visibleMemories.map((m) => {
-                const isPinned = Boolean(m.pinned);
-                const isEditing = editingId === m.id;
-                return (
-                  <div
-                    key={m.id}
-                    className={`p-3 rounded-xl glass-card flex items-center justify-between gap-3 ${
-                      isPinned ? "border-[var(--accent)]/40" : ""
+            {/* Timeline Date-Filter Chips */}
+            <div
+              className="flex flex-wrap items-center justify-between gap-2"
+              role="group"
+              aria-label="Timeline date filter"
+            >
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Calendar className="w-3.5 h-3.5 text-[var(--text-muted)] mr-0.5" />
+                {[
+                  { id: "all", label: "All Dates" },
+                  { id: "today", label: "Today" },
+                  { id: "7d", label: "Last 7d" },
+                  { id: "30d", label: "Last 30d" },
+                ].map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    aria-pressed={dateFilter === preset.id}
+                    onClick={() => setDateFilter(preset.id)}
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-medium border transition ${
+                      dateFilter === preset.id
+                        ? "bg-[var(--accent-soft)] border-[var(--accent)]/40 text-[var(--accent)]"
+                        : "bg-[var(--bg-panel)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                     }`}
                   >
-                    <div className="flex-1 min-w-0 flex items-center gap-2.5">
-                      <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] text-[10px] font-mono capitalize shrink-0">
-                        {m.category || "fact"}
-                      </span>
-                      {isEditing ? (
-                        <input
-                          autoFocus
-                          value={editDraft}
-                          onChange={(e) => setEditDraft(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") {
+                    {preset.label}
+                  </button>
+                ))}
+                {dateChips.slice(0, 10).map((chip) => (
+                  <button
+                    key={chip.key}
+                    type="button"
+                    aria-pressed={dateFilter === chip.key}
+                    onClick={() => setDateFilter(chip.key)}
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-mono border transition inline-flex items-center gap-1 ${
+                      dateFilter === chip.key
+                        ? "bg-[var(--accent-soft)] border-[var(--accent)]/40 text-[var(--accent)]"
+                        : "bg-[var(--bg-panel)] border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    {chip.label}
+                    <span className="opacity-65">{chip.count}</span>
+                  </button>
+                ))}
+              </div>
+              <span className="text-[10.5px] font-mono text-[var(--text-muted)]">
+                Showing {visibleMemories.length} of {memories.length}
+              </span>
+            </div>
+
+            <div className="space-y-1.5">
+              {visibleMemories.length === 0 ? (
+                <div className="p-8 rounded-xl glass-card text-center space-y-2 text-[var(--text-muted)]">
+                  <div>No memories match the active filters.</div>
+                  {(categoryFilter !== "all" || dateFilter !== "all") && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCategoryFilter("all");
+                        setDateFilter("all");
+                      }}
+                      className="px-3 py-1 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium"
+                    >
+                      Reset filters
+                    </button>
+                  )}
+                </div>
+              ) : (
+                visibleMemories.map((m) => {
+                  const isPinned = Boolean(m.pinned);
+                  const isEditing = editingId === m.id;
+                  const isSelected = drawer.open && drawer.memory?.id === m.id;
+                  const memDateKey = toMemoryDateKey(m.created_at);
+                  return (
+                    <div
+                      key={m.id}
+                      onClick={() => {
+                        if (!isEditing) void openReplay(m);
+                      }}
+                      className={`p-3 rounded-xl glass-card flex items-center justify-between gap-3 cursor-pointer transition hover:border-[var(--accent)]/40 ${
+                        isSelected
+                          ? "border-[var(--accent)] ring-1 ring-[var(--accent)]/30"
+                          : isPinned
+                            ? "border-[var(--accent)]/40"
+                            : ""
+                      }`}
+                    >
+                      <div className="flex-1 min-w-0 flex items-center gap-2.5">
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] text-[10px] font-mono capitalize shrink-0">
+                          {m.category || "fact"}
+                        </span>
+                        {isEditing ? (
+                          <input
+                            autoFocus
+                            value={editDraft}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) => setEditDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                setEditingId(null);
+                                void api.updateMemory(m.id, { content: editDraft }).then(() => load(query));
+                              } else if (e.key === "Escape") {
+                                setEditingId(null);
+                              }
+                            }}
+                            className="flex-1 px-2 py-1 rounded bg-[var(--bg-base)] border border-[var(--accent)] outline-none"
+                          />
+                        ) : (
+                          <span className="text-[var(--text-primary)] select-text truncate">{m.content}</span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {memDateKey && !isEditing && (
+                          <span className="hidden sm:inline text-[10px] font-mono text-[var(--text-muted)] mr-1">
+                            {memDateKey}
+                          </span>
+                        )}
+                        {isEditing ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
                               setEditingId(null);
                               void api.updateMemory(m.id, { content: editDraft }).then(() => load(query));
-                            } else if (e.key === "Escape") {
-                              setEditingId(null);
-                            }
-                          }}
-                          className="flex-1 px-2 py-1 rounded bg-[var(--bg-base)] border border-[var(--accent)] outline-none"
-                        />
-                      ) : (
-                        <span className="text-[var(--text-primary)] select-text">{m.content}</span>
-                      )}
-                    </div>
-
-                    <div className="flex items-center gap-1 shrink-0">
-                      {isEditing ? (
+                            }}
+                            className="p-1 text-[var(--ok)]"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              aria-label={`Replay memory ${m.id}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void openReplay(m);
+                              }}
+                              className="px-2 py-1 rounded-lg bg-[var(--accent-soft)]/70 hover:bg-[var(--accent-soft)] text-[var(--accent)] text-[10.5px] font-medium inline-flex items-center gap-1"
+                              title="Replay memory scenario"
+                            >
+                              <History className="w-3 h-3" /> Replay
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void api.updateMemory(m.id, { pinned: !isPinned }).then(() => load(query));
+                              }}
+                              className={`p-1 rounded hover:bg-[var(--bg-hover)] ${isPinned ? "text-[var(--accent)]" : "text-[var(--text-muted)]"}`}
+                              title={isPinned ? "Unpin memory" : "Pin memory"}
+                            >
+                              <Pin className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setEditingId(m.id);
+                                setEditDraft(m.content);
+                              }}
+                              className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-muted)]"
+                              title="Edit memory"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                          </>
+                        )}
                         <button
                           type="button"
-                          onClick={() => {
-                            setEditingId(null);
-                            void api.updateMemory(m.id, { content: editDraft }).then(() => load(query));
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void api.deleteMemory(m.id).then(() => load(query));
                           }}
-                          className="p-1 text-[var(--ok)]"
+                          className="p-1 rounded hover:bg-[var(--danger)]/15 text-[var(--danger)]"
+                          title="Forget memory"
                         >
-                          <Check className="w-3.5 h-3.5" />
+                          <Trash2 className="w-3.5 h-3.5" />
                         </button>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => void api.updateMemory(m.id, { pinned: !isPinned }).then(() => load(query))}
-                            className={`p-1 rounded hover:bg-[var(--bg-hover)] ${isPinned ? "text-[var(--accent)]" : "text-[var(--text-muted)]"}`}
-                            title={isPinned ? "Unpin memory" : "Pin memory"}
-                          >
-                            <Pin className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingId(m.id);
-                              setEditDraft(m.content);
-                            }}
-                            className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-muted)]"
-                            title="Edit memory"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                          </button>
-                        </>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => void api.deleteMemory(m.id).then(() => load(query))}
-                        className="p-1 rounded hover:bg-[var(--danger)]/15 text-[var(--danger)]"
-                        title="Forget memory"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })
+              )}
             </div>
           </>
         )}
@@ -576,6 +1451,33 @@ export function MemoryJournalView() {
           </div>
         )}
       </div>
+
+      <MemoryReplayDrawer
+        state={drawer}
+        onClose={closeReplay}
+        onRetry={() => {
+          if (drawer.memory) void openReplay(drawer.memory);
+        }}
+        onSelectTab={(nextTab) => dispatchDrawer({ type: "SET_TAB", tab: nextTab })}
+        onSelectMemoryId={(mem) => void openReplay(mem)}
+        onFilterDate={(dk) => {
+          setTab("facts");
+          setDateFilter(dk);
+        }}
+        onPrev={
+          activeReplayIdx > 0
+            ? () => void openReplay(visibleMemories[activeReplayIdx - 1])
+            : undefined
+        }
+        onNext={
+          activeReplayIdx >= 0 && activeReplayIdx < visibleMemories.length - 1
+            ? () => void openReplay(visibleMemories[activeReplayIdx + 1])
+            : undefined
+        }
+        positionLabel={
+          activeReplayIdx >= 0 ? `${activeReplayIdx + 1}/${visibleMemories.length}` : undefined
+        }
+      />
     </div>
   );
 }
