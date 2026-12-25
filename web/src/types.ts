@@ -933,6 +933,45 @@ export interface OuroborosOverview {
     trend?: Array<{ run_id?: string; score: number; passed?: number; total?: number; ts?: string }>;
     runs?: Array<Record<string, unknown>>;
   };
+  darwinian?: {
+    open_backlog_count?: number;
+    open_backlog?: Array<{
+      id?: number;
+      title?: string;
+      priority?: number;
+      source?: string;
+      status?: string;
+      occurrence_count?: number;
+    }>;
+    recent_rsi_runs?: Array<{
+      id?: number;
+      title?: string;
+      slug?: string;
+      status?: string;
+      builder_backend?: string;
+      ts?: string;
+    }>;
+    recent_arena?: Array<{
+      id?: string;
+      target?: string;
+      verdict?: string;
+      probe_passed?: boolean | null;
+      confidence?: number;
+    }>;
+    work_pulses_count?: number;
+    political_pulses_count?: number;
+    auto_merge_verified_rsi?: boolean;
+    last_royal_tribunal?: Array<{
+      run_id?: number;
+      title?: string;
+      decision?: string;
+      changed_files_count?: number;
+      added_lines?: number;
+      reason?: string;
+    }>;
+    rag_chunks?: number;
+    rag_files?: number;
+  };
 }
 
 // v11 THE HEAVENLY PRINCIPLES, Five Living Shades, Conclave Chronicle & Token Optimizer

@@ -230,7 +230,15 @@ AUTHORITY_TOOL_MAP: Final[dict[str, tuple[str, ...]]] = {
     "tree_of_thought": ("celestia_reason",),
     "cognitive_council": ("council_deliberate",),
     "deep_research": ("deep_research", "web_search", "web_fetch", "web_download"),
-    "goal_decomposition": ("goal_plan_create", "goal_plan_manage", "todo_manage", "contract_manage"),
+    "goal_decomposition": (
+        "goal_plan_create",
+        "goal_plan_manage",
+        "todo_manage",
+        "contract_manage",
+        "rsi_backlog",
+        "rsi_manage_backlog",
+        "rsi_inspect",
+    ),
     "smart_routing": ("routing_analytics", "self_inspect", "code_diagnostics"),
     # Asmoday (space)
     "workspace_exec": (
@@ -254,6 +262,7 @@ AUTHORITY_TOOL_MAP: Final[dict[str, tuple[str, ...]]] = {
         "project_create", "project_run_task", "project_run_batch", "project_continue_task",
         "project_inspect_run", "project_list_runs", "project_cancel_run",
         "run_worktree_check", "git_inspect", "dev_git_status_diff", "dev_git_log",
+        "rsi_inspect", "rsi_read_diff",
     ),
     # Istaroth (time)
     "memory_recall": (
@@ -287,7 +296,7 @@ AUTHORITY_TOOL_MAP: Final[dict[str, tuple[str, ...]]] = {
         "ouroboros_status", "ouroboros_run_cycle",
     ),
     # Ronova (death)
-    "red_team_arena": ("arena_stress_test",),
+    "red_team_arena": ("arena_stress_test", "rsi_inspect", "rsi_read_diff"),
     "immune_healing": ("immune_status", "immune_heal_now", "steward_status", "steward_run_sweep", "steward_act"),
     "sentinel_rollback": ("sentinel_run", "sentinel_history", "checkpoint_manage"),
     "compute_governor": ("governor_status", "governor_configure", "routing_analytics"),
@@ -300,7 +309,7 @@ AUTHORITY_TOOL_MAP: Final[dict[str, tuple[str, ...]]] = {
     "soft_cap_dispensation": ("judge_token_bypass", "request_token_bypass"),
     "essential_safeguard": ("governor_status", "immune_status", "sentinel_history"),
     "waste_advisory": ("issue_token_advisory",),
-    "telemetry_ledger": ("fs_read", "fs_list", "code_search"),
+    "telemetry_ledger": ("fs_read", "fs_list", "code_search", "rsi_inspect", "rsi_read_diff"),
     "shadow_intelligence": ("file_black_ledger_dossier",),
     "treasury_sanctions": ("impose_treasury_sanction", "lift_treasury_sanction", "fund_crown_war_chest"),
 }

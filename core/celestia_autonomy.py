@@ -54,6 +54,41 @@ TURBO_POLITICAL_PULSE_COOLDOWN_S: Final[float] = 180.0
 TURBO_SOVEREIGN_STATECRAFT_COOLDOWN_S: Final[float] = 180.0
 TURBO_AUTO_REDEMPTION_COOLDOWN_S: Final[float] = 360.0
 TURBO_MEDIATION_COOLDOWN_S: Final[float] = 600.0
+DEFAULT_POLITICAL_CONCLAVE_COOLDOWN_S: Final[float] = 1200.0
+DEFAULT_DISCOVERY_COOLDOWN_S: Final[float] = 1800.0
+DEFAULT_SPYMASTER_ALERT_COOLDOWN_S: Final[float] = 1200.0
+DEFAULT_SELF_RAG_COOLDOWN_S: Final[float] = 3600.0
+ROYAL_MERGE_MAX_FILES: Final[int] = 6
+ROYAL_MERGE_MAX_ADDED_LINES: Final[int] = 350
+ROYAL_MERGE_FORBIDDEN_PREFIXES: Final[tuple[str, ...]] = (
+    "web/src/",
+    "ui/",
+    "launcher.py",
+    "core/catastrophic_fuse.py",
+    "catastrophic_fuse.py",
+    ".env",
+)
+ARENA_ROTATION_TARGETS: Final[tuple[str, ...]] = (
+    "core/brain.py",
+    "core/token_optimizer.py",
+    "core/steward.py",
+    "core/shades.py",
+    "core/foresight.py",
+)
+_POLITICAL_SIGNAL_KINDS: Final[frozenset[str]] = frozenset(
+    {
+        "spymaster_oligarch_alert",
+        "spymaster_conspiracy_intercept",
+        "treasury_war_chest_call",
+        "soft_cap_exceeded",
+        "soft_cap_approaching",
+        "political_throne_appeal",
+        "political_lobby_conclave",
+        "political_floor_challenge",
+        "veto_override_opportunity",
+        "rebellion_coalition",
+    }
+)
 _SOFT_CAP_ADVISORY_PREFIX: Final[str] = "Token Soft-Cap Advisory ->"
 
 
@@ -638,14 +673,32 @@ class CelestiaAutonomyEngine:
         experience_engine: Any = None,
         recall_engine: Any = None,
         ouroboros_engine: Any = None,
+        memory: Any = None,
+        rsi_orchestrator: Any = None,
+        rsi_deployer: Any = None,
+        project_orchestrator: Any = None,
+        skill_manager: Any = None,
+        subagent_manager: Any = None,
+        automation_engine: Any = None,
+        workspace_manager: Any = None,
+        indexer: Any = None,
+        simulation_arena: Any = None,
+        telemetry_engine: Any = None,
+        steward_engine: Any = None,
+        user_twin: Any = None,
+        repo_root: Path | str | None = None,
         enabled: bool = True,
         oversight_cadence_s: float = 420.0,
         shade_pulse_cadence_s: float = 720.0,
         conclave_cadence_s: float = 720.0,
         auto_approve_accords: bool = True,
         auto_remediate: bool = True,
+        auto_merge_verified_rsi: bool = True,
         auto_redemption_cooldown_s: float = 1800.0,
         political_pulse_cooldown_s: float = 1800.0,
+        political_conclave_cooldown_s: float = DEFAULT_POLITICAL_CONCLAVE_COOLDOWN_S,
+        discovery_cooldown_s: float = DEFAULT_DISCOVERY_COOLDOWN_S,
+        spymaster_alert_cooldown_s: float = DEFAULT_SPYMASTER_ALERT_COOLDOWN_S,
         sovereign_statecraft_cooldown_s: float = 1200.0,
         tempo_mode: str = "standard",
         shade_pulse_timeout_s: float = 180.0,
@@ -667,6 +720,20 @@ class CelestiaAutonomyEngine:
         self._experience_engine = experience_engine
         self._recall_engine = recall_engine
         self._ouroboros_engine = ouroboros_engine
+        self._memory = memory
+        self._rsi_orchestrator = rsi_orchestrator
+        self._rsi_deployer = rsi_deployer
+        self._project_orchestrator = project_orchestrator
+        self._skill_manager = skill_manager
+        self._subagent_manager = subagent_manager
+        self._automation_engine = automation_engine
+        self._workspace_manager = workspace_manager
+        self._indexer = indexer
+        self._simulation_arena = simulation_arena
+        self._telemetry_engine = telemetry_engine
+        self._steward_engine = steward_engine
+        self._user_twin = user_twin
+        self._repo_root = Path(repo_root).resolve() if repo_root else PROJECT_ROOT
 
         self._enabled = bool(enabled)
         self._oversight_cadence_s = max(30.0, float(oversight_cadence_s))
@@ -676,10 +743,15 @@ class CelestiaAutonomyEngine:
         self._conclave_tick_timeout_s = max(0.05, float(conclave_tick_timeout_s))
         self._auto_approve_accords = bool(auto_approve_accords)
         self._auto_remediate = bool(auto_remediate)
+        self._auto_merge_verified_rsi = bool(auto_merge_verified_rsi)
         self._external_anchor_priority: bool = True
         self._base_auto_redemption_cooldown_s = max(60.0, float(auto_redemption_cooldown_s))
         self._auto_redemption_cooldown_s = self._base_auto_redemption_cooldown_s
         self._mediation_cooldown_s: float = MEDIATION_COOLDOWN_S
+        self._political_conclave_cooldown_s: float = max(0.0, float(political_conclave_cooldown_s))
+        self._discovery_cooldown_s: float = max(0.0, float(discovery_cooldown_s))
+        self._spymaster_alert_cooldown_s: float = max(0.0, float(spymaster_alert_cooldown_s))
+        self._self_rag_cooldown_s: float = DEFAULT_SELF_RAG_COOLDOWN_S
 
         self.blackboard = CelestiaBlackboard(
             self._state_dir / "celestia_blackboard.json",
@@ -694,6 +766,17 @@ class CelestiaAutonomyEngine:
         self._cp_cache: dict[tuple[str, str], tuple[float, str]] = {}
         self._last_pulse_by_shade: dict[str, float] = {sid: 0.0 for sid in SHADE_IDS}
         self._last_political_pulse_by_shade: dict[str, float] = {}
+        self._last_spymaster_alert_by_shade: dict[str, float] = {}
+        self._last_political_conclave_mono: float = 0.0
+        self._last_arena_probe_mono: float = 0.0
+        self._last_arch_scout_mono: float = 0.0
+        self._last_self_rag_mono: float = 0.0
+        self._work_pulses_count: int = 0
+        self._political_pulses_count: int = 0
+        self._work_pulses_since_political_conclave: int = 1
+        self._arena_probe_idx: int = 0
+        self._fitness_rewarded_run_keys: set[tuple[str, str]] = set()
+        self._last_royal_tribunal: list[dict[str, Any]] = []
         self._base_political_pulse_cooldown_s: float = max(0.0, float(political_pulse_cooldown_s))
         self._base_sovereign_statecraft_cooldown_s: float = max(0.0, float(sovereign_statecraft_cooldown_s))
         self._political_pulse_cooldown_s: float = self._base_political_pulse_cooldown_s
@@ -750,6 +833,8 @@ class CelestiaAutonomyEngine:
                 self._auto_approve_accords = bool(raw["auto_approve_accords"])
             if "auto_remediate" in raw:
                 self._auto_remediate = bool(raw["auto_remediate"])
+            if "auto_merge_verified_rsi" in raw:
+                self._auto_merge_verified_rsi = bool(raw["auto_merge_verified_rsi"])
             if "external_anchor_priority" in raw:
                 self._external_anchor_priority = bool(raw["external_anchor_priority"])
             if "tempo_mode" in raw:
@@ -804,6 +889,7 @@ class CelestiaAutonomyEngine:
                     "conclave_cadence_s": self._conclave_cadence_s,
                     "auto_approve_accords": self._auto_approve_accords,
                     "auto_remediate": self._auto_remediate,
+                    "auto_merge_verified_rsi": self._auto_merge_verified_rsi,
                     "external_anchor_priority": self._external_anchor_priority,
                 },
             )
@@ -840,20 +926,41 @@ class CelestiaAutonomyEngine:
         except Exception:
             return False
 
-    def _build_tool_ctx(self, *, workspace_path: str = "", thread_id: str = "celestia_autonomy") -> ToolContext:
-        eff_ws = str(
+    def _resolve_effective_workspace(self, workspace_path: str = "") -> str:
+        explicit = str(
             workspace_path
             or (getattr(self._state, "active_workspace_path", "") if self._state is not None else "")
             or ""
         ).strip()
+        if explicit:
+            return explicit
+        if self._repo_root and self._repo_root.is_dir():
+            return str(self._repo_root)
+        return ""
+
+    def _build_tool_ctx(self, *, workspace_path: str = "", thread_id: str = "celestia_autonomy") -> ToolContext:
+        eff_ws = self._resolve_effective_workspace(workspace_path)
         eff_trust = normalize_trust_mode(
             getattr(self._state, "trust_mode", "full_auto") if self._state is not None else "full_auto"
         )
+        rsi_orch = self._resolve(self._rsi_orchestrator, "rsi_orchestrator")
+        rsi_dep = self._resolve(self._rsi_deployer, "rsi_deployer")
+        if rsi_dep is None and rsi_orch is not None:
+            rsi_dep = getattr(rsi_orch, "deployer", None)
         return ToolContext(
             bus=self._resolve(self._bus, "bus"),
             state=self._state,
+            memory=self._resolve(self._memory, "memory", "memory_store"),
             brain=self._resolve(self._brain, "brain"),
-            registry=self._resolve(self._tool_registry, "tool_registry"),
+            registry=self._resolve(self._tool_registry, "tool_registry", "tools"),
+            workspace_manager=self._resolve(self._workspace_manager, "workspace_manager"),
+            rsi_orchestrator=rsi_orch,
+            rsi_deployer=rsi_dep,
+            project_orchestrator=self._resolve(self._project_orchestrator, "project_orchestrator"),
+            skill_manager=self._resolve(self._skill_manager, "skill_manager"),
+            subagent_manager=self._resolve(self._subagent_manager, "subagent_manager"),
+            automation_engine=self._resolve(self._automation_engine, "automation_engine"),
+            trigger_source="system",
             trust_mode=eff_trust,
             active_workspace_path=eff_ws,
             thread_id=thread_id,
@@ -869,6 +976,7 @@ class CelestiaAutonomyEngine:
         conclave_cadence_s: float | None = None,
         auto_approve_accords: bool | None = None,
         auto_remediate: bool | None = None,
+        auto_merge_verified_rsi: bool | None = None,
         external_anchor_priority: bool | None = None,
     ) -> dict[str, Any]:
         with self._lock:
@@ -890,6 +998,8 @@ class CelestiaAutonomyEngine:
                 self._auto_approve_accords = bool(auto_approve_accords)
             if auto_remediate is not None:
                 self._auto_remediate = bool(auto_remediate)
+            if auto_merge_verified_rsi is not None:
+                self._auto_merge_verified_rsi = bool(auto_merge_verified_rsi)
             if external_anchor_priority is not None:
                 self._external_anchor_priority = bool(external_anchor_priority)
             self._persist_config()
@@ -924,16 +1034,21 @@ class CelestiaAutonomyEngine:
             "shade_pulse_cadence_s": self._shade_pulse_cadence_s,
             "conclave_cadence_s": self._conclave_cadence_s,
             "political_pulse_cooldown_s": self._political_pulse_cooldown_s,
+            "political_conclave_cooldown_s": self._political_conclave_cooldown_s,
             "sovereign_statecraft_cooldown_s": self._sovereign_statecraft_cooldown_s,
             "auto_approve_accords": self._auto_approve_accords,
             "auto_remediate": self._auto_remediate,
+            "auto_merge_verified_rsi": self._auto_merge_verified_rsi,
             "external_anchor_priority": self._external_anchor_priority,
+            "work_pulses_count": self._work_pulses_count,
+            "political_pulses_count": self._political_pulses_count,
             "open_blackboard_count": self.blackboard.count_open(),
             "unaudited_actions": self.audit_ledger.count_unaudited(),
             "pending_hp_accords": pending_hp_accords,
             "last_oversight": reports[0] if reports else None,
             "last_shade_pulse": dict(self._last_shade_pulse) if self._last_shade_pulse else None,
             "last_conclave_pulse": dict(self._last_conclave_pulse) if self._last_conclave_pulse else None,
+            "last_royal_tribunal": list(self._last_royal_tribunal[-3:]),
         }
 
     # ------------------------------------------------------------------
@@ -995,6 +1110,243 @@ class CelestiaAutonomyEngine:
             or (getattr(self._state, "active_workspace_path", "") if self._state is not None else "")
             or ""
         ).strip()
+        eff_ws_darwinian = self._resolve_effective_workspace(eff_ws)
+        now_mono_sig = time.monotonic()
+
+        # 0. Darwinian Self-Improvement Pipeline (Work-First: scores 74-90 strictly outrank court politics)
+        mem = self._resolve(self._memory, "memory", "memory_store")
+        rsi_orch = self._resolve(self._rsi_orchestrator, "rsi_orchestrator")
+        arena = self._resolve(self._simulation_arena, "simulation_arena")
+        indexer = self._resolve(self._indexer, "indexer")
+        user_twin = self._resolve(self._user_twin, "user_twin")
+        sen_early = self._resolve(self._sentinel, "sentinel", "capability_sentinel")
+
+        ready_runs: list[Mapping[str, Any]] = []
+        open_backlog: list[Mapping[str, Any]] = []
+        if mem is not None:
+            try:
+                if hasattr(mem, "list_rsi_runs"):
+                    ready_runs = list(mem.list_rsi_runs(status="ready_to_merge", limit=5) or [])
+            except Exception:
+                ready_runs = []
+            try:
+                if hasattr(mem, "list_rsi_backlog"):
+                    open_backlog = list(mem.list_rsi_backlog(status="open", limit=6) or [])
+            except Exception:
+                open_backlog = []
+
+        # 0a. Ready-to-merge RSI verification gauntlet -> Ronova (death), Asmoday (space), Gremory (economy)
+        if ready_runs:
+            rr = ready_runs[0]
+            rid = rr.get("id")
+            rtitle = str(rr.get("title") or rr.get("slug") or f"RSI #{rid}")[:90]
+            signals["death"].append(
+                {
+                    "kind": "rsi_review_gate",
+                    "run_id": rid,
+                    "title": rtitle,
+                    "darwinian": True,
+                    "summary": (
+                        f"RSI #{rid} ('{rtitle}') is ready_to_merge — inspect via `rsi_inspect` / `rsi_read_diff`, "
+                        "verify tests & invariants, and post review verdict before Royal Merge Tribunal."
+                    ),
+                    "score": 96,
+                }
+            )
+            signals["space"].append(
+                {
+                    "kind": "verify_workspace_and_rsi_diff",
+                    "run_id": rid,
+                    "title": rtitle,
+                    "darwinian": True,
+                    "summary": (
+                        f"RSI #{rid} ('{rtitle}') awaits code-diff check — run `rsi_read_diff` / `rsi_inspect` "
+                        "and confirm clean workspace verification."
+                    ),
+                    "score": 89,
+                }
+            )
+            signals["economy"].append(
+                {
+                    "kind": "audit_rsi_token_roi",
+                    "run_id": rid,
+                    "title": rtitle,
+                    "darwinian": True,
+                    "summary": (
+                        f"Audit RSI #{rid} ('{rtitle}') via `rsi_read_diff` / `rsi_inspect` for LOC & token ROI: "
+                        "endorse lean verified upgrades or flag bloated patches."
+                    ),
+                    "score": 88,
+                }
+            )
+
+        # 0b. Open RSI backlog execution -> Naberius (life)
+        orch_busy = bool(
+            rsi_orch is not None
+            and callable(getattr(rsi_orch, "is_busy", None))
+            and rsi_orch.is_busy()
+        )
+        if open_backlog and not orch_busy:
+            bi = open_backlog[0]
+            bid = bi.get("id")
+            btitle = str(bi.get("title") or "RSI upgrade")[:95]
+            bprio = int(bi.get("priority") or 5)
+            signals["life"].append(
+                {
+                    "kind": "execute_open_rsi_upgrade",
+                    "backlog_id": bid,
+                    "title": btitle,
+                    "darwinian": True,
+                    "summary": (
+                        f"Open RSI backlog #{bid} (priority={bprio}): '{btitle}' — invoke `rsi_run` "
+                        "to build & test this upgrade inside an isolated `.rsi_worktrees/` branch."
+                    ),
+                    "score": 95,
+                }
+            )
+
+        # 0c. Arena VULNERABLE / failed proof probe -> Logos (reason) to architect minimal RSI spec
+        arena_runs: list[Mapping[str, Any]] = []
+        if arena is not None and hasattr(arena, "list_runs"):
+            try:
+                arena_runs = list(arena.list_runs(limit=6) or [])
+            except Exception:
+                arena_runs = []
+        else:
+            arena_file = self._state_dir / "celestia_arena.json"
+            if arena_file.is_file():
+                try:
+                    raw_ar = json.loads(arena_file.read_text(encoding="utf-8"))
+                    if isinstance(raw_ar, Mapping) and isinstance(raw_ar.get("runs"), list):
+                        arena_runs = [r for r in raw_ar["runs"][-6:] if isinstance(r, Mapping)]
+                    elif isinstance(raw_ar, list):
+                        arena_runs = [r for r in raw_ar[-6:] if isinstance(r, Mapping)]
+                except Exception:
+                    arena_runs = []
+
+        backlog_blob = " ".join(str(b.get("title") or "").lower() for b in open_backlog)
+        for ar in arena_runs:
+            verdict = str(ar.get("verdict") or "").upper()
+            probe_passed = ar.get("probe_passed")
+            if verdict == "VULNERABLE" or probe_passed is False:
+                tgt = str(ar.get("target") or "Kiri core module").strip()
+                if tgt.lower() in backlog_blob:
+                    continue
+                vulns = ar.get("vulnerabilities") or []
+                v_snip = "; ".join(str(v)[:90] for v in vulns[:2]) if isinstance(vulns, list) else str(vulns)[:120]
+                signals["reason"].append(
+                    {
+                        "kind": "architect_rsi_from_arena_or_fault",
+                        "arena_target": tgt,
+                        "verdict": verdict or "VULNERABLE",
+                        "darwinian": True,
+                        "summary": (
+                            f"Red-Team Arena flagged '{tgt}' ({verdict or 'VULNERABLE'}, probe_passed={probe_passed})"
+                            + (f": {v_snip}" if v_snip else "")
+                            + " — inspect target files (`fs_read`/`code_search`) and file a file-scoped `rsi_backlog(action='add', priority=8)` spec."
+                        ),
+                        "score": 94,
+                    }
+                )
+                break
+
+        # 0d. User Twin friction / low first-shot survival -> Ronova (death)
+        if user_twin is not None and hasattr(user_twin, "get_status"):
+            try:
+                ut_st = user_twin.get_status() or {}
+                ut_stats = ut_st.get("stats") or {}
+                corrs = int(ut_stats.get("user_corrections") or 0)
+                surv = float(ut_st.get("survival_rate", 1.0) if ut_st.get("survival_rate") is not None else 1.0)
+                if corrs >= 1 and surv < 0.85:
+                    signals["death"].append(
+                        {
+                            "kind": "user_twin_friction_autopsy",
+                            "darwinian": True,
+                            "summary": (
+                                f"User Twin first-shot survival is {surv:.0%} ({corrs} user correction(s)) — "
+                                "inspect `user_twin_status`, diagnose recurring friction, and hand off a targeted upgrade to Logos."
+                            ),
+                            "score": 92,
+                        }
+                    )
+            except Exception:
+                pass
+
+        # 0e. Self-RAG Bootstrap -> Istaroth (time)
+        if indexer is not None and hasattr(indexer, "get_status"):
+            try:
+                idx_st = indexer.get_status() or {}
+                if int(idx_st.get("total_chunks") or 0) == 0:
+                    if self._last_self_rag_mono == 0.0 or (now_mono_sig - self._last_self_rag_mono) >= self._self_rag_cooldown_s:
+                        signals["time"].append(
+                            {
+                                "kind": "self_rag_bootstrap",
+                                "darwinian": True,
+                                "summary": (
+                                    f"Knowledge RAG index has 0 chunks — index Kiri codebase ({eff_ws_darwinian or 'core/'}) "
+                                    "via `knowledge_manage` and link architecture facts via `experience_record`."
+                                ),
+                                "score": 86,
+                            }
+                        )
+            except Exception:
+                pass
+
+        # 0f. Post-merge survival audit -> Istaroth (time)
+        if mem is not None and hasattr(mem, "list_rsi_runs") and sen_early is not None and hasattr(sen_early, "get_history"):
+            try:
+                lat_sen = (sen_early.get_history(limit=1) or {}).get("latest") or {}
+                if lat_sen.get("regression_detected"):
+                    m_runs = mem.list_rsi_runs(status="merged", limit=2) or []
+                    if m_runs:
+                        mr0 = m_runs[0]
+                        signals["time"].append(
+                            {
+                                "kind": "post_merge_survival_audit",
+                                "run_id": mr0.get("id"),
+                                "darwinian": True,
+                                "summary": (
+                                    f"Post-merge Sentinel regression after RSI #{mr0.get('id')} ('{str(mr0.get('title') or '')[:60]}') — "
+                                    "audit survival & verify rollback checkpoint."
+                                ),
+                                "score": 84,
+                            }
+                        )
+            except Exception:
+                pass
+
+        # 0g. Periodic discovery sweeps (only when backlog & ready_runs empty AND cooldown elapsed)
+        if not open_backlog and not ready_runs:
+            if arena is not None and (
+                self._last_arena_probe_mono == 0.0 or (now_mono_sig - self._last_arena_probe_mono) >= self._discovery_cooldown_s
+            ):
+                rot_target = ARENA_ROTATION_TARGETS[self._arena_probe_idx % len(ARENA_ROTATION_TARGETS)]
+                signals["death"].append(
+                    {
+                        "kind": "periodic_arena_probe",
+                        "arena_target": rot_target,
+                        "darwinian": True,
+                        "summary": (
+                            f"Periodic Red-Team Discovery: run `arena_stress_test` on `{rot_target}` "
+                            "to falsify edge-case bugs with an executable Python proof probe."
+                        ),
+                        "score": 82,
+                    }
+                )
+            if mem is not None and (
+                self._last_arch_scout_mono == 0.0 or (now_mono_sig - self._last_arch_scout_mono) >= self._discovery_cooldown_s
+            ):
+                signals["reason"].append(
+                    {
+                        "kind": "discovery_architecture_scout",
+                        "darwinian": True,
+                        "summary": (
+                            f"Periodic Architecture Scout ({eff_ws_darwinian or 'Personal AI'}): audit Kiri core modules & routing telemetry "
+                            "for ONE high-ROI bottleneck and file `rsi_backlog(action='add')`, or reply `NO_ACTION` if clean."
+                        ),
+                        "score": 80,
+                    }
+                )
 
         # 1. Blackboard open actionable items routed to specific Shades (ignore read-only 'finding' receipts & soft-cap advisories)
         for it in self.blackboard.list_items(status="open", limit=40):
@@ -1136,7 +1488,7 @@ class CelestiaAutonomyEngine:
                     last_mark = 0
                 if sc.get("over_daily_soft_cap") and not sc.get("active_dispensation"):
                     if last_mark == 0 or (used - last_mark) >= 150_000:
-                        ov_score = min(85, 50 + int(max(0.0, pct - 100.0) / 3.0))
+                        ov_score = min(78, 50 + int(max(0.0, pct - 100.0) / 3.0))
                         signals["economy"].append(
                             {
                                 "kind": "soft_cap_exceeded",
@@ -1156,13 +1508,13 @@ class CelestiaAutonomyEngine:
                                 f"{sh_info.get('name', sid)} is approaching daily soft cap "
                                 f"({used:,}/{eff_cap:,} tok, {pct:.0f}%) — offer proactive thrift guidance via issue_token_advisory"
                             ),
-                            "score": 35,
+                            "score": 28,
                         }
                     )
         except Exception:
             pass
 
-        # 9b. Iron Chancellor & Court Spymaster Intelligence Watch -> Gremory (fires even when soft caps are abolished!)
+        # 9b. Iron Chancellor & Court Spymaster Intelligence Watch -> Gremory (true statistical outliers + 20-min cooldown)
         try:
             parl_g = getattr(self._hp, "_parliament", None)
             sh_map_g = self._hp.get_status().get("shades") or {}
@@ -1182,15 +1534,25 @@ class CelestiaAutonomyEngine:
                     already_sanc = bool(
                         parl_g is not None and hasattr(parl_g, "has_active_sanction") and parl_g.has_active_sanction(sid)
                     )
-                    if not already_sanc and (used_g >= 500_000 or (used_g >= 250_000 and median_b > 0 and used_g >= 2 * median_b)):
+                    is_true_outlier = (
+                        used_g > median_b
+                        and (
+                            (median_b < 400_000 and used_g >= 600_000)
+                            or (median_b >= 400_000 and used_g >= max(800_000, int(median_b * 1.8)))
+                        )
+                    )
+                    last_spy = float(self._last_spymaster_alert_by_shade.get(sid, 0.0) or 0.0)
+                    spy_cd_ok = last_spy == 0.0 or (now_mono_sig - last_spy) >= self._spymaster_alert_cooldown_s
+                    if not already_sanc and is_true_outlier and spy_cd_ok:
                         signals["economy"].append(
                             {
                                 "kind": "spymaster_oligarch_alert",
+                                "target_shade_id": sid,
                                 "summary": (
                                     f"Oligarch hoarding detected: {sh_info.get('name', sid)} ({sid}) burned {used_g:,} tok today "
                                     f"(median {median_b:,} tok). Deploy `file_black_ledger_dossier` and `impose_treasury_sanction`."
                                 ),
-                                "score": 86,
+                                "score": 42,
                             }
                         )
                 if self._conclave is not None and (hasattr(self._conclave, "query_meetings") or hasattr(self._conclave, "list_meetings")):
@@ -1217,11 +1579,12 @@ class CelestiaAutonomyEngine:
                                 signals["economy"].append(
                                     {
                                         "kind": "spymaster_conspiracy_intercept",
+                                        "target_shade_id": m_caller,
                                         "summary": (
                                             f"Secret conclave intercepted ({m.get('id', '')}): {m_caller} convened peers excluding Gremory "
                                             f"on [{m_topic[:75]}]. Compile a `file_black_ledger_dossier` against {m_caller}."
                                         ),
-                                        "score": 80,
+                                        "score": 40,
                                     }
                                 )
                                 break
@@ -1237,7 +1600,7 @@ class CelestiaAutonomyEngine:
                                     f"Constitutional crisis (authority={c_auth_g}/100, capital={c_cap_g}/100): "
                                     "deploy `fund_crown_war_chest` to bankroll The Crown (if loyal) or the Opposition (if resentful)."
                                 ),
-                                "score": 84,
+                                "score": 44,
                             }
                         )
         except Exception:
@@ -1394,8 +1757,11 @@ class CelestiaAutonomyEngine:
             if not force and (self._is_privacy_or_survival() or self._budget_exhausted()):
                 eff_brain = None
 
-            tctx = self._build_tool_ctx(thread_id=f"celestia_shade_pulse_{uuid.uuid4().hex[:8]}")
-            signals = self.collect_domain_signals(tctx.active_workspace_path)
+            explicit_ws = str(
+                getattr(self._state, "active_workspace_path", "") if self._state is not None else ""
+            ).strip()
+            tctx = self._build_tool_ctx(workspace_path=explicit_ws, thread_id=f"celestia_shade_pulse_{uuid.uuid4().hex[:8]}")
+            signals = self.collect_domain_signals(explicit_ws)
             status_map = self._hp.get_status()["shades"]
 
             chosen = _resolve_shade_token(shade_id) if shade_id else None
@@ -1484,6 +1850,14 @@ class CelestiaAutonomyEngine:
                     if chosen == "economy"
                     else ""
                 )
+                has_darwinian = any(bool(s.get("darwinian")) for s in my_signals)
+                darwinian_extra = (
+                    " **PRIMARY MISSION (OUROBOROS-PRIME):** Prioritize concrete engineering & self-improvement actions "
+                    "(`rsi_backlog`, `rsi_run`, `rsi_inspect`, `rsi_read_diff`, `arena_stress_test`, `knowledge_manage`, `user_twin_status`) "
+                    "over court politics; return `NO_ACTION` rather than inventing busywork."
+                    if has_darwinian
+                    else ""
+                )
                 prompt = (
                     f"[AUTONOMOUS SHADE INITIATIVE | trigger={trigger}]\n"
                     "Neither the user nor The Heavenly Principles is actively directing you right now. "
@@ -1495,15 +1869,35 @@ class CelestiaAutonomyEngine:
                     "post/claim/resolve items on `celestia_blackboard`, consult/handoff to a peer via `shade_consult` / `shade_handoff`, "
                     "summon a private conclave via `shade_meeting`, propose a Parliamentary statute via `propose_parliament_bill` (>=50% of the 5 core voting Shades = 3/5 + Throne stamp; Gremory holds tie-breaker & sanctions), "
                     "challenge The Throne with a Constitutional Demand via `propose_crown_charter` / `override_throne_veto` (4/5 regular, 5/5 unanimous Crown Charter to compel compliance), "
-                    f"or lodge a formal grievance with The Throne via `file_throne_complaint`.{chancellor_extra} If nothing needs action, reply `NO_ACTION`."
+                    f"or lodge a formal grievance with The Throne via `file_throne_complaint`.{chancellor_extra}{darwinian_extra} If nothing needs action, reply `NO_ACTION`."
                 )
                 exec_source = "autonomous_pulse"
                 eff_steps = 3
                 eff_calls = 4
 
-            self._last_pulse_by_shade[chosen] = time.monotonic()
-            self._last_shade_pulse_mono = time.monotonic()
+            now_p = time.monotonic()
+            self._last_pulse_by_shade[chosen] = now_p
+            self._last_shade_pulse_mono = now_p
+            chosen_kinds = {str(s.get("kind") or "") for s in my_signals}
+            is_pol_pulse = bool(use_political_lane) or (
+                bool(chosen_kinds) and chosen_kinds.issubset(_POLITICAL_SIGNAL_KINDS)
+            )
+            if is_pol_pulse:
+                self._political_pulses_count += 1
+            else:
+                self._work_pulses_count += 1
+                self._work_pulses_since_political_conclave += 1
+            if "periodic_arena_probe" in chosen_kinds:
+                self._last_arena_probe_mono = now_p
+                self._arena_probe_idx += 1
+            if "discovery_architecture_scout" in chosen_kinds:
+                self._last_arch_scout_mono = now_p
+            if "self_rag_bootstrap" in chosen_kinds:
+                self._last_self_rag_mono = now_p
             if chosen == "economy":
+                for s in my_signals:
+                    if s.get("kind") == "spymaster_oligarch_alert" and s.get("target_shade_id"):
+                        self._last_spymaster_alert_by_shade[str(s["target_shade_id"])] = now_p
                 for other_sid, other_sh in status_map.items():
                     if other_sid == "economy" or not isinstance(other_sh, Mapping):
                         continue
@@ -1578,7 +1972,12 @@ class CelestiaAutonomyEngine:
         low = re.sub(r"\s+", " ", low)
         return low[:90]
 
-    def _derive_organic_conclave_plan(self, signals: Mapping[str, list[dict[str, Any]]]) -> tuple[str, list[str], str, str]:
+    def _derive_organic_conclave_plan(
+        self,
+        signals: Mapping[str, list[dict[str, Any]]],
+        *,
+        allow_idle_fallback: bool = True,
+    ) -> tuple[str, list[str], str, str]:
         status_map = self._hp.get_status()["shades"]
         active = [sid for sid in SHADE_IDS if status_map[sid]["status"] != "exiled" and not status_map[sid].get("autonomy_paused")]
         if len(active) < 2:
@@ -1594,40 +1993,84 @@ class CelestiaAutonomyEngine:
         except Exception:
             pass
 
-        # 0. Strategic Political Calculus Step 3: lobby exact swing voters in a private Conclave
-        lobby_candidates: list[tuple[int, str, dict[str, Any]]] = []
+        # -2. Engineering War-Room Conclaves (ALWAYS highest priority: RSI Merge Tribunal & Arena Autopsy)
         for sid in active:
             for sig in signals.get(sid, []):
-                if sig.get("kind") == "political_lobby_conclave":
-                    lobby_candidates.append((int(sig.get("score") or 0), sid, sig))
-        lobby_candidates.sort(key=lambda item: item[0], reverse=True)
-        for _score, caller, sig in lobby_candidates:
-            calc_obj = sig.get("calculus") if isinstance(sig.get("calculus"), Mapping) else {}
-            raw_swings = sig.get("swing_voters") or calc_obj.get("swing_voters") or []
-            invitees: list[str] = []
-            for raw_v in raw_swings:
-                v_id = _resolve_shade_token(str(raw_v))
-                if v_id and v_id in active and v_id != caller and v_id not in invitees:
-                    invitees.append(v_id)
-                if len(invitees) >= 2:
-                    break
-            if not invitees:
-                continue
-            target = str(
-                sig.get("recommended_target")
-                or calc_obj.get("recommended_target")
-                or "parliament_coalition"
-            ).strip()
-            caller_name = status_map[caller].get("name", caller)
-            inv_names = ", ".join(status_map[i].get("name", i) for i in invitees)
-            topic = f"Lobby {inv_names} for coalition vote on {target} ({caller_name} 1 vote short)"[:120]
-            if self._normalize_conclave_topic(topic) in recent_topics:
-                continue
-            return (caller, invitees, "political_lobby", topic)
+                if sig.get("kind") == "rsi_review_gate":
+                    rid = sig.get("run_id")
+                    rtitle = str(sig.get("title") or f"RSI #{rid}")[:70]
+                    topic = f"Royal Merge Tribunal: verify RSI #{rid} ({rtitle})"[:120]
+                    if self._normalize_conclave_topic(topic) not in recent_topics:
+                        caller = "life" if "life" in active else ("space" if "space" in active else active[0])
+                        invs = [s for s in ("death", "economy", "reason") if s in active and s != caller][:2]
+                        if invs:
+                            return (caller, invs, "rsi_merge_tribunal", topic)
+        for sid in active:
+            for sig in signals.get(sid, []):
+                if sig.get("kind") == "architect_rsi_from_arena_or_fault":
+                    tgt = str(sig.get("arena_target") or "core subsystem")[:65]
+                    topic = f"Arena Autopsy: architect RSI hardening for {tgt}"[:120]
+                    if self._normalize_conclave_topic(topic) not in recent_topics:
+                        caller = "death" if "death" in active else active[0]
+                        invs = [s for s in ("reason", "life", "space") if s in active and s != caller][:2]
+                        if invs:
+                            return (caller, invs, "arena_autopsy_conclave", topic)
 
-        # 1. Cross-domain signal pair (skip topics already convened in the last 2 Conclaves)
+        now_mono = time.monotonic()
+        political_conclave_allowed = (
+            self._last_political_conclave_mono == 0.0
+            or (
+                (now_mono - self._last_political_conclave_mono) >= self._political_conclave_cooldown_s
+                and self._work_pulses_since_political_conclave >= 1
+            )
+        )
+
+        # 0. Strategic Political Calculus Step 3: lobby exact swing voters (rate-limited by "Earn Your Drama")
+        if political_conclave_allowed:
+            lobby_candidates: list[tuple[int, str, dict[str, Any]]] = []
+            for sid in active:
+                for sig in signals.get(sid, []):
+                    if sig.get("kind") == "political_lobby_conclave":
+                        lobby_candidates.append((int(sig.get("score") or 0), sid, sig))
+            lobby_candidates.sort(key=lambda item: item[0], reverse=True)
+            for _score, caller, sig in lobby_candidates:
+                calc_obj = sig.get("calculus") if isinstance(sig.get("calculus"), Mapping) else {}
+                raw_swings = sig.get("swing_voters") or calc_obj.get("swing_voters") or []
+                invitees: list[str] = []
+                for raw_v in raw_swings:
+                    v_id = _resolve_shade_token(str(raw_v))
+                    if v_id and v_id in active and v_id != caller and v_id not in invitees:
+                        invitees.append(v_id)
+                    if len(invitees) >= 2:
+                        break
+                if not invitees:
+                    continue
+                target = str(
+                    sig.get("recommended_target")
+                    or calc_obj.get("recommended_target")
+                    or "parliament_coalition"
+                ).strip()
+                caller_name = status_map[caller].get("name", caller)
+                inv_names = ", ".join(status_map[i].get("name", i) for i in invitees)
+                topic = f"Lobby {inv_names} for coalition vote on {target} ({caller_name} 1 vote short)"[:120]
+                if self._normalize_conclave_topic(topic) in recent_topics:
+                    continue
+                return (caller, invitees, "political_lobby", topic)
+
+        # 1. Cross-domain signal pair (never turn political_only escalation signals into generic signal_sync;
+        #    also suppress economy political chatter while political conclave cooldown is active)
+        def _elig_sigs(sid_arg: str) -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            for s in signals.get(sid_arg, []):
+                if bool(s.get("political_only")):
+                    continue
+                if not political_conclave_allowed and str(s.get("kind") or "") in _POLITICAL_SIGNAL_KINDS:
+                    continue
+                out.append(s)
+            return out
+
         ranked = sorted(
-            ((sum(int(s.get("score") or 0) for s in signals.get(sid, [])), sid) for sid in active),
+            ((sum(int(s.get("score") or 0) for s in _elig_sigs(sid)), sid) for sid in active),
             reverse=True,
         )
         for score, caller in ranked:
@@ -1635,7 +2078,7 @@ class CelestiaAutonomyEngine:
                 break
             fresh_sig = next(
                 (
-                    s for s in signals.get(caller, [])
+                    s for s in _elig_sigs(caller)
                     if self._normalize_conclave_topic(str(s.get("summary") or "")) not in recent_topics
                 ),
                 None,
@@ -1660,21 +2103,26 @@ class CelestiaAutonomyEngine:
             invitees = [sid for sid in active if sid != caller][:2]
             return (str(caller), invitees, "blackboard_review", f"Align on [{item['id']}]: {item['title']}")
 
-        # 3. Strongest rivalry / stripped-authority tension
-        worst_pair: tuple[int, str, str] = (999, active[0], active[1])
-        for a in active:
-            for b in active:
-                if a == b:
-                    continue
-                bond = int((status_map[a].get("bonds") or {}).get(b, 0))
-                if bond < worst_pair[0]:
-                    worst_pair = (bond, a, b)
-        if worst_pair[0] <= -15:
-            _, a, b = worst_pair
-            extras = [sid for sid in active if sid not in (a, b)][:1]
-            return (a, [b, *extras], "rivalry_friction", f"Resolve standing friction between {status_map[a]['name']} and {status_map[b]['name']}")
+        # 3. Strongest rivalry / stripped-authority tension (rate-limited by "Earn Your Drama")
+        if political_conclave_allowed:
+            worst_pair: tuple[int, str, str] = (999, active[0], active[1])
+            for a in active:
+                for b in active:
+                    if a == b:
+                        continue
+                    bond = int((status_map[a].get("bonds") or {}).get(b, 0))
+                    if bond < worst_pair[0]:
+                        worst_pair = (bond, a, b)
+            if worst_pair[0] <= -40:
+                _, a, b = worst_pair
+                extras = [sid for sid in active if sid not in (a, b)][:1]
+                return (a, [b, *extras], "rivalry_friction", f"Resolve standing friction between {status_map[a]['name']} and {status_map[b]['name']}")
 
-        # 4. Strategic periodic sync
+        # 4. Suppress empty 60-second idle gossip conclaves (0 tokens burned!) unless explicitly forced
+        if not allow_idle_fallback:
+            return (active[0], [], "quiet_idle", "System clean — quiet work focus")
+
+        # Strategic periodic sync (manual/forced fallback)
         caller = active[int(time.time() // 60) % len(active)]
         invitees = [sid for sid in active if sid != caller][:2]
         return (caller, invitees, "idle_reflection", "Periodic autonomous domain alignment & risk check")
@@ -1700,8 +2148,11 @@ class CelestiaAutonomyEngine:
         if not force and (self._is_privacy_or_survival() or self._budget_exhausted()):
             eff_brain = None
 
-        tctx = self._build_tool_ctx(thread_id=f"celestia_private_conclave_{uuid.uuid4().hex[:8]}")
-        signals = self.collect_domain_signals(tctx.active_workspace_path)
+        explicit_ws = str(
+            getattr(self._state, "active_workspace_path", "") if self._state is not None else ""
+        ).strip()
+        tctx = self._build_tool_ctx(workspace_path=explicit_ws, thread_id=f"celestia_private_conclave_{uuid.uuid4().hex[:8]}")
+        signals = self.collect_domain_signals(explicit_ws)
 
         if caller_id and invitee_ids:
             c_id = _resolve_shade_token(caller_id) or "reason"
@@ -1709,11 +2160,15 @@ class CelestiaAutonomyEngine:
             e_kind = event_kind or trigger
             topic = summary or f"[{e_kind}] Private Shade coordination"
         else:
-            c_id, invs, e_kind, topic = self._derive_organic_conclave_plan(signals)
+            c_id, invs, e_kind, topic = self._derive_organic_conclave_plan(signals, allow_idle_fallback=force)
             if event_kind:
                 e_kind = event_kind
             if summary:
                 topic = summary
+
+        if e_kind == "quiet_idle" and not force:
+            self._last_conclave_mono = time.monotonic()
+            return {"ok": True, "skipped": True, "reason": "quiet_work_focus", "tokens_burned": 0}
 
         if not invs:
             return {"ok": True, "skipped": True, "reason": "insufficient_active_shades"}
@@ -1722,7 +2177,8 @@ class CelestiaAutonomyEngine:
         if c_shade["status"] == "exiled" or c_shade.get("autonomy_paused"):
             return {"ok": True, "skipped": True, "reason": "caller_exiled_or_paused"}
 
-        self._last_conclave_mono = time.monotonic()
+        now_cc = time.monotonic()
+        self._last_conclave_mono = now_cc
         parl_for_crash = getattr(self._hp, "_parliament", None)
         cur_crown_auth = (
             int(parl_for_crash.get_crown_status().get("crown_authority", 100))
@@ -1730,24 +2186,35 @@ class CelestiaAutonomyEngine:
             else 100
         )
         low_topic = str(topic or "").lower()
-        is_political_conclave = e_kind in ("political_lobby", "rivalry_friction") or any(
-            kw in low_topic
-            for kw in (
-                "charter",
-                "veto",
-                "crown",
-                "throne",
-                "soft cap",
-                "restraint",
-                "sovereign",
-                "parliament",
-                "censure",
-                "strip",
-                "rebel",
-                "override",
+        is_war_room_conclave = e_kind in ("rsi_merge_tribunal", "arena_autopsy_conclave")
+        is_political_conclave = (not is_war_room_conclave) and (
+            e_kind in ("political_lobby", "rivalry_friction")
+            or any(
+                kw in low_topic
+                for kw in (
+                    "charter",
+                    "veto",
+                    "crown",
+                    "throne",
+                    "soft cap",
+                    "restraint",
+                    "sovereign",
+                    "parliament",
+                    "censure",
+                    "strip",
+                    "rebel",
+                    "override",
+                )
             )
         )
-        want_throne_crash = bool(is_political_conclave or cur_crown_auth < 85)
+        if is_political_conclave:
+            self._last_political_conclave_mono = now_cc
+            self._work_pulses_since_political_conclave = 0
+            self._political_pulses_count += 1
+        elif is_war_room_conclave:
+            self._work_pulses_count += 1
+            self._work_pulses_since_political_conclave += 1
+        want_throne_crash = bool(is_war_room_conclave or is_political_conclave or cur_crown_auth < 85)
         try:
             mtg = await asyncio.wait_for(
                 self._conclave.call_meeting(
@@ -2734,6 +3201,13 @@ class CelestiaAutonomyEngine:
                 except Exception:
                     logger.debug("Autonomous Sovereign Statecraft step failed", exc_info=True)
 
+            # Phase 3d: Royal Merge Tribunal — bounded auto-merge of verified RSI runs with Gremory anti-bloat gate
+            rsi_tribunal: list[dict[str, Any]] = []
+            try:
+                rsi_tribunal = await self._run_royal_merge_tribunal()
+            except Exception:
+                logger.debug("Royal Merge Tribunal phase failed", exc_info=True)
+
             # Phase 4: Autonomous Stewardship (Redemption Trials, Mediation, Macro Directives)
             can_run_trial = runner is not None or (eff_brain is not None and self._hp._has_live_cloud_key(eff_brain))
             if can_run_trial:
@@ -2862,7 +3336,20 @@ class CelestiaAutonomyEngine:
                 "redemption_trials": redemption_trials,
                 "mediations": mediations,
                 "statecraft_actions": statecraft_actions,
-                "status": "remediated" if remediations else ("disciplined" if disciplined else ("statecraft" if statecraft_actions else "clean")),
+                "rsi_tribunal": rsi_tribunal,
+                "status": (
+                    "remediated"
+                    if remediations
+                    else (
+                        "disciplined"
+                        if disciplined
+                        else (
+                            "rsi_merged"
+                            if any(t.get("decision") == "merged_by_royal_assent" for t in rsi_tribunal)
+                            else ("statecraft" if statecraft_actions else "clean")
+                        )
+                    )
+                ),
                 "duration_ms": int((time.monotonic() - t0) * 1000),
             }
             self.audit_ledger.record_oversight_report(report)
@@ -2870,6 +3357,297 @@ class CelestiaAutonomyEngine:
             return report
         finally:
             self._running_oversight = False
+
+    # ------------------------------------------------------------------
+    # Ouroboros-Prime: Evolutionary Fitness & Royal Merge Tribunal
+    # ------------------------------------------------------------------
+
+    def _adjust_shade_fitness(
+        self,
+        shade_id: str,
+        *,
+        merit: int = 0,
+        pride: int = 0,
+        credibility: int = 0,
+        memory_summary: str = "",
+        memory_kind: str = "triumph",
+    ) -> None:
+        if shade_id not in SHADE_IDS:
+            return
+        try:
+            with self._hp._lock:
+                sh = self._hp._shades.get(shade_id)
+                if sh is not None:
+                    self._hp._apply_psyche_delta_locked(sh, merit=merit, pride=pride)
+                    if memory_summary:
+                        self._hp._record_memory_locked(
+                            sh,
+                            kind=memory_kind,
+                            summary=memory_summary[:200],
+                            weight=7 if abs(merit) >= 8 else 5,
+                            actors=[shade_id],
+                        )
+                    self._hp._persist_locked()
+        except Exception:
+            logger.debug("Shade fitness psyche update failed for %s", shade_id, exc_info=True)
+        if credibility != 0:
+            parl = getattr(self._hp, "_parliament", None)
+            if parl is not None and hasattr(parl, "_lock") and hasattr(parl, "_ensure_political_profile_locked"):
+                try:
+                    with parl._lock:
+                        prof = parl._ensure_political_profile_locked(shade_id)
+                        cur_c = int(prof.get("credibility") or 100)
+                        prof["credibility"] = max(15, min(100, cur_c + int(credibility)))
+                        parl._persist_locked()
+                except Exception:
+                    logger.debug("Parliament credibility update failed for %s", shade_id, exc_info=True)
+
+    def _handle_rsi_finished_fitness(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Update Pantheon evolutionary fitness on rsi.run.finished (NEVER enqueues failed runs into backlog)."""
+        status = str(payload.get("status") or "").strip().lower()
+        raw_id = payload.get("run_id") if payload.get("run_id") is not None else payload.get("id")
+        run_id_key = str(raw_id if raw_id is not None else "")
+        title = str(payload.get("title") or payload.get("slug") or f"RSI #{run_id_key or '?'}")[:90]
+        dedup_key = (run_id_key, status)
+        if run_id_key and dedup_key in self._fitness_rewarded_run_keys:
+            return {"outcome": "duplicate", "status": status, "run_id": raw_id}
+        if run_id_key:
+            self._fitness_rewarded_run_keys.add(dedup_key)
+
+        if status in ("merged", "ready_to_merge"):
+            self._adjust_shade_fitness(
+                "life",
+                merit=10,
+                pride=6,
+                credibility=10,
+                memory_summary=f"Shipped verified RSI #{run_id_key} ({status}): {title}",
+                memory_kind="triumph",
+            )
+            self._adjust_shade_fitness(
+                "reason",
+                merit=10,
+                pride=6,
+                credibility=10,
+                memory_summary=f"Architected verified RSI #{run_id_key} ({status}): {title}",
+                memory_kind="triumph",
+            )
+            if status == "ready_to_merge":
+                self._adjust_shade_fitness("space", merit=4, pride=2)
+            return {"outcome": "rewarded", "status": status, "run_id": raw_id}
+
+        if status in ("failed", "rejected", "rolled_back"):
+            self._adjust_shade_fitness(
+                "life",
+                merit=-6,
+                pride=-4,
+                credibility=-8,
+                memory_summary=f"RSI #{run_id_key} {status}: {title}",
+                memory_kind="grievance",
+            )
+            self._adjust_shade_fitness(
+                "death",
+                merit=4,
+                pride=2,
+                memory_summary=f"Verification gate caught failing RSI #{run_id_key}: {title}",
+                memory_kind="triumph",
+            )
+            return {"outcome": "penalized", "status": status, "run_id": raw_id}
+
+        return {"outcome": "ignored", "status": status, "run_id": raw_id}
+
+    def _handle_arena_finished_fitness(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Reward Ronova when Red-Team Arena proves a real vulnerability via executable probe."""
+        verdict = str(payload.get("verdict") or "").strip().upper()
+        probe_passed = payload.get("probe_passed")
+        target = str(payload.get("target") or "core target")[:90]
+        if verdict == "VULNERABLE" or probe_passed is False:
+            self._adjust_shade_fitness(
+                "death",
+                merit=8,
+                pride=4,
+                credibility=6,
+                memory_summary=f"Arena proof probe exposed vulnerability in '{target}' ({verdict or 'FAILED_PROBE'})",
+                memory_kind="triumph",
+            )
+            return {"outcome": "vulnerability_exposed", "target": target, "verdict": verdict}
+        if verdict == "HARDENED" and probe_passed is True:
+            self._adjust_shade_fitness("space", merit=3, pride=1)
+            self._adjust_shade_fitness("life", merit=3, pride=1)
+            return {"outcome": "hardened", "target": target, "verdict": verdict}
+        return {"outcome": "ignored", "target": target, "verdict": verdict}
+
+    @staticmethod
+    def _is_royal_merge_forbidden_file(rel_path: str) -> bool:
+        norm = str(rel_path or "").replace("\\", "/").lstrip("./")
+        low = norm.lower()
+        name = Path(norm).name.lower()
+        if name in ("launcher.py", "catastrophic_fuse.py") or name.startswith(".env"):
+            return True
+        if "/.env" in low:
+            return True
+        return any(low.startswith(pref.lower()) for pref in ROYAL_MERGE_FORBIDDEN_PREFIXES)
+
+    async def _run_royal_merge_tribunal(self) -> list[dict[str, Any]]:
+        """Inspect ready_to_merge RSI runs; enforce Gremory anti-bloat gate & grant bounded Royal Assent."""
+        mem = self._resolve(self._memory, "memory", "memory_store")
+        rsi_orch = self._resolve(self._rsi_orchestrator, "rsi_orchestrator")
+        deployer = self._resolve(self._rsi_deployer, "rsi_deployer")
+        if deployer is None and rsi_orch is not None:
+            deployer = getattr(rsi_orch, "deployer", None)
+        if mem is None or deployer is None or not hasattr(mem, "list_rsi_runs"):
+            return []
+
+        ready_runs = await asyncio.to_thread(mem.list_rsi_runs, status="ready_to_merge", limit=5)
+        if not ready_runs:
+            return []
+
+        results: list[dict[str, Any]] = []
+        merged_this_cycle = 0
+        for rr in ready_runs:
+            rid = int(rr["id"])
+            rtitle = str(rr.get("title") or rr.get("slug") or f"RSI #{rid}")[:100]
+
+            # 1. Preconditions check
+            if hasattr(deployer, "check_merge_preconditions"):
+                pre_fn = deployer.check_merge_preconditions
+                pre = await pre_fn(rid) if asyncio.iscoroutinefunction(pre_fn) else await asyncio.to_thread(pre_fn, rid)
+            else:
+                pre = {"ok": True}
+            if not isinstance(pre, Mapping) or not pre.get("ok"):
+                results.append(
+                    {
+                        "run_id": rid,
+                        "title": rtitle,
+                        "decision": "deferred_preconditions",
+                        "reason": str((pre or {}).get("error") or (pre or {}).get("error_code") or "preconditions failed")[:220],
+                    }
+                )
+                continue
+
+            # 2. Diff inspection & Gremory anti-bloat / root-of-trust gate
+            diff_res: Mapping[str, Any] = {}
+            if hasattr(deployer, "read_run_diff"):
+                rd_fn = deployer.read_run_diff
+                diff_res = await rd_fn(rid) if asyncio.iscoroutinefunction(rd_fn) else await asyncio.to_thread(rd_fn, rid)
+            changed_files = [str(f).replace("\\", "/") for f in (diff_res.get("changed_files") or []) if str(f).strip()]
+            diff_text = str(diff_res.get("diff") or "")
+            added_lines = sum(
+                1 for ln in diff_text.splitlines() if ln.startswith("+") and not ln.startswith("+++")
+            )
+            forbidden_hits = [f for f in changed_files if self._is_royal_merge_forbidden_file(f)]
+            bloat_reasons: list[str] = []
+            if forbidden_hits:
+                bloat_reasons.append(f"touches restricted paths: {', '.join(forbidden_hits[:3])}")
+            if len(changed_files) > ROYAL_MERGE_MAX_FILES:
+                bloat_reasons.append(f"too many files ({len(changed_files)} > {ROYAL_MERGE_MAX_FILES})")
+            if added_lines > ROYAL_MERGE_MAX_ADDED_LINES:
+                bloat_reasons.append(f"diff too large (+{added_lines} LOC > {ROYAL_MERGE_MAX_ADDED_LINES})")
+
+            if bloat_reasons:
+                reason_str = "; ".join(bloat_reasons)
+                self.blackboard.post(
+                    "economy",
+                    f"Gremory Anti-Bloat Hold: RSI #{rid} ({rtitle[:55]})",
+                    f"Royal Merge Tribunal held RSI #{rid} for human approval: {reason_str}.",
+                    kind="warning",
+                    priority="normal",
+                    dedupe_key=f"rsi_anti_bloat:{rid}",
+                )
+                self._adjust_shade_fitness(
+                    "economy",
+                    merit=4,
+                    pride=3,
+                    memory_summary=f"Blocked oversized/restricted RSI #{rid} ({reason_str[:90]})",
+                    memory_kind="triumph",
+                )
+                self._hp.record_sovereign_memory(f"Royal Merge Tribunal held RSI #{rid} (Gremory gate: {reason_str}).")
+                results.append(
+                    {
+                        "run_id": rid,
+                        "title": rtitle,
+                        "decision": "held_by_gremory_anti_bloat",
+                        "changed_files_count": len(changed_files),
+                        "added_lines": added_lines,
+                        "reason": reason_str,
+                    }
+                )
+                continue
+
+            if not self._auto_merge_verified_rsi:
+                results.append(
+                    {
+                        "run_id": rid,
+                        "title": rtitle,
+                        "decision": "held_manual_policy",
+                        "changed_files_count": len(changed_files),
+                        "added_lines": added_lines,
+                    }
+                )
+                continue
+
+            if merged_this_cycle >= 1:
+                results.append(
+                    {
+                        "run_id": rid,
+                        "title": rtitle,
+                        "decision": "deferred_one_merge_per_cycle",
+                        "changed_files_count": len(changed_files),
+                        "added_lines": added_lines,
+                    }
+                )
+                continue
+
+            # 3. Grant Royal Assent & local merge via RSIDeployer (NEVER pushes to remote)
+            if not hasattr(deployer, "merge_and_activate"):
+                results.append({"run_id": rid, "title": rtitle, "decision": "deployer_unavailable"})
+                continue
+            try:
+                ma_fn = deployer.merge_and_activate
+                merge_res = await ma_fn(rid) if asyncio.iscoroutinefunction(ma_fn) else await asyncio.to_thread(ma_fn, rid)
+                with self._hp._lock:
+                    edict = self._hp._append_edict_locked(
+                        action="royal_merge_assent",
+                        shade_id="life",
+                        reason=f"RSI #{rid} verified ({len(changed_files)} files, +{added_lines} LOC): {rtitle}",
+                        proclamation=(
+                            f"ROYAL MERGE ASSENT — RSI #{rid} ('{rtitle}') passed verification and Gremory's ROI gate "
+                            f"({len(changed_files)} files, +{added_lines} LOC) and is integrated into main."
+                        ),
+                    )
+                    self._hp._persist_locked()
+                self._hp._emit_edict(edict, "life")
+                self._hp.record_sovereign_memory(f"Granted Royal Merge Assent to RSI #{rid} ('{rtitle}').")
+                self._handle_rsi_finished_fitness({"run_id": rid, "title": rtitle, "status": "merged"})
+                if hasattr(mem, "render_rsi_backlog_markdown"):
+                    try:
+                        await asyncio.to_thread(mem.render_rsi_backlog_markdown, self._state_dir / "rsi_backlog.md")
+                    except Exception:
+                        pass
+                rec = {
+                    "run_id": rid,
+                    "title": rtitle,
+                    "decision": "merged_by_royal_assent",
+                    "changed_files_count": len(changed_files),
+                    "added_lines": added_lines,
+                    "edict_id": edict.get("id"),
+                    "merge_ok": bool(merge_res.get("ok", True)) if isinstance(merge_res, Mapping) else True,
+                }
+                results.append(rec)
+                merged_this_cycle += 1
+                _emit_bus(self._bus, "celestia.rsi.royal_merge_assent", rec, priority=Priority.HIGH)
+            except Exception as exc:
+                results.append(
+                    {
+                        "run_id": rid,
+                        "title": rtitle,
+                        "decision": "merge_error",
+                        "reason": str(exc)[:220],
+                    }
+                )
+
+        if results:
+            self._last_royal_tribunal = (self._last_royal_tribunal + results)[-10:]
+        return results
 
     # ------------------------------------------------------------------
     # EventBus Nervous System (Item 9)
@@ -2945,6 +3723,23 @@ class CelestiaAutonomyEngine:
             if topic == "celestia.parliament.veto_overridden":
                 _wake("oversight")
                 return
+            if topic == "rsi.run.finished":
+                fit = self._handle_rsi_finished_fitness(pl)
+                if str(pl.get("status") or "").strip().lower() == "ready_to_merge":
+                    _wake("oversight")
+                    _wake(
+                        "conclave",
+                        {
+                            "event_kind": "rsi_merge_tribunal",
+                            "summary": f"Royal Merge Tribunal: verify RSI #{pl.get('run_id', '?')} ({str(pl.get('title') or '')[:60]})",
+                        },
+                    )
+                return
+            if topic == "celestia.arena.finished":
+                fit_a = self._handle_arena_finished_fitness(pl)
+                if fit_a.get("outcome") == "vulnerability_exposed":
+                    _wake("pulse")
+                return
             if topic == "foresight.predictions.updated":
                 _wake("pulse")
 
@@ -2962,6 +3757,8 @@ class CelestiaAutonomyEngine:
             "celestia.parliament.veto_overridden",
             "celestia.shade.invoked",
             "celestia.meeting.closed",
+            "rsi.run.finished",
+            "celestia.arena.finished",
         ):
             try:
                 bus.subscribe(pat, _on_event, priority=Priority.LOW, name=f"celestia_autonomy:{pat}")

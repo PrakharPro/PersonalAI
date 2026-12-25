@@ -133,6 +133,17 @@ export function OuroborosWorkspace({ density, isCompactStage }: CelestiaModuleSl
   const clusters = data?.immune?.error_clusters || [];
   const recentCycles = data?.ouroboros?.recent_cycles || [];
   const cum = data?.ouroboros?.cumulative || {};
+  const darwinian = data?.darwinian;
+  const openBacklog = darwinian?.open_backlog || [];
+  const openBacklogCount = Number(darwinian?.open_backlog_count ?? openBacklog.length);
+  const recentRsiRuns = darwinian?.recent_rsi_runs || [];
+  const recentArena = darwinian?.recent_arena || [];
+  const workPulses = Number(darwinian?.work_pulses_count ?? 0);
+  const politicalPulses = Number(darwinian?.political_pulses_count ?? 0);
+  const autoMergeRsi = darwinian?.auto_merge_verified_rsi !== false;
+  const lastTribunal = darwinian?.last_royal_tribunal || [];
+  const ragChunks = Number(darwinian?.rag_chunks ?? 0);
+  const ragFiles = Number(darwinian?.rag_files ?? 0);
   const daemonEnabled = data?.ouroboros?.enabled !== false;
   const cadenceMin = data?.ouroboros?.cadence_s
     ? Math.max(1, Math.round(Number(data.ouroboros.cadence_s) / 60))
@@ -367,6 +378,167 @@ export function OuroborosWorkspace({ density, isCompactStage }: CelestiaModuleSl
           ))}
         </div>
       )}
+
+      {/* Ouroboros-Prime: Darwinian RSI & Adversarial Evolution Pipeline */}
+      <section className="cel-panel p-4 space-y-3" data-testid="darwinian-rsi-pipeline">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <Activity className="w-4 h-4 text-[var(--cel-cyan)] shrink-0" />
+            <h3 className="cel-pane-title truncate">
+              Darwinian RSI &amp; Adversarial Evolution Pipeline
+            </h3>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            <StatusChip
+              label={autoMergeRsi ? "ROYAL AUTO-MERGE ON" : "MANUAL MERGE"}
+              tone={autoMergeRsi ? "gold" : "neutral"}
+              dot
+              size="sm"
+            />
+            <StatusChip
+              label={`WORK ${workPulses} · POLITICS ${politicalPulses}`}
+              tone={workPulses >= politicalPulses ? "ok" : "warn"}
+              size="sm"
+            />
+            <StatusChip
+              label={`SELF-RAG ${ragChunks} CHUNKS (${ragFiles}F)`}
+              tone={ragChunks > 0 ? "cyan" : "warn"}
+              size="sm"
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+          {/* Column 1: Open RSI Backlog */}
+          <div className="rounded-[var(--cel-r-control)] border border-[var(--cel-hairline)] bg-[var(--cel-surface-2)] p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="cel-telemetry">Open RSI Hypotheses</span>
+              <span className="text-[11px] font-mono tabular-nums text-[var(--cel-gold)]">
+                {openBacklogCount} open
+              </span>
+            </div>
+            {openBacklog.length === 0 ? (
+              <p className="text-[11.5px] text-[var(--cel-text-3)] leading-relaxed">
+                Backlog clean — Ronova Arena &amp; Logos Scout run every 30m when idle (0-token sleep between sweeps).
+              </p>
+            ) : (
+              <ul className="space-y-1.5">
+                {openBacklog.slice(0, 5).map((item, idx) => (
+                  <li
+                    key={item.id ?? idx}
+                    className="rounded border border-[var(--cel-hairline)] px-2.5 py-1.5 text-[11.5px] space-y-0.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-[10.5px] text-[var(--cel-gold)]">
+                        #{item.id ?? idx + 1} · P{item.priority ?? 5}
+                      </span>
+                      <span className="text-[10px] font-mono uppercase text-[var(--cel-text-3)]">
+                        {item.source || "audit"}
+                      </span>
+                    </div>
+                    <div className="text-[var(--cel-text-1)] truncate" title={item.title || ""}>
+                      {item.title || "Untitled hypothesis"}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          {/* Column 2: Active / Merged Worktree Upgrades */}
+          <div className="rounded-[var(--cel-r-control)] border border-[var(--cel-hairline)] bg-[var(--cel-surface-2)] p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="cel-telemetry">Worktree Runs &amp; Merge Tribunal</span>
+              <span className="text-[11px] font-mono tabular-nums text-[var(--cel-cyan)]">
+                {recentRsiRuns.length} recent
+              </span>
+            </div>
+            {recentRsiRuns.length === 0 ? (
+              <p className="text-[11.5px] text-[var(--cel-text-3)] leading-relaxed">
+                No isolated `.rsi_worktrees/` upgrades recorded yet. Naberius builds top open backlog hypotheses automatically.
+              </p>
+            ) : (
+              <ul className="space-y-1.5">
+                {recentRsiRuns.slice(0, 5).map((run, idx) => {
+                  const st = String(run.status || "unknown").toLowerCase();
+                  const stTone =
+                    st === "merged"
+                      ? "ok"
+                      : st === "ready_to_merge"
+                      ? "gold"
+                      : st === "failed" || st === "rejected" || st === "rolled_back"
+                      ? "err"
+                      : "cyan";
+                  return (
+                    <li
+                      key={run.id ?? idx}
+                      className="rounded border border-[var(--cel-hairline)] px-2.5 py-1.5 text-[11.5px] space-y-0.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[10.5px] text-[var(--cel-text-2)]">
+                          RSI #{run.id ?? idx + 1}
+                        </span>
+                        <StatusChip label={st.replace(/_/g, " ")} tone={stTone} size="sm" />
+                      </div>
+                      <div className="text-[var(--cel-text-1)] truncate" title={run.title || run.slug || ""}>
+                        {run.title || run.slug || "RSI upgrade"}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+            {lastTribunal.length > 0 && (
+              <div className="pt-1 border-t border-[var(--cel-hairline)] text-[10.5px] font-mono text-[var(--cel-text-3)] truncate">
+                Last Tribunal: RSI #{lastTribunal[lastTribunal.length - 1]?.run_id} →{" "}
+                {String(lastTribunal[lastTribunal.length - 1]?.decision || "").replace(/_/g, " ")}
+              </div>
+            )}
+          </div>
+
+          {/* Column 3: Red-Team Arena Probes */}
+          <div className="rounded-[var(--cel-r-control)] border border-[var(--cel-hairline)] bg-[var(--cel-surface-2)] p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="cel-telemetry">Red-Team Arena Probes</span>
+              <span className="text-[11px] font-mono tabular-nums text-[var(--cel-text-3)]">
+                {recentArena.length} recent
+              </span>
+            </div>
+            {recentArena.length === 0 ? (
+              <p className="text-[11.5px] text-[var(--cel-text-3)] leading-relaxed">
+                No Red-Team proof probes logged yet. Ronova rotates core subsystems to falsify edge-case bugs.
+              </p>
+            ) : (
+              <ul className="space-y-1.5">
+                {recentArena.slice(0, 3).map((ar, idx) => {
+                  const v = String(ar.verdict || "UNKNOWN").toUpperCase();
+                  const vTone = v === "HARDENED" ? "ok" : v === "CONDITIONAL" ? "warn" : "err";
+                  return (
+                    <li
+                      key={ar.id ?? idx}
+                      className="rounded border border-[var(--cel-hairline)] px-2.5 py-1.5 text-[11.5px] space-y-0.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <StatusChip label={v} tone={vTone} size="sm" />
+                        <span className="text-[10px] font-mono text-[var(--cel-text-3)]">
+                          {ar.probe_passed === true
+                            ? "probe pass"
+                            : ar.probe_passed === false
+                            ? "probe FAIL"
+                            : "no probe"}
+                        </span>
+                      </div>
+                      <div className="text-[var(--cel-text-1)] truncate" title={ar.target || ""}>
+                        {ar.target || "Core target"}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        </div>
+      </section>
 
       {/* 4-Phase Self-Sustaining Metabolism Loop + Daemon Control */}
       <section className="cel-panel p-4 space-y-3">

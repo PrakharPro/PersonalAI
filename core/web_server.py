@@ -555,6 +555,12 @@ def _get_celestia_autonomy(wctx: WorkbenchContext) -> Any:
     try:
         from core.celestia_autonomy import CelestiaAutonomyEngine
 
+        rsi_dep = (
+            getattr(wctx.rsi_orchestrator, "deployer", None)
+            if wctx.rsi_orchestrator is not None
+            else (getattr(wctx.state, "rsi_deployer", None) if wctx.state is not None else None)
+        )
+        ws_mgr = getattr(wctx.state, "workspace_manager", None) if wctx.state is not None else None
         inst = CelestiaAutonomyEngine(
             hp,
             conclave,
@@ -571,6 +577,20 @@ def _get_celestia_autonomy(wctx: WorkbenchContext) -> Any:
             experience_engine=wctx.experience_engine,
             recall_engine=wctx.recall_engine,
             ouroboros_engine=wctx.ouroboros_engine,
+            memory=wctx.memory,
+            rsi_orchestrator=wctx.rsi_orchestrator,
+            rsi_deployer=rsi_dep,
+            project_orchestrator=wctx.project_orchestrator,
+            skill_manager=wctx.skill_manager,
+            subagent_manager=wctx.subagent_manager,
+            automation_engine=wctx.automation_engine,
+            workspace_manager=ws_mgr,
+            indexer=_resolve_indexer(wctx),
+            simulation_arena=_resolve_simulation_arena(wctx),
+            telemetry_engine=_resolve_telemetry_engine(wctx),
+            steward_engine=_get_steward_engine(wctx),
+            user_twin=_get_user_twin(wctx),
+            repo_root=_get_repo_root(wctx),
         )
         wctx.celestia_autonomy = inst
         if wctx.state is not None:
@@ -1153,6 +1173,12 @@ def _resolve_ouroboros_engine(wctx: WorkbenchContext) -> Any:
             kwargs["immune_system"] = _resolve_immune_system(wctx)
         if "sentinel" in sig.parameters:
             kwargs["sentinel"] = _resolve_capability_sentinel(wctx)
+        if "memory_store" in sig.parameters:
+            kwargs["memory_store"] = wctx.memory
+        if "simulation_arena" in sig.parameters:
+            kwargs["simulation_arena"] = _resolve_simulation_arena(wctx)
+        if "repo_root" in sig.parameters:
+            kwargs["repo_root"] = _get_repo_root(wctx)
         inst = OuroborosEngine(**kwargs)
         wctx.ouroboros_engine = inst
         return inst
@@ -5849,6 +5875,88 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             gov_st = {"mode": "balanced", "daily_budget_usd": 5.0, "daily_spend_usd": 0.0, "cache_hits": 0, "est_usd_saved": 0.0, "survival_active": False}
         sen_st = sen.get_history(limit=25) if (sen and hasattr(sen, "get_history")) else {"latest": None, "trend": [], "runs": []}
 
+        # Ouroboros-Prime: live Darwinian RSI backlog, worktree runs, Arena probes & pulse ratio
+        open_backlog_rows: list[dict[str, Any]] = []
+        open_backlog_count = 0
+        recent_rsi_runs: list[dict[str, Any]] = []
+        if wctx.memory is not None:
+            try:
+                if hasattr(wctx.memory, "list_rsi_backlog"):
+                    raw_bl = await asyncio.to_thread(wctx.memory.list_rsi_backlog, status="open", limit=20)
+                    open_backlog_count = len(raw_bl or [])
+                    for b in (raw_bl or [])[:5]:
+                        open_backlog_rows.append(
+                            {
+                                "id": b.get("id"),
+                                "title": b.get("title"),
+                                "priority": b.get("priority"),
+                                "source": b.get("source"),
+                                "status": b.get("status"),
+                                "occurrence_count": b.get("occurrence_count"),
+                            }
+                        )
+            except Exception:
+                pass
+            try:
+                if hasattr(wctx.memory, "list_rsi_runs"):
+                    raw_runs = await asyncio.to_thread(wctx.memory.list_rsi_runs, limit=5)
+                    for r in (raw_runs or [])[:5]:
+                        recent_rsi_runs.append(
+                            {
+                                "id": r.get("id"),
+                                "title": r.get("title"),
+                                "slug": r.get("slug"),
+                                "status": r.get("status"),
+                                "builder_backend": r.get("builder_backend"),
+                                "ts": r.get("updated_at") or r.get("created_at"),
+                            }
+                        )
+            except Exception:
+                pass
+
+        recent_arena: list[dict[str, Any]] = []
+        try:
+            ar_inst = _resolve_simulation_arena(wctx)
+            if ar_inst is not None and hasattr(ar_inst, "list_runs"):
+                for ar in (ar_inst.list_runs(limit=3) or [])[:3]:
+                    recent_arena.append(
+                        {
+                            "id": ar.get("id"),
+                            "target": ar.get("target"),
+                            "verdict": ar.get("verdict"),
+                            "probe_passed": ar.get("probe_passed"),
+                            "confidence": ar.get("confidence"),
+                        }
+                    )
+        except Exception:
+            pass
+
+        auto_inst = _get_celestia_autonomy(wctx)
+        auto_st = auto_inst.get_status() if (auto_inst is not None and hasattr(auto_inst, "get_status")) else {}
+        rag_chunks = 0
+        rag_files = 0
+        try:
+            idx_inst = _resolve_indexer(wctx)
+            if idx_inst is not None and hasattr(idx_inst, "get_status"):
+                idx_st = idx_inst.get_status() or {}
+                rag_chunks = int(idx_st.get("total_chunks") or 0)
+                rag_files = int(idx_st.get("total_files") or 0)
+        except Exception:
+            pass
+
+        darwinian = {
+            "open_backlog_count": open_backlog_count,
+            "open_backlog": open_backlog_rows,
+            "recent_rsi_runs": recent_rsi_runs,
+            "recent_arena": recent_arena,
+            "work_pulses_count": int(auto_st.get("work_pulses_count") or 0),
+            "political_pulses_count": int(auto_st.get("political_pulses_count") or 0),
+            "auto_merge_verified_rsi": bool(auto_st.get("auto_merge_verified_rsi", True)),
+            "last_royal_tribunal": list(auto_st.get("last_royal_tribunal") or []),
+            "rag_chunks": rag_chunks,
+            "rag_files": rag_files,
+        }
+
         return JSONResponse(
             {
                 "ok": True,
@@ -5856,6 +5964,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 "immune": _to_jsonable(im_st),
                 "governor": _to_jsonable(gov_st),
                 "sentinel": _to_jsonable(sen_st),
+                "darwinian": _to_jsonable(darwinian),
             }
         )
 
@@ -6154,6 +6263,17 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         from core.tools.registry import ToolContext
 
         eff_trust = normalize_trust_mode(getattr(wctx.state, "trust_mode", "full_auto") if wctx.state is not None else "full_auto")
+        eff_ws = str(
+            workspace_path
+            or (getattr(wctx.state, "active_workspace_path", "") if wctx.state is not None else "")
+            or _get_repo_root(wctx)
+        ).strip()
+        rsi_dep = (
+            getattr(wctx.rsi_orchestrator, "deployer", None)
+            if wctx.rsi_orchestrator is not None
+            else (getattr(wctx.state, "rsi_deployer", None) if wctx.state is not None else None)
+        )
+        ws_mgr = getattr(wctx.state, "workspace_manager", None) if wctx.state is not None else None
         return ToolContext(
             bus=wctx.bus,
             state=wctx.state,
@@ -6161,8 +6281,15 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             brain=wctx.brain,
             global_config=wctx.config or {},
             registry=wctx.tools,
+            workspace_manager=ws_mgr,
+            rsi_orchestrator=wctx.rsi_orchestrator,
+            rsi_deployer=rsi_dep,
+            project_orchestrator=wctx.project_orchestrator,
+            skill_manager=wctx.skill_manager,
+            subagent_manager=wctx.subagent_manager,
+            automation_engine=wctx.automation_engine,
             trust_mode=eff_trust,
-            active_workspace_path=workspace_path,
+            active_workspace_path=eff_ws,
             thread_id=thread_id,
         )
 

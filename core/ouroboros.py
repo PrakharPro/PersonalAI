@@ -92,6 +92,8 @@ class OuroborosEngine:
         memory_store: Any = None,
         tool_registry: Any = None,
         foresight_engine: Any = None,
+        simulation_arena: Any = None,
+        repo_root: Path | str | None = None,
         cadence_s: float = 1800.0,
         enabled: bool = True,
         max_cycles: int = 40,
@@ -111,6 +113,8 @@ class OuroborosEngine:
         self._memory_store = memory_store
         self._tool_registry = tool_registry
         self._foresight_engine = foresight_engine
+        self._simulation_arena = simulation_arena
+        self._repo_root = Path(repo_root).resolve() if repo_root else PROJECT_ROOT
         self._cadence_s = max(30.0, float(cadence_s or 1800.0))
         self._enabled = bool(enabled)
         self._max_cycles = max(10, int(max_cycles))
@@ -218,6 +222,12 @@ class OuroborosEngine:
             or (getattr(self._state, "active_workspace_path", "") if self._state is not None else "")
             or ""
         ).strip()
+        if not eff_ws:
+            core_dir = self._repo_root / "core"
+            if core_dir.is_dir():
+                eff_ws = str(core_dir)
+            elif self._repo_root.is_dir():
+                eff_ws = str(self._repo_root)
 
         recall = self._resolve(self._recall_engine, "recall_engine")
         exp = self._resolve(self._experience_engine, "experience_engine")
@@ -227,9 +237,10 @@ class OuroborosEngine:
         skills = self._resolve(self._skill_manager, "skill_manager")
         immune = self._resolve(self._immune_system, "immune_system")
         sentinel = self._resolve(self._sentinel, "sentinel")
-        memory_store = self._resolve(self._memory_store, "memory_store")
+        memory_store = self._resolve(self._memory_store, "memory_store") or self._resolve(None, "memory")
         tool_registry = self._resolve(self._tool_registry, "tool_registry")
         foresight_engine = self._resolve(self._foresight_engine, "foresight_engine")
+        sim_arena = self._resolve(self._simulation_arena, "simulation_arena")
 
         phases: dict[str, dict[str, Any]] = {}
         facts_linked = 0
@@ -271,6 +282,24 @@ class OuroborosEngine:
                         if tool_nm:
                             exp.link_entities(ws_sc, "learned_fix_for", tool_nm, source_kind="project", target_kind="tool", evidence=str(fx.get("error_signature", ""))[:120])
                             facts_linked += 1
+
+                if exp is not None and memory_store is not None and hasattr(memory_store, "list_rsi_runs"):
+                    try:
+                        merged_runs = await asyncio.to_thread(memory_store.list_rsi_runs, status="merged", limit=5)
+                        for mr in merged_runs or []:
+                            r_title = str(mr.get("title") or mr.get("slug") or "").strip()
+                            if r_title:
+                                exp.link_entities(
+                                    "Kiri Core",
+                                    "evolved_via_rsi",
+                                    r_title[:80],
+                                    source_kind="project",
+                                    target_kind="upgrade",
+                                    evidence=f"RSI #{mr.get('id')} merged",
+                                )
+                                facts_linked += 1
+                    except Exception:
+                        pass
 
                 if indexer is not None and eff_ws and Path(eff_ws).is_dir():
                     if hasattr(indexer, "index_root_async"):
@@ -453,6 +482,89 @@ class OuroborosEngine:
             except Exception as exc:
                 phases["heal_and_verify"] = {"status": "failed", "error": str(exc), "duration_ms": int((time.monotonic() - p4_t0) * 1000)}
             self._emit("ouroboros.cycle.progress", {"cycle_id": cycle_id, "phase": "heal_and_verify", **phases["heal_and_verify"]})
+
+            # ---------------------------------------------------------------
+            # Phase 5: Darwinian RSI Backlog Bridge (Evidence-Backed Only)
+            # ---------------------------------------------------------------
+            p5_t0 = time.monotonic()
+            backlog_enqueued = 0
+            try:
+                if memory_store is not None and hasattr(memory_store, "upsert_rsi_backlog_item"):
+                    import hashlib
+
+                    arena_runs: list[Mapping[str, Any]] = []
+                    if sim_arena is not None and hasattr(sim_arena, "list_runs"):
+                        arena_runs = list(sim_arena.list_runs(limit=6) or [])
+                    else:
+                        arena_path = self._cycles_path.parent / "celestia_arena.json"
+                        if arena_path.is_file():
+                            try:
+                                a_raw = json.loads(arena_path.read_text(encoding="utf-8"))
+                                if isinstance(a_raw, Mapping) and isinstance(a_raw.get("runs"), list):
+                                    arena_runs = [r for r in a_raw["runs"][-6:] if isinstance(r, Mapping)]
+                                elif isinstance(a_raw, list):
+                                    arena_runs = [r for r in a_raw[-6:] if isinstance(r, Mapping)]
+                            except Exception:
+                                pass
+
+                    for ar in arena_runs:
+                        verdict = str(ar.get("verdict") or "").upper()
+                        probe_passed = ar.get("probe_passed")
+                        if verdict == "VULNERABLE" or probe_passed is False:
+                            tgt = str(ar.get("target") or "Kiri core module").strip()
+                            vulns = ar.get("vulnerabilities") or []
+                            v_txt = "; ".join(str(v)[:140] for v in vulns[:2]) if isinstance(vulns, list) else str(vulns)[:180]
+                            fp = hashlib.sha256(f"arena:{tgt.lower()}".encode("utf-8")).hexdigest()[:24]
+                            await asyncio.to_thread(
+                                memory_store.upsert_rsi_backlog_item,
+                                fingerprint=fp,
+                                title=f"Harden Arena VULNERABLE target: {tgt[:100]}",
+                                problem_statement=f"Red-Team Arena flagged '{tgt}' ({verdict}, probe_passed={probe_passed}): {v_txt or ar.get('summary_md', '')[:300]}",
+                                source="arena_probe",
+                                priority=8,
+                                suggested_files=[tgt] if tgt.endswith(".py") else [],
+                            )
+                            backlog_enqueued += 1
+
+                    if immune is not None and hasattr(immune, "get_status"):
+                        im_now = immune.get_status() or {}
+                        clusters = im_now.get("error_clusters") or []
+                        if isinstance(clusters, Mapping):
+                            clusters = list(clusters.values())
+                        for cl in clusters[:3]:
+                            if isinstance(cl, Mapping) and int(cl.get("count") or 0) >= 2:
+                                sig = str(cl.get("signature") or "recurring fault").strip()
+                                fp = hashlib.sha256(f"immune:{sig.lower()}".encode("utf-8")).hexdigest()[:24]
+                                await asyncio.to_thread(
+                                    memory_store.upsert_rsi_backlog_item,
+                                    fingerprint=fp,
+                                    title=f"Fix recurring immune fault ({cl.get('count')}x): {sig[:90]}",
+                                    problem_statement=f"Immune system recorded {cl.get('count')} occurrences of fault cluster: {sig}",
+                                    source="immune_cluster",
+                                    priority=8,
+                                    suggested_files=[],
+                                )
+                                backlog_enqueued += 1
+
+                    if backlog_enqueued > 0 and hasattr(memory_store, "render_rsi_backlog_markdown"):
+                        try:
+                            await asyncio.to_thread(
+                                memory_store.render_rsi_backlog_markdown,
+                                self._cycles_path.parent / "rsi_backlog.md",
+                            )
+                        except Exception:
+                            pass
+                phases["darwinian_backlog_sync"] = {
+                    "status": "completed",
+                    "backlog_enqueued": backlog_enqueued,
+                    "duration_ms": int((time.monotonic() - p5_t0) * 1000),
+                }
+            except Exception as exc:
+                phases["darwinian_backlog_sync"] = {
+                    "status": "failed",
+                    "error": str(exc),
+                    "duration_ms": int((time.monotonic() - p5_t0) * 1000),
+                }
 
             self._cumulative["facts_linked"] += facts_linked
             self._cumulative["domains_evolved"] += len(domains_evolved)
