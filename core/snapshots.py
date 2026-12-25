@@ -6,11 +6,13 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 from core.bus import Event, Priority
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
@@ -33,6 +35,26 @@ _SKIP_DIRS: frozenset[str] = frozenset(
     }
 )
 _MAX_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _is_valid_sha256(value: Any) -> bool:
+    return isinstance(value, str) and bool(_SHA256_RE.fullmatch(value))
+
+
+def _validate_path_arg(raw: Any, *, name: str) -> Path:
+    if raw is None or isinstance(raw, bool) or not isinstance(raw, (str, Path)):
+        raise ValueError(f"{name} must be a non-empty path.")
+    raw_str = str(raw)
+    if not raw_str.strip() or "\x00" in raw_str:
+        raise ValueError(f"{name} must be a non-empty path without NUL bytes.")
+    return Path(os.path.expandvars(os.path.expanduser(raw_str.strip()))).resolve(strict=False)
+
+
+def _validate_pos_int(value: Any, *, name: str) -> int:
+    if value is None or isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer.")
+    return value
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -78,7 +100,12 @@ class CheckpointManager:
         store_dir: Path | str = Path("data/checkpoints"),
         bus: Any = None,
     ) -> None:
-        self._store_dir = Path(store_dir)
+        if store_dir is None or isinstance(store_dir, bool) or not isinstance(store_dir, (str, Path)):
+            raise ValueError("store_dir must be a non-empty path.")
+        raw_store = str(store_dir)
+        if not raw_store.strip() or "\x00" in raw_store:
+            raise ValueError("store_dir must be a non-empty path.")
+        self._store_dir = Path(raw_store.strip())
         self._blobs_dir = self._store_dir / "blobs"
         self._index_path = self._store_dir / "index.json"
         self._bus = bus
@@ -121,6 +148,8 @@ class CheckpointManager:
         return digest, True
 
     def _read_blob_unlocked(self, digest: str) -> bytes | None:
+        if not _is_valid_sha256(digest):
+            return None
         p = self._blobs_dir / digest
         if not p.is_file():
             return None
@@ -148,15 +177,31 @@ class CheckpointManager:
         files: Sequence[str] | None = None,
         source: str = "manual",
     ) -> dict[str, Any]:
-        root = Path(os.path.expandvars(os.path.expanduser(str(workspace_path)))).resolve(strict=False)
+        try:
+            root = _validate_path_arg(workspace_path, name="workspace_path")
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
         if not root.is_dir():
             return {"ok": False, "error": f"Workspace directory not found: {root}"}
 
         full_workspace = files is None
         targets: dict[str, Path] = {}
         if files is not None:
-            for raw_f in files:
-                p = Path(raw_f)
+            if isinstance(files, (str, bytes)) or not isinstance(files, Iterable):
+                return {"ok": False, "error": "files must be a sequence of file paths."}
+            file_items = list(files)
+            if not file_items:
+                return {"ok": False, "error": "files must not be empty when specified."}
+            for raw_f in file_items:
+                if (
+                    raw_f is None
+                    or isinstance(raw_f, bool)
+                    or not isinstance(raw_f, (str, Path))
+                    or not str(raw_f).strip()
+                    or "\x00" in str(raw_f)
+                ):
+                    return {"ok": False, "error": f"Invalid file path in files: {raw_f!r}"}
+                p = Path(str(raw_f).strip())
                 abs_p = (root / p).resolve(strict=False) if not p.is_absolute() else p.resolve(strict=False)
                 if not abs_p.is_file():
                     continue
@@ -212,11 +257,16 @@ class CheckpointManager:
         *,
         limit: int = 30,
     ) -> list[dict[str, Any]]:
-        norm_ws = (
-            str(Path(os.path.expandvars(os.path.expanduser(str(workspace_path)))).resolve(strict=False)).lower()
-            if workspace_path
-            else None
-        )
+        eff_limit = _validate_pos_int(limit, name="limit")
+        norm_ws: str | None = None
+        if workspace_path is not None:
+            if isinstance(workspace_path, bool) or not isinstance(workspace_path, (str, Path)):
+                raise ValueError("workspace_path must be a string path or None.")
+            raw_ws = str(workspace_path)
+            if "\x00" in raw_ws:
+                raise ValueError("workspace_path must not contain NUL bytes.")
+            if raw_ws.strip():
+                norm_ws = str(Path(os.path.expandvars(os.path.expanduser(raw_ws.strip()))).resolve(strict=False)).lower()
         with self._lock:
             self._load_index_unlocked()
             rows: list[dict[str, Any]] = []
@@ -225,20 +275,23 @@ class CheckpointManager:
                     continue
                 rows.append(self._summary_entry(entry))
             rows.sort(key=lambda r: float(r.get("created_at", 0.0)), reverse=True)
-            return rows[: max(1, int(limit or 30))]
+            return rows[:eff_limit]
 
     def diff_checkpoint(self, checkpoint_id: str, *, max_diff_chars: int = 40_000) -> dict[str, Any]:
+        eff_max = _validate_pos_int(max_diff_chars, name="max_diff_chars")
+        if not isinstance(checkpoint_id, str) or not checkpoint_id.strip():
+            return {"ok": False, "error": "checkpoint_id must be a non-empty string."}
         with self._lock:
             self._load_index_unlocked()
-            entry = self._checkpoints.get(str(checkpoint_id or "").strip())
+            entry = self._checkpoints.get(checkpoint_id.strip())
             if entry is None:
                 return {"ok": False, "error": f"Checkpoint not found: {checkpoint_id!r}"}
 
             root = Path(entry["workspace_path"])
-            snap_files: dict[str, dict[str, Any]] = dict(entry.get("files") or {})
+            snap_files: dict[str, Any] = dict(entry.get("files") or {})
             full_ws = bool(entry.get("full_workspace", True))
             cur_files = _iter_workspace_files(root) if full_ws else {
-                rel: root / rel for rel in snap_files if (root / rel).is_file()
+                rel: root / rel for rel in snap_files if isinstance(rel, str) and (root / rel).is_file()
             }
 
             added: list[str] = []
@@ -251,6 +304,8 @@ class CheckpointManager:
             for rel in all_rels:
                 in_snap = rel in snap_files
                 in_cur = rel in cur_files
+                snap_meta = snap_files.get(rel) if in_snap else None
+                old_sha = str(snap_meta.get("sha256") or "") if isinstance(snap_meta, Mapping) else ""
                 if in_cur and not in_snap:
                     added.append(rel)
                     try:
@@ -264,7 +319,7 @@ class CheckpointManager:
                         pass
                 elif in_snap and not in_cur:
                     deleted.append(rel)
-                    old_b = self._read_blob_unlocked(snap_files[rel]["sha256"]) or b""
+                    old_b = self._read_blob_unlocked(old_sha) or b""
                     old_lines = _decode_for_diff(old_b)
                     if old_lines is not None:
                         diff_chunks.extend(
@@ -277,7 +332,6 @@ class CheckpointManager:
                         deleted.append(rel)
                         continue
                     cur_sha = _sha256_bytes(cur_b)
-                    old_sha = snap_files[rel]["sha256"]
                     if cur_sha == old_sha:
                         unchanged += 1
                     else:
@@ -293,8 +347,8 @@ class CheckpointManager:
                             diff_chunks.append(f"Binary files a/{rel} and b/{rel} differ\n")
 
             unified = "".join(diff_chunks)
-            if len(unified) > max_diff_chars:
-                unified = unified[:max_diff_chars] + "\n... [diff truncated]"
+            if len(unified) > eff_max:
+                unified = unified[:eff_max] + "\n... [diff truncated]"
             return {
                 "ok": True,
                 "checkpoint_id": entry["id"],
@@ -313,18 +367,21 @@ class CheckpointManager:
         *,
         create_safety_backup: bool = True,
     ) -> dict[str, Any]:
+        if not isinstance(checkpoint_id, str) or not checkpoint_id.strip():
+            return {"ok": False, "error": "checkpoint_id must be a non-empty string."}
         with self._lock:
             self._load_index_unlocked()
-            entry = self._checkpoints.get(str(checkpoint_id or "").strip())
+            entry = self._checkpoints.get(checkpoint_id.strip())
             if entry is None:
                 return {"ok": False, "error": f"Checkpoint not found: {checkpoint_id!r}"}
             root = Path(entry["workspace_path"])
-            snap_files: dict[str, dict[str, Any]] = dict(entry.get("files") or {})
+            root_resolved = root.resolve(strict=False)
+            snap_files: dict[str, Any] = dict(entry.get("files") or {})
             full_ws = bool(entry.get("full_workspace", True))
             cp_label = str(entry.get("label") or entry["id"])
 
         safety_id: str | None = None
-        if create_safety_backup and root.is_dir():
+        if create_safety_backup and root.is_dir() and (full_ws or bool(snap_files)):
             backup_res = self.create_checkpoint(
                 root,
                 label=f"pre_restore before {cp_label}",
@@ -351,10 +408,16 @@ class CheckpointManager:
 
             # Restore exact snapshot bytes
             for rel, meta in snap_files.items():
-                blob = self._read_blob_unlocked(meta["sha256"])
+                if not isinstance(rel, str) or not rel.strip() or "\x00" in rel:
+                    continue
+                if not isinstance(meta, Mapping):
+                    continue
+                dest = (root / rel).resolve(strict=False)
+                if dest == root_resolved or not dest.is_relative_to(root_resolved):
+                    continue
+                blob = self._read_blob_unlocked(str(meta.get("sha256") or ""))
                 if blob is None:
                     continue
-                dest = root / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(blob)
                 restored.append(rel)
@@ -373,9 +436,11 @@ class CheckpointManager:
         return payload
 
     def delete_checkpoint(self, checkpoint_id: str) -> bool:
+        if not isinstance(checkpoint_id, str) or not checkpoint_id.strip():
+            return False
         with self._lock:
             self._load_index_unlocked()
-            removed = self._checkpoints.pop(str(checkpoint_id or "").strip(), None)
+            removed = self._checkpoints.pop(checkpoint_id.strip(), None)
             if removed is None:
                 return False
             self._save_index_unlocked()
@@ -383,12 +448,15 @@ class CheckpointManager:
             referenced: set[str] = set()
             for entry in self._checkpoints.values():
                 for fmeta in (entry.get("files") or {}).values():
-                    sha = fmeta.get("sha256")
-                    if sha:
-                        referenced.add(str(sha))
+                    if isinstance(fmeta, Mapping):
+                        sha = fmeta.get("sha256")
+                        if _is_valid_sha256(sha):
+                            referenced.add(str(sha))
             for fmeta in (removed.get("files") or {}).values():
+                if not isinstance(fmeta, Mapping):
+                    continue
                 sha = str(fmeta.get("sha256") or "")
-                if sha and sha not in referenced:
+                if _is_valid_sha256(sha) and sha not in referenced:
                     try:
                         (self._blobs_dir / sha).unlink(missing_ok=True)
                     except OSError:
@@ -411,29 +479,61 @@ def register_snapshot_tools(
     manager: CheckpointManager | None = None,
 ) -> CheckpointManager:
     """Register `checkpoint_manage` for workspace time-travel snapshots & rollback."""
+    if registry is None:
+        raise ValueError("registry must not be None.")
     mgr = manager or get_checkpoint_manager()
 
     async def _handle_checkpoint_manage(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        safe_args = args if isinstance(args, Mapping) else {}
         if ctx.bus is not None and mgr._bus is None:
             mgr.bind_bus(ctx.bus)
-        action = str(args.get("action") or "list").strip().lower()
-        ws = str(args.get("workspace_path") or ctx.active_workspace_path or ".").strip()
-        cp_id = str(args.get("checkpoint_id") or "").strip()
+        action = str(safe_args.get("action") or "list").strip().lower()
+        ws = str(safe_args.get("workspace_path") or ctx.active_workspace_path or ".").strip()
+        raw_cp_id = safe_args.get("checkpoint_id")
+        cp_id = raw_cp_id.strip() if isinstance(raw_cp_id, str) else ""
 
         if action == "create":
-            files_arg = args.get("files") if isinstance(args.get("files"), list) else None
+            raw_files = safe_args.get("files")
+            if raw_files is not None and not isinstance(raw_files, list):
+                return ToolResult(
+                    ok=False,
+                    output=json.dumps({"ok": False, "error": "files must be a list of file paths."}),
+                    summary="invalid files",
+                )
             res = await asyncio.to_thread(
                 mgr.create_checkpoint,
                 ws,
-                str(args.get("label") or ""),
-                files=files_arg,
-                source=str(args.get("source") or "agent"),
+                str(safe_args.get("label") or ""),
+                files=raw_files,
+                source=str(safe_args.get("source") or "agent"),
             )
             return ToolResult(ok=bool(res.get("ok")), output=json.dumps(res, ensure_ascii=False), summary=f"checkpoint created")
         if action == "list":
-            filter_ws = args.get("workspace_path")
-            items = await asyncio.to_thread(mgr.list_checkpoints, filter_ws, limit=int(args.get("limit") or 30))
+            filter_ws = safe_args.get("workspace_path")
+            if filter_ws is not None and not isinstance(filter_ws, str):
+                return ToolResult(
+                    ok=False,
+                    output=json.dumps({"ok": False, "error": "workspace_path must be a string or null."}),
+                    summary="invalid workspace_path",
+                )
+            raw_lim = safe_args.get("limit")
+            try:
+                eff_lim = 30 if raw_lim is None else _validate_pos_int(raw_lim, name="limit")
+            except ValueError as exc:
+                return ToolResult(
+                    ok=False,
+                    output=json.dumps({"ok": False, "error": str(exc)}),
+                    summary="invalid limit",
+                )
+            norm_filter = filter_ws.strip() or None if isinstance(filter_ws, str) else None
+            items = await asyncio.to_thread(mgr.list_checkpoints, norm_filter, limit=eff_lim)
             return ToolResult(ok=True, output=json.dumps({"ok": True, "count": len(items), "checkpoints": items}, ensure_ascii=False), summary=f"{len(items)} checkpoint(s)")
+        if action in ("diff", "restore", "delete") and not cp_id:
+            return ToolResult(
+                ok=False,
+                output=json.dumps({"ok": False, "error": f"checkpoint_id is required for action={action!r}."}),
+                summary="missing checkpoint_id",
+            )
         if action == "diff":
             res = await asyncio.to_thread(mgr.diff_checkpoint, cp_id)
             return ToolResult(ok=bool(res.get("ok")), output=json.dumps(res, ensure_ascii=False), summary=f"diff {cp_id}")
@@ -441,7 +541,7 @@ def register_snapshot_tools(
             res = await asyncio.to_thread(
                 mgr.restore_checkpoint,
                 cp_id,
-                create_safety_backup=bool(args.get("create_safety_backup", True)),
+                create_safety_backup=bool(safe_args.get("create_safety_backup", True)),
             )
             return ToolResult(ok=bool(res.get("ok")), output=json.dumps(res, ensure_ascii=False), summary=f"restored {cp_id}")
         if action == "delete":
@@ -450,7 +550,8 @@ def register_snapshot_tools(
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Unknown checkpoint_manage action: {action!r}"}), summary="invalid action")
 
     def _cp_tier(args: dict[str, Any]) -> ToolTier:
-        act = str(args.get("action") or "list").strip().lower()
+        safe_args = args if isinstance(args, Mapping) else {}
+        act = str(safe_args.get("action") or "list").strip().lower()
         return ToolTier.READ_ONLY if act in ("list", "diff") else ToolTier.SAFE_WRITE
 
     registry.register(

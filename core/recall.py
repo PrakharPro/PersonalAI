@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
+from collections.abc import Mapping
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
+import math
 from pathlib import Path
 import re
 import sqlite3
@@ -23,6 +25,41 @@ DEFAULT_RECALL_DB_PATH = Path("data/temporal_recall.db")
 VALID_RECALL_KINDS: frozenset[str] = frozenset(
     {"window", "browser", "clipboard", "terminal", "ocr", "note"}
 )
+_MAX_RECALL_HOURS = 24.0 * 365.0 * 100.0
+_MAX_RECALL_DAYS = 365.0 * 100.0
+_MAX_DEDUP_WINDOW_S = 31_536_000.0
+
+
+def _validate_positive_int(
+    value: Any,
+    *,
+    name: str,
+    minimum: int = 1,
+    maximum: int | None = None,
+) -> int:
+    if value is None or isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}.")
+    if maximum is not None and value > maximum:
+        return maximum
+    return value
+
+
+def _validate_finite_float(
+    value: Any,
+    *,
+    name: str,
+    min_value: float = 0.0,
+    max_value: float,
+    exclusive_min: bool = False,
+) -> float:
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number.")
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be a finite number.")
+    if (val <= min_value if exclusive_min else val < min_value) or val > max_value:
+        raise ValueError(f"{name} out of range.")
+    return val
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{1,48}")
 _WS_RE = re.compile(r"\s+")
@@ -143,7 +180,13 @@ class TemporalRecallEngine:
         *,
         bus: Any = None,
     ) -> None:
-        self.db_path: Path | str = ":memory:" if str(db_path) == ":memory:" else Path(db_path)
+        if db_path is None or isinstance(db_path, bool) or not isinstance(db_path, (str, Path)):
+            raise ValueError("db_path must be a non-empty path or ':memory:'.")
+        raw_db_path = str(db_path)
+        if not raw_db_path.strip() or "\x00" in raw_db_path:
+            raise ValueError("db_path must be a non-empty path or ':memory:'.")
+        cleaned_db_path = raw_db_path.strip()
+        self.db_path: Path | str = ":memory:" if cleaned_db_path == ":memory:" else Path(cleaned_db_path)
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._bus: Any = None
@@ -290,6 +333,12 @@ class TemporalRecallEngine:
         created_at: str | None = None,
     ) -> dict[str, Any]:
         """Record a temporal snapshot, skipping consecutive identical (kind, content_hash) within dedup_window_s."""
+        window_s = _validate_finite_float(
+            dedup_window_s,
+            name="dedup_window_s",
+            min_value=0.0,
+            max_value=_MAX_DEDUP_WINDOW_S,
+        )
         clean_kind = _normalize_kind(kind)
         clean_app = _clean_field(app_name, max_len=160)
         clean_title = _clean_field(window_title, max_len=300)
@@ -299,11 +348,12 @@ class TemporalRecallEngine:
             clean_content = clean_content[:24_000].rstrip() + "..."
         if not clean_content and (clean_title or clean_url or clean_app):
             clean_content = " | ".join(p for p in (clean_app, clean_title, clean_url) if p)
+        if not clean_content:
+            raise ValueError("Snapshot requires non-empty content or metadata (app_name, window_title, or url).")
 
         chash = _content_hash(clean_kind, clean_content, clean_app, clean_title, clean_url)
         now_dt = _parse_iso(created_at) if created_at else _utc_now()
         now_iso = _utc_iso(now_dt)
-        window_s = max(0.0, float(dedup_window_s or 0.0))
 
         with self._write_tx() as conn:
             if window_s > 0.0:
@@ -343,9 +393,11 @@ class TemporalRecallEngine:
         dedup_window_s: float = 300.0,
     ) -> dict[str, Any]:
         """Shorthand to record a clipboard entry into the vault."""
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("Clipboard text must be a non-empty string.")
         return self.record_snapshot(
             "clipboard",
-            str(text or ""),
+            text,
             app_name=app_name,
             window_title=window_title,
             dedup_window_s=dedup_window_s,
@@ -415,16 +467,23 @@ class TemporalRecallEngine:
         limit: int = 20,
     ) -> list[dict[str, Any]]:
         """Full-text FTS5 (AND -> OR -> LIKE fallback) search ranked by relevance + recency."""
-        raw_q = str(query or "").strip()
-        eff_limit = max(1, min(100, int(limit)))
+        if query is not None and not isinstance(query, str):
+            raise ValueError("query must be a string.")
+        eff_limit = _validate_positive_int(limit, name="limit", minimum=1, maximum=100)
+        eff_hours = (
+            _validate_finite_float(since_hours, name="since_hours", min_value=0.0, max_value=_MAX_RECALL_HOURS)
+            if since_hours is not None
+            else None
+        )
+        raw_q = (query or "").strip()
         if not raw_q:
-            return self.get_timeline(kind=kind, since_hours=since_hours, limit=eff_limit)
+            return self.get_timeline(kind=kind, since_hours=eff_hours, limit=eff_limit)
 
         eff_kind = _normalize_kind(kind) if (kind and str(kind).strip().lower() not in ("", "all")) else None
         now_dt = _utc_now()
         cutoff_iso: str | None = None
-        if since_hours is not None and float(since_hours) > 0:
-            cutoff_iso = _utc_iso(now_dt - timedelta(hours=float(since_hours)))
+        if eff_hours is not None and eff_hours > 0:
+            cutoff_iso = _utc_iso(now_dt - timedelta(hours=eff_hours))
 
         where_clauses: list[str] = []
         where_params: list[Any] = []
@@ -519,19 +578,24 @@ class TemporalRecallEngine:
         self,
         *,
         kind: str | None = None,
-        since_hours: float = 24.0,
+        since_hours: float | None = 24.0,
         limit: int = 60,
     ) -> list[dict[str, Any]]:
         """Return reverse-chronological timeline snapshots within `since_hours`."""
-        eff_limit = max(1, min(300, int(limit)))
+        eff_limit = _validate_positive_int(limit, name="limit", minimum=1, maximum=300)
+        eff_hours = (
+            _validate_finite_float(since_hours, name="since_hours", min_value=0.0, max_value=_MAX_RECALL_HOURS)
+            if since_hours is not None
+            else None
+        )
         eff_kind = _normalize_kind(kind) if (kind and str(kind).strip().lower() not in ("", "all")) else None
         clauses: list[str] = []
         params: list[Any] = []
         if eff_kind:
             clauses.append("kind = ?")
             params.append(eff_kind)
-        if since_hours is not None and float(since_hours) > 0:
-            cutoff_iso = _utc_iso(_utc_now() - timedelta(hours=float(since_hours)))
+        if eff_hours is not None and eff_hours > 0:
+            cutoff_iso = _utc_iso(_utc_now() - timedelta(hours=eff_hours))
             clauses.append("created_at >= ?")
             params.append(cutoff_iso)
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -545,7 +609,7 @@ class TemporalRecallEngine:
 
     def get_clipboard_history(self, limit: int = 30) -> list[dict[str, Any]]:
         """Return most recent clipboard vault entries."""
-        eff_limit = max(1, min(200, int(limit)))
+        eff_limit = _validate_positive_int(limit, name="limit", minimum=1, maximum=200)
         with self._lock:
             conn = self._require_conn()
             rows = conn.execute(
@@ -561,7 +625,13 @@ class TemporalRecallEngine:
 
     def summarize_activity(self, hours: float = 24.0) -> dict[str, Any]:
         """Summarize captured activity over the last `hours` window."""
-        eff_hours = max(0.1, float(hours or 24.0))
+        eff_hours = _validate_finite_float(
+            hours,
+            name="hours",
+            min_value=0.0,
+            max_value=_MAX_RECALL_HOURS,
+            exclusive_min=True,
+        )
         cutoff_iso = _utc_iso(_utc_now() - timedelta(hours=eff_hours))
         with self._lock:
             conn = self._require_conn()
@@ -607,7 +677,7 @@ class TemporalRecallEngine:
 
     def prune_older_than(self, days: float = 30.0) -> int:
         """Delete snapshots older than `days` and return number of deleted rows."""
-        eff_days = max(0.0, float(days))
+        eff_days = _validate_finite_float(days, name="days", min_value=0.0, max_value=_MAX_RECALL_DAYS)
         cutoff_iso = _utc_iso(_utc_now() - timedelta(days=eff_days))
         with self._write_tx() as conn:
             cur = conn.execute("DELETE FROM recall_snapshots WHERE created_at < ?", (cutoff_iso,))
@@ -616,21 +686,33 @@ class TemporalRecallEngine:
 
 def register_recall_tools(registry: ToolRegistry, engine: TemporalRecallEngine) -> None:
     """Register `recall_search`, `recall_timeline`, and `recall_clipboard` on `registry`."""
+    if registry is None:
+        raise ValueError("registry must not be None.")
+    if engine is None:
+        raise ValueError("engine must not be None.")
+
+    def _err(msg: str, *, summary: str = "invalid argument") -> ToolResult:
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": msg}, ensure_ascii=False), summary=summary)
 
     async def _handle_recall_search(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
-        query = str(args.get("query") or "").strip()
-        if not query:
-            return ToolResult(ok=False, error="query must not be empty.")
-        raw_kind = args.get("kind")
+        safe_args = args if isinstance(args, Mapping) else {}
+        raw_query = safe_args.get("query")
+        if not isinstance(raw_query, str) or not raw_query.strip():
+            return _err("query must not be empty.", summary="empty query")
+        query = raw_query.strip()
+        raw_kind = safe_args.get("kind")
         kind = str(raw_kind).strip().lower() if raw_kind else None
+        raw_since = safe_args.get("since_hours")
         try:
-            since_hours = float(args.get("since_hours", 168) or 168)
-        except (TypeError, ValueError):
-            since_hours = 168.0
-        try:
-            limit = max(1, min(50, int(args.get("limit", 15) or 15)))
-        except (TypeError, ValueError):
-            limit = 15
+            since_hours = (
+                168.0
+                if raw_since is None
+                else _validate_finite_float(raw_since, name="since_hours", min_value=0.0, max_value=_MAX_RECALL_HOURS)
+            )
+            raw_limit = safe_args.get("limit")
+            limit = 15 if raw_limit is None else _validate_positive_int(raw_limit, name="limit", minimum=1, maximum=50)
+        except ValueError as exc:
+            return _err(str(exc))
         hits = await asyncio.to_thread(engine.search, query, kind=kind, since_hours=since_hours, limit=limit)
         return ToolResult(
             ok=True,
@@ -641,16 +723,20 @@ def register_recall_tools(registry: ToolRegistry, engine: TemporalRecallEngine) 
         )
 
     async def _handle_recall_timeline(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
-        raw_kind = args.get("kind")
+        safe_args = args if isinstance(args, Mapping) else {}
+        raw_kind = safe_args.get("kind")
         kind = str(raw_kind).strip().lower() if raw_kind else None
+        raw_since = safe_args.get("since_hours")
         try:
-            since_hours = float(args.get("since_hours", 24) or 24)
-        except (TypeError, ValueError):
-            since_hours = 24.0
-        try:
-            limit = max(1, min(100, int(args.get("limit", 30) or 30)))
-        except (TypeError, ValueError):
-            limit = 30
+            since_hours = (
+                24.0
+                if raw_since is None
+                else _validate_finite_float(raw_since, name="since_hours", min_value=0.0, max_value=_MAX_RECALL_HOURS)
+            )
+            raw_limit = safe_args.get("limit")
+            limit = 30 if raw_limit is None else _validate_positive_int(raw_limit, name="limit", minimum=1, maximum=100)
+        except ValueError as exc:
+            return _err(str(exc))
         items = await asyncio.to_thread(engine.get_timeline, kind=kind, since_hours=since_hours, limit=limit)
         return ToolResult(
             ok=True,
@@ -661,10 +747,12 @@ def register_recall_tools(registry: ToolRegistry, engine: TemporalRecallEngine) 
         )
 
     async def _handle_recall_clipboard(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
+        safe_args = args if isinstance(args, Mapping) else {}
         try:
-            limit = max(1, min(100, int(args.get("limit", 20) or 20)))
-        except (TypeError, ValueError):
-            limit = 20
+            raw_limit = safe_args.get("limit")
+            limit = 20 if raw_limit is None else _validate_positive_int(raw_limit, name="limit", minimum=1, maximum=100)
+        except ValueError as exc:
+            return _err(str(exc))
         items = await asyncio.to_thread(engine.get_clipboard_history, limit=limit)
         return ToolResult(
             ok=True,

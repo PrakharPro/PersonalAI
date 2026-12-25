@@ -6,12 +6,14 @@ import hmac
 import html
 import json
 import logging
+import math
 import os
 import secrets
 import socket
 import threading
 import time
 import urllib.parse
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -28,6 +30,32 @@ _LEVEL_COLORS: dict[str, int] = {
     "warning": 0xF59E0B,
     "error": 0xEF4444,
 }
+_MIN_QR_SIZE = 21
+_MAX_QR_SIZE = 177
+
+
+def _validate_port(port: Any, *, name: str = "port") -> int:
+    if port is None or isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f"{name} must be an integer between 1 and 65535.")
+    return port
+
+
+def _validate_webhook_url(raw_url: Any) -> str:
+    if not isinstance(raw_url, str):
+        raise ValueError("discord_webhook_url must be a string.")
+    clean = raw_url.strip()
+    if not clean:
+        return ""
+    if any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in clean):
+        raise ValueError("discord_webhook_url must be a valid http(s) URL.")
+    parsed = urllib.parse.urlsplit(clean)
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("discord_webhook_url must be a valid http(s) URL.") from exc
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError("discord_webhook_url must be a valid http(s) URL.")
+    return clean
 
 
 def get_lan_ip() -> str:
@@ -55,7 +83,11 @@ def _mask_secret(raw: str) -> str:
 
 def generate_pairing_qr_svg(url: str, *, size: int = 21) -> str:
     """Generate a crisp deterministic zero-dependency SVG QR-style visual pairing matrix."""
-    n = max(21, int(size))
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("url must be a non-empty string.")
+    if isinstance(size, bool) or not isinstance(size, int) or not (_MIN_QR_SIZE <= size <= _MAX_QR_SIZE):
+        raise ValueError(f"size must be an integer between {_MIN_QR_SIZE} and {_MAX_QR_SIZE}.")
+    n = size
     grid = [[False] * n for _ in range(n)]
     reserved = [[False] * n for _ in range(n)]
 
@@ -125,7 +157,12 @@ class RemoteBridgeEngine:
         config_path: Path | str = Path("data/remote_bridge.json"),
         bus: Any = None,
     ) -> None:
-        self._config_path = Path(config_path)
+        if config_path is None or isinstance(config_path, bool) or not isinstance(config_path, (str, Path)):
+            raise ValueError("config_path must be a non-empty path.")
+        raw_cfg = str(config_path)
+        if not raw_cfg.strip() or "\x00" in raw_cfg:
+            raise ValueError("config_path must be a non-empty path.")
+        self._config_path = Path(raw_cfg.strip())
         self._bus = bus
         self._lock = threading.RLock()
         self._config: dict[str, Any] = {}
@@ -169,13 +206,13 @@ class RemoteBridgeEngine:
         return self._poll_task is not None and not self._poll_task.done()
 
     def verify_token(self, token: str | None) -> bool:
-        if not token:
+        if not isinstance(token, str) or not token.strip():
             return False
         with self._lock:
             expected = str(self._config.get("pairing_token") or "")
         if not expected:
             return False
-        return hmac.compare_digest(str(token).strip(), expected)
+        return hmac.compare_digest(token.strip(), expected)
 
     def configure(
         self,
@@ -186,26 +223,52 @@ class RemoteBridgeEngine:
         enabled: bool | None = None,
         rotate_token: bool = False,
     ) -> dict[str, Any]:
+        clean_tg_token: str | None = None
+        if telegram_bot_token is not None:
+            if not isinstance(telegram_bot_token, str):
+                raise ValueError("telegram_bot_token must be a string.")
+            tok = telegram_bot_token.strip()
+            if tok and any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in tok):
+                raise ValueError("telegram_bot_token must not contain whitespace or control characters.")
+            clean_tg_token = tok
+
+        cleaned_ids: list[str] | None = None
+        if telegram_allowed_chat_ids is not None:
+            if isinstance(telegram_allowed_chat_ids, (str, bytes)) or not isinstance(telegram_allowed_chat_ids, Iterable):
+                raise ValueError("telegram_allowed_chat_ids must be a list of chat IDs.")
+            cleaned_ids = []
+            for cid in telegram_allowed_chat_ids:
+                if cid is None or isinstance(cid, bool) or not isinstance(cid, (int, str)):
+                    raise ValueError(f"Invalid Telegram chat ID: {cid!r}")
+                s = str(cid).strip()
+                if s and s not in cleaned_ids:
+                    cleaned_ids.append(s)
+
+        clean_dc_url: str | None = None
+        if discord_webhook_url is not None:
+            clean_dc_url = _validate_webhook_url(discord_webhook_url)
+
+        if enabled is not None and not isinstance(enabled, bool):
+            raise ValueError("enabled must be a boolean.")
+        if not isinstance(rotate_token, bool):
+            raise ValueError("rotate_token must be a boolean.")
+
         with self._lock:
-            if telegram_bot_token is not None:
-                self._config["telegram_bot_token"] = str(telegram_bot_token).strip()
-            if telegram_allowed_chat_ids is not None:
-                cleaned_ids: list[str] = []
-                for cid in telegram_allowed_chat_ids:
-                    s = str(cid).strip()
-                    if s and s not in cleaned_ids:
-                        cleaned_ids.append(s)
+            if clean_tg_token is not None:
+                self._config["telegram_bot_token"] = clean_tg_token
+            if cleaned_ids is not None:
                 self._config["telegram_allowed_chat_ids"] = cleaned_ids
-            if discord_webhook_url is not None:
-                self._config["discord_webhook_url"] = str(discord_webhook_url).strip()
+            if clean_dc_url is not None:
+                self._config["discord_webhook_url"] = clean_dc_url
             if enabled is not None:
-                self._config["enabled"] = bool(enabled)
+                self._config["enabled"] = enabled
             if rotate_token:
                 self._config["pairing_token"] = secrets.token_urlsafe(16)
             self._save_config_unlocked()
         return self.get_remote_info()
 
     def get_remote_info(self, *, port: int = 8768) -> dict[str, Any]:
+        eff_port = _validate_port(port, name="port")
         with self._lock:
             token = str(self._config.get("pairing_token") or "")
             tg_tok = str(self._config.get("telegram_bot_token") or "")
@@ -214,7 +277,6 @@ class RemoteBridgeEngine:
             enabled = bool(self._config.get("enabled", True))
 
         lan_ip = get_lan_ip()
-        eff_port = int(port or 8768)
         qs = urllib.parse.urlencode({"token": token})
         mobile_url = f"http://{lan_ip}:{eff_port}/mobile?{qs}"
         qr_svg = generate_pairing_qr_svg(mobile_url)
@@ -241,6 +303,10 @@ class RemoteBridgeEngine:
         level: str = "info",
         http_client: httpx.AsyncClient | None = None,
     ) -> dict[str, Any]:
+        clean_title = title.strip() if isinstance(title, str) else ""
+        clean_msg = message.strip() if isinstance(message, str) else ""
+        if not clean_title and not clean_msg:
+            return {"ok": False, "channel": "discord", "error": "title or message must be non-empty."}
         with self._lock:
             webhook_url = str(self._config.get("discord_webhook_url") or "").strip()
         if not webhook_url:
@@ -251,8 +317,8 @@ class RemoteBridgeEngine:
             "username": "Kiri",
             "embeds": [
                 {
-                    "title": str(title or "Kiri Alert")[:250],
-                    "description": str(message or "")[:3800],
+                    "title": (clean_title or "Kiri Alert")[:250],
+                    "description": clean_msg[:3800],
                     "color": color,
                 }
             ],
@@ -275,12 +341,16 @@ class RemoteBridgeEngine:
         *,
         http_client: httpx.AsyncClient | None = None,
     ) -> dict[str, Any]:
+        if chat_id is None or isinstance(chat_id, bool) or not isinstance(chat_id, (int, str)) or not str(chat_id).strip():
+            return {"ok": False, "channel": "telegram", "error": "chat_id must be a non-empty string or integer."}
+        if text is None or not isinstance(text, str) or not text.strip():
+            return {"ok": False, "channel": "telegram", "error": "text must be a non-empty string."}
         with self._lock:
             bot_token = str(self._config.get("telegram_bot_token") or "").strip()
         if not bot_token:
             return {"ok": False, "channel": "telegram", "error": "Telegram bot token is not configured."}
         url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-        payload = {"chat_id": str(chat_id), "text": str(text or "")[:4000]}
+        payload = {"chat_id": str(chat_id).strip(), "text": text[:4000]}
         try:
             if http_client is not None:
                 resp = await http_client.post(url, json=payload)
@@ -288,9 +358,9 @@ class RemoteBridgeEngine:
                 async with httpx.AsyncClient(timeout=12.0) as client:
                     resp = await client.post(url, json=payload)
             ok = resp.status_code == 200
-            return {"ok": ok, "channel": "telegram", "chat_id": str(chat_id), "status_code": resp.status_code}
+            return {"ok": ok, "channel": "telegram", "chat_id": str(chat_id).strip(), "status_code": resp.status_code}
         except Exception as exc:
-            return {"ok": False, "channel": "telegram", "chat_id": str(chat_id), "error": str(exc)}
+            return {"ok": False, "channel": "telegram", "chat_id": str(chat_id).strip(), "error": str(exc)}
 
     async def poll_telegram_once(
         self,
@@ -299,6 +369,8 @@ class RemoteBridgeEngine:
         http_client: httpx.AsyncClient | None = None,
     ) -> int:
         """Fetch one batch of Telegram getUpdates and dispatch authorized chats to on_message."""
+        if on_message is None or not callable(on_message):
+            raise ValueError("on_message must be callable.")
         with self._lock:
             bot_token = str(self._config.get("telegram_bot_token") or "").strip()
             allowed = {str(c).strip() for c in (self._config.get("telegram_allowed_chat_ids") or []) if str(c).strip()}
@@ -360,6 +432,13 @@ class RemoteBridgeEngine:
         *,
         interval_s: float = 2.0,
     ) -> bool:
+        if on_message is None or not callable(on_message):
+            raise ValueError("on_message must be callable.")
+        if interval_s is None or isinstance(interval_s, bool) or not isinstance(interval_s, (int, float)):
+            raise ValueError("interval_s must be a positive finite number.")
+        eff_interval = float(interval_s)
+        if not math.isfinite(eff_interval) or eff_interval <= 0.0:
+            raise ValueError("interval_s must be a positive finite number.")
         with self._lock:
             if not self._config.get("telegram_bot_token") or not self._config.get("telegram_allowed_chat_ids"):
                 return False
@@ -376,7 +455,7 @@ class RemoteBridgeEngine:
                 except Exception as exc:
                     logger.debug("Telegram polling iteration error: %s", exc)
                 try:
-                    await asyncio.wait_for(self._poll_stop.wait(), timeout=max(0.5, float(interval_s)))
+                    await asyncio.wait_for(self._poll_stop.wait(), timeout=max(0.5, eff_interval))
                 except TimeoutError:
                     pass
 
@@ -398,6 +477,16 @@ class RemoteBridgeEngine:
         level: str = "info",
         http_client: httpx.AsyncClient | None = None,
     ) -> dict[str, Any]:
+        if (title is None or not str(title).strip()) and (message is None or not str(message).strip()):
+            return {
+                "ok": False,
+                "title": "",
+                "level": str(level or "info"),
+                "delivered": 0,
+                "attempted": 0,
+                "deliveries": [],
+                "error": "title or message must be non-empty.",
+            }
         with self._lock:
             has_discord = bool(self._config.get("discord_webhook_url"))
             has_tg = bool(self._config.get("telegram_bot_token"))
@@ -450,21 +539,30 @@ def register_remote_tools(
     engine: RemoteBridgeEngine | None = None,
 ) -> RemoteBridgeEngine:
     """Register `remote_notify` and `remote_status` tools."""
+    if registry is None:
+        raise ValueError("registry must not be None.")
     eng = engine or get_remote_bridge_engine()
 
     async def _handle_remote_notify(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        if ctx.bus is not None and eng._bus is None:
+        safe_args = args if isinstance(args, Mapping) else {}
+        if ctx is not None and ctx.bus is not None and eng._bus is None:
             eng.bind_bus(ctx.bus)
-        title = str(args.get("title") or "Kiri Notification").strip()
-        message = str(args.get("message") or "").strip()
-        level = str(args.get("level") or "info").strip().lower()
-        if not message:
+        title = str(safe_args.get("title") or "Kiri Notification").strip()
+        raw_message = safe_args.get("message")
+        if not isinstance(raw_message, str) or not raw_message.strip():
             return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "message must not be empty."}), summary="empty message")
+        message = raw_message.strip()
+        level = str(safe_args.get("level") or "info").strip().lower()
         res = await eng.notify_all(title, message, level=level)
         return ToolResult(ok=bool(res.get("ok")), output=json.dumps(res, ensure_ascii=False), summary=f"remote_notify ({res.get('delivered', 0)}/{res.get('attempted', 0)})")
 
     async def _handle_remote_status(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
-        port = int(args.get("port") or 8768)
+        safe_args = args if isinstance(args, Mapping) else {}
+        raw_port = safe_args.get("port")
+        try:
+            port = 8768 if raw_port is None else _validate_port(raw_port, name="port")
+        except ValueError as exc:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary="invalid port")
         info = eng.get_remote_info(port=port)
         # Omit large SVG markup from compact LLM tool status output
         compact = {k: v for k, v in info.items() if k != "qr_svg"}

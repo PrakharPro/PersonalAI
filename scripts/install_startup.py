@@ -4,6 +4,7 @@ import argparse
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 STARTUP_SCRIPT_NAME = "DesktopFriend.vbs"
@@ -21,6 +22,15 @@ def _escape_vbs(value: str) -> str:
     return value.replace('"', '""')
 
 
+def _validate_vbs_path(value: Any, *, name: str) -> Path:
+    if value is None or isinstance(value, bool) or not isinstance(value, (str, Path)):
+        raise ValueError(f"{name} must be a non-empty path.")
+    raw = str(value)
+    if not raw.strip() or any(ch in raw for ch in ("\x00", "\r", "\n")):
+        raise ValueError(f"{name} must be a non-empty path without control characters.")
+    return Path(raw.strip())
+
+
 def build_vbs_launcher(
     project_root: Path,
     pythonw_exe: Path,
@@ -28,9 +38,17 @@ def build_vbs_launcher(
     entry_script: str = "launcher.py",
 ) -> str:
     """Build a silent VBScript launcher (window style 0) invoking pythonw.exe launcher.py."""
-    root_escaped = _escape_vbs(str(project_root))
-    pyw_escaped = _escape_vbs(str(pythonw_exe))
-    script_escaped = _escape_vbs(str(entry_script or "launcher.py"))
+    clean_root = _validate_vbs_path(project_root, name="project_root")
+    clean_pyw = _validate_vbs_path(pythonw_exe, name="pythonw_exe")
+    if (
+        not isinstance(entry_script, str)
+        or not entry_script.strip()
+        or any(ch in entry_script for ch in ("\x00", "\r", "\n"))
+    ):
+        raise ValueError("entry_script must be a non-empty string without control characters.")
+    root_escaped = _escape_vbs(str(clean_root))
+    pyw_escaped = _escape_vbs(str(clean_pyw))
+    script_escaped = _escape_vbs(entry_script.strip())
     # Inside VBScript string: ""{pyw}"" ""launcher.py"" -> "{pyw}" "launcher.py"
     cmd_escaped = f'""{pyw_escaped}"" ""{script_escaped}""'
     return (
@@ -47,18 +65,21 @@ def install_startup(
     pythonw_exe: Path | None = None,
 ) -> Path:
     """Write DesktopFriend.vbs into the user Startup folder."""
-    root = Path(project_root).resolve()
-    target_dir = Path(startup_dir).resolve() if startup_dir is not None else default_startup_dir()
-    target_dir.mkdir(parents=True, exist_ok=True)
-
+    root = _validate_vbs_path(project_root, name="project_root").resolve()
+    target_dir = (
+        _validate_vbs_path(startup_dir, name="startup_dir").resolve()
+        if startup_dir is not None
+        else default_startup_dir()
+    )
     if pythonw_exe is not None:
-        pyw_path = Path(pythonw_exe)
+        pyw_path = _validate_vbs_path(pythonw_exe, name="pythonw_exe")
     else:
         pyw_path = root / ".venv" / "Scripts" / "pythonw.exe"
         if not pyw_path.exists():
             candidate = Path(sys.executable).with_name("pythonw.exe")
             pyw_path = candidate if candidate.exists() else Path(sys.executable)
 
+    target_dir.mkdir(parents=True, exist_ok=True)
     vbs_path = target_dir / STARTUP_SCRIPT_NAME
     vbs_path.write_text(build_vbs_launcher(root, pyw_path), encoding="utf-8")
     return vbs_path
@@ -66,7 +87,11 @@ def install_startup(
 
 def remove_startup(*, startup_dir: Path | None = None) -> bool:
     """Remove DesktopFriend.vbs from the user Startup folder if it exists."""
-    target_dir = Path(startup_dir).resolve() if startup_dir is not None else default_startup_dir()
+    target_dir = (
+        _validate_vbs_path(startup_dir, name="startup_dir").resolve()
+        if startup_dir is not None
+        else default_startup_dir()
+    )
     vbs_path = target_dir / STARTUP_SCRIPT_NAME
     if vbs_path.exists():
         vbs_path.unlink()
