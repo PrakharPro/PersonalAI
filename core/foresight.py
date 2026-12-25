@@ -10,7 +10,7 @@ import re
 import sqlite3
 import subprocess
 import threading
-from typing import Any, Iterator
+from typing import Any, Iterator, Mapping, Sequence
 import uuid
 
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
@@ -637,6 +637,132 @@ class ForesightEngine:
         )
         return payload
 
+    def get_upgrade_candidates(
+        self,
+        context: Mapping[str, Any] | None = None,
+        *,
+        recent_merged_runs: Sequence[Mapping[str, Any]] | None = None,
+        existing_pile: Sequence[Mapping[str, Any]] | None = None,
+        blackboard_open_items: Sequence[Any] | None = None,
+        capability_scorecard: Mapping[str, Any] | None = None,
+        arena_vulnerable_targets: Sequence[Mapping[str, Any]] | None = None,
+        extra_candidates: Sequence[Mapping[str, Any]] | None = None,
+        memory_store: Any = None,
+        celestia_autonomy: Any = None,
+        blackboard: Any = None,
+        simulation_arena: Any = None,
+        indexer: Any = None,
+        user_twin: Any = None,
+        steward_engine: Any = None,
+        token_optimizer: Any = None,
+        repo_root: Path | str | None = None,
+        data_dir: Path | str | None = None,
+        scope_mode: str = "celestia_first",
+        limit: int = 5,
+        domain_quota: Mapping[str, Any] | None = None,
+        bus: Any = None,
+    ) -> list[dict[str, Any]]:
+        """Discover disjoint, non-duplicative next-stage RSI blueprint candidates."""
+        candidates = get_upgrade_candidates(
+            context,
+            recent_merged_runs=recent_merged_runs,
+            existing_pile=existing_pile,
+            blackboard_open_items=blackboard_open_items,
+            capability_scorecard=capability_scorecard,
+            arena_vulnerable_targets=arena_vulnerable_targets,
+            extra_candidates=extra_candidates,
+            memory_store=memory_store,
+            celestia_autonomy=celestia_autonomy,
+            blackboard=blackboard,
+            simulation_arena=simulation_arena,
+            indexer=indexer,
+            user_twin=user_twin,
+            steward_engine=steward_engine,
+            token_optimizer=token_optimizer,
+            repo_root=repo_root,
+            data_dir=data_dir,
+            scope_mode=scope_mode,
+            limit=limit,
+            domain_quota=domain_quota,
+        )
+        self._emit_event(
+            "foresight.horizon.scanned",
+            {
+                "count": len(candidates),
+                "slugs": [str(c.get("slug") or "") for c in candidates],
+                "scope_mode": scope_mode,
+            },
+            bus=bus,
+        )
+        return candidates
+
+
+def get_upgrade_candidates(
+    context: Mapping[str, Any] | None = None,
+    *,
+    recent_merged_runs: Sequence[Mapping[str, Any]] | None = None,
+    existing_pile: Sequence[Mapping[str, Any]] | None = None,
+    blackboard_open_items: Sequence[Any] | None = None,
+    capability_scorecard: Mapping[str, Any] | None = None,
+    arena_vulnerable_targets: Sequence[Mapping[str, Any]] | None = None,
+    extra_candidates: Sequence[Mapping[str, Any]] | None = None,
+    memory_store: Any = None,
+    celestia_autonomy: Any = None,
+    blackboard: Any = None,
+    simulation_arena: Any = None,
+    indexer: Any = None,
+    user_twin: Any = None,
+    steward_engine: Any = None,
+    token_optimizer: Any = None,
+    repo_root: Path | str | None = None,
+    data_dir: Path | str | None = None,
+    scope_mode: str = "celestia_first",
+    limit: int = 5,
+    domain_quota: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Run `HorizonScanner` and return disjoint next-stage RSI blueprint candidates."""
+    from core.foresight_scanner import HorizonScanner
+
+    scanner = HorizonScanner(repo_root=repo_root)
+    has_explicit_context = context is not None or any(
+        val is not None
+        for val in (
+            recent_merged_runs,
+            existing_pile,
+            blackboard_open_items,
+            capability_scorecard,
+            arena_vulnerable_targets,
+            extra_candidates,
+        )
+    )
+    if has_explicit_context:
+        return scanner.scan(
+            context,
+            recent_merged_runs=recent_merged_runs,
+            existing_pile=existing_pile,
+            blackboard_open_items=blackboard_open_items,
+            capability_scorecard=capability_scorecard,
+            arena_vulnerable_targets=arena_vulnerable_targets,
+            extra_candidates=extra_candidates,
+            scope_mode=scope_mode,
+            limit=limit,
+            domain_quota=domain_quota,
+        )
+    return scanner.scan_from_sources(
+        memory=memory_store,
+        celestia_autonomy=celestia_autonomy,
+        blackboard=blackboard,
+        simulation_arena=simulation_arena,
+        indexer=indexer,
+        user_twin=user_twin,
+        steward_engine=steward_engine,
+        token_optimizer=token_optimizer,
+        data_dir=data_dir,
+        scope_mode=scope_mode,
+        limit=limit,
+        domain_quota=domain_quota,
+    )
+
 
 def register_foresight_tools(
     registry: ToolRegistry,
@@ -728,3 +854,13 @@ def register_foresight_tools(
             worker_allowed=True,
         )
     )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    from core.foresight_scanner import main as _scanner_main
+
+    return _scanner_main(argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
