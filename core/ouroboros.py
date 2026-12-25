@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+import hashlib
 import inspect
 import json
 import logging
@@ -21,6 +22,22 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUROBOROS_PATH = PROJECT_ROOT / "data" / "ouroboros_cycles.json"
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
+_PARAM_TOKEN_RE = re.compile(r"\{\{([a-zA-Z_][a-zA-Z0-9_-]{0,47})\}\}")
+_TOOL_CALL_STEP_RE = re.compile(
+    r"^\s*(?:(?:run|call|use|invoke)\s+)?`?([a-z][a-z0-9]*(?:_[a-z0-9]+)*)`?\((.*)\)\s*$",
+    re.IGNORECASE,
+)
+_BARE_TOOL_STEP_RE = re.compile(r"^\s*`?([a-z][a-z0-9]*(?:_[a-z0-9]+)+)`?\s*$")
+_SHELL_TOOLS: frozenset[str] = frozenset(
+    {"shell_exec", "run_command", "terminal_exec", "bash", "powershell"}
+)
+_SHELL_INTERPRETERS: frozenset[str] = frozenset({"python", "python3", "py", "node", "npx", "uv"})
+_PROSE_SLOT_RE = re.compile(
+    r"(?P<url>https?://\S+)"
+    r"|(?P<quoted>\"[^\"]+\"|'[^']+')"
+    r"|(?P<path>(?:[A-Za-z]:\\|(?:\.{1,2}[/\\])?[\w.-]+[/\\])[\w./\\-]+|[\w.-]+\.(?:py|ts|tsx|js|jsx|json|md|yaml|yml|toml|sql|txt))"
+)
+_TRAILING_PREPS: frozenset[str] = frozenset({"in", "for", "on", "of", "at", "to", "with", "from", "by", "and"})
 _EPHEMERAL_INTERNAL_PLAYBOOK_RE = re.compile(
     r"(?:\b(?:mtg|bb|ov|run|trial)-[0-9a-f]{6,}\b"
     r"|\bexecute\s+accord\b"
@@ -35,6 +52,399 @@ def _is_ephemeral_internal_playbook(title: str, trigger_pattern: str = "") -> bo
     """Reject one-off meeting/audit/accord UUID playbooks from crystallizing into permanent skills."""
     blob = f"{title or ''} {trigger_pattern or ''}".strip()
     return bool(blob and _EPHEMERAL_INTERNAL_PLAYBOOK_RE.search(blob))
+
+
+def _parse_playbook_steps(pb: Mapping[str, Any]) -> list[str]:
+    raw_steps = pb.get("steps")
+    if not isinstance(raw_steps, list):
+        try:
+            raw_steps = json.loads(str(pb.get("steps_json") or "[]"))
+        except Exception:
+            raw_steps = []
+    return [str(s).strip() for s in raw_steps if str(s or "").strip()]
+
+
+def _split_top_level_args(raw: str) -> list[str]:
+    items: list[str] = []
+    buf: list[str] = []
+    in_quote: str | None = None
+    depth = 0
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if in_quote is not None:
+            buf.append(ch)
+            if ch == "\\" and in_quote == '"' and i + 1 < n:
+                buf.append(raw[i + 1])
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+        else:
+            if ch in ('"', "'"):
+                in_quote = ch
+                buf.append(ch)
+            elif ch in ("(", "[", "{"):
+                depth += 1
+                buf.append(ch)
+            elif ch in (")", "]", "}"):
+                depth = max(0, depth - 1)
+                buf.append(ch)
+            elif ch == "," and depth == 0:
+                tok = "".join(buf).strip()
+                if tok:
+                    items.append(tok)
+                buf = []
+            else:
+                buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _strip_matching_quotes(val: str) -> str:
+    s = val.strip()
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        return s[1:-1]
+    return s
+
+
+def _extract_shell_verb(args: list[tuple[str, str]]) -> str:
+    raw_cmd = ""
+    for k, v in args:
+        if k in ("command", "cmd", "arg1"):
+            raw_cmd = v.strip()
+            break
+    if not raw_cmd:
+        return ""
+    tokens = raw_cmd.split()
+    if not tokens:
+        return ""
+    first = Path(tokens[0].strip("\"'")).name.lower()
+    for ext in (".exe", ".cmd", ".ps1", ".bat"):
+        if first.endswith(ext):
+            first = first[: -len(ext)]
+    if first in _SHELL_INTERPRETERS and len(tokens) >= 2:
+        if tokens[1] == "-m" and len(tokens) >= 3:
+            return re.sub(r"[^a-z0-9_.-]+", "", tokens[2].lower())[:32]
+        if first in ("npx", "uv") and len(tokens) >= 2:
+            return re.sub(r"[^a-z0-9_.-]+", "", tokens[1].lower())[:32]
+    return re.sub(r"[^a-z0-9_.-]+", "", first)[:32]
+
+
+def _parse_step(step: str) -> dict[str, Any]:
+    raw = str(step or "").strip()
+    m_call = _TOOL_CALL_STEP_RE.match(raw)
+    if m_call is not None:
+        tool = m_call.group(1).strip().lower()
+        # Distinguish genuine tool calls (snake_case or shell-known) from English phrases like "Run (fast)".
+        if "_" in tool or tool in _SHELL_TOOLS:
+            arg_str = m_call.group(2).strip()
+            args: list[tuple[str, str]] = []
+            if arg_str:
+                for pos, tok in enumerate(_split_top_level_args(arg_str), start=1):
+                    if "=" in tok:
+                        eq_idx = tok.index("=")
+                        cand_k = tok[:eq_idx].strip()
+                        if re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_-]*", cand_k):
+                            args.append((cand_k, _strip_matching_quotes(tok[eq_idx + 1 :])))
+                            continue
+                    args.append((f"arg{pos}", _strip_matching_quotes(tok)))
+            verb = _extract_shell_verb(args) if tool in _SHELL_TOOLS else ""
+            sig = f"{tool}[{verb}]" if verb else tool
+            return {"kind": "tool", "tool": tool, "args": args, "raw": raw, "sig": sig}
+
+    m_bare = _BARE_TOOL_STEP_RE.match(raw)
+    if m_bare is not None:
+        tool = m_bare.group(1).strip().lower()
+        return {"kind": "tool", "tool": tool, "args": [], "raw": raw, "sig": tool}
+
+    slots: list[dict[str, Any]] = []
+    norm_parts: list[str] = []
+    last_end = 0
+    for sm in _PROSE_SLOT_RE.finditer(raw):
+        norm_parts.append(raw[last_end : sm.start()])
+        if sm.group("url") is not None:
+            skind = "url"
+        elif sm.group("quoted") is not None:
+            skind = "val"
+        else:
+            skind = "path"
+        norm_parts.append(f"<{skind}>")
+        slots.append({"kind": skind, "value": sm.group(0), "start": sm.start(), "end": sm.end()})
+        last_end = sm.end()
+    norm_parts.append(raw[last_end:])
+    norm_text = re.sub(r"\s+", " ", "".join(norm_parts).strip().lower())
+    return {"kind": "prose", "raw": raw, "slots": slots, "sig": f"prose:{norm_text}"}
+
+
+def _workflow_signature(parsed_steps: list[dict[str, Any]]) -> str:
+    full = " -> ".join(s["sig"] for s in parsed_steps)
+    if len(full) > 160:
+        digest = hashlib.sha256(full.encode("utf-8")).hexdigest()[:12]
+        return f"{full[:140]}#{digest}"
+    return full
+
+
+def _sanitize_param_base(name: str) -> str:
+    clean = re.sub(r"[^a-zA-Z0-9_]+", "_", str(name or "").strip().lower()).strip("_")
+    if not clean or clean[0].isdigit():
+        clean = f"param_{clean}" if clean else "target"
+    return clean[:32]
+
+
+def _common_token_prefix(values: list[str]) -> str:
+    split_vals = [v.split() for v in values]
+    if not split_vals or any(not sv for sv in split_vals):
+        return ""
+    prefix: list[str] = []
+    for parts in zip(*split_vals):
+        if len(set(parts)) == 1:
+            prefix.append(parts[0])
+        else:
+            break
+    if not prefix or len(prefix) >= min(len(sv) for sv in split_vals):
+        return ""
+    return " ".join(prefix)
+
+
+def _format_tool_arg_value(val: str) -> str:
+    if _PARAM_TOKEN_RE.fullmatch(val):
+        return val
+    if any(ch.isspace() for ch in val) or "," in val:
+        return json.dumps(val, ensure_ascii=False)
+    return val
+
+
+def _parameterize_cluster(
+    members: list[dict[str, Any]],
+) -> tuple[list[str], list[str], dict[str, list[str]]]:
+    """Compile normalized step lines and extract reusable `{{param}}` placeholders across a playbook cluster."""
+    num_steps = len(members[0]["parsed_steps"])
+    value_vec_to_param: dict[tuple[str, ...], str] = {}
+    ordered_params: list[str] = []
+    used_names: set[str] = set()
+    param_examples: dict[str, list[str]] = {}
+
+    def _register_param(base_name: str, values: list[str]) -> str:
+        vec = tuple(values)
+        if vec in value_vec_to_param:
+            return value_vec_to_param[vec]
+        base = _sanitize_param_base(base_name)
+        cand = base
+        idx = 2
+        while cand in used_names:
+            cand = f"{base}_{idx}"
+            idx += 1
+        used_names.add(cand)
+        value_vec_to_param[vec] = cand
+        ordered_params.append(cand)
+        examples: list[str] = []
+        for v in values:
+            sv = _strip_matching_quotes(str(v).strip())
+            if sv and sv not in examples:
+                examples.append(sv)
+        param_examples[cand] = examples[:4]
+        return cand
+
+    def _track_literal_params(text: str) -> None:
+        for pm in _PARAM_TOKEN_RE.finditer(text):
+            pname = pm.group(1)
+            if pname not in used_names:
+                used_names.add(pname)
+                ordered_params.append(pname)
+                param_examples.setdefault(pname, [])
+
+    compiled_steps: list[str] = []
+    for s_idx in range(num_steps):
+        step_variants = [m["parsed_steps"][s_idx] for m in members]
+        lead = step_variants[0]
+        if lead["kind"] == "tool":
+            tool_name = lead["tool"]
+            arg_keys: list[str] = []
+            for sv in step_variants:
+                for ak, _av in sv["args"]:
+                    if ak not in arg_keys:
+                        arg_keys.append(ak)
+            if not arg_keys:
+                compiled_steps.append(f"`{tool_name}`")
+                continue
+            rendered_args: list[str] = []
+            for ak in arg_keys:
+                vals = [dict(sv["args"]).get(ak, "") for sv in step_variants]
+                unique_vals = list(dict.fromkeys(vals))
+                if len(unique_vals) == 1:
+                    lit = unique_vals[0]
+                    _track_literal_params(lit)
+                    rendered_args.append(f"{ak}={_format_tool_arg_value(lit)}")
+                elif ak in ("command", "cmd"):
+                    prefix = _common_token_prefix(vals)
+                    if prefix:
+                        tails = [v[len(prefix) :].strip() for v in vals]
+                        pname = _register_param("target", tails)
+                        rendered_args.append(f"{ak}={json.dumps(f'{prefix} {{{{{pname}}}}}', ensure_ascii=False)}")
+                    else:
+                        pname = _register_param(ak, vals)
+                        rendered_args.append(f"{ak}={{{{{pname}}}}}")
+                else:
+                    pname = _register_param(ak, vals)
+                    rendered_args.append(f"{ak}={{{{{pname}}}}}")
+            compiled_steps.append(f"`{tool_name}({', '.join(rendered_args)})`")
+        else:
+            raw0 = lead["raw"]
+            if len(members) == 1:
+                _track_literal_params(raw0)
+                compiled_steps.append(raw0)
+                continue
+            slot_lists = [sv.get("slots") or [] for sv in step_variants]
+            min_slots = min(len(sl) for sl in slot_lists)
+            if min_slots == 0:
+                compiled_steps.append(raw0)
+                continue
+            pieces: list[str] = []
+            cursor = 0
+            for slot_i in range(min_slots):
+                slot0 = slot_lists[0][slot_i]
+                pieces.append(raw0[cursor : slot0["start"]])
+                vals = [sl[slot_i]["value"] for sl in slot_lists]
+                if len(set(vals)) > 1:
+                    skind = slot0["kind"]
+                    base = "file_path" if skind == "path" else ("url" if skind == "url" else "target")
+                    pname = _register_param(base, vals)
+                    pieces.append(f"{{{{{pname}}}}}")
+                else:
+                    pieces.append(slot0["value"])
+                cursor = slot0["end"]
+            pieces.append(raw0[cursor:])
+            compiled_steps.append("".join(pieces))
+
+    return compiled_steps, ordered_params, param_examples
+
+
+def _derive_cluster_title(
+    members: list[dict[str, Any]],
+    param_examples: dict[str, list[str]],
+    parsed_steps: list[dict[str, Any]],
+) -> str:
+    if len(members) == 1:
+        return members[0]["title"]
+
+    varying_vals: set[str] = set()
+    for ex_list in param_examples.values():
+        for ex in ex_list:
+            low = ex.strip().lower()
+            if low:
+                varying_vals.add(low)
+                varying_vals.add(Path(low).name)
+                varying_vals.add(Path(low).stem)
+
+    title_words = [m["title"].split() for m in members]
+    common_prefix: list[str] = []
+    for col in zip(*title_words):
+        if len({w.lower() for w in col}) == 1:
+            if col[0].lower().strip(".,:;") in varying_vals:
+                break
+            common_prefix.append(col[0])
+        else:
+            break
+    while common_prefix and common_prefix[-1].lower().strip(".,:;") in _TRAILING_PREPS:
+        common_prefix.pop()
+    if len(common_prefix) >= 2:
+        return " ".join(common_prefix)[:80]
+
+    # Fallback: strip varying values from lead title or join tool names.
+    lead_words = [w for w in members[0]["title"].split() if w.lower().strip(".,:;") not in varying_vals]
+    while lead_words and lead_words[-1].lower().strip(".,:;") in _TRAILING_PREPS:
+        lead_words.pop()
+    if len(lead_words) >= 2:
+        return " ".join(lead_words)[:80]
+
+    tool_names = [s["tool"] for s in parsed_steps if s.get("kind") == "tool" and s.get("tool")]
+    if tool_names:
+        return " -> ".join(dict.fromkeys(tool_names))[:80]
+    return members[0]["title"][:80]
+
+
+def _merge_cluster_triggers(
+    members: list[dict[str, Any]],
+    title: str,
+    slug: str,
+    param_examples: dict[str, list[str]],
+) -> list[str]:
+    varying_vals = {ex.strip().lower() for exs in param_examples.values() for ex in exs if ex.strip()}
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in members:
+        trig_raw = str(m.get("trigger_pattern") or "").strip()
+        for part in trig_raw.split(","):
+            t = part.strip()
+            low = t.lower()
+            if len(t) < 2 or not any(ch.isalnum() for ch in t):
+                continue
+            if _is_ephemeral_internal_playbook(t):
+                continue
+            if low in varying_vals:
+                continue
+            if low not in seen:
+                seen.add(low)
+                out.append(t)
+            if len(out) >= 6:
+                return out
+    if not out:
+        fallback = title.strip().lower()
+        if len(fallback) >= 2 and any(ch.isalnum() for ch in fallback):
+            out.append(fallback)
+            seen.add(fallback)
+    slash_trig = f"/{slug}"
+    if slash_trig not in seen and len(out) < 6:
+        out.append(slash_trig)
+    return out[:6]
+
+
+def _build_run_prompt(title: str, slug: str, params: list[str]) -> str:
+    if params:
+        param_clause = ", ".join(f"{p}={{{{{p}}}}}" for p in params)
+        return f"Run workflow /{slug} ({title}) with parameters: {param_clause}"
+    return f"Run workflow /{slug} ({title}) following the verified SOP steps."
+
+
+def _build_crystallized_instructions(
+    *,
+    title: str,
+    summary_txt: str,
+    total_runs: int,
+    compiled_steps: list[str],
+    params: list[str],
+    param_examples: dict[str, list[str]],
+    run_prompt: str,
+) -> str:
+    sections = [f"# {title}", "", summary_txt]
+    if params:
+        p_lines = ["", "## Parameters"]
+        for p in params:
+            ex = param_examples.get(p) or []
+            ex_hint = f" (e.g., {', '.join(ex[:3])})" if ex else ""
+            p_lines.append(f"- `{{{{{p}}}}}`{ex_hint}")
+        sections.extend(p_lines)
+    step_lines = "\n".join(f"{i}. {s}" for i, s in enumerate(compiled_steps, start=1))
+    sections.extend(["", f"## Proven Steps (validated {total_runs}x)", step_lines])
+    sections.extend(["", "## Quick Run", run_prompt])
+    return "\n".join(sections).strip() + "\n"
+
+
+def _call_sync_compat(fn: Any, **kwargs: Any) -> Any:
+    """Invoke a sync callable passing only kwargs its signature accepts."""
+    call_kwargs = dict(kwargs)
+    try:
+        params = inspect.signature(fn).parameters
+        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            call_kwargs = {k: v for k, v in kwargs.items() if k in params}
+    except (TypeError, ValueError):
+        pass
+    return fn(**call_kwargs)
 
 
 def _slugify(text: str) -> str:
@@ -91,6 +501,7 @@ class OuroborosEngine:
         sentinel: Any = None,
         memory_store: Any = None,
         tool_registry: Any = None,
+        automation_engine: Any = None,
         foresight_engine: Any = None,
         simulation_arena: Any = None,
         repo_root: Path | str | None = None,
@@ -112,6 +523,7 @@ class OuroborosEngine:
         self._sentinel = sentinel
         self._memory_store = memory_store
         self._tool_registry = tool_registry
+        self._automation_engine = automation_engine
         self._foresight_engine = foresight_engine
         self._simulation_arena = simulation_arena
         self._repo_root = Path(repo_root).resolve() if repo_root else PROJECT_ROOT
@@ -124,6 +536,7 @@ class OuroborosEngine:
             "facts_linked": 0,
             "domains_evolved": 0,
             "skills_synthesized": 0,
+            "shortcuts_registered": 0,
             "issues_healed": 0,
             "rollbacks_triggered": 0,
         }
@@ -239,6 +652,7 @@ class OuroborosEngine:
         sentinel = self._resolve(self._sentinel, "sentinel")
         memory_store = self._resolve(self._memory_store, "memory_store") or self._resolve(None, "memory")
         tool_registry = self._resolve(self._tool_registry, "tool_registry")
+        automation_engine = self._resolve(self._automation_engine, "automation_engine")
         foresight_engine = self._resolve(self._foresight_engine, "foresight_engine")
         sim_arena = self._resolve(self._simulation_arena, "simulation_arena")
 
@@ -246,6 +660,7 @@ class OuroborosEngine:
         facts_linked = 0
         domains_evolved: list[str] = []
         skills_synthesized: list[str] = []
+        shortcuts_registered = 0
         issues_healed = 0
         rolled_back_domains: list[str] = []
 
@@ -387,54 +802,236 @@ class OuroborosEngine:
             self._emit("ouroboros.cycle.progress", {"cycle_id": cycle_id, "phase": "evolve", **phases["evolve"]})
 
             # ---------------------------------------------------------------
-            # Phase 3: Skill & Playbook Synthesis
+            # Phase 3: Workflow-to-Skill Auto-Crystallizer & Shortcut Registration
             # ---------------------------------------------------------------
             self._emit("ouroboros.cycle.progress", {"cycle_id": cycle_id, "phase": "synthesize", "status": "running", "trigger": trigger})
             p3_t0 = time.monotonic()
             skipped_ephemeral = 0
+            skipped_trivial = 0
+            clusters_evaluated = 0
+            skills_rejected_validation: list[dict[str, Any]] = []
+            shortcut_ids: list[int] = []
             try:
                 if exp is not None and skills is not None and hasattr(exp, "list_playbooks") and hasattr(skills, "create_skill"):
-                    playbooks = exp.list_playbooks(limit=30)
+                    playbooks = exp.list_playbooks(limit=50)
+                    clusters: dict[str, list[dict[str, Any]]] = {}
                     for pb in playbooks:
+                        if not isinstance(pb, Mapping):
+                            continue
                         succ = int(pb.get("success_count", 0) or 0)
-                        if succ < 2:
+                        if succ <= 0:
                             continue
                         title = str(pb.get("title") or "").strip()
-                        if not title:
-                            continue
-                        if _is_ephemeral_internal_playbook(title, str(pb.get("trigger_pattern") or "")):
+                        trig_raw = str(pb.get("trigger_pattern") or "").strip()
+                        summary_raw = str(pb.get("summary") or "").strip()
+                        steps = _parse_playbook_steps(pb)
+                        # Check ephemeral markers before single-step pruning so accord/UUID playbooks are counted accurately.
+                        if _is_ephemeral_internal_playbook(title, trig_raw) or _is_ephemeral_internal_playbook(
+                            " ".join(steps), summary_raw
+                        ):
                             skipped_ephemeral += 1
                             continue
-                        slug = _slugify(f"sop-{title}")
-                        if hasattr(skills, "read_skill") and skills.read_skill(slug) is not None:
+                        if not title or len(steps) < 2:
+                            skipped_trivial += 1
                             continue
-                        steps = pb.get("steps")
-                        if not isinstance(steps, list):
-                            try:
-                                steps = json.loads(str(pb.get("steps_json") or "[]"))
-                            except Exception:
-                                steps = []
-                        step_lines = "\n".join(f"{i}. {s}" for i, s in enumerate(steps, start=1)) or "1. Follow learned sequence."
-                        trig = str(pb.get("trigger_pattern") or title).strip()
-                        triggers = [t.strip() for t in trig.split(",") if t.strip()][:5] or [title.lower()]
-                        summary_txt = str(pb.get("summary") or f"Auto-synthesized SOP from {succ} successful runs.").strip()
-                        instructions = (
-                            f"# {title}\n\n"
-                            f"{summary_txt}\n\n"
-                            f"## Proven Steps (validated {succ}x)\n{step_lines}\n"
+                        parsed_steps = [_parse_step(s) for s in steps]
+                        sig = _workflow_signature(parsed_steps)
+                        clusters.setdefault(sig, []).append(
+                            {
+                                "title": title,
+                                "trigger_pattern": trig_raw,
+                                "summary": summary_raw,
+                                "success_count": succ,
+                                "steps": steps,
+                                "parsed_steps": parsed_steps,
+                            }
                         )
-                        skills.create_skill(
-                            name=title,
-                            description=summary_txt[:200],
+
+                    existing_by_slug: dict[str, Mapping[str, Any]] = {}
+                    existing_by_sig: dict[str, Mapping[str, Any]] = {}
+                    if hasattr(skills, "list_skills"):
+                        try:
+                            for es in skills.list_skills() or []:
+                                if not isinstance(es, Mapping):
+                                    continue
+                                es_slug = str(es.get("slug") or "").strip()
+                                if es_slug:
+                                    existing_by_slug[es_slug] = es
+                                es_sig = str(es.get("playbook_signature") or "").strip()
+                                if es_sig:
+                                    existing_by_sig[es_sig] = es
+                        except Exception:
+                            pass
+
+                    for sig, members in clusters.items():
+                        total_runs = sum(m["success_count"] for m in members)
+                        if total_runs < 2:
+                            continue
+                        clusters_evaluated += 1
+                        compiled_steps, params, param_examples = _parameterize_cluster(members)
+                        cluster_title = _derive_cluster_title(members, param_examples, members[0]["parsed_steps"])
+                        slug = _slugify(f"sop-{cluster_title}")
+                        shortcut_label = cluster_title[:64]
+
+                        if (
+                            slug in existing_by_slug
+                            or sig in existing_by_sig
+                            or (hasattr(skills, "read_skill") and skills.read_skill(slug) is not None)
+                        ):
+                            continue
+
+                        triggers = _merge_cluster_triggers(members, cluster_title, slug, param_examples)
+                        summary_txt = (
+                            next((m["summary"] for m in members if m.get("summary")), "")
+                            or f"Auto-crystallized workflow SOP from {total_runs} successful runs."
+                        ).strip()
+                        desc_txt = summary_txt[:200]
+                        run_prompt = _build_run_prompt(cluster_title, slug, params)
+                        instructions = _build_crystallized_instructions(
+                            title=cluster_title,
+                            summary_txt=summary_txt,
+                            total_runs=total_runs,
+                            compiled_steps=compiled_steps,
+                            params=params,
+                            param_examples=param_examples,
+                            run_prompt=run_prompt,
+                        )
+
+                        candidate_payload = {
+                            "slug": slug,
+                            "name": cluster_title,
+                            "description": desc_txt,
+                            "triggers": triggers,
+                            "instructions": instructions,
+                            "shortcut": True,
+                            "shortcut_label": shortcut_label,
+                            "source": "ouroboros",
+                            "verified": True,
+                            "run_prompt": run_prompt,
+                            "params": params,
+                            "playbook_signature": sig,
+                        }
+                        if hasattr(skills, "validate_skill"):
+                            val_pre = skills.validate_skill(candidate_payload, tool_registry=tool_registry)
+                            if not val_pre.get("valid", False):
+                                skills_rejected_validation.append(
+                                    {
+                                        "slug": slug,
+                                        "title": cluster_title,
+                                        "errors": list(val_pre.get("errors") or []),
+                                    }
+                                )
+                                continue
+
+                        _call_sync_compat(
+                            skills.create_skill,
+                            name=cluster_title,
+                            description=desc_txt,
                             instructions=instructions,
                             triggers=triggers,
                             slug_override=slug,
+                            shortcut=True,
+                            shortcut_label=shortcut_label,
+                            source="ouroboros",
+                            verified=True,
+                            run_prompt=run_prompt,
+                            params=params,
+                            playbook_signature=sig,
                         )
+
+                        if hasattr(skills, "validate_skill"):
+                            val_post = skills.validate_skill(slug, tool_registry=tool_registry)
+                            if not val_post.get("valid", False):
+                                if hasattr(skills, "delete_skill"):
+                                    skills.delete_skill(slug)
+                                skills_rejected_validation.append(
+                                    {
+                                        "slug": slug,
+                                        "title": cluster_title,
+                                        "errors": list(val_post.get("errors") or []),
+                                    }
+                                )
+                                continue
+
+                        shortcut_res: dict[str, Any] | None = None
+                        if automation_engine is not None and hasattr(automation_engine, "upsert_skill_shortcut"):
+                            raw_res = await _maybe_await(
+                                automation_engine.upsert_skill_shortcut(
+                                    slug,
+                                    name=shortcut_label,
+                                    action_prompt=run_prompt,
+                                    description=desc_txt,
+                                    triggers=triggers,
+                                    params=params,
+                                    shortcut_label=shortcut_label,
+                                    playbook_signature=sig,
+                                )
+                            )
+                            if isinstance(raw_res, Mapping):
+                                shortcut_res = dict(raw_res)
+                        elif (
+                            memory_store is not None
+                            and hasattr(memory_store, "list_automations")
+                            and hasattr(memory_store, "create_automation")
+                            and hasattr(memory_store, "update_automation")
+                        ):
+                            from core.automations import upsert_skill_shortcut_record
+
+                            item, created_flag = await asyncio.to_thread(
+                                upsert_skill_shortcut_record,
+                                memory_store,
+                                slug,
+                                name=shortcut_label,
+                                action_prompt=run_prompt,
+                                description=desc_txt,
+                                triggers=triggers,
+                                params=params,
+                                shortcut_label=shortcut_label,
+                                playbook_signature=sig,
+                            )
+                            aid_raw = item.get("id")
+                            aid_val = int(aid_raw) if isinstance(aid_raw, int) and not isinstance(aid_raw, bool) and aid_raw > 0 else None
+                            self._emit(
+                                "automation.shortcut.registered",
+                                {
+                                    "automation_id": aid_val,
+                                    "skill_slug": slug,
+                                    "name": item.get("name", shortcut_label),
+                                    "shortcut_label": shortcut_label,
+                                    "created": created_flag,
+                                    "triggers": triggers,
+                                    "params": params,
+                                },
+                            )
+                            shortcut_res = {
+                                "ok": True,
+                                "created": created_flag,
+                                "automation_id": aid_val,
+                                "skill_slug": slug,
+                                "automation": item,
+                            }
+
+                        if isinstance(shortcut_res, Mapping) and shortcut_res.get("ok"):
+                            aid = shortcut_res.get("automation_id")
+                            if isinstance(aid, int) and not isinstance(aid, bool) and aid > 0 and hasattr(skills, "edit_skill"):
+                                _call_sync_compat(skills.edit_skill, slug=slug, automation_id=aid)
+                            if shortcut_res.get("created", True):
+                                shortcuts_registered += 1
+                                if isinstance(aid, int) and not isinstance(aid, bool) and aid > 0:
+                                    shortcut_ids.append(aid)
+
                         skills_synthesized.append(slug)
+                        existing_by_slug[slug] = candidate_payload
+                        existing_by_sig[sig] = candidate_payload
                 phases["synthesize"] = {
                     "status": "completed",
                     "skills_synthesized": list(skills_synthesized),
                     "skipped_ephemeral": skipped_ephemeral,
+                    "skipped_trivial": skipped_trivial,
+                    "clusters_evaluated": clusters_evaluated,
+                    "skills_rejected_validation": list(skills_rejected_validation),
+                    "shortcuts_registered": shortcuts_registered,
+                    "shortcut_ids": list(shortcut_ids),
                     "duration_ms": int((time.monotonic() - p3_t0) * 1000),
                 }
             except Exception as exc:
@@ -584,6 +1181,7 @@ class OuroborosEngine:
             self._cumulative["facts_linked"] += facts_linked
             self._cumulative["domains_evolved"] += len(domains_evolved)
             self._cumulative["skills_synthesized"] += len(skills_synthesized)
+            self._cumulative["shortcuts_registered"] += shortcuts_registered
             self._cumulative["issues_healed"] += issues_healed
             self._cumulative["rollbacks_triggered"] += len(rolled_back_domains)
 
@@ -596,6 +1194,7 @@ class OuroborosEngine:
                 "facts_linked": facts_linked,
                 "domains_evolved": domains_evolved,
                 "skills_synthesized": skills_synthesized,
+                "shortcuts_registered": shortcuts_registered,
                 "issues_healed": issues_healed,
                 "rolled_back_domains": rolled_back_domains,
                 "regression_detected": regression_detected,
