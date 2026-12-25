@@ -86,7 +86,11 @@ _JSON_OPEN_FENCE_RE = re.compile(r"```json[ \t]*(?:\r?\n)?", flags=re.IGNORECASE
 _OPEN_FENCE_RE = re.compile(r"```(?:[A-Za-z0-9_-]+)?[ \t]*(?:\r?\n)?", flags=re.IGNORECASE)
 _LEADING_FENCE_RE = re.compile(r"^\s*```(?:[A-Za-z0-9_-]+)?[ \t]*(?:\r?\n)?", flags=re.IGNORECASE)
 _TRAILING_FENCE_RE = re.compile(r"(?:\r?\n)?[ \t]*```\s*$")
-_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+", flags=re.IGNORECASE)
+_BEARER_RE = re.compile(r"(Bearer\s+)[^\s\"',;]+", flags=re.IGNORECASE)
+_HEADER_OR_QUERY_SECRET_RE = re.compile(
+    r"((?:x-api-key|api[-_]?key|access_token)\s*[:=]\s*)([^\s\"'&,;}{]+)",
+    flags=re.IGNORECASE,
+)
 _DIAG_SECRET_RE = re.compile(
     r"(?:\b(?:sk|rk|pk|nvapi|ghp|gho|AIza)[A-Za-z0-9_\-]{8,}\b|(?<![A-Za-z0-9_])AQ\.[A-Za-z0-9._\-]{12,})"
 )
@@ -200,6 +204,30 @@ _LEAKED_TRIPLE_TOOL_CALL_CLOSE_RE = re.compile(
     r"(?:<<<\s*(?:END_(?:SYSTEM_)?TOOL_CALL|/(?:SYSTEM_)?TOOL_CALL|(?:SYSTEM_)?TOOL_CALL_END)\s*>{2,3}|</(?:SYSTEM_)?TOOL_CALL>)\s*",
     flags=re.IGNORECASE,
 )
+_LEAKED_TOOL_CALL_TAG_PAIR_RE = re.compile(
+    r"(?<!<)<tool_call\b[^>]*>[\s\S]*?</tool_call>\s*",
+    flags=re.IGNORECASE,
+)
+_LEAKED_TOOL_CALL_TAG_TAIL_RE = re.compile(
+    r"(?<!<)<tool_call\b[^>]*>[\s\S]*$",
+    flags=re.IGNORECASE,
+)
+_LEAKED_TOOL_CALL_TAG_CLOSE_RE = re.compile(
+    r"</tool_call>\s*",
+    flags=re.IGNORECASE,
+)
+_LEAKED_BEGIN_FILE_PAIR_RE = re.compile(
+    r"<<<\s*BEGIN_FILE\s*>{2,3}[\s\S]*?(?:<<<\s*END_FILE\s*>{2,3}|</BEGIN_FILE>)\s*",
+    flags=re.IGNORECASE,
+)
+_LEAKED_BEGIN_FILE_TAIL_RE = re.compile(
+    r"<<<\s*BEGIN_FILE\s*>{2,3}[\s\S]*$",
+    flags=re.IGNORECASE,
+)
+_LEAKED_BEGIN_FILE_CLOSE_RE = re.compile(
+    r"(?:<<<\s*END_FILE\s*>{2,3}|</BEGIN_FILE>)\s*",
+    flags=re.IGNORECASE,
+)
 _NEMOTRON_CALL_PAIR_RE = re.compile(
     r"<\|open\|>\s*call\b[\s\S]*?<\|close\|>\s*call(?:\s*<\|sep\|>)?",
     flags=re.IGNORECASE,
@@ -233,6 +261,10 @@ _STREAM_CTRL_PREFIXES: Final[tuple[str, ...]] = (
     "<shade-stance",
     "<tool_code",
     "</tool_code",
+    "<tool_call",
+    "</tool_call",
+    "<<<begin_file",
+    "<<<end_file",
     "<<<tool_call",
     "<<<system_tool_call",
     "<<<end_tool_call",
@@ -258,7 +290,7 @@ _TEXT_INLINE_EXTS: Final[frozenset[str]] = frozenset(
         ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json", ".toml",
         ".yaml", ".yml", ".md", ".txt", ".csv", ".tsv", ".log", ".sql", ".sh", ".ps1",
         ".bat", ".cmd", ".rs", ".go", ".java", ".kt", ".c", ".h", ".cpp", ".hpp", ".cs",
-        ".rb", ".php", ".html", ".css", ".scss", ".xml", ".ini", ".cfg", ".env", ".gd",
+        ".rb", ".php", ".html", ".css", ".scss", ".xml", ".ini", ".cfg", ".gd",
     }
 )
 _RASTER_MIMES: Final[dict[str, str]] = {
@@ -275,6 +307,22 @@ _AUDIO_MIMES: Final[dict[str, str]] = {
 }
 _INLINE_TEXT_MAX_BYTES: Final[int] = 64 * 1024
 _INLINE_PDF_MAX_BYTES: Final[int] = 15 * 1024 * 1024
+_MAX_INLINE_IMG_DATA_URL_CHARS: Final[int] = 28 * 1024 * 1024
+_MAX_INLINE_PDF_DATA_URL_CHARS: Final[int] = 21 * 1024 * 1024
+_MAX_ATTACHMENTS_INLINE_TOTAL_CHARS: Final[int] = 192_000
+_SENSITIVE_ALLOWED_ENV_TEMPLATES: Final[frozenset[str]] = frozenset(
+    {".env.example", ".env.sample", ".env.template"}
+)
+_SENSITIVE_DIR_NAMES: Final[frozenset[str]] = frozenset(
+    {".git", ".ssh", ".aws", ".gnupg", "secrets", ".secrets", "credentials", ".credentials"}
+)
+_SENSITIVE_FILE_SUFFIXES: Final[frozenset[str]] = frozenset(
+    {".pem", ".key", ".p12", ".pfx", ".kdbx", ".keystore"}
+)
+_SENSITIVE_KEY_NAME_RE: Final[re.Pattern[str]] = re.compile(
+    r"id_(?:rsa|dsa|ecdsa|ed25519)",
+    flags=re.IGNORECASE,
+)
 _FILE_REF_SLICE_RE = re.compile(r"^(.+?):(\d+)(?:-(\d+))?$")
 _DISJOINT_SAFE_WRITE_TOOLS: Final[frozenset[str]] = frozenset({"fs_write", "fs_edit"})
 _COMPACT_TRIGGER_CHARS: Final[int] = 140_000
@@ -298,11 +346,17 @@ def _strip_leaked_tool_markup(text: Any) -> str:
     cleaned = _LEAKED_TOOL_TOKENS_PAIR_RE.sub("", cleaned)
     cleaned = _LEAKED_TOOL_TOKENS_TAIL_RE.sub("", cleaned)
     cleaned = _LEAKED_TOOL_CODE_PAIR_RE.sub("", cleaned)
-    cleaned = _LEAKED_TOOL_CODE_TAIL_RE.sub("", cleaned)
-    cleaned = _LEAKED_TOOL_CODE_CLOSE_RE.sub("", cleaned)
+    cleaned = _LEAKED_BEGIN_FILE_PAIR_RE.sub("", cleaned)
     cleaned = _LEAKED_TRIPLE_TOOL_CALL_PAIR_RE.sub("", cleaned)
+    cleaned = _LEAKED_TOOL_CALL_TAG_PAIR_RE.sub("", cleaned)
+    cleaned = _LEAKED_TOOL_CODE_TAIL_RE.sub("", cleaned)
+    cleaned = _LEAKED_BEGIN_FILE_TAIL_RE.sub("", cleaned)
     cleaned = _LEAKED_TRIPLE_TOOL_CALL_TAIL_RE.sub("", cleaned)
+    cleaned = _LEAKED_TOOL_CALL_TAG_TAIL_RE.sub("", cleaned)
+    cleaned = _LEAKED_TOOL_CODE_CLOSE_RE.sub("", cleaned)
+    cleaned = _LEAKED_BEGIN_FILE_CLOSE_RE.sub("", cleaned)
     cleaned = _LEAKED_TRIPLE_TOOL_CALL_CLOSE_RE.sub("", cleaned)
+    cleaned = _LEAKED_TOOL_CALL_TAG_CLOSE_RE.sub("", cleaned)
     cleaned = _NEMOTRON_CALL_PAIR_RE.sub("", cleaned)
     cleaned = _NEMOTRON_SUB_PAIR_RE.sub("", cleaned)
     cleaned = _NEMOTRON_CALL_TAIL_RE.sub("", cleaned)
@@ -344,8 +398,17 @@ def _is_partial_ctrl_prefix(tail: str) -> bool:
     if low.startswith(("<|", "<｜")):
         return True
     for pref in _STREAM_CTRL_PREFIXES:
-        if pref.startswith(low) or low.startswith(pref):
+        if pref.startswith(low):
             return True
+        if low.startswith(pref):
+            if len(low) == len(pref):
+                return True
+            nxt = low[len(pref)]
+            if pref.startswith("<<<"):
+                if nxt in (">", " ", "\t", "\r", "\n"):
+                    return True
+            elif nxt in (">", "/", " ", "\t", "\r", "\n", "="):
+                return True
     return False
 
 
@@ -376,13 +439,115 @@ def _sanitize_single_line_untrusted(text: Any, max_len: int = 200) -> str:
     return cleaned[:limit].rstrip() if len(cleaned) > limit else cleaned
 
 
+def _sanitize_xml_attr(val: Any, max_len: int = 260) -> str:
+    cleaned = _sanitize_single_line_untrusted(val, max_len=max_len)
+    return cleaned.replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _is_sensitive_auto_inline_path(path: Path | str) -> bool:
+    raw = str(path or "")
+    if "\x00" in raw:
+        return True
+    if not raw.strip():
+        return False
+
+    def _parts_sensitive(p_obj: Path) -> bool:
+        parts = p_obj.parts
+        if not parts:
+            return False
+        for part in parts[:-1]:
+            if part.strip().lower().rstrip(". ") in _SENSITIVE_DIR_NAMES:
+                return True
+        name = parts[-1].strip()
+        low = name.lower().rstrip(". ")
+        if not low:
+            return False
+        if low in _SENSITIVE_ALLOWED_ENV_TEMPLATES:
+            return False
+        if low in _SENSITIVE_DIR_NAMES:
+            return True
+        if low == ".env" or low.startswith(".env.") or low.endswith(".env"):
+            return True
+        if _SENSITIVE_KEY_NAME_RE.search(low):
+            return True
+        for suf in _SENSITIVE_FILE_SUFFIXES:
+            if low.endswith(suf):
+                return True
+        return False
+
+    try:
+        raw_p = Path(raw)
+        if _parts_sensitive(raw_p):
+            return True
+        resolved_p = Path(os.path.expanduser(raw)).resolve(strict=False)
+        if _parts_sensitive(resolved_p):
+            return True
+    except (OSError, ValueError):
+        return True
+    return False
+
+
+def _parse_finite_float(
+    raw_val: Any,
+    default: float,
+    *,
+    min_val: float | None = None,
+    max_val: float | None = None,
+) -> float:
+    if raw_val is None or isinstance(raw_val, bool):
+        val = float(default)
+    else:
+        try:
+            val = float(raw_val)
+        except (TypeError, ValueError):
+            val = float(default)
+    if not math.isfinite(val):
+        val = float(default)
+    if min_val is not None:
+        val = max(min_val, val)
+    if max_val is not None:
+        val = min(max_val, val)
+    return val
+
+
+def _parse_clamped_int(
+    raw_val: Any,
+    default: int,
+    *,
+    min_val: int | None = None,
+    max_val: int | None = None,
+) -> int:
+    if raw_val is None or isinstance(raw_val, bool):
+        val = int(default)
+    else:
+        try:
+            if isinstance(raw_val, float) and not math.isfinite(raw_val):
+                val = int(default)
+            else:
+                val = int(raw_val)
+        except (TypeError, ValueError, OverflowError):
+            val = int(default)
+    if min_val is not None:
+        val = max(min_val, val)
+    if max_val is not None:
+        val = min(max_val, val)
+    return val
+
+
 def load_dotenv(path: Path | str) -> int:
     """Parse a .env file using stdlib only and populate os.environ via setdefault."""
+    if path is None or isinstance(path, bool) or not isinstance(path, (str, Path)):
+        return 0
+    if "\x00" in str(path):
+        return 0
     env_path = Path(path)
-    if not env_path.is_file():
+    try:
+        if not env_path.is_file():
+            return 0
+        text = env_path.read_text(encoding="utf-8-sig")
+    except (OSError, ValueError):
         return 0
     loaded = 0
-    text = env_path.read_text(encoding="utf-8-sig")
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -398,6 +563,8 @@ def load_dotenv(path: Path | str) -> int:
         val = raw_val.strip()
         if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
             val = val[1:-1]
+        if "\x00" in val:
+            continue
         existed = key in os.environ
         os.environ.setdefault(key, val)
         if not existed:
@@ -570,8 +737,8 @@ class BrainConfig:
 
         raw_vis_detail = str(raw.get("gemini_vision_detail", "auto")).strip().lower()
         vis_detail = raw_vis_detail if raw_vis_detail in ("auto", "low", "high", "none") else "auto"
-        g_cd = max(0.0, float(raw.get("gemini_cooldown_s", 45.0)))
-        g_hcd = max(0.0, float(raw.get("gemini_hard_cooldown_s", 300.0)))
+        g_cd = _parse_finite_float(raw.get("gemini_cooldown_s"), 45.0, min_val=0.0)
+        g_hcd = _parse_finite_float(raw.get("gemini_hard_cooldown_s"), 300.0, min_val=0.0)
         nv_default_model = PROVIDER_SPECS["nvidia"].agent_model or "nvidia/nemotron-3.5-super-vl-120b-a12b"
         return cls(
             enabled=bool(raw.get("enabled", True)),
@@ -590,9 +757,9 @@ class BrainConfig:
             or nv_default_model,
             nvidia_api_key_env=str(raw.get("nvidia_api_key_env", "NVIDIA_API_KEY")).strip() or "NVIDIA_API_KEY",
             nvidia_secondary_api_key_env=str(raw.get("nvidia_secondary_api_key_env", "NVIDIA_API_KEY_2")).strip(),
-            nvidia_key_cooldown_s=max(0.0, float(raw.get("nvidia_key_cooldown_s", 15.0))),
-            nvidia_timeout_s=max(0.0, float(raw.get("nvidia_timeout_s", 30.0))),
-            nvidia_retry_429_attempts=max(0, int(raw.get("nvidia_retry_429_attempts", 1))),
+            nvidia_key_cooldown_s=_parse_finite_float(raw.get("nvidia_key_cooldown_s"), 15.0, min_val=0.0),
+            nvidia_timeout_s=_parse_finite_float(raw.get("nvidia_timeout_s"), 30.0, min_val=0.0),
+            nvidia_retry_429_attempts=_parse_clamped_int(raw.get("nvidia_retry_429_attempts"), 1, min_val=0),
             gemini_base_url=str(raw.get("gemini_base_url", PROVIDER_SPECS["gemini"].default_base_url)).strip()
             or PROVIDER_SPECS["gemini"].default_base_url,
             gemini_model=str(raw.get("gemini_model", "gemini-flash-lite-latest")).strip() or "gemini-flash-lite-latest",
@@ -604,9 +771,9 @@ class BrainConfig:
             gemini_banter_reasoning_effort=_norm_gemini_effort(raw.get("gemini_banter_reasoning_effort"), "minimal"),
             gemini_tutor_reasoning_effort=_norm_gemini_effort(raw.get("gemini_tutor_reasoning_effort"), "high"),
             gemini_debug_reasoning_effort=_norm_gemini_effort(raw.get("gemini_debug_reasoning_effort"), "medium"),
-            gemini_banter_timeout_s=max(0.0, float(raw.get("gemini_banter_timeout_s", 15.0))),
-            gemini_retry_429_attempts=max(0, int(raw.get("gemini_retry_429_attempts", 2))),
-            gemini_retry_backoff_base_s=max(0.01, float(raw.get("gemini_retry_backoff_base_s", 0.4))),
+            gemini_banter_timeout_s=_parse_finite_float(raw.get("gemini_banter_timeout_s"), 15.0, min_val=0.0),
+            gemini_retry_429_attempts=_parse_clamped_int(raw.get("gemini_retry_429_attempts"), 2, min_val=0),
+            gemini_retry_backoff_base_s=_parse_finite_float(raw.get("gemini_retry_backoff_base_s"), 0.4, min_val=0.01),
             gemini_cooldown_s=g_cd,
             gemini_hard_cooldown_s=g_hcd,
             gemini_vision_detail=vis_detail,
@@ -655,42 +822,42 @@ class BrainConfig:
             custom_api_key_env=str(raw.get("custom_api_key_env", "CUSTOM_LLM_API_KEY")).strip() or "CUSTOM_LLM_API_KEY",
             banter_reasoning_effort=str(raw.get("banter_reasoning_effort", "none")).strip() or "none",
             tutor_reasoning_effort=str(raw.get("tutor_reasoning_effort", "high")).strip() or "high",
-            banter_temperature=float(raw.get("banter_temperature", 0.7)),
+            banter_temperature=_parse_finite_float(raw.get("banter_temperature"), 0.7, min_val=0.0, max_val=2.0),
             banter_max_tokens=_parse_max_tokens_cap(raw.get("banter_max_tokens"), -1),
             tutor_max_tokens=_parse_max_tokens_cap(raw.get("tutor_max_tokens"), -1),
             chat_max_tokens=_parse_max_tokens_cap(raw.get("chat_max_tokens"), -1),
-            timeout_s=max(1.0, float(raw.get("timeout_s", 30.0))),
-            tutor_timeout_s=max(1.0, float(raw.get("tutor_timeout_s", 120.0))),
-            chat_timeout_s=max(1.0, float(raw.get("chat_timeout_s", 120.0))),
-            worker_timeout_s=max(1.0, float(raw.get("worker_timeout_s", 180.0))),
+            timeout_s=_parse_finite_float(raw.get("timeout_s"), 30.0, min_val=1.0),
+            tutor_timeout_s=_parse_finite_float(raw.get("tutor_timeout_s"), 120.0, min_val=1.0),
+            chat_timeout_s=_parse_finite_float(raw.get("chat_timeout_s"), 120.0, min_val=1.0),
+            worker_timeout_s=_parse_finite_float(raw.get("worker_timeout_s"), 180.0, min_val=1.0),
             max_history_turns=_parse_brain_cap_int(raw.get("max_history_turns"), 40, min_positive=0),
-            reanchor_every_turns=max(0, int(raw.get("reanchor_every_turns", 0))),
-            memory_retrieval_limit=max(0, int(raw.get("memory_retrieval_limit", 6))),
+            reanchor_every_turns=_parse_clamped_int(raw.get("reanchor_every_turns"), 0, min_val=0),
+            memory_retrieval_limit=_parse_clamped_int(raw.get("memory_retrieval_limit"), 6, min_val=0),
             ollama_base_url=str(raw.get("ollama_base_url", "http://127.0.0.1:11434")).strip() or "http://127.0.0.1:11434",
             ollama_model=str(raw.get("ollama_model", "phi4-mini")).strip() or "phi4-mini",
             ollama_keep_alive=str(raw.get("ollama_keep_alive", "2m")).strip() or "2m",
-            ollama_timeout_s=max(1.0, float(raw.get("ollama_timeout_s", 120.0))),
+            ollama_timeout_s=_parse_finite_float(raw.get("ollama_timeout_s"), 120.0, min_val=1.0),
             ollama_supports_vision=bool(raw.get("ollama_supports_vision", False)),
             ollama_auto_manage=bool(raw.get("ollama_auto_manage", True)),
-            ollama_startup_timeout_s=max(1.0, float(raw.get("ollama_startup_timeout_s", 15.0))),
-            ollama_idle_shutdown_s=max(0.0, float(raw.get("ollama_idle_shutdown_s", 120.0))),
+            ollama_startup_timeout_s=_parse_finite_float(raw.get("ollama_startup_timeout_s"), 15.0, min_val=1.0),
+            ollama_idle_shutdown_s=_parse_finite_float(raw.get("ollama_idle_shutdown_s"), 120.0, min_val=0.0),
             ollama_binary=str(raw.get("ollama_binary", "")).strip(),
             privacy_mode=bool(raw.get("privacy_mode", False)),
-            vision_max_dimension=max(256, int(raw.get("vision_max_dimension", 2048))),
-            vision_jpeg_quality=max(1, min(95, int(raw.get("vision_jpeg_quality", 85)))),
-            vision_max_bytes=max(8192, int(raw.get("vision_max_bytes", 900_000))),
+            vision_max_dimension=_parse_clamped_int(raw.get("vision_max_dimension"), 2048, min_val=256),
+            vision_jpeg_quality=_parse_clamped_int(raw.get("vision_jpeg_quality"), 85, min_val=1, max_val=95),
+            vision_max_bytes=_parse_clamped_int(raw.get("vision_max_bytes"), 900_000, min_val=8192),
             max_autonomous_quips_per_day=_parse_brain_cap_int(raw.get("max_autonomous_quips_per_day"), -1, min_positive=0),
-            autonomous_quip_probability=max(0.0, min(1.0, float(raw.get("autonomous_quip_probability", 1.0)))),
-            autonomous_timeout_s=max(0.05, float(raw.get("autonomous_timeout_s", 5.0))),
-            autonomous_memory_limit=max(0, min(8, int(raw.get("autonomous_memory_limit", 3)))),
+            autonomous_quip_probability=_parse_finite_float(raw.get("autonomous_quip_probability"), 1.0, min_val=0.0, max_val=1.0),
+            autonomous_timeout_s=_parse_finite_float(raw.get("autonomous_timeout_s"), 5.0, min_val=0.05),
+            autonomous_memory_limit=_parse_clamped_int(raw.get("autonomous_memory_limit"), 3, min_val=0, max_val=8),
             local_fallback_policy=policy,
-            local_emergency_timeout_s=max(0.5, float(raw.get("local_emergency_timeout_s", 10.0))),
+            local_emergency_timeout_s=_parse_finite_float(raw.get("local_emergency_timeout_s"), 10.0, min_val=0.5),
             local_emergency_max_tokens=_parse_max_tokens_cap(raw.get("local_emergency_max_tokens"), -1),
             allow_local_in_privacy_mode=bool(raw.get("allow_local_in_privacy_mode", False)),
-            deepseek_retry_429_attempts=max(0, int(raw.get("deepseek_retry_429_attempts", 2))),
-            deepseek_retry_backoff_base_s=max(0.01, float(raw.get("deepseek_retry_backoff_base_s", 0.4))),
-            provider_cooldown_s=max(0.0, float(raw.get("provider_cooldown_s", g_cd))),
-            provider_hard_cooldown_s=max(0.0, float(raw.get("provider_hard_cooldown_s", g_hcd))),
+            deepseek_retry_429_attempts=_parse_clamped_int(raw.get("deepseek_retry_429_attempts"), 2, min_val=0),
+            deepseek_retry_backoff_base_s=_parse_finite_float(raw.get("deepseek_retry_backoff_base_s"), 0.4, min_val=0.01),
+            provider_cooldown_s=_parse_finite_float(raw.get("provider_cooldown_s"), g_cd, min_val=0.0),
+            provider_hard_cooldown_s=_parse_finite_float(raw.get("provider_hard_cooldown_s"), g_hcd, min_val=0.0),
             max_tool_steps=_parse_brain_cap_int(agent.get("max_tool_steps", raw.get("max_tool_steps")), -1, min_positive=1),
             max_tool_calls_per_turn=_parse_brain_cap_int(agent.get("max_tool_calls_per_turn", raw.get("max_tool_calls_per_turn")), -1, min_positive=1),
             debug_reasoning_effort=str(agent.get("debug_reasoning_effort", raw.get("debug_reasoning_effort", "medium"))).strip() or "medium",
@@ -709,8 +876,8 @@ class AffectInferenceModulation:
 
     @classmethod
     def from_snapshot(cls, snap: Any) -> AffectInferenceModulation:
-        valence = float(getattr(snap, "valence", 0.0) or 0.0)
-        arousal = float(getattr(snap, "arousal", 0.45) or 0.45)
+        valence = _parse_finite_float(getattr(snap, "valence", 0.0), 0.0)
+        arousal = _parse_finite_float(getattr(snap, "arousal", 0.45), 0.45)
         temp = max(0.55, min(0.95, 0.70 + 0.08 * (arousal - 0.45) + 0.05 * valence))
         return cls(
             temperature=round(temp, 4),
@@ -741,11 +908,11 @@ def _apply_personality_modulation(
     profile = get_personality_profile(personality, custom_personalities=custom_personalities)
     if profile.id == "normal" or (abs(profile.temp_delta) < 1e-6 and abs(profile.top_p_delta) < 1e-6):
         return affect_modulation
-    base_t = float(affect_modulation.temperature) if affect_modulation is not None else float(base_temp)
-    base_p = float(affect_modulation.top_p) if affect_modulation is not None else 0.92
+    base_t = _parse_finite_float(affect_modulation.temperature, float(base_temp)) if affect_modulation is not None else _parse_finite_float(base_temp, 0.7)
+    base_p = _parse_finite_float(affect_modulation.top_p, 0.92) if affect_modulation is not None else 0.92
     return AffectInferenceModulation(
-        temperature=round(max(0.25, min(1.15, base_t + profile.temp_delta)), 4),
-        top_p=round(max(0.65, min(0.99, base_p + profile.top_p_delta)), 4),
+        temperature=round(max(0.25, min(1.15, base_t + _parse_finite_float(profile.temp_delta, 0.0))), 4),
+        top_p=round(max(0.65, min(0.99, base_p + _parse_finite_float(profile.top_p_delta, 0.0))), 4),
         brevity_cap_tokens=None,
         effort_delta=0,
         tau_hesitate=0.0,
@@ -926,6 +1093,10 @@ class StreamTextFilter:
                     end_m = re.search(r"</[|｜]+DSML[|｜]+\s*(?:function_calls|calls)\s*>", data, flags=re.IGNORECASE)
                 elif kind == "tool_code":
                     end_m = re.search(r"</tool_code>\s*", data, flags=re.IGNORECASE)
+                elif kind == "tool_call":
+                    end_m = re.search(r"</tool_call>\s*", data, flags=re.IGNORECASE)
+                elif kind == "begin_file":
+                    end_m = re.search(r"(?:<<<\s*END_FILE\s*>{2,3}|</BEGIN_FILE>)\s*", data, flags=re.IGNORECASE)
                 elif kind == "triple_tool_call":
                     end_m = re.search(
                         r"(?:<<<\s*(?:END_(?:SYSTEM_)?TOOL_CALL|/(?:SYSTEM_)?TOOL_CALL|(?:SYSTEM_)?TOOL_CALL_END|END)\s*>{2,3}|</(?:SYSTEM_)?TOOL_CALL>)\s*",
@@ -980,6 +1151,16 @@ class StreamTextFilter:
                 self._in_ignored_block = "tool_code"
                 data = data[m_tool_code.end():]
                 continue
+            m_tool_call = re.match(r"^<tool_call\b[^>]*>", data, flags=re.IGNORECASE)
+            if m_tool_call:
+                self._in_ignored_block = "tool_call"
+                data = data[m_tool_call.end():]
+                continue
+            m_begin_file = re.match(r"^<<<\s*BEGIN_FILE\s*>{2,3}", data, flags=re.IGNORECASE)
+            if m_begin_file:
+                self._in_ignored_block = "begin_file"
+                data = data[m_begin_file.end():]
+                continue
             m_triple_open = re.match(r"^<<<\s*(?:SYSTEM_)?TOOL_CALL\s*>{2,3}", data, flags=re.IGNORECASE)
             if m_triple_open:
                 self._in_ignored_block = "triple_tool_call"
@@ -988,6 +1169,14 @@ class StreamTextFilter:
             m_tool_code_close = _LEAKED_TOOL_CODE_CLOSE_RE.match(data)
             if m_tool_code_close:
                 data = data[m_tool_code_close.end():]
+                continue
+            m_tool_call_close = _LEAKED_TOOL_CALL_TAG_CLOSE_RE.match(data)
+            if m_tool_call_close:
+                data = data[m_tool_call_close.end():]
+                continue
+            m_begin_file_close = _LEAKED_BEGIN_FILE_CLOSE_RE.match(data)
+            if m_begin_file_close:
+                data = data[m_begin_file_close.end():]
                 continue
             m_triple_close = _LEAKED_TRIPLE_TOOL_CALL_CLOSE_RE.match(data)
             if m_triple_close:
@@ -1104,8 +1293,10 @@ class StreamTextFilter:
                 if len(self._buf) > 220 and not self._buf.lstrip().startswith('{"subvocal"'):
                     self._mode = "native"
                     self._cursor = len(self._buf)
-                    self._emitted_text.append(self._buf)
-                    return self._buf
+                    cleaned = self._filter_native_chunk(self._buf)
+                    if cleaned:
+                        self._emitted_text.append(cleaned)
+                    return cleaned
                 return ""
             self._mode = "json_bubble"
             self._cursor = m.end()
@@ -1148,7 +1339,8 @@ class StreamTextFilter:
                 out.append(ch)
                 idx += 1
             self._cursor = idx
-            delta = "".join(out)
+            raw_delta = "".join(out)
+            delta = self._filter_native_chunk(raw_delta) if raw_delta else ""
             if delta:
                 self._emitted_text.append(delta)
             return delta
@@ -1176,12 +1368,20 @@ def _strip_outer_markdown_wrapper(text: str) -> str:
 
 
 def _extract_balanced_json_dict(text: str) -> dict[str, Any] | None:
+    last_close = text.rfind("}")
+    if last_close == -1:
+        return None
     start_idx = text.find("{")
-    while start_idx != -1:
+    ops = 0
+    max_ops = max(len(text) * 4, 65_536)
+    while start_idx != -1 and start_idx < last_close:
         depth = 0
         in_string = False
         escaped = False
-        for idx in range(start_idx, len(text)):
+        for idx in range(start_idx, last_close + 1):
+            ops += 1
+            if ops > max_ops:
+                return None
             ch = text[idx]
             if in_string:
                 if escaped:
@@ -1359,7 +1559,7 @@ def parse_brain_response(
             raw_bubble = parsed.get("bubble")
             if raw_bubble is None:
                 raw_bubble = parsed.get("text") if parsed.get("text") is not None else parsed.get("response")
-            bubble = _strip_leaked_tool_markup(str(raw_bubble or "").strip())
+            bubble = _strip_leaked_tool_markup(_KIRI_META_COUNT_RE.sub("", str(raw_bubble or "")).strip())
             if not bubble:
                 raise ValueError("Empty bubble in JSON response envelope")
             raw_mood = str(parsed.get("mood", safe_default_mood)).strip().lower()
@@ -1410,10 +1610,12 @@ def parse_brain_response(
 
 def _is_loopback_url(url: str) -> bool:
     try:
-        host = (urllib.parse.urlparse(str(url or "")).hostname or "").strip().lower()
+        parsed = urllib.parse.urlparse(str(url or ""))
+        scheme = (parsed.scheme or "").strip().lower()
+        host = (parsed.hostname or "").strip().lower()
     except ValueError:
         return False
-    return host in ("127.0.0.1", "localhost", "::1")
+    return scheme in ("http", "https") and host in ("127.0.0.1", "localhost", "::1")
 
 
 def find_ollama_binary(configured: str = "") -> str | None:
@@ -1512,12 +1714,14 @@ def _extract_tool_target_path(tool_name: str, args: Mapping[str, Any], workspace
     """Return normalized absolute target path for disjoint-file write batching, or None if not safe to parallelize."""
     if tool_name not in _DISJOINT_SAFE_WRITE_TOOLS:
         return None
+    if args.get("workspace"):
+        return None
     raw_path = args.get("path") or args.get("file_path") or args.get("filepath")
-    if not isinstance(raw_path, str) or not raw_path.strip():
+    if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
         return None
     # Multi-file edit arrays cannot be assumed disjoint by single path.
     if tool_name == "fs_edit" and isinstance(args.get("edits"), list) and any(
-        isinstance(e, Mapping) and e.get("path") for e in args["edits"]
+        isinstance(e, Mapping) and (e.get("path") or e.get("file_path") or e.get("filepath")) for e in args["edits"]
     ):
         return None
     p = Path(os.path.expanduser(raw_path.strip()))
@@ -1525,7 +1729,7 @@ def _extract_tool_target_path(tool_name: str, args: Mapping[str, Any], workspace
         p = Path(workspace_path) / p
     try:
         return os.path.normcase(str(p.resolve()))
-    except OSError:
+    except (OSError, ValueError):
         return os.path.normcase(str(p))
 
 
@@ -1538,7 +1742,12 @@ def _read_context_file_slice_cached(
     end_ln: int,
 ) -> tuple[int, str] | None:
     del mtime_ns, size_bytes
+    with open(resolved_path, "rb") as fh:
+        if b"\x00" in fh.read(4096):
+            return None
     lines = Path(resolved_path).read_text(encoding="utf-8", errors="replace").splitlines()
+    if not lines or start_ln > len(lines):
+        return None
     actual_end = min(len(lines), end_ln)
     sliced = "\n".join(lines[start_ln - 1 : actual_end])
     if len(sliced) > 24_000:
@@ -1553,14 +1762,20 @@ def _read_attachment_b64_cached(resolved_path: str, mtime_ns: int, size_bytes: i
 
 
 @lru_cache(maxsize=64)
-def _read_attachment_text_cached(resolved_path: str, mtime_ns: int, size_bytes: int) -> str:
+def _read_attachment_text_cached(resolved_path: str, mtime_ns: int, size_bytes: int) -> str | None:
     del mtime_ns, size_bytes
-    return Path(resolved_path).read_text(encoding="utf-8", errors="replace")
+    raw = Path(resolved_path).read_bytes()
+    if b"\x00" in raw[:4096]:
+        return None
+    return raw.decode("utf-8", errors="replace")
 
 
 def _parse_file_context_ref(ref: str, *, workspace_path: str = "") -> tuple[Path, int, int] | None:
     """Parse an `@file[:start-end]` reference into `(path, start_line, end_line)`, or None if not a file ref."""
-    clean = str(ref or "").strip()
+    raw_in = str(ref or "")
+    if "\x00" in raw_in:
+        return None
+    clean = raw_in.strip()
     if not clean:
         return None
     if clean.startswith(("[", "<context_file", "<attached_file", "http://", "https://", "window:", "tab:", "skill:", "artifact:")):
@@ -1587,7 +1802,10 @@ def _parse_file_context_ref(ref: str, *, workspace_path: str = "") -> tuple[Path
 
 def _hydrate_context_ref(ref: str, *, workspace_path: str = "") -> str:
     """Pre-hydrate `@file[:start-end]` references on Turn 0 with mtime/size-keyed LRU caching."""
-    clean = str(ref or "").strip()
+    raw_in = str(ref or "")
+    if "\x00" in raw_in:
+        return ""
+    clean = raw_in.strip()
     if not clean:
         return ""
     if clean.startswith(("[", "<context_file", "<attached_file")):
@@ -1598,6 +1816,23 @@ def _hydrate_context_ref(ref: str, *, workspace_path: str = "") -> str:
     if parsed is None:
         return f"- {clean}"
     p, start_ln, end_ln = parsed
+    raw_target = clean.lstrip("@").strip()
+    m_slice = _FILE_REF_SLICE_RE.match(raw_target)
+    if m_slice and not (len(raw_target) >= 2 and raw_target[1] == ":" and raw_target[0].isalpha() and m_slice.end(1) == 1):
+        raw_path_part = m_slice.group(1)
+    else:
+        raw_path_part = raw_target
+    if workspace_path:
+        try:
+            raw_exp = Path(os.path.expanduser(raw_path_part))
+            if not raw_exp.is_absolute():
+                ws_root = Path(workspace_path).resolve(strict=False)
+                if not p.resolve(strict=False).is_relative_to(ws_root):
+                    return f"- {_sanitize_single_line_untrusted(clean, max_len=240)}"
+        except (OSError, ValueError):
+            return f"- {_sanitize_single_line_untrusted(clean, max_len=240)}"
+    if _is_sensitive_auto_inline_path(p):
+        return f"- {_sanitize_single_line_untrusted(clean, max_len=240)} [auto-inline blocked: sensitive file]"
     try:
         st = p.stat()
         if stat.S_ISREG(st.st_mode) and st.st_size <= _INLINE_TEXT_MAX_BYTES * 4:
@@ -1611,8 +1846,8 @@ def _hydrate_context_ref(ref: str, *, workspace_path: str = "") -> str:
             )
             if cached is not None:
                 actual_end, sliced = cached
-                return f'<context_file path="{p}" lines="{start_ln}-{actual_end}">\n{sliced}\n</context_file>'
-    except OSError:
+                return f'<context_file path="{_sanitize_xml_attr(p)}" lines="{start_ln}-{actual_end}">\n{sliced}\n</context_file>'
+    except (OSError, ValueError):
         pass
     return f"- {clean}"
 
@@ -1719,6 +1954,7 @@ class HybridBrain:
         self._tool_trajectories: dict[str, deque[list[dict[str, Any]]]] = {"default": deque(maxlen=6)}
         self._thread_summaries: dict[str, str] = {}
         self._compacting_threads: set[str] = set()
+        self._compaction_tasks: set[asyncio.Task[Any]] = set()
         self._history_signatures_map: dict[str, deque[str]] = {"default": deque(maxlen=self._hist_maxlen)}
         self._subvocal_histories: dict[str, deque[str]] = {"default": deque(maxlen=self._hist_maxlen)}
         self._speaker_labels: dict[str, deque[str]] = {"default": deque(maxlen=self._hist_maxlen)}
@@ -2133,11 +2369,26 @@ class HybridBrain:
 
     def _scrub_secret(self, text: str) -> str:
         scrubbed = str(text)
+        keys_to_scrub: set[str] = set()
         for prov in _CLOUD_PROVIDERS:
             for key in self._resolve_provider_api_keys(prov):
                 if key and key != "custom-local":
-                    scrubbed = scrubbed.replace(key, "***")
+                    keys_to_scrub.add(key)
+        for cached_key in (
+            self._api_key,
+            self._gemini_api_key,
+            self._nvidia_api_key,
+            self._nvidia_secondary_api_key,
+        ):
+            if cached_key and cached_key != "custom-local":
+                keys_to_scrub.add(cached_key)
+        for key in sorted(keys_to_scrub, key=len, reverse=True):
+            scrubbed = scrubbed.replace(key, "***")
+            encoded = urllib.parse.quote(key, safe="")
+            if encoded and encoded != key:
+                scrubbed = scrubbed.replace(encoded, "***")
         scrubbed = _BEARER_RE.sub(r"\1***", scrubbed)
+        scrubbed = _HEADER_OR_QUERY_SECRET_RE.sub(r"\1***", scrubbed)
         return _DIAG_SECRET_RE.sub("***", scrubbed)
 
     def _get_client(self) -> httpx.AsyncClient:
@@ -2244,6 +2495,12 @@ class HybridBrain:
 
     async def close(self) -> None:
         self._cancel_ollama_idle_timer()
+        if self._compaction_tasks:
+            tasks = list(self._compaction_tasks)
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._compaction_tasks.clear()
         if self._ollama_stop_tasks:
             await asyncio.gather(*list(self._ollama_stop_tasks), return_exceptions=True)
             self._ollama_stop_tasks.clear()
@@ -2537,7 +2794,9 @@ class HybridBrain:
             finally:
                 self._compacting_threads.discard(tid)
 
-        loop.create_task(_compact(), name=f"brain:compact:{tid}")
+        ctask = loop.create_task(_compact(), name=f"brain:compact:{tid}")
+        self._compaction_tasks.add(ctask)
+        ctask.add_done_callback(self._compaction_tasks.discard)
 
     def build_messages(
         self,
@@ -2553,7 +2812,7 @@ class HybridBrain:
         del include_reanchor
         ctx = context or BrainContext()
         default_local_str, default_utc_str = _format_local_and_utc(self._now_dt_provider())
-        time_str = ctx.local_time_str.strip() or default_local_str
+        time_str = _sanitize_single_line_untrusted(ctx.local_time_str, max_len=96) or default_local_str
         safe_proc = _sanitize_single_line_untrusted(ctx.active_window_process, max_len=64)
         safe_title = _sanitize_single_line_untrusted(ctx.active_window_title, max_len=160)
         window_line = f"{safe_proc or 'unknown'} | {safe_title or '(untitled)'}" if (safe_proc or safe_title) else "none"
@@ -2584,12 +2843,19 @@ class HybridBrain:
         if privacy:
             lines.append("privacy_mode: true")
         if not isolated and ctx.contract_goal:
-            kws = [str(k).strip() for k in ctx.contract_keywords if str(k).strip()]
-            lines.append(f"focus_contract: {ctx.contract_goal.strip()}" + (f" ({', '.join(kws)})" if kws else ""))
+            kws = [_sanitize_single_line_untrusted(k, max_len=64) for k in ctx.contract_keywords if str(k).strip()]
+            kws = [k for k in kws if k]
+            safe_goal = _sanitize_single_line_untrusted(ctx.contract_goal, max_len=240)
+            if safe_goal:
+                lines.append(f"focus_contract: {safe_goal}" + (f" ({', '.join(kws)})" if kws else ""))
         if ctx.workspace_path:
-            lines.append(f"active_workspace_path: {ctx.workspace_path.strip()}")
+            safe_ws_path = _sanitize_single_line_untrusted(ctx.workspace_path, max_len=260)
+            if safe_ws_path:
+                lines.append(f"active_workspace_path: {safe_ws_path}")
         if ctx.workspace_hint:
-            lines.append(f"active_workspace: {ctx.workspace_hint.strip()}")
+            safe_ws_hint = _sanitize_single_line_untrusted(ctx.workspace_hint, max_len=120)
+            if safe_ws_hint:
+                lines.append(f"active_workspace: {safe_ws_hint}")
         if not isolated and ctx.work_signal:
             lines.append(ctx.work_signal if ctx.work_signal.startswith("Work Signal:") else f"Work Signal: {ctx.work_signal}")
         if not isolated:
@@ -2639,13 +2905,20 @@ class HybridBrain:
         if ctx.attachments:
             att_notes: list[str] = ["[ATTACHED FILES]"]
             seen_img_from_b64 = bool(image_b64)
+            inlined_att_chars = 0
             for att in ctx.attachments:
                 if not isinstance(att, Mapping):
                     continue
-                ap = str(att.get("path") or "").strip()
-                name = str(att.get("name") or (Path(ap).name if ap else "") or "").strip()
+                ap_raw = str(att.get("path") or "")
+                if "\x00" in ap_raw:
+                    continue
+                ap = ap_raw.strip()
+                name = _sanitize_single_line_untrusted(att.get("name") or (Path(ap).name if ap else "") or "", max_len=120)
+                if ap and _is_sensitive_auto_inline_path(ap):
+                    att_notes.append(f"- [File: {name or 'sensitive'} (auto-inline blocked: sensitive file)]")
+                    continue
                 ak = str(att.get("kind") or "file").strip().lower()
-                mime = str(att.get("mime") or "").strip().lower()
+                mime = _sanitize_single_line_untrusted(att.get("mime") or "", max_len=80).lower()
                 suffix = Path(ap or name).suffix.lower()
                 size_val = att.get("size")
                 meta_str = f" ({mime})" if mime else ""
@@ -2655,13 +2928,14 @@ class HybridBrain:
                 is_audio = ak == "audio" or mime.startswith("audio/") or suffix in _AUDIO_MIMES
 
                 if is_img:
-                    att_notes.append(f"- [Image: {name or ap}{meta_str}]")
+                    att_notes.append(f"- [Image: {name or _sanitize_single_line_untrusted(ap, max_len=180)}{meta_str}]")
                     if seen_img_from_b64:
                         seen_img_from_b64 = False
                         continue
                     data_url = str(att.get("data_url") or "").strip()
                     if data_url.startswith("data:image/") and ";base64," in data_url:
-                        extra_content_parts.append({"type": "image_url", "image_url": {"url": data_url}})
+                        if len(data_url) <= _MAX_INLINE_IMG_DATA_URL_CHARS:
+                            extra_content_parts.append({"type": "image_url", "image_url": {"url": data_url}})
                     elif ap:
                         try:
                             p_obj = Path(ap)
@@ -2670,15 +2944,16 @@ class HybridBrain:
                                 eff_mime = mime if mime.startswith("image/") else _RASTER_MIMES.get(suffix, "image/png")
                                 b64_s = _read_attachment_b64_cached(str(p_obj.resolve()), int(st.st_mtime_ns), int(st.st_size))
                                 extra_content_parts.append({"type": "image_url", "image_url": {"url": f"data:{eff_mime};base64,{b64_s}"}})
-                        except OSError:
+                        except (OSError, ValueError):
                             pass
                     continue
 
                 if is_pdf:
-                    att_notes.append(f"- [PDF: {name or ap} at {ap or 'uploaded'}]")
+                    att_notes.append(f"- [PDF: {name or _sanitize_single_line_untrusted(ap, max_len=180)} at {_sanitize_single_line_untrusted(ap or 'uploaded', max_len=180)}]")
                     data_url = str(att.get("data_url") or "").strip()
                     if data_url.startswith("data:application/pdf;base64,"):
-                        extra_content_parts.append({"type": "file", "file": {"filename": name or "doc.pdf", "file_data": data_url}})
+                        if len(data_url) <= _MAX_INLINE_PDF_DATA_URL_CHARS:
+                            extra_content_parts.append({"type": "file", "file": {"filename": name or "doc.pdf", "file_data": data_url}})
                     elif ap:
                         try:
                             p_obj = Path(ap)
@@ -2688,12 +2963,12 @@ class HybridBrain:
                                 extra_content_parts.append(
                                     {"type": "file", "file": {"filename": name or p_obj.name, "file_data": f"data:application/pdf;base64,{b64_pdf}"}}
                                 )
-                        except OSError:
+                        except (OSError, ValueError):
                             pass
                     continue
 
                 if is_audio and ap:
-                    att_notes.append(f"- [Audio: {name or ap} at {ap}]")
+                    att_notes.append(f"- [Audio: {name or _sanitize_single_line_untrusted(ap, max_len=180)} at {_sanitize_single_line_untrusted(ap, max_len=180)}]")
                     try:
                         p_obj = Path(ap)
                         st = p_obj.stat()
@@ -2701,7 +2976,7 @@ class HybridBrain:
                             fmt = _AUDIO_MIMES.get(suffix, "wav")
                             b64_aud = _read_attachment_b64_cached(str(p_obj.resolve()), int(st.st_mtime_ns), int(st.st_size))
                             extra_content_parts.append({"type": "input_audio", "input_audio": {"data": b64_aud, "format": fmt}})
-                    except OSError:
+                    except (OSError, ValueError):
                         pass
                     continue
 
@@ -2713,13 +2988,17 @@ class HybridBrain:
                         st = p_obj.stat()
                         if stat.S_ISREG(st.st_mode) and st.st_size <= _INLINE_TEXT_MAX_BYTES:
                             raw_txt = _read_attachment_text_cached(str(p_obj.resolve()), int(st.st_mtime_ns), int(st.st_size))
-                            att_notes.append(f'<attached_file path="{p_obj}" mime="{mime or "text/plain"}">\n{raw_txt}\n</attached_file>')
-                            inlined = True
-                    except OSError:
+                            if raw_txt is not None and inlined_att_chars + len(raw_txt) <= _MAX_ATTACHMENTS_INLINE_TOTAL_CHARS:
+                                att_notes.append(
+                                    f'<attached_file path="{_sanitize_xml_attr(p_obj)}" mime="{_sanitize_xml_attr(mime or "text/plain", max_len=80)}">\n{raw_txt}\n</attached_file>'
+                                )
+                                inlined_att_chars += len(raw_txt)
+                                inlined = True
+                    except (OSError, ValueError):
                         pass
                 if not inlined:
-                    sz = f", {int(size_val)}B" if isinstance(size_val, (int, float)) and not isinstance(size_val, bool) else ""
-                    att_notes.append(f"- [File: {name or ap} at {ap}{meta_str}{sz}]")
+                    sz = f", {int(size_val)}B" if isinstance(size_val, (int, float)) and not isinstance(size_val, bool) and math.isfinite(float(size_val)) else ""
+                    att_notes.append(f"- [File: {name or _sanitize_single_line_untrusted(ap, max_len=180)} at {_sanitize_single_line_untrusted(ap, max_len=180)}{meta_str}{sz}]")
             if len(att_notes) > 1:
                 lines.extend(att_notes)
 
@@ -3001,7 +3280,8 @@ class HybridBrain:
             if min_floor > 0:
                 max_tokens = max(min_floor, max_tokens)
 
-        timeout_s = max(0.05, float(timeout_override_s)) if timeout_override_s is not None else (self.config.tutor_timeout_s if is_tutor else self.config.timeout_s)
+        default_prov_timeout = _parse_finite_float(self.config.tutor_timeout_s if is_tutor else self.config.timeout_s, 30.0, min_val=0.05)
+        timeout_s = _parse_finite_float(timeout_override_s, default_prov_timeout, min_val=0.05) if timeout_override_s is not None else default_prov_timeout
         req_messages = self._prepare_messages_for_provider(messages, provider=provider, effort=effort, mode=mode)
         payload: dict[str, Any] = {"model": model_name, "messages": req_messages}
         if provider in ("nvidia", "gemini", "deepseek", "anthropic") or (provider == "openai" and model_name.startswith("o")):
@@ -3144,7 +3424,9 @@ class HybridBrain:
                     s_finish_reason = str(ev.get("finish_reason") or "stop")
                     usage = ev.get("usage")
                     if isinstance(usage, (tuple, list)) and len(usage) >= 3:
-                        s_p_tok, s_c_tok, s_hit_tok = int(usage[0]), int(usage[1]), int(usage[2])
+                        s_p_tok = _parse_clamped_int(usage[0], 0, min_val=0)
+                        s_c_tok = _parse_clamped_int(usage[1], 0, min_val=0)
+                        s_hit_tok = _parse_clamped_int(usage[2], 0, min_val=0)
         finally:
             aclose = getattr(stream_iter, "aclose", None)
             if callable(aclose):
@@ -3221,7 +3503,8 @@ class HybridBrain:
                 eff_tier = "fast"
 
             has_backup = len(candidates) > 1
-            eff_total_timeout = max(0.05, float(timeout_override_s)) if timeout_override_s is not None else (self.config.tutor_timeout_s if mode == "tutor" else self.config.timeout_s)
+            default_total_timeout = _parse_finite_float(self.config.tutor_timeout_s if mode == "tutor" else self.config.timeout_s, 30.0, min_val=0.05)
+            eff_total_timeout = _parse_finite_float(timeout_override_s, default_total_timeout, min_val=0.05) if timeout_override_s is not None else default_total_timeout
             short_budget = eff_total_timeout <= 6.0 and has_backup
             deadline = self._monotonic_clock() + eff_total_timeout if short_budget else None
 
@@ -3455,10 +3738,14 @@ class HybridBrain:
         if self.config.local_fallback_policy == "never":
             return False
         if self.config.local_fallback_policy == "always":
-            return bool(self.config.allow_local_in_privacy_mode) if privacy_active else True
+            if privacy_active:
+                return bool(self.config.allow_local_in_privacy_mode) and _is_loopback_url(self.config.ollama_base_url)
+            return True
         if image_b64 is not None:
             return False
-        return bool(self.config.allow_local_in_privacy_mode) if privacy_active else True
+        if privacy_active:
+            return bool(self.config.allow_local_in_privacy_mode) and _is_loopback_url(self.config.ollama_base_url)
+        return True
 
     def _sanitize_diagnostic_preview(self, text: str, *, max_len: int = 160) -> str:
         clean = " ".join(_UNPROMPTED_CTRL_RE.sub(" ", self._scrub_secret(str(text or ""))).split())
@@ -3521,7 +3808,7 @@ class HybridBrain:
         eff_raw_provider = str(raw_provider or self._last_provider_used or self.config.primary_provider).strip().lower()
         prov_label = eff_raw_provider.capitalize()
         if error_kind:
-            eff_kind, eff_detail = str(error_kind), str(error_detail or "")
+            eff_kind, eff_detail = str(error_kind), self._scrub_secret(str(error_detail or ""))
         elif privacy_active and not self.config.allow_local_in_privacy_mode:
             eff_kind, eff_detail = "privacy_paused", "Privacy mode is active; cloud calls are paused."
         elif missing_api_key:
@@ -3762,6 +4049,8 @@ class HybridBrain:
         """Determine whether `tc` can execute safely in parallel inside the current DAG wave."""
         fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
         tname = str(fn.get("name") or "").strip()
+        if tname == "tool_expand":
+            return False, tname, {}, None
         raw_args = str(fn.get("arguments") or "{}")
         try:
             pargs = json.loads(raw_args) if raw_args.strip() else {}
@@ -3891,8 +4180,30 @@ class HybridBrain:
         async def _execute_one(tc_id: str, tool_name: str, parsed_args: dict[str, Any], args_prev: str) -> tuple[ToolResult, dict[str, Any]]:
             t0 = time.monotonic()
             assert registry is not None and tool_ctx is not None
-            result: ToolResult = await registry.execute(tool_name, parsed_args, tool_ctx, approved=False, scope=scope)  # type: ignore[arg-type]
+            try:
+                result: ToolResult = await registry.execute(tool_name, parsed_args, tool_ctx, approved=False, scope=scope)  # type: ignore[arg-type]
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                safe_err = self._scrub_secret(f"{type(exc).__name__}: {exc}")
+                result = ToolResult(
+                    ok=False,
+                    output=json.dumps({"ok": False, "error": safe_err}),
+                    summary=f"error ({type(exc).__name__})",
+                )
             dur_ms = int((time.monotonic() - t0) * 1000)
+            if not result.ok or result.denied:
+                scrubbed_out = self._scrub_secret(str(result.output or ""))
+                scrubbed_sum = self._scrub_secret(str(result.summary or ""))
+                if scrubbed_out != result.output or scrubbed_sum != result.summary:
+                    result = ToolResult(
+                        ok=result.ok,
+                        output=scrubbed_out,
+                        summary=scrubbed_sum,
+                        is_dev_tool=result.is_dev_tool,
+                        image_b64=result.image_b64,
+                        denied=result.denied,
+                    )
             trace = {
                 "trace_id": tc_id,
                 "tool_name": tool_name,
@@ -3946,9 +4257,10 @@ class HybridBrain:
                         failures_this_wave,
                     )
 
-                # Build maximal non-contiguous parallel DAG batch of independent calls
+                # Build maximal contiguous parallel DAG batch without mixing reads and writes or crossing barriers
                 batch: list[tuple[int, str, str, dict[str, Any], str]] = []
                 used_writes: set[str] = set()
+                batch_is_write: bool | None = None
                 probe_calls = calls_used
                 for j in range(idx, n):
                     if consumed[j]:
@@ -3963,9 +4275,11 @@ class HybridBrain:
                         used_write_paths=used_writes,
                     )
                     if not can_par:
-                        if not batch:
-                            break
-                        continue
+                        break
+                    is_write = w_path is not None
+                    if batch_is_write is not None and is_write != batch_is_write:
+                        break
+                    batch_is_write = is_write
                     p_id = str(wave_calls[j].get("id") or f"call_{step_idx}_{j}")
                     if w_path is not None:
                         used_writes.add(w_path)
@@ -4092,8 +4406,8 @@ class HybridBrain:
                     if pre_fail is not None:
                         calls_used += 1
                         tools_executed = True
-                        failures_this_wave.append(f"{tool_name} ({pre_fail.summary or 'precondition failed'})")
-                        tmsg = {"role": "tool", "tool_call_id": tc_id, "content": pre_fail.output}
+                        failures_this_wave.append(f"{tool_name} ({self._scrub_secret(pre_fail.summary or 'precondition failed')})")
+                        tmsg = {"role": "tool", "tool_call_id": tc_id, "content": self._scrub_secret(pre_fail.output)}
                         messages.append(tmsg)
                         step_results.append(tmsg)
                         idx += 1
@@ -4329,6 +4643,7 @@ class HybridBrain:
                             persona_settings=getattr(context, "persona_settings", None),
                             provider_override=str(getattr(context, "provider_override", "") or "").strip() or None,
                             model_override=str(getattr(context, "model_override", "") or "").strip() or None,
+                            key_lane=str(getattr(context, "key_lane", "") or "").strip() or None,
                             stream_mode=bool(getattr(context, "stream_mode", False)) and (callable(on_text_delta) or callable(on_reasoning_delta)),
                             on_text_delta=on_text_delta if bool(getattr(context, "stream_mode", False)) else None,
                             on_reasoning_delta=on_reasoning_delta if bool(getattr(context, "stream_mode", False)) else None,
@@ -4338,6 +4653,23 @@ class HybridBrain:
                         total_p_tok += p_tok
                         total_c_tok += c_tok
                         total_hit_tok += hit_tok
+                    except _TurnCancelledError as ce:
+                        return BrainResponse(
+                            mood="grounded" if context.snark_locked else "chill",
+                            delay_seconds=0.0,
+                            bubble=ce.partial_text,
+                            follow_up_mode="none",
+                            provider=ce.provider or step_provider,
+                            model=ce.model or step_model,
+                            used_vision=used_vision,
+                            prompt_tokens=total_p_tok + ce.usage[0],
+                            completion_tokens=total_c_tok + ce.usage[1],
+                            cache_hit_tokens=total_hit_tok + ce.usage[2],
+                            tool_calls_executed=calls_used,
+                            used_dev_tools=used_dev_tools,
+                            tool_traces=tuple(turn_tool_traces),
+                            cancelled=True,
+                        )
                     except Exception as retry_exc:
                         exc = retry_exc
                     else:
@@ -4384,6 +4716,23 @@ class HybridBrain:
                             total_p_tok += p_tok
                             total_c_tok += c_tok
                             total_hit_tok += hit_tok
+                        except _TurnCancelledError as ce:
+                            return BrainResponse(
+                                mood="grounded" if context.snark_locked else "chill",
+                                delay_seconds=0.0,
+                                bubble=ce.partial_text,
+                                follow_up_mode="none",
+                                provider=ce.provider or step_provider,
+                                model=ce.model or step_model,
+                                used_vision=used_vision,
+                                prompt_tokens=total_p_tok + ce.usage[0],
+                                completion_tokens=total_c_tok + ce.usage[1],
+                                cache_hit_tokens=total_hit_tok + ce.usage[2],
+                                tool_calls_executed=calls_used,
+                                used_dev_tools=used_dev_tools,
+                                tool_traces=tuple(turn_tool_traces),
+                                cancelled=True,
+                            )
                         except Exception as retry_exc:
                             exc = retry_exc
                         else:
@@ -4658,7 +5007,7 @@ class HybridBrain:
                     fp_obj, f_sl, f_el = parsed_f
                     try:
                         fp_key = os.path.normcase(str(fp_obj.resolve()))
-                    except OSError:
+                    except (OSError, ValueError):
                         fp_key = os.path.normcase(str(fp_obj))
                     explicit_file_ranges.setdefault(fp_key, []).append((f_sl, f_el))
                     file_ref_indices.append((idx_r, ref_s))
@@ -5088,8 +5437,18 @@ class HybridBrain:
                         isolate_from_kiri_persona=True,
                         speaker_label=f"{shade_snap['name']} ({shade_snap['title']})",
                     )
-            except Exception:
-                logger.debug("Failed restoring Shade scope for %s in resume_after_approval", shade_id, exc_info=True)
+            except Exception as exc:
+                logger.warning("Failed restoring Shade scope for %s in resume_after_approval: %s", shade_id, self._scrub_secret(str(exc)))
+                return BrainResponse(
+                    mood="grounded" if context.snark_locked else "chill",
+                    delay_seconds=0.0,
+                    bubble=f"Blocked `{pending.tool_name}`: could not restore Shade authority scope for '{shade_id}'.",
+                    follow_up_mode="none",
+                    provider=self.config.primary_provider,
+                    model=self._model_for_provider(self.config.primary_provider, tier=eff_model_tier),
+                    error=self._scrub_secret(f"Failed restoring Shade scope for {shade_id}: {type(exc).__name__}: {exc}"),
+                    error_kind="authority_error",
+                )
 
         messages = list(pending.continuation_messages)
         calls_used = int(pending.calls_used) + 1
@@ -5107,7 +5466,17 @@ class HybridBrain:
             except Exception:
                 pass
         t0 = time.monotonic()
-        approved_res = await eff_registry.execute(pending.tool_name, pending.arguments, tool_ctx, approved=True, scope="chat")
+        try:
+            approved_res = await eff_registry.execute(pending.tool_name, pending.arguments, tool_ctx, approved=True, scope="chat")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            safe_err = self._scrub_secret(f"{type(exc).__name__}: {exc}")
+            approved_res = ToolResult(
+                ok=False,
+                output=json.dumps({"ok": False, "error": safe_err}),
+                summary=f"error ({type(exc).__name__})",
+            )
         app_trace = {
             "trace_id": pending.tool_call_id,
             "tool_name": pending.tool_name,
@@ -5192,7 +5561,11 @@ class HybridBrain:
         if not can_ok or not self._ordered_cloud_providers():
             self.stats["autonomous_fallbacks"] += 1
             return None
-        eff_timeout = max(0.05, float(self.config.autonomous_timeout_s if timeout_s is None else timeout_s))
+        eff_timeout = _parse_finite_float(
+            self.config.autonomous_timeout_s if timeout_s is None else timeout_s,
+            _parse_finite_float(self.config.autonomous_timeout_s, 5.0, min_val=0.05),
+            min_val=0.05,
+        )
         messages = self.build_messages(prompt_text, context=ctx, mode="banter", include_history=False)
         self._autonomous_inflight += 1
         self.stats["autonomous_requests"] += 1
@@ -5254,12 +5627,12 @@ class HybridBrain:
                 self._call_cloud_full(
                     self.build_messages(prompt_text, context=ctx, mode="banter", include_history=False),
                     mode="banter",
-                    timeout_override_s=max(0.05, float(timeout_s)),
+                    timeout_override_s=_parse_finite_float(timeout_s, 5.0, min_val=0.05),
                     effort_override="none",
                     max_tokens_override=-1 if (max_tokens is None or int(max_tokens) <= 0) else max(16, int(max_tokens)),
                     model_tier="fast",
                 ),
-                timeout=max(0.05, float(timeout_s)),
+                timeout=_parse_finite_float(timeout_s, 5.0, min_val=0.05),
             )
             parsed = parse_brain_response(raw_text, snark_locked=bool(ctx.snark_locked))
             return BrainResponse(
