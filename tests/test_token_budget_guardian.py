@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import inspect
 import io
 import json
 from pathlib import Path
+import time
 from typing import Any
 
 import pytest
@@ -15,9 +17,12 @@ from core.shades import (
     DEFAULT_DAILY_SOFT_CAP_TOKENS,
     HeavenlyPrinciples,
     Shade,
+    ShadeBudgetMonitor,
 )
 from core.token_budget import (
     ThrottleLevel,
+    TokenBudget,
+    TokenBudgetGuardian,
     TokenBudgetManager,
     policy_for_level,
     run_cli,
@@ -508,3 +513,316 @@ def test_cli_token_budget_status_and_throttle_shade(tmp_path: Path) -> None:
     )
     assert rc_c == 0
     assert TokenBudgetManager(state_path=state_path).get_shade_status("logos")["manual_throttle"] is None
+
+
+def test_token_budget_dataclass_and_guardian_burn_recording(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = [1_798_192_800.0]  # 2026-12-25T10:00:00Z
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    guardian = TokenBudgetGuardian(
+        default_daily_soft_cap=600_000,
+        per_shade_caps={"logos": 500_000},
+        window_seconds=3600.0,
+        horizon_seconds=7200.0,
+    )
+
+    b0 = guardian.record_burn("logos", 0)
+    assert isinstance(b0, TokenBudget)
+    assert b0.shade_id == "reason"
+    assert b0.daily_soft_cap == 500_000
+    assert b0.tokens_used == 0
+    assert b0.remaining_tokens == 500_000
+    assert b0.utilization_ratio == 0.0
+    assert b0.burn_rate_per_hour == 0.0
+    assert b0.predicted_exhaustion_ts is None
+    assert b0.throttle_factor == 1.0
+
+    # Negative burns are clamped to 0
+    b_neg = guardian.record_burn("reason", -12_345)
+    assert b_neg.tokens_used == 0
+
+    b1 = guardian.record_burn("logos", 50_000)
+    assert b1.tokens_used == 50_000
+    assert b1.remaining_tokens == 450_000
+    assert pytest.approx(b1.utilization_ratio, rel=1e-6) == 0.10
+    assert pytest.approx(b1.burn_rate_per_hour, rel=1e-6) == 50_000.0
+    assert b1.predicted_exhaustion_ts == pytest.approx(clock[0] + 9.0 * 3600.0, rel=1e-6)
+
+    as_dict = b1.to_dict()
+    assert set(as_dict.keys()) >= {
+        "shade_id",
+        "daily_soft_cap",
+        "tokens_used",
+        "burn_rate_per_hour",
+        "predicted_exhaustion_ts",
+        "throttle_factor",
+    }
+
+    # Alias independence: ronova (death) retains default 600K cap
+    b_ronova = guardian.record_burn("ronova", 10_000)
+    assert b_ronova.shade_id == "death"
+    assert b_ronova.daily_soft_cap == 600_000
+    assert b_ronova.tokens_used == 10_000
+
+    # Advance to next UTC day resets tokens_used, history, and throttle
+    guardian.apply_throttle("reason", 0.4, reason="test")
+    assert guardian.get_throttle_factor("reason") == pytest.approx(0.4)
+    clock[0] += 86_400.0
+    b_next_day = guardian.get_budget("logos")
+    assert b_next_day.tokens_used == 0
+    assert b_next_day.burn_rate_per_hour == 0.0
+    assert b_next_day.predicted_exhaustion_ts is None
+    assert b_next_day.throttle_factor == 1.0
+
+
+def test_project_exhaustion_accuracy_under_synthetic_burn_sequences(monkeypatch: pytest.MonkeyPatch) -> None:
+    t0 = 1_798_192_800.0  # 2026-12-25T10:00:00Z
+    clock = [t0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    # 1. Steady burn: 50K at t=0, 600, 1200 -> interval_tokens=100K over 1200s => exact 300,000 tok/h
+    g_steady = TokenBudgetGuardian(default_daily_soft_cap=600_000, window_seconds=3600.0)
+    for step in range(3):
+        clock[0] = t0 + step * 600.0
+        g_steady.record_burn("asmoday", 50_000)
+    b_steady = g_steady.get_budget("asmoday")
+    assert b_steady.tokens_used == 150_000
+    assert b_steady.burn_rate_per_hour == pytest.approx(300_000.0, rel=1e-6)
+    expected_exh = (t0 + 1200.0) + (450_000.0 / 300_000.0) * 3600.0  # +1.5h (5400s)
+    assert g_steady.project_exhaustion("asmoday") == pytest.approx(expected_exh, rel=1e-6)
+
+    # Idle time decays rate smoothly
+    clock[0] = t0 + 2400.0  # span_s = 2400s, interval_tokens = 100K => 150,000 tok/h
+    b_decayed = g_steady.get_budget("asmoday")
+    assert b_decayed.burn_rate_per_hour == pytest.approx(150_000.0, rel=1e-6)
+    assert b_decayed.predicted_exhaustion_ts == pytest.approx(
+        clock[0] + (450_000.0 / 150_000.0) * 3600.0,
+        rel=1e-6,
+    )
+
+    # 2. Moving-average window adapts: high burst ages out leaving slower recent rate
+    clock[0] = t0
+    g_adapt = TokenBudgetGuardian(default_daily_soft_cap=1_000_000, window_seconds=1800.0, window_samples=3)
+    for offset, amt in ((0.0, 200_000), (300.0, 200_000)):
+        clock[0] = t0 + offset
+        g_adapt.record_burn("istaroth", amt)
+    high_rate = g_adapt.get_budget("istaroth").burn_rate_per_hour
+    assert high_rate > 1_000_000.0
+    # After 2200s, both earlier burst samples (t0, t0+300) fall outside the 1800s window
+    clock[0] = t0 + 2200.0
+    assert g_adapt.project_exhaustion("istaroth") is None
+    g_adapt.record_burn("istaroth", 20_000)
+    clock[0] = t0 + 2800.0
+    g_adapt.record_burn("istaroth", 20_000)
+    slow_rate = g_adapt.get_budget("istaroth").burn_rate_per_hour
+    assert slow_rate == pytest.approx(20_000.0 / (600.0 / 3600.0), rel=1e-6)
+    assert slow_rate < high_rate
+
+    # 3. Coincident timestamps never divide by zero
+    clock[0] = t0
+    g_same = TokenBudgetGuardian(default_daily_soft_cap=400_000, window_seconds=3600.0)
+    g_same.record_burn("logos", 50_000)
+    g_same.record_burn("logos", 50_000)
+    b_same = g_same.get_budget("logos")
+    assert b_same.burn_rate_per_hour == pytest.approx(100_000.0, rel=1e-6)
+    assert b_same.predicted_exhaustion_ts == pytest.approx(t0 + 3.0 * 3600.0, rel=1e-6)
+
+    # 4. Already exhausted returns `now`
+    g_same.record_burn("logos", 350_000)
+    assert g_same.project_exhaustion("logos") == pytest.approx(clock[0], rel=1e-6)
+
+
+def test_should_throttle_predictive_before_soft_cap_and_apply_throttle(monkeypatch: pytest.MonkeyPatch) -> None:
+    t0 = 1_798_192_800.0  # 2026-12-25T10:00:00Z
+    clock = [t0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    guardian = TokenBudgetGuardian(
+        default_daily_soft_cap=600_000,
+        window_seconds=3600.0,
+        horizon_seconds=7200.0,  # 2h lookahead
+        warning_utilization_ratio=0.75,
+        min_throttle_factor=0.1,
+    )
+
+    # Safe slow burn: 10K every 600s -> 60K/h, exhaustion in ~9.5h (> 2h window)
+    clock[0] = t0
+    guardian.record_burn("time", 10_000)
+    clock[0] = t0 + 600.0
+    guardian.record_burn("time", 10_000)
+    thr_safe, fac_safe = guardian.should_throttle("time")
+    assert thr_safe is False
+    assert fac_safe == 1.0
+
+    # Rapid burn at ONLY 25% of soft cap (150K / 600K):
+    # 50K at t=0, 600, 1200 -> 300K/h, remaining 450K -> exhaustion in 1.5h (5400s <= 7200s)!
+    clock[0] = t0
+    guardian.record_burn("logos", 50_000)
+    clock[0] = t0 + 600.0
+    guardian.record_burn("logos", 50_000)
+    clock[0] = t0 + 1200.0
+    guardian.record_burn("logos", 50_000)
+    assert guardian.get_budget("logos").utilization_ratio == pytest.approx(0.25, rel=1e-6)
+    thr_1, fac_1 = guardian.should_throttle("logos")
+    assert thr_1 is True
+    assert fac_1 == pytest.approx(5400.0 / 7200.0, rel=1e-4)  # 0.75
+
+    # One more 50K burn at t=1800 -> remaining 400K, rate 300K/h -> exhaustion in 1.333h (4800s)
+    clock[0] = t0 + 1800.0
+    guardian.record_burn("logos", 50_000)
+    thr_2, fac_2 = guardian.should_throttle("logos")
+    assert thr_2 is True
+    assert fac_2 < fac_1
+
+    # apply_throttle persists factor and computes policy receipt
+    rec_soft = guardian.apply_throttle("logos", fac_2, reason="predictive slowdown")
+    assert rec_soft["ok"] is True
+    assert rec_soft["throttled"] is True
+    assert rec_soft["blocked"] is False
+    assert rec_soft["throttle_level"] == ThrottleLevel.SOFT.value
+    assert guardian.get_throttle_factor("logos") == pytest.approx(fac_2, rel=1e-4)
+
+    # Hard factor (<= 0.35) maps to HARD throttle policy
+    rec_hard = guardian.apply_throttle("logos", 0.2, reason="near exhaustion")
+    assert rec_hard["throttle_level"] == ThrottleLevel.HARD.value
+    assert rec_hard["policy"]["rag_top_k"] == 0
+
+    # Resetting factor back to 1.0 clears throttle
+    rec_clear = guardian.apply_throttle("logos", 1.0)
+    assert rec_clear["throttled"] is False
+    assert rec_clear["throttle_level"] == ThrottleLevel.NONE.value
+
+    # Exhausted budget returns (True, 0.0) and apply_throttle(0.0) -> BLOCKED
+    guardian.record_burn("logos", 400_000)
+    thr_exh, fac_exh = guardian.should_throttle("logos")
+    assert thr_exh is True
+    assert fac_exh == 0.0
+    rec_blk = guardian.apply_throttle("logos", fac_exh, reason="exhausted")
+    assert rec_blk["blocked"] is True
+    assert rec_blk["throttle_level"] == ThrottleLevel.BLOCKED.value
+
+
+@pytest.mark.asyncio
+async def test_shade_budget_monitor_mixin_and_shades_integration(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    t0 = 1_798_192_800.0  # 2026-12-25T10:00:00Z
+    clock = [t0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    # Shade inherits ShadeBudgetMonitor mixin
+    assert issubclass(Shade, ShadeBudgetMonitor)
+
+    # Existing reasoning method signatures are preserved (no breaking required args)
+    invoke_sig = inspect.signature(HeavenlyPrinciples.invoke_shade)
+    assert list(invoke_sig.parameters.keys())[:3] == ["self", "shade_id", "task"]
+    ctx_sig = inspect.signature(Shade.assemble_context)
+    assert "task" in ctx_sig.parameters and "tokens_requested" in ctx_sig.parameters
+
+    # 1. Standalone ShadeBudgetMonitor pre/post-reasoning lifecycle
+    guardian = TokenBudgetGuardian(
+        default_daily_soft_cap=100_000,
+        window_seconds=3600.0,
+        horizon_seconds=7200.0,
+    )
+
+    class _DummyShade(ShadeBudgetMonitor):
+        shade_id = "space"
+
+        def __init__(self, g: TokenBudgetGuardian) -> None:
+            self._budget_guardian = g
+
+    dummy = _DummyShade(guardian)
+    pre0 = dummy.pre_reasoning_budget_check()
+    assert pre0["should_throttle"] is False
+    assert pre0["throttle_factor"] == 1.0
+
+    # Two rapid burns predict exhaustion within 2h while still well under soft cap (40K / 100K)
+    dummy.post_reasoning_budget_record(20_000, ts=t0)
+    clock[0] = t0 + 600.0
+    post1 = dummy.post_reasoning_budget_record(20_000, ts=t0 + 600.0)
+    assert post1["recorded"] is True
+    assert post1["should_throttle"] is True
+    assert post1["throttle_factor"] < 1.0
+
+    pre1 = dummy.pre_reasoning_budget_check()
+    assert pre1["throttled"] is True
+    assert pre1["throttle_factor"] < 1.0
+
+    # Exhausted budget clamps essential override above 0.0
+    guardian.record_burn("space", 60_000)
+    pre_ess = dummy.pre_reasoning_budget_check(essential=True)
+    assert pre_ess["essential_override"] is True
+    assert pre_ess["blocked"] is False
+    assert pre_ess["throttle_factor"] >= 0.25
+
+    # 2. Shade.assemble_context enforces predictive pre-cap throttling when guardian is attached
+    g_ctx = TokenBudgetGuardian(default_daily_soft_cap=600_000, window_seconds=3600.0, horizon_seconds=7200.0)
+    bm_ctx = TokenBudgetManager(default_daily_cap=600_000, soft_threshold_ratio=0.75, hard_threshold_ratio=0.95)
+    clock[0] = t0
+    g_ctx.record_burn("logos", 50_000)
+    bm_ctx.record_burn("logos", 50_000)
+    clock[0] = t0 + 600.0
+    g_ctx.record_burn("logos", 50_000)
+    bm_ctx.record_burn("logos", 50_000)
+    clock[0] = t0 + 1200.0
+    g_ctx.record_burn("logos", 50_000)
+    bm_ctx.record_burn("logos", 50_000)
+
+    shade_pred = Shade("logos", budget_manager=bm_ctx, budget_guardian=g_ctx)
+    seen_top_k: list[int] = []
+    res_ctx = shade_pred.assemble_context(
+        task="Reason about invariants",
+        rag_retriever=lambda _q, k: (seen_top_k.append(k) or [f"c{i}" for i in range(k)]),
+        tokens_requested=1_000,
+    )
+    assert res_ctx["ok"] is True
+    assert res_ctx["rag_throttled"] is True
+    assert res_ctx["throttle_level"] == ThrottleLevel.SOFT.value
+    assert seen_top_k[-1] <= 2  # throttled at 25% of soft cap!
+    assert res_ctx["predictive_post_record"]["recorded"] is True
+
+    # 3. HeavenlyPrinciples integration: soft_cap summary, economy status, and invoke_shade pre-cap throttle
+    hp = HeavenlyPrinciples(state_path=tmp_path / "hp_pred.json")
+    clock[0] = t0
+    hp.record_shade_token_usage("logos", input_tokens=50_000, execution_source="private_accord")
+    clock[0] = t0 + 600.0
+    hp.record_shade_token_usage("logos", input_tokens=50_000, execution_source="private_accord")
+    clock[0] = t0 + 1200.0
+    rec = hp.record_shade_token_usage("logos", input_tokens=50_000, execution_source="private_accord")
+    assert rec["throttle_factor"] < 1.0
+    assert rec["predicted_exhaustion_ts"] is not None
+
+    sc = hp.get_shade("logos")["soft_cap"]
+    assert sc["over_daily_soft_cap"] is False
+    assert sc["burn_rate_per_hour"] == pytest.approx(300_000.0, rel=1e-6)
+    assert sc["predicted_exhaustion_ts"] is not None
+    assert sc["predictive_throttle_factor"] < 1.0
+
+    econ = hp.get_economy_status()
+    assert "predictive_guardian" in econ
+    assert "reason" in econ["predictive_guardian"]["throttled_shades"]
+
+    # Non-essential background invoke_shade succeeds under predictive throttle & updates runner burn
+    inv_res = await hp.invoke_shade(
+        "logos",
+        "Check routine status",
+        execution_source="autonomous_pulse",
+        requester="reason",
+        runner=lambda *_a: {"reply": '<shade-stance stance="obey"/>Checked.', "tokens_used": 1_500, "ok": True},
+    )
+    assert inv_res["ok"] is True
+    assert hp.token_budget_guardian.get_budget("logos").tokens_used == 151_500
+
+    # Essential remediation workload bypasses predictive blocking even past soft cap
+    hp.record_shade_token_usage("logos", input_tokens=500_000, execution_source="private_accord")
+    ess_res = await hp.invoke_shade(
+        "logos",
+        "Fix critical SyntaxError regression",
+        execution_source="remediation",
+        requester="heavenly_principles",
+        runner=lambda *_a: '<shade-stance stance="obey"/>Fixed.',
+    )
+    assert ess_res["ok"] is True
+    assert "Fixed." in ess_res["reply"]
