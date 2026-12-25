@@ -2593,6 +2593,55 @@ class HybridBrain:
         return self.config.gemini_tutor_reasoning_effort if mode == "tutor" else self.config.gemini_banter_reasoning_effort
 
     @staticmethod
+    def _is_vlm_safety_screening_error(exc: Exception) -> bool:
+        if not isinstance(exc, httpx.HTTPStatusError) or exc.response is None:
+            return False
+        if exc.response.status_code not in (500, 502, 503, 504):
+            return False
+        body = (exc.response.text or "").lower()
+        return "content safety" in body or "safety screening" in body
+
+    @staticmethod
+    def _messages_have_image_url(messages: Sequence[Mapping[str, Any]]) -> bool:
+        for msg in messages:
+            content = msg.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, Mapping) and part.get("type") == "image_url":
+                        return True
+        return False
+
+    @staticmethod
+    def _strip_image_url_parts(messages: Sequence[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+        out: list[dict[str, Any]] = []
+        removed = 0
+        for raw_m in messages:
+            msg = dict(raw_m)
+            content = msg.get("content")
+            if isinstance(content, list):
+                new_parts: list[Any] = []
+                msg_removed = 0
+                for part in content:
+                    if isinstance(part, Mapping) and part.get("type") == "image_url":
+                        removed += 1
+                        msg_removed += 1
+                    else:
+                        new_parts.append(part)
+                if msg_removed > 0:
+                    new_parts.append(
+                        {
+                            "type": "text",
+                            "text": "[Image omitted: upstream VLM content safety screening temporarily unavailable]",
+                        }
+                    )
+                if len(new_parts) == 1 and isinstance(new_parts[0], Mapping) and new_parts[0].get("type") == "text":
+                    msg["content"] = str(new_parts[0].get("text") or "")
+                else:
+                    msg["content"] = new_parts
+            out.append(msg)
+        return out, removed
+
+    @staticmethod
     def _prepare_messages_for_effort(messages: Sequence[Mapping[str, Any]], *, effort: str) -> list[dict[str, Any]]:
         copied: list[dict[str, Any]] = []
         eff_low = str(effort or "none").strip().lower()
@@ -4075,6 +4124,52 @@ class HybridBrain:
                         exc = retry_exc
                     else:
                         exc = None  # type: ignore[assignment]
+                # Upstream VLM image safety-screening HTTP 5xx recovery: strip image_url parts and retry once text-only
+                if (
+                    exc is not None
+                    and self._is_vlm_safety_screening_error(exc)
+                    and self._messages_have_image_url(step_messages)
+                ):
+                    stripped_step, removed_imgs = self._strip_image_url_parts(step_messages)
+                    if removed_imgs > 0:
+                        logger.warning(
+                            "Upstream VLM safety screening unavailable; retrying text-only after omitting %d image(s).",
+                            removed_imgs,
+                        )
+                        messages, _ = self._strip_image_url_parts(messages)
+                        step_messages = stripped_step
+                        used_vision = False
+                        try:
+                            step_provider, step_model, content, tool_calls, reasoning_content, p_tok, c_tok, hit_tok = await self._call_cloud_full(
+                                step_messages,
+                                mode=mode,
+                                timeout_override_s=timeout_override_s,
+                                effort_override=current_effort,
+                                max_tokens_override=self._resolve_turn_max_tokens(mode=mode, surface=eff_surface, is_worker=is_worker),
+                                tools=step_tools,
+                                tool_choice=tool_choice,
+                                allow_json_mode=False,
+                                affect_modulation=None if is_worker else eff_mod,
+                                surface=eff_surface,
+                                is_worker=is_worker,
+                                model_tier=eff_model_tier,
+                                persona_settings=getattr(context, "persona_settings", None),
+                                provider_override=str(getattr(context, "provider_override", "") or "").strip() or None,
+                                model_override=str(getattr(context, "model_override", "") or "").strip() or None,
+                                key_lane=str(getattr(context, "key_lane", "") or "").strip() or None,
+                                stream_mode=bool(getattr(context, "stream_mode", False)) and (callable(on_text_delta) or callable(on_reasoning_delta)),
+                                on_text_delta=on_text_delta if bool(getattr(context, "stream_mode", False)) else None,
+                                on_reasoning_delta=on_reasoning_delta if bool(getattr(context, "stream_mode", False)) else None,
+                                on_meta=on_meta if (bool(getattr(context, "stream_mode", False)) and not is_worker) else None,
+                                cancel_event=cancel_ev,
+                            )
+                            total_p_tok += p_tok
+                            total_c_tok += c_tok
+                            total_hit_tok += hit_tok
+                        except Exception as retry_exc:
+                            exc = retry_exc
+                        else:
+                            exc = None  # type: ignore[assignment]
                 if exc is not None:
                     logger.warning("Cloud agent loop failed (%s) at step=%d: %s", self._last_provider_used, step, self._scrub_secret(str(exc)))
                     step0_needs_tools = bool(step == 0 and allow_tools and _looks_like_tool_request(user_text))

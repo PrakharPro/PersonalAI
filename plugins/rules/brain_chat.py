@@ -555,6 +555,16 @@ _VISION_TRIGGERS: tuple[str, ...] = (
     "/see",
     "/vision",
 )
+_VISION_SLASH_RE = re.compile(r"(?:^|\s)/(?:see|vision)(?:$|\s|[.,!?:;])")
+
+
+def _matches_vision_trigger(low: str) -> bool:
+    for tok in _VISION_TRIGGERS:
+        if tok.startswith("/"):
+            continue
+        if tok in low:
+            return True
+    return bool(_VISION_SLASH_RE.search(low))
 _TUTOR_TRIGGERS: tuple[str, ...] = (
     "/tutor ",
     "tutor:",
@@ -608,7 +618,7 @@ def classify_quick_reply(
     """Classify explicit /slash commands only; natural language always reaches the LLM directly."""
     raw = str(text or "").strip()
     low = raw.lower()
-    needs_vision = bool(include_vision_flag) or any(tok in low for tok in _VISION_TRIGGERS)
+    needs_vision = bool(include_vision_flag) or _matches_vision_trigger(low)
 
     # Strictly intercept explicit slash commands (never hijack bare words like "done", "chill", "stuck", "break")
     if raw.startswith("/"):
