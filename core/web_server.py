@@ -8151,6 +8151,79 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
+    async def api_celestia_shade_conclaves(request: Request) -> JSONResponse:
+        hp = _get_heavenly_principles(wctx)
+        if hp is None:
+            return JSONResponse({"ok": False, "error": "HeavenlyPrinciples unavailable"}, status_code=503)
+        shade_id = str(request.path_params.get("shade_id") or "").strip()
+        raw_limit = request.query_params.get("limit")
+        limit = 25
+        if raw_limit is not None:
+            try:
+                limit = int(raw_limit)
+            except (TypeError, ValueError):
+                limit = 25
+        conclave = _get_shade_conclave(wctx)
+        try:
+            from core.shade_dossier import get_shade_conclave_membership
+
+            data = get_shade_conclave_membership(
+                shade_id,
+                hp=hp,
+                conclave=conclave,
+                limit=limit,
+            )
+            return JSONResponse(_to_jsonable(data))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def api_celestia_shade_influence(request: Request) -> JSONResponse:
+        hp = _get_heavenly_principles(wctx)
+        if hp is None:
+            return JSONResponse({"ok": False, "error": "HeavenlyPrinciples unavailable"}, status_code=503)
+        shade_id = str(request.path_params.get("shade_id") or "").strip()
+        conclave_id = str(request.query_params.get("conclave_id") or "").strip() or None
+        raw_limit = request.query_params.get("limit")
+        limit = 25
+        if raw_limit is not None:
+            try:
+                limit = int(raw_limit)
+            except (TypeError, ValueError):
+                limit = 25
+        conclave = _get_shade_conclave(wctx)
+        try:
+            from core.shade_dossier import get_shade_conclave_membership
+
+            data = get_shade_conclave_membership(
+                shade_id,
+                hp=hp,
+                conclave=conclave,
+                limit=limit,
+            )
+            scores = data["influence_scores"]
+            if conclave_id:
+                scores = [s for s in scores if s.get("conclave_id") == conclave_id]
+            return JSONResponse(
+                _to_jsonable(
+                    {
+                        "ok": True,
+                        "shade_id": data["shade_id"],
+                        "alias": data["alias"],
+                        "name": data["name"],
+                        "total_conclaves": data["total_conclaves"],
+                        "filtered_conclave_id": conclave_id,
+                        "average_influence": data["average_influence"],
+                        "latest_influence": data["latest_influence"],
+                        "peak_influence": data["peak_influence"],
+                        "peak_conclave_id": data["peak_conclave_id"],
+                        "influence_trend": data["influence_trend"],
+                        "scores": scores,
+                    }
+                )
+            )
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
     async def api_shades_decree(request: Request) -> JSONResponse:
         hp = _get_heavenly_principles(wctx)
         if hp is None:
@@ -9083,6 +9156,8 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/shades/{shade_id}/conversation", api_shades_conversation, methods=["GET", "DELETE"]),
         Route("/api/shades/{shade_id}/dossier", api_shades_dossier, methods=["GET"]),
         Route("/api/shades/{shade_id}/invoke", api_shades_invoke, methods=["POST"]),
+        Route("/api/celestia/shade/{shade_id}/conclaves", api_celestia_shade_conclaves, methods=["GET"]),
+        Route("/api/celestia/shade/{shade_id}/influence", api_celestia_shade_influence, methods=["GET"]),
         Route("/api/celestia/autonomy/status", api_celestia_autonomy_status, methods=["GET"]),
         Route("/api/celestia/autonomy/config", api_celestia_autonomy_config, methods=["PATCH"]),
         Route("/api/celestia/autonomy/oversight", api_celestia_autonomy_oversight, methods=["POST"]),
