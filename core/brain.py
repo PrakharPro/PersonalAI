@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from functools import lru_cache
 import json
 import logging
 import math
@@ -13,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -174,6 +176,30 @@ _LEAKED_TOOL_TOKENS_TAIL_RE = re.compile(
     r"<[|｜]+tool[_▁ ]?calls?[_▁ ]?begin[|｜]+[\s\S]*$",
     flags=re.IGNORECASE,
 )
+_LEAKED_TOOL_CODE_PAIR_RE = re.compile(
+    r"<tool_code\b[^>]*>[\s\S]*?</tool_code>\s*",
+    flags=re.IGNORECASE,
+)
+_LEAKED_TOOL_CODE_TAIL_RE = re.compile(
+    r"<tool_code\b[^>]*>[\s\S]*$",
+    flags=re.IGNORECASE,
+)
+_LEAKED_TOOL_CODE_CLOSE_RE = re.compile(
+    r"</tool_code>\s*",
+    flags=re.IGNORECASE,
+)
+_LEAKED_TRIPLE_TOOL_CALL_PAIR_RE = re.compile(
+    r"<<<\s*(?:SYSTEM_)?TOOL_CALL\s*>{2,3}[\s\S]*?(?:<<<\s*(?:END_(?:SYSTEM_)?TOOL_CALL|/(?:SYSTEM_)?TOOL_CALL|(?:SYSTEM_)?TOOL_CALL_END|END)\s*>{2,3}|</(?:SYSTEM_)?TOOL_CALL>)\s*",
+    flags=re.IGNORECASE,
+)
+_LEAKED_TRIPLE_TOOL_CALL_TAIL_RE = re.compile(
+    r"<<<\s*(?:SYSTEM_)?TOOL_CALL\s*>{2,3}[\s\S]*$",
+    flags=re.IGNORECASE,
+)
+_LEAKED_TRIPLE_TOOL_CALL_CLOSE_RE = re.compile(
+    r"(?:<<<\s*(?:END_(?:SYSTEM_)?TOOL_CALL|/(?:SYSTEM_)?TOOL_CALL|(?:SYSTEM_)?TOOL_CALL_END)\s*>{2,3}|</(?:SYSTEM_)?TOOL_CALL>)\s*",
+    flags=re.IGNORECASE,
+)
 _NEMOTRON_CALL_PAIR_RE = re.compile(
     r"<\|open\|>\s*call\b[\s\S]*?<\|close\|>\s*call(?:\s*<\|sep\|>)?",
     flags=re.IGNORECASE,
@@ -200,10 +226,21 @@ _THINK_BLOCK_RE = re.compile(
 )
 _THINK_TAG_ONLY_RE = re.compile(r"</?think\b[^>]*>", flags=re.IGNORECASE)
 _SHADE_STANCE_COUNT_RE = re.compile(r"<shade-stance\b[^>]*\/?>", flags=re.IGNORECASE)
+_KIRI_META_COUNT_RE = re.compile(r"<kiri-meta\b[^>]*\/?>", flags=re.IGNORECASE)
 _TRAILING_REPEAT_BLOCK_RE = re.compile(r"(.{18,140}?)\1{3,}$", flags=re.DOTALL)
 _STREAM_CTRL_PREFIXES: Final[tuple[str, ...]] = (
     "<kiri-meta",
     "<shade-stance",
+    "<tool_code",
+    "</tool_code",
+    "<<<tool_call",
+    "<<<system_tool_call",
+    "<<<end_tool_call",
+    "<<<end_system_tool_call",
+    "<<</tool_call",
+    "<<</system_tool_call",
+    "<<<tool_call_end",
+    "<<<system_tool_call_end",
     "<think",
     "</think",
     "<|",
@@ -241,6 +278,15 @@ _INLINE_PDF_MAX_BYTES: Final[int] = 15 * 1024 * 1024
 _FILE_REF_SLICE_RE = re.compile(r"^(.+?):(\d+)(?:-(\d+))?$")
 _DISJOINT_SAFE_WRITE_TOOLS: Final[frozenset[str]] = frozenset({"fs_write", "fs_edit"})
 _COMPACT_TRIGGER_CHARS: Final[int] = 140_000
+_MAX_RAG_BLOCK_CHARS: Final[int] = 8_000
+_MAX_CONTEXT_REFS_TOTAL_CHARS: Final[int] = 32_000
+_INTERNAL_DIRECTIVE_PREFIXES: Final[tuple[str, ...]] = (
+    "[ACTIVE CHAMPION DIRECTIVE",
+    "[USER TWIN ",
+    "[VAGUS NEUROMODULATION",
+    "[LEARNED EXPERIENCE",
+    "[EXPERIENCE ",
+)
 
 
 def _strip_leaked_tool_markup(text: Any) -> str:
@@ -251,6 +297,12 @@ def _strip_leaked_tool_markup(text: Any) -> str:
     cleaned = _LEAKED_DSML_TAIL_RE.sub("", cleaned)
     cleaned = _LEAKED_TOOL_TOKENS_PAIR_RE.sub("", cleaned)
     cleaned = _LEAKED_TOOL_TOKENS_TAIL_RE.sub("", cleaned)
+    cleaned = _LEAKED_TOOL_CODE_PAIR_RE.sub("", cleaned)
+    cleaned = _LEAKED_TOOL_CODE_TAIL_RE.sub("", cleaned)
+    cleaned = _LEAKED_TOOL_CODE_CLOSE_RE.sub("", cleaned)
+    cleaned = _LEAKED_TRIPLE_TOOL_CALL_PAIR_RE.sub("", cleaned)
+    cleaned = _LEAKED_TRIPLE_TOOL_CALL_TAIL_RE.sub("", cleaned)
+    cleaned = _LEAKED_TRIPLE_TOOL_CALL_CLOSE_RE.sub("", cleaned)
     cleaned = _NEMOTRON_CALL_PAIR_RE.sub("", cleaned)
     cleaned = _NEMOTRON_SUB_PAIR_RE.sub("", cleaned)
     cleaned = _NEMOTRON_CALL_TAIL_RE.sub("", cleaned)
@@ -268,6 +320,8 @@ def _detect_degenerate_stream_loop(raw_text: str) -> tuple[bool, str]:
         return (False, "")
     if len(_SHADE_STANCE_COUNT_RE.findall(txt)) >= 4:
         return (True, _SHADE_STANCE_COUNT_RE.sub("", txt).strip())
+    if len(_KIRI_META_COUNT_RE.findall(txt)) >= 4:
+        return (True, _KIRI_META_COUNT_RE.sub("", txt).strip())
     non_empty = [ln.strip() for ln in txt.splitlines() if ln.strip()]
     if len(non_empty) >= 5:
         tail_5 = non_empty[-5:]
@@ -829,7 +883,7 @@ class StreamTextFilter:
         self._emitted_text: list[str] = []
         self._unwrap_json = unwrap_json_envelope
         self._native_pending: str = ""
-        self._in_ignored_block: str = ""  # "" | "think" | "nemotron_call" | "nemotron_sub" | "dsml" | "tool_begin"
+        self._in_ignored_block: str = ""  # "" | "think" | "nemotron_call" | "nemotron_sub" | "dsml" | "tool_begin" | "tool_code" | "triple_tool_call"
 
     @property
     def raw_buffer(self) -> str:
@@ -870,6 +924,14 @@ class StreamTextFilter:
                     end_m = re.search(r"<\|close\|>\s*(?:argument|thought)(?:\s*<\|sep\|>)?", data, flags=re.IGNORECASE)
                 elif kind == "dsml":
                     end_m = re.search(r"</[|｜]+DSML[|｜]+\s*(?:function_calls|calls)\s*>", data, flags=re.IGNORECASE)
+                elif kind == "tool_code":
+                    end_m = re.search(r"</tool_code>\s*", data, flags=re.IGNORECASE)
+                elif kind == "triple_tool_call":
+                    end_m = re.search(
+                        r"(?:<<<\s*(?:END_(?:SYSTEM_)?TOOL_CALL|/(?:SYSTEM_)?TOOL_CALL|(?:SYSTEM_)?TOOL_CALL_END|END)\s*>{2,3}|</(?:SYSTEM_)?TOOL_CALL>)\s*",
+                        data,
+                        flags=re.IGNORECASE,
+                    )
                 else:
                     end_m = re.search(r"<[|｜]+tool[_▁ ]?calls?[_▁ ]?end[|｜]+>", data, flags=re.IGNORECASE)
                 if end_m is None:
@@ -912,6 +974,24 @@ class StreamTextFilter:
             if m_tbegin:
                 self._in_ignored_block = "tool_begin"
                 data = data[m_tbegin.end():]
+                continue
+            m_tool_code = re.match(r"^<tool_code\b[^>]*>", data, flags=re.IGNORECASE)
+            if m_tool_code:
+                self._in_ignored_block = "tool_code"
+                data = data[m_tool_code.end():]
+                continue
+            m_triple_open = re.match(r"^<<<\s*(?:SYSTEM_)?TOOL_CALL\s*>{2,3}", data, flags=re.IGNORECASE)
+            if m_triple_open:
+                self._in_ignored_block = "triple_tool_call"
+                data = data[m_triple_open.end():]
+                continue
+            m_tool_code_close = _LEAKED_TOOL_CODE_CLOSE_RE.match(data)
+            if m_tool_code_close:
+                data = data[m_tool_code_close.end():]
+                continue
+            m_triple_close = _LEAKED_TRIPLE_TOOL_CALL_CLOSE_RE.match(data)
+            if m_triple_close:
+                data = data[m_triple_close.end():]
                 continue
             m_frame = _NEMOTRON_FRAME_RE.match(data)
             if m_frame:
@@ -1306,8 +1386,13 @@ def parse_brain_response(
             raise ValueError("Malformed JSON response envelope: missing bubble")
 
     body, meta_mood, meta_follow = _strip_meta_prefix(text, default_mood=safe_default_mood)
+    had_stray_meta = bool(_KIRI_META_COUNT_RE.search(body))
+    if had_stray_meta:
+        body = _KIRI_META_COUNT_RE.sub("", body)
     clean_body = _strip_leaked_tool_markup(body.strip())
     if not clean_body:
+        if had_stray_meta or _META_TAG_RE.match(text):
+            raise ValueError("Empty brain response")
         clean_body = text
     return {
         "subvocal": "",
@@ -1444,14 +1529,48 @@ def _extract_tool_target_path(tool_name: str, args: Mapping[str, Any], workspace
         return os.path.normcase(str(p))
 
 
-def _hydrate_context_ref(ref: str, *, workspace_path: str = "") -> str:
-    """Pre-hydrate `@file[:start-end]` references on Turn 0 to eliminate redundant `fs_read` round-trips."""
+@lru_cache(maxsize=128)
+def _read_context_file_slice_cached(
+    resolved_path: str,
+    mtime_ns: int,
+    size_bytes: int,
+    start_ln: int,
+    end_ln: int,
+) -> tuple[int, str] | None:
+    del mtime_ns, size_bytes
+    lines = Path(resolved_path).read_text(encoding="utf-8", errors="replace").splitlines()
+    actual_end = min(len(lines), end_ln)
+    sliced = "\n".join(lines[start_ln - 1 : actual_end])
+    if len(sliced) > 24_000:
+        return None
+    return actual_end, sliced
+
+
+@lru_cache(maxsize=16)
+def _read_attachment_b64_cached(resolved_path: str, mtime_ns: int, size_bytes: int) -> str:
+    del mtime_ns, size_bytes
+    return base64.b64encode(Path(resolved_path).read_bytes()).decode("ascii")
+
+
+@lru_cache(maxsize=64)
+def _read_attachment_text_cached(resolved_path: str, mtime_ns: int, size_bytes: int) -> str:
+    del mtime_ns, size_bytes
+    return Path(resolved_path).read_text(encoding="utf-8", errors="replace")
+
+
+def _parse_file_context_ref(ref: str, *, workspace_path: str = "") -> tuple[Path, int, int] | None:
+    """Parse an `@file[:start-end]` reference into `(path, start_line, end_line)`, or None if not a file ref."""
     clean = str(ref or "").strip()
     if not clean:
-        return ""
-    if clean.startswith(("[", "http://", "https://", "window:", "tab:", "skill:", "artifact:")):
-        return f"- {clean}"
+        return None
+    if clean.startswith(("[", "<context_file", "<attached_file", "http://", "https://", "window:", "tab:", "skill:", "artifact:")):
+        return None
+    low = clean.lower()
+    if low in ("@codebase", "codebase", "@docs", "docs"):
+        return None
     raw_target = clean.lstrip("@").strip()
+    if not raw_target:
+        return None
     m = _FILE_REF_SLICE_RE.match(raw_target)
     if m and not (len(raw_target) >= 2 and raw_target[1] == ":" and raw_target[0].isalpha() and m.end(1) == 1):
         path_str = m.group(1)
@@ -1460,18 +1579,85 @@ def _hydrate_context_ref(ref: str, *, workspace_path: str = "") -> str:
     else:
         path_str = raw_target
         start_ln, end_ln = 1, 250
+    p = Path(os.path.expanduser(path_str))
+    if not p.is_absolute() and workspace_path:
+        p = Path(workspace_path) / p
+    return p, start_ln, end_ln
+
+
+def _hydrate_context_ref(ref: str, *, workspace_path: str = "") -> str:
+    """Pre-hydrate `@file[:start-end]` references on Turn 0 with mtime/size-keyed LRU caching."""
+    clean = str(ref or "").strip()
+    if not clean:
+        return ""
+    if clean.startswith(("[", "<context_file", "<attached_file")):
+        return clean
+    if clean.startswith(("http://", "https://", "window:", "tab:", "skill:", "artifact:")):
+        return f"- {clean}"
+    parsed = _parse_file_context_ref(clean, workspace_path=workspace_path)
+    if parsed is None:
+        return f"- {clean}"
+    p, start_ln, end_ln = parsed
     try:
-        p = Path(os.path.expanduser(path_str))
-        if not p.is_absolute() and workspace_path:
-            p = Path(workspace_path) / p
-        if p.is_file() and p.stat().st_size <= _INLINE_TEXT_MAX_BYTES * 4:
-            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-            sliced = "\n".join(lines[start_ln - 1 : min(len(lines), end_ln)])
-            if len(sliced) <= 24_000:
-                return f'<context_file path="{p}" lines="{start_ln}-{min(len(lines), end_ln)}">\n{sliced}\n</context_file>'
+        st = p.stat()
+        if stat.S_ISREG(st.st_mode) and st.st_size <= _INLINE_TEXT_MAX_BYTES * 4:
+            resolved_key = str(p.resolve())
+            cached = _read_context_file_slice_cached(
+                resolved_key,
+                int(st.st_mtime_ns),
+                int(st.st_size),
+                start_ln,
+                end_ln,
+            )
+            if cached is not None:
+                actual_end, sliced = cached
+                return f'<context_file path="{p}" lines="{start_ln}-{actual_end}">\n{sliced}\n</context_file>'
     except OSError:
         pass
     return f"- {clean}"
+
+
+def _assemble_context_ref_blocks(
+    refs: Sequence[str],
+    *,
+    workspace_path: str = "",
+    max_total_chars: int = _MAX_CONTEXT_REFS_TOTAL_CHARS,
+) -> list[str]:
+    """Hydrate, deduplicate, and budget-cap Turn-0 context refs while preserving internal directives."""
+    hydrated: list[str] = []
+    seen: set[str] = set()
+    for r in refs:
+        block = _hydrate_context_ref(str(r), workspace_path=workspace_path)
+        if not block or block in seen:
+            continue
+        seen.add(block)
+        hydrated.append(block)
+    if not hydrated:
+        return []
+    directive_chars = sum(len(b) for b in hydrated if b.startswith(_INTERNAL_DIRECTIVE_PREFIXES))
+    non_dir_budget = max(0, int(max_total_chars) - directive_chars)
+    used_non_dir = 0
+    truncated_non_dir = False
+    out: list[str] = []
+    for b in hydrated:
+        if b.startswith(_INTERNAL_DIRECTIVE_PREFIXES):
+            out.append(b)
+            continue
+        if truncated_non_dir:
+            continue
+        if used_non_dir + len(b) <= non_dir_budget:
+            out.append(b)
+            used_non_dir += len(b)
+        else:
+            remaining = non_dir_budget - used_non_dir
+            if remaining >= 256:
+                marker = "\n... [context references truncated to budget]"
+                suffix = f"{marker}\n</context_file>" if b.startswith("<context_file") else marker
+                keep = max(0, remaining - len(suffix))
+                if keep > 0:
+                    out.append(b[:keep].rstrip() + suffix)
+            truncated_non_dir = True
+    return out
 
 
 def _compact_tool_output_for_history(content: str, *, max_chars: int = 2400) -> str:
@@ -1544,6 +1730,7 @@ class HybridBrain:
         self._foreground_inflight: int = 0
         self._capability_manifest: str = ""
         self._system_prompt: str = STATIC_SYSTEM_PROMPT
+        self._system_prompt_cache: OrderedDict[tuple[str, str, str, str], str] = OrderedDict()
         self._last_finish_reason: str = "unknown"
         self._last_effort_used: str = ""
         self._last_tokens: tuple[int, int, int] = (0, 0, 0)
@@ -1668,12 +1855,41 @@ class HybridBrain:
 
     def set_static_capability_manifest(self, manifest: str | None) -> None:
         clean = str(manifest or "").strip()
+        if clean != self._capability_manifest:
+            self._system_prompt_cache.clear()
         if clean:
             self._capability_manifest = clean
             self._system_prompt = f"{STATIC_SYSTEM_PROMPT}\n\n{clean}"
         else:
             self._capability_manifest = ""
             self._system_prompt = STATIC_SYSTEM_PROMPT
+
+    def _resolve_system_prompt(
+        self,
+        *,
+        profile_id: str,
+        outfit: str,
+        persona_sig: str,
+        persona_settings: PersonaSettings,
+    ) -> str:
+        key = (profile_id, str(outfit or ""), persona_sig, self._capability_manifest)
+        cached = self._system_prompt_cache.get(key)
+        if cached is not None:
+            self._system_prompt_cache.move_to_end(key)
+            return cached
+        composed = compose_dynamic_system_prompt(
+            base_contract=STATIC_SYSTEM_PROMPT,
+            personality=profile_id,
+            outfit=outfit,
+            settings=persona_settings,
+            capability_manifest=self._capability_manifest,
+        )
+        if composed == STATIC_SYSTEM_PROMPT:
+            composed = STATIC_SYSTEM_PROMPT
+        self._system_prompt_cache[key] = composed
+        if len(self._system_prompt_cache) > 64:
+            self._system_prompt_cache.popitem(last=False)
+        return composed
 
     def set_privacy_mode(self, enabled: bool) -> None:
         self._privacy_mode = bool(enabled)
@@ -2408,14 +2624,13 @@ class HybridBrain:
             if thread_sum:
                 lines.append(f"[THREAD WORKING MEMORY]\n{thread_sum}")
 
-        # Pre-hydrate @context references on Turn 0
+        # Pre-hydrate @context references on Turn 0 with deduplication & bounded char budget
         if ctx.context_refs:
-            ref_blocks = [
-                _hydrate_context_ref(str(r), workspace_path=ctx.workspace_path)
-                for r in ctx.context_refs
-                if str(r).strip()
-            ]
-            ref_blocks = [b for b in ref_blocks if b]
+            ref_blocks = _assemble_context_ref_blocks(
+                ctx.context_refs,
+                workspace_path=ctx.workspace_path,
+                max_total_chars=_MAX_CONTEXT_REFS_TOTAL_CHARS,
+            )
             if ref_blocks:
                 lines.extend(["[ATTACHED CONTEXT REFERENCES]", *ref_blocks])
 
@@ -2450,9 +2665,10 @@ class HybridBrain:
                     elif ap:
                         try:
                             p_obj = Path(ap)
-                            if p_obj.is_file() and p_obj.stat().st_size <= 20 * 1024 * 1024:
+                            st = p_obj.stat()
+                            if stat.S_ISREG(st.st_mode) and st.st_size <= 20 * 1024 * 1024:
                                 eff_mime = mime if mime.startswith("image/") else _RASTER_MIMES.get(suffix, "image/png")
-                                b64_s = base64.b64encode(p_obj.read_bytes()).decode("ascii")
+                                b64_s = _read_attachment_b64_cached(str(p_obj.resolve()), int(st.st_mtime_ns), int(st.st_size))
                                 extra_content_parts.append({"type": "image_url", "image_url": {"url": f"data:{eff_mime};base64,{b64_s}"}})
                         except OSError:
                             pass
@@ -2466,8 +2682,9 @@ class HybridBrain:
                     elif ap:
                         try:
                             p_obj = Path(ap)
-                            if p_obj.is_file() and p_obj.stat().st_size <= _INLINE_PDF_MAX_BYTES:
-                                b64_pdf = base64.b64encode(p_obj.read_bytes()).decode("ascii")
+                            st = p_obj.stat()
+                            if stat.S_ISREG(st.st_mode) and st.st_size <= _INLINE_PDF_MAX_BYTES:
+                                b64_pdf = _read_attachment_b64_cached(str(p_obj.resolve()), int(st.st_mtime_ns), int(st.st_size))
                                 extra_content_parts.append(
                                     {"type": "file", "file": {"filename": name or p_obj.name, "file_data": f"data:application/pdf;base64,{b64_pdf}"}}
                                 )
@@ -2479,9 +2696,10 @@ class HybridBrain:
                     att_notes.append(f"- [Audio: {name or ap} at {ap}]")
                     try:
                         p_obj = Path(ap)
-                        if p_obj.is_file() and p_obj.stat().st_size <= 12 * 1024 * 1024:
+                        st = p_obj.stat()
+                        if stat.S_ISREG(st.st_mode) and st.st_size <= 12 * 1024 * 1024:
                             fmt = _AUDIO_MIMES.get(suffix, "wav")
-                            b64_aud = base64.b64encode(p_obj.read_bytes()).decode("ascii")
+                            b64_aud = _read_attachment_b64_cached(str(p_obj.resolve()), int(st.st_mtime_ns), int(st.st_size))
                             extra_content_parts.append({"type": "input_audio", "input_audio": {"data": b64_aud, "format": fmt}})
                     except OSError:
                         pass
@@ -2492,8 +2710,9 @@ class HybridBrain:
                 if ap and (suffix in _TEXT_INLINE_EXTS or mime.startswith("text/") or mime == "application/json"):
                     try:
                         p_obj = Path(ap)
-                        if p_obj.is_file() and p_obj.stat().st_size <= _INLINE_TEXT_MAX_BYTES:
-                            raw_txt = p_obj.read_text(encoding="utf-8", errors="replace")
+                        st = p_obj.stat()
+                        if stat.S_ISREG(st.st_mode) and st.st_size <= _INLINE_TEXT_MAX_BYTES:
+                            raw_txt = _read_attachment_text_cached(str(p_obj.resolve()), int(st.st_mtime_ns), int(st.st_size))
                             att_notes.append(f'<attached_file path="{p_obj}" mime="{mime or "text/plain"}">\n{raw_txt}\n</attached_file>')
                             inlined = True
                     except OSError:
@@ -2519,12 +2738,11 @@ class HybridBrain:
                     "Speak strictly in your own voice, with zero Kiri honorifics and zero asterisk stage directions."
                 )
         else:
-            eff_sys_prompt = compose_dynamic_system_prompt(
-                base_contract=STATIC_SYSTEM_PROMPT,
-                personality=profile.id,
+            eff_sys_prompt = self._resolve_system_prompt(
+                profile_id=profile.id,
                 outfit=ctx.active_outfit,
-                settings=p_settings,
-                capability_manifest=self._capability_manifest,
+                persona_sig=cur_sig,
+                persona_settings=p_settings,
             )
         messages: list[dict[str, Any]] = [{"role": "system", "content": eff_sys_prompt}]
 
@@ -4413,36 +4631,138 @@ class HybridBrain:
                 except Exception:
                     pass
 
-        # Pre-hydrate @codebase / @docs semantic RAG context refs on Turn 0 when KnowledgeIndexer is attached
-        if ctx.context_refs and tool_ctx is not None:
-            st = getattr(tool_ctx, "state", None)
+        # Pre-hydrate @codebase / @docs semantic RAG & @file context refs concurrently off the event loop
+        if ctx.context_refs:
+            st = getattr(tool_ctx, "state", None) if tool_ctx is not None else None
             idxr = getattr(st, "indexer", None) if st is not None else None
-            if idxr is not None and hasattr(idxr, "search"):
+            has_idxr = idxr is not None and hasattr(idxr, "search")
+            ws_eff = str(getattr(ctx, "workspace_path", "") or (getattr(tool_ctx, "active_workspace_path", "") if tool_ctx is not None else "") or "").strip()
+
+            explicit_file_ranges: dict[str, list[tuple[int, int]]] = {}
+            rag_scopes_ordered: list[str] = []
+            rag_scope_seen: set[str] = set()
+            file_ref_indices: list[tuple[int, str]] = []
+            for idx_r, raw_ref in enumerate(ctx.context_refs):
+                ref_s = str(raw_ref or "").strip()
+                if not ref_s:
+                    continue
+                r_low = ref_s.lower()
+                if has_idxr and r_low in ("@codebase", "codebase", "@docs", "docs"):
+                    scope_val = "docs" if "docs" in r_low else "workspace"
+                    if scope_val not in rag_scope_seen:
+                        rag_scope_seen.add(scope_val)
+                        rag_scopes_ordered.append(scope_val)
+                    continue
+                parsed_f = _parse_file_context_ref(ref_s, workspace_path=ws_eff)
+                if parsed_f is not None:
+                    fp_obj, f_sl, f_el = parsed_f
+                    try:
+                        fp_key = os.path.normcase(str(fp_obj.resolve()))
+                    except OSError:
+                        fp_key = os.path.normcase(str(fp_obj))
+                    explicit_file_ranges.setdefault(fp_key, []).append((f_sl, f_el))
+                    file_ref_indices.append((idx_r, ref_s))
+
+            gather_coros: list[Awaitable[Any]] = []
+            if has_idxr:
+                for scope_val in rag_scopes_ordered:
+                    gather_coros.append(
+                        asyncio.to_thread(
+                            idxr.search,
+                            user_text,
+                            scope=scope_val,
+                            workspace_path=ws_eff or None,
+                            top_k=5,
+                        )
+                    )
+            for _idx_r, ref_s in file_ref_indices:
+                gather_coros.append(asyncio.to_thread(_hydrate_context_ref, ref_s, workspace_path=ws_eff))
+
+            if gather_coros:
+                gather_results = await asyncio.gather(*gather_coros, return_exceptions=True)
+                n_rag = len(rag_scopes_ordered) if has_idxr else 0
+                rag_hits_by_scope: dict[str, list[Any] | None] = {}
+                for i, scope_val in enumerate(rag_scopes_ordered if has_idxr else ()):
+                    res = gather_results[i]
+                    rag_hits_by_scope[scope_val] = res if (not isinstance(res, BaseException) and res) else None
+                hydrated_files_by_idx: dict[int, str] = {}
+                for j, (idx_r, _ref_s) in enumerate(file_ref_indices):
+                    res = gather_results[n_rag + j]
+                    if not isinstance(res, BaseException) and isinstance(res, str) and res.startswith("<context_file"):
+                        hydrated_files_by_idx[idx_r] = res
+
                 new_refs: list[str] = []
-                ws_eff = str(getattr(ctx, "workspace_path", "") or getattr(tool_ctx, "active_workspace_path", "") or "").strip()
+                emitted_rag_scopes: set[str] = set()
+                seen_rag_ranges: dict[str, list[tuple[int, int]]] = {}
+                seen_rag_snippets: set[tuple[str, str]] = set()
                 changed_refs = False
-                for ref in ctx.context_refs:
-                    r_low = str(ref or "").strip().lower()
-                    if r_low in ("@codebase", "codebase", "@docs", "docs"):
+
+                for idx_r, ref in enumerate(ctx.context_refs):
+                    ref_s = str(ref)
+                    r_low = ref_s.strip().lower()
+                    if has_idxr and r_low in ("@codebase", "codebase", "@docs", "docs"):
                         scope_val = "docs" if "docs" in r_low else "workspace"
-                        try:
-                            hits = idxr.search(user_text, scope=scope_val, workspace_path=ws_eff or None, top_k=5)
-                            if hits:
-                                lines = [f"[RAG {r_low} matches]"]
-                                for h in hits:
-                                    fp = h.get("file_path", "")
-                                    sym = h.get("symbol", "")
-                                    sl = h.get("start_line", 1)
-                                    el = h.get("end_line", sl)
-                                    snippet = str(h.get("content", ""))[:600].strip()
-                                    hdr = f"{fp}:{sl}-{el}" + (f" ({sym})" if sym else "")
-                                    lines.append(f"- {hdr}\n{snippet}")
+                        if scope_val in emitted_rag_scopes:
+                            changed_refs = True
+                            continue
+                        emitted_rag_scopes.add(scope_val)
+                        hits = rag_hits_by_scope.get(scope_val)
+                        if hits:
+                            header = f"[RAG {r_low} matches]"
+                            lines = [header]
+                            block_len = len(header)
+                            for h in hits:
+                                if not isinstance(h, Mapping):
+                                    continue
+                                fp = str(h.get("file_path", "") or "")
+                                try:
+                                    fp_key = os.path.normcase(str(Path(fp).resolve())) if fp else ""
+                                except OSError:
+                                    fp_key = os.path.normcase(fp)
+                                sym = str(h.get("symbol", "") or "")
+                                sl = int(h.get("start_line", 1) or 1)
+                                el = int(h.get("end_line", sl) or sl)
+                                snippet = str(h.get("content", "") or "")[:600].strip()
+                                if fp_key:
+                                    # Skip if completely covered by an explicit @file ref
+                                    if any(fs <= sl and el <= fe for fs, fe in explicit_file_ranges.get(fp_key, ())):
+                                        continue
+                                    # Skip if overlapping >=50% with an already-included RAG hit in the same file
+                                    is_dup_overlap = False
+                                    for ps, pe in seen_rag_ranges.get(fp_key, ()):
+                                        overlap = max(0, min(el, pe) - max(sl, ps) + 1)
+                                        min_span = max(1, min(el - sl + 1, pe - ps + 1))
+                                        if (overlap / min_span) >= 0.5:
+                                            is_dup_overlap = True
+                                            break
+                                    if is_dup_overlap:
+                                        continue
+                                snip_key = (fp_key, snippet)
+                                if snippet and snip_key in seen_rag_snippets:
+                                    continue
+                                hdr = f"{fp}:{sl}-{el}" + (f" ({sym})" if sym else "")
+                                entry = f"- {hdr}\n{snippet}"
+                                if block_len + len(entry) + 1 > _MAX_RAG_BLOCK_CHARS:
+                                    if len(lines) == 1:
+                                        avail = max(0, _MAX_RAG_BLOCK_CHARS - block_len - len(hdr) - 8)
+                                        if avail > 0:
+                                            lines.append(f"- {hdr}\n{snippet[:avail].rstrip()}...")
+                                    break
+                                lines.append(entry)
+                                block_len += len(entry) + 1
+                                if fp_key:
+                                    seen_rag_ranges.setdefault(fp_key, []).append((sl, el))
+                                if snippet:
+                                    seen_rag_snippets.add(snip_key)
+                            changed_refs = True
+                            if len(lines) > 1:
                                 new_refs.append("\n".join(lines))
-                                changed_refs = True
-                                continue
-                        except Exception:
-                            pass
-                    new_refs.append(str(ref))
+                            continue
+                    if idx_r in hydrated_files_by_idx:
+                        new_refs.append(hydrated_files_by_idx[idx_r])
+                        changed_refs = True
+                        continue
+                    new_refs.append(ref_s)
                 if changed_refs:
                     ctx = replace(ctx, context_refs=tuple(new_refs))
 
@@ -4463,13 +4783,16 @@ class HybridBrain:
         evolver = getattr(turn_state, "prompt_evolver", None) if turn_state is not None else None
         user_twin = getattr(turn_state, "user_twin", None) if turn_state is not None else None
         active_t_kind = "general"
+        classified_task_kind: str | None = None
         active_genome_id: int | None = None
         if not is_worker and not isolated_turn:
             try:
                 from core.router_intel import classify_task_kind
 
-                active_t_kind = classify_task_kind(user_text)
+                classified_task_kind = classify_task_kind(user_text)
+                active_t_kind = classified_task_kind
             except Exception:
+                classified_task_kind = "general"
                 active_t_kind = "general"
 
         if user_twin is not None and not is_worker and not isolated_turn:
@@ -4680,13 +5003,16 @@ class HybridBrain:
         tel_engine = getattr(getattr(tool_ctx, "state", None), "telemetry_engine", None) if tool_ctx is not None else None
         if tel_engine is not None and hasattr(tel_engine, "record_turn"):
             try:
-                from core.router_intel import classify_task_kind
+                if classified_task_kind is None:
+                    from core.router_intel import classify_task_kind
+
+                    classified_task_kind = classify_task_kind(user_text)
 
                 elapsed_ms = (time.monotonic() - _turn_t0) * 1000.0
                 tel_engine.record_turn(
                     str(getattr(resp, "raw_provider", "") or getattr(resp, "provider", "") or "unknown"),
                     str(getattr(resp, "raw_model", "") or getattr(resp, "model", "") or ""),
-                    task_kind=classify_task_kind(user_text),
+                    task_kind=classified_task_kind,
                     ttft_ms=elapsed_ms * 0.25,
                     total_ms=elapsed_ms,
                     input_tokens=int(getattr(resp, "prompt_tokens", 0) or 0),
