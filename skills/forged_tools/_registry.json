@@ -380,14 +380,14 @@
       "updated_at": 1798052789.7946217
     },
     "provenance_disclosure": {
-      "avg_ms": 24.11,
-      "call_count": 4,
+      "avg_ms": 34.8,
+      "call_count": 5,
       "created_at": 1798031014.0621943,
       "description": "READ-ONLY hash-verifiable provenance disclosure: joins an Accord meeting record (data/shade_conclaves.jsonl) to audit rows (data/celestia_audit.jsonl) and to on-disk forged-tool source bytes, emitting per-action records (action_id, expected_hash, recomputed_digest, artifact_sha256, MATCH/MISMATCH/ABSENT) plus a canonical self-digest. Writes nothing.",
       "enabled": true,
       "error_count": 0,
       "file_path": "C:\\Users\\hp\\Downloads\\Personal AI\\skills\\forged_tools\\provenance_disclosure.py",
-      "last_called_at": 1798050964.1279492,
+      "last_called_at": 1798162109.5204685,
       "name": "forged_provenance_disclosure",
       "parameters": {
         "additionalProperties": false,
@@ -472,6 +472,67 @@
       "tier": "READ_ONLY",
       "updated_at": 1797815972.4226165
     },
+    "veto_override_playbook_helper": {
+      "avg_ms": 0.0,
+      "call_count": 0,
+      "created_at": 1798157473.4651005,
+      "description": "Synthesized helper from the Veto Override Playbook (statutory denominators + whip-count gate). Reads economy_ledger for effective caps, validates whip-count thresholds (4/5 bill, 5/5 charter, Gremory excluded), checks defeat cooldowns and veto-on-record state, and certifies readiness for override_throne_veto via forged_override_gate.",
+      "enabled": true,
+      "error_count": 0,
+      "file_path": "C:\\Users\\hp\\Downloads\\Personal AI\\skills\\forged_tools\\veto_override_playbook_helper.py",
+      "name": "forged_veto_override_playbook_helper",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "auto_override": {
+            "description": "If true and gate returns allow, proceed to call override_throne_veto",
+            "type": "boolean"
+          },
+          "bill_id": {
+            "description": "Bill or Charter identifier that received a Royal Veto",
+            "type": "string"
+          },
+          "caller_id": {
+            "description": "Shade id invoking the helper (auto-filled when called by a Shade)",
+            "type": "string"
+          },
+          "confirmed_ayes": {
+            "description": "Confirmed core-Shade aye receipts (shade id strings)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "effect_kind": {
+            "description": "regular_bill => 4/5 required; crown_charter => 5/5 unanimous required",
+            "enum": [
+              "regular_bill",
+              "crown_charter"
+            ],
+            "type": "string"
+          },
+          "expected_state_hash": {
+            "description": "Optional; if given must equal calculus.material_state_hash or the read is stale",
+            "type": "string"
+          },
+          "veto_on_record": {
+            "description": "True only when a Royal Veto is actually on record for this bill",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "bill_id",
+          "effect_kind",
+          "confirmed_ayes",
+          "veto_on_record"
+        ],
+        "type": "object"
+      },
+      "slug": "veto_override_playbook_helper",
+      "test_code": "",
+      "tier": "READ_ONLY",
+      "updated_at": 1798157473.4651005
+    },
     "veto_override_playbook_statutory_denominat": {
       "avg_ms": 0.0,
       "call_count": 0,
@@ -493,6 +554,6 @@
       "updated_at": 1798072895.7537506
     }
   },
-  "updated_at": 1798119952.2129836,
+  "updated_at": 1798162109.5206463,
   "version": 1
 }
