@@ -8,6 +8,7 @@ import {
   FileText,
   Flame,
   Gavel,
+  LayoutGrid,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -32,8 +33,22 @@ import type {
   ThroneComplaint,
 } from "../../../types";
 import { EntityMedallion, resolveEntityVisual } from "../../EntityVisuals";
+import { useCelestiaLayoutStore } from "../celestiaLayoutStore";
 import { StatusChip, type CelestiaTone } from "../CelestiaPrimitives";
 import { CELESTIA_SHADE_IDS, type CelestiaModuleSlotProps } from "../types";
+import {
+  buildParliamentImpactHeatmap,
+  FACTION_IDS,
+  FACTION_META,
+  getDivergingHeatStyle,
+  PARLIAMENT_SHADE_IDS,
+  scoreDraftProposalImpact,
+  type DraftVoteProposal,
+  type HeatmapColumnId,
+  type PassageOutlook,
+  type ShadeVoteExposure,
+  type VoteImpactRow,
+} from "./parliamentImpactHeatmap";
 
 const EFFECT_LABELS: Record<string, string> = {
   general_statute: "General Statute",
@@ -141,10 +156,134 @@ function formatWhipTrackTooltip(label: string, track: PoliticalWhipTrack): strin
   return lines.join("\n");
 }
 
+function formatSignedScore(val: number): string {
+  return val > 0 ? `+${val}` : String(val);
+}
+
+function getOutlookTone(outlook: PassageOutlook): CelestiaTone {
+  switch (outlook) {
+    case "passing":
+      return "ok";
+    case "override_viable":
+      return "iris";
+    case "tie_breaker_gremory":
+      return "gold";
+    case "one_vote_short":
+      return "warn";
+    default:
+      return "err";
+  }
+}
+
+function DraftImpactPreviewStrip({
+  row,
+  ariaLabel,
+  onSelectShade,
+}: {
+  row: VoteImpactRow;
+  ariaLabel: string;
+  onSelectShade: (shadeId: string) => void;
+}) {
+  const crownDelta = row.crownCell.delta;
+  const focusShades = PARLIAMENT_SHADE_IDS.map((sid) => row.shadeExposures[sid]).filter(
+    (exp): exp is ShadeVoteExposure =>
+      Boolean(exp) &&
+      !exp.isExiled &&
+      (exp.projectedStance === "swing" || exp.sanctioned || exp.softCapExposed || exp.penalized)
+  );
+
+  return (
+    <div
+      aria-label={ariaLabel}
+      className="rounded-[var(--cel-r-control)] border p-2.5 space-y-2"
+      style={{
+        backgroundColor: "var(--cel-surface)",
+        borderColor: row.isCrownCharter ? "var(--cel-state-err-line)" : "var(--cel-cyan-line)",
+      }}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <span
+            className="text-[10.5px] font-mono uppercase tracking-[0.05em] font-semibold"
+            style={{ color: "var(--cel-text-2)" }}
+          >
+            Live Pre-Vote Simulation
+          </span>
+          <StatusChip label={row.outlookLabel} tone={getOutlookTone(row.passageOutlook)} />
+          {row.gremoryTieBreaker.active && row.gremoryTieBreaker.vote && (
+            <StatusChip
+              label={`Gremory TB: ${row.gremoryTieBreaker.vote.toUpperCase()}`}
+              tone="gold"
+            />
+          )}
+        </div>
+        <span className="font-mono text-[10.5px] tabular-nums" style={{ color: "var(--cel-text-2)" }}>
+          Proj: <strong>{row.projectedTally.ayes}/{row.projectedTally.eligible}</strong> Aye
+          {row.projectedTally.swing > 0 ? ` · ${row.projectedTally.swing} Swing` : ""} · req{" "}
+          {row.projectedTally.required}
+          {row.isCrownCharter ? ` (ov ${row.projectedTally.requiredOverride})` : ""}
+        </span>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10.5px] tabular-nums">
+        {FACTION_IDS.map((fid) => {
+          const cell = row.factionCells[fid];
+          const heat = getDivergingHeatStyle(cell.score);
+          return (
+            <span
+              key={fid}
+              className="px-1.5 py-0.5 rounded-[var(--cel-r-chip)] border whitespace-nowrap"
+              style={heat}
+              title={`${cell.label}: ${cell.projectedCounts.ayes}A/${cell.projectedCounts.swing}S/${cell.projectedCounts.nays}N`}
+            >
+              {cell.shortLabel} <strong>{formatSignedScore(cell.score)}</strong>
+            </span>
+          );
+        })}
+        <span
+          className="px-1.5 py-0.5 rounded-[var(--cel-r-chip)] border whitespace-nowrap"
+          style={getDivergingHeatStyle(row.crownCell.score)}
+        >
+          Crown <strong>{formatSignedScore(crownDelta)}</strong> ({row.crownCell.currentAuthority}
+          &rarr;{row.crownCell.projectedAuthority})
+        </span>
+      </div>
+
+      {(row.summaryDrivers.length > 0 || focusShades.length > 0) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
+          <span className="truncate" style={{ color: "var(--cel-text-3)" }}>
+            {row.summaryDrivers.slice(0, 2).join(" · ")}
+          </span>
+          {focusShades.length > 0 && (
+            <div className="flex items-center gap-1 flex-wrap">
+              {focusShades.slice(0, 4).map((exp) => (
+                <button
+                  key={exp.shadeId}
+                  type="button"
+                  onClick={() => onSelectShade(exp.shadeId)}
+                  className="px-1.5 py-0.5 rounded border font-mono text-[10px] hover:opacity-90"
+                  style={{
+                    backgroundColor: "var(--cel-deck)",
+                    borderColor: "var(--cel-hairline)",
+                    color: "var(--cel-text-2)",
+                  }}
+                >
+                  @{exp.shadeId} ({exp.projectedStance.toUpperCase()})
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleSlotProps) {
   const shadesStatus = useWorkbenchStore((s) => s.shadesStatus);
   const celestiaVersion = useWorkbenchStore((s) => s.celestiaVersion);
   const refreshShadesStatus = useWorkbenchStore((s) => s.refreshShadesStatus);
+  const selectShade = useCelestiaLayoutStore((s) => s.selectShade);
 
   const [parliament, setParliament] = useState<ParliamentStatusResponse | null>(
     shadesStatus?.parliament ?? null
@@ -153,6 +292,8 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
   const [busyId, setBusyId] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [sectionFilter, setSectionFilter] = useState<"all" | "legislation" | "complaints" | "calculus">("all");
+  const [heatmapGranularity, setHeatmapGranularity] = useState<"faction" | "shade">("faction");
+  const [selectedCell, setSelectedCell] = useState<{ rowId: string; columnId: string } | null>(null);
 
   // New Regular Bill drawer
   const [billOpen, setBillOpen] = useState(false);
@@ -217,6 +358,90 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
   const bills: ParliamentBill[] = useMemo(() => parliament?.bills ?? [], [parliament]);
   const complaints: ThroneComplaint[] = useMemo(() => parliament?.complaints ?? [], [parliament]);
   const politicalCalculus = parliament?.political_calculus ?? null;
+
+  const billDraftProposal: DraftVoteProposal | null = useMemo(() => {
+    if (!billOpen) return null;
+    const effectParams: Record<string, unknown> = {};
+    if (effectKind === "soft_cap_adjustment") {
+      effectParams.daily_soft_cap_tokens = dailyCapParam;
+    }
+    return {
+      id: "draft_regular_bill",
+      kind: "regular_bill",
+      sponsorId,
+      title: billTitle.trim() || "Draft Parliamentary Bill",
+      clause: billClause.trim(),
+      effectKind,
+      effectParams,
+      autoThroneStamp,
+    };
+  }, [billOpen, sponsorId, billTitle, billClause, effectKind, dailyCapParam, autoThroneStamp]);
+
+  const charterDraftProposal: DraftVoteProposal | null = useMemo(() => {
+    if (!charterOpen) return null;
+    const effectParams: Record<string, unknown> = {};
+    if (charterKind === "raise_or_abolish_soft_caps") {
+      effectParams.abolish = charterAbolishCaps;
+      effectParams.daily_soft_cap_tokens = charterDailyCap;
+    }
+    return {
+      id: "draft_crown_charter",
+      kind: "crown_charter",
+      sponsorId: charterSponsor,
+      title: charterTitle.trim() || "Draft Crown Charter",
+      clause: charterClause.trim(),
+      effectKind: charterKind,
+      effectParams,
+      autoOverrideIfVetoed: charterAutoOverride,
+    };
+  }, [charterOpen, charterSponsor, charterKind, charterTitle, charterClause, charterAbolishCaps, charterDailyCap, charterAutoOverride]);
+
+  const billDraftPreview: VoteImpactRow | null = useMemo(
+    () => (billDraftProposal ? scoreDraftProposalImpact(billDraftProposal, parliament, shadesStatus) : null),
+    [billDraftProposal, parliament, shadesStatus]
+  );
+
+  const charterDraftPreview: VoteImpactRow | null = useMemo(
+    () => (charterDraftProposal ? scoreDraftProposalImpact(charterDraftProposal, parliament, shadesStatus) : null),
+    [charterDraftProposal, parliament, shadesStatus]
+  );
+
+  const activeDraftProposal = charterDraftProposal ?? billDraftProposal;
+
+  const heatmap = useMemo(
+    () =>
+      buildParliamentImpactHeatmap({
+        parliament,
+        shadesStatus,
+        draftProposal: activeDraftProposal,
+      }),
+    [parliament, shadesStatus, activeDraftProposal]
+  );
+
+  const heatmapRowsByBillId = useMemo(() => {
+    const map = new Map<string, VoteImpactRow>();
+    for (const row of heatmap.billRows) {
+      if (row.billId) map.set(row.billId, row);
+    }
+    return map;
+  }, [heatmap.billRows]);
+
+  const inspectedSelection = useMemo(() => {
+    if (!selectedCell) return null;
+    const row = heatmap.rows.find((r) => r.rowId === selectedCell.rowId);
+    if (!row) return null;
+    const colId = selectedCell.columnId;
+    if (colId === "crown") {
+      return { row, columnId: colId, kind: "crown" as const, crownCell: row.crownCell, members: [] as ShadeVoteExposure[] };
+    }
+    if ((FACTION_IDS as readonly string[]).includes(colId)) {
+      const fCell = row.factionCells[colId as keyof typeof row.factionCells];
+      return { row, columnId: colId, kind: "faction" as const, factionCell: fCell, members: fCell.members };
+    }
+    const exp = row.shadeExposures[colId];
+    if (!exp) return null;
+    return { row, columnId: colId, kind: "shade" as const, shadeExposure: exp, members: [exp] };
+  }, [selectedCell, heatmap.rows]);
 
   const orderedCalculus: ShadePoliticalCalculus[] = useMemo(() => {
     if (!politicalCalculus) return [];
@@ -827,6 +1052,14 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
             />
           </label>
 
+          {charterDraftPreview && (
+            <DraftImpactPreviewStrip
+              row={charterDraftPreview}
+              ariaLabel="Charter Pre-Vote Impact Preview"
+              onSelectShade={(sid) => selectShade(sid, true)}
+            />
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label className="inline-flex items-center gap-2 text-[11.5px] cursor-pointer" style={{ color: "var(--cel-text-2)" }}>
               <input
@@ -959,6 +1192,14 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
               style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}
             />
           </label>
+
+          {billDraftPreview && (
+            <DraftImpactPreviewStrip
+              row={billDraftPreview}
+              ariaLabel="Bill Pre-Vote Impact Preview"
+              onSelectShade={(sid) => selectShade(sid, true)}
+            />
+          )}
 
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label className="inline-flex items-center gap-2 text-[11.5px] cursor-pointer" style={{ color: "var(--cel-text-2)" }}>
@@ -1442,6 +1683,433 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
         </section>
       )}
 
+      {/* SECTION 0.5: INTERACTIVE VOTE × FACTION IMPACT HEATMAP */}
+      {(sectionFilter === "all" || sectionFilter === "legislation") && (
+        <section
+          id="parliament-impact-heatmap"
+          aria-label="Parliament Vote Faction Impact Heatmap"
+          className="rounded-[var(--cel-r-card)] border p-3.5 space-y-3"
+          style={{
+            backgroundColor: "var(--cel-surface)",
+            borderColor: "var(--cel-hairline)",
+          }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <LayoutGrid className="w-4 h-4 shrink-0" style={{ color: "var(--cel-cyan)" }} />
+              <div className="min-w-0">
+                <h3 className="text-[12.5px] font-semibold uppercase tracking-[0.06em]" style={{ color: "var(--cel-text-1)" }}>
+                  Vote &times; Faction Impact Heatmap
+                </h3>
+                <p className="text-[10.5px]" style={{ color: "var(--cel-text-3)" }}>
+                  Signed [-100, +100] impact projection across blocs &amp; Crown Authority &middot; click any cell to inspect constituent Shades
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 flex-wrap">
+              <div className="hidden sm:flex items-center gap-1.5 font-mono text-[10px]" style={{ color: "var(--cel-text-3)" }}>
+                <span className="px-1.5 py-0.5 rounded border" style={getDivergingHeatStyle(-75)}>
+                  -100 Adverse
+                </span>
+                <span className="px-1.5 py-0.5 rounded border" style={getDivergingHeatStyle(0)}>
+                  0
+                </span>
+                <span className="px-1.5 py-0.5 rounded border" style={getDivergingHeatStyle(75)}>
+                  +100 Favorable
+                </span>
+              </div>
+              <div
+                className="inline-flex rounded-[var(--cel-r-control)] border overflow-hidden"
+                style={{ borderColor: "var(--cel-hairline)" }}
+              >
+                {(["faction", "shade"] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    aria-pressed={heatmapGranularity === mode}
+                    onClick={() => setHeatmapGranularity(mode)}
+                    className="px-2 py-1 text-[10.5px] font-medium transition"
+                    style={{
+                      backgroundColor: heatmapGranularity === mode ? "var(--cel-elevated)" : "transparent",
+                      color: heatmapGranularity === mode ? "var(--cel-cyan)" : "var(--cel-text-3)",
+                    }}
+                  >
+                    {mode === "faction" ? "By Faction" : "Per Shade"}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Faction Bloc Roster Strip */}
+          <div className="grid gap-1.5 grid-cols-1 sm:grid-cols-2 lg:grid-cols-4">
+            {FACTION_IDS.map((fid) => {
+              const meta = FACTION_META[fid];
+              const members = heatmap.classification.byFaction[fid];
+              return (
+                <div
+                  key={fid}
+                  className="rounded-[var(--cel-r-control)] border px-2.5 py-1.5 space-y-1"
+                  style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)" }}
+                  title={meta.description}
+                >
+                  <div className="flex items-center justify-between gap-1 text-[10px] font-mono uppercase tracking-[0.05em]">
+                    <span style={{ color: "var(--cel-text-2)" }}>{meta.label}</span>
+                    <span style={{ color: "var(--cel-text-3)" }}>{members.length}</span>
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {members.length === 0 ? (
+                      <span className="text-[10px]" style={{ color: "var(--cel-text-4)" }}>
+                        None
+                      </span>
+                    ) : (
+                      members.map((m) => (
+                        <button
+                          key={m.shadeId}
+                          type="button"
+                          onClick={() => selectShade(m.shadeId, true)}
+                          title={m.classificationReason}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] hover:opacity-90"
+                          style={{
+                            backgroundColor: "var(--cel-surface)",
+                            borderColor: m.sanctioned
+                              ? "var(--cel-state-err-line)"
+                              : m.softCapState === "over"
+                              ? "var(--cel-state-warn-line)"
+                              : "var(--cel-hairline)",
+                            color: "var(--cel-text-1)",
+                          }}
+                        >
+                          <EntityMedallion entityId={m.shadeId} size="xs" />
+                          <span>{m.shortName}</span>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {heatmap.rows.length === 0 ? (
+            <div
+              className="rounded-[var(--cel-r-control)] border p-3 text-[12px]"
+              style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-3)" }}
+            >
+              No active bills yet. Open <strong>Propose Bill</strong> or <strong>Rebellion Charter</strong> to simulate pre-vote faction impact live.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full border-separate border-spacing-1 min-w-[600px]">
+                <thead>
+                  <tr className="font-mono text-[10px] uppercase tracking-[0.05em]" style={{ color: "var(--cel-text-3)" }}>
+                    <th className="text-left px-2 py-1 w-[210px]">Vote / Proposal</th>
+                    {heatmapGranularity === "faction"
+                      ? FACTION_IDS.map((fid) => (
+                          <th key={fid} className="text-center px-1.5 py-1">
+                            {FACTION_META[fid].label}
+                          </th>
+                        ))
+                      : PARLIAMENT_SHADE_IDS.map((sid) => (
+                          <th key={sid} className="text-center px-1 py-1">
+                            {resolveEntityVisual(sid).name}
+                          </th>
+                        ))}
+                    <th className="text-center px-1.5 py-1">Crown</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {heatmap.rows.map((row) => {
+                    const crownHeat = getDivergingHeatStyle(row.crownCell.score);
+                    const crownSelected =
+                      selectedCell?.rowId === row.rowId && selectedCell?.columnId === "crown";
+                    return (
+                      <tr key={row.rowId}>
+                        <td
+                          className="px-2 py-1.5 rounded-[var(--cel-r-control)] border align-middle"
+                          style={{
+                            backgroundColor: row.isDraft ? "var(--cel-elevated)" : "var(--cel-deck)",
+                            borderColor: row.isDraft
+                              ? row.isCrownCharter
+                                ? "var(--cel-state-err-line)"
+                                : "var(--cel-cyan-line)"
+                              : "var(--cel-hairline)",
+                          }}
+                        >
+                          <div className="flex items-center gap-1 flex-wrap">
+                            {row.isDraft ? (
+                              <StatusChip label="LIVE DRAFT" tone={row.isCrownCharter ? "err" : "cyan"} />
+                            ) : (
+                              <span className="font-mono text-[10px]" style={{ color: "var(--cel-text-3)" }}>
+                                [{row.billId}]
+                              </span>
+                            )}
+                            <StatusChip label={row.outlookLabel} tone={getOutlookTone(row.passageOutlook)} />
+                          </div>
+                          <div
+                            className="text-[11.5px] font-semibold truncate max-w-[195px]"
+                            style={{ color: "var(--cel-text-1)" }}
+                            title={row.title}
+                          >
+                            {row.title}
+                          </div>
+                          <div className="text-[10px] font-mono truncate" style={{ color: "var(--cel-text-3)" }}>
+                            {row.effectLabel}
+                            {row.sponsorSanctioned ? " · Sanctioned" : ""}
+                          </div>
+                        </td>
+
+                        {heatmapGranularity === "faction"
+                          ? FACTION_IDS.map((fid) => {
+                              const cell = row.factionCells[fid];
+                              const heat = getDivergingHeatStyle(cell.score);
+                              const isSel =
+                                selectedCell?.rowId === row.rowId && selectedCell?.columnId === fid;
+                              return (
+                                <td key={fid} className="p-0 align-middle">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setSelectedCell(isSel ? null : { rowId: row.rowId, columnId: fid })
+                                    }
+                                    className="w-full min-h-[54px] px-1.5 py-1 rounded-[var(--cel-r-control)] border text-center transition hover:brightness-110"
+                                    style={{
+                                      ...heat,
+                                      outline: isSel ? "1.5px solid var(--cel-cyan)" : undefined,
+                                    }}
+                                    title={`${row.title} · ${cell.label}: ${formatSignedScore(cell.score)} (${cell.projectedCounts.ayes}A/${cell.projectedCounts.swing}S/${cell.projectedCounts.nays}N)`}
+                                  >
+                                    <div className="font-mono text-[12px] font-semibold tabular-nums">
+                                      {cell.memberCount === 0 ? "—" : formatSignedScore(cell.score)}
+                                    </div>
+                                    <div className="font-mono text-[10px] opacity-85 tabular-nums whitespace-nowrap">
+                                      {cell.memberCount === 0
+                                        ? "0 seats"
+                                        : `${cell.projectedCounts.ayes}A/${cell.projectedCounts.swing}S/${cell.projectedCounts.nays}N`}
+                                    </div>
+                                    {(cell.sanctionedCount > 0 || cell.softCapExposedCount > 0) && (
+                                      <div className="font-mono text-[9.5px] opacity-80">
+                                        {cell.sanctionedCount > 0 ? "Sanc" : ""}
+                                        {cell.sanctionedCount > 0 && cell.softCapExposedCount > 0 ? "·" : ""}
+                                        {cell.softCapExposedCount > 0 ? "Cap" : ""}
+                                      </div>
+                                    )}
+                                  </button>
+                                </td>
+                              );
+                            })
+                          : PARLIAMENT_SHADE_IDS.map((sid) => {
+                              const exp = row.shadeExposures[sid];
+                              const heat = getDivergingHeatStyle(exp.impactScore);
+                              const isSel =
+                                selectedCell?.rowId === row.rowId && selectedCell?.columnId === sid;
+                              const stanceTag = exp.isExiled
+                                ? "EXL"
+                                : exp.projectedStance === "aye"
+                                ? "AYE"
+                                : exp.projectedStance === "swing"
+                                ? "SWG"
+                                : "NAY";
+                              return (
+                                <td key={sid} className="p-0 align-middle">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setSelectedCell(isSel ? null : { rowId: row.rowId, columnId: sid })
+                                    }
+                                    className="w-full min-h-[54px] px-1 py-1 rounded-[var(--cel-r-control)] border text-center transition hover:brightness-110"
+                                    style={{
+                                      ...heat,
+                                      outline: isSel ? "1.5px solid var(--cel-cyan)" : undefined,
+                                    }}
+                                    title={`${exp.shadeName} (${FACTION_META[exp.faction].label}): ${formatSignedScore(exp.impactScore)} · Proj ${exp.projectedStance.toUpperCase()}${exp.castVote ? ` · Cast ${exp.castVote.toUpperCase()}` : ""}`}
+                                  >
+                                    <div className="font-mono text-[11.5px] font-semibold tabular-nums">
+                                      {formatSignedScore(exp.impactScore)}
+                                    </div>
+                                    <div className="font-mono text-[9.5px] opacity-85">
+                                      {stanceTag}
+                                      {exp.castVote ? ` (${exp.castVote === "aye" ? "A" : "N"})` : ""}
+                                    </div>
+                                  </button>
+                                </td>
+                              );
+                            })}
+
+                        <td className="p-0 align-middle">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedCell(crownSelected ? null : { rowId: row.rowId, columnId: "crown" })
+                            }
+                            className="w-full min-h-[54px] px-1.5 py-1 rounded-[var(--cel-r-control)] border text-center transition hover:brightness-110"
+                            style={{
+                              ...crownHeat,
+                              outline: crownSelected ? "1.5px solid var(--cel-cyan)" : undefined,
+                            }}
+                            title={`Crown Authority: ${row.crownCell.currentAuthority} -> ${row.crownCell.projectedAuthority} (${formatSignedScore(row.crownCell.delta)})`}
+                          >
+                            <div className="font-mono text-[12px] font-semibold tabular-nums">
+                              {formatSignedScore(row.crownCell.delta)}
+                            </div>
+                            <div className="font-mono text-[10px] opacity-85 tabular-nums whitespace-nowrap">
+                              &rarr;{row.crownCell.projectedAuthority}/100
+                            </div>
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {/* Clickable Cell Breakdown Inspector */}
+          {inspectedSelection && (
+            <div
+              className="rounded-[var(--cel-r-control)] border p-3 space-y-2.5"
+              style={{
+                backgroundColor: "var(--cel-deck)",
+                borderColor: "var(--cel-cyan-line)",
+              }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 flex-wrap min-w-0">
+                  <span className="text-[12px] font-semibold" style={{ color: "var(--cel-text-1)" }}>
+                    {inspectedSelection.row.title}
+                  </span>
+                  <StatusChip
+                    label={
+                      inspectedSelection.kind === "crown"
+                        ? `Crown Authority (${formatSignedScore(inspectedSelection.crownCell.delta)})`
+                        : inspectedSelection.kind === "faction"
+                        ? `${inspectedSelection.factionCell.label} (${formatSignedScore(inspectedSelection.factionCell.score)})`
+                        : `${inspectedSelection.shadeExposure.shadeName} (${formatSignedScore(inspectedSelection.shadeExposure.impactScore)})`
+                    }
+                    tone="cyan"
+                  />
+                  <StatusChip
+                    label={inspectedSelection.row.outlookLabel}
+                    tone={getOutlookTone(inspectedSelection.row.passageOutlook)}
+                  />
+                  {inspectedSelection.row.gremoryTieBreaker.active &&
+                    inspectedSelection.row.gremoryTieBreaker.vote && (
+                      <StatusChip
+                        label={`Gremory Tie-Break (${inspectedSelection.row.gremoryTieBreaker.source}): ${inspectedSelection.row.gremoryTieBreaker.vote.toUpperCase()}`}
+                        tone="gold"
+                      />
+                    )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedCell(null)}
+                  className="text-[10.5px] font-mono"
+                  style={{ color: "var(--cel-text-3)" }}
+                >
+                  Close
+                </button>
+              </div>
+
+              <div className="flex flex-wrap gap-3 font-mono text-[10.5px]" style={{ color: "var(--cel-text-2)" }}>
+                <span>
+                  Projected: <strong>{inspectedSelection.row.projectedTally.ayes}/{inspectedSelection.row.projectedTally.eligible}</strong> Aye ·{" "}
+                  {inspectedSelection.row.projectedTally.swing} Swing · {inspectedSelection.row.projectedTally.nays} Nay (req{" "}
+                  {inspectedSelection.row.projectedTally.required}
+                  {inspectedSelection.row.isCrownCharter
+                    ? `, ov ${inspectedSelection.row.projectedTally.requiredOverride}`
+                    : ""}
+                  )
+                </span>
+                {inspectedSelection.row.castTally && (
+                  <span>
+                    Cast: <strong>{inspectedSelection.row.castTally.ayes}/{inspectedSelection.row.castTally.eligible}</strong> Aye
+                  </span>
+                )}
+              </div>
+
+              {inspectedSelection.kind === "crown" ? (
+                <div className="space-y-1.5 text-[11.5px]" style={{ color: "var(--cel-text-2)" }}>
+                  <div className="font-mono">
+                    Authority: <strong>{inspectedSelection.crownCell.currentAuthority}/100</strong> &rarr;{" "}
+                    <strong>{inspectedSelection.crownCell.projectedAuthority}/100</strong> (delta{" "}
+                    {formatSignedScore(inspectedSelection.crownCell.delta)})
+                    {inspectedSelection.crownCell.vetoSilencedAfter ? " · Royal Veto Silenced" : ""}
+                  </div>
+                  <p style={{ color: "var(--cel-text-3)" }}>
+                    {inspectedSelection.crownCell.drivers.join(" · ")}
+                  </p>
+                </div>
+              ) : (
+                <div className="grid gap-1.5 grid-cols-1 md:grid-cols-2">
+                  {inspectedSelection.members.map((exp) => (
+                    <div
+                      key={exp.shadeId}
+                      className="rounded border px-2.5 py-2 space-y-1"
+                      style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)" }}
+                    >
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <EntityMedallion entityId={exp.shadeId} size="xs" />
+                          <span className="text-[11.5px] font-semibold truncate" style={{ color: "var(--cel-text-1)" }}>
+                            {exp.shadeName}
+                          </span>
+                          <StatusChip label={FACTION_META[exp.faction].label} tone="neutral" />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => selectShade(exp.shadeId, true)}
+                          className="px-2 py-0.5 rounded border text-[10px] font-mono hover:opacity-90"
+                          style={{
+                            borderColor: "var(--cel-cyan-line)",
+                            color: "var(--cel-cyan)",
+                            backgroundColor: "var(--cel-cyan-soft)",
+                          }}
+                        >
+                          Inspect
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                        <span
+                          className="px-1.5 py-0.5 rounded border"
+                          style={getDivergingHeatStyle(exp.impactScore)}
+                        >
+                          Impact {formatSignedScore(exp.impactScore)}
+                        </span>
+                        <StatusChip
+                          label={`Proj: ${exp.projectedStance.toUpperCase()} (${exp.convictionScore >= 0 ? "+" : ""}${exp.convictionScore})`}
+                          tone={
+                            exp.projectedStance === "aye"
+                              ? "ok"
+                              : exp.projectedStance === "swing"
+                              ? "warn"
+                              : "err"
+                          }
+                        />
+                        {exp.castVote && (
+                          <StatusChip
+                            label={`Cast: ${exp.castVote.toUpperCase()}`}
+                            tone={exp.castVote === "aye" ? "ok" : "err"}
+                          />
+                        )}
+                        {exp.sanctioned && <StatusChip label="Sanctioned" tone="err" />}
+                        {exp.softCapExposed && <StatusChip label="Soft-Cap" tone="warn" />}
+                        {exp.penalized && <StatusChip label={exp.status.toUpperCase()} tone="err" />}
+                      </div>
+                      <div className="text-[10.5px]" style={{ color: "var(--cel-text-3)" }}>
+                        Loy {exp.loyalty} · Res {exp.resentment}
+                        {exp.drivers.length > 0 ? ` · ${exp.drivers.join(" · ")}` : ""}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
       {/* SECTION 1: ENACTED CELESTIAL LAWS & CHARTERS */}
       {(sectionFilter === "all" || sectionFilter === "legislation") && (
         <section
@@ -1697,6 +2365,50 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                     <p className="text-[12px]" style={{ color: "var(--cel-text-2)" }}>
                       {bill.clause}
                     </p>
+
+                    {["awaiting_throne_stamp", "vetoed_by_throne", "veto_sustained", "voting"].includes(bill.status) &&
+                      (() => {
+                        const impactRow = heatmapRowsByBillId.get(bill.id);
+                        if (!impactRow) return null;
+                        return (
+                          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] tabular-nums">
+                            <StatusChip
+                              label={impactRow.outlookLabel}
+                              tone={getOutlookTone(impactRow.passageOutlook)}
+                            />
+                            {impactRow.gremoryTieBreaker.active && impactRow.gremoryTieBreaker.vote && (
+                              <StatusChip
+                                label={`TB: ${impactRow.gremoryTieBreaker.vote.toUpperCase()}`}
+                                tone="gold"
+                              />
+                            )}
+                            {FACTION_IDS.map((fid) => {
+                              const cell = impactRow.factionCells[fid];
+                              return (
+                                <button
+                                  key={fid}
+                                  type="button"
+                                  onClick={() => setSelectedCell({ rowId: impactRow.rowId, columnId: fid })}
+                                  className="px-1.5 py-0.5 rounded-[var(--cel-r-chip)] border hover:brightness-110"
+                                  style={getDivergingHeatStyle(cell.score)}
+                                  title={`Inspect ${cell.label} breakdown for ${bill.id}`}
+                                >
+                                  {cell.shortLabel} {formatSignedScore(cell.score)}
+                                </button>
+                              );
+                            })}
+                            <button
+                              type="button"
+                              onClick={() => setSelectedCell({ rowId: impactRow.rowId, columnId: "crown" })}
+                              className="px-1.5 py-0.5 rounded-[var(--cel-r-chip)] border hover:brightness-110"
+                              style={getDivergingHeatStyle(impactRow.crownCell.score)}
+                              title={`Inspect Crown Authority delta for ${bill.id}`}
+                            >
+                              Crown {formatSignedScore(impactRow.crownCell.delta)}
+                            </button>
+                          </div>
+                        );
+                      })()}
 
                     {bill.throne_counterplay && (
                       <div
