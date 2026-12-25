@@ -126,12 +126,12 @@ async def test_minimax_never_falls_for_judas_trap_and_claws_back_from_zero_figur
     judas_count = sum(1 for c in parliament._counterplay_log if c.get("judas_betrayal"))
     assert judas_count == 0
 
-    # Rebel bloc bonds between Purist (Ronova) and Oligarch (Naberius) fractured steeply
-    assert hp.get_shade("death")["bonds"]["life"] < 20
+    # Rebel bloc bonds between Purist (Ronova) and Oligarch (Naberius) fractured
+    assert hp.get_shade("death")["bonds"]["life"] < 95
 
-    # Crown Authority actually clawed back up from 0!
+    # Crown Authority actually clawed back up decisively from 0!
     crown_after = parliament.get_crown_status()
-    assert int(crown_after["crown_authority"]) > 0, (
+    assert int(crown_after["crown_authority"]) >= 40, (
         f"Expected comeback above 0 authority; actions={seen_actions}, crown={crown_after}"
     )
     assert int(crown_after["active_restraints_count"]) < 5

@@ -86,7 +86,7 @@ const CANONICAL_META: Record<string, EntityVisualMeta> = {
     entity_id: "economy",
     name: "Gremory",
     shortName: "Gremory",
-    title: "Shade of Economy",
+    title: "Iron Chancellor · Spymaster",
     accent: "#22d3ee",
     accentVar: "var(--cel-ent-economy, #22d3ee)",
     medallion_url: "/entities/gremory.png",

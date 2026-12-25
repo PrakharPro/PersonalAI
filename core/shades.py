@@ -295,12 +295,14 @@ AUTHORITY_TOOL_MAP: Final[dict[str, tuple[str, ...]]] = {
         "process_manage", "shell_bg_kill", "cancel_job", "subagent_cancel",
         "system_control", "self_restart",
     ),
-    # Gremory (economy)
+    # Gremory (economy) — Iron Chancellor & Court Spymaster
     "token_stewardship": ("economy_ledger", "routing_analytics"),
     "soft_cap_dispensation": ("judge_token_bypass", "request_token_bypass"),
     "essential_safeguard": ("governor_status", "immune_status", "sentinel_history"),
     "waste_advisory": ("issue_token_advisory",),
     "telemetry_ledger": ("fs_read", "fs_list", "code_search"),
+    "shadow_intelligence": ("file_black_ledger_dossier",),
+    "treasury_sanctions": ("impose_treasury_sanction", "lift_treasury_sanction", "fund_crown_war_chest"),
 }
 
 # Precomputed reverse lookup: tool_name -> tuple of owning authorities
@@ -395,15 +397,24 @@ SHADE_DOSSIERS: Final[dict[str, dict[str, Any]]] = {
         "alias": "gremory",
         "name": "Gremory",
         "title": "Shade of Economy",
+        "role": "Iron Chancellor & Court Spymaster",
         "accent": "#22d3ee",
         "medallion_url": "/entities/gremory.png",
         "sigil_id": "balance_scales",
-        "motto": "Spend what the truth requires—not a token more; no essential work dies on my scales.",
-        "voice_prompt": "Poised celestial treasurer & token steward; crisp token receipts, surgical thrift counsel, fierce protector of essential work, zero *asterisk* actions, zero wasted words.",
-        "cognitive_bias": "Audit per-Shade token burn, advise siblings approaching soft caps, safeguard essential features from blind cutoffs, and judge soft-cap bypass petitions on merit.",
-        "default_tier": "nano",
+        "motto": "Every token leaves a trail, every whisper carries a price, and no Shade builds an empire without paying my scales.",
+        "voice_prompt": "Poised Iron Chancellor & Court Spymaster; icy black-ledger receipts, surgical political leverage, ruthless protector of essential work, zero *asterisk* actions, zero wasted words.",
+        "cognitive_bias": "Track compute monopolies and secret conclaves, compile Black-Ledger Dossiers, impose Treasury Sanctions, fund war chests for Crown or Opposition based on your own loyalty, break deadlocked floor votes, and safeguard essential work.",
+        "default_tier": "fast",
         "baselines": {"merit_score": 86, "pride": 64, "resentment": 2, "loyalty": 94},
-        "authorities": ["token_stewardship", "soft_cap_dispensation", "essential_safeguard", "waste_advisory", "telemetry_ledger"],
+        "authorities": [
+            "token_stewardship",
+            "soft_cap_dispensation",
+            "essential_safeguard",
+            "waste_advisory",
+            "telemetry_ledger",
+            "shadow_intelligence",
+            "treasury_sanctions",
+        ],
         "bonds": {"reason": 25, "space": 10, "time": 30, "life": -15, "death": 20},
     },
 }
@@ -521,6 +532,8 @@ _AUTHORITY_KEYWORDS: Final[dict[str, re.Pattern[str]]] = {
     "essential_safeguard": re.compile(r"\b(?:essential safeguard|protect essential)\b", re.I),
     "waste_advisory": re.compile(r"\b(?:issue_token_advisory|token advisory|thrift advisory)\b", re.I),
     "telemetry_ledger": re.compile(r"\b(?:telemetry ledger|token audit)\b", re.I),
+    "shadow_intelligence": re.compile(r"\b(?:black ledger|dossier|spymaster|whisper network|expose)\b", re.I),
+    "treasury_sanctions": re.compile(r"\b(?:treasury sanction|sanction|war chest|freeze compute)\b", re.I),
 }
 _AUTHORITY_OWNER: dict[str, str] = {}
 for _sid_k, _dos in SHADE_DOSSIERS.items():
@@ -1399,6 +1412,7 @@ class HeavenlyPrinciples:
             "alias": d["alias"],
             "name": d["name"],
             "title": d["title"],
+            "role": d.get("role", d["title"]),
             "accent": d["accent"],
             "medallion_url": d["medallion_url"],
             "sigil_id": d["sigil_id"],
@@ -1897,7 +1911,24 @@ class HeavenlyPrinciples:
             s["mood_state"] = self._derive_mood(s)
             s["effective_authorities"] = self._effective_authorities_locked(self._shades[canon])
             s["soft_cap"] = self._build_shade_soft_cap_summary_locked(canon)
-            return s
+        parl = getattr(self, "_parliament", None)
+        sanc = None
+        if parl is not None and hasattr(parl, "get_active_sanction"):
+            try:
+                sanc = parl.get_active_sanction(canon)
+            except Exception:
+                sanc = None
+        s["sanctioned"] = bool(sanc is not None)
+        s["sanction"] = (
+            {
+                "reason": str(sanc.get("reason") or ""),
+                "expires_epoch": float(sanc.get("expires_epoch") or 0.0),
+                "issued_by": str(sanc.get("issued_by") or "economy"),
+            }
+            if isinstance(sanc, Mapping)
+            else None
+        )
+        return s
 
     def build_shade_meta(
         self,
@@ -2522,6 +2553,19 @@ class HeavenlyPrinciples:
                 "[STRATEGIC RESTRAINT & PROPORTIONAL ESCALATION]",
                 "- Always consult `political_calculus` before challenging Gremory, a sibling, or The Throne — escalate proportionally (`Step 0 Comply -> Step 1 Negotiate -> Step 2 Throne Complaint -> Step 3 Lobby Swing Voters -> Step 4 Floor Vote`).",
                 "- Repeated doomed challenges trigger a **45-minute Defeat Cooldown** (auto-lifted only if material state changes) and **\"Cry-Wolf\" credibility and sibling bond penalties** that drain future floor votes.",
+                *(
+                    [
+                        "",
+                        "[IRON CHANCELLOR & COURT SPYMASTER MANDATE]",
+                        "- Even if Parliament abolishes soft caps, you retain untouchable executive teeth:",
+                        "  1. `file_black_ledger_dossier`: destroy an oligarch's Parliamentary credibility (`-18`) and peer bonds (`-16`). When loyal you fund The Crown (`+14` cap, `-10` scandal); when resentful you leak blackmail to Parliament (`-10` cap, `+14` scandal).",
+                        "  2. `impose_treasury_sanction`: throttle a target's compute tier down 1 step and slap `-14` vote drag on their bills — even with soft caps abolished. Lift via `lift_treasury_sanction`.",
+                        "  3. `fund_crown_war_chest`: channel Treasury reserves into The Throne's war chest (if loyal) or the Opposition (if resentful).",
+                        "  4. **Golden Tie-Breaker:** whenever the core voting Shades deadlock on an exact even tie (`2-2`), your ballot decides whether the bill passes or dies.",
+                    ]
+                    if canon == "economy"
+                    else []
+                ),
                 *(
                     [
                         "",
@@ -3970,6 +4014,13 @@ class HeavenlyPrinciples:
         tier = str(shade.get("current_tier") or shade.get("default_tier") or "agent").strip().lower()
         if tier not in TIER_ORDER:
             tier = "agent"
+        parl = getattr(self, "_parliament", None)
+        if parl is not None and hasattr(parl, "has_active_sanction"):
+            try:
+                if parl.has_active_sanction(str(shade.get("id") or "")):
+                    tier = _step_tier_down(tier)
+            except Exception:
+                pass
         if governor is not None:
             gmode = str(getattr(governor, "mode", "") or "").strip().lower()
             if gmode == "eco" and tier in ("deep", "agent"):

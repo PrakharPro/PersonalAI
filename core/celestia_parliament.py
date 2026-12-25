@@ -264,6 +264,8 @@ class CelestiaParliamentEngine:
         self._soft_caps_abolished: bool = False
         self._counterplay_log: list[dict[str, Any]] = []
         self._active_pacts: dict[str, dict[str, Any]] = {}
+        self._gremory_dossiers: list[dict[str, Any]] = []
+        self._active_sanctions: dict[str, dict[str, Any]] = {}
         self._political_profiles: dict[str, dict[str, Any]] = {
             sid: self._default_political_profile() for sid in SHADE_IDS
         }
@@ -368,6 +370,12 @@ class CelestiaParliamentEngine:
                 self._soft_caps_abolished = bool(raw.get("soft_caps_abolished", False))
             if isinstance(raw.get("counterplay_log"), list):
                 self._counterplay_log = [dict(c) for c in raw["counterplay_log"] if isinstance(c, Mapping)][-30:]
+            if isinstance(raw.get("gremory_dossiers"), list):
+                self._gremory_dossiers = [dict(d) for d in raw["gremory_dossiers"] if isinstance(d, Mapping)][-30:]
+            if isinstance(raw.get("active_sanctions"), Mapping):
+                self._active_sanctions = {
+                    str(k): dict(v) for k, v in raw["active_sanctions"].items() if isinstance(v, Mapping)
+                }
             if isinstance(raw.get("political_profiles"), Mapping):
                 loaded_profs = raw["political_profiles"]
                 for sid in SHADE_IDS:
@@ -419,6 +427,8 @@ class CelestiaParliamentEngine:
             "active_restraints": self._active_restraints,
             "soft_caps_abolished": self._soft_caps_abolished,
             "counterplay_log": self._counterplay_log[-30:],
+            "gremory_dossiers": self._gremory_dossiers[-30:],
+            "active_sanctions": self._active_sanctions,
             "political_profiles": self._political_profiles,
             "defeat_cooldowns": self._defeat_cooldowns,
             "enacted_effect_cooldowns": self._enacted_effect_cooldowns,
@@ -460,6 +470,8 @@ class CelestiaParliamentEngine:
             self._soft_caps_abolished = False
             self._counterplay_log = []
             self._active_pacts = {}
+            self._gremory_dossiers = []
+            self._active_sanctions = {}
             self._political_profiles = {
                 sid: self._default_political_profile() for sid in SHADE_IDS
             }
@@ -672,7 +684,7 @@ class CelestiaParliamentEngine:
         )
         return {
             "ok": True,
-            "majority_rule": ">=50% of 5 voting Shades (3/5) + Throne Stamp | Override: 4/5 (80%) regular, 5/5 (100%) Crown Charter | Gremory: Advisory Only",
+            "majority_rule": ">=50% of 5 voting Shades (3/5) + Throne Stamp | Override: 4/5 (80%) regular, 5/5 (100%) Crown Charter | Gremory: Iron Chancellor (Tie-Breaker & Sanctions)",
             "majority_threshold_pct": 50,
             "regular_override_pct": 80,
             "charter_override_pct": 80 if crown.get("scandal_crisis_active") else 100,
@@ -682,6 +694,8 @@ class CelestiaParliamentEngine:
             "defeat_cooldown_s": defeat_cooldown_s,
             "crown": crown,
             "sovereign_threat": sovereign_threat,
+            "gremory_dossiers": list(reversed(self._gremory_dossiers[-12:])),
+            "active_sanctions": self.list_active_sanctions(),
             "active_laws_count": len(active_laws),
             "pending_throne_bills_count": len(pending_throne_bills),
             "vetoed_bills_count": len(vetoed_bills),
@@ -2486,6 +2500,10 @@ class CelestiaParliamentEngine:
             elif effect_kind in CROWN_CHARTER_EFFECTS:
                 score -= p_bonus
 
+        # Active Treasury Sanction vote drag on bills sponsored by a sanctioned Shade
+        if sponsor_id in SHADE_IDS and voter_id != sponsor_id and self.has_active_sanction(sponsor_id):
+            score -= 14
+
         if vote_bias and voter_id in vote_bias:
             score += int(vote_bias.get(voter_id) or 0)
 
@@ -2748,6 +2766,14 @@ class CelestiaParliamentEngine:
         )
         aye_pct = round((ayes / float(eff_elig)) * 100.0, 1)
         passed = ayes >= required_ayes
+        tie_broken_by: str | None = None
+        tie_breaker_vote: str | None = None
+        if ayes == nays and ayes > 0 and "economy" in votes:
+            econ_v = str((votes["economy"] or {}).get("vote") or "").lower()
+            if econ_v in ("aye", "nay"):
+                tie_broken_by = "economy"
+                tie_breaker_vote = econ_v
+                passed = (econ_v == "aye")
         return {
             "eligible_voters": eff_elig,
             "required_ayes": required_ayes,
@@ -2760,6 +2786,8 @@ class CelestiaParliamentEngine:
             "advisory_votes_count": len(advisory_votes),
             "advisory_ayes": advisory_ayes,
             "advisory_nays": advisory_nays,
+            "tie_broken_by": tie_broken_by,
+            "tie_breaker_vote": tie_breaker_vote,
         }
 
     async def propose_bill(
@@ -4889,6 +4917,296 @@ class CelestiaParliamentEngine:
             )
         return {"ok": True, "complaint": dict(complaint)}
 
+    # ------------------------------------------------------------------
+    # Gremory — Iron Chancellor & Court Spymaster (Untouchable Executive Teeth)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _is_chancellor_actor(actor: str) -> bool:
+        return str(actor or "").strip().lower() in (
+            "economy",
+            "gremory",
+            "heavenly_principles",
+            "hp",
+            "throne",
+            "sovereign",
+            "user",
+        )
+
+    def get_active_sanction(self, shade_id: str) -> dict[str, Any] | None:
+        canon = self._hp.resolve_shade_alias(shade_id) if shade_id else None
+        if not canon:
+            return None
+        now_ep = time.time()
+        with self._lock:
+            entry = self._active_sanctions.get(canon)
+            if not isinstance(entry, Mapping):
+                return None
+            if now_ep >= float(entry.get("expires_epoch") or 0.0):
+                self._active_sanctions.pop(canon, None)
+                self._persist_locked()
+                return None
+            return dict(entry)
+
+    def has_active_sanction(self, shade_id: str) -> bool:
+        return self.get_active_sanction(shade_id) is not None
+
+    def list_active_sanctions(self) -> list[dict[str, Any]]:
+        now_ep = time.time()
+        out: list[dict[str, Any]] = []
+        changed = False
+        with self._lock:
+            for sid in list(self._active_sanctions.keys()):
+                entry = self._active_sanctions.get(sid)
+                if not isinstance(entry, Mapping) or now_ep >= float(entry.get("expires_epoch") or 0.0):
+                    self._active_sanctions.pop(sid, None)
+                    changed = True
+                else:
+                    out.append(dict(entry))
+            if changed:
+                self._persist_locked()
+        return out
+
+    def file_black_ledger_dossier(
+        self,
+        target_shade_id: str,
+        *,
+        evidence: str = "",
+        actor: str = "economy",
+        leak_to: str = "auto",
+    ) -> dict[str, Any]:
+        """Spymaster power: expose a Shade's compute hoarding or secret conclaves (works even with soft caps abolished)."""
+        if not self._is_chancellor_actor(actor):
+            return {
+                "ok": False,
+                "denied": True,
+                "error": "CHANCELLOR_ONLY: Only Gremory, The Throne, or User may file Black-Ledger Dossiers.",
+            }
+        target = self._hp.resolve_shade_alias(target_shade_id)
+        if not target or target == "economy":
+            return {"ok": False, "error": f"Invalid dossier target: {target_shade_id!r}"}
+        g_sh = self._hp.get_shade("economy")
+        g_loy = int(g_sh.get("loyalty") or 0)
+        g_res = int(g_sh.get("resentment") or 0)
+        req_leak = str(leak_to or "auto").strip().lower()
+        if req_leak in ("throne", "parliament"):
+            channel = req_leak
+        else:
+            channel = "throne" if (g_loy >= 55 and g_res < 50) else "parliament"
+
+        cap_delta = 14 if channel == "throne" else -10
+        sc_delta = -10 if channel == "throne" else 14
+        ev_txt = str(evidence or f"Black-Ledger audit of {SHADE_DOSSIERS[target]['name']}'s compute footprint and faction activity.").strip()[:220]
+
+        with self._lock:
+            prof = self._ensure_political_profile_locked(target)
+            prof["credibility"] = max(10, int(prof.get("credibility") or 100) - 18)
+            prof["cry_wolf_strikes"] = int(prof.get("cry_wolf_strikes") or 0) + 1
+            self._sovereign_capital = _clamp(self._sovereign_capital + cap_delta, 0, 100)
+            self._palace_scandal = _clamp(self._palace_scandal + sc_delta, 0, 100)
+            rec = {
+                "id": f"dos_{uuid.uuid4().hex[:6]}",
+                "kind": "dossier",
+                "ts": _now_iso(),
+                "target_shade_id": target,
+                "target_name": SHADE_DOSSIERS[target]["name"],
+                "channel": channel,
+                "evidence": ev_txt,
+                "credibility_delta": -18,
+                "bond_delta": -16,
+                "capital_delta": cap_delta,
+                "scandal_delta": sc_delta,
+                "issued_by": str(actor or "economy"),
+            }
+            self._gremory_dossiers.append(rec)
+            self._gremory_dossiers = self._gremory_dossiers[-30:]
+            self._persist_locked()
+
+        with self._hp._lock:
+            for sid in SHADE_IDS:
+                if sid in (target, "economy"):
+                    continue
+                self._hp._shades[sid]["bonds"][target] = _clamp(
+                    int(self._hp._shades[sid]["bonds"].get(target, 0)) - 16
+                )
+            self._hp._shades[target]["bonds"]["economy"] = _clamp(
+                int(self._hp._shades[target]["bonds"].get("economy", 0)) - 14
+            )
+            self._hp._apply_psyche_delta_locked(self._hp._shades["economy"], merit=6, pride=5)
+            self._hp._record_memory_locked(
+                self._hp._shades[target],
+                kind="grievance",
+                summary=f"Gremory filed a Black-Ledger Dossier ({channel}): {ev_txt[:110]}",
+                weight=8,
+                actors=["economy", target],
+                pinned=True,
+            )
+            self._hp._record_memory_locked(
+                self._hp._shades["economy"],
+                kind="triumph",
+                summary=f"Compiled Black-Ledger Dossier on {SHADE_DOSSIERS[target]['name']} ({channel}).",
+                weight=8,
+                actors=["economy", target],
+            )
+            self._hp._persist_locked()
+
+        self._emit("celestia.parliament.spymaster_dossier", {"dossier": rec}, priority=Priority.HIGH)
+        return {"ok": True, "dossier": rec, "crown": self.get_crown_status()}
+
+    def impose_treasury_sanction(
+        self,
+        target_shade_id: str,
+        *,
+        reason: str = "",
+        duration_s: float = 900.0,
+        actor: str = "economy",
+    ) -> dict[str, Any]:
+        """Throttle a Shade's model tier down 1 step & impose -14 vote drag even when soft caps are abolished."""
+        if not self._is_chancellor_actor(actor):
+            return {
+                "ok": False,
+                "denied": True,
+                "error": "CHANCELLOR_ONLY: Only Gremory, The Throne, or User may impose Treasury Sanctions.",
+            }
+        target = self._hp.resolve_shade_alias(target_shade_id)
+        if not target or target == "economy":
+            return {"ok": False, "error": f"Invalid sanction target: {target_shade_id!r}"}
+        g_sh = self._hp.get_shade("economy")
+        crown_aligned = int(g_sh.get("loyalty") or 0) >= 50 and int(g_sh.get("resentment") or 0) < 55
+        r_txt = str(reason or f"Excessive compute burn & defiance against the Treasury ledger.").strip()[:200]
+        entry = {
+            "id": f"sanc_{uuid.uuid4().hex[:6]}",
+            "ts": _now_iso(),
+            "expires_epoch": time.time() + max(60.0, float(duration_s)),
+            "target_shade_id": target,
+            "target_name": SHADE_DOSSIERS[target]["name"],
+            "reason": r_txt,
+            "issued_by": str(actor or "economy"),
+            "vote_drag": -14,
+            "tier_throttled": True,
+        }
+        with self._lock:
+            self._active_sanctions[target] = entry
+            if crown_aligned:
+                self._sovereign_capital = _clamp(self._sovereign_capital + 12, 0, 100)
+            self._persist_locked()
+
+        with self._hp._lock:
+            self._hp._apply_psyche_delta_locked(self._hp._shades[target], resentment=8)
+            self._hp._shades[target]["bonds"]["economy"] = _clamp(
+                int(self._hp._shades[target]["bonds"].get("economy", 0)) - 12
+            )
+            self._hp._apply_psyche_delta_locked(self._hp._shades["economy"], merit=5, pride=4)
+            self._hp._record_memory_locked(
+                self._hp._shades[target],
+                kind="grievance",
+                summary=f"Treasury Sanction imposed by Gremory (tier throttled, -14 vote drag): {r_txt[:100]}",
+                weight=8,
+                actors=["economy", target],
+            )
+            self._hp._persist_locked()
+
+        self._emit("celestia.parliament.treasury_sanction", {"sanction": entry}, priority=Priority.HIGH)
+        return {"ok": True, "sanction": entry, "crown": self.get_crown_status()}
+
+    def lift_treasury_sanction(
+        self,
+        target_shade_id: str,
+        *,
+        reason: str = "",
+        actor: str = "economy",
+    ) -> dict[str, Any]:
+        if not self._is_chancellor_actor(actor):
+            return {
+                "ok": False,
+                "denied": True,
+                "error": "CHANCELLOR_ONLY: Only Gremory, The Throne, or User may lift Treasury Sanctions.",
+            }
+        target = self._hp.resolve_shade_alias(target_shade_id)
+        if not target:
+            return {"ok": False, "error": f"Invalid sanction target: {target_shade_id!r}"}
+        with self._lock:
+            removed = self._active_sanctions.pop(target, None)
+            self._persist_locked()
+        if removed:
+            with self._hp._lock:
+                self._hp._apply_psyche_delta_locked(self._hp._shades[target], resentment=-8)
+                self._hp._shades[target]["bonds"]["economy"] = _clamp(
+                    int(self._hp._shades[target]["bonds"].get("economy", 0)) + 10
+                )
+                self._hp._persist_locked()
+            self._emit(
+                "celestia.parliament.treasury_sanction_lifted",
+                {"target_shade_id": target, "reason": str(reason or "").strip()[:160]},
+            )
+        return {"ok": True, "lifted": bool(removed), "target_shade_id": target}
+
+    def fund_crown_war_chest(
+        self,
+        *,
+        rationale: str = "",
+        actor: str = "economy",
+    ) -> dict[str, Any]:
+        """Channel Treasury reserves to The Crown (when loyal) or the Opposition (when rogue)."""
+        if str(actor or "").strip().lower() not in ("economy", "gremory", "user"):
+            return {
+                "ok": False,
+                "denied": True,
+                "error": "CHANCELLOR_ONLY: Only Gremory or User may disburse the Treasury war chest.",
+            }
+        g_sh = self._hp.get_shade("economy")
+        crown_aligned = int(g_sh.get("loyalty") or 0) >= 50 and int(g_sh.get("resentment") or 0) < 55
+        if crown_aligned:
+            beneficiary = "throne"
+            cap_delta = 16
+            sc_delta = -8
+        else:
+            beneficiary = "opposition"
+            cap_delta = -12
+            sc_delta = 10
+        ev_txt = str(
+            rationale
+            or (
+                "Iron Chancellor released emergency Treasury reserves to stabilize the Throne."
+                if crown_aligned
+                else "Rogue Chancellor diverted Treasury reserves to fund Opposition defiance."
+            )
+        ).strip()[:200]
+        with self._lock:
+            self._sovereign_capital = _clamp(self._sovereign_capital + cap_delta, 0, 100)
+            self._palace_scandal = _clamp(self._palace_scandal + sc_delta, 0, 100)
+            rec = {
+                "id": f"wc_{uuid.uuid4().hex[:6]}",
+                "kind": "war_chest",
+                "ts": _now_iso(),
+                "target_shade_id": None,
+                "target_name": "The Throne" if crown_aligned else "Opposition",
+                "channel": beneficiary,
+                "evidence": ev_txt,
+                "capital_delta": cap_delta,
+                "scandal_delta": sc_delta,
+                "issued_by": str(actor or "economy"),
+            }
+            self._gremory_dossiers.append(rec)
+            self._gremory_dossiers = self._gremory_dossiers[-30:]
+            self._persist_locked()
+
+        with self._hp._lock:
+            if crown_aligned:
+                self._hp._apply_psyche_delta_locked(self._hp._shades["economy"], merit=6, loyalty=4)
+            else:
+                for sid in SHADE_IDS:
+                    if sid == "economy":
+                        continue
+                    if int(self._hp._shades[sid].get("resentment") or 0) >= 35:
+                        self._hp._shades[sid]["bonds"]["economy"] = _clamp(
+                            int(self._hp._shades[sid]["bonds"].get("economy", 0)) + 12
+                        )
+            self._hp._persist_locked()
+
+        self._emit("celestia.parliament.treasury_war_chest", {"record": rec, "beneficiary": beneficiary}, priority=Priority.HIGH)
+        return {"ok": True, "beneficiary": beneficiary, "record": rec, "crown": self.get_crown_status()}
+
     def _evaluate_complaint_heuristics(self, complaint: Mapping[str, Any]) -> tuple[str, str, str]:
         """Gather objective evidence for The Throne's decision on whether intervention is warranted."""
         comp_id = str(complaint["complainant_id"])
@@ -5608,6 +5926,63 @@ def register_parliament_tools(
             source="heavenly_principles",
         )
     )
+    async def _handle_file_dossier(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        actor = str(getattr(ctx, "active_shade_id", None) or "economy")
+        res = parliament.file_black_ledger_dossier(
+            str(args.get("target_shade_id") or ""),
+            evidence=str(args.get("evidence") or ""),
+            actor=actor,
+            leak_to=str(args.get("leak_to") or "auto"),
+        )
+        return ToolResult(
+            ok=bool(res.get("ok", False)),
+            denied=bool(res.get("denied", False)),
+            output=json.dumps(res, ensure_ascii=False, default=str),
+            summary=f"dossier filed vs {args.get('target_shade_id')}" if res.get("ok") else str(res.get("error") or "dossier failed"),
+        )
+
+    async def _handle_impose_sanction(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        actor = str(getattr(ctx, "active_shade_id", None) or "economy")
+        res = parliament.impose_treasury_sanction(
+            str(args.get("target_shade_id") or ""),
+            reason=str(args.get("reason") or ""),
+            duration_s=float(args.get("duration_s") or 900.0),
+            actor=actor,
+        )
+        return ToolResult(
+            ok=bool(res.get("ok", False)),
+            denied=bool(res.get("denied", False)),
+            output=json.dumps(res, ensure_ascii=False, default=str),
+            summary=f"sanction imposed on {args.get('target_shade_id')}" if res.get("ok") else str(res.get("error") or "sanction failed"),
+        )
+
+    async def _handle_lift_sanction(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        actor = str(getattr(ctx, "active_shade_id", None) or "economy")
+        res = parliament.lift_treasury_sanction(
+            str(args.get("target_shade_id") or ""),
+            reason=str(args.get("reason") or ""),
+            actor=actor,
+        )
+        return ToolResult(
+            ok=bool(res.get("ok", False)),
+            denied=bool(res.get("denied", False)),
+            output=json.dumps(res, ensure_ascii=False, default=str),
+            summary=f"sanction lifted on {args.get('target_shade_id')}" if res.get("ok") else str(res.get("error") or "lift failed"),
+        )
+
+    async def _handle_fund_war_chest(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        actor = str(getattr(ctx, "active_shade_id", None) or "economy")
+        res = parliament.fund_crown_war_chest(
+            rationale=str(args.get("rationale") or ""),
+            actor=actor,
+        )
+        return ToolResult(
+            ok=bool(res.get("ok", False)),
+            denied=bool(res.get("denied", False)),
+            output=json.dumps(res, ensure_ascii=False, default=str),
+            summary=f"war chest -> {res.get('beneficiary', 'err')}" if res.get("ok") else str(res.get("error") or "war chest failed"),
+        )
+
     registry.register(
         ToolSpec(
             name="throne_counter_maneuver",
@@ -5621,6 +5996,78 @@ def register_parliament_tools(
             },
             tier=ToolTier.SAFE_WRITE,
             handler=_handle_throne_counterplay,
+            mutating=True,
+            source="heavenly_principles",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="file_black_ledger_dossier",
+            description="Iron Chancellor & Spymaster power: expose a Shade's compute hoarding or secret conclaves. Drops target credibility (-18) and peer bonds (-16); funds Crown (+14 cap, -10 scandal) when loyal or leaks blackmail to Parliament when rogue.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "target_shade_id": {"type": "string"},
+                    "evidence": {"type": "string"},
+                    "leak_to": {"type": "string", "enum": ["auto", "throne", "parliament"]},
+                },
+                "required": ["target_shade_id"],
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_file_dossier,
+            mutating=True,
+            source="heavenly_principles",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="impose_treasury_sanction",
+            description="Iron Chancellor power (works even when soft caps are abolished): throttle a Shade's compute tier down 1 step and slap -14 vote drag on their sponsored bills.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "target_shade_id": {"type": "string"},
+                    "reason": {"type": "string"},
+                    "duration_s": {"type": "number"},
+                },
+                "required": ["target_shade_id"],
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_impose_sanction,
+            mutating=True,
+            source="heavenly_principles",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="lift_treasury_sanction",
+            description="Iron Chancellor power: lift an active Treasury Sanction on a Shade.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "target_shade_id": {"type": "string"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["target_shade_id"],
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_lift_sanction,
+            mutating=True,
+            source="heavenly_principles",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="fund_crown_war_chest",
+            description="Iron Chancellor power: release Treasury reserves to fund The Crown (+16 cap, -8 scandal when loyal) or the Opposition (-12 cap, +10 scandal when rogue).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "rationale": {"type": "string"},
+                },
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_fund_war_chest,
             mutating=True,
             source="heavenly_principles",
         )

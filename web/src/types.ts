@@ -1031,6 +1031,8 @@ export interface ShadeInfo {
   memories: ShadeMemory[];
   stats: Record<string, number>;
   soft_cap?: ShadeSoftCapSummary;
+  sanctioned?: boolean;
+  sanction?: { reason?: string; expires_epoch?: number; issued_by?: string } | null;
 }
 
 export interface TribunalEdict {
@@ -1171,6 +1173,8 @@ export interface ParliamentBillTally {
   advisory_votes_count?: number;
   advisory_ayes?: number;
   advisory_nays?: number;
+  tie_broken_by?: string | null;
+  tie_breaker_vote?: string | null;
 }
 
 export interface ThroneCounterplayRecord {
@@ -1380,6 +1384,33 @@ export interface SovereignThreatStatus {
   rationale: string;
 }
 
+export interface GremoryDossier {
+  id: string;
+  kind?: "dossier" | "war_chest" | string;
+  ts: string;
+  target_shade_id?: string | null;
+  target_name?: string;
+  channel: "throne" | "parliament" | "opposition" | string;
+  evidence: string;
+  credibility_delta?: number;
+  bond_delta?: number;
+  capital_delta?: number;
+  scandal_delta?: number;
+  issued_by?: string;
+}
+
+export interface TreasurySanction {
+  id: string;
+  ts: string;
+  expires_epoch: number;
+  target_shade_id: string;
+  target_name: string;
+  reason: string;
+  issued_by?: string;
+  vote_drag?: number;
+  tier_throttled?: boolean;
+}
+
 export interface ParliamentStatusResponse {
   ok: boolean;
   majority_rule: string;
@@ -1392,6 +1423,8 @@ export interface ParliamentStatusResponse {
   defeat_cooldown_s?: number;
   crown?: CrownStatus;
   sovereign_threat?: SovereignThreatStatus;
+  gremory_dossiers?: GremoryDossier[];
+  active_sanctions?: TreasurySanction[];
   active_laws_count: number;
   pending_throne_bills_count: number;
   vetoed_bills_count?: number;

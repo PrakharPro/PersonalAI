@@ -961,6 +961,14 @@ export function ThroneWorkspace({
                           size="sm"
                         />
                       )}
+                      {shade.sanctioned && (
+                        <StatusChip
+                          label="Sanctioned"
+                          tone="err"
+                          size="sm"
+                          title={shade.sanction?.reason || "Throttled by Gremory's Treasury Sanction (-1 tier, -14 vote drag)"}
+                        />
+                      )}
                     </div>
                   </div>
                 </div>
@@ -972,7 +980,7 @@ export function ThroneWorkspace({
                 {shade.soft_cap && (
                   <div className="px-2 py-1 rounded border text-[10px] font-mono tabular-nums flex items-center justify-between gap-2" style={{ borderColor: "var(--cel-hairline)", backgroundColor: "var(--cel-elevated)" }}>
                     <span className="text-[var(--cel-text-3)] truncate">
-                      {shade.id === "economy" ? "TOKEN STEWARD" : "SOFT CAP"}
+                      {shade.id === "economy" ? "IRON CHANCELLOR" : "SOFT CAP"}
                     </span>
                     <span className="text-[var(--cel-text-1)] shrink-0">
                       {Math.round((shade.soft_cap.daily_used_tokens || 0) / 1000)}K / {Math.round((shade.soft_cap.effective_daily_cap_tokens || 600000) / 1000)}K tok

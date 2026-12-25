@@ -1162,6 +1162,87 @@ class CelestiaAutonomyEngine:
         except Exception:
             pass
 
+        # 9b. Iron Chancellor & Court Spymaster Intelligence Watch -> Gremory (fires even when soft caps are abolished!)
+        try:
+            parl_g = getattr(self._hp, "_parliament", None)
+            sh_map_g = self._hp.get_status().get("shades") or {}
+            econ_sh = sh_map_g.get("economy") or {}
+            if isinstance(econ_sh, Mapping) and econ_sh.get("status") != "exiled":
+                peer_burns = [
+                    int(((v.get("soft_cap") or {}).get("daily_used_tokens") or 0))
+                    for k, v in sh_map_g.items()
+                    if k != "economy" and isinstance(v, Mapping) and v.get("status") != "exiled"
+                ]
+                sorted_b = sorted(peer_burns)
+                median_b = sorted_b[len(sorted_b) // 2] if sorted_b else 0
+                for sid, sh_info in sh_map_g.items():
+                    if sid == "economy" or not isinstance(sh_info, Mapping) or sh_info.get("status") == "exiled":
+                        continue
+                    used_g = int(((sh_info.get("soft_cap") or {}).get("daily_used_tokens") or 0))
+                    already_sanc = bool(
+                        parl_g is not None and hasattr(parl_g, "has_active_sanction") and parl_g.has_active_sanction(sid)
+                    )
+                    if not already_sanc and (used_g >= 500_000 or (used_g >= 250_000 and median_b > 0 and used_g >= 2 * median_b)):
+                        signals["economy"].append(
+                            {
+                                "kind": "spymaster_oligarch_alert",
+                                "summary": (
+                                    f"Oligarch hoarding detected: {sh_info.get('name', sid)} ({sid}) burned {used_g:,} tok today "
+                                    f"(median {median_b:,} tok). Deploy `file_black_ledger_dossier` and `impose_treasury_sanction`."
+                                ),
+                                "score": 86,
+                            }
+                        )
+                if self._conclave is not None and (hasattr(self._conclave, "query_meetings") or hasattr(self._conclave, "list_meetings")):
+                    raw_mtgs = (
+                        self._conclave.query_meetings(limit=5)
+                        if hasattr(self._conclave, "query_meetings")
+                        else self._conclave.list_meetings(limit=5)
+                    )
+                    recent_mtgs = (
+                        list(raw_mtgs.get("meetings") or [])
+                        if isinstance(raw_mtgs, Mapping)
+                        else list(raw_mtgs or [])
+                    )
+                    for m in recent_mtgs:
+                        if str(m.get("mode") or "") != "unsupervised_conclave":
+                            continue
+                        att_m = list(m.get("attendees") or [])
+                        if "economy" in att_m:
+                            continue
+                        m_topic = str(m.get("topic") or "")
+                        if re.search(r"\b(?:charter|veto|abolish|gremory|crown|override|rebel)\b", m_topic, re.I):
+                            m_caller = str(m.get("caller_id") or "")
+                            if m_caller in SHADE_IDS and m_caller != "economy":
+                                signals["economy"].append(
+                                    {
+                                        "kind": "spymaster_conspiracy_intercept",
+                                        "summary": (
+                                            f"Secret conclave intercepted ({m.get('id', '')}): {m_caller} convened peers excluding Gremory "
+                                            f"on [{m_topic[:75]}]. Compile a `file_black_ledger_dossier` against {m_caller}."
+                                        ),
+                                        "score": 80,
+                                    }
+                                )
+                                break
+                if parl_g is not None and hasattr(parl_g, "get_crown_status"):
+                    cs_g = parl_g.get_crown_status()
+                    c_auth_g = int(100 if cs_g.get("crown_authority") is None else cs_g.get("crown_authority"))
+                    c_cap_g = int(100 if cs_g.get("sovereign_capital") is None else cs_g.get("sovereign_capital"))
+                    if c_auth_g < 50 and c_cap_g < 30:
+                        signals["economy"].append(
+                            {
+                                "kind": "treasury_war_chest_call",
+                                "summary": (
+                                    f"Constitutional crisis (authority={c_auth_g}/100, capital={c_cap_g}/100): "
+                                    "deploy `fund_crown_war_chest` to bankroll The Crown (if loyal) or the Opposition (if resentful)."
+                                ),
+                                "score": 84,
+                            }
+                        )
+        except Exception:
+            pass
+
         # 10. 6-Factor Strategic Political Calculus -> Proportional Escalation (Steps 2-4)
         try:
             parl = getattr(self._hp, "_parliament", None)
@@ -1397,6 +1478,12 @@ class CelestiaAutonomyEngine:
             else:
                 sig_lines = "\n".join(f"- [{s['kind']}] {s['summary']}" for s in my_signals[:5]) or "- Periodic domain check."
                 bb_ctx = self.blackboard.format_context_for_entity(chosen, max_items=4)
+                chancellor_extra = (
+                    " As **Iron Chancellor & Court Spymaster**, even with soft caps abolished you wield `file_black_ledger_dossier`, "
+                    "`impose_treasury_sanction`, `lift_treasury_sanction`, and `fund_crown_war_chest` — use them ruthlessly to discipline oligarchs, expose conspiracies, and swing deadlocks."
+                    if chosen == "economy"
+                    else ""
+                )
                 prompt = (
                     f"[AUTONOMOUS SHADE INITIATIVE | trigger={trigger}]\n"
                     "Neither the user nor The Heavenly Principles is actively directing you right now. "
@@ -1406,9 +1493,9 @@ class CelestiaAutonomyEngine:
                     + "\nAct autonomously within your active unstripped authorities if warranted: "
                     "wield your tools directly (autonomous mutations are automatically checkpointed and audited), "
                     "post/claim/resolve items on `celestia_blackboard`, consult/handoff to a peer via `shade_consult` / `shade_handoff`, "
-                    "summon a private conclave via `shade_meeting`, propose a Parliamentary statute via `propose_parliament_bill` (>=50% of the 5 core voting Shades = 3/5 + Throne stamp; Gremory's vote is advisory only), "
+                    "summon a private conclave via `shade_meeting`, propose a Parliamentary statute via `propose_parliament_bill` (>=50% of the 5 core voting Shades = 3/5 + Throne stamp; Gremory holds tie-breaker & sanctions), "
                     "challenge The Throne with a Constitutional Demand via `propose_crown_charter` / `override_throne_veto` (4/5 regular, 5/5 unanimous Crown Charter to compel compliance), "
-                    "or lodge a formal grievance with The Throne via `file_throne_complaint`. If nothing needs action, reply `NO_ACTION`."
+                    f"or lodge a formal grievance with The Throne via `file_throne_complaint`.{chancellor_extra} If nothing needs action, reply `NO_ACTION`."
                 )
                 exec_source = "autonomous_pulse"
                 eff_steps = 3
@@ -2419,6 +2506,37 @@ class CelestiaAutonomyEngine:
                         )
 
                         if needs_rift and machiavellian_mode:
+                            # Chancellor Assist: loyal Gremory sanctions the top unsanctioned oligarch when capital runs low
+                            if (
+                                cur_cap_sc < 20
+                                and hasattr(parliament, "impose_treasury_sanction")
+                                and hasattr(parliament, "_rank_oligarchs_and_purists")
+                            ):
+                                g_info = self._hp.get_shade("economy")
+                                if (
+                                    g_info.get("status") == "active"
+                                    and int(g_info.get("loyalty") or 0) >= 60
+                                    and int(g_info.get("resentment") or 0) < 45
+                                ):
+                                    snap_ch = parliament._snapshot_shades()
+                                    v_ch = parliament._active_voting_shades(snap_ch)
+                                    ols_ch, _pus_ch = parliament._rank_oligarchs_and_purists(snap_ch, v_ch)
+                                    if ols_ch and not parliament.has_active_sanction(ols_ch[0]):
+                                        sc_res = parliament.impose_treasury_sanction(
+                                            ols_ch[0],
+                                            reason=f"Iron Chancellor sanction during constitutional crisis against oligarch {ols_ch[0]}.",
+                                            actor="economy",
+                                        )
+                                        if sc_res.get("ok"):
+                                            statecraft_actions.append(
+                                                {
+                                                    "action": "gremory_treasury_sanction",
+                                                    "target": ols_ch[0],
+                                                    "posture": posture,
+                                                }
+                                            )
+                                            cur_cap_sc = int(parliament.get_crown_status().get("sovereign_capital", cur_cap_sc))
+
                             allow_salami = not (charter_in_grace and cur_auth_sc >= 35)
                             plan = parliament.plan_machiavellian_counterplay(allow_repeal=allow_salami)
                             cp_m = await parliament.execute_throne_counterplay(

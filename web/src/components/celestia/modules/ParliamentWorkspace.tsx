@@ -483,7 +483,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
               <p className="text-[11.5px] truncate" style={{ color: "var(--cel-text-2)" }}>
                 5 voting Shades: &ge;50% (<strong>3/5</strong>) + Throne Stamp · Override:{" "}
                 <strong>4/5 (80%)</strong> regular, <strong>5/5 (100%)</strong> Crown Charter ·{" "}
-                <span>Gremory: Advisory Only</span>
+                <span>Gremory: Iron Chancellor (Tie-Breaker &amp; Sanctions)</span>
               </p>
             </div>
           </div>
@@ -1542,6 +1542,79 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
 
       {/* SECTION 2: PARLIAMENTARY FLOOR, VETO OVERRIDES & COUNTERPLAY */}
       {(sectionFilter === "all" || sectionFilter === "legislation") && (
+        <div className="space-y-3">
+        {((parliament?.active_sanctions?.length || 0) > 0 || (parliament?.gremory_dossiers?.length || 0) > 0) && (
+          <section
+            className="rounded-[var(--cel-r-card)] border p-3.5 space-y-2.5"
+            style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-cyan-line)" }}
+          >
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2">
+                <Scale className="w-4 h-4" style={{ color: "var(--cel-cyan)" }} />
+                <h3 className="text-[12.5px] font-semibold uppercase tracking-[0.06em]" style={{ color: "var(--cel-text-1)" }}>
+                  Gremory Black-Ledger &amp; Active Sanctions
+                </h3>
+              </div>
+              <span className="font-mono text-[10.5px]" style={{ color: "var(--cel-cyan)" }}>
+                {(parliament?.active_sanctions || []).length} Active Sanctions · {(parliament?.gremory_dossiers || []).length} Dossiers
+              </span>
+            </div>
+
+            {(parliament?.active_sanctions || []).length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {(parliament?.active_sanctions || []).map((s) => (
+                  <div
+                    key={s.id}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[var(--cel-r-control)] border text-[11px]"
+                    style={{
+                      backgroundColor: "var(--cel-state-err-soft)",
+                      borderColor: "var(--cel-state-err-line)",
+                      color: "var(--cel-state-err)",
+                    }}
+                    title={s.reason}
+                  >
+                    <EntityMedallion entityId={s.target_shade_id} size="xs" />
+                    <span className="font-semibold">{s.target_name}</span>
+                    <span className="font-mono text-[10px]">-1 tier · -14 vote</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {(parliament?.gremory_dossiers || []).length > 0 && (
+              <div className="grid gap-1.5 grid-cols-1 md:grid-cols-2">
+                {(parliament?.gremory_dossiers || []).slice(0, 4).map((d) => (
+                  <div
+                    key={d.id}
+                    className="px-2.5 py-2 rounded-[var(--cel-r-control)] border text-[11px] space-y-0.5"
+                    style={{
+                      backgroundColor: "var(--cel-deck)",
+                      borderColor: "var(--cel-hairline)",
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold" style={{ color: "var(--cel-text-1)" }}>
+                        {d.kind === "war_chest" ? "War Chest" : "Dossier"} &rarr; {d.target_name || d.channel}
+                      </span>
+                      <span
+                        className="font-mono text-[9.5px] uppercase"
+                        style={{
+                          color: d.channel === "throne" ? "var(--cel-gold)" : "var(--cel-state-err)",
+                        }}
+                      >
+                        {d.channel}
+                      </span>
+                    </div>
+                    <p className="text-[10.5px] line-clamp-2" style={{ color: "var(--cel-text-3)" }}>
+                      {d.evidence}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
         <section
           className="rounded-[var(--cel-r-card)] border p-3.5 space-y-2.5"
           style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)" }}
@@ -1554,7 +1627,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
               </h3>
             </div>
             <span className="font-mono text-[10.5px]" style={{ color: "var(--cel-text-3)" }}>
-              5 Voting Shades: Floor 3/5 · Override 4/5 Regular / 5/5 Crown Charter · Gremory Advisory
+              5 Voting Shades: Floor 3/5 · Override 4/5 Regular / 5/5 Crown Charter · Gremory Tie-Breaker
             </span>
           </div>
 
@@ -1694,12 +1767,23 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                                       <span
                                         className="font-mono text-[9px] uppercase tracking-[0.04em] px-1 py-0.5 rounded border whitespace-nowrap"
                                         style={{
-                                          color: "var(--cel-text-3)",
-                                          backgroundColor: "var(--cel-surface)",
-                                          borderColor: "var(--cel-hairline)",
+                                          color:
+                                            activeTally.tie_broken_by === "economy"
+                                              ? "var(--cel-gold)"
+                                              : "var(--cel-text-3)",
+                                          backgroundColor:
+                                            activeTally.tie_broken_by === "economy"
+                                              ? "var(--cel-gold-soft)"
+                                              : "var(--cel-surface)",
+                                          borderColor:
+                                            activeTally.tie_broken_by === "economy"
+                                              ? "var(--cel-gold-line)"
+                                              : "var(--cel-hairline)",
                                         }}
                                       >
-                                        Advisory &middot; Not Counted
+                                        {activeTally.tie_broken_by === "economy"
+                                          ? "TIE-BREAKER CAST"
+                                          : "Chancellor \u00B7 Tie-Breaker"}
                                       </span>
                                     )}
                                   </div>
@@ -1813,6 +1897,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
             </div>
           )}
         </section>
+        </div>
       )}
 
       {/* SECTION 3: SHADE-TO-THRONE COMPLAINTS & SOVEREIGN RULINGS */}
