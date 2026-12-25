@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowLeftRight,
   ArrowRight,
   Award,
   ChevronDown,
@@ -8,8 +9,10 @@ import {
   Columns2,
   Crown,
   GitBranch,
+  Layers,
   Loader2,
   MessageSquare,
+  Network,
   Radio,
   RefreshCw,
   RotateCcw,
@@ -18,6 +21,7 @@ import {
   ShieldOff,
   SlidersHorizontal,
   Sparkles,
+  Tag,
   X,
   Zap,
 } from "lucide-react";
@@ -41,6 +45,68 @@ import {
   DEFAULT_DECREE_PIPELINE,
   type DecreeTone,
 } from "./decreeImpact";
+import {
+  buildShadeAffinityGraph,
+  computeEgoNetworkHighlight,
+  filterAffinityEdges,
+  type AffinityEdgeFilter,
+  type AffinityTone,
+} from "./shadeAffinityGraph";
+
+const AFFINITY_FILTERS: ReadonlyArray<{ id: AffinityEdgeFilter; label: string }> = [
+  { id: "all", label: "All" },
+  { id: "allies", label: "Allies" },
+  { id: "rivals", label: "Rivals" },
+  { id: "grudges", label: "Grudges" },
+  { id: "conclaves", label: "Conclaves" },
+];
+
+const AFFINITY_TONE_VARS: Record<AffinityTone, { stroke: string; soft: string; line: string }> = {
+  neutral: {
+    stroke: "var(--cel-hairline-strong)",
+    soft: "var(--cel-state-idle-soft)",
+    line: "var(--cel-state-idle-line)",
+  },
+  gold: {
+    stroke: "var(--cel-gold)",
+    soft: "var(--cel-gold-soft)",
+    line: "var(--cel-gold-line)",
+  },
+  cyan: {
+    stroke: "var(--cel-cyan)",
+    soft: "var(--cel-cyan-soft)",
+    line: "var(--cel-cyan-line)",
+  },
+  iris: {
+    stroke: "var(--cel-iris)",
+    soft: "var(--cel-iris-soft)",
+    line: "var(--cel-iris-line)",
+  },
+  ok: {
+    stroke: "var(--cel-state-ok)",
+    soft: "var(--cel-state-ok-soft)",
+    line: "var(--cel-state-ok-line)",
+  },
+  warn: {
+    stroke: "var(--cel-state-warn)",
+    soft: "var(--cel-state-warn-soft)",
+    line: "var(--cel-state-warn-line)",
+  },
+  err: {
+    stroke: "var(--cel-state-err)",
+    soft: "var(--cel-state-err-soft)",
+    line: "var(--cel-state-err-line)",
+  },
+  autonomy: {
+    stroke: "var(--cel-state-autonomy)",
+    soft: "var(--cel-state-autonomy-soft)",
+    line: "var(--cel-state-autonomy-line)",
+  },
+};
+
+function fmtSigned(value: number): string {
+  return value > 0 ? `+${value}` : String(value);
+}
 
 const STANCE_TONES: Record<string, { label: string; tone: CelestiaTone }> = {
   accept: { label: "Accepted", tone: "ok" },
@@ -451,6 +517,12 @@ export function ThroneWorkspace({
   const [edictFilter, setEdictFilter] = useState("");
   const [edictOpen, setEdictOpen] = useState(false);
   const [tokPopoverOpen, setTokPopoverOpen] = useState(false);
+  const [affinityOpen, setAffinityOpen] = useState(true);
+  const [affinityFilter, setAffinityFilter] = useState<AffinityEdgeFilter>("all");
+  const [showClusterHalos, setShowClusterHalos] = useState(true);
+  const [showBondLabels, setShowBondLabels] = useState(true);
+  const [focusShadeId, setFocusShadeId] = useState<string | null>(null);
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const tokPopoverRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [stageWidth, setStageWidth] = useState<number>(0);
@@ -466,6 +538,46 @@ export function ThroneWorkspace({
         meetingsCache,
       }),
     [decreeGoal, targetShadeIds, shadesStatus, autonomyStatus, liveConclaves, meetingsCache]
+  );
+
+  const affinityGraph = useMemo(
+    () =>
+      buildShadeAffinityGraph({
+        shadesStatus,
+        liveConclaves,
+        meetingsCache,
+      }),
+    [shadesStatus, liveConclaves, meetingsCache]
+  );
+
+  const visibleAffinityEdges = useMemo(
+    () => filterAffinityEdges(affinityGraph.edges, affinityFilter),
+    [affinityGraph.edges, affinityFilter]
+  );
+
+  const egoHighlight = useMemo(
+    () => computeEgoNetworkHighlight(affinityGraph, focusShadeId),
+    [affinityGraph, focusShadeId]
+  );
+
+  const dimmedNodeSet = useMemo(
+    () => new Set(egoHighlight.dimmedNodeIds),
+    [egoHighlight.dimmedNodeIds]
+  );
+
+  const dimmedEdgeSet = useMemo(
+    () => new Set(egoHighlight.dimmedEdgeIds),
+    [egoHighlight.dimmedEdgeIds]
+  );
+
+  const selectedAffinityEdge = useMemo(
+    () => affinityGraph.edges.find((e) => e.id === selectedEdgeId) ?? null,
+    [affinityGraph.edges, selectedEdgeId]
+  );
+
+  const focusedAffinityNode = useMemo(
+    () => affinityGraph.nodes.find((n) => n.id === focusShadeId) ?? null,
+    [affinityGraph.nodes, focusShadeId]
   );
 
   useEffect(() => {
@@ -1279,6 +1391,614 @@ export function ThroneWorkspace({
           <StatusChip label={latestEdict.action} tone="neutral" size="sm" />
         </div>
       )}
+
+      {/* 3b. Collapsible Shade Affinity Network Graph & Faction Cluster Explorer */}
+      <section aria-label="Shade Affinity Network Graph" className="cel-panel overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setAffinityOpen((v) => !v)}
+          aria-expanded={affinityOpen}
+          className="w-full px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-[var(--cel-hover)] transition"
+        >
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+            <Network className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--cel-cyan)" }} />
+            <span className="text-[12.5px] font-semibold text-[var(--cel-text-1)]">
+              Shade Affinity Network
+            </span>
+            <StatusChip
+              label={`${affinityGraph.clusters.length} Cluster${affinityGraph.clusters.length === 1 ? "" : "s"}`}
+              tone="iris"
+              size="sm"
+            />
+            <StatusChip
+              label={`${affinityGraph.summary.allyEdgeCount} All${affinityGraph.summary.allyEdgeCount === 1 ? "y" : "ies"}`}
+              tone="ok"
+              size="sm"
+            />
+            <StatusChip
+              label={`${affinityGraph.summary.rivalEdgeCount} Rival${affinityGraph.summary.rivalEdgeCount === 1 ? "" : "s"}`}
+              tone={affinityGraph.summary.rivalEdgeCount > 0 ? "err" : "neutral"}
+              size="sm"
+            />
+            {affinityGraph.summary.totalGrudges > 0 && (
+              <StatusChip
+                label={`${affinityGraph.summary.totalGrudges} Grudge${affinityGraph.summary.totalGrudges === 1 ? "" : "s"}`}
+                tone="err"
+                size="sm"
+              />
+            )}
+            {affinityGraph.summary.asymmetricEdgeCount > 0 && (
+              <StatusChip
+                label={`${affinityGraph.summary.asymmetricEdgeCount} Asymmetric`}
+                tone="warn"
+                size="sm"
+              />
+            )}
+          </div>
+          {affinityOpen ? (
+            <ChevronUp className="w-4 h-4 shrink-0 text-[var(--cel-text-3)]" />
+          ) : (
+            <ChevronDown className="w-4 h-4 shrink-0 text-[var(--cel-text-3)]" />
+          )}
+        </button>
+
+        {affinityOpen && (
+          <div
+            className="px-3.5 pb-3.5 pt-2.5 border-t space-y-2.5"
+            style={{ borderColor: "var(--cel-hairline)" }}
+          >
+            {/* Filter Pills & Graph Toggles */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1">
+                {AFFINITY_FILTERS.map((f) => {
+                  const active = affinityFilter === f.id;
+                  const count = affinityGraph.summary.filterCounts[f.id] ?? 0;
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setAffinityFilter(f.id)}
+                      aria-pressed={active}
+                      className="px-2 py-0.5 rounded-[var(--cel-r-chip)] border text-[10px] font-mono transition"
+                      style={{
+                        borderColor: active ? "var(--cel-cyan-line)" : "var(--cel-hairline)",
+                        backgroundColor: active ? "var(--cel-cyan-soft)" : "var(--cel-elevated)",
+                        color: active ? "var(--cel-cyan)" : "var(--cel-text-3)",
+                      }}
+                    >
+                      {f.label} ({count})
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setShowClusterHalos((v) => !v)}
+                  aria-pressed={showClusterHalos}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[var(--cel-r-chip)] border text-[10px] font-mono transition"
+                  style={{
+                    borderColor: showClusterHalos ? "var(--cel-iris-line)" : "var(--cel-hairline)",
+                    backgroundColor: showClusterHalos ? "var(--cel-iris-soft)" : "var(--cel-elevated)",
+                    color: showClusterHalos ? "var(--cel-iris)" : "var(--cel-text-3)",
+                  }}
+                >
+                  <Layers className="w-3 h-3" />
+                  Cluster Halos
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowBondLabels((v) => !v)}
+                  aria-pressed={showBondLabels}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[var(--cel-r-chip)] border text-[10px] font-mono transition"
+                  style={{
+                    borderColor: showBondLabels ? "var(--cel-gold-line)" : "var(--cel-hairline)",
+                    backgroundColor: showBondLabels ? "var(--cel-gold-soft)" : "var(--cel-elevated)",
+                    color: showBondLabels ? "var(--cel-gold)" : "var(--cel-text-3)",
+                  }}
+                >
+                  <Tag className="w-3 h-3" />
+                  Bond Labels
+                </button>
+                {focusedAffinityNode && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => selectShade(focusedAffinityNode.id, true)}
+                      className="cel-btn cel-btn-cyan h-6 px-2 text-[10px]"
+                    >
+                      Inspect {focusedAffinityNode.shortName}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFocusShadeId(null)}
+                      className="cel-btn h-6 px-2 text-[10px]"
+                    >
+                      Clear Focus
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* Interactive SVG Network Canvas */}
+            <div
+              className="rounded-[var(--cel-r-control)] border overflow-hidden"
+              style={{
+                backgroundColor: "var(--cel-void)",
+                borderColor: "var(--cel-hairline)",
+              }}
+            >
+              <svg
+                viewBox={`0 0 ${affinityGraph.viewBox.width} ${affinityGraph.viewBox.height}`}
+                className="w-full h-auto block select-none"
+                role="img"
+                aria-label="Interactive six-Shade affinity network graph"
+              >
+                <defs>
+                  {affinityGraph.nodes.map((node) => (
+                    <clipPath key={node.id} id={`aff-node-clip-${node.id}`}>
+                      <circle cx={node.x} cy={node.y} r={node.radius - 2} />
+                    </clipPath>
+                  ))}
+                </defs>
+
+                {/* Layer 1: Faction Cluster Halos */}
+                {showClusterHalos &&
+                  affinityGraph.clusters.map((cluster) => {
+                    const tv = AFFINITY_TONE_VARS[cluster.tone];
+                    const labelText =
+                      cluster.internalAvgBond !== null && cluster.externalAvgBond !== null
+                        ? `${cluster.label.toUpperCase()} · IN ${fmtSigned(cluster.internalAvgBond)} / OUT ${fmtSigned(cluster.externalAvgBond)}`
+                        : cluster.externalAvgBond !== null
+                        ? `${cluster.label.toUpperCase()} · OUT ${fmtSigned(cluster.externalAvgBond)}`
+                        : cluster.label.toUpperCase();
+                    return (
+                      <g key={cluster.bloc}>
+                        <path
+                          d={cluster.path}
+                          fill={tv.soft}
+                          stroke={tv.line}
+                          strokeWidth="1.2"
+                          strokeDasharray="5 4"
+                        />
+                        <text
+                          x={cluster.labelX}
+                          y={cluster.labelY}
+                          textAnchor="middle"
+                          fill={tv.stroke}
+                          fontSize="9"
+                          fontFamily="var(--font-mono, monospace)"
+                          fontWeight="600"
+                          letterSpacing="0.06em"
+                        >
+                          {labelText}
+                        </text>
+                      </g>
+                    );
+                  })}
+
+                {/* Layer 2: Pairwise Curved Bezier Edges */}
+                {visibleAffinityEdges.map((edge) => {
+                  const tv = AFFINITY_TONE_VARS[edge.tone];
+                  const isSelected = selectedEdgeId === edge.id;
+                  const isDimmed = focusShadeId !== null && dimmedEdgeSet.has(edge.id);
+                  const isRival = edge.tier === "bitter_rival" || edge.tier === "friction";
+                  const showLabel = showBondLabels || isSelected;
+                  const labelText = `${fmtSigned(edge.mutualBond)}${edge.isAsymmetric ? "⇄" : ""}${edge.hasGrudge ? "!" : ""}`;
+                  const pillW = Math.max(28, labelText.length * 6.5 + 8);
+                  return (
+                    <g
+                      key={edge.id}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`${edge.sourceName} and ${edge.targetName}: ${edge.tierLabel}, mutual ${fmtSigned(edge.mutualBond)}`}
+                      onClick={() =>
+                        setSelectedEdgeId((prev) => (prev === edge.id ? null : edge.id))
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setSelectedEdgeId((prev) => (prev === edge.id ? null : edge.id));
+                        }
+                      }}
+                      className="cursor-pointer outline-none"
+                      style={{ opacity: isDimmed ? 0.14 : isSelected ? 1 : 0.88 }}
+                    >
+                      <path
+                        d={edge.path}
+                        fill="none"
+                        stroke="transparent"
+                        strokeWidth={14}
+                      />
+                      <path
+                        d={edge.path}
+                        fill="none"
+                        stroke={isSelected ? "var(--cel-gold)" : tv.stroke}
+                        strokeWidth={
+                          isSelected
+                            ? 3
+                            : edge.tier === "trusted_ally" || edge.tier === "bitter_rival"
+                            ? 2.2
+                            : edge.hasGrudge
+                            ? 2
+                            : 1.4
+                        }
+                        strokeDasharray={
+                          edge.tier === "bitter_rival"
+                            ? "5 3"
+                            : edge.tier === "friction"
+                            ? "3 3"
+                            : undefined
+                        }
+                      />
+                      {showLabel && (
+                        <g>
+                          <rect
+                            x={edge.labelX - pillW / 2}
+                            y={edge.labelY - 8.5}
+                            width={pillW}
+                            height={16}
+                            rx={4}
+                            fill="var(--cel-surface)"
+                            stroke={isSelected ? "var(--cel-gold)" : tv.line}
+                            strokeWidth={isSelected ? 1.4 : 0.9}
+                          />
+                          <text
+                            x={edge.labelX}
+                            y={edge.labelY + 3}
+                            textAnchor="middle"
+                            fill={
+                              isSelected
+                                ? "var(--cel-gold)"
+                                : edge.hasGrudge || isRival
+                                ? "var(--cel-state-err)"
+                                : edge.tier === "trusted_ally" || edge.tier === "warm_bond"
+                                ? tv.stroke
+                                : "var(--cel-text-2)"
+                            }
+                            fontSize="9"
+                            fontFamily="var(--font-mono, monospace)"
+                            fontWeight={isSelected || edge.hasGrudge ? 700 : 500}
+                          >
+                            {labelText}
+                          </text>
+                        </g>
+                      )}
+                    </g>
+                  );
+                })}
+
+                {/* Layer 3: Six Shade Nodes */}
+                {affinityGraph.nodes.map((node) => {
+                  const vis = resolveEntityVisual(node.id);
+                  const tv = AFFINITY_TONE_VARS[node.blocTone];
+                  const isFocused = focusShadeId === node.id;
+                  const isDimmed = focusShadeId !== null && dimmedNodeSet.has(node.id);
+                  return (
+                    <g
+                      key={node.id}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`${node.name} (${node.blocLabel}) — click to focus ego-network, double-click to inspect`}
+                      onClick={() => {
+                        setSelectedEdgeId(null);
+                        setFocusShadeId((prev) => (prev === node.id ? null : node.id));
+                      }}
+                      onDoubleClick={() => selectShade(node.id, true)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setSelectedEdgeId(null);
+                          setFocusShadeId((prev) => (prev === node.id ? null : node.id));
+                        }
+                      }}
+                      className="cursor-pointer outline-none"
+                      style={{ opacity: isDimmed ? 0.28 : 1 }}
+                    >
+                      <circle
+                        cx={node.x}
+                        cy={node.y}
+                        r={node.radius + (isFocused ? 4 : 1.5)}
+                        fill="var(--cel-surface)"
+                        stroke={isFocused ? "var(--cel-gold)" : tv.stroke}
+                        strokeWidth={isFocused ? 2.4 : 1.6}
+                      />
+                      <circle
+                        cx={node.x}
+                        cy={node.y}
+                        r={node.radius - 2}
+                        fill="var(--cel-elevated)"
+                      />
+                      <image
+                        href={vis.medallion_url}
+                        x={node.x - (node.radius - 2)}
+                        y={node.y - (node.radius - 2)}
+                        width={(node.radius - 2) * 2}
+                        height={(node.radius - 2) * 2}
+                        clipPath={`url(#aff-node-clip-${node.id})`}
+                        preserveAspectRatio="xMidYMid slice"
+                      />
+                      {node.strippedCount > 0 && (
+                        <g>
+                          <circle
+                            cx={node.x + node.radius * 0.72}
+                            cy={node.y - node.radius * 0.72}
+                            r={6.5}
+                            fill="var(--cel-state-err)"
+                            stroke="var(--cel-void)"
+                            strokeWidth="1.5"
+                          />
+                          <text
+                            x={node.x + node.radius * 0.72}
+                            y={node.y - node.radius * 0.72 + 3}
+                            textAnchor="middle"
+                            fill="#fff"
+                            fontSize="8"
+                            fontFamily="var(--font-mono, monospace)"
+                            fontWeight="700"
+                          >
+                            {node.strippedCount}
+                          </text>
+                        </g>
+                      )}
+                      <text
+                        x={node.x}
+                        y={node.y + node.radius + 14}
+                        textAnchor="middle"
+                        fill={isFocused ? "var(--cel-gold)" : "var(--cel-text-1)"}
+                        fontSize="10.5"
+                        fontWeight="600"
+                      >
+                        {node.shortName}
+                      </text>
+                    </g>
+                  );
+                })}
+              </svg>
+            </div>
+
+            {/* Faction Cluster Cohesion Strip */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="cel-telemetry mr-0.5">Clusters:</span>
+              {affinityGraph.clusters.map((cluster) => (
+                <span
+                  key={cluster.bloc}
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--cel-r-chip)] border text-[10px] font-mono tabular-nums"
+                  style={{
+                    backgroundColor: AFFINITY_TONE_VARS[cluster.tone].soft,
+                    borderColor: AFFINITY_TONE_VARS[cluster.tone].line,
+                    color: AFFINITY_TONE_VARS[cluster.tone].stroke,
+                  }}
+                >
+                  <span className="font-semibold">{cluster.label}</span>
+                  <span className="opacity-80">({cluster.shadeIds.length})</span>
+                  {cluster.internalAvgBond !== null && (
+                    <span>In {fmtSigned(cluster.internalAvgBond)}</span>
+                  )}
+                  {cluster.externalAvgBond !== null && (
+                    <span>Out {fmtSigned(cluster.externalAvgBond)}</span>
+                  )}
+                  {cluster.cohesionDelta !== null && (
+                    <span className="opacity-85">Δ{fmtSigned(cluster.cohesionDelta)}</span>
+                  )}
+                </span>
+              ))}
+            </div>
+
+            {/* Edge / Node Telemetry & Action Bar */}
+            <div
+              aria-label="Affinity edge and node telemetry"
+              className="rounded-[var(--cel-r-control)] border px-3 py-2 text-[11px]"
+              style={{
+                backgroundColor: "var(--cel-void)",
+                borderColor: "var(--cel-hairline)",
+              }}
+            >
+              {selectedAffinityEdge ? (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                      <EntitySigil entityId={selectedAffinityEdge.sourceId} size={12} />
+                      <span className="font-semibold text-[var(--cel-text-1)]">
+                        {selectedAffinityEdge.sourceName}
+                      </span>
+                      <ArrowLeftRight className="w-3 h-3 text-[var(--cel-text-3)]" />
+                      <EntitySigil entityId={selectedAffinityEdge.targetId} size={12} />
+                      <span className="font-semibold text-[var(--cel-text-1)]">
+                        {selectedAffinityEdge.targetName}
+                      </span>
+                      <StatusChip
+                        label={selectedAffinityEdge.tierLabel}
+                        tone={selectedAffinityEdge.tone as CelestiaTone}
+                        size="sm"
+                      />
+                      <span className="font-mono tabular-nums text-[10.5px] text-[var(--cel-text-2)]">
+                        Mutual {fmtSigned(selectedAffinityEdge.mutualBond)}
+                      </span>
+                      {selectedAffinityEdge.isAsymmetric && (
+                        <StatusChip
+                          label={`Asymmetric Δ${selectedAffinityEdge.absAsymmetry}`}
+                          tone="warn"
+                          size="sm"
+                        />
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedEdgeId(null)}
+                      aria-label="Clear selected edge"
+                      className="text-[var(--cel-text-3)] hover:text-[var(--cel-text-1)]"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] font-mono tabular-nums text-[var(--cel-text-2)]">
+                    <span>
+                      {selectedAffinityEdge.sourceShortName} →{" "}
+                      {selectedAffinityEdge.targetShortName}:{" "}
+                      <strong className="text-[var(--cel-text-1)]">
+                        {fmtSigned(selectedAffinityEdge.outgoingBond)}
+                      </strong>
+                    </span>
+                    <span>
+                      {selectedAffinityEdge.targetShortName} →{" "}
+                      {selectedAffinityEdge.sourceShortName}:{" "}
+                      <strong className="text-[var(--cel-text-1)]">
+                        {fmtSigned(selectedAffinityEdge.incomingBond)}
+                      </strong>
+                    </span>
+                    <span>
+                      Conclaves: {selectedAffinityEdge.sharedConclaveCount}
+                      {selectedAffinityEdge.netConclaveBondDelta !== 0 &&
+                        ` (Δ${fmtSigned(selectedAffinityEdge.netConclaveBondDelta)})`}
+                    </span>
+                    {selectedAffinityEdge.hasLiveSharedConclave && (
+                      <StatusChip label="LIVE" tone="gold" size="sm" />
+                    )}
+                    {selectedAffinityEdge.voteAlignmentPct !== null && (
+                      <span>
+                        Co-Vote: {selectedAffinityEdge.voteAlignmentPct}% (
+                        {selectedAffinityEdge.alignedVotes}/{selectedAffinityEdge.sharedBills} bills)
+                      </span>
+                    )}
+                  </div>
+
+                  {selectedAffinityEdge.grudges.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {selectedAffinityEdge.grudges.map((g, gi) => (
+                        <span
+                          key={`${g.victimId}-${g.holderId}-${g.authority}-${gi}`}
+                          className="inline-flex items-center gap-1 px-1.5 py-[2px] rounded-[var(--cel-r-chip)] border text-[10px] font-mono"
+                          style={{
+                            backgroundColor: "var(--cel-state-err-soft)",
+                            borderColor: "var(--cel-state-err-line)",
+                            color: "var(--cel-state-err)",
+                          }}
+                        >
+                          <ShieldOff className="w-2.5 h-2.5 shrink-0" />
+                          <span>
+                            {g.authority}: {g.holderName} holds {g.victimName}&rsquo;s authority
+                          </span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => selectShade(selectedAffinityEdge.sourceId, true)}
+                      className="cel-btn cel-btn-cyan h-6 px-2 text-[10.5px]"
+                    >
+                      Inspect {selectedAffinityEdge.sourceShortName}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => selectShade(selectedAffinityEdge.targetId, true)}
+                      className="cel-btn cel-btn-cyan h-6 px-2 text-[10.5px]"
+                    >
+                      Inspect {selectedAffinityEdge.targetShortName}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openCelestiaTab(
+                          "conclaves",
+                          selectedAffinityEdge.sourceId,
+                          selectedAffinityEdge.sharedConclaveIds[0]
+                        )
+                      }
+                      className="cel-btn h-6 px-2 text-[10.5px]"
+                    >
+                      Filter Conclaves
+                      <ArrowRight className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+              ) : focusedAffinityNode ? (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                    <EntitySigil entityId={focusedAffinityNode.id} size={12} />
+                    <span className="font-semibold text-[var(--cel-text-1)]">
+                      {focusedAffinityNode.name}
+                    </span>
+                    <StatusChip
+                      label={focusedAffinityNode.blocLabel}
+                      tone={focusedAffinityNode.blocTone as CelestiaTone}
+                      size="sm"
+                    />
+                    <span className="text-[10.5px] font-mono tabular-nums text-[var(--cel-text-2)]">
+                      Loy {focusedAffinityNode.loyalty} · Res {focusedAffinityNode.resentment} ·{" "}
+                      {focusedAffinityNode.allyCount} ally · {focusedAffinityNode.rivalCount} rival
+                    </span>
+                    {focusedAffinityNode.throneGrudges.length > 0 && (
+                      <StatusChip
+                        label={`Throne holds ${focusedAffinityNode.throneGrudges.length}`}
+                        tone="err"
+                        size="sm"
+                      />
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => selectShade(focusedAffinityNode.id, true)}
+                      className="cel-btn cel-btn-cyan h-6 px-2 text-[10.5px]"
+                    >
+                      Inspect Shade
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openCelestiaTab("conclaves", focusedAffinityNode.id)}
+                      className="cel-btn h-6 px-2 text-[10.5px]"
+                    >
+                      Filter Conclaves
+                      <ArrowRight className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-[var(--cel-text-3)]">
+                  <span>
+                    Click any Shade node to isolate its ego-network (double-click to inspect), or
+                    click an edge to compare asymmetric A→B vs. B→A bonds &amp; grudges. Avg bond:{" "}
+                    <strong className="font-mono text-[var(--cel-text-1)]">
+                      {fmtSigned(affinityGraph.summary.avgMutualBond)}
+                    </strong>
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {affinityGraph.summary.strongestAllyEdgeId && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedEdgeId(affinityGraph.summary.strongestAllyEdgeId)
+                        }
+                        className="cel-btn h-6 px-2 text-[10px]"
+                      >
+                        Top Ally Edge
+                      </button>
+                    )}
+                    {affinityGraph.summary.sharpestRivalEdgeId && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedEdgeId(affinityGraph.summary.sharpestRivalEdgeId)
+                        }
+                        className="cel-btn h-6 px-2 text-[10px]"
+                      >
+                        Sharpest Rivalry
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
 
       {/* 4. Dense Pantheon Matrix (Five Living Shades) */}
       <section aria-label="Five Living Shades" className={`grid ${gridCols} gap-3`}>
