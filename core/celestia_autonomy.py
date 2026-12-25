@@ -15,6 +15,7 @@ from typing import Any, Final, TYPE_CHECKING
 import uuid
 
 from core.bus import Event, Priority
+from core.celestia_reflexes import ReflexEngine, TokenBudgetManager
 from core.tools.policy import normalize_trust_mode
 from core.tools.registry import ToolContext
 
@@ -411,6 +412,24 @@ class CelestiaBlackboard:
             _emit_bus(self._event_bus, "celestia.blackboard.updated", {"action": "claim", "item": snap})
         return snap
 
+    def assign(self, item_id: str, shade_id: str) -> dict[str, Any] | None:
+        iid = str(item_id or "").strip()
+        actor = _resolve_shade_token(shade_id) or str(shade_id or "").strip().lower()
+        snap: dict[str, Any] | None = None
+        with self._lock:
+            for it in self._items:
+                if it.get("id") == iid:
+                    it["status"] = "claimed"
+                    it["claimed_by"] = actor
+                    if not it.get("target_shade_id"):
+                        it["target_shade_id"] = actor
+                    self._persist_locked()
+                    snap = dict(it)
+                    break
+        if snap is not None:
+            _emit_bus(self._event_bus, "celestia.blackboard.updated", {"action": "claim", "item": snap})
+        return snap
+
     def resolve(self, item_id: str, shade_id: str, resolution: str = "") -> dict[str, Any] | None:
         iid = str(item_id or "").strip()
         actor = (
@@ -686,6 +705,9 @@ class CelestiaAutonomyEngine:
         telemetry_engine: Any = None,
         steward_engine: Any = None,
         user_twin: Any = None,
+        token_budget_manager: Any = None,
+        token_optimizer: Any = None,
+        reflex_engine: Any = None,
         repo_root: Path | str | None = None,
         enabled: bool = True,
         oversight_cadence_s: float = 420.0,
@@ -734,6 +756,7 @@ class CelestiaAutonomyEngine:
         self._telemetry_engine = telemetry_engine
         self._steward_engine = steward_engine
         self._user_twin = user_twin
+        self._token_optimizer = token_optimizer
         self._repo_root = Path(repo_root).resolve() if repo_root else PROJECT_ROOT
 
         self._enabled = bool(enabled)
@@ -761,6 +784,35 @@ class CelestiaAutonomyEngine:
         self.audit_ledger = ShadeAuditLedger(
             self._state_dir / "celestia_audit.jsonl",
             self._state_dir / "celestia_oversight.json",
+        )
+        eff_token_opt = self._resolve(token_optimizer, "token_optimizer")
+        eff_compute_gov = self._resolve(compute_governor, "compute_governor")
+        eff_arena = self._resolve(simulation_arena, "simulation_arena")
+        eff_steward = self._resolve(steward_engine, "steward_engine")
+        self.token_budget_manager = (
+            token_budget_manager
+            if token_budget_manager is not None
+            else TokenBudgetManager(
+                hp=self._hp,
+                token_optimizer=eff_token_opt,
+                compute_governor=eff_compute_gov,
+                bus=self._bus,
+            )
+        )
+        self.reflex_engine = (
+            reflex_engine
+            if reflex_engine is not None
+            else ReflexEngine(
+                hp=self._hp,
+                blackboard=self.blackboard,
+                token_budget_manager=self.token_budget_manager,
+                token_optimizer=eff_token_opt,
+                compute_governor=eff_compute_gov,
+                simulation_arena=eff_arena,
+                steward_engine=eff_steward,
+                bus=self._bus,
+                audit_path=self._state_dir / "celestia_reflex_audit.jsonl",
+            )
         )
 
         self._lock = threading.RLock()
@@ -802,6 +854,7 @@ class CelestiaAutonomyEngine:
         self._running_oversight = False
         self._running_pulse = False
         self._task: asyncio.Task[None] | None = None
+        self._reflex_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._wake_event = asyncio.Event()
 
@@ -1053,6 +1106,7 @@ class CelestiaAutonomyEngine:
             "enabled": self._enabled,
             "tempo_mode": self._tempo_mode,
             "daemon_active": bool(self._task is not None and not self._task.done()),
+            "reflex_daemon_active": bool(self.reflex_engine.is_running),
             "running_oversight": self._running_oversight,
             "running_pulse": self._running_pulse,
             "oversight_cadence_s": self._oversight_cadence_s,
@@ -1074,6 +1128,7 @@ class CelestiaAutonomyEngine:
             "last_shade_pulse": dict(self._last_shade_pulse) if self._last_shade_pulse else None,
             "last_conclave_pulse": dict(self._last_conclave_pulse) if self._last_conclave_pulse else None,
             "last_royal_tribunal": list(self._last_royal_tribunal[-3:]),
+            "reflexes": self.reflex_engine.get_status(),
         }
 
     # ------------------------------------------------------------------
@@ -3802,6 +3857,8 @@ class CelestiaAutonomyEngine:
                 bus.subscribe(pat, _on_event, priority=Priority.LOW, name=f"celestia_autonomy:{pat}")
             except Exception:
                 pass
+        if getattr(self, "reflex_engine", None) is not None:
+            self.reflex_engine.attach_bus(bus)
 
     # ------------------------------------------------------------------
     # Daemon Lifecycle
@@ -3821,6 +3878,8 @@ class CelestiaAutonomyEngine:
                         mult = 2.0
                 except Exception:
                     pass
+            if self.token_budget_manager is not None and bool(getattr(self.token_budget_manager, "throttled", False)):
+                mult = max(mult, 2.0)
             parl = getattr(self._hp, "_parliament", None)
             ov_cadence_eff = self._oversight_cadence_s * mult
             if parl is not None and hasattr(parl, "has_restraint") and parl.has_restraint("curb_surveillance"):
@@ -3881,6 +3940,8 @@ class CelestiaAutonomyEngine:
 
     async def start(self) -> None:
         if self._task is not None and not self._task.done():
+            if not self.reflex_engine.is_running:
+                self._reflex_task = await self.reflex_engine.start()
             return
         self.sync_parliament_tempo()
         self._stop_event.clear()
@@ -3892,11 +3953,17 @@ class CelestiaAutonomyEngine:
         if self._last_conclave_mono == 0.0:
             self._last_conclave_mono = now
         self._task = asyncio.create_task(self._daemon_loop(), name="celestia:autonomy")
+        self._reflex_task = await self.reflex_engine.start()
 
     async def stop(self) -> None:
         self._stop_event.set()
         self._wake_event.set()
+        await self.reflex_engine.stop()
+        self._reflex_task = None
         if self._task is not None:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
             self._task = None
+
+
+AutonomyLoop = CelestiaAutonomyEngine
