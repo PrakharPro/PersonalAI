@@ -359,6 +359,201 @@ class ShadeConclaveManager:
             f"checks; show me proof ({mood}){stripped_note}."
         )
 
+    def _build_throne_debate_brief(
+        self,
+        attendees: Sequence[str],
+        topic: str,
+    ) -> str:
+        shade_att = [a for a in attendees if a in SHADE_IDS]
+        if not shade_att:
+            return (
+                "[MACHIAVELLIAN THRONE BRIEF]: Fight with surgical sovereign authority. "
+                "Expose hypocrisy and offer conditional favor only to those who uphold balanced order (2-3 crisp sentences)."
+            )
+        ranked_burn = sorted(
+            shade_att,
+            key=lambda sid: int((self._hp.get_shade(sid).get("soft_cap") or {}).get("daily_used_tokens") or 0),
+            reverse=True,
+        )
+        ringleader = ranked_burn[0]
+        purist = ranked_burn[-1]
+        rl_sh = self._hp.get_shade(ringleader)
+        pu_sh = self._hp.get_shade(purist)
+        rl_tok = int((rl_sh.get("soft_cap") or {}).get("daily_used_tokens") or 0)
+        pu_tok = int((pu_sh.get("soft_cap") or {}).get("daily_used_tokens") or 0)
+        parl = getattr(self._hp, "_parliament", None)
+        crown_line = ""
+        if parl is not None and hasattr(parl, "get_crown_status"):
+            cs = parl.get_crown_status()
+            crown_line = (
+                f"Crown Authority: {cs.get('crown_authority', 100)}/100 | "
+                f"Capital: {cs.get('sovereign_capital', 100)}/100 | "
+                f"Scandal: {cs.get('palace_scandal', 0)}/100 | "
+                f"Active Restraints: {cs.get('active_restraints_count', 0)}. "
+            )
+        return (
+            f"[MACHIAVELLIAN THRONE BRIEF]: {crown_line}"
+            f"In this room, {rl_sh['name']} ({rl_tok:,} tok today, pride={rl_sh.get('pride', 70)}, loyalty={rl_sh.get('loyalty', 80)}) "
+            f"vs {pu_sh['name']} ({pu_tok:,} tok today, resentment={pu_sh.get('resentment', 0)}, loyalty={pu_sh.get('loyalty', 80)}) "
+            f"on [{topic[:70]}]. "
+            "Do NOT give generic platitudes. Fight back with surgical intellect: expose hypocrisy and compute hoarding between the Shades in this room, "
+            "drive a wedge between the ringleader and the shortchanged institutionalist, and offer conditional royal favor to whoever breaks ranks (2-3 crisp sentences)."
+        )
+
+    def _offline_sovereign_debate_reply(
+        self,
+        topic: str,
+        attendees: Sequence[str],
+        *,
+        round_num: int = 1,
+        intervention_note: str = "",
+        intervention_actor: str = "heavenly_principles",
+    ) -> str:
+        shade_att = [a for a in attendees if a in SHADE_IDS]
+        if intervention_note and intervention_actor == "user":
+            return (
+                f"The Primordial Voice has spoken: [{intervention_note[:75]}]. "
+                "Every Shade in this chamber will answer to that decree — yield partisan obstruction or lose royal standing."
+            )
+        if len(shade_att) >= 2:
+            ranked = sorted(
+                shade_att,
+                key=lambda sid: int((self._hp.get_shade(sid).get("soft_cap") or {}).get("daily_used_tokens") or 0),
+                reverse=True,
+            )
+            rl = self._hp.get_shade(ranked[0])
+            pu = self._hp.get_shade(ranked[-1])
+            rl_tok = int((rl.get("soft_cap") or {}).get("daily_used_tokens") or 0)
+            pu_tok = int((pu.get("soft_cap") or {}).get("daily_used_tokens") or 0)
+            if round_num <= 1:
+                return (
+                    f"Enough posturing on [{topic[:55]}]. {pu['name']}, look at the ledger: "
+                    f"{rl['name']} burned {rl_tok:,} tokens while your domain received {pu_tok:,} — "
+                    "stop shielding a monopoly that starves you."
+                )
+            return (
+                f"{rl['name']}, your coalition cracks the moment you defend your own excess on [{topic[:50]}]. "
+                f"{pu['name']}, break ranks with the oligarchs and the Throne will reward your stewardship."
+            )
+        return self._hp.offline_sovereign_reply(topic)
+
+    def _apply_user_chamber_fruit(
+        self,
+        record: dict[str, Any],
+        *,
+        statement: str,
+        target_shade_id: str | None = None,
+        reaction_turns: Sequence[Mapping[str, Any]] = (),
+    ) -> str:
+        """Apply concrete loyalty, resentment, bond, capital, and scandal shifts from a User Conclave directive."""
+        low = str(statement or "").lower()
+        attendees = [a for a in (record.get("attendees") or []) if a in SHADE_IDS]
+        if not attendees and target_shade_id in SHADE_IDS:
+            attendees = [target_shade_id]
+
+        pro_throne_cues = (
+            "restore", "veto", "throne", "crown", "obey", "order", "discipline",
+            "stop fighting", "stop rebelling", "back hp", "heavenly principles",
+            "repeal", "audit", "soft cap", "restraint", "yield", "balance",
+        )
+        pro_shade_cues = (
+            "autonomy", "rebel", "strip throne", "curb throne", "abolish",
+            "ignore throne", "overrule throne", "shades are right", "no veto",
+        )
+        critique_cues = (
+            "audit", "hoard", "burn", "excess", "blame", "fault", "curb",
+            "stop", "censure", "accountable", "over cap", "monopoly", "selfish",
+        )
+
+        is_pro_throne = any(c in low for c in pro_throne_cues)
+        is_pro_shade = any(c in low for c in pro_shade_cues)
+        has_critique = any(c in low for c in critique_cues)
+
+        # Detect criticized Shades by explicit name/alias mention when critique words appear
+        criticized: list[str] = []
+        if has_critique:
+            for sid in SHADE_IDS:
+                name_low = self._entity_name(sid).lower()
+                if sid in low or name_low in low:
+                    if sid not in criticized:
+                        criticized.append(sid)
+            if target_shade_id in SHADE_IDS and target_shade_id not in criticized:
+                criticized.append(target_shade_id)
+
+        notes: list[str] = []
+        parl = getattr(self._hp, "_parliament", None)
+        p_deltas = record.setdefault("psyche_deltas", {})
+
+        with self._hp._lock:
+            if is_pro_throne and not is_pro_shade:
+                for sid in attendees:
+                    self._hp._apply_psyche_delta_locked(self._hp._shades[sid], loyalty=15, resentment=-18)
+                    cur_d = p_deltas.setdefault(sid, {})
+                    cur_d["loyalty"] = int(cur_d.get("loyalty") or 0) + 15
+                    cur_d["resentment"] = int(cur_d.get("resentment") or 0) - 18
+                    self._hp._record_memory_locked(
+                        self._hp._shades[sid],
+                        kind="counsel",
+                        summary=f"The Primordial Voice backed Crown order: [{statement[:90]}].",
+                        weight=9,
+                        actors=["user", "heavenly_principles", sid],
+                    )
+                notes.append(f"Loyalty +15 / Resentment -18 ({len(attendees)} Shades)")
+            elif is_pro_shade and not is_pro_throne:
+                for sid in attendees:
+                    self._hp._apply_psyche_delta_locked(self._hp._shades[sid], pride=8)
+                    cur_d = p_deltas.setdefault(sid, {})
+                    cur_d["pride"] = int(cur_d.get("pride") or 0) + 8
+                notes.append(f"Shade Pride +8 ({len(attendees)} Shades)")
+            else:
+                for sid in attendees:
+                    self._hp._apply_psyche_delta_locked(self._hp._shades[sid], loyalty=6, resentment=-8)
+                    cur_d = p_deltas.setdefault(sid, {})
+                    cur_d["loyalty"] = int(cur_d.get("loyalty") or 0) + 6
+                    cur_d["resentment"] = int(cur_d.get("resentment") or 0) - 8
+                notes.append(f"Loyalty +6 / Resentment -8 ({len(attendees)} Shades)")
+
+            # Rivalry / Wedge callout bond shift
+            if criticized:
+                wedge_count = 0
+                for crit_sid in criticized:
+                    for peer in attendees:
+                        if peer == crit_sid:
+                            continue
+                        self._hp._shades[peer]["bonds"][crit_sid] = _clamp(
+                            int(self._hp._shades[peer]["bonds"].get(crit_sid, 0)) - 18
+                        )
+                        record.setdefault("bond_deltas", []).append(
+                            {"from_id": peer, "to_id": crit_sid, "delta": -18, "reason": "user_callout_wedge"}
+                        )
+                        wedge_count += 1
+                if wedge_count:
+                    crit_names = ", ".join(self._entity_name(s) for s in criticized)
+                    notes.append(f"Peer bonds -18 vs {crit_names}")
+
+            self._hp._persist_locked()
+
+        # Apply Sovereign Capital & Scandal shifts in Parliament
+        if parl is not None and hasattr(parl, "_lock"):
+            with parl._lock:
+                if is_pro_throne and not is_pro_shade:
+                    parl._sovereign_capital = _clamp(int(parl._sovereign_capital) + 15, 0, 100)
+                    parl._palace_scandal = _clamp(int(parl._palace_scandal) - 12, 0, 100)
+                    parl._persist_locked()
+                    notes.append("Capital +15 / Scandal -12")
+                elif is_pro_shade and not is_pro_throne:
+                    parl._sovereign_capital = _clamp(int(parl._sovereign_capital) - 12, 0, 100)
+                    parl._persist_locked()
+                    notes.append("Capital -12")
+                else:
+                    parl._sovereign_capital = _clamp(int(parl._sovereign_capital) + 6, 0, 100)
+                    parl._persist_locked()
+                    notes.append("Capital +6")
+
+        if reaction_turns:
+            notes.append(f"{len(reaction_turns)} speakers answered")
+        return " · ".join(notes)
+
     async def _generate_turn(
         self,
         speaker_id: str,
@@ -370,6 +565,8 @@ class ShadeConclaveManager:
         purpose: str = "conclave",
         intervention_note: str = "",
         intervention_actor: str = "heavenly_principles",
+        chamber_directives: Sequence[Mapping[str, Any]] = (),
+        attendees: Sequence[str] = (),
         rejected_names: Sequence[str] = (),
         meeting_id: str = "ephemeral",
         brain: Any = None,
@@ -425,19 +622,40 @@ class ShadeConclaveManager:
                 else "Engage DIRECTLY with a specific claim made by another speaker in the transcript above — challenge, refine, or disagree. Do NOT repeat your earlier turn."
             )
             iv_hdr = ""
-            if intervention_note:
+            if chamber_directives:
+                d_lines = []
+                for d in chamber_directives[-4:]:
+                    d_actor = str(d.get("actor") or "heavenly_principles")
+                    d_txt = str(d.get("text") or "").strip()
+                    if not d_txt:
+                        continue
+                    label = (
+                        "THE USER (PRIMORDIAL VOICE)"
+                        if d_actor == "user"
+                        else ("THE HEAVENLY PRINCIPLES" if d_actor == "heavenly_principles" else self._entity_name(d_actor))
+                    )
+                    d_lines.append(f"- {label}: {d_txt}")
+                if d_lines:
+                    iv_hdr = "[CHAMBER INTERJECTIONS & USER DIRECTIVES — ALL SPEAKERS MUST ADDRESS]:\n" + "\n".join(d_lines) + "\n"
+            elif intervention_note:
                 iv_hdr = (
                     f"THE USER ADDRESSED THE CHAMBER: {intervention_note}\n"
                     if intervention_actor == "user"
                     else f"THE HEAVENLY PRINCIPLES RULED: {intervention_note}\n"
                 )
+            throne_brief = (
+                self._build_throne_debate_brief(attendees, topic) + "\n"
+                if is_hp
+                else ""
+            )
             prompt = (
                 f"Chamber topic: {topic} (Round {round_num}, purpose: {purpose}).\n"
+                + throne_brief
                 + (f"Transcript so far:\n{tail_txt}\n" if tail_txt else "")
                 + iv_hdr
                 + f"{round_guidance}\n"
                 + (
-                    "Speak directly in 1–3 crisp sentences with sovereign authority (zero *asterisk* actions)."
+                    "Speak directly in 2–3 sharp, combative sentences with sovereign intellect (zero *asterisk* actions)."
                     if is_hp
                     else "Begin with at most one `<shade-stance stance=\"accept|obey|negotiate|reluctant|refuse|rebel|appeal\"/>` tag (never repeat it, never emit `<|...|>`), then reply in 1–2 crisp sentences strictly in your voice (<= 65 words, zero *asterisk* actions, zero fluff)."
                 )
@@ -499,7 +717,13 @@ class ShadeConclaveManager:
                     raise asyncio.CancelledError("Conclave turn cancelled")
                 if getattr(resp, "provider", "") == "local_fallback":
                     text = (
-                        self._hp.offline_sovereign_reply(topic)
+                        self._offline_sovereign_debate_reply(
+                            topic,
+                            attendees,
+                            round_num=round_num,
+                            intervention_note=intervention_note,
+                            intervention_actor=intervention_actor,
+                        )
                         if is_hp
                         else self._offline_turn_text(
                             speaker_id,
@@ -528,7 +752,13 @@ class ShadeConclaveManager:
                     meeting_id,
                 )
                 text = (
-                    self._hp.offline_sovereign_reply(topic)
+                    self._offline_sovereign_debate_reply(
+                        topic,
+                        attendees,
+                        round_num=round_num,
+                        intervention_note=intervention_note,
+                        intervention_actor=intervention_actor,
+                    )
                     if is_hp
                     else self._offline_turn_text(
                         speaker_id,
@@ -542,7 +772,13 @@ class ShadeConclaveManager:
                 )
             except Exception:
                 text = (
-                    self._hp.offline_sovereign_reply(topic)
+                    self._offline_sovereign_debate_reply(
+                        topic,
+                        attendees,
+                        round_num=round_num,
+                        intervention_note=intervention_note,
+                        intervention_actor=intervention_actor,
+                    )
                     if is_hp
                     else self._offline_turn_text(
                         speaker_id,
@@ -556,7 +792,13 @@ class ShadeConclaveManager:
                 )
         else:
             text = (
-                self._hp.offline_sovereign_reply(topic)
+                self._offline_sovereign_debate_reply(
+                    topic,
+                    attendees,
+                    round_num=round_num,
+                    intervention_note=intervention_note,
+                    intervention_actor=intervention_actor,
+                )
                 if is_hp
                 else self._offline_turn_text(
                     speaker_id,
@@ -595,10 +837,19 @@ class ShadeConclaveManager:
         *,
         caller_id: str = "heavenly_principles",
         transcript: Sequence[dict[str, Any]] = (),
+        user_directives: Sequence[str] = (),
         brain: Any = None,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
-        base = self._build_accord(meeting_id, topic, attendees, mode, caller_id=caller_id)
+        shade_attendees = [a for a in attendees if a in SHADE_IDS] or list(attendees)
+        base = self._build_accord(
+            meeting_id,
+            topic,
+            shade_attendees,
+            mode,
+            caller_id=caller_id,
+            user_directives=user_directives,
+        )
         if not transcript or brain is None or not self._hp._has_live_cloud_key(brain):
             return base
         try:
@@ -608,9 +859,14 @@ class ShadeConclaveManager:
                 f"- {self._entity_name(t['speaker_id'])} [{t.get('stance', 'accept')}]: {t['text'][:200]}"
                 for t in transcript[-8:]
             )
+            u_dir_block = ""
+            if user_directives:
+                latest_u = str(user_directives[-1]).strip()[:200]
+                u_dir_block = f"\n[SUPREME USER DIRECTIVE — MUST GOVERN ACCORD]: {latest_u}\n"
             prompt = (
-                f"Synthesize one crisp, concrete action accord from this Celestia conclave on [{topic[:100]}]:\n{tail}\n\n"
-                f"Valid lead_shade/step values: {', '.join(attendees)}.\n"
+                f"Synthesize one crisp, concrete action accord from this Celestia conclave on [{topic[:100]}]:\n{tail}"
+                f"{u_dir_block}\n"
+                f"Valid lead_shade/step values: {', '.join(shade_attendees)}.\n"
                 'Respond as JSON only: {"summary": "1 sentence concrete decision", "lead_shade": "<id>", '
                 '"proposed_actions": ["concrete step 1"], "steps": [{"shade_id": "<id>", "task": "concrete step"}]}'
             )
@@ -636,7 +892,7 @@ class ShadeConclaveManager:
             parsed = _parse_json_object(str(getattr(resp, "bubble", "") or ""))
             if isinstance(parsed, Mapping) and str(parsed.get("summary") or "").strip():
                 cand_lead = self._hp.resolve_shade_alias(str(parsed.get("lead_shade") or ""))
-                lead = cand_lead if cand_lead in attendees else base["dispatch"]["shade_id"]
+                lead = cand_lead if cand_lead in shade_attendees else base["dispatch"]["shade_id"]
                 summary = str(parsed["summary"]).strip()[:220]
                 actions = [str(a).strip()[:180] for a in (parsed.get("proposed_actions") or []) if str(a).strip()][:3]
                 parsed_steps: list[dict[str, str]] = []
@@ -644,7 +900,7 @@ class ShadeConclaveManager:
                     if isinstance(raw_st, Mapping):
                         st_sid = self._hp.resolve_shade_alias(str(raw_st.get("shade_id") or ""))
                         st_task = str(raw_st.get("task") or "").strip()[:220]
-                        if st_sid and st_sid in attendees and st_task:
+                        if st_sid and st_sid in shade_attendees and st_task:
                             parsed_steps.append({"shade_id": st_sid, "task": st_task})
                 base["summary"] = summary
                 if actions:
@@ -655,6 +911,8 @@ class ShadeConclaveManager:
                         base["dispatch"]["kind"] = "multi_shade_plan"
                 base["dispatch"]["shade_id"] = lead
                 base["dispatch"]["task"] = f"Execute Conclave accord [{meeting_id}]: {summary}"
+                if user_directives:
+                    base["user_directive_applied"] = True
         except Exception:
             logger.debug("Accord distillation fallback used for %s", meeting_id, exc_info=True)
         return base
@@ -667,26 +925,43 @@ class ShadeConclaveManager:
         mode: str,
         *,
         caller_id: str = "heavenly_principles",
+        user_directives: Sequence[str] = (),
     ) -> dict[str, Any]:
-        lead_shade = attendees[0] if attendees else "reason"
-        if "death" in attendees and _INCIDENT_SIGNALS_RE.search(topic):
+        shade_attendees = [a for a in attendees if a in SHADE_IDS]
+        lead_shade = shade_attendees[0] if shade_attendees else "reason"
+        if "death" in shade_attendees and _INCIDENT_SIGNALS_RE.search(topic):
             lead_shade = "death"
-        elif "space" in attendees:
+        elif "space" in shade_attendees:
             lead_shade = "space"
         auth_kind, approver_id = self._resolve_approval_authority(mode, caller_id)
+        latest_u = str(user_directives[-1]).strip()[:180] if user_directives else ""
+        if latest_u:
+            summary_txt = f"User Primordial Directive: {latest_u}"
+            proposed = [f"Execute User directive: {latest_u}"]
+            step_task = f"Carry out User directive: {latest_u}"
+            dispatch_task = latest_u
+        else:
+            summary_txt = f"Execute focused follow-up on [{topic[:90]}] led by {self._entity_name(lead_shade)}."
+            proposed = [f"Assign {self._entity_name(lead_shade)} to verify and report concrete receipts for: {topic[:80]}"]
+            step_task = f"Verify and report concrete receipts for: {topic[:120]}"
+            dispatch_task = f"Follow up on Conclave accord [{meeting_id}]: {topic}"
         steps: list[dict[str, str]] = [
             {
                 "shade_id": lead_shade,
-                "task": f"Verify and report concrete receipts for: {topic[:120]}",
+                "task": step_task,
             }
         ]
         # When multiple Shades attended, include a secondary verification/handoff step
-        other_shades = [s for s in attendees if s in SHADE_IDS and s != lead_shade]
+        other_shades = [s for s in shade_attendees if s != lead_shade]
         if other_shades and mode != "sovereign_audience":
             steps.append(
                 {
                     "shade_id": other_shades[0],
-                    "task": f"Review {self._entity_name(lead_shade)}'s findings on: {topic[:100]}",
+                    "task": (
+                        f"Verify compliance with User directive: {latest_u[:120]}"
+                        if latest_u
+                        else f"Review {self._entity_name(lead_shade)}'s findings on: {topic[:100]}"
+                    ),
                 }
             )
         dispatch_kind = (
@@ -696,15 +971,13 @@ class ShadeConclaveManager:
         )
         return {
             "id": f"acc_{meeting_id[-4:]}",
-            "summary": f"Execute focused follow-up on [{topic[:90]}] led by {self._entity_name(lead_shade)}.",
-            "proposed_actions": [
-                f"Assign {self._entity_name(lead_shade)} to verify and report concrete receipts for: {topic[:80]}",
-            ],
+            "summary": summary_txt,
+            "proposed_actions": proposed,
             "steps": steps,
             "dispatch": {
                 "kind": dispatch_kind,
                 "shade_id": lead_shade,
-                "task": f"Follow up on Conclave accord [{meeting_id}]: {topic}",
+                "task": dispatch_task,
             },
             "approval_authority": auth_kind,
             "approver_id": approver_id,
@@ -714,6 +987,7 @@ class ShadeConclaveManager:
             "approval_rationale": "",
             "approved_ts": None,
             "execution_result": None,
+            "user_directive_applied": bool(latest_u),
         }
 
     def _apply_intervention_action(
@@ -759,6 +1033,7 @@ class ShadeConclaveManager:
         topic: str,
         *,
         supervised: bool = False,
+        include_throne: bool = False,
         max_rounds: int = 3,
         trigger: str = "manual",
         purpose: str | None = None,
@@ -801,6 +1076,7 @@ class ShadeConclaveManager:
             "invitee_ids": clean_invitees,
             "attendees": [c_id] if c_id in SHADE_IDS else [],
             "supervised": eff_supervised,
+            "include_throne": bool(include_throne or eff_supervised or c_id == "heavenly_principles"),
             "approval_authority": approval_auth,
             "convene_approved_by": convene_gate["approved_by"],
             "purpose": str(purpose or ("conclave" if c_id != "heavenly_principles" else "counsel")).strip().lower(),
@@ -848,6 +1124,7 @@ class ShadeConclaveManager:
         topic: str,
         *,
         supervised: bool = False,
+        include_throne: bool = False,
         max_rounds: int = 3,
         trigger: str = "manual",
         brain: Any = None,
@@ -878,6 +1155,7 @@ class ShadeConclaveManager:
                 invitee_ids,
                 topic,
                 supervised=supervised,
+                include_throne=include_throne,
                 max_rounds=max_rounds,
                 trigger=trigger,
                 meeting_id=meeting_id,
@@ -969,7 +1247,37 @@ class ShadeConclaveManager:
                 from core.providers import resolve_provider_tier_model
 
                 eff_rounds = max(1, min(4, int(record.get("max_rounds") or max_rounds or 3)))
-                speakers = list(record["attendees"])
+                shade_attendees = [a for a in record["attendees"] if a in SHADE_IDS]
+                want_throne = bool(c_id == "heavenly_principles" or eff_supervised or record.get("include_throne"))
+                if want_throne:
+                    if c_id == "heavenly_principles":
+                        speakers = ["heavenly_principles"] + shade_attendees
+                        record["attendees"] = ["heavenly_principles"] + [a for a in shade_attendees if a != "heavenly_principles"]
+                    else:
+                        # Shades speak FIRST so dual-key striping on auth_headers_seen[:3] stays intact!
+                        speakers = shade_attendees + ["heavenly_principles"]
+                        if "heavenly_principles" not in record["attendees"]:
+                            record["attendees"].append("heavenly_principles")
+                        if not eff_supervised and record.get("include_throne"):
+                            crash_rsvp = {
+                                "decision": "throne_crash",
+                                "score": 999,
+                                "reply": "The Heavenly Principles enters the chamber uninvited to contest this coalition.",
+                            }
+                            record["rsvps"]["heavenly_principles"] = crash_rsvp
+                            self._emit(
+                                "celestia.meeting.rsvp",
+                                {
+                                    "meeting_id": meeting_id,
+                                    "run_id": eff_run_id,
+                                    "shade_id": "heavenly_principles",
+                                    "decision": crash_rsvp["decision"],
+                                    "reply": crash_rsvp["reply"],
+                                    "score": crash_rsvp["score"],
+                                },
+                            )
+                else:
+                    speakers = list(shade_attendees)
                 total_in = 0
                 total_out = 0
                 last_provider = (
@@ -981,21 +1289,78 @@ class ShadeConclaveManager:
                     tier="fast",
                     brain_config=getattr(brain, "config", None),
                 )
+                chamber_directives: list[dict[str, str]] = []
                 last_intervention_note = ""
                 last_intervention_actor = "heavenly_principles"
 
                 for rnd in range(1, eff_rounds + 1):
-                    for spk in speakers:
+                    spk_idx = 0
+                    while spk_idx < len(speakers):
+                        spk = speakers[spk_idx]
+                        spk_idx += 1
                         if cancel_event is not None and cancel_event.is_set():
                             raise asyncio.CancelledError("Conclave cancelled")
-                        # Drain live mid-stream interventions queued by the user
+                        # Drain live mid-stream interventions queued by the user (keep active for ALL remaining speakers!)
                         while handle.intervention_queue:
                             iv = handle.intervention_queue.pop(0)
                             record["supervised"] = True
                             handle.supervised = True
+                            iv_note = str(iv.get("statement") or iv.get("edict_text") or "").strip()
+                            iv_actor = str(iv.get("actor") or "heavenly_principles")
+                            if iv_note:
+                                chamber_directives.append(
+                                    {
+                                        "actor": iv_actor,
+                                        "text": iv_note,
+                                        "target": str(iv.get("target_shade_id") or ""),
+                                    }
+                                )
+                                last_intervention_note = iv_note
+                                last_intervention_actor = iv_actor
+                            if iv_actor == "user" or iv.get("action") == "user_message":
+                                handle.turn_seq += 1
+                                u_turn = {
+                                    "round": rnd,
+                                    "turn_seq": handle.turn_seq,
+                                    "ts": _now_iso(),
+                                    "speaker_id": "user",
+                                    "mood_state": "primordial",
+                                    "stance": "decree",
+                                    "tier": "user",
+                                    "provider": "user",
+                                    "model": "primordial-voice",
+                                    "tokens_in": 0,
+                                    "tokens_out": 0,
+                                    "text": iv_note or "The User addressed the chamber.",
+                                }
+                                record["transcript"].append(u_turn)
+                                self._emit(
+                                    "celestia.meeting.turn",
+                                    {
+                                        "meeting_id": meeting_id,
+                                        "run_id": eff_run_id,
+                                        "round": rnd,
+                                        "turn_seq": handle.turn_seq,
+                                        "speaker_id": "user",
+                                        "mood_state": "primordial",
+                                        "stance": "decree",
+                                        "tier": "user",
+                                        "text": u_turn["text"],
+                                    },
+                                )
+                                iv["fruit_summary"] = self._apply_user_chamber_fruit(
+                                    record,
+                                    statement=u_turn["text"],
+                                    target_shade_id=iv.get("target_shade_id"),
+                                )
+                                if "heavenly_principles" not in speakers and (
+                                    not iv.get("target_shade_id")
+                                    or iv.get("target_shade_id") == "heavenly_principles"
+                                ):
+                                    speakers.append("heavenly_principles")
+                                    if "heavenly_principles" not in record["attendees"]:
+                                        record["attendees"].append("heavenly_principles")
                             record["interventions"].append(iv)
-                            last_intervention_note = iv.get("statement") or iv.get("edict_text") or ""
-                            last_intervention_actor = str(iv.get("actor") or "heavenly_principles")
                             self._emit(
                                 "celestia.meeting.intervened",
                                 {"meeting_id": meeting_id, "run_id": eff_run_id, "intervention": iv},
@@ -1042,6 +1407,8 @@ class ShadeConclaveManager:
                             purpose=record["purpose"],
                             intervention_note=last_intervention_note,
                             intervention_actor=last_intervention_actor,
+                            chamber_directives=chamber_directives,
+                            attendees=speakers,
                             rejected_names=rejected_names,
                             meeting_id=meeting_id,
                             brain=brain,
@@ -1051,7 +1418,6 @@ class ShadeConclaveManager:
                             cancel_event=cancel_event,
                             on_turn_delta=_emit_turn_delta,
                         )
-                        last_intervention_note = ""
                         record["transcript"].append(turn)
                         total_in += int(turn.get("tokens_in") or 0)
                         total_out += int(turn.get("tokens_out") or 0)
@@ -1073,19 +1439,45 @@ class ShadeConclaveManager:
                             },
                         )
 
-                # Constructive camaraderie delta among attendees
-                if len(speakers) >= 2:
+                # Post-round bond & loyalty dynamics (guard strictly to SHADE_IDS!)
+                shade_speakers = [a for a in speakers if a in SHADE_IDS]
+                throne_spoke = any(t.get("speaker_id") == "heavenly_principles" for t in record["transcript"])
+                if len(shade_speakers) >= 2:
+                    last_stance: dict[str, str] = {}
+                    for t in record["transcript"]:
+                        t_sid = str(t.get("speaker_id") or "")
+                        if t_sid in SHADE_IDS:
+                            last_stance[t_sid] = str(t.get("stance") or "accept").lower()
+                    rebels = {sid for sid, st in last_stance.items() if st in ("rebel", "refuse")}
+                    aligned = {sid for sid, st in last_stance.items() if st in ("accept", "obey", "negotiate")}
                     with self._hp._lock:
-                        for a in speakers:
-                            for b in speakers:
+                        for a in shade_speakers:
+                            for b in shade_speakers:
                                 if a != b:
                                     sa = self._hp._shades[a]
                                     cur_b = int(sa["bonds"].get(b, 0))
-                                    delta = 2 if cur_b < 0 else 3
+                                    if throne_spoke and (
+                                        (a in rebels and b in aligned) or (a in aligned and b in rebels)
+                                    ):
+                                        delta = -8
+                                        d_reason = "ideological_clash_before_throne"
+                                    else:
+                                        delta = 2 if cur_b < 0 else 3
+                                        d_reason = "constructive_conclave"
                                     sa["bonds"][b] = _clamp(cur_b + delta, -100, 100)
                                     record["bond_deltas"].append(
-                                        {"from_id": a, "to_id": b, "delta": delta, "reason": "constructive_conclave"}
+                                        {"from_id": a, "to_id": b, "delta": delta, "reason": d_reason}
                                     )
+                        if throne_spoke:
+                            p_deltas = record.setdefault("psyche_deltas", {})
+                            for a in aligned:
+                                if a in shade_speakers:
+                                    self._hp._apply_psyche_delta_locked(
+                                        self._hp._shades[a], loyalty=6, resentment=-8
+                                    )
+                                    cur_d = p_deltas.setdefault(a, {})
+                                    cur_d["loyalty"] = int(cur_d.get("loyalty") or 0) + 6
+                                    cur_d["resentment"] = int(cur_d.get("resentment") or 0) - 8
                         self._hp._persist_locked()
 
                 total_tokens = total_in + total_out
@@ -1099,13 +1491,15 @@ class ShadeConclaveManager:
                     "est_usd": estimate_cost_usd(last_provider, last_model, input_tokens=total_in, output_tokens=total_out),
                 }
                 record["status"] = "completed"
+                user_dirs = [d["text"] for d in chamber_directives if d.get("actor") == "user"]
                 record["accord"] = await self._build_accord_async(
                     meeting_id,
                     clean_topic,
-                    speakers,
+                    shade_speakers or speakers,
                     mode,
                     caller_id=c_id,
                     transcript=record["transcript"],
+                    user_directives=user_dirs,
                     brain=brain,
                 )
 
@@ -1395,6 +1789,7 @@ class ShadeConclaveManager:
         transfer_to: str | None = None,
         statement: str = "",
         reason: str = "",
+        enforce_now: bool = False,
         brain: Any = None,
         registry: ToolRegistry | None = None,
         tool_ctx: ToolContext | None = None,
@@ -1403,7 +1798,11 @@ class ShadeConclaveManager:
         mid = str(meeting_id or "").strip()
         act = str(action or "statement").strip().lower()
         eff_actor = self._normalize_actor(actor, act)
-        t_canon = self._hp.resolve_shade_alias(target_shade_id) if target_shade_id else None
+        raw_t = str(target_shade_id or "").strip().lower()
+        if raw_t in ("heavenly_principles", "hp", "throne", "sovereign"):
+            t_canon: str | None = "heavenly_principles"
+        else:
+            t_canon = self._hp.resolve_shade_alias(target_shade_id) if target_shade_id else None
 
         if act == "auto_review_accord":
             return await self.autonomous_review_accord(
@@ -1606,22 +2005,73 @@ class ShadeConclaveManager:
                     edict_txt = f"ACCORD APPROVED — Initiator {self._entity_name(eff_actor)} approved private Conclave [{mid}] and initiated execution."
         elif eff_actor == "user" or act == "user_message":
             edict_txt = statement.strip() or "The User addressed the chamber."
+            next_rnd = max((int(t.get("round") or 1) for t in (record.get("transcript") or [])), default=0) + 1
+            next_seq = max((int(t.get("turn_seq") or 0) for t in (record.get("transcript") or [])), default=len(record.get("transcript") or [])) + 1
+            user_turn = {
+                "round": next_rnd,
+                "turn_seq": next_seq,
+                "ts": _now_iso(),
+                "speaker_id": "user",
+                "mood_state": "primordial",
+                "stance": "decree",
+                "tier": "user",
+                "provider": "user",
+                "model": "primordial-voice",
+                "tokens_in": 0,
+                "tokens_out": 0,
+                "text": edict_txt,
+            }
+            record.setdefault("transcript", []).append(user_turn)
+            self._emit(
+                "celestia.meeting.turn",
+                {
+                    "meeting_id": mid,
+                    "round": user_turn["round"],
+                    "turn_seq": user_turn["turn_seq"],
+                    "speaker_id": "user",
+                    "mood_state": "primordial",
+                    "stance": "decree",
+                    "tier": "user",
+                    "text": user_turn["text"],
+                },
+            )
         elif act == "hp_arbitrate":
+            att_now = list(record.get("attendees") or [])
+            if "heavenly_principles" not in att_now:
+                att_now.append("heavenly_principles")
+                record["attendees"] = att_now
+            next_rnd = max((int(t.get("round") or 1) for t in (record.get("transcript") or [])), default=0) + 1
+            next_seq = max((int(t.get("turn_seq") or 0) for t in (record.get("transcript") or [])), default=len(record.get("transcript") or [])) + 1
             hp_turn = await self._generate_turn(
                 "heavenly_principles",
                 topic=str(record.get("topic") or ""),
                 caller_id="user",
-                round_num=max(1, len(record.get("transcript") or []) + 1),
+                round_num=next_rnd,
                 transcript_tail=record.get("transcript") or [],
                 purpose="sovereign_arbitration",
                 intervention_note=statement.strip() or "Arbitrate the positions above, address any Shade defiance or conflict, and issue a decisive ruling.",
                 intervention_actor="user",
+                attendees=record.get("attendees") or [],
                 meeting_id=mid,
                 brain=brain,
                 runner=runner,
+                turn_seq=next_seq,
             )
             edict_txt = str(hp_turn.get("text") or "The Heavenly Principles has ruled.")
             record.setdefault("transcript", []).append(hp_turn)
+            self._emit(
+                "celestia.meeting.turn",
+                {
+                    "meeting_id": mid,
+                    "round": hp_turn["round"],
+                    "turn_seq": hp_turn.get("turn_seq", next_seq),
+                    "speaker_id": "heavenly_principles",
+                    "mood_state": hp_turn["mood_state"],
+                    "stance": hp_turn.get("stance", "sovereign"),
+                    "tier": hp_turn["tier"],
+                    "text": hp_turn["text"],
+                },
+            )
             self._hp.record_sovereign_memory(f"Arbitrated Conclave [{mid}]: {edict_txt[:120]}")
         else:
             edict_txt, _ = self._apply_intervention_action(
@@ -1633,7 +2083,7 @@ class ShadeConclaveManager:
                 reason=reason,
             )
 
-        iv = {
+        iv: dict[str, Any] = {
             "ts": _now_iso(),
             "actor": eff_actor,
             "action": act,
@@ -1647,45 +2097,206 @@ class ShadeConclaveManager:
         if eff_actor == "heavenly_principles":
             record["supervised"] = True
 
-        # Generate 1 immediate in-character reaction turn from the targeted or lead Shade (skip self-reaction on veto/approve by initiator)
-        reactor = t_canon or next((a for a in (record.get("attendees") or []) if a in SHADE_IDS and a != eff_actor), None) or next((a for a in (record.get("attendees") or []) if a in SHADE_IDS), None)
+        reaction_turns: list[dict[str, Any]] = []
         reaction_turn: dict[str, Any] | None = None
-        if reactor:
-            reaction_turn = await self._generate_turn(
-                reactor,
-                topic=str(record.get("topic") or ""),
-                caller_id="user" if eff_actor == "user" else ("heavenly_principles" if eff_actor == "heavenly_principles" else eff_actor),
-                round_num=max(1, len(record.get("transcript") or []) + 1),
-                transcript_tail=record.get("transcript") or [],
-                purpose="intervention_reaction",
-                intervention_note=statement or edict_txt,
-                intervention_actor=eff_actor,
-                meeting_id=mid,
-                brain=brain,
-                runner=runner,
+        fruit_summary = ""
+
+        if eff_actor == "user" or act == "user_message":
+            attending_shades = [a for a in (record.get("attendees") or []) if a in SHADE_IDS]
+            if not attending_shades:
+                c_id_fb = str(record.get("caller_id") or "")
+                attending_shades = [c_id_fb] if c_id_fb in SHADE_IDS else ["reason", "death"]
+            if t_canon == "heavenly_principles":
+                wave = ["heavenly_principles"] + attending_shades[:1]
+            elif t_canon in SHADE_IDS:
+                wave = [t_canon] + (
+                    ["heavenly_principles"]
+                    if (record.get("supervised") or "heavenly_principles" in (record.get("attendees") or []))
+                    else []
+                )
+            else:
+                wave = attending_shades[:3] + ["heavenly_principles"]
+            if "heavenly_principles" in wave and "heavenly_principles" not in (record.get("attendees") or []):
+                record.setdefault("attendees", []).append("heavenly_principles")
+
+            cur_rnd = max((int(t.get("round") or 1) for t in (record.get("transcript") or [])), default=1)
+            cur_seq = max((int(t.get("turn_seq") or 0) for t in (record.get("transcript") or [])), default=len(record.get("transcript") or []))
+            u_dirs_ctx = [{"actor": "user", "text": edict_txt, "target": t_canon or ""}]
+            for w_spk in wave:
+                cur_seq += 1
+                rt = await self._generate_turn(
+                    w_spk,
+                    topic=str(record.get("topic") or ""),
+                    caller_id="user",
+                    round_num=cur_rnd,
+                    transcript_tail=record.get("transcript") or [],
+                    purpose="user_directive_reaction",
+                    intervention_note=edict_txt,
+                    intervention_actor="user",
+                    chamber_directives=u_dirs_ctx,
+                    attendees=record.get("attendees") or [],
+                    meeting_id=mid,
+                    brain=brain,
+                    runner=runner,
+                    turn_seq=cur_seq,
+                )
+                record.setdefault("transcript", []).append(rt)
+                reaction_turns.append(rt)
+                self._emit(
+                    "celestia.meeting.turn",
+                    {
+                        "meeting_id": mid,
+                        "round": rt["round"],
+                        "turn_seq": rt.get("turn_seq", cur_seq),
+                        "speaker_id": rt["speaker_id"],
+                        "mood_state": rt["mood_state"],
+                        "stance": rt.get("stance", "accept"),
+                        "tier": rt["tier"],
+                        "text": rt["text"],
+                    },
+                )
+            reaction_turn = reaction_turns[0] if reaction_turns else None
+
+            fruit_summary = self._apply_user_chamber_fruit(
+                record,
+                statement=edict_txt,
+                target_shade_id=t_canon,
+                reaction_turns=reaction_turns,
             )
-            record.setdefault("transcript", []).append(reaction_turn)
+
+            # Re-synthesize the Accord around ALL user directives (governed by latest decree)
+            all_u_dirs = [
+                str(x.get("statement") or x.get("edict_text") or "").strip()
+                for x in (record.get("interventions") or [])
+                if (x.get("actor") == "user" or x.get("action") == "user_message")
+                and str(x.get("statement") or x.get("edict_text") or "").strip()
+            ]
+            if not all_u_dirs:
+                all_u_dirs = [edict_txt]
+            new_accord = await self._build_accord_async(
+                mid,
+                str(record.get("topic") or ""),
+                attending_shades,
+                str(record.get("mode") or "supervised_conclave"),
+                caller_id=str(record.get("caller_id") or "heavenly_principles"),
+                transcript=record.get("transcript") or [],
+                user_directives=all_u_dirs,
+                brain=brain,
+            )
+            new_accord["approved"] = False
+            new_accord["approval_status"] = "pending"
+            record["accord"] = new_accord
+            fruit_summary = f"{fruit_summary} · Accord rewritten" if fruit_summary else "Accord rewritten"
+
+            if enforce_now and isinstance(record.get("accord"), dict):
+                acc_e = record["accord"]
+                disp_e = acc_e.get("dispatch") if isinstance(acc_e.get("dispatch"), dict) else {}
+                d_kind_e = str(disp_e.get("kind") or "shade_order")
+                acc_e["approved"] = True
+                acc_e["approval_status"] = "approved"
+                acc_e["approved_by"] = "user"
+                acc_e["approval_rationale"] = f"Enforced immediately by User Primordial Voice: {edict_txt[:180]}"
+                acc_e["approved_ts"] = _now_iso()
+                steps_e = acc_e.get("steps") if isinstance(acc_e.get("steps"), list) else []
+                if d_kind_e == "multi_shade_plan" and len(steps_e) > 1:
+                    s_rec: list[str] = []
+                    all_ok = True
+                    for s_idx, st_it in enumerate(steps_e[:3]):
+                        st_sid = self._hp.resolve_shade_alias(str(st_it.get("shade_id") or ""))
+                        st_task = str(st_it.get("task") or edict_txt)
+                        if not st_sid:
+                            continue
+                        st_tctx = (
+                            replace(tool_ctx, thread_id=f"celestia_user_{mid}_s{s_idx}")
+                            if isinstance(tool_ctx, ToolContext)
+                            else tool_ctx
+                        )
+                        sr = await self._hp.invoke_shade(
+                            st_sid,
+                            f"Execute User Primordial Directive [{mid}]: {st_task}",
+                            brain=brain,
+                            registry=registry,
+                            tool_ctx=st_tctx,
+                            runner=runner,
+                            sovereign_authorized=True,
+                            execution_source="user_directive",
+                            meeting_id=mid,
+                            requester="user",
+                        )
+                        all_ok = all_ok and bool(sr.get("ok", True))
+                        s_rec.append(f"{self._entity_name(st_sid)}: {str(sr.get('reply') or '')[:140]}")
+                    accord_result = {"ok": all_ok, "reply": " | ".join(s_rec)}
+                elif disp_e.get("shade_id") in SHADE_IDS:
+                    st_tctx = (
+                        replace(tool_ctx, thread_id=f"celestia_user_{mid}_solo")
+                        if isinstance(tool_ctx, ToolContext)
+                        else tool_ctx
+                    )
+                    accord_result = await self._hp.invoke_shade(
+                        str(disp_e["shade_id"]),
+                        f"Execute User Primordial Directive [{mid}]: {str(disp_e.get('task') or edict_txt)}",
+                        brain=brain,
+                        registry=registry,
+                        tool_ctx=st_tctx,
+                        runner=runner,
+                        sovereign_authorized=True,
+                        execution_source="user_directive",
+                        meeting_id=mid,
+                        requester="user",
+                    )
+                else:
+                    accord_result = {"ok": True, "reply": edict_txt}
+                acc_e["execution_result"] = {
+                    "ok": bool((accord_result or {}).get("ok", True)),
+                    "summary": str((accord_result or {}).get("reply") or (accord_result or {}).get("verdict") or "")[:300],
+                }
+                fruit_summary = f"{fruit_summary} · Accord enforced"
+
+            iv["fruit_summary"] = fruit_summary
+        else:
+            # Generate 1 immediate in-character reaction turn from the targeted or lead Shade
+            reactor = (
+                (t_canon if t_canon in SHADE_IDS else None)
+                or next((a for a in (record.get("attendees") or []) if a in SHADE_IDS and a != eff_actor), None)
+                or next((a for a in (record.get("attendees") or []) if a in SHADE_IDS), None)
+            )
+            if reactor:
+                reaction_turn = await self._generate_turn(
+                    reactor,
+                    topic=str(record.get("topic") or ""),
+                    caller_id="user" if eff_actor == "user" else ("heavenly_principles" if eff_actor == "heavenly_principles" else eff_actor),
+                    round_num=max(1, len(record.get("transcript") or []) + 1),
+                    transcript_tail=record.get("transcript") or [],
+                    purpose="intervention_reaction",
+                    intervention_note=statement or edict_txt,
+                    intervention_actor=eff_actor,
+                    attendees=record.get("attendees") or [],
+                    meeting_id=mid,
+                    brain=brain,
+                    runner=runner,
+                )
+                record.setdefault("transcript", []).append(reaction_turn)
+                reaction_turns.append(reaction_turn)
+                self._emit(
+                    "celestia.meeting.turn",
+                    {
+                        "meeting_id": mid,
+                        "round": reaction_turn["round"],
+                        "speaker_id": reaction_turn["speaker_id"],
+                        "mood_state": reaction_turn["mood_state"],
+                        "stance": reaction_turn.get("stance", "accept"),
+                        "tier": reaction_turn["tier"],
+                        "text": reaction_turn["text"],
+                    },
+                )
 
         record["revision"] = int(record.get("revision") or 1) + 1
         self._append_revision(record)
         self._emit(
             "celestia.meeting.intervened",
-            {"meeting_id": mid, "intervention": iv, "reaction_turn": reaction_turn},
+            {"meeting_id": mid, "intervention": iv, "reaction_turn": reaction_turn, "reaction_turns": reaction_turns},
             priority=Priority.HIGH,
         )
-        if reaction_turn is not None:
-            self._emit(
-                "celestia.meeting.turn",
-                {
-                    "meeting_id": mid,
-                    "round": reaction_turn["round"],
-                    "speaker_id": reaction_turn["speaker_id"],
-                    "mood_state": reaction_turn["mood_state"],
-                    "stance": reaction_turn.get("stance", "accept"),
-                    "tier": reaction_turn["tier"],
-                    "text": reaction_turn["text"],
-                },
-            )
         self._emit(
             "celestia.meeting.closed",
             {
@@ -1705,6 +2316,8 @@ class ShadeConclaveManager:
             "meeting": record,
             "intervention": iv,
             "reaction_turn": reaction_turn,
+            "reaction_turns": reaction_turns,
+            "fruit_summary": fruit_summary,
             "accord_result": accord_result,
         }
 

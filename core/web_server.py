@@ -7012,6 +7012,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         act = str(body.get("action") or "statement")
         actor = str(body.get("actor") or "heavenly_principles")
         async_mode = bool(body.get("async_mode", False))
+        enforce_now = bool(body.get("enforce_now", False))
         req_run_id = str(body.get("run_id") or "").strip() or None
 
         is_live_active = mid in getattr(conclave, "_active_meetings", {})
@@ -7033,6 +7034,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                     transfer_to=(str(body["transfer_to"]) if body.get("transfer_to") else None),
                     statement=str(body.get("statement") or ""),
                     reason=str(body.get("reason") or ""),
+                    enforce_now=enforce_now,
                     brain=wctx.brain,
                     registry=wctx.tools,
                     tool_ctx=tctx,
@@ -7063,6 +7065,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             transfer_to=(str(body["transfer_to"]) if body.get("transfer_to") else None),
             statement=str(body.get("statement") or ""),
             reason=str(body.get("reason") or ""),
+            enforce_now=enforce_now,
             brain=wctx.brain,
             registry=wctx.tools,
             tool_ctx=tctx,

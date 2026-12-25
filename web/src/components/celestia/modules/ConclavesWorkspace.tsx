@@ -56,6 +56,7 @@ const NON_DEFAULT_STANCES: Record<string, { label: string; tone: CelestiaTone }>
   rebel: { label: "Rebelled", tone: "err" },
   appeal: { label: "Appealing", tone: "iris" },
   sovereign: { label: "Sovereign", tone: "gold" },
+  decree: { label: "Primordial Decree", tone: "cyan" },
 };
 
 function modeMeta(mode: string, trigger?: string): { label: string; tone: CelestiaTone } {
@@ -235,6 +236,7 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
   // Chamber Composer
   const [userTarget, setUserTarget] = useState("");
   const [userMessage, setUserMessage] = useState("");
+  const [enforceNow, setEnforceNow] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const [accordMsg, setAccordMsg] = useState<string | null>(null);
   const [accordTone, setAccordTone] = useState<CelestiaTone>("gold");
@@ -499,6 +501,7 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
     authority?: string;
     transfer_to?: string;
     statement?: string;
+    enforce_now?: boolean;
   }) => {
     if (!activeSession || busyAction) return;
     setBusyAction(true);
@@ -517,7 +520,12 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
         setUserMessage("");
         if (res.liveQueued) {
           setAccordTone("cyan");
-          setAccordMsg("Injected into live deliberation.");
+          setAccordMsg("Injected into live deliberation — all remaining speakers & Throne notified.");
+        } else {
+          setAccordTone(opts.enforce_now ? "ok" : "cyan");
+          setAccordMsg(
+            res.fruitSummary || "Chamber responded and rewrote the Accord around your directive."
+          );
         }
       } else if (opts.action === "approve_accord" || opts.action === "auto_review_accord") {
         setAccordTone("ok");
@@ -1136,6 +1144,25 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
                       )}
                     </div>
 
+                    {!activeSession.attendees.includes("heavenly_principles") &&
+                      activeSession.callerId !== "heavenly_principles" && (
+                        <button
+                          type="button"
+                          disabled={busyAction}
+                          onClick={() =>
+                            void handleChamberAction({
+                              action: "hp_arbitrate",
+                              actor: "heavenly_principles",
+                            })
+                          }
+                          title="Summon The Heavenly Principles onto the floor to fight the Shades"
+                          className="cel-btn cel-btn-gold px-2 py-1 text-[11px]"
+                        >
+                          <Crown className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">Summon Throne</span>
+                        </button>
+                      )}
+
                     <button
                       type="button"
                       onClick={() =>
@@ -1249,6 +1276,35 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
                     if (entry.kind === "intervention") {
                       const iv = entry.data;
                       const isUser = iv.actor === "user" || iv.action === "user_message";
+                      const hasMatchingUserTurn =
+                        isUser &&
+                        activeSession.turns.some(
+                          (ut) =>
+                            ut.speaker_id === "user" &&
+                            ut.text.trim() === String(iv.statement || iv.edict_text || "").trim()
+                        );
+                      if (hasMatchingUserTurn) {
+                        if (!iv.fruit_summary) return null;
+                        return (
+                          <div
+                            key={`iv-${idx}`}
+                            className="mx-1 px-3 py-1.5 rounded-[var(--cel-r-control)] border flex items-center gap-2 text-[11px]"
+                            style={{
+                              backgroundColor: "var(--cel-gold-soft)",
+                              borderColor: "var(--cel-gold-line)",
+                              color: "var(--cel-gold)",
+                            }}
+                          >
+                            <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                            <span className="font-mono text-[10px] uppercase tracking-[0.06em] font-semibold shrink-0">
+                              CHAMBER IMPACT
+                            </span>
+                            <span style={{ color: "var(--cel-text-1)" }}>
+                              {iv.fruit_summary}
+                            </span>
+                          </div>
+                        );
+                      }
                       const isShade = CELESTIA_SHADE_IDS.includes(
                         iv.actor as (typeof CELESTIA_SHADE_IDS)[number]
                       );
@@ -1300,10 +1356,61 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
                     }
 
                     const t = entry.data;
+                    const isUserTurn = t.speaker_id === "user";
                     const vis = resolveEntityVisual(t.speaker_id);
                     const stanceBadge = t.stance
                       ? NON_DEFAULT_STANCES[String(t.stance).toLowerCase()]
                       : undefined;
+                    if (isUserTurn) {
+                      return (
+                        <div
+                          key={`t-${t.turn_seq ?? idx}`}
+                          className="mx-1 px-3.5 py-2.5 rounded-[var(--cel-r-control)] border flex items-start gap-3"
+                          style={{
+                            backgroundColor: "var(--cel-cyan-soft)",
+                            borderColor: "var(--cel-cyan-line)",
+                          }}
+                        >
+                          <div
+                            className="w-7 h-7 rounded-full border flex items-center justify-center shrink-0"
+                            style={{
+                              borderColor: "var(--cel-cyan-line)",
+                              backgroundColor: "var(--cel-void)",
+                              color: "var(--cel-cyan)",
+                            }}
+                          >
+                            <User className="w-3.5 h-3.5" />
+                          </div>
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className="font-mono text-[10.5px] font-semibold uppercase tracking-[0.08em]"
+                                style={{ color: "var(--cel-cyan)" }}
+                              >
+                                YOU · PRIMORDIAL DIRECTIVE
+                              </span>
+                              <span
+                                className="font-mono text-[10px] tabular-nums"
+                                style={{ color: "var(--cel-text-3)" }}
+                              >
+                                R{t.round}
+                                {typeof t.turn_seq === "number" ? ` · #${t.turn_seq}` : ""}
+                              </span>
+                              {stanceBadge && (
+                                <StatusChip
+                                  label={stanceBadge.label}
+                                  tone={stanceBadge.tone}
+                                  size="sm"
+                                />
+                              )}
+                            </div>
+                            <div className="max-w-[76ch] text-[12.5px]" style={{ color: "var(--cel-text-1)" }}>
+                              <MarkdownRenderer content={sanitizeCelestiaDisplayText(t.text)} />
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    }
                     return (
                       <div key={`t-${t.turn_seq ?? idx}`} className="flex items-start gap-3">
                         <EntityMedallion
@@ -1571,6 +1678,7 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
                       className="cel-input px-2 py-1 text-[11px]"
                     >
                       <option value="">All</option>
+                      <option value="heavenly_principles">The Throne (HP)</option>
                       {CELESTIA_SHADE_IDS.map((sid) => (
                         <option key={sid} value={sid}>
                           {resolveEntityVisual(sid).shortName}
@@ -1588,18 +1696,33 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
                             actor: "user",
                             target_shade_id: userTarget || undefined,
                             statement: userMessage.trim(),
+                            enforce_now: enforceNow,
                           });
                         }
                       }}
                       placeholder={
                         activeSession.isLive
                           ? "Interject live into the active deliberation..."
-                          : "Address the chamber..."
+                          : "Issue a binding directive to the chamber..."
                       }
                       aria-label="Chamber message input"
                       className="flex-1 min-w-0 bg-transparent outline-none text-[12px] px-1.5"
                       style={{ color: "var(--cel-text-1)" }}
                     />
+                    <button
+                      type="button"
+                      onClick={() => setEnforceNow((v) => !v)}
+                      title="Immediately approve and execute the rewritten Accord when sending"
+                      aria-pressed={enforceNow}
+                      className={
+                        enforceNow
+                          ? "cel-btn cel-btn-gold px-2 py-1 text-[10.5px] font-semibold"
+                          : "cel-btn px-2 py-1 text-[10.5px]"
+                      }
+                    >
+                      <ShieldCheck className="w-3 h-3" />
+                      <span className="hidden sm:inline">Enforce</span>
+                    </button>
                     <button
                       type="button"
                       disabled={busyAction}
@@ -1626,6 +1749,7 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
                           actor: "user",
                           target_shade_id: userTarget || undefined,
                           statement: userMessage.trim(),
+                          enforce_now: enforceNow,
                         })
                       }
                       aria-label="Send message to chamber"

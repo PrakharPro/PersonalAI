@@ -549,6 +549,7 @@ async def test_extreme_mutiny_conviction_overrides_stubborn_llm_sponsor_grudge(
             ch["bill"]["id"],
             caller_id="user",
             allow_throne_counterplay=True,
+            counterplay_strategy="defiant_stand",
             brain=brain,
         )
     finally:

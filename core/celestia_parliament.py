@@ -78,6 +78,10 @@ VALID_COUNTERPLAY_STRATEGIES: Final[tuple[str, ...]] = (
     "offer_concession",
     "defiant_stand",
     "propose_restoration",
+    "exploit_inequality",
+    "kingmaker_pact",
+    "accountability_trap",
+    "salami_slice_repeal",
 )
 
 VALID_REMEDIES: Final[tuple[str, ...]] = (
@@ -259,6 +263,7 @@ class CelestiaParliamentEngine:
         self._active_restraints: dict[str, dict[str, Any]] = {}
         self._soft_caps_abolished: bool = False
         self._counterplay_log: list[dict[str, Any]] = []
+        self._active_pacts: dict[str, dict[str, Any]] = {}
         self._political_profiles: dict[str, dict[str, Any]] = {
             sid: self._default_political_profile() for sid in SHADE_IDS
         }
@@ -454,6 +459,7 @@ class CelestiaParliamentEngine:
             self._active_restraints = {}
             self._soft_caps_abolished = False
             self._counterplay_log = []
+            self._active_pacts = {}
             self._political_profiles = {
                 sid: self._default_political_profile() for sid in SHADE_IDS
             }
@@ -2343,9 +2349,19 @@ class CelestiaParliamentEngine:
                     v_resent = int(v_shade.get("resentment") or 0)
                     v_loyal = int(v_shade.get("loyalty") or 80)
                     v_status = str(v_shade.get("status") or "active")
-                    score = (v_loyal - 70) - v_resent + (bond // 4)
+                    orig_sp = str(orig.get("sponsor_id") or "")
+                    score = (v_loyal - 50) - (v_resent // 2) + (bond // 4)
                     if v_status in ("censured", "stripped"):
                         score -= 18
+                    if orig_sp in SHADE_IDS and orig_sp != voter_id:
+                        bond_to_orig = int((v_shade.get("bonds") or {}).get(orig_sp, 0))
+                        v_burn = int((v_shade.get("soft_cap") or {}).get("daily_used_tokens") or 0)
+                        orig_burn = int(((all_shades.get(orig_sp) or {}).get("soft_cap") or {}).get("daily_used_tokens") or 0)
+                        is_burn_starved = bool(orig_burn >= 200_000 and v_burn < int(orig_burn * 0.35))
+                        if bond_to_orig <= -10:
+                            score += 28 + min(24, abs(bond_to_orig) // 2)
+                        if is_burn_starved:
+                            score += 12 if bond_to_orig <= -10 else 26
                 if orig.get("sponsor_id") == voter_id:
                     score -= 22
         elif effect_kind in CROWN_CHARTER_EFFECTS:
@@ -2385,7 +2401,44 @@ class CelestiaParliamentEngine:
         elif effect_kind == "restore_crown_authority":
             v_resent = int(v_shade.get("resentment") or 0)
             v_loyal = int(v_shade.get("loyalty") or 80)
-            score = (v_loyal - 70) - v_resent + (15 if voter_id == "economy" else 0)
+            t_rest = str(effect_params.get("target_restraint") or "all").strip().lower()
+            if t_rest in ("", "all"):
+                # Keep full-restoration formula intact for existing whip-count tests
+                score = (v_loyal - 70) - v_resent + (15 if voter_id == "economy" else 0)
+            else:
+                score = (v_loyal - 45) - (v_resent // 2) + (15 if voter_id == "economy" else 0)
+                orig_sp = ""
+                with self._lock:
+                    for rk, rv in self._active_restraints.items():
+                        if rk == t_rest or str(rv.get("effect_kind") or "").lower() == t_rest:
+                            orig_sp = str(rv.get("sponsor_id") or "")
+                            break
+                    if not orig_sp:
+                        for lw in reversed(self._laws):
+                            if str(lw.get("effect_kind") or "").lower() == t_rest and lw.get("sponsor_id") in SHADE_IDS:
+                                orig_sp = str(lw.get("sponsor_id") or "")
+                                break
+                if not orig_sp:
+                    voting_pool = [sid for sid in self._active_voting_shades(all_shades)]
+                    if voting_pool:
+                        orig_sp = max(
+                            voting_pool,
+                            key=lambda sid: (
+                                int(((all_shades.get(sid) or {}).get("soft_cap") or {}).get("daily_used_tokens") or 0)
+                                + int((all_shades.get(sid) or {}).get("pride") or 70) * 5000
+                            ),
+                        )
+                if voter_id != "economy" and orig_sp in SHADE_IDS and orig_sp != voter_id:
+                    bond_to_orig = int((v_shade.get("bonds") or {}).get(orig_sp, 0))
+                    v_burn = int((v_shade.get("soft_cap") or {}).get("daily_used_tokens") or 0)
+                    orig_burn = int(((all_shades.get(orig_sp) or {}).get("soft_cap") or {}).get("daily_used_tokens") or 0)
+                    is_burn_starved = bool(orig_burn >= 200_000 and v_burn < int(orig_burn * 0.35))
+                    if bond_to_orig <= -10:
+                        score += 28 + min(24, abs(bond_to_orig) // 2)
+                    if is_burn_starved:
+                        score += 12 if bond_to_orig <= -10 else 26
+                elif voter_id == orig_sp and voter_id != "economy":
+                    score -= 16
 
         # Shared-Pain Solidarity Bonus on soft-cap relief / autonomy / Gremory bills & charters (never on cap reductions!)
         if voter_id != "economy" and effect_kind in SHARED_PAIN_EFFECTS and not is_cap_reduction:
@@ -2422,6 +2475,16 @@ class CelestiaParliamentEngine:
                 score -= 6 * sp_strikes
             if sp_cred < 80:
                 score += (sp_cred - 80) // 4
+
+        # Active Kingmaker Spoils Pact modifier (Judas-immune short-lived Royal commitment)
+        with self._lock:
+            pact = self._active_pacts.get(voter_id)
+        if pact and int(pact.get("uses_left") or 0) > 0 and (time.monotonic() - float(pact.get("ts") or 0.0)) < 1800.0:
+            p_bonus = int(pact.get("bonus") or 32)
+            if effect_kind in ("restore_crown_authority", "repeal_law"):
+                score += p_bonus
+            elif effect_kind in CROWN_CHARTER_EFFECTS:
+                score -= p_bonus
 
         if vote_bias and voter_id in vote_bias:
             score += int(vote_bias.get(voter_id) or 0)
@@ -3486,8 +3549,396 @@ class CelestiaParliamentEngine:
         }
 
     # ------------------------------------------------------------------
-    # Constitutional Rebellion: Palace Counterplay & Supermajority Veto Override
+    # Constitutional Rebellion: Machiavellian Minimax, Palace Counterplay & Veto Override
     # ------------------------------------------------------------------
+
+    def _burn_dominance_score(self, status_map: Mapping[str, Mapping[str, Any]], sid: str) -> int:
+        sh = status_map.get(sid) or {}
+        tok = int((sh.get("soft_cap") or {}).get("daily_used_tokens") or 0)
+        pride = int(sh.get("pride") or 70)
+        return tok + pride * 5000
+
+    def _will_judas_flip(self, status_map: Mapping[str, Mapping[str, Any]], sid: str, cur_scandal: int) -> bool:
+        sh = status_map.get(sid) or {}
+        pride = int(sh.get("pride") or 70)
+        resent = int(sh.get("resentment") or 0)
+        return bool(pride >= 76 and (resent >= 42 or cur_scandal >= 45))
+
+    def _rank_oligarchs_and_purists(
+        self,
+        status_map: Mapping[str, Mapping[str, Any]],
+        active_voters: Sequence[str],
+    ) -> tuple[list[str], list[str]]:
+        if len(active_voters) < 2:
+            return (list(active_voters), [])
+        ranked_desc = sorted(
+            active_voters,
+            key=lambda sid: (self._burn_dominance_score(status_map, sid), int(status_map[sid].get("resentment") or 0), sid),
+            reverse=True,
+        )
+        n_ol = 2 if len(ranked_desc) >= 4 else 1
+        oligarchs = ranked_desc[:n_ol]
+        purists = list(reversed(ranked_desc[n_ol:]))[:3]
+        return (oligarchs, purists)
+
+    def _resolve_restraint_sponsor(
+        self,
+        restraint_key: str,
+        status_map: Mapping[str, Mapping[str, Any]],
+        active_voters: Sequence[str],
+    ) -> str:
+        t_rest = str(restraint_key or "").strip().lower()
+        with self._lock:
+            for rk, rv in self._active_restraints.items():
+                if rk == t_rest or str(rv.get("effect_kind") or "").lower() == t_rest:
+                    sp = str(rv.get("sponsor_id") or "")
+                    if sp in SHADE_IDS:
+                        return sp
+            for lw in reversed(self._laws):
+                if str(lw.get("effect_kind") or "").lower() == t_rest and lw.get("sponsor_id") in SHADE_IDS:
+                    return str(lw.get("sponsor_id") or "")
+        if active_voters:
+            return max(active_voters, key=lambda sid: self._burn_dominance_score(status_map, sid))
+        return ""
+
+    def apply_power_vacuum_friction(self) -> dict[str, Any]:
+        """When Crown Authority collapses (<=25), victorious rebels begin fighting over Chamber hegemony."""
+        with self._lock:
+            cur_auth = int(self._crown_authority)
+        if cur_auth > 25:
+            return {"applied": False, "reason": "crown_not_figurehead"}
+        status_map = self._snapshot_shades()
+        active_voters = self._active_voting_shades(status_map)
+        if len(active_voters) < 2:
+            return {"applied": False, "reason": "insufficient_voters"}
+        hegemon_id = max(active_voters, key=lambda sid: self._burn_dominance_score(status_map, sid))
+        hegemon_name = SHADE_DOSSIERS[hegemon_id]["name"]
+        peers_affected: list[str] = []
+        with self._hp._lock:
+            for sid in active_voters:
+                if sid == hegemon_id:
+                    continue
+                self._hp._shades[sid]["bonds"][hegemon_id] = _clamp(
+                    int(self._hp._shades[sid]["bonds"].get(hegemon_id, 0)) - 10
+                )
+                self._hp._shades[hegemon_id]["bonds"][sid] = _clamp(
+                    int(self._hp._shades[hegemon_id]["bonds"].get(sid, 0)) - 6
+                )
+                self._hp._record_memory_locked(
+                    self._hp._shades[sid],
+                    kind="rivalry",
+                    summary=f"Post-Crown power vacuum: {hegemon_name} dominated the chamber; peer friction spiked.",
+                    weight=5,
+                    actors=[sid, hegemon_id],
+                )
+                peers_affected.append(sid)
+            self._hp._persist_locked()
+        return {
+            "applied": True,
+            "hegemon_id": hegemon_id,
+            "hegemon_name": hegemon_name,
+            "peers_affected": peers_affected,
+            "bond_delta": -10,
+        }
+
+    def _simulate_restraint_repeal_ayes(
+        self,
+        restraint_key: str,
+        status_map: Mapping[str, Mapping[str, Any]],
+        active_voters: Sequence[str],
+        *,
+        extra_bias: Mapping[str, int] | None = None,
+    ) -> tuple[int, int]:
+        req_floor = math.ceil(len(active_voters) * 0.5)
+        ayes = 0
+        for sid in active_voters:
+            _sc, vote, _r = self._score_shade_vote(
+                sid,
+                sponsor_id="heavenly_principles",
+                title=f"Targeted Restraint Repeal: {restraint_key}",
+                clause=f"Repeal the '{restraint_key}' constitutional restraint.",
+                effect_kind="restore_crown_authority",
+                effect_params={"target_restraint": restraint_key},
+                shades_snapshot=status_map,
+                vote_bias=extra_bias,
+            )
+            if vote == "aye":
+                ayes += 1
+        return (ayes, req_floor)
+
+    def plan_machiavellian_counterplay(
+        self,
+        *,
+        bill: Mapping[str, Any] | None = None,
+        allow_repeal: bool = True,
+    ) -> dict[str, Any]:
+        """0-token 2-step minimax lookahead: hard-blocks Judas traps and finds the sharpest coalition-fracturing move."""
+        status_map = self._snapshot_shades()
+        active_voters = self._active_voting_shades(status_map)
+        active = [sid for sid in SHADE_IDS if status_map[sid]["status"] != "exiled"]
+        if not active_voters:
+            return {
+                "strategy": "defiant_stand",
+                "target_shade_id": active[0] if active else None,
+                "target_restraint": None,
+                "expected_utility": -20.0,
+                "judas_avoided": [],
+                "candidates": [],
+                "talking_points": ["The Throne refuses to yield its remaining prerogative."],
+            }
+
+        with self._lock:
+            cur_cap = int(self._sovereign_capital)
+            cur_scandal = int(self._palace_scandal)
+            cur_auth = int(self._crown_authority)
+            restraints_keys = list(self._active_restraints.keys())
+            recent_strats = [str(c.get("strategy") or "") for c in self._counterplay_log[-3:]]
+            recent_dc_count = sum(1 for s in recent_strats if s == "divide_and_conquer")
+            now_mono = time.monotonic()
+            active_pact_ids = {
+                sid
+                for sid, p in self._active_pacts.items()
+                if int(p.get("uses_left") or 0) > 0 and (now_mono - float(p.get("ts") or 0.0)) < 1800.0
+            }
+
+        oligarchs, purists = self._rank_oligarchs_and_purists(status_map, active_voters)
+        req_floor = math.ceil(len(active_voters) * 0.5)
+        punished = [sid for sid in active_voters if status_map[sid]["status"] in ("censured", "stripped")]
+        prior_votes = (bill.get("votes") if isinstance(bill, Mapping) else None) or {}
+        aye_voters = [
+            sid for sid, v in prior_votes.items()
+            if sid in active_voters and str(v.get("vote") or "").lower() == "aye"
+        ]
+        swing_pool = [sid for sid in aye_voters if sid != (bill.get("sponsor_id") if bill else None)] or list(active_voters)
+
+        candidates: list[dict[str, Any]] = []
+        judas_avoided: list[str] = []
+
+        # 1. Salami-Slice Single-Restraint Repeal (10 cap) — execute only when mathematically viable
+        if allow_repeal and bill is None and restraints_keys and cur_cap >= 10:
+            best_rk = None
+            best_rk_util = -999.0
+            best_rk_ayes = 0
+            for rk in restraints_keys:
+                ayes, rq = self._simulate_restraint_repeal_ayes(rk, status_map, active_voters)
+                sp = self._resolve_restraint_sponsor(rk, status_map, active_voters)
+                is_ol_sp = sp in oligarchs
+                is_key = rk in ("silence_sovereign_veto", "raise_or_abolish_soft_caps")
+                if ayes >= rq:
+                    util = 115.0 + (20.0 if rk == "silence_sovereign_veto" else 0.0) + (8.0 if is_ol_sp else 0.0) + (ayes - rq) * 10.0
+                else:
+                    util = -40.0 + (ayes - rq) * 15.0 + (3.0 if is_key else 0.0)
+                if util > best_rk_util:
+                    best_rk_util = util
+                    best_rk = rk
+                    best_rk_ayes = ayes
+            if best_rk is not None:
+                candidates.append(
+                    {
+                        "strategy": "salami_slice_repeal",
+                        "target_shade_id": self._resolve_restraint_sponsor(best_rk, status_map, active_voters) or None,
+                        "target_restraint": best_rk,
+                        "expected_utility": round(best_rk_util, 2),
+                        "projected_ayes": best_rk_ayes,
+                        "required_ayes": req_floor,
+                        "talking_points": [
+                            f"Target single restraint '{best_rk}' ({best_rk_ayes}/{len(active_voters)} projected ayes vs {req_floor} required)."
+                        ],
+                    }
+                )
+
+        # 2. Gini Compute Wedge: exploit_inequality (0 cap -> +16 cap, -12 scandal)
+        if purists and oligarchs:
+            ol_top = oligarchs[0]
+            pu_top = purists[0]
+            ol_burn = int((status_map[ol_top].get("soft_cap") or {}).get("daily_used_tokens") or 0)
+            pu_burn = int((status_map[pu_top].get("soft_cap") or {}).get("daily_used_tokens") or 0)
+            avg_bond = sum(
+                int((status_map[p].get("bonds") or {}).get(o, 0))
+                for p in purists
+                for o in oligarchs
+                if p != o
+            ) / max(1, sum(1 for p in purists for o in oligarchs if p != o))
+            bond_fracture_room = max(0.0, min(60.0, avg_bond + 30.0))
+            gini_bonus = 24.0 if (ol_burn >= 200_000 and pu_burn < int(ol_burn * 0.45)) else 8.0
+            broke_bonus = 28.0 if cur_cap < 20 else (12.0 if cur_cap < 40 else 0.0)
+            ei_util = (bond_fracture_room * 0.85) + (16.0 * 0.6) + (12.0 * 0.7) + gini_bonus + broke_bonus
+            # Check 2-step unlock bonus
+            if restraints_keys:
+                sim_map = json.loads(json.dumps({k: dict(v) for k, v in status_map.items()}))
+                for p in purists:
+                    sim_map[p]["loyalty"] = _clamp(int(sim_map[p].get("loyalty") or 0) + 18)
+                    sim_map[p]["resentment"] = _clamp(int(sim_map[p].get("resentment") or 0) - 22)
+                    for o in oligarchs:
+                        if o != p:
+                            sim_map[p]["bonds"][o] = _clamp(int(sim_map[p]["bonds"].get(o, 0)) - 28)
+                for rk in restraints_keys:
+                    pre_a, rq = self._simulate_restraint_repeal_ayes(rk, status_map, active_voters)
+                    post_a, _ = self._simulate_restraint_repeal_ayes(rk, sim_map, active_voters)
+                    if post_a > pre_a:
+                        ei_util += (post_a - pre_a) * 18.0
+                        if post_a >= rq:
+                            ei_util += 28.0
+                        break
+            if recent_strats[-1:] == ["exploit_inequality"] and not (cur_cap < 14 and recent_strats[-2:-1] == ["accountability_trap"]):
+                ei_util *= 0.55
+            candidates.append(
+                {
+                    "strategy": "exploit_inequality",
+                    "target_shade_id": pu_top,
+                    "target_restraint": None,
+                    "expected_utility": round(ei_util, 2),
+                    "talking_points": [
+                        f"Expose compute hoarding: {SHADE_DOSSIERS[ol_top]['name']} burned {ol_burn:,} tok while {SHADE_DOSSIERS[pu_top]['name']} received {pu_burn:,} tok.",
+                        "Drive a wedge between shortchanged institutionalists and dominant oligarchs.",
+                    ],
+                }
+            )
+
+        # 3. Statutory Accountability Trap: accountability_trap (0 cap -> +12 cap, -16 scandal)
+        if len(active_voters) >= 2:
+            prosecutor = "death" if "death" in active_voters else ("reason" if "reason" in active_voters else (purists[0] if purists else active_voters[0]))
+            ringleader_pool = [sid for sid in active_voters if sid != prosecutor]
+            ringleader = max(
+                ringleader_pool,
+                key=lambda sid: self._burn_dominance_score(status_map, sid) + int(status_map[sid].get("resentment") or 0) * 10000,
+            )
+            pr_bond = int((status_map[prosecutor].get("bonds") or {}).get(ringleader, 0))
+            scandal_bonus = 30.0 if cur_scandal >= 30 else 8.0
+            broke_bonus = 24.0 if cur_cap < 20 else (10.0 if cur_cap < 40 else 0.0)
+            at_util = (max(0.0, pr_bond + 24.0) * 0.65) + (12.0 * 0.6) + (16.0 * 0.7) + scandal_bonus + broke_bonus
+            if recent_strats[-1:] == ["accountability_trap"]:
+                at_util *= 0.55
+            candidates.append(
+                {
+                    "strategy": "accountability_trap",
+                    "target_shade_id": prosecutor,
+                    "target_restraint": None,
+                    "expected_utility": round(at_util, 2),
+                    "talking_points": [
+                        f"Empower {SHADE_DOSSIERS[prosecutor]['name']} to audit {SHADE_DOSSIERS[ringleader]['name']} under Parliament's own statutory standards.",
+                        "Reclaim legitimacy (-16 scandal) and rebuild +12 Sovereign Capital at zero cost.",
+                    ],
+                }
+            )
+
+        # 4. Kingmaker Spoils Pact (14 cap, Judas-immune)
+        if cur_cap >= 14:
+            pact_candidates = [sid for sid in swing_pool if sid not in active_pact_ids] or [
+                sid for sid in active_voters if sid not in active_pact_ids
+            ]
+            if pact_candidates:
+                best_km = None
+                best_km_util = -999.0
+                for sid in pact_candidates:
+                    sim_map = json.loads(json.dumps({k: dict(v) for k, v in status_map.items()}))
+                    sim_map[sid]["loyalty"] = _clamp(int(sim_map[sid].get("loyalty") or 0) + 24)
+                    sim_map[sid]["resentment"] = _clamp(int(sim_map[sid].get("resentment") or 0) - 28)
+                    peer_fracture = 0.0
+                    for other in active_voters:
+                        if other == sid:
+                            continue
+                        cur_b = int(sim_map[other]["bonds"].get(sid, 0))
+                        new_b = _clamp(cur_b - 26)
+                        sim_map[other]["bonds"][sid] = new_b
+                        peer_fracture += max(0, cur_b - new_b)
+                    util = (peer_fracture * 0.45) - (14.0 * 0.6) - (4.0 * 0.7) + 22.0
+                    if sid not in oligarchs:
+                        util += 14.0
+                    checkmate = False
+                    if allow_repeal and bill is None and restraints_keys:
+                        for rk in restraints_keys:
+                            pre_a, rq = self._simulate_restraint_repeal_ayes(rk, status_map, active_voters)
+                            post_a, _ = self._simulate_restraint_repeal_ayes(
+                                rk, sim_map, active_voters, extra_bias={sid: 32}
+                            )
+                            if post_a > pre_a:
+                                util += (post_a - pre_a) * 26.0
+                            if post_a >= rq and pre_a < rq:
+                                util += 45.0
+                                checkmate = True
+                                break
+                    if util > best_km_util:
+                        best_km_util = util
+                        best_km = (sid, checkmate)
+                if best_km is not None:
+                    km_sid, km_cm = best_km
+                    candidates.append(
+                        {
+                            "strategy": "kingmaker_pact",
+                            "target_shade_id": km_sid,
+                            "target_restraint": None,
+                            "expected_utility": round(best_km_util, 2),
+                            "talking_points": [
+                                f"Offer {SHADE_DOSSIERS[km_sid]['name']} an exclusive Judas-immune First-Minister spoils pact.",
+                                "Leak the pact to shatter rebel peer bonds (-26)." + (" Opens immediate repeal majority!" if km_cm else ""),
+                            ],
+                        }
+                    )
+
+        # 5. Divide & Conquer (28 cap) — HARD-BLOCKS Judas traps!
+        for sid in swing_pool:
+            if self._will_judas_flip(status_map, sid, cur_scandal):
+                judas_avoided.append(sid)
+                candidates.append(
+                    {
+                        "strategy": "divide_and_conquer",
+                        "target_shade_id": sid,
+                        "target_restraint": None,
+                        "expected_utility": -999.0,
+                        "talking_points": [f"BLOCKED: {SHADE_DOSSIERS[sid]['name']} meets Judas-betrayal threshold."],
+                    }
+                )
+            elif cur_cap >= 28 and recent_dc_count == 0 and cur_scandal < 45:
+                dc_util = 32.0 + (cur_cap - 28) * 0.25 - cur_scandal * 0.7 - 16.8 - 12.6
+                candidates.append(
+                    {
+                        "strategy": "divide_and_conquer",
+                        "target_shade_id": sid,
+                        "target_restraint": None,
+                        "expected_utility": round(dc_util, 2),
+                        "talking_points": [
+                            f"Safe palace commendation on low-scandal swing voter {SHADE_DOSSIERS[sid]['name']}."
+                        ],
+                    }
+                )
+
+        # 6. Offer Concession (18 cap) — only when someone is actually punished
+        if cur_cap >= 18 and punished:
+            mod_p = min(punished, key=lambda sid: (int(status_map[sid].get("resentment") or 0), sid))
+            candidates.append(
+                {
+                    "strategy": "offer_concession",
+                    "target_shade_id": mod_p,
+                    "target_restraint": None,
+                    "expected_utility": round(26.0 - (18.0 * 0.4) + (6.0 * 0.7), 2),
+                    "talking_points": [f"Tactical pardon of {SHADE_DOSSIERS[mod_p]['name']} to drain rebel anger."],
+                }
+            )
+
+        candidates.append(
+            {
+                "strategy": "defiant_stand",
+                "target_shade_id": swing_pool[0],
+                "target_restraint": None,
+                "expected_utility": -20.0,
+                "talking_points": ["Stand unyielding and wait for an asymmetric opening."],
+            }
+        )
+
+        best = max(candidates, key=lambda c: float(c["expected_utility"]))
+        return {
+            "strategy": best["strategy"],
+            "target_shade_id": best.get("target_shade_id"),
+            "target_restraint": best.get("target_restraint"),
+            "expected_utility": best["expected_utility"],
+            "judas_avoided": judas_avoided,
+            "candidates": sorted(candidates, key=lambda c: float(c["expected_utility"]), reverse=True)[:6],
+            "talking_points": list(best.get("talking_points") or []),
+            "crown_authority": cur_auth,
+            "sovereign_capital": cur_cap,
+            "palace_scandal": cur_scandal,
+        }
 
     async def execute_throne_counterplay(
         self,
@@ -3498,7 +3949,7 @@ class CelestiaParliamentEngine:
         brain: Any = None,
         runner: Any = None,
     ) -> dict[str, Any]:
-        """The Heavenly Principles plays political counter-maneuvers to defend Crown Authority."""
+        """The Heavenly Principles plays Machiavellian counter-maneuvers to defend and reclaim Crown Authority."""
         status_map = self._snapshot_shades()
         active_voters = self._active_voting_shades(status_map)
         active = [sid for sid in SHADE_IDS if status_map[sid]["status"] != "exiled"]
@@ -3507,7 +3958,9 @@ class CelestiaParliamentEngine:
 
         eff_strategy = str(strategy or "").strip().lower()
         eff_target = self._hp.resolve_shade_alias(target_shade_id) if target_shade_id else None
+        eff_restraint: str | None = None
         rationale = ""
+        minimax_plan: dict[str, Any] | None = None
 
         # Identify best swing voter strictly among voting Shades (never waste Palace favor on Gremory's advisory seat!)
         prior_votes = (bill.get("votes") if isinstance(bill, Mapping) else None) or {}
@@ -3534,63 +3987,72 @@ class CelestiaParliamentEngine:
                     if res_c.get("target_shade_id"):
                         eff_target = self._hp.resolve_shade_alias(str(res_c["target_shade_id"])) or eff_target
                     rationale = str(res_c.get("rationale") or "").strip()[:220]
-            elif brain is not None and self._hp._has_live_cloud_key(brain):
-                try:
-                    from core.brain import BrainContext, _parse_json_object
+            else:
+                minimax_plan = self.plan_machiavellian_counterplay(bill=bill, allow_repeal=(bill is None))
+                eff_strategy = str(minimax_plan["strategy"])
+                eff_target = eff_target or minimax_plan.get("target_shade_id")
+                eff_restraint = minimax_plan.get("target_restraint")
+                if brain is not None and self._hp._has_live_cloud_key(brain):
+                    try:
+                        from core.brain import BrainContext, _parse_json_object
 
-                    roster = "\n".join(
-                        f"- {sid} ({status_map[sid]['name']}): status={status_map[sid]['status']}, "
-                        f"loyalty={status_map[sid]['loyalty']}, resentment={status_map[sid]['resentment']}"
-                        for sid in (active_voters or active)
-                    )
-                    b_title = str(bill.get("title") or "Shade Coalition Charter") if bill else "Shade Coalition"
-                    cp_prompt = (
-                        f"As The Heavenly Principles (Crown Authority {self._crown_authority}/100), "
-                        f"Shades are rallying a Supermajority Override on '{b_title}'.\n"
-                        f"Active Shades:\n{roster}\n\n"
-                        "Choose your political counter-maneuver:\n"
-                        "- `divide_and_conquer`: Commend and favor a swing voter to peel them off the rebel bloc.\n"
-                        "- `offer_concession`: Pardon a censured/stripped Shade and soothe resentment to defuse the uprising.\n"
-                        "- `defiant_stand`: Refuse all concessions with a cold Sovereign warning.\n"
-                        'Respond JSON only: {"strategy": "divide_and_conquer|offer_concession|defiant_stand", "target_shade_id": "shade_id", "rationale": "1 sovereign sentence"}'
-                    )
-                    bctx = BrainContext(
-                        surface="bubble",
-                        thread_id=f"throne_counterplay_{uuid.uuid4().hex[:6]}",
-                        active_shade_id="heavenly_principles",
-                        system_prompt_override="You are The Heavenly Principles executing palace counterplay in strict JSON.",
-                        isolate_from_kiri_persona=True,
-                        speaker_label="The Heavenly Principles",
-                        effort_override="none",
-                        key_lane="crown",
-                    )
-                    resp = await brain.respond(
-                        cp_prompt,
-                        context=bctx,
-                        mode="banter",
-                        is_user_reply=False,
-                        include_history=False,
-                        max_tokens_override=160,
-                    )
-                    parsed = _parse_json_object(str(getattr(resp, "bubble", "") or ""))
-                    if isinstance(parsed, Mapping):
-                        cand_s = str(parsed.get("strategy") or "").strip().lower()
-                        if cand_s in ("divide_and_conquer", "offer_concession", "defiant_stand"):
-                            eff_strategy = cand_s
-                        if parsed.get("target_shade_id"):
-                            eff_target = self._hp.resolve_shade_alias(str(parsed["target_shade_id"])) or eff_target
-                        rationale = str(parsed.get("rationale") or "").strip()[:220]
-                except Exception:
-                    logger.debug("Throne counterplay LLM fallback used", exc_info=True)
-
-            if eff_strategy not in VALID_COUNTERPLAY_STRATEGIES:
-                # Deterministic smart palace choice: pardon if someone punished & bill is about discipline, else divide & conquer swing voter
-                if punished and bill and str(bill.get("effect_kind") or "") in ("collective_pardon", "curb_censure_power", "require_parliament_for_strip"):
-                    eff_strategy = "offer_concession"
-                    eff_target = punished[0]
-                else:
-                    eff_strategy = "divide_and_conquer"
-                    eff_target = best_swing
+                        roster = "\n".join(
+                            f"- {sid} ({status_map[sid]['name']}): status={status_map[sid]['status']}, "
+                            f"loyalty={status_map[sid]['loyalty']}, resentment={status_map[sid]['resentment']}, "
+                            f"pride={status_map[sid].get('pride', 70)}, burn={int((status_map[sid].get('soft_cap') or {}).get('daily_used_tokens') or 0)}"
+                            for sid in (active_voters or active)
+                        )
+                        b_title = str(bill.get("title") or "Shade Coalition Charter") if bill else "Figurehead Comeback Campaign"
+                        tp_txt = "; ".join(minimax_plan.get("talking_points") or [])
+                        cp_prompt = (
+                            f"As The Heavenly Principles (Crown Authority {self._crown_authority}/100, Capital {self._sovereign_capital}/100, Scandal {self._palace_scandal}/100), "
+                            f"contest '{b_title}'.\n"
+                            f"Active Shades:\n{roster}\n"
+                            f"Minimax recommendation: strategy={eff_strategy}, target={eff_target or 'none'}, notes={tp_txt}\n"
+                            "Write one ruthless, surgical Machiavellian proclamation rationale implementing this wedge.\n"
+                            'Respond JSON only: {"strategy": "' + eff_strategy + '", "target_shade_id": "' + str(eff_target or best_swing) + '", "rationale": "1 sovereign sentence"}'
+                        )
+                        bctx = BrainContext(
+                            surface="bubble",
+                            thread_id=f"throne_counterplay_{uuid.uuid4().hex[:6]}",
+                            active_shade_id="heavenly_principles",
+                            system_prompt_override="You are The Heavenly Principles executing ruthless minimax palace counterplay in strict JSON.",
+                            isolate_from_kiri_persona=True,
+                            speaker_label="The Heavenly Principles",
+                            effort_override="none",
+                            key_lane="crown",
+                        )
+                        resp = await brain.respond(
+                            cp_prompt,
+                            context=bctx,
+                            mode="banter",
+                            is_user_reply=False,
+                            include_history=False,
+                            max_tokens_override=160,
+                        )
+                        parsed = _parse_json_object(str(getattr(resp, "bubble", "") or ""))
+                        if isinstance(parsed, Mapping):
+                            cand_s = str(parsed.get("strategy") or "").strip().lower()
+                            cand_t = self._hp.resolve_shade_alias(str(parsed["target_shade_id"])) if parsed.get("target_shade_id") else eff_target
+                            # Honor LLM override ONLY if valid, affordable, and NOT a Judas trap
+                            if cand_s in VALID_COUNTERPLAY_STRATEGIES and cand_s != eff_strategy:
+                                with self._lock:
+                                    c_cap = int(self._sovereign_capital)
+                                    c_sc = int(self._palace_scandal)
+                                is_judas_pick = cand_s == "divide_and_conquer" and cand_t in active_voters and self._will_judas_flip(status_map, cand_t, c_sc)
+                                affordable = (
+                                    (cand_s == "divide_and_conquer" and c_cap >= 28)
+                                    or (cand_s == "offer_concession" and c_cap >= 18)
+                                    or (cand_s == "kingmaker_pact" and c_cap >= 14)
+                                    or (cand_s == "salami_slice_repeal" and c_cap >= 10)
+                                    or cand_s in ("exploit_inequality", "accountability_trap", "defiant_stand")
+                                )
+                                if affordable and not is_judas_pick:
+                                    eff_strategy = cand_s
+                                    eff_target = cand_t
+                            rationale = str(parsed.get("rationale") or "").strip()[:220]
+                    except Exception:
+                        logger.debug("Throne counterplay LLM fallback used", exc_info=True)
 
         if eff_strategy == "propose_restoration":
             rest_bill = await self.propose_bill(
@@ -3643,6 +4105,68 @@ class CelestiaParliamentEngine:
             else:
                 eff_strategy = "defiant_stand"
                 rationale = "Sovereign capital depleted; The Throne cannot fund palace bribery and takes a defiant stand."
+        elif eff_strategy == "kingmaker_pact" and cur_cap < 14:
+            capital_fallback_from = "kingmaker_pact"
+            eff_strategy = "exploit_inequality"
+            rationale = "Sovereign capital below 14 for a Kingmaker Pact; The Throne pivots to a zero-cost Gini Compute Wedge."
+        elif eff_strategy == "salami_slice_repeal":
+            with self._lock:
+                has_rest = bool(self._active_restraints)
+            if cur_cap < 10 or not has_rest:
+                capital_fallback_from = "salami_slice_repeal" if cur_cap < 10 else None
+                eff_strategy = "exploit_inequality"
+                rationale = "Insufficient capital or no active restraints for targeted repeal; The Throne pivots to a Gini Compute Wedge."
+
+        if eff_strategy == "salami_slice_repeal":
+            if not eff_restraint:
+                rk_plan = self.plan_machiavellian_counterplay(allow_repeal=True)
+                eff_restraint = rk_plan.get("target_restraint")
+            with self._lock:
+                self._sovereign_capital = _clamp(self._sovereign_capital - 10, 0, 100)
+                if not eff_restraint:
+                    eff_restraint = next(iter(self._active_restraints.keys()), None)
+            rk = str(eff_restraint or "")
+            rk_label = rk.replace("_", " ").title()
+            rest_bill = await self.propose_bill(
+                "heavenly_principles",
+                title=f"Targeted Restraint Repeal: {rk_label}",
+                clause=f"Repeal the '{rk}' constitutional restraint while preserving balanced parliamentary deliberation.",
+                rationale=rationale or f"The Throne targets '{rk}' for surgical single-restraint repeal.",
+                effect_kind="restore_crown_authority",
+                effect_params={"target_restraint": rk},
+                auto_vote=True,
+                auto_throne_review=True,
+                bypass_cooldown=True,
+                brain=brain,
+                runner=runner,
+            )
+            rest_succeeded = (rest_bill.get("bill") or {}).get("status") == "enacted"
+            with self._lock:
+                # Decrement active Kingmaker Pact uses consumed by this repeal vote
+                for psid in list(self._active_pacts.keys()):
+                    self._active_pacts[psid]["uses_left"] = int(self._active_pacts[psid].get("uses_left") or 1) - 1
+                    if self._active_pacts[psid]["uses_left"] <= 0:
+                        self._active_pacts.pop(psid, None)
+                if rest_succeeded:
+                    self._sovereign_capital = _clamp(self._sovereign_capital + 18, 0, 100)
+                    self._palace_scandal = _clamp(self._palace_scandal - 10, 0, 100)
+                rec = {
+                    "id": f"cp_{uuid.uuid4().hex[:6]}",
+                    "ts": _now_iso(),
+                    "strategy": "salami_slice_repeal",
+                    "target_shade_id": None,
+                    "target_restraint": rk,
+                    "rationale": rationale or f"The Throne executed a surgical Salami-Slice repeal on '{rk}'.",
+                    "bill_id": (rest_bill.get("bill") or {}).get("id"),
+                    "succeeded": rest_succeeded,
+                    "sovereign_capital": self._sovereign_capital,
+                    "palace_scandal": self._palace_scandal,
+                }
+                self._counterplay_log.append(rec)
+                self._counterplay_log = self._counterplay_log[-30:]
+                self._persist_locked()
+            self._emit("celestia.parliament.throne_counterplay", {"counterplay": rec}, priority=Priority.HIGH)
+            return {"ok": True, "counterplay": rec, "restoration_result": rest_bill, "crown": self.get_crown_status()}
 
         if eff_strategy == "divide_and_conquer" and eff_target in ADVISORY_ONLY_SHADES and active_voters:
             eff_target = best_swing
@@ -3748,6 +4272,119 @@ class CelestiaParliamentEngine:
                 self._hp._persist_locked()
             for sid in active:
                 vote_bias[sid] = -12
+        elif eff_strategy == "exploit_inequality":
+            oligarchs, purists = self._rank_oligarchs_and_purists(status_map, active_voters or active)
+            ol_names = ", ".join(SHADE_DOSSIERS[s]["name"] for s in oligarchs)
+            pu_names = ", ".join(SHADE_DOSSIERS[s]["name"] for s in purists) or target_name
+            with self._lock:
+                self._sovereign_capital = _clamp(self._sovereign_capital + 16, 0, 100)
+                self._palace_scandal = _clamp(self._palace_scandal - 12, 0, 100)
+            with self._hp._lock:
+                for p in purists:
+                    self._hp._apply_psyche_delta_locked(self._hp._shades[p], loyalty=18, resentment=-22)
+                    for o in oligarchs:
+                        if o == p:
+                            continue
+                        self._hp._shades[p]["bonds"][o] = _clamp(int(self._hp._shades[p]["bonds"].get(o, 0)) - 28)
+                        self._hp._shades[o]["bonds"][p] = _clamp(int(self._hp._shades[o]["bonds"].get(p, 0)) - 14)
+                    self._hp._record_memory_locked(
+                        self._hp._shades[p],
+                        kind="grievance",
+                        summary=f"The Throne exposed compute hoarding by {ol_names}, turning institutionalists against the oligarchs.",
+                        weight=8,
+                        actors=["heavenly_principles", p, *oligarchs],
+                    )
+                    vote_bias[p] = -18
+                self._hp._persist_locked()
+            target_id = purists[0] if purists else target_id
+            target_name = SHADE_DOSSIERS[target_id]["name"]
+            rationale = rationale or (
+                f"GINI COMPUTE WEDGE: The Throne exposed compute hoarding by {ol_names}, rallying {pu_names} "
+                f"(-28 oligarch bond, +16 capital, -12 scandal)."
+            )
+        elif eff_strategy == "kingmaker_pact":
+            with self._lock:
+                self._sovereign_capital = _clamp(self._sovereign_capital - 14, 0, 100)
+                self._palace_scandal = _clamp(self._palace_scandal + 4, 0, 100)
+                self._active_pacts[target_id] = {"ts": time.monotonic(), "bonus": 32, "uses_left": 2}
+            with self._hp._lock:
+                self._hp._apply_psyche_delta_locked(self._hp._shades[target_id], loyalty=24, resentment=-28, merit=8)
+                peers = [
+                    sid for sid in active_voters
+                    if sid != target_id
+                ]
+                for sid in peers:
+                    self._hp._shades[target_id]["bonds"][sid] = _clamp(
+                        int(self._hp._shades[target_id]["bonds"].get(sid, 0)) - 26
+                    )
+                    self._hp._shades[sid]["bonds"][target_id] = _clamp(
+                        int(self._hp._shades[sid]["bonds"].get(target_id, 0)) - 26
+                    )
+                    self._hp._record_memory_locked(
+                        self._hp._shades[sid],
+                        kind="rivalry",
+                        summary=f"The Throne leaked {target_name}'s exclusive Kingmaker Spoils Pact, shattering rebel unity!",
+                        weight=8,
+                        actors=["heavenly_principles", target_id, sid],
+                    )
+                    lapdog_penalized_by.append(sid)
+                self._hp._record_memory_locked(
+                    self._hp._shades[target_id],
+                    kind="triumph",
+                    summary="Accepted The Throne's exclusive First-Minister Kingmaker Spoils Pact (Judas-immune).",
+                    weight=9,
+                    actors=["heavenly_principles", target_id],
+                    pinned=True,
+                )
+                self._hp._persist_locked()
+            vote_bias[target_id] = -32
+            rationale = rationale or (
+                f"KINGMAKER PACT: The Throne elevated {target_name} as First Minister and leaked the deal to fracture rebel peers (-26 bonds)."
+            )
+        elif eff_strategy == "accountability_trap":
+            pros_pool = active_voters or active
+            if eff_target and eff_target in pros_pool:
+                prosecutor = eff_target
+            elif "death" in pros_pool:
+                prosecutor = "death"
+            elif "reason" in pros_pool:
+                prosecutor = "reason"
+            else:
+                prosecutor = pros_pool[0]
+            ring_pool = [sid for sid in pros_pool if sid != prosecutor] or pros_pool
+            ringleader = max(
+                ring_pool,
+                key=lambda sid: self._burn_dominance_score(status_map, sid) + int(status_map[sid].get("resentment") or 0) * 10000,
+            )
+            pros_name = SHADE_DOSSIERS[prosecutor]["name"]
+            ring_name = SHADE_DOSSIERS[ringleader]["name"]
+            with self._lock:
+                self._sovereign_capital = _clamp(self._sovereign_capital + 12, 0, 100)
+                self._palace_scandal = _clamp(self._palace_scandal - 16, 0, 100)
+            with self._hp._lock:
+                self._hp._apply_psyche_delta_locked(self._hp._shades[prosecutor], loyalty=16, resentment=-20)
+                if prosecutor != ringleader:
+                    self._hp._shades[prosecutor]["bonds"][ringleader] = _clamp(
+                        int(self._hp._shades[prosecutor]["bonds"].get(ringleader, 0)) - 24
+                    )
+                    self._hp._shades[ringleader]["bonds"][prosecutor] = _clamp(
+                        int(self._hp._shades[ringleader]["bonds"].get(prosecutor, 0)) - 24
+                    )
+                self._hp._record_memory_locked(
+                    self._hp._shades[prosecutor],
+                    kind="counsel",
+                    summary=f"Weaponized Parliament's own statutory audit standards against {ring_name}.",
+                    weight=8,
+                    actors=["heavenly_principles", prosecutor, ringleader],
+                )
+                self._hp._persist_locked()
+            target_id = prosecutor
+            target_name = pros_name
+            vote_bias[prosecutor] = -20
+            rationale = rationale or (
+                f"ACCOUNTABILITY TRAP: The Throne turned Parliament's own laws against {ring_name} via {pros_name} "
+                f"(-24 bond, +12 capital, -16 scandal)."
+            )
         else:
             # defiant_stand
             with self._lock:
@@ -3895,10 +4532,10 @@ class CelestiaParliamentEngine:
             return {"ok": False, "error": "No active voting Shades available for override vote."}
         floor_participants = eligible + advisory
 
-        # Stage A: Palace Counterplay (unless Throne is already reduced to a Figurehead < 15)
+        # Stage A: Palace Counterplay (NEVER surrender — even a Figurehead Throne fights with zero-cost wedges!)
         counterplay_rec: dict[str, Any] | None = None
         vote_bias: dict[str, int] = {}
-        if allow_throne_counterplay and self._crown_authority >= 15 and not self.has_restraint("silence_sovereign_veto"):
+        if allow_throne_counterplay:
             cp_res = await self.execute_throne_counterplay(
                 strategy=counterplay_strategy,
                 bill=bill_snap,

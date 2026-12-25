@@ -102,6 +102,16 @@ const CANONICAL_META: Record<string, EntityVisualMeta> = {
     medallion_url: "/entities/kiri.png",
     sigil_id: "compass_star",
   },
+  user: {
+    entity_id: "user",
+    name: "You",
+    shortName: "You",
+    title: "Primordial Voice",
+    accent: "#22d3ee",
+    accentVar: "var(--cel-cyan, #22d3ee)",
+    medallion_url: "",
+    sigil_id: "compass_star",
+  },
 };
 
 export const ENTITY_VISUAL_META: Record<string, EntityVisualMeta> = {

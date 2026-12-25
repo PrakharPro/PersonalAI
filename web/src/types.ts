@@ -1447,6 +1447,7 @@ export interface MeetingIntervention {
   transfer_to?: string | null;
   statement?: string;
   edict_text?: string;
+  fruit_summary?: string;
 }
 
 export interface MeetingAccord {
@@ -1467,6 +1468,7 @@ export interface MeetingAccord {
   approval_rationale?: string;
   approved_ts?: string | null;
   execution_result?: { ok: boolean; summary: string } | null;
+  user_directive_applied?: boolean;
 }
 
 export interface MeetingRecord {

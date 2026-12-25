@@ -1108,6 +1108,7 @@ export const api = {
       transfer_to?: string;
       statement?: string;
       reason?: string;
+      enforce_now?: boolean;
       run_id?: string;
       async_mode?: boolean;
     },
@@ -1122,6 +1123,8 @@ export const api = {
       meeting?: MeetingRecord;
       intervention?: Record<string, unknown>;
       reaction_turn?: Record<string, unknown>;
+      reaction_turns?: Array<Record<string, unknown>>;
+      fruit_summary?: string;
       accord_result?: Record<string, unknown>;
       blocked_plan_mode?: boolean;
       decision?: string;

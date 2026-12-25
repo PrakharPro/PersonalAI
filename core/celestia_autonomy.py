@@ -1636,6 +1636,31 @@ class CelestiaAutonomyEngine:
             return {"ok": True, "skipped": True, "reason": "caller_exiled_or_paused"}
 
         self._last_conclave_mono = time.monotonic()
+        parl_for_crash = getattr(self._hp, "_parliament", None)
+        cur_crown_auth = (
+            int(parl_for_crash.get_crown_status().get("crown_authority", 100))
+            if parl_for_crash is not None and hasattr(parl_for_crash, "get_crown_status")
+            else 100
+        )
+        low_topic = str(topic or "").lower()
+        is_political_conclave = e_kind in ("political_lobby", "rivalry_friction") or any(
+            kw in low_topic
+            for kw in (
+                "charter",
+                "veto",
+                "crown",
+                "throne",
+                "soft cap",
+                "restraint",
+                "sovereign",
+                "parliament",
+                "censure",
+                "strip",
+                "rebel",
+                "override",
+            )
+        )
+        want_throne_crash = bool(is_political_conclave or cur_crown_auth < 85)
         try:
             mtg = await asyncio.wait_for(
                 self._conclave.call_meeting(
@@ -1643,6 +1668,7 @@ class CelestiaAutonomyEngine:
                     invs,
                     topic,
                     supervised=False,
+                    include_throne=want_throne_crash,
                     max_rounds=2,
                     trigger=f"auto:{e_kind}",
                     brain=eff_brain,
@@ -2304,6 +2330,21 @@ class CelestiaAutonomyEngine:
                     )
                     if posture != "secure" and sc_ready:
                         self._last_statecraft_mono = now_sc
+                        # 0. Post-revolution power-vacuum friction when Crown Authority collapses
+                        _threat_auth = threat.get("crown_authority")
+                        if int(100 if _threat_auth is None else _threat_auth) <= 25 and hasattr(parliament, "apply_power_vacuum_friction"):
+                            vac = parliament.apply_power_vacuum_friction()
+                            if vac.get("applied"):
+                                statecraft_actions.append(
+                                    {
+                                        "action": "power_vacuum_friction",
+                                        "hegemon": vac.get("hegemon_id"),
+                                        "posture": posture,
+                                    }
+                                )
+                                threat = parliament.evaluate_sovereign_threat()
+                                posture = str(threat.get("posture") or posture)
+
                         # 1. Restore Gremory immediately if mistakenly censured/stripped
                         if threat.get("gremory_impaired"):
                             p_ec = self._hp.pardon_shade(
@@ -2315,7 +2356,30 @@ class CelestiaAutonomyEngine:
                                     {"action": "pardon_gremory", "target": "economy", "posture": posture}
                                 )
 
-                        # 2. Break rebel unity before attempting restoration (purely political maneuvers)
+                        # Compute Constitutional Grace Window flags upfront for both minimax & restoration checks
+                        active_laws_now = (
+                            parliament.list_active_laws()
+                            if hasattr(parliament, "list_active_laws")
+                            else []
+                        )
+                        charter_in_grace = False
+                        cap_law_in_grace = False
+                        if grace_s > 0.0:
+                            from core.celestia_parliament import CROWN_CHARTER_EFFECTS
+
+                            for lw in active_laws_now:
+                                if str(lw.get("sponsor_id") or "") not in SHADE_IDS:
+                                    continue
+                                ep = _parse_iso_epoch(str(lw.get("ts_enacted") or ""))
+                                if ep <= 0.0 or (now_wall - ep) >= grace_s:
+                                    continue
+                                ek = str(lw.get("effect_kind") or "")
+                                if ek in CROWN_CHARTER_EFFECTS:
+                                    charter_in_grace = True
+                                if ek in ("soft_cap_adjustment", "raise_or_abolish_soft_caps"):
+                                    cap_law_in_grace = True
+
+                        # 2. Break rebel unity via Machiavellian minimax comeback OR calm-era statecraft
                         raw_swings = list(threat.get("weakest_swing_voters") or [])
                         swings = [
                             sw
@@ -2329,10 +2393,108 @@ class CelestiaAutonomyEngine:
                         needs_rift = bool(
                             threat.get("imminent_charter_shades")
                             or threat.get("imminent_override_shades")
-                            or int(threat.get("crown_authority") or 100) < 90
+                            or int(100 if threat.get("crown_authority") is None else threat.get("crown_authority")) < 90
                             or (threat.get("cap_drift") or {}).get("inflated")
                         )
-                        if needs_rift:
+                        crown_snap = parliament.get_crown_status()
+                        cur_auth_sc = int(crown_snap.get("crown_authority", 100))
+                        cur_cap_sc = int(crown_snap.get("sovereign_capital", 100))
+                        cur_scandal_sc = int(crown_snap.get("palace_scandal", 0))
+
+                        def _swing_will_judas(sid: str) -> bool:
+                            sh_j = self._hp.get_shade(sid)
+                            return bool(
+                                int(sh_j.get("pride") or 70) >= 76
+                                and (int(sh_j.get("resentment") or 0) >= 42 or cur_scandal_sc >= 45)
+                            )
+
+                        machiavellian_mode = bool(
+                            hasattr(parliament, "plan_machiavellian_counterplay")
+                            and (
+                                cur_auth_sc < 35
+                                or cur_cap_sc < 28
+                                or cur_scandal_sc >= 45
+                                or (swings and all(_swing_will_judas(sw) for sw in swings))
+                            )
+                        )
+
+                        if needs_rift and machiavellian_mode:
+                            allow_salami = not (charter_in_grace and cur_auth_sc >= 35)
+                            plan = parliament.plan_machiavellian_counterplay(allow_repeal=allow_salami)
+                            cp_m = await parliament.execute_throne_counterplay(
+                                strategy=str(plan["strategy"]),
+                                target_shade_id=plan.get("target_shade_id"),
+                                brain=None,
+                                runner=runner,
+                            )
+                            if cp_m.get("ok"):
+                                statecraft_actions.append(
+                                    {
+                                        "action": str(plan["strategy"]),
+                                        "target": plan.get("target_shade_id"),
+                                        "target_restraint": plan.get("target_restraint"),
+                                        "succeeded": bool((cp_m.get("counterplay") or {}).get("succeeded", True)),
+                                        "posture": posture,
+                                    }
+                                )
+                            # Chain an immediate single-restraint Salami-Slice repeal if the wedge just opened a majority on a crippled Crown (<35)
+                            if (
+                                str(plan["strategy"]) != "salami_slice_repeal"
+                                and cur_auth_sc < 35
+                                and int(parliament.get_crown_status().get("sovereign_capital", 0)) >= 10
+                            ):
+                                plan2 = parliament.plan_machiavellian_counterplay(allow_repeal=True)
+                                if str(plan2["strategy"]) == "salami_slice_repeal":
+                                    cp_r = await parliament.execute_throne_counterplay(
+                                        strategy="salami_slice_repeal",
+                                        target_shade_id=plan2.get("target_shade_id"),
+                                        brain=None,
+                                        runner=runner,
+                                    )
+                                    if cp_r.get("ok"):
+                                        statecraft_actions.append(
+                                            {
+                                                "action": "salami_slice_repeal",
+                                                "target": plan2.get("target_restraint"),
+                                                "succeeded": bool((cp_r.get("counterplay") or {}).get("succeeded", False)),
+                                                "posture": posture,
+                                            }
+                                        )
+                            # Optional Sovereign Wedge Audience on live-brain runs when driving a Gini inequality wedge
+                            if (
+                                eff_brain is not None
+                                and cur_auth_sc < 50
+                                and str(plan["strategy"]) == "exploit_inequality"
+                                and self._conclave is not None
+                                and not getattr(self._conclave, "_active_meetings", {})
+                                and hasattr(parliament, "_rank_oligarchs_and_purists")
+                            ):
+                                try:
+                                    snap_w = parliament._snapshot_shades()
+                                    v_w = parliament._active_voting_shades(snap_w)
+                                    ols_w, pus_w = parliament._rank_oligarchs_and_purists(snap_w, v_w)
+                                    if ols_w and pus_w and ols_w[0] != pus_w[0]:
+                                        await asyncio.wait_for(
+                                            self._conclave.convene_sovereign_audience(
+                                                [pus_w[0], ols_w[0]],
+                                                purpose="wedge",
+                                                agenda=f"Account for compute disparity between {ols_w[0]} and {pus_w[0]} and reassess Crown balance.",
+                                                brain=eff_brain,
+                                                runner=runner,
+                                                auto_approve=False,
+                                            ),
+                                            timeout=min(45.0, float(self._conclave_tick_timeout_s)),
+                                        )
+                                        statecraft_actions.append(
+                                            {
+                                                "action": "wedge_audience",
+                                                "targets": [pus_w[0], ols_w[0]],
+                                                "posture": posture,
+                                            }
+                                        )
+                                except Exception:
+                                    logger.debug("Optional wedge audience skipped", exc_info=True)
+                        elif needs_rift:
                             if punished_v and posture in ("threatened", "crisis"):
                                 # Offer strategic concession to the calmest punished voting Shade to shatter solidarity
                                 mod_t = min(
@@ -2357,6 +2519,8 @@ class CelestiaAutonomyEngine:
                                     sh_sw = self._hp.get_shade(sw)
                                     if int(sh_sw.get("loyalty") or 0) >= 98 and int(sh_sw.get("resentment") or 0) == 0:
                                         continue
+                                    if _swing_will_judas(sw):
+                                        continue
                                     cp_dc = await parliament.execute_throne_counterplay(
                                         strategy="divide_and_conquer",
                                         target_shade_id=sw,
@@ -2374,32 +2538,10 @@ class CelestiaAutonomyEngine:
                         cw = post_threat.get("cap_restoration_whip") or {}
                         cd = post_threat.get("cap_drift") or {}
 
-                        active_laws_now = (
-                            parliament.list_active_laws()
-                            if hasattr(parliament, "list_active_laws")
-                            else []
-                        )
-                        charter_in_grace = False
-                        cap_law_in_grace = False
-                        if grace_s > 0.0:
-                            from core.celestia_parliament import CROWN_CHARTER_EFFECTS
-
-                            for lw in active_laws_now:
-                                if str(lw.get("sponsor_id") or "") not in SHADE_IDS:
-                                    continue
-                                ep = _parse_iso_epoch(str(lw.get("ts_enacted") or ""))
-                                if ep <= 0.0 or (now_wall - ep) >= grace_s:
-                                    continue
-                                ek = str(lw.get("effect_kind") or "")
-                                if ek in CROWN_CHARTER_EFFECTS:
-                                    charter_in_grace = True
-                                if ek in ("soft_cap_adjustment", "raise_or_abolish_soft_caps"):
-                                    cap_law_in_grace = True
-
                         if (
                             (
                                 int(post_threat.get("active_restraints_count") or 0) > 0
-                                or int(post_threat.get("crown_authority") or 100) < 85
+                                or int(100 if post_threat.get("crown_authority") is None else post_threat.get("crown_authority")) < 85
                             )
                             and str(rw.get("status") or "") == "viable"
                             and not charter_in_grace

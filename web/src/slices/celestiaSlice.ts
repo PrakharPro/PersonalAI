@@ -165,12 +165,15 @@ export interface CelestiaSlice {
       transfer_to?: string;
       statement?: string;
       reason?: string;
+      enforce_now?: boolean;
     }
   ) => Promise<{
     ok: boolean;
     runId?: string;
     liveQueued?: boolean;
     meeting?: MeetingRecord;
+    fruitSummary?: string;
+    intervention?: Record<string, unknown>;
     error?: string;
   }>;
   loadMeetingDetail: (meetingId: string) => Promise<MeetingRecord | null>;
@@ -2231,7 +2234,11 @@ export const createCelestiaSlice: StateCreator<WorkbenchStore, [], [], CelestiaS
       }
 
       try {
-        const res = await api.interveneShadeMeeting(meetingId, payload);
+        const reqOpts =
+          payload.action === "user_message" || payload.action === "hp_arbitrate"
+            ? { timeoutMs: 90_000 }
+            : undefined;
+        const res = await api.interveneShadeMeeting(meetingId, payload, reqOpts);
         if (res.meeting) {
           const meeting = res.meeting;
           set((s) => ({
@@ -2248,10 +2255,18 @@ export const createCelestiaSlice: StateCreator<WorkbenchStore, [], [], CelestiaS
         }
         void get().refreshConclaves(lastConclaveQueryParams, true);
         void get().refreshShadesStatus(true);
+        const ivFruit =
+          typeof res.fruit_summary === "string" && res.fruit_summary.trim()
+            ? res.fruit_summary
+            : typeof res.intervention?.fruit_summary === "string"
+            ? String(res.intervention.fruit_summary)
+            : undefined;
         return {
           ok: Boolean(res.ok),
           liveQueued: Boolean(res.live_queued),
           meeting: res.meeting,
+          fruitSummary: ivFruit,
+          intervention: res.intervention,
           error: res.error,
         };
       } catch (err) {
