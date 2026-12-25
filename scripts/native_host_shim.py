@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import socket
 import struct
@@ -17,7 +18,39 @@ _RECV_CHUNK_BYTES = 65536
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
+def _validate_readable_stream(stream: Any, *, name: str = "stream") -> BinaryIO:
+    if stream is None or not callable(getattr(stream, "read", None)):
+        raise ValueError(f"{name} must be a readable binary stream.")
+    return stream
+
+
+def _validate_writable_stream(stream: Any, *, name: str = "stream") -> BinaryIO:
+    if stream is None or not callable(getattr(stream, "write", None)) or not callable(getattr(stream, "flush", None)):
+        raise ValueError(f"{name} must be a writable binary stream.")
+    return stream
+
+
+def _validate_port(port: Any) -> int:
+    if port is None or isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f"Invalid loopback port {port!r}; expected integer in 1..65535.")
+    return port
+
+
+def _validate_timeout(value: Any, *, name: str, allow_zero: bool = False) -> float:
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number.")
+    val = float(value)
+    if not math.isfinite(val) or (val < 0.0 if allow_zero else val <= 0.0):
+        raise ValueError(f"{name} must be a finite {'non-negative' if allow_zero else 'positive'} number.")
+    return val
+
+
 def _read_exact(stream: BinaryIO, count: int) -> bytes:
+    _validate_readable_stream(stream)
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        raise ValueError("count must be a non-negative integer.")
+    if count == 0:
+        return b""
     chunks: list[bytes] = []
     remaining = count
     while remaining > 0:
@@ -31,7 +64,9 @@ def _read_exact(stream: BinaryIO, count: int) -> bytes:
 
 def encode_native_message(payload: Mapping[str, Any]) -> bytes:
     """Serialize a mapping into Chrome's 4-byte little-endian length-prefixed UTF-8 JSON frame."""
-    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if not isinstance(payload, Mapping):
+        raise ValueError("Native message payload must be a mapping.")
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
     length = len(raw)
     if length <= 0 or length > _CHROME_DOWNSTREAM_MAX_BYTES:
         raise ValueError(f"Native message length out of bounds: {length}")
@@ -40,6 +75,7 @@ def encode_native_message(payload: Mapping[str, Any]) -> bytes:
 
 def read_native_message(stream: BinaryIO) -> dict[str, Any] | None:
     """Read one 4-byte little-endian length-prefixed JSON dict from stream; None on clean EOF."""
+    _validate_readable_stream(stream)
     header = _read_exact(stream, 4)
     if not header:
         return None
@@ -62,6 +98,7 @@ def read_native_message(stream: BinaryIO) -> dict[str, Any] | None:
 
 def write_native_message(stream: BinaryIO, payload: Mapping[str, Any]) -> None:
     """Write a framed JSON response back to Chrome/Edge and flush immediately."""
+    _validate_writable_stream(stream)
     frame = encode_native_message(payload)
     stream.write(frame)
     stream.flush()
@@ -77,12 +114,14 @@ class LoopbackBridgeForwarder:
         port: int = 8766,
         connect_timeout: float = 1.5,
     ) -> None:
-        clean_host = str(host).strip().lower()
+        if not isinstance(host, str):
+            raise ValueError(f"LoopbackBridgeForwarder only permits loopback hosts, got {host!r}")
+        clean_host = host.strip().lower()
         if clean_host not in _LOOPBACK_HOSTS:
             raise ValueError(f"LoopbackBridgeForwarder only permits loopback hosts, got {host!r}")
         self.host = clean_host
-        self.port = int(port)
-        self.connect_timeout = max(0.2, float(connect_timeout))
+        self.port = _validate_port(port)
+        self.connect_timeout = max(0.2, _validate_timeout(connect_timeout, name="connect_timeout", allow_zero=False))
         self._sock: socket.socket | None = None
         self._send_lock = threading.Lock()
         self._conn_lock = threading.Lock()
@@ -119,7 +158,9 @@ class LoopbackBridgeForwarder:
 
     def send_event(self, payload: Mapping[str, Any]) -> bool:
         """Forward payload as a single compact NDJSON line; reconnects once on broken pipe."""
-        line = (json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+        if not isinstance(payload, Mapping):
+            raise ValueError("Event payload must be a mapping.")
+        line = (json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
         for _attempt in range(2):
             try:
                 sock = self._connect()
@@ -132,6 +173,8 @@ class LoopbackBridgeForwarder:
 
     def read_line(self, *, timeout_s: float | None = None) -> dict[str, Any] | None:
         """Read one complete NDJSON line using a persistent 64 KB buffer (never drops partial frames)."""
+        if timeout_s is not None:
+            timeout_s = _validate_timeout(timeout_s, name="timeout_s", allow_zero=True)
         while True:
             nl_idx = self._rx_buf.find(b"\n")
             if nl_idx != -1:
@@ -178,6 +221,14 @@ def run_shim(
     enable_downstream_rpc: bool = True,
 ) -> int:
     """Full-duplex bridge between Chrome native messaging stdio and Kiri's loopback TCP bridge."""
+    _validate_readable_stream(in_stream, name="in_stream")
+    _validate_writable_stream(out_stream, name="out_stream")
+    if (
+        forwarder is None
+        or not callable(getattr(forwarder, "send_event", None))
+        or not callable(getattr(forwarder, "close", None))
+    ):
+        raise ValueError("forwarder must provide send_event() and close().")
     out_lock = threading.Lock()
     stop_ev = threading.Event()
 
@@ -238,18 +289,31 @@ def _configure_windows_binary_stdio() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    default_port = 8766
+    raw_env_port = os.environ.get("DESKTOP_FRIEND_BRIDGE_PORT", "").strip()
+    if raw_env_port:
+        try:
+            cand_port = int(raw_env_port)
+            if 1 <= cand_port <= 65535:
+                default_port = cand_port
+        except ValueError:
+            pass
     parser = argparse.ArgumentParser(description="Kiri Chrome/Edge Native Messaging Host Shim")
     parser.add_argument("--host", default="127.0.0.1", help="Loopback bridge host (default 127.0.0.1)")
     parser.add_argument(
         "--port",
         type=int,
-        default=int(os.environ.get("DESKTOP_FRIEND_BRIDGE_PORT", "8766")),
+        default=default_port,
         help="Loopback bridge TCP port (default 8766)",
     )
     args = parser.parse_args(argv)
+    try:
+        valid_port = _validate_port(args.port)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     _configure_windows_binary_stdio()
-    forwarder = LoopbackBridgeForwarder(host=args.host, port=args.port)
+    forwarder = LoopbackBridgeForwarder(host=args.host, port=valid_port)
     return run_shim(sys.stdin.buffer, sys.stdout.buffer, forwarder)
 
 

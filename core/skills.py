@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,35 @@ _SLASH_SKILL_RE = re.compile(r"(?:^|\s)/(?:skill:)?([a-zA-Z0-9_-]{2,60})\b")
 def _slugify(name: str) -> str:
     slug = _SLUG_RE.sub("-", str(name or "skill").strip().lower()).strip("-_")
     return slug[:60] or "skill"
+
+
+def _normalize_lookup_slug(slug: Any) -> str:
+    if not isinstance(slug, str):
+        return ""
+    return _SLUG_RE.sub("-", slug.strip().lower()).strip("-_")[:60]
+
+
+def _validate_triggers(triggers: Any) -> list[str]:
+    if triggers is None:
+        return []
+    if isinstance(triggers, (str, bytes)) or not isinstance(triggers, Iterable):
+        raise ValueError("triggers must be an iterable of strings, not a bare string or scalar.")
+    out: list[str] = []
+    for item in triggers:
+        if item is None:
+            continue
+        if not isinstance(item, str):
+            raise ValueError("Each trigger must be a string.")
+        cleaned = item.strip()
+        if cleaned:
+            out.append(cleaned)
+    return out
+
+
+def _validate_non_negative_int(value: Any, *, name: str) -> int:
+    if value is None or isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer.")
+    return value
 
 
 def _format_frontmatter_scalar(value: str) -> str:
@@ -267,7 +297,9 @@ class SkillManager:
         return [merged[k] for k in sorted(merged.keys())]
 
     def read_skill(self, slug: str) -> dict[str, Any] | None:
-        clean = _slugify(slug)
+        clean = _normalize_lookup_slug(slug)
+        if not clean:
+            return None
         user_md = self.root_dir / clean / "SKILL.md"
         try:
             user_exists = user_md.is_file()
@@ -294,13 +326,22 @@ class SkillManager:
         triggers: list[str] | None = None,
         slug_override: str | None = None,
     ) -> dict[str, Any]:
-        slug = _slugify(slug_override or name)
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Skill name must be a non-empty string.")
+        if slug_override is not None:
+            if not isinstance(slug_override, str):
+                raise ValueError("slug_override must be a non-empty valid slug string.")
+            slug = _normalize_lookup_slug(slug_override)
+            if not slug:
+                raise ValueError("slug_override must be a non-empty valid slug string.")
+        else:
+            slug = _slugify(name)
+        trig_list = _validate_triggers(triggers)
         skill_dir = self.root_dir / slug
         skill_dir.mkdir(parents=True, exist_ok=True)
-        clean_name = str(name).strip() or slug.replace("-", " ").title()
-        clean_description = str(description).strip()
-        clean_instructions = str(instructions).strip()
-        trig_list = [str(t).strip() for t in (triggers or []) if str(t).strip()]
+        clean_name = name.strip() or slug.replace("-", " ").title()
+        clean_description = str(description if description is not None else "").strip()
+        clean_instructions = str(instructions if instructions is not None else "").strip()
         frontmatter = (
             "---\n"
             f"name: {_format_frontmatter_scalar(clean_name)}\n"
@@ -337,10 +378,12 @@ class SkillManager:
         existing = self.read_skill(slug)
         if existing is None:
             raise KeyError(f"Skill not found: {slug}")
+        if old_text is not None and not isinstance(old_text, str):
+            raise ValueError("old_text must be a string.")
         eff_name = str(name).strip() if (name is not None and str(name).strip()) else str(existing.get("name") or slug)
         eff_desc = str(description).strip() if description is not None else str(existing.get("description") or "")
         eff_trigs = (
-            [str(t).strip() for t in triggers if str(t).strip()]
+            _validate_triggers(triggers)
             if triggers is not None
             else list(existing.get("triggers") or [])
         )
@@ -362,7 +405,9 @@ class SkillManager:
         )
 
     def delete_skill(self, slug: str) -> bool:
-        clean = _slugify(slug)
+        clean = _normalize_lookup_slug(slug)
+        if not clean:
+            return False
         skill_dir = self.root_dir / clean
         if not skill_dir.is_dir():
             return False
@@ -373,7 +418,10 @@ class SkillManager:
 
     def match_triggered_skills(self, user_text: str, *, max_matches: int = 3) -> list[dict[str, Any]]:
         """Return full skill payloads triggered on Turn 0 by `/skill:<slug>`, `/<slug>`, or frontmatter `triggers`."""
-        raw = str(user_text or "").strip()
+        limit = _validate_non_negative_int(max_matches, name="max_matches")
+        if limit == 0 or not isinstance(user_text, str):
+            return []
+        raw = user_text.strip()
         if not raw:
             return []
         text_low = raw.lower()
@@ -390,7 +438,7 @@ class SkillManager:
             if cand_slug in by_slug and cand_slug not in seen:
                 seen.add(cand_slug)
                 matched.append(by_slug[cand_slug])
-                if len(matched) >= max_matches:
+                if len(matched) >= limit:
                     return matched
 
         for s in all_skills:
@@ -402,14 +450,17 @@ class SkillManager:
                     seen.add(slug)
                     matched.append(s)
                     break
-            if len(matched) >= max_matches:
+            if len(matched) >= limit:
                 break
         return matched
 
     def build_prompt_summary(self, *, max_items: int | None = None) -> str:
         skills = self.list_skills()
-        if max_items is not None and int(max_items) > 0:
-            skills = skills[: int(max_items)]
+        if max_items is not None:
+            limit = _validate_non_negative_int(max_items, name="max_items")
+            if limit == 0:
+                return ""
+            skills = skills[:limit]
         if not skills:
             return ""
         lines: list[str] = []
@@ -437,16 +488,27 @@ def _get_skill_mgr(ctx: ToolContext) -> SkillManager:
 
 
 async def _handle_skill_create(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    safe_args = args if isinstance(args, Mapping) else {}
     mgr = _get_skill_mgr(ctx)
-    name = str(args.get("name") or "").strip()
-    if not name:
+    raw_name = safe_args.get("name")
+    if not isinstance(raw_name, str) or not raw_name.strip():
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "name is required"}), summary="missing name")
-    sk = mgr.create_skill(
-        name=name,
-        description=str(args.get("description") or ""),
-        instructions=str(args.get("instructions") or ""),
-        triggers=args.get("triggers") if isinstance(args.get("triggers"), list) else [],
-    )
+    raw_triggers = safe_args.get("triggers")
+    if raw_triggers is not None and not isinstance(raw_triggers, list):
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": "triggers must be a list of strings."}),
+            summary="invalid triggers",
+        )
+    try:
+        sk = mgr.create_skill(
+            name=raw_name.strip(),
+            description=str(safe_args.get("description") or ""),
+            instructions=str(safe_args.get("instructions") or ""),
+            triggers=raw_triggers,
+        )
+    except ValueError as exc:
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary="invalid skill")
     return ToolResult(ok=True, output=json.dumps({"ok": True, "skill": sk}, ensure_ascii=False), summary=f"saved skill {sk['slug']}")
 
 
@@ -468,8 +530,12 @@ async def _handle_skill_list(_args: dict[str, Any], ctx: ToolContext) -> ToolRes
 
 
 async def _handle_skill_read(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    safe_args = args if isinstance(args, Mapping) else {}
     mgr = _get_skill_mgr(ctx)
-    slug = str(args.get("slug") or "").strip()
+    raw_slug = safe_args.get("slug")
+    if not isinstance(raw_slug, str) or not raw_slug.strip():
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "slug is required"}), summary="missing slug")
+    slug = raw_slug.strip()
     sk = mgr.read_skill(slug)
     if sk is None:
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Skill not found: {slug}"}), summary="not found")
@@ -477,36 +543,49 @@ async def _handle_skill_read(args: dict[str, Any], ctx: ToolContext) -> ToolResu
 
 
 async def _handle_skill_delete(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    safe_args = args if isinstance(args, Mapping) else {}
     mgr = _get_skill_mgr(ctx)
-    slug = str(args.get("slug") or "").strip()
+    raw_slug = safe_args.get("slug")
+    if not isinstance(raw_slug, str) or not raw_slug.strip():
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "slug is required"}), summary="missing slug")
+    slug = raw_slug.strip()
     ok = mgr.delete_skill(slug)
     return ToolResult(ok=ok, output=json.dumps({"ok": ok, "slug": slug}), summary=f"deleted skill {slug}" if ok else "not found")
 
 
 async def _handle_skill_manage(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    safe_args = args if isinstance(args, Mapping) else {}
     mgr = _get_skill_mgr(ctx)
-    action = str(args.get("action") or "list").strip().lower()
+    action = str(safe_args.get("action") or "list").strip().lower()
     if action == "list":
-        return await _handle_skill_list(args, ctx)
+        return await _handle_skill_list(dict(safe_args), ctx)
     if action == "read":
-        return await _handle_skill_read(args, ctx)
+        return await _handle_skill_read(dict(safe_args), ctx)
     if action == "create":
-        return await _handle_skill_create(args, ctx)
+        return await _handle_skill_create(dict(safe_args), ctx)
     if action == "delete":
-        return await _handle_skill_delete(args, ctx)
+        return await _handle_skill_delete(dict(safe_args), ctx)
     if action == "edit":
-        slug = str(args.get("slug") or args.get("name") or "").strip()
-        if not slug:
+        raw_slug = safe_args.get("slug") if safe_args.get("slug") is not None else safe_args.get("name")
+        if not isinstance(raw_slug, str) or not raw_slug.strip():
             return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "slug is required for edit"}), summary="missing slug")
+        raw_triggers = safe_args.get("triggers")
+        if raw_triggers is not None and not isinstance(raw_triggers, list):
+            return ToolResult(
+                ok=False,
+                output=json.dumps({"ok": False, "error": "triggers must be a list of strings."}),
+                summary="invalid triggers",
+            )
+        slug = raw_slug.strip()
         try:
             updated = mgr.edit_skill(
                 slug,
-                name=args.get("name") if isinstance(args.get("name"), str) else None,
-                description=args.get("description") if isinstance(args.get("description"), str) else None,
-                instructions=args.get("instructions") if isinstance(args.get("instructions"), str) else None,
-                triggers=args.get("triggers") if isinstance(args.get("triggers"), list) else None,
-                old_text=args.get("old_text") if isinstance(args.get("old_text"), str) else None,
-                new_text=args.get("new_text") if isinstance(args.get("new_text"), str) else None,
+                name=safe_args.get("name") if isinstance(safe_args.get("name"), str) else None,
+                description=safe_args.get("description") if isinstance(safe_args.get("description"), str) else None,
+                instructions=safe_args.get("instructions") if isinstance(safe_args.get("instructions"), str) else None,
+                triggers=raw_triggers,
+                old_text=safe_args.get("old_text") if isinstance(safe_args.get("old_text"), str) else None,
+                new_text=safe_args.get("new_text") if isinstance(safe_args.get("new_text"), str) else None,
             )
         except KeyError as exc:
             return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary="not found")
@@ -525,7 +604,8 @@ async def _handle_skill_manage(args: dict[str, Any], ctx: ToolContext) -> ToolRe
 
 
 def _resolve_skill_manage_tier(args: dict[str, Any]) -> ToolTier:
-    action = str(args.get("action") or "list").strip().lower()
+    safe_args = args if isinstance(args, Mapping) else {}
+    action = str(safe_args.get("action") or "list").strip().lower()
     if action in ("list", "read"):
         return ToolTier.READ_ONLY
     return ToolTier.SAFE_WRITE
@@ -533,6 +613,8 @@ def _resolve_skill_manage_tier(args: dict[str, Any]) -> ToolTier:
 
 def register_skill_tools(registry: ToolRegistry) -> None:
     """Register unified `skill_manage` tool plus hidden backward-compatible legacy skill tool aliases."""
+    if registry is None:
+        raise ValueError("registry must not be None.")
     registry.register(
         ToolSpec(
             name="skill_manage",
