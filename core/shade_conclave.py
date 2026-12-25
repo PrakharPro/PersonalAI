@@ -1290,6 +1290,444 @@ class ConclaveQuorumLedger:
         }
 
 
+_PSYCHE_METRICS: Final[tuple[str, ...]] = ("merit_score", "pride", "resentment", "loyalty")
+_CLASH_STANCE_WEIGHTS: Final[dict[str, tuple[int, str]]] = {
+    "rebel": (20, "critical"),
+    "refuse": (16, "high"),
+    "reluctant": (8, "medium"),
+    "appeal": (8, "medium"),
+}
+_INTERVENTION_TENSION: Final[dict[str, tuple[int, str]]] = {
+    "exile": (28, "critical"),
+    "veto_accord": (18, "high"),
+    "strip": (18, "high"),
+    "transfer": (18, "high"),
+    "censure": (16, "high"),
+    "hp_arbitrate": (10, "medium"),
+    "user_message": (8, "medium"),
+    "statement": (3, "low"),
+    "commend": (0, "low"),
+    "pardon": (0, "low"),
+    "grant": (0, "low"),
+    "approve_accord": (0, "low"),
+}
+
+
+def _drama_entity_name(eid: str) -> str:
+    if eid == "heavenly_principles":
+        return "The Throne"
+    if eid == "user":
+        return "User"
+    return SHADE_DOSSIERS.get(eid, {}).get("name", eid or "Unknown")
+
+
+def _empty_effects(**overrides: Any) -> dict[str, Any]:
+    eff: dict[str, Any] = {
+        "bond_deltas": [],
+        "psyche_deltas": {},
+        "accord_status_before": None,
+        "accord_status_after": None,
+        "accord_rewritten": False,
+        "target_status_before": None,
+        "target_status_after": None,
+        "edict_id": None,
+        "fruit_summary": "",
+        "stance": None,
+        "rsvp_score": None,
+    }
+    eff.update(overrides)
+    return eff
+
+
+def compute_meeting_drama(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Deterministically compute tension diagnostics and a chronological drama timeline for a meeting record."""
+    ts_start = str(record.get("ts_start") or "")
+    ts_end = str(record.get("ts_end") or ts_start)
+    caller_id = str(record.get("caller_id") or "")
+    status = str(record.get("status") or "")
+    record_bonds = [d for d in (record.get("bond_deltas") or []) if isinstance(d, Mapping)]
+
+    raw_score = 0
+    counts: dict[str, int] = {
+        "snubs": 0,
+        "throne_crashes": 0,
+        "clashes": 0,
+        "interventions": 0,
+        "vetoes": 0,
+        "bond_fractures": 0,
+    }
+    driver_entries: list[tuple[int, str]] = []
+    timeline_raw: list[tuple[str, int, dict[str, Any]]] = []
+    consumed_bonds: dict[tuple[str, str, int, str], int] = {}
+
+    def _bkey(d: Mapping[str, Any]) -> tuple[str, str, int, str]:
+        return (
+            str(d.get("from_id") or ""),
+            str(d.get("to_id") or ""),
+            int(d.get("delta") or 0),
+            str(d.get("reason") or ""),
+        )
+
+    def _consume(d: Mapping[str, Any]) -> None:
+        k = _bkey(d)
+        consumed_bonds[k] = consumed_bonds.get(k, 0) + 1
+
+    # 1. RSVPs (sorted for deterministic output)
+    snubbed_names: list[str] = []
+    rsvps = record.get("rsvps") if isinstance(record.get("rsvps"), Mapping) else {}
+    for idx, (sid, rsvp) in enumerate(sorted(rsvps.items())):
+        if not isinstance(rsvp, Mapping):
+            continue
+        dec = str(rsvp.get("decision") or "")
+        if dec == "throne_crash":
+            counts["throne_crashes"] += 1
+            raw_score += 22
+            driver_entries.append((22, "The Throne crashed a private chamber"))
+            ev_ts = str(rsvp.get("ts") or ts_start)
+            timeline_raw.append(
+                (
+                    ev_ts,
+                    idx,
+                    {
+                        "kind": "throne_crash",
+                        "category": "clashes",
+                        "severity": "high",
+                        "actor_id": "heavenly_principles",
+                        "target_id": caller_id or None,
+                        "ts": ev_ts,
+                        "title": "The Throne crashed the private chamber",
+                        "detail": str(rsvp.get("reply") or "")[:220],
+                        "effects": _empty_effects(rsvp_score=rsvp.get("score")),
+                    },
+                )
+            )
+        elif dec in ("rejected", "blocked_exile"):
+            counts["snubs"] += 1
+            snubbed_names.append(_drama_entity_name(str(sid)))
+            raw_score += 20 if dec == "rejected" else 15
+            matched = [
+                dict(d)
+                for d in record_bonds
+                if str(d.get("reason") or "") == "rsvp_rejected" and str(d.get("to_id") or "") == str(sid)
+            ]
+            for d in matched:
+                _consume(d)
+            sev = "high" if (dec == "blocked_exile" or status == "all_rejected") else "medium"
+            title = (
+                f"{_drama_entity_name(str(sid))} blocked by exile"
+                if dec == "blocked_exile"
+                else f"{_drama_entity_name(str(sid))} snubbed {_drama_entity_name(caller_id)}'s invite"
+            )
+            ev_ts = str(rsvp.get("ts") or ts_start)
+            timeline_raw.append(
+                (
+                    ev_ts,
+                    idx,
+                    {
+                        "kind": "rsvp_snub",
+                        "category": "snubs",
+                        "severity": sev,
+                        "actor_id": str(sid),
+                        "target_id": caller_id or None,
+                        "ts": ev_ts,
+                        "title": title,
+                        "detail": str(rsvp.get("reply") or "")[:220],
+                        "effects": _empty_effects(bond_deltas=matched, rsvp_score=rsvp.get("score")),
+                    },
+                )
+            )
+    if snubbed_names:
+        label = (
+            f"1 invite snubbed ({snubbed_names[0]})"
+            if len(snubbed_names) == 1
+            else f"{len(snubbed_names)} invites snubbed ({', '.join(snubbed_names[:3])})"
+        )
+        driver_entries.append((20 * len(snubbed_names), label))
+    if status == "all_rejected":
+        raw_score += 15
+        driver_entries.append((25, "Chamber abandoned — all invitees declined"))
+
+    # 2. Transcript stance clashes
+    clash_speakers: list[str] = []
+    clash_turn_count = 0
+    for idx, t in enumerate(record.get("transcript") or []):
+        if not isinstance(t, Mapping):
+            continue
+        stance = str(t.get("stance") or "accept").strip().lower()
+        spec = _CLASH_STANCE_WEIGHTS.get(stance)
+        if spec is None:
+            continue
+        w, sev = spec
+        raw_score += w
+        counts["clashes"] += 1
+        clash_turn_count += 1
+        spk = str(t.get("speaker_id") or "")
+        spk_name = _drama_entity_name(spk)
+        if spk_name not in clash_speakers:
+            clash_speakers.append(spk_name)
+        rnd = int(t.get("round") or 1)
+        ev_ts = str(t.get("ts") or ts_start)
+        timeline_raw.append(
+            (
+                ev_ts,
+                1000 + idx,
+                {
+                    "kind": "stance_clash",
+                    "category": "clashes",
+                    "severity": sev,
+                    "actor_id": spk,
+                    "target_id": None,
+                    "ts": ev_ts,
+                    "title": f"{spk_name} took a {stance} stance (R{rnd})",
+                    "detail": str(t.get("text") or "")[:220],
+                    "effects": _empty_effects(stance=stance),
+                },
+            )
+        )
+    if clash_turn_count > 0:
+        driver_entries.append(
+            (
+                18 + len(clash_speakers) * 4,
+                f"{clash_turn_count} defiant/tense stance{'s' if clash_turn_count != 1 else ''} ({', '.join(clash_speakers[:3])})",
+            )
+        )
+
+    # 3. Interventions
+    punitive_names: list[str] = []
+    for idx, iv in enumerate(record.get("interventions") or []):
+        if not isinstance(iv, Mapping):
+            continue
+        act = str(iv.get("action") or "statement").strip().lower()
+        actor = str(iv.get("actor") or "heavenly_principles")
+        target = iv.get("target_shade_id")
+        raw_eff = iv.get("effects") if isinstance(iv.get("effects"), Mapping) else {}
+        iv_bonds = [dict(d) for d in (raw_eff.get("bond_deltas") or []) if isinstance(d, Mapping)]
+        for d in iv_bonds:
+            _consume(d)
+        eff = _empty_effects(
+            bond_deltas=iv_bonds,
+            psyche_deltas=dict(raw_eff.get("psyche_deltas") or {}),
+            accord_status_before=raw_eff.get("accord_status_before"),
+            accord_status_after=raw_eff.get("accord_status_after"),
+            accord_rewritten=bool(raw_eff.get("accord_rewritten")),
+            target_status_before=raw_eff.get("target_status_before"),
+            target_status_after=raw_eff.get("target_status_after"),
+            edict_id=raw_eff.get("edict_id") or iv.get("edict_id"),
+            fruit_summary=str(raw_eff.get("fruit_summary") or iv.get("fruit_summary") or ""),
+        )
+        w_base, sev = _INTERVENTION_TENSION.get(act, (6, "medium"))
+        counts["interventions"] += 1
+        if act == "veto_accord":
+            counts["vetoes"] += 1
+        neg_iv_bonds = [d for d in iv_bonds if int(d.get("delta") or 0) < 0]
+        if neg_iv_bonds:
+            counts["bond_fractures"] += len(neg_iv_bonds)
+            raw_score += min(16, sum(abs(int(d.get("delta") or 0)) for d in neg_iv_bonds) // 2)
+            if sev == "low":
+                sev = "medium"
+        raw_score += w_base
+        if w_base >= 10 and act != "veto_accord":
+            punitive_names.append(act.replace("_", " "))
+        title = (
+            f"{_drama_entity_name(actor)} issued {act.replace('_', ' ')}"
+            + (f" → {_drama_entity_name(str(target))}" if target else "")
+        )
+        ev_ts = str(iv.get("ts") or ts_end or ts_start)
+        timeline_raw.append(
+            (
+                ev_ts,
+                10000 + idx,
+                {
+                    "kind": "intervention",
+                    "category": "interventions",
+                    "severity": sev,
+                    "actor_id": actor,
+                    "target_id": str(target) if target else None,
+                    "ts": ev_ts,
+                    "title": title,
+                    "detail": str(iv.get("edict_text") or iv.get("statement") or "")[:220],
+                    "effects": eff,
+                },
+            )
+        )
+    if punitive_names:
+        uniq_p = list(dict.fromkeys(punitive_names))
+        driver_entries.append(
+            (
+                14 + len(punitive_names) * 4,
+                f"{len(punitive_names)} heavy intervention{'s' if len(punitive_names) != 1 else ''} ({', '.join(uniq_p[:3])})",
+            )
+        )
+
+    # 4. Unattributed bond shifts
+    remaining_groups: dict[str, list[dict[str, Any]]] = {}
+    rem_consumed = dict(consumed_bonds)
+    for d in record_bonds:
+        k = _bkey(d)
+        left = rem_consumed.get(k, 0)
+        if left > 0:
+            rem_consumed[k] = left - 1
+            continue
+        rsn = str(d.get("reason") or "deliberation")
+        remaining_groups.setdefault(rsn, []).append(dict(d))
+
+    for g_idx, (reason, deltas) in enumerate(remaining_groups.items()):
+        neg = [d for d in deltas if int(d.get("delta") or 0) < 0]
+        if neg:
+            counts["bond_fractures"] += len(neg)
+            if reason == "ideological_clash_before_throne":
+                counts["clashes"] += 1
+            total_drop = sum(int(d.get("delta") or 0) for d in neg)
+            bw = min(20, max(4, abs(total_drop) // 2))
+            raw_score += bw
+            sev = "high" if any(int(d.get("delta") or 0) <= -15 for d in neg) else "medium"
+            title = (
+                "Ideological clash fractured Shade bonds"
+                if reason == "ideological_clash_before_throne"
+                else f"Bond fracture ({reason.replace('_', ' ')})"
+            )
+            driver_entries.append(
+                (bw + 5, f"{title} ({total_drop} across {len(neg)} link{'s' if len(neg) != 1 else ''})")
+            )
+            timeline_raw.append(
+                (
+                    ts_end or ts_start,
+                    5000 + g_idx,
+                    {
+                        "kind": "bond_shift",
+                        "category": "clashes",
+                        "severity": sev,
+                        "actor_id": str(neg[0].get("from_id") or caller_id),
+                        "target_id": str(neg[0].get("to_id") or "") or None,
+                        "ts": ts_end or ts_start,
+                        "title": title,
+                        "detail": f"Net {total_drop} bond shift across {len(neg)} link(s) ({reason.replace('_', ' ')}).",
+                        "effects": _empty_effects(bond_deltas=neg),
+                    },
+                )
+            )
+        else:
+            total_gain = sum(int(d.get("delta") or 0) for d in deltas)
+            timeline_raw.append(
+                (
+                    ts_end or ts_start,
+                    5000 + g_idx,
+                    {
+                        "kind": "bond_shift",
+                        "category": "clashes",
+                        "severity": "low",
+                        "actor_id": str(deltas[0].get("from_id") or caller_id),
+                        "target_id": str(deltas[0].get("to_id") or "") or None,
+                        "ts": ts_end or ts_start,
+                        "title": f"Constructive deliberation strengthened bonds (+{total_gain})",
+                        "detail": f"Net +{total_gain} bond gain across {len(deltas)} link(s) ({reason.replace('_', ' ')}).",
+                        "effects": _empty_effects(bond_deltas=deltas),
+                    },
+                )
+            )
+
+    # 5. Accord ruling
+    accord = record.get("accord")
+    if isinstance(accord, Mapping):
+        acc_status = str(accord.get("approval_status") or ("approved" if accord.get("approved") else "pending"))
+        by = str(accord.get("approved_by") or accord.get("approver_id") or "heavenly_principles")
+        acc_ts = str(accord.get("approved_ts") or ts_end or ts_start)
+        if acc_status == "vetoed":
+            if counts["vetoes"] == 0:
+                counts["vetoes"] += 1
+                raw_score += 18
+            driver_entries.append((24, f"Accord vetoed by {_drama_entity_name(by)}"))
+            timeline_raw.append(
+                (
+                    acc_ts,
+                    20000,
+                    {
+                        "kind": "accord_ruling",
+                        "category": "accords",
+                        "severity": "high",
+                        "actor_id": by,
+                        "target_id": None,
+                        "ts": acc_ts,
+                        "title": f"Accord vetoed by {_drama_entity_name(by)}",
+                        "detail": str(accord.get("approval_rationale") or accord.get("summary") or "")[:220],
+                        "effects": _empty_effects(accord_status_after="vetoed"),
+                    },
+                )
+            )
+        elif acc_status == "approved" or accord.get("approved"):
+            title = (
+                f"Accord ratified by {_drama_entity_name(by)}"
+                if by == "heavenly_principles"
+                else f"Accord approved by {_drama_entity_name(by)}"
+            )
+            timeline_raw.append(
+                (
+                    acc_ts,
+                    20000,
+                    {
+                        "kind": "accord_ruling",
+                        "category": "accords",
+                        "severity": "low",
+                        "actor_id": by,
+                        "target_id": None,
+                        "ts": acc_ts,
+                        "title": title,
+                        "detail": str(accord.get("approval_rationale") or accord.get("summary") or "")[:220],
+                        "effects": _empty_effects(
+                            accord_status_after="approved",
+                            accord_rewritten=bool(accord.get("user_directive_applied")),
+                        ),
+                    },
+                )
+            )
+        elif accord.get("user_directive_applied"):
+            timeline_raw.append(
+                (
+                    ts_end or ts_start,
+                    20000,
+                    {
+                        "kind": "accord_ruling",
+                        "category": "accords",
+                        "severity": "medium",
+                        "actor_id": "user",
+                        "target_id": None,
+                        "ts": ts_end or ts_start,
+                        "title": "Accord rewritten around User directive",
+                        "detail": str(accord.get("summary") or "")[:220],
+                        "effects": _empty_effects(accord_status_after="pending", accord_rewritten=True),
+                    },
+                )
+            )
+
+    tension_score = max(0, min(100, int(raw_score)))
+    tension_level = (
+        "crisis"
+        if tension_score >= 70
+        else ("volatile" if tension_score >= 45 else ("strained" if tension_score >= 20 else "calm"))
+    )
+    driver_entries.sort(key=lambda item: (-item[0], item[1]))
+    tension_drivers: list[str] = []
+    for _w, text in driver_entries:
+        if text not in tension_drivers:
+            tension_drivers.append(text)
+            if len(tension_drivers) >= 5:
+                break
+
+    timeline_raw.sort(key=lambda item: (item[0], item[1]))
+    drama_timeline = [item[2] for item in timeline_raw]
+
+    return {
+        "drama_summary": {
+            "tension_score": tension_score,
+            "tension_level": tension_level,
+            "tension_drivers": tension_drivers,
+            "counts": counts,
+            "total_events": len(drama_timeline),
+        },
+        "drama_timeline": drama_timeline,
+    }
+
+
 class ShadeConclaveManager:
     """Inter-Shade Conclaves, RSVPs, Sovereign Audiences, Reactive 'Step In', Accords & Revisioned JSONL Archive."""
 
@@ -1363,12 +1801,17 @@ class ShadeConclaveManager:
 
     def _append_revision(self, record: dict[str, Any]) -> None:
         mid = str(record["id"])
+        clean = {
+            k: v
+            for k, v in json.loads(json.dumps(record)).items()
+            if k not in ("drama_summary", "drama_timeline")
+        }
         with self._lock:
-            self._meetings_by_id[mid] = json.loads(json.dumps(record))
+            self._meetings_by_id[mid] = clean
             try:
                 self._archive_path.parent.mkdir(parents=True, exist_ok=True)
                 with self._archive_path.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    fh.write(json.dumps(clean, ensure_ascii=False) + "\n")
             except Exception:
                 logger.debug("Failed appending meeting %s to %s", mid, self._archive_path, exc_info=True)
 
@@ -2602,10 +3045,18 @@ class ShadeConclaveManager:
                                         "text": u_turn["text"],
                                     },
                                 )
+                                before_drain = self._snapshot_conclave_state(record, iv.get("target_shade_id"))
                                 iv["fruit_summary"] = self._apply_user_chamber_fruit(
                                     record,
                                     statement=u_turn["text"],
                                     target_shade_id=iv.get("target_shade_id"),
+                                )
+                                iv["effects"] = self._diff_conclave_effects(
+                                    before_drain,
+                                    record,
+                                    action=str(iv.get("action") or "user_message"),
+                                    target_shade_id=iv.get("target_shade_id"),
+                                    fruit_summary=iv["fruit_summary"],
                                 )
                                 if "heavenly_principles" not in speakers and (
                                     not iv.get("target_shade_id")
@@ -2820,7 +3271,7 @@ class ShadeConclaveManager:
                     final_rec = rev_res["meeting"]
             except Exception:
                 logger.debug("Auto-approve review failed for %s", meeting_id, exc_info=True)
-        return final_rec
+        return self._enrich_meeting_drama(final_rec)
 
     async def convene_sovereign_audience(
         self,
@@ -2872,13 +3323,21 @@ class ShadeConclaveManager:
             act = str(reward_or_discipline.get("action"))
             t_sid = str(reward_or_discipline.get("shade_id") or targets[0])
             t_canon = self._hp.resolve_shade_alias(t_sid)
-            edict_txt, _edict = self._apply_intervention_action(
+            before_aud = self._snapshot_conclave_state(meeting, t_canon)
+            edict_txt, edict_obj = self._apply_intervention_action(
                 action=act,
                 target_shade_id=t_canon,
                 authority=reward_or_discipline.get("authority"),
                 transfer_to=reward_or_discipline.get("transfer_to"),
                 statement=clean_agenda,
                 reason=str(reward_or_discipline.get("reason") or clean_agenda),
+            )
+            aud_effects = self._diff_conclave_effects(
+                before_aud,
+                meeting,
+                action=act,
+                target_shade_id=t_canon,
+                edict=edict_obj,
             )
             meeting["interventions"].append(
                 {
@@ -2890,11 +3349,13 @@ class ShadeConclaveManager:
                     "transfer_to": reward_or_discipline.get("transfer_to"),
                     "statement": clean_agenda,
                     "edict_text": edict_txt,
+                    "edict_id": aud_effects["edict_id"],
+                    "effects": aud_effects,
                 }
             )
             meeting["revision"] = int(meeting.get("revision") or 1) + 1
             self._append_revision(meeting)
-        return meeting
+        return self._enrich_meeting_drama(meeting)
 
     def _normalize_actor(self, actor: str, action: str) -> str:
         raw = str(actor or "").strip().lower()
@@ -2917,14 +3378,14 @@ class ShadeConclaveManager:
     ) -> dict[str, Any]:
         """Autonomously approve, amend, or veto a meeting Accord under its rightful governance authority."""
         mid = str(meeting_id or "").strip()
-        record = self.get_meeting(mid)
+        record = self._get_raw_meeting(mid)
         if record is None:
             return {"ok": False, "not_found": True, "error": f"Meeting '{mid}' not found."}
         accord = record.get("accord")
         if not isinstance(accord, dict):
             return {"ok": False, "error": "This meeting has no Accord to review."}
         if accord.get("approved") or accord.get("approval_status") in ("approved", "vetoed"):
-            return {"ok": True, "already_decided": True, "decision": accord.get("approval_status", "approved"), "meeting": record}
+            return {"ok": True, "already_decided": True, "decision": accord.get("approval_status", "approved"), "meeting": self.get_meeting(mid)}
 
         caller_id = str(record.get("caller_id") or "heavenly_principles")
         auth_kind = str(
@@ -3099,12 +3560,14 @@ class ShadeConclaveManager:
             active_handle = self._active_meetings.get(mid)
 
         if active_handle is not None and act not in ("approve_accord", "veto_accord"):
+            before_live = self._snapshot_conclave_state(active_handle.record, t_canon)
+            live_edict_obj: dict[str, Any] | None = None
             if eff_actor == "user" or act == "user_message":
                 edict_txt = statement.strip() or "The User addressed the chamber."
             elif act == "hp_arbitrate":
                 edict_txt = "The Heavenly Principles steps in to arbitrate."
             else:
-                edict_txt, _ = self._apply_intervention_action(
+                edict_txt, live_edict_obj = self._apply_intervention_action(
                     action=act,
                     target_shade_id=t_canon,
                     authority=authority,
@@ -3112,6 +3575,13 @@ class ShadeConclaveManager:
                     statement=statement,
                     reason=reason,
                 )
+            live_effects = self._diff_conclave_effects(
+                before_live,
+                active_handle.record,
+                action=act,
+                target_shade_id=t_canon,
+                edict=live_edict_obj,
+            )
             iv = {
                 "ts": _now_iso(),
                 "actor": eff_actor,
@@ -3121,14 +3591,23 @@ class ShadeConclaveManager:
                 "transfer_to": transfer_to,
                 "statement": statement,
                 "edict_text": edict_txt,
+                "edict_id": live_effects["edict_id"],
+                "effects": live_effects,
             }
             active_handle.intervention_queue.append(iv)
-            return {"ok": True, "live_queued": True, "meeting": active_handle.record, "intervention": iv}
+            return {
+                "ok": True,
+                "live_queued": True,
+                "meeting": self._enrich_meeting_drama(json.loads(json.dumps(active_handle.record))),
+                "intervention": iv,
+            }
 
-        record = self.get_meeting(mid)
+        record = self._get_raw_meeting(mid)
         if record is None:
             return {"ok": False, "not_found": True, "error": f"Meeting '{mid}' not found."}
 
+        before_state = self._snapshot_conclave_state(record, t_canon)
+        edict_obj: dict[str, Any] | None = None
         accord_result: dict[str, Any] | None = None
         if act in ("approve_accord", "veto_accord"):
             accord = record.get("accord")
@@ -3354,7 +3833,7 @@ class ShadeConclaveManager:
             )
             self._hp.record_sovereign_memory(f"Arbitrated Conclave [{mid}]: {edict_txt[:120]}")
         else:
-            edict_txt, _ = self._apply_intervention_action(
+            edict_txt, edict_obj = self._apply_intervention_action(
                 action=act,
                 target_shade_id=t_canon,
                 authority=authority,
@@ -3570,6 +4049,17 @@ class ShadeConclaveManager:
                     },
                 )
 
+        effects = self._diff_conclave_effects(
+            before_state,
+            record,
+            action=act,
+            target_shade_id=t_canon,
+            edict=edict_obj,
+            fruit_summary=fruit_summary,
+        )
+        iv["edict_id"] = effects["edict_id"]
+        iv["effects"] = effects
+
         record["revision"] = int(record.get("revision") or 1) + 1
         self._append_revision(record)
         self._emit(
@@ -3593,7 +4083,7 @@ class ShadeConclaveManager:
         )
         return {
             "ok": True,
-            "meeting": record,
+            "meeting": self._enrich_meeting_drama(record),
             "intervention": iv,
             "reaction_turn": reaction_turn,
             "reaction_turns": reaction_turns,
@@ -3656,7 +4146,116 @@ class ShadeConclaveManager:
     # Archive Query, Export & Unified Chronicle
     # ------------------------------------------------------------------
 
-    def get_meeting(self, meeting_id: str) -> dict[str, Any] | None:
+    @staticmethod
+    def _accord_status_of(record: Mapping[str, Any]) -> str | None:
+        acc = record.get("accord")
+        if not isinstance(acc, Mapping):
+            return None
+        return str(acc.get("approval_status") or ("approved" if acc.get("approved") else "pending"))
+
+    def _snapshot_conclave_state(
+        self,
+        record: Mapping[str, Any],
+        target_shade_id: str | None,
+    ) -> dict[str, Any]:
+        shades_snap: dict[str, dict[str, Any]] = {}
+        with self._hp._lock:
+            for sid in SHADE_IDS:
+                s = self._hp._shades.get(sid)
+                if not s:
+                    continue
+                shades_snap[sid] = {
+                    "psyche": {k: int(s.get(k) or 0) for k in _PSYCHE_METRICS},
+                    "bonds": {
+                        peer: int((s.get("bonds") or {}).get(peer, 0))
+                        for peer in SHADE_IDS
+                        if peer != sid
+                    },
+                    "status": str(s.get("status") or "active"),
+                }
+        acc = record.get("accord")
+        return {
+            "shades": shades_snap,
+            "bond_count": len(record.get("bond_deltas") or []),
+            "accord_status": self._accord_status_of(record),
+            "accord_summary": str(acc.get("summary") or "") if isinstance(acc, Mapping) else "",
+            "target_status": (
+                shades_snap[target_shade_id]["status"]
+                if target_shade_id and target_shade_id in shades_snap
+                else None
+            ),
+        }
+
+    def _diff_conclave_effects(
+        self,
+        before: Mapping[str, Any],
+        record: Mapping[str, Any],
+        *,
+        action: str,
+        target_shade_id: str | None,
+        edict: Mapping[str, Any] | None = None,
+        fruit_summary: str = "",
+    ) -> dict[str, Any]:
+        bond_slice = [
+            dict(b)
+            for b in (record.get("bond_deltas") or [])[int(before.get("bond_count") or 0) :]
+            if isinstance(b, Mapping)
+        ]
+        seen_pairs = {(str(b.get("from_id") or ""), str(b.get("to_id") or "")) for b in bond_slice}
+        psyche_deltas: dict[str, dict[str, int]] = {}
+        before_shades = before.get("shades") if isinstance(before.get("shades"), Mapping) else {}
+        with self._hp._lock:
+            for sid in SHADE_IDS:
+                s = self._hp._shades.get(sid)
+                b_sh = before_shades.get(sid)
+                if not s or not isinstance(b_sh, Mapping):
+                    continue
+                b_psyche = b_sh.get("psyche") or {}
+                s_diff: dict[str, int] = {}
+                for k in _PSYCHE_METRICS:
+                    delta = int(s.get(k) or 0) - int(b_psyche.get(k) or 0)
+                    if delta != 0:
+                        s_diff[k] = delta
+                if s_diff:
+                    psyche_deltas[sid] = s_diff
+                b_bonds = b_sh.get("bonds") or {}
+                cur_bonds = s.get("bonds") or {}
+                for peer in SHADE_IDS:
+                    if peer == sid or (sid, peer) in seen_pairs:
+                        continue
+                    db = int(cur_bonds.get(peer, 0)) - int(b_bonds.get(peer, 0))
+                    if db != 0:
+                        bond_slice.append(
+                            {
+                                "from_id": sid,
+                                "to_id": peer,
+                                "delta": db,
+                                "reason": f"intervention_{action}",
+                            }
+                        )
+                        seen_pairs.add((sid, peer))
+            target_status_after = (
+                str(self._hp._shades[target_shade_id].get("status") or "active")
+                if target_shade_id and target_shade_id in self._hp._shades
+                else None
+            )
+        accord_after = self._accord_status_of(record)
+        acc = record.get("accord")
+        after_summary = str(acc.get("summary") or "") if isinstance(acc, Mapping) else ""
+        edict_id = str(edict.get("id")) if isinstance(edict, Mapping) and edict.get("id") else None
+        return {
+            "bond_deltas": bond_slice,
+            "psyche_deltas": psyche_deltas,
+            "accord_status_before": before.get("accord_status"),
+            "accord_status_after": accord_after,
+            "accord_rewritten": bool(after_summary and after_summary != str(before.get("accord_summary") or "")),
+            "target_status_before": before.get("target_status"),
+            "target_status_after": target_status_after,
+            "edict_id": edict_id,
+            "fruit_summary": str(fruit_summary or ""),
+        }
+
+    def _get_raw_meeting(self, meeting_id: str) -> dict[str, Any] | None:
         mid = str(meeting_id or "").strip()
         with self._lock:
             active_handle = self._active_meetings.get(mid)
@@ -3666,6 +4265,27 @@ class ShadeConclaveManager:
             if rec is None:
                 return None
             return json.loads(json.dumps(rec))
+
+    @staticmethod
+    def _enrich_meeting_drama(record: dict[str, Any]) -> dict[str, Any]:
+        drama = compute_meeting_drama(record)
+        return {
+            **record,
+            "drama_summary": drama["drama_summary"],
+            "drama_timeline": drama["drama_timeline"],
+        }
+
+    def get_meeting_drama(self, meeting_id: str) -> dict[str, Any] | None:
+        raw = self._get_raw_meeting(meeting_id)
+        if raw is None:
+            return None
+        return {"ok": True, "meeting_id": raw["id"], **compute_meeting_drama(raw)}
+
+    def get_meeting(self, meeting_id: str) -> dict[str, Any] | None:
+        raw = self._get_raw_meeting(meeting_id)
+        if raw is None:
+            return None
+        return self._enrich_meeting_drama(raw)
 
     def query_meetings(
         self,
@@ -3719,7 +4339,10 @@ class ShadeConclaveManager:
             filtered.append(r)
 
         total = len(filtered)
-        page = filtered[max(0, int(offset)) : max(0, int(offset)) + max(1, min(200, int(limit)))]
+        page = [
+            self._enrich_meeting_drama(r)
+            for r in filtered[max(0, int(offset)) : max(0, int(offset)) + max(1, min(200, int(limit)))]
+        ]
 
         stats = {
             "total_meetings": len(all_recs),
