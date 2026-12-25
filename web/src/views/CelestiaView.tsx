@@ -80,6 +80,14 @@ export function CelestiaView() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
+  // Close Quick-Switch Palette on unmount so leaving Celestia never leaves stale open state
+  useEffect(
+    () => () => {
+      useCelestiaLayoutStore.getState().setQuickPaletteOpen(false);
+    },
+    []
+  );
+
   // Hydrate live/recent backend jobs + baseline Pantheon state on mount
   useEffect(() => {
     void resyncCelestiaJobs?.();

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Activity,
   Columns2,
@@ -21,22 +21,18 @@ import {
   Swords,
 } from "lucide-react";
 import { useWorkbenchStore } from "../../store";
-import type { CelestiaTab } from "../../types";
 import { EntitySigil, resolveEntityVisual } from "../EntityVisuals";
+import {
+  buildDefaultCelestiaCommands,
+  createCelestiaCommandRegistry,
+  type CelestiaCommandIconKey,
+  type CelestiaCommandMatch,
+  type TextHighlightSpan,
+} from "./celestiaCommandRegistry";
 import { useCelestiaLayoutStore } from "./celestiaLayoutStore";
 import { CELESTIA_MODULES, CELESTIA_PANTHEON_IDS } from "./types";
 
-interface QuickItem {
-  id: string;
-  group: string;
-  label: string;
-  hint?: string;
-  entityId?: string;
-  icon?: typeof Crown;
-  onSelect: () => void;
-}
-
-const MOD_ICONS: Record<CelestiaTab, typeof Crown> = {
+const ICON_MAP: Record<CelestiaCommandIconKey, typeof Crown> = {
   throne: Crown,
   conclaves: MessageSquare,
   parliament: Scale,
@@ -45,7 +41,51 @@ const MOD_ICONS: Record<CelestiaTab, typeof Crown> = {
   evolver: Dna,
   arena: Swords,
   ouroboros: InfinityIcon,
+  layout: LayoutGrid,
+  split: Columns2,
+  sliders: SlidersHorizontal,
+  "panel-left": PanelLeft,
+  "panel-right": PanelRight,
+  "panel-bottom": PanelBottom,
+  reset: RotateCcw,
+  plus: Plus,
+  shield: Shield,
+  scale: Scale,
+  activity: Activity,
+  search: Search,
 };
+
+function renderHighlightedLabel(label: string, spans: readonly TextHighlightSpan[]): ReactNode {
+  if (!spans || spans.length === 0) return label;
+  const parts: ReactNode[] = [];
+  let cursor = 0;
+  for (let i = 0; i < spans.length; i += 1) {
+    const start = Math.max(cursor, Math.min(label.length, spans[i][0]));
+    const end = Math.max(start, Math.min(label.length, spans[i][1]));
+    if (start > cursor) {
+      parts.push(label.slice(cursor, start));
+    }
+    if (end > start) {
+      parts.push(
+        <mark
+          key={`${start}-${end}`}
+          className="rounded-[2px] px-[1px] font-semibold"
+          style={{
+            backgroundColor: "var(--cel-cyan-soft)",
+            color: "var(--cel-cyan)",
+          }}
+        >
+          {label.slice(start, end)}
+        </mark>
+      );
+    }
+    cursor = end;
+  }
+  if (cursor < label.length) {
+    parts.push(label.slice(cursor));
+  }
+  return parts;
+}
 
 export function CelestiaQuickPalette() {
   const open = useCelestiaLayoutStore((s) => s.quickPaletteOpen);
@@ -76,6 +116,7 @@ export function CelestiaQuickPalette() {
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const itemRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
 
   useEffect(() => {
     if (!open) return;
@@ -84,242 +125,59 @@ export function CelestiaQuickPalette() {
     window.setTimeout(() => inputRef.current?.focus(), 10);
   }, [open]);
 
-  const items = useMemo<QuickItem[]>(() => {
-    const close = () => setOpen(false);
-    const list: QuickItem[] = [];
+  const registry = useMemo(() => {
+    const entities = CELESTIA_PANTHEON_IDS.map((id) => {
+      const v = resolveEntityVisual(id);
+      return { id, name: v.name, shortName: v.shortName, title: v.title };
+    });
+    const recentRuns = (celestiaRunOrder || [])
+      .slice(0, 8)
+      .map((rid) => celestiaRuns?.[rid])
+      .filter((r): r is NonNullable<typeof r> => Boolean(r));
 
-    // 1. Modules
-    for (const m of CELESTIA_MODULES) {
-      list.push({
-        id: `mod:${m.id}`,
-        group: "Modules",
-        label: m.label,
-        hint: `Ctrl+Shift+${m.shortcutDigit}`,
-        icon: MOD_ICONS[m.id],
-        onSelect: () => {
-          close();
-          setCelestiaTab(m.id);
-        },
-      });
-    }
-
-    // 2. Pantheon Entities (Converse & Inspect)
-    for (const eid of CELESTIA_PANTHEON_IDS) {
-      const meta = resolveEntityVisual(eid);
-      list.push({
-        id: `chat:${eid}`,
-        group: "Pantheon Chamber",
-        label: `Converse with ${meta.name}`,
-        hint: meta.title,
-        entityId: eid,
-        onSelect: () => {
-          close();
-          openChamberSession?.(eid);
-          openChamberFor(eid, "inspector");
-        },
-      });
-      if (eid !== "heavenly_principles") {
-        list.push({
-          id: `inspect:${eid}`,
-          group: "Pantheon Dossier",
-          label: `Inspect ${meta.name}`,
-          hint: meta.title,
-          entityId: eid,
-          onSelect: () => {
-            close();
-            selectShade(eid, true);
-          },
-        });
-      }
-    }
-
-    // 3. Layout Modes & Docks
-    list.push(
+    const commands = buildDefaultCelestiaCommands(
       {
-        id: "preset:focus",
-        group: "Layout & Docks",
-        label: "Layout: Focus Mode",
-        hint: "Alt+1",
-        icon: LayoutGrid,
-        onSelect: () => {
-          close();
-          applyPreset("focus");
-        },
+        modules: CELESTIA_MODULES,
+        entities,
+        adminMode,
+        density,
+        pinnedSplitKind: pinnedSplit.kind,
+        recentRuns,
       },
       {
-        id: "preset:command",
-        group: "Layout & Docks",
-        label: "Layout: Command Split",
-        hint: "Alt+2",
-        icon: Columns2,
-        onSelect: () => {
-          close();
-          applyPreset("command");
+        closePalette: () => setOpen(false),
+        setCelestiaTab,
+        openChamber: (entityId) => {
+          openChamberSession?.(entityId);
+          openChamberFor(entityId, "inspector");
         },
-      },
-      {
-        id: "preset:telemetry",
-        group: "Layout & Docks",
-        label: "Layout: Telemetry Deck",
-        hint: "Alt+3",
-        icon: SlidersHorizontal,
-        onSelect: () => {
-          close();
-          applyPreset("telemetry");
-        },
-      },
-      {
-        id: "dock:left",
-        group: "Layout & Docks",
-        label: "Cycle Left Pantheon Dock",
-        hint: "Alt+[",
-        icon: PanelLeft,
-        onSelect: () => {
-          close();
-          cycleLeftDock();
-        },
-      },
-      {
-        id: "dock:right",
-        group: "Layout & Docks",
-        label: "Toggle Right Inspector Dock",
-        hint: "Ctrl+\\ · Alt+]",
-        icon: PanelRight,
-        onSelect: () => {
-          close();
-          toggleRightInspector();
-        },
-      },
-      {
-        id: "dock:bottom",
-        group: "Layout & Docks",
-        label: "Toggle Live Telemetry Drawer",
-        hint: "Alt+T",
-        icon: PanelBottom,
-        onSelect: () => {
-          close();
-          toggleBottomDrawer();
-        },
-      },
-      {
-        id: "dock:density",
-        group: "Layout & Docks",
-        label: density === "compact" ? "Switch to Comfortable Density" : "Switch to Compact Density",
-        icon: SlidersHorizontal,
-        onSelect: () => {
-          close();
-          setDensity(density === "compact" ? "comfortable" : "compact");
-        },
-      },
-      {
-        id: "dock:reset",
-        group: "Layout & Docks",
-        label: "Reset Workspace Layout",
-        hint: "Alt+0",
-        icon: RotateCcw,
-        onSelect: () => {
-          close();
-          resetLayout();
-        },
-      }
-    );
-
-    if (pinnedSplit.kind !== "none") {
-      list.push({
-        id: "dock:clear-split",
-        group: "Layout & Docks",
-        label: "Unpin Split-Stage Slot",
-        hint: "Alt+P",
-        icon: Columns2,
-        onSelect: () => {
-          close();
-          clearSplit();
-        },
-      });
-    }
-
-    // 4. Quick Actions
-    list.push(
-      {
-        id: "act:convene",
-        group: "Actions",
-        label: "Convene Inter-Shade Conclave / Audience",
-        icon: Plus,
-        onSelect: () => {
-          close();
+        inspectShade: (shadeId) => selectShade(shadeId, true),
+        applyPreset,
+        cycleLeftDock,
+        toggleRightInspector,
+        toggleBottomDrawer,
+        setDensity,
+        resetLayout,
+        clearSplit,
+        openConveneModal: () => {
           setCelestiaTab("conclaves");
           setActiveModal({ kind: "convene" });
         },
-      },
-      {
-        id: "act:oversight",
-        group: "Actions",
-        label: "Open Oversight & Shared Blackboard",
-        icon: Shield,
-        onSelect: () => {
-          close();
-          setRightInspectorTab("oversight", true);
-        },
-      },
-      {
-        id: "act:run-audit",
-        group: "Actions",
-        label: "Run Sovereign Oversight Audit Now",
-        icon: Scale,
-        onSelect: () => {
-          close();
+        openOversight: () => setRightInspectorTab("oversight", true),
+        runOversightAudit: () => {
           setRightInspectorTab("oversight", true);
           void startOversightAudit?.();
         },
-      },
-      {
-        id: "act:run-ouro",
-        group: "Actions",
-        label: "Run Ouroboros 4-Phase Metabolism Cycle",
-        icon: InfinityIcon,
-        onSelect: () => {
-          close();
+        runOuroborosCycle: () => {
           setCelestiaTab("ouroboros");
           void startOuroborosCycle?.();
         },
-      },
-      {
-        id: "act:admin",
-        group: "Actions",
-        label: adminMode ? "Disable Admin Overrides Mode" : "Enable Admin Overrides Mode",
-        icon: SlidersHorizontal,
-        onSelect: () => {
-          close();
-          setAdminMode(!adminMode);
-        },
+        setAdminMode,
+        openGlobalPalette: () => useWorkbenchStore.getState().setCommandPaletteOpen(true),
       }
     );
 
-    // 5. Recent Runs
-    for (const rid of (celestiaRunOrder || []).slice(0, 8)) {
-      const r = celestiaRuns?.[rid];
-      if (!r) continue;
-      list.push({
-        id: `run:${r.runId}`,
-        group: "Recent Operations",
-        label: `${r.label} (${r.phase})`,
-        hint: r.statusDetail,
-        icon: Activity,
-        onSelect: () => {
-          close();
-          toggleBottomDrawer("operations");
-        },
-      });
-    }
-
-    const q = query.trim().toLowerCase();
-    if (!q) return list;
-    return list.filter(
-      (i) =>
-        i.label.toLowerCase().includes(q) ||
-        (i.hint || "").toLowerCase().includes(q) ||
-        i.group.toLowerCase().includes(q)
-    );
+    return createCelestiaCommandRegistry(commands);
   }, [
     adminMode,
     applyPreset,
@@ -331,7 +189,6 @@ export function CelestiaQuickPalette() {
     openChamberFor,
     openChamberSession,
     pinnedSplit.kind,
-    query,
     resetLayout,
     selectShade,
     setActiveModal,
@@ -346,18 +203,99 @@ export function CelestiaQuickPalette() {
     toggleRightInspector,
   ]);
 
+  const matches = useMemo(() => registry.search(query), [registry, query]);
+  const isSearching = query.trim().length > 0;
+
   useEffect(() => {
     setActiveIdx(0);
   }, [query]);
 
+  useEffect(() => {
+    if (matches.length === 0) {
+      if (activeIdx !== 0) setActiveIdx(0);
+    } else if (activeIdx >= matches.length) {
+      setActiveIdx(matches.length - 1);
+    }
+  }, [activeIdx, matches.length]);
+
+  const activeMatch = matches[activeIdx];
+
+  useEffect(() => {
+    if (!open || !activeMatch) return;
+    const el = itemRefs.current.get(activeMatch.item.id);
+    el?.scrollIntoView?.({ block: "nearest" });
+  }, [open, activeMatch]);
+
   if (!open) return null;
 
-  const grouped = new Map<string, Array<{ item: QuickItem; idx: number }>>();
-  items.forEach((item, idx) => {
-    const arr = grouped.get(item.group) || [];
-    arr.push({ item, idx });
-    grouped.set(item.group, arr);
-  });
+  const grouped = new Map<string, Array<{ entry: CelestiaCommandMatch; idx: number }>>();
+  if (!isSearching) {
+    matches.forEach((entry, idx) => {
+      const arr = grouped.get(entry.item.group) || [];
+      arr.push({ entry, idx });
+      grouped.set(entry.item.group, arr);
+    });
+  }
+
+  const renderOption = (entry: CelestiaCommandMatch, idx: number, showGroupBadge: boolean) => {
+    const { item, matches: spans } = entry;
+    const Icon = item.iconKey ? ICON_MAP[item.iconKey] : undefined;
+    const active = idx === activeIdx;
+    return (
+      <button
+        key={item.id}
+        id={`cel-pal-opt-${item.id}`}
+        ref={(el) => {
+          if (el) itemRefs.current.set(item.id, el);
+          else itemRefs.current.delete(item.id);
+        }}
+        type="button"
+        role="option"
+        aria-selected={active}
+        onMouseEnter={() => setActiveIdx(idx)}
+        onClick={item.onSelect}
+        className="w-full px-2.5 py-1.5 rounded-[var(--cel-r-control)] flex items-center justify-between gap-2 text-left text-[12px] transition"
+        style={{
+          backgroundColor: active ? "var(--cel-active)" : "transparent",
+          color: active ? "var(--cel-text-1)" : "var(--cel-text-2)",
+        }}
+      >
+        <span className="inline-flex items-center gap-2 min-w-0">
+          {item.entityId ? (
+            <EntitySigil entityId={item.entityId} size={14} className="shrink-0" />
+          ) : Icon ? (
+            <Icon
+              className="w-3.5 h-3.5 shrink-0"
+              style={{ color: active ? "var(--cel-cyan)" : "var(--cel-text-3)" }}
+            />
+          ) : null}
+          <span className="truncate font-medium">{renderHighlightedLabel(item.label, spans)}</span>
+        </span>
+        <span className="inline-flex items-center gap-1.5 shrink-0">
+          {showGroupBadge && (
+            <span
+              className="font-mono text-[9.5px] uppercase tracking-[0.05em] px-1.5 py-0.5 rounded-[var(--cel-r-chip)] border whitespace-nowrap"
+              style={{
+                backgroundColor: "var(--cel-elevated)",
+                borderColor: "var(--cel-hairline)",
+                color: "var(--cel-text-3)",
+              }}
+            >
+              {item.group}
+            </span>
+          )}
+          {item.hint && (
+            <span
+              className="font-mono text-[10px] truncate max-w-[160px] shrink-0"
+              style={{ color: "var(--cel-text-3)" }}
+            >
+              {item.hint}
+            </span>
+          )}
+        </span>
+      </button>
+    );
+  };
 
   return (
     <div
@@ -378,21 +316,33 @@ export function CelestiaQuickPalette() {
           <Search className="w-4 h-4 shrink-0" style={{ color: "var(--cel-cyan)" }} />
           <input
             ref={inputRef}
+            role="combobox"
+            aria-expanded={open}
+            aria-controls="celestia-quick-palette-list"
+            aria-autocomplete="list"
+            aria-activedescendant={activeMatch ? `cel-pal-opt-${activeMatch.item.id}` : undefined}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Escape") {
                 e.preventDefault();
+                e.stopPropagation();
                 setOpen(false);
               } else if (e.key === "ArrowDown") {
                 e.preventDefault();
-                setActiveIdx((i) => (items.length ? (i + 1) % items.length : 0));
+                setActiveIdx((i) => (matches.length ? (i + 1) % matches.length : 0));
               } else if (e.key === "ArrowUp") {
                 e.preventDefault();
-                setActiveIdx((i) => (items.length ? (i - 1 + items.length) % items.length : 0));
+                setActiveIdx((i) => (matches.length ? (i - 1 + matches.length) % matches.length : 0));
+              } else if (e.key === "Home") {
+                e.preventDefault();
+                setActiveIdx(0);
+              } else if (e.key === "End") {
+                e.preventDefault();
+                setActiveIdx(Math.max(0, matches.length - 1));
               } else if (e.key === "Enter") {
                 e.preventDefault();
-                items[activeIdx]?.onSelect();
+                matches[activeIdx]?.item.onSelect();
               }
             }}
             placeholder="Jump to Celestia module, Shade, Chamber, layout preset, or run..."
@@ -411,10 +361,19 @@ export function CelestiaQuickPalette() {
           </kbd>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-2 space-y-2">
-          {items.length === 0 ? (
+        <div
+          id="celestia-quick-palette-list"
+          role="listbox"
+          aria-label="Celestia commands"
+          className="flex-1 overflow-y-auto p-2 space-y-2"
+        >
+          {matches.length === 0 ? (
             <div className="py-8 text-center text-[12px]" style={{ color: "var(--cel-text-3)" }}>
               No matching Celestia commands.
+            </div>
+          ) : isSearching ? (
+            <div className="space-y-0.5">
+              {matches.map((entry, idx) => renderOption(entry, idx, true))}
             </div>
           ) : (
             Array.from(grouped.entries()).map(([groupName, entries]) => (
@@ -425,46 +384,22 @@ export function CelestiaQuickPalette() {
                 >
                   {groupName}
                 </div>
-                {entries.map(({ item, idx }) => {
-                  const Icon = item.icon;
-                  const active = idx === activeIdx;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onMouseEnter={() => setActiveIdx(idx)}
-                      onClick={item.onSelect}
-                      className="w-full px-2.5 py-1.5 rounded-[var(--cel-r-control)] flex items-center justify-between gap-2 text-left text-[12px] transition"
-                      style={{
-                        backgroundColor: active ? "var(--cel-active)" : "transparent",
-                        color: active ? "var(--cel-text-1)" : "var(--cel-text-2)",
-                      }}
-                    >
-                      <span className="inline-flex items-center gap-2 min-w-0">
-                        {item.entityId ? (
-                          <EntitySigil entityId={item.entityId} size={14} className="shrink-0" />
-                        ) : Icon ? (
-                          <Icon
-                            className="w-3.5 h-3.5 shrink-0"
-                            style={{ color: active ? "var(--cel-cyan)" : "var(--cel-text-3)" }}
-                          />
-                        ) : null}
-                        <span className="truncate font-medium">{item.label}</span>
-                      </span>
-                      {item.hint && (
-                        <span
-                          className="font-mono text-[10px] truncate max-w-[160px] shrink-0"
-                          style={{ color: "var(--cel-text-3)" }}
-                        >
-                          {item.hint}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
+                {entries.map(({ entry, idx }) => renderOption(entry, idx, false))}
               </div>
             ))
           )}
+        </div>
+
+        <div
+          className="h-7 px-3 flex items-center justify-between gap-2 font-mono text-[10px] shrink-0 select-none"
+          style={{
+            backgroundColor: "var(--cel-surface)",
+            borderTop: "1px solid var(--cel-hairline)",
+            color: "var(--cel-text-3)",
+          }}
+        >
+          <span>↑↓ Navigate · ↵ Run · Esc Close</span>
+          <span>Ctrl+Shift+K Global Palette</span>
         </div>
       </div>
     </div>
