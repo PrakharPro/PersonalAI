@@ -1962,6 +1962,25 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
     default_dist = Path(__file__).resolve().parent.parent / "web" / "dist"
     dist_dir = Path(wctx.web_dist_dir) if wctx.web_dist_dir is not None else default_dist
     git_push_lock = asyncio.Lock()
+    bg_tasks: set[asyncio.Task[Any]] = set()
+
+    def _spawn_bg_task(coro: Any, *, name: str) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro, name=name)
+        bg_tasks.add(task)
+
+        def _on_done(t: asyncio.Task[Any]) -> None:
+            bg_tasks.discard(t)
+            if t.cancelled():
+                return
+            try:
+                exc = t.exception()
+            except Exception:
+                return
+            if exc is not None:
+                logger.warning("Background task %s failed: %s", name, exc)
+
+        task.add_done_callback(_on_done)
+        return task
 
     async def _collect_runs() -> dict[str, Any]:
         from core.tools.shell_tools import get_background_process_manager
@@ -3606,7 +3625,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         try:
             entry = mcp.install_preset(preset_id, extra_args=extra_args, env_overrides=env_overrides)
             if wctx.tools is not None and hasattr(mcp, "refresh_tools"):
-                asyncio.create_task(mcp.refresh_tools(wctx.tools))
+                _spawn_bg_task(mcp.refresh_tools(wctx.tools), name=f"mcp_refresh:{preset_id}")
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         return JSONResponse({"ok": True, "server": entry})
@@ -3645,7 +3664,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                     mcp._persist_servers_json()
                 entry = {"name": raw_name, "command": command, "args": args_list, "enabled": True}
             if wctx.tools is not None and hasattr(mcp, "refresh_tools"):
-                asyncio.create_task(mcp.refresh_tools(wctx.tools))
+                _spawn_bg_task(mcp.refresh_tools(wctx.tools), name=f"mcp_refresh:{raw_name}")
             return JSONResponse({"ok": True, "server": entry})
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
@@ -6413,8 +6432,11 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": False, "error": "ComputeGovernor unavailable"}, status_code=503)
         body = await _json_body(request)
         kw: dict[str, Any] = {}
-        if "mode" in body and body["mode"]:
-            kw["mode"] = str(body["mode"]).strip().lower()
+        if "mode" in body and body["mode"] is not None:
+            raw_mode = body["mode"]
+            if not isinstance(raw_mode, str) or not raw_mode.strip():
+                return JSONResponse({"ok": False, "error": "Invalid mode: expected non-empty string"}, status_code=400)
+            kw["mode"] = raw_mode.strip().lower()
         try:
             if "daily_budget_usd" in body and body["daily_budget_usd"] is not None:
                 kw["daily_budget_usd"] = _parse_strict_float(
@@ -6423,6 +6445,15 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                     min_value=0.0,
                 )
             res = gov.configure(**kw)
+            if isinstance(res, Mapping) and res.get("ok") is False:
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "error": str(res.get("error") or "Invalid governor configuration"),
+                        "status": _to_jsonable(res),
+                    },
+                    status_code=400,
+                )
             return JSONResponse({"ok": True, "status": _to_jsonable(res)})
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
@@ -6760,9 +6791,26 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         day_cap = body.get("daily_soft_cap_tokens")
         if run_cap is None and day_cap is None:
             return JSONResponse({"ok": False, "error": "Provide per_run_soft_cap_tokens and/or daily_soft_cap_tokens"}, status_code=400)
+        try:
+            parsed_run_cap = (
+                _parse_strict_int(run_cap, field="per_run_soft_cap_tokens")
+                if run_cap is not None
+                else None
+            )
+            if parsed_run_cap is not None and parsed_run_cap < 0:
+                raise ValueError("Invalid per_run_soft_cap_tokens: must be >= 0")
+            parsed_day_cap = (
+                _parse_strict_int(day_cap, field="daily_soft_cap_tokens")
+                if day_cap is not None
+                else None
+            )
+            if parsed_day_cap is not None and parsed_day_cap < 0:
+                raise ValueError("Invalid daily_soft_cap_tokens: must be >= 0")
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         res = parl.configure_sovereign_baseline(
-            per_run_soft_cap_tokens=int(run_cap) if run_cap is not None else None,
-            daily_soft_cap_tokens=int(day_cap) if day_cap is not None else None,
+            per_run_soft_cap_tokens=parsed_run_cap,
+            daily_soft_cap_tokens=parsed_day_cap,
         )
         return JSONResponse(_to_jsonable({**res, "sovereign_threat": parl.evaluate_sovereign_threat()}))
 

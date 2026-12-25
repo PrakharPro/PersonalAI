@@ -11,7 +11,6 @@ import os
 import secrets
 import socket
 import threading
-import time
 import urllib.parse
 from collections.abc import Iterable, Mapping
 from pathlib import Path
