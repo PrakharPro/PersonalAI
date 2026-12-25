@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
+  ArrowRight,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -7,6 +9,7 @@ import {
   Crown,
   Download,
   Filter,
+  Flame,
   MoreHorizontal,
   Plus,
   RefreshCw,
@@ -41,6 +44,202 @@ import {
   type CelestiaTone,
 } from "../CelestiaPrimitives";
 import { CELESTIA_SHADE_IDS, type CelestiaModuleSlotProps } from "../types";
+import {
+  dramaKindLabel,
+  hasVisibleEffects,
+  matchesDramaFilter,
+  resolveConclaveDrama,
+  severityTone,
+  tensionMeta,
+  type ConclaveDramaFilter,
+  type ConclaveInterventionEffects,
+  type InterventionWithEffects,
+} from "./conclaveDrama";
+
+const DRAMA_FILTERS: ReadonlyArray<{ id: ConclaveDramaFilter; label: string }> = [
+  { id: "all", label: "All" },
+  { id: "snubs", label: "Snubs" },
+  { id: "clashes", label: "Clashes" },
+  { id: "interventions", label: "Interventions" },
+  { id: "accords", label: "Accords" },
+];
+
+function EffectPills({
+  effects,
+  compact = false,
+}: {
+  effects?: Partial<ConclaveInterventionEffects> | null;
+  compact?: boolean;
+}) {
+  if (!hasVisibleEffects(effects) || !effects) return null;
+  const bondDeltas = Array.isArray(effects.bond_deltas) ? effects.bond_deltas : [];
+  const psycheEntries = Object.entries(effects.psyche_deltas || {});
+  const statusChanged =
+    Boolean(effects.target_status_before) &&
+    Boolean(effects.target_status_after) &&
+    effects.target_status_before !== effects.target_status_after;
+  const accordChanged =
+    Boolean(effects.accord_status_after) &&
+    effects.accord_status_before !== effects.accord_status_after;
+  const pad = compact ? "px-1.5 py-[1px] text-[10px]" : "px-2 py-0.5 text-[10.5px]";
+
+  return (
+    <div className="flex flex-wrap items-center gap-1 pt-1">
+      {effects.edict_id && (
+        <span
+          className={`inline-flex items-center gap-1 rounded-[var(--cel-r-chip)] border font-mono ${pad}`}
+          style={{
+            backgroundColor: "var(--cel-gold-soft)",
+            borderColor: "var(--cel-gold-line)",
+            color: "var(--cel-gold)",
+          }}
+        >
+          Edict {effects.edict_id}
+        </span>
+      )}
+      {statusChanged && (
+        <span
+          className={`inline-flex items-center gap-1 rounded-[var(--cel-r-chip)] border font-mono ${pad}`}
+          style={{
+            backgroundColor: "var(--cel-state-warn-soft)",
+            borderColor: "var(--cel-state-warn-line)",
+            color: "var(--cel-state-warn)",
+          }}
+        >
+          Status: {effects.target_status_before}
+          <ArrowRight className="w-2.5 h-2.5" />
+          {effects.target_status_after}
+        </span>
+      )}
+      {accordChanged && (
+        <span
+          className={`inline-flex items-center gap-1 rounded-[var(--cel-r-chip)] border font-mono ${pad}`}
+          style={{
+            backgroundColor:
+              effects.accord_status_after === "vetoed"
+                ? "var(--cel-state-err-soft)"
+                : effects.accord_status_after === "approved"
+                ? "var(--cel-state-ok-soft)"
+                : "var(--cel-gold-soft)",
+            borderColor:
+              effects.accord_status_after === "vetoed"
+                ? "var(--cel-state-err-line)"
+                : effects.accord_status_after === "approved"
+                ? "var(--cel-state-ok-line)"
+                : "var(--cel-gold-line)",
+            color:
+              effects.accord_status_after === "vetoed"
+                ? "var(--cel-state-err)"
+                : effects.accord_status_after === "approved"
+                ? "var(--cel-state-ok)"
+                : "var(--cel-gold)",
+          }}
+        >
+          Accord: {effects.accord_status_before || "none"}
+          <ArrowRight className="w-2.5 h-2.5" />
+          {effects.accord_status_after}
+        </span>
+      )}
+      {effects.accord_rewritten && (
+        <span
+          className={`inline-flex items-center gap-1 rounded-[var(--cel-r-chip)] border font-mono ${pad}`}
+          style={{
+            backgroundColor: "var(--cel-cyan-soft)",
+            borderColor: "var(--cel-cyan-line)",
+            color: "var(--cel-cyan)",
+          }}
+        >
+          Accord rewritten
+        </span>
+      )}
+      {bondDeltas.map((b, i) => {
+        const neg = Number(b.delta || 0) < 0;
+        const pos = Number(b.delta || 0) > 0;
+        return (
+          <span
+            key={`bd-${i}`}
+            title={b.reason ? `Reason: ${b.reason}` : undefined}
+            className={`inline-flex items-center gap-1 rounded-[var(--cel-r-chip)] border font-mono tabular-nums ${pad}`}
+            style={{
+              backgroundColor: neg
+                ? "var(--cel-state-err-soft)"
+                : pos
+                ? "var(--cel-state-ok-soft)"
+                : "var(--cel-void)",
+              borderColor: neg
+                ? "var(--cel-state-err-line)"
+                : pos
+                ? "var(--cel-state-ok-line)"
+                : "var(--cel-hairline)",
+              color: neg
+                ? "var(--cel-state-err)"
+                : pos
+                ? "var(--cel-state-ok)"
+                : "var(--cel-text-2)",
+            }}
+          >
+            <EntitySigil entityId={b.from_id} size={10} />
+            <span>{resolveEntityVisual(b.from_id).shortName}</span>
+            <ArrowRight className="w-2.5 h-2.5 opacity-70" />
+            <EntitySigil entityId={b.to_id} size={10} />
+            <span>{resolveEntityVisual(b.to_id).shortName}</span>
+            <strong>{b.delta > 0 ? `+${b.delta}` : b.delta}</strong>
+          </span>
+        );
+      })}
+      {psycheEntries.flatMap(([sid, metrics]) =>
+        Object.entries(metrics || {}).map(([k, v]) => {
+          const isBad = k === "resentment" ? v > 0 : v < 0;
+          const isGood = k === "resentment" ? v < 0 : v > 0;
+          return (
+            <span
+              key={`ps-${sid}-${k}`}
+              className={`inline-flex items-center gap-1 rounded-[var(--cel-r-chip)] border font-mono tabular-nums ${pad}`}
+              style={{
+                backgroundColor: isBad
+                  ? "var(--cel-state-err-soft)"
+                  : isGood
+                  ? "var(--cel-state-ok-soft)"
+                  : "var(--cel-void)",
+                borderColor: isBad
+                  ? "var(--cel-state-err-line)"
+                  : isGood
+                  ? "var(--cel-state-ok-line)"
+                  : "var(--cel-hairline)",
+                color: isBad
+                  ? "var(--cel-state-err)"
+                  : isGood
+                  ? "var(--cel-state-ok)"
+                  : "var(--cel-text-2)",
+              }}
+            >
+              <EntitySigil entityId={sid} size={10} />
+              <span>
+                {resolveEntityVisual(sid).shortName} {k.replace("_score", "")}
+              </span>
+              <strong>{v > 0 ? `+${v}` : v}</strong>
+            </span>
+          );
+        })
+      )}
+      {!compact &&
+        effects.fruit_summary &&
+        bondDeltas.length === 0 &&
+        psycheEntries.length === 0 && (
+          <span
+            className={`inline-flex items-center gap-1 rounded-[var(--cel-r-chip)] border ${pad}`}
+            style={{
+              backgroundColor: "var(--cel-void)",
+              borderColor: "var(--cel-hairline)",
+              color: "var(--cel-text-2)",
+            }}
+          >
+            {effects.fruit_summary}
+          </span>
+        )}
+    </div>
+  );
+}
 
 type ViewTab = "all" | "conclaves" | "sovereign" | "chronicle";
 type ConveneMode = "private" | "supervised" | "audience";
@@ -253,6 +452,8 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
   const [showRsvps, setShowRsvps] = useState(false);
   const [showOverflow, setShowOverflow] = useState(false);
   const [showReceipt, setShowReceipt] = useState(false);
+  const [chamberView, setChamberView] = useState<"transcript" | "drama">("transcript");
+  const [dramaFilter, setDramaFilter] = useState<ConclaveDramaFilter>("all");
   const [hydratedDetail, setHydratedDetail] = useState<MeetingRecord | null>(null);
 
   // Chamber Composer
@@ -488,6 +689,16 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
     });
     return items;
   }, [activeSession]);
+
+  const activeDrama = useMemo(
+    () => (activeSession ? resolveConclaveDrama(activeSession) : null),
+    [activeSession]
+  );
+
+  const filteredDramaEvents = useMemo(() => {
+    if (!activeDrama) return [];
+    return activeDrama.drama_timeline.filter((ev) => matchesDramaFilter(ev, dramaFilter));
+  }, [activeDrama, dramaFilter]);
 
   // Stick-to-bottom on live token updates
   useEffect(() => {
@@ -920,6 +1131,8 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
                     const selected = activeSession?.id === m.id;
                     const mm = modeMeta(m.mode, m.trigger);
                     const acc = accordChip(m.accord, m.callerId);
+                    const mDrama = resolveConclaveDrama(m);
+                    const tMeta = tensionMeta(mDrama.drama_summary.tension_level);
                     return (
                       <button
                         key={m.id}
@@ -986,12 +1199,24 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
                               />
                             ))}
                           </div>
-                          <span
-                            className="font-mono text-[10px] tabular-nums"
-                            style={{ color: "var(--cel-text-3)" }}
-                          >
-                            {m.turns.length}t
-                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <StatusChip
+                              label={`${tMeta.label} ${mDrama.drama_summary.tension_score}`}
+                              tone={tMeta.tone}
+                              dot={mDrama.drama_summary.tension_score >= 20}
+                              size="sm"
+                              title={
+                                mDrama.drama_summary.tension_drivers.join(" · ") ||
+                                "Calm deliberation"
+                              }
+                            />
+                            <span
+                              className="font-mono text-[10px] tabular-nums"
+                              style={{ color: "var(--cel-text-3)" }}
+                            >
+                              {m.turns.length}t
+                            </span>
+                          </div>
                         </div>
                       </button>
                     );
@@ -1066,6 +1291,35 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
                           {accordApproverLabel}
                         </strong>
                       </span>
+                      {activeDrama && (() => {
+                        const tMeta = tensionMeta(activeDrama.drama_summary.tension_level);
+                        return (
+                          <>
+                            <StatusChip
+                              label={`${tMeta.label} · ${activeDrama.drama_summary.tension_score}`}
+                              tone={tMeta.tone}
+                              dot
+                              pulse={activeDrama.drama_summary.tension_level === "crisis"}
+                              size="sm"
+                              title={
+                                activeDrama.drama_summary.tension_drivers.join(" · ") ||
+                                "Calm deliberation"
+                              }
+                            />
+                            {activeDrama.drama_summary.tension_drivers.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setChamberView("drama")}
+                                className="text-[10.5px] truncate max-w-[300px] hover:underline text-left"
+                                style={{ color: "var(--cel-text-2)" }}
+                                title={activeDrama.drama_summary.tension_drivers.join(" · ")}
+                              >
+                                {activeDrama.drama_summary.tension_drivers.slice(0, 2).join(" · ")}
+                              </button>
+                            )}
+                          </>
+                        );
+                      })()}
                       {activeSession.isLive && activeSession.live?.activeSpeakerId && (
                         <span
                           className="inline-flex items-center gap-1 font-mono text-[10px] uppercase"
@@ -1079,6 +1333,53 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
                   </div>
 
                   <div className="flex items-center gap-1.5 shrink-0">
+                    {/* Chamber Subview Toggle */}
+                    <div
+                      role="tablist"
+                      aria-label="Chamber view mode"
+                      className="inline-flex items-center gap-0.5 p-0.5 rounded-[var(--cel-r-control)] border"
+                      style={{
+                        backgroundColor: "var(--cel-elevated)",
+                        borderColor: "var(--cel-hairline)",
+                      }}
+                    >
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={chamberView === "transcript"}
+                        onClick={() => setChamberView("transcript")}
+                        className="px-2 py-0.5 rounded-[var(--cel-r-chip)] text-[10.5px] font-medium transition"
+                        style={{
+                          backgroundColor:
+                            chamberView === "transcript" ? "var(--cel-gold-soft)" : "transparent",
+                          color:
+                            chamberView === "transcript" ? "var(--cel-gold)" : "var(--cel-text-2)",
+                        }}
+                      >
+                        Transcript
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={chamberView === "drama"}
+                        onClick={() => setChamberView("drama")}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[var(--cel-r-chip)] text-[10.5px] font-medium transition"
+                        style={{
+                          backgroundColor:
+                            chamberView === "drama" ? "var(--cel-gold-soft)" : "transparent",
+                          color:
+                            chamberView === "drama" ? "var(--cel-gold)" : "var(--cel-text-2)",
+                        }}
+                      >
+                        <Activity className="w-3 h-3" />
+                        Drama Timeline
+                        {activeDrama && (
+                          <span className="font-mono text-[9.5px] tabular-nums opacity-80">
+                            {activeDrama.drama_timeline.length}
+                          </span>
+                        )}
+                      </button>
+                    </div>
                     {/* Participant Stack -> RSVP Popover */}
                     <div ref={rsvpRef} className="relative">
                       <button
@@ -1269,7 +1570,203 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
                   </div>
                 )}
 
-                {/* Full-Height Chronological Stream */}
+                {/* Full-Height Chronological Stream OR Drama Timeline & Intervention Effects */}
+                {chamberView === "drama" && activeDrama ? (
+                  <div className={`flex-1 min-h-0 overflow-y-auto ${padCls} space-y-3`}>
+                    {/* Tension Diagnostics Summary */}
+                    {(() => {
+                      const ds = activeDrama.drama_summary;
+                      const tMeta = tensionMeta(ds.tension_level);
+                      const barColor =
+                        ds.tension_level === "crisis"
+                          ? "var(--cel-state-err)"
+                          : ds.tension_level === "volatile"
+                          ? "var(--cel-state-warn)"
+                          : ds.tension_level === "strained"
+                          ? "var(--cel-gold)"
+                          : "var(--cel-state-ok)";
+                      return (
+                        <div
+                          className="p-3 rounded-[var(--cel-r-control)] border space-y-2.5"
+                          style={{
+                            backgroundColor: "var(--cel-deck)",
+                            borderColor: "var(--cel-hairline-strong)",
+                          }}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <Flame className="w-4 h-4 shrink-0" style={{ color: barColor }} />
+                              <span
+                                className="text-[12px] font-semibold"
+                                style={{ color: "var(--cel-text-1)" }}
+                              >
+                                Tension Diagnostics
+                              </span>
+                              <StatusChip
+                                label={`${tMeta.label} · ${ds.tension_score}/100`}
+                                tone={tMeta.tone}
+                                dot
+                                pulse={ds.tension_level === "crisis"}
+                                size="sm"
+                              />
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <StatusChip label={`${ds.counts.snubs} Snubs`} tone={ds.counts.snubs > 0 ? "warn" : "neutral"} size="sm" />
+                              <StatusChip label={`${ds.counts.clashes} Clashes`} tone={ds.counts.clashes > 0 ? "err" : "neutral"} size="sm" />
+                              <StatusChip label={`${ds.counts.interventions} Interventions`} tone={ds.counts.interventions > 0 ? "cyan" : "neutral"} size="sm" />
+                              <StatusChip label={`${ds.counts.vetoes} Vetoes`} tone={ds.counts.vetoes > 0 ? "err" : "neutral"} size="sm" />
+                              <StatusChip label={`${ds.counts.bond_fractures} Fractures`} tone={ds.counts.bond_fractures > 0 ? "warn" : "neutral"} size="sm" />
+                            </div>
+                          </div>
+
+                          <div
+                            className="h-1.5 w-full rounded-full overflow-hidden"
+                            style={{ backgroundColor: "var(--cel-void)" }}
+                          >
+                            <div
+                              className="h-full transition-all duration-300"
+                              style={{
+                                width: `${ds.tension_score}%`,
+                                backgroundColor: barColor,
+                              }}
+                            />
+                          </div>
+
+                          {ds.tension_drivers.length > 0 ? (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="cel-telemetry mr-1">Why tense:</span>
+                              {ds.tension_drivers.map((drv, idx) => (
+                                <span
+                                  key={idx}
+                                  className="px-2 py-0.5 rounded-[var(--cel-r-chip)] border text-[10.5px]"
+                                  style={{
+                                    backgroundColor: "var(--cel-surface)",
+                                    borderColor: "var(--cel-hairline)",
+                                    color: "var(--cel-text-2)",
+                                  }}
+                                >
+                                  {drv}
+                                </span>
+                              ))}
+                            </div>
+                          ) : (
+                            <div className="text-[11px]" style={{ color: "var(--cel-text-3)" }}>
+                              Calm chamber — no snubs, defiant stances, or punitive interventions detected.
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    {/* Category Filter Chips */}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {DRAMA_FILTERS.map((f) => {
+                        const count = activeDrama.drama_timeline.filter((ev) =>
+                          matchesDramaFilter(ev, f.id)
+                        ).length;
+                        const active = dramaFilter === f.id;
+                        return (
+                          <button
+                            key={f.id}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => setDramaFilter(f.id)}
+                            className={`cel-btn px-2.5 py-1 text-[11px] ${
+                              active ? "cel-btn-gold font-semibold" : ""
+                            }`}
+                          >
+                            {f.label}
+                            <span className="font-mono text-[10px] tabular-nums opacity-75">
+                              {count}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Chronological Drama Timeline */}
+                    {filteredDramaEvents.length === 0 ? (
+                      <div
+                        className="py-12 text-center text-[12px] rounded-[var(--cel-r-control)] border"
+                        style={{
+                          color: "var(--cel-text-3)",
+                          borderColor: "var(--cel-hairline)",
+                          backgroundColor: "var(--cel-deck)",
+                        }}
+                      >
+                        No drama events match the <strong>{dramaFilter}</strong> filter.
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {filteredDramaEvents.map((ev, idx) => (
+                          <div
+                            key={`${ev.kind}-${ev.ts}-${idx}`}
+                            className="px-3 py-2.5 rounded-[var(--cel-r-control)] border flex items-start gap-2.5"
+                            style={{
+                              backgroundColor: "var(--cel-deck)",
+                              borderColor:
+                                ev.severity === "critical"
+                                  ? "var(--cel-state-err-line)"
+                                  : ev.severity === "high"
+                                  ? "var(--cel-state-warn-line)"
+                                  : "var(--cel-hairline)",
+                            }}
+                          >
+                            <div className="mt-0.5 shrink-0">
+                              {ev.actor_id === "user" ? (
+                                <User className="w-4 h-4" style={{ color: "var(--cel-cyan)" }} />
+                              ) : ev.actor_id === "heavenly_principles" ? (
+                                <Crown className="w-4 h-4" style={{ color: "var(--cel-gold)" }} />
+                              ) : (
+                                <EntityMedallion entityId={ev.actor_id} size="xs" variant="orbital" />
+                              )}
+                            </div>
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                  <StatusChip
+                                    label={dramaKindLabel(ev.kind)}
+                                    tone={severityTone(ev.severity)}
+                                    size="sm"
+                                  />
+                                  <StatusChip
+                                    label={ev.severity}
+                                    tone={severityTone(ev.severity)}
+                                    dot
+                                    size="sm"
+                                  />
+                                  <span
+                                    className="text-[12px] font-medium"
+                                    style={{ color: "var(--cel-text-1)" }}
+                                  >
+                                    {ev.title}
+                                  </span>
+                                </div>
+                                {ev.ts && (
+                                  <span
+                                    className="font-mono text-[10px] tabular-nums shrink-0"
+                                    style={{ color: "var(--cel-text-3)" }}
+                                  >
+                                    {ev.ts}
+                                  </span>
+                                )}
+                              </div>
+                              {ev.detail && (
+                                <p
+                                  className="text-[11.5px] leading-relaxed"
+                                  style={{ color: "var(--cel-text-2)" }}
+                                >
+                                  {ev.detail}
+                                </p>
+                              )}
+                              <EffectPills effects={ev.effects} />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : (
                 <div
                   ref={streamScrollRef}
                   onScroll={(e) => {
@@ -1297,7 +1794,7 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
 
                   {chronologicalStream.map((entry, idx) => {
                     if (entry.kind === "intervention") {
-                      const iv = entry.data;
+                      const iv = entry.data as InterventionWithEffects;
                       const isUser = iv.actor === "user" || iv.action === "user_message";
                       const hasMatchingUserTurn =
                         isUser &&
@@ -1307,24 +1804,27 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
                             ut.text.trim() === String(iv.statement || iv.edict_text || "").trim()
                         );
                       if (hasMatchingUserTurn) {
-                        if (!iv.fruit_summary) return null;
+                        if (!iv.fruit_summary && !hasVisibleEffects(iv.effects)) return null;
                         return (
                           <div
                             key={`iv-${idx}`}
-                            className="mx-1 px-3 py-1.5 rounded-[var(--cel-r-control)] border flex items-center gap-2 text-[11px]"
+                            className="mx-1 px-3 py-1.5 rounded-[var(--cel-r-control)] border space-y-1 text-[11px]"
                             style={{
                               backgroundColor: "var(--cel-gold-soft)",
                               borderColor: "var(--cel-gold-line)",
                               color: "var(--cel-gold)",
                             }}
                           >
-                            <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                            <span className="font-mono text-[10px] uppercase tracking-[0.06em] font-semibold shrink-0">
-                              CHAMBER IMPACT
-                            </span>
-                            <span style={{ color: "var(--cel-text-1)" }}>
-                              {iv.fruit_summary}
-                            </span>
+                            <div className="flex items-center gap-2">
+                              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                              <span className="font-mono text-[10px] uppercase tracking-[0.06em] font-semibold shrink-0">
+                                CHAMBER IMPACT
+                              </span>
+                              <span style={{ color: "var(--cel-text-1)" }}>
+                                {iv.fruit_summary || "Measured intervention effects"}
+                              </span>
+                            </div>
+                            <EffectPills effects={iv.effects} compact />
                           </div>
                         );
                       }
@@ -1373,6 +1873,7 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
                             <span style={{ color: "var(--cel-text-1)" }}>
                               {iv.edict_text || iv.statement}
                             </span>
+                            <EffectPills effects={iv.effects} compact />
                           </div>
                         </div>
                       );
@@ -1515,6 +2016,7 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
                   )}
                   <div ref={streamEndRef} />
                 </div>
+                )}
 
                 {/* Inline Accord Governance Footer */}
                 {activeSession.accord && (
