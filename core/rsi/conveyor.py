@@ -94,6 +94,14 @@ _DEDUPE_STOPWORDS: frozenset[str] = frozenset(
     }
 )
 
+_INNOVATION_THEMES: tuple[str, ...] = (
+    "Celestia Visual & Interactive Cockpit UX (rich interactive widgets, keyboard shortcuts, filters, live visualizers reusing existing /api/* data)",
+    "Shade Dialogue Variety, Cross-Conclave Memory & Throne Machiavellian Drama (richer prompts, deeper Shade personality/memory in core/shades.py & core/shade_conclave.py)",
+    "Kiri Chat, Voice, Vision & Command Center Polish (faster streaming, cleaner rendering, better Command Center & Memory Journal UX)",
+    "Steward Windows OS Superpowers & One-Click Automations (proactive workspace handling, undoable OS helpers, skill workflows)",
+    "Speed, Context Caching & Hybrid RAG Recall Precision (faster startup, lower latency, sharper memory & codebase retrieval)",
+)
+
 _ARCHITECT_SYSTEM_PROMPT = (
     "You are the **Grand Architect of Celestia** — a full-time, politics-exempt Chief Product & Systems Architect.\n"
     "Your mission is to inspect Kiri & Celestia's real codebase, UI modules, recent merged RSI runs, and telemetry, "
@@ -104,22 +112,22 @@ _ARCHITECT_SYSTEM_PROMPT = (
     "`veto arbitration`, `conflict resolution`, `ambient reflex layer`, `proposal engine`, `survival analytics`) "
     "unless it directly powers a NEW interactive UI feature in `web/src/*`.\n"
     "2. **USER-VISIBLE IMPACT MANDATE:** Every blueprint MUST deliver either:\n"
-    "   (A) A clickable, visual UI/UX upgrade in `web/src/*` (+ `core/web_server.py` if needed) — e.g., interactive "
-    "Celestia faction/rivalry relationship map, Conclave drama timeline & intervention effects, Throne decree impact "
-    "visualizer, clickable Steward activity/undo drawer, Command Center live Self-RAG/activity telemetry fixes, or "
-    "richer Chat/Memory UX; OR\n"
+    "   (A) A clickable, visual UI/UX upgrade in `web/src/*` (prefer reusing existing `/api/*` endpoints so UI "
+    "worktrees stay 100% file-disjoint!); OR\n"
     "   (B) A directly felt intelligence/UX upgrade (smarter Throne & Shade dialogue variety/memory, faster Chat "
     "streaming/context recall, better Windows OS stewardship actions).\n"
-    "3. **LEAN DIFF DISCIPLINE (~150-450 LOC):** Edit existing owner files directly. NEVER spawn giant >400-line "
+    "3. **3-WAY PARALLELISM RULE (NO `core/web_server.py` BOTTLENECK):** At most **ONE** blueprint in your batch "
+    "may include `core/web_server.py`! The other blueprints MUST be strictly disjoint frontend-only UI files or "
+    "disjoint `core/*.py` / `plugins/**/*.py` modules so all 3 parallel worktrees run simultaneously.\n"
+    "4. **LEAN DIFF DISCIPLINE (~150-450 LOC):** Edit existing owner files directly. NEVER spawn giant >400-line "
     "standalone backend helper modules (`core/*_guardian.py`, `core/*_scanner.py`, `core/*_ledger.py`, `core/*_reflexes.py`).\n"
-    "4. **ZERO JANITOR CHURN & ZERO NEAR-DUPLICATES:** Never propose generic `isinstance` checks, `None` guards, "
-    "or paraphrased duplicates of `recent_merged_runs` or `existing_pile`.\n"
-    "5. **STRICT FILE-DISJOINTNESS:** Ensure proposed blueprints in this batch touch disjoint `files_in_scope` so "
-    "up to 3 AGY worktrees can build them in parallel without merge conflicts.\n"
-    "6. **ROOT-OF-TRUST IMMUTABILITY:** Never target `launcher.py`, `core/tools/catastrophic_fuse.py`, `.env*`, "
+    "5. **ZERO JANITOR CHURN & ZERO NEAR-DUPLICATES:** Never propose generic `isinstance` checks, `None` guards, "
+    "or paraphrased duplicates of `recent_merged_runs` or `existing_pile` — use `fresh_unexplored_files` and `innovation_theme`!\n"
+    "6. **STRICT FILE-DISJOINTNESS:** Ensure proposed blueprints in this batch touch disjoint `files_in_scope`.\n"
+    "7. **ROOT-OF-TRUST IMMUTABILITY:** Never target `launcher.py`, `core/tools/catastrophic_fuse.py`, `.env*`, "
     "or `data/*`. Preserve `ui/overlay.py` <60MB policy and byte-identical `STATIC_SYSTEM_PROMPT`.\n"
-    "7. **READY-TO-BUILD SPECS:** Every blueprint MUST reference exact existing repository paths in `files_in_scope` "
-    "(plus a dedicated `tests/test_*.py`), a concrete lean `proposed_architecture`, and verifiable `acceptance_criteria`.\n\n"
+    "8. **READY-TO-BUILD SPECS:** Every blueprint MUST reference exact existing repository paths in `files_in_scope` "
+    "(plus a unique `tests/test_*.py`), a concrete lean `proposed_architecture`, and verifiable `acceptance_criteria`.\n\n"
     "Respond with ONLY a single raw JSON object (no markdown fences, no commentary):\n"
     "{\n"
     '  "blueprints": [\n'
@@ -131,7 +139,7 @@ _ARCHITECT_SYSTEM_PROMPT = (
     '      "problem_statement": "Concrete user-visible UX or intelligence gap in actual Celestia/Kiri files",\n'
     '      "user_value": "Exactly what the user will see, click, or feel once merged",\n'
     '      "proposed_architecture": "Lean (~150-450 LOC) concrete edits to existing owner files + unit tests",\n'
-    '      "files_in_scope": ["web/src/components/celestia/modules/ThroneWorkspace.tsx", "core/web_server.py", "tests/test_example.py"],\n'
+    '      "files_in_scope": ["web/src/components/celestia/modules/ThroneWorkspace.tsx", "tests/test_example.py"],\n'
     '      "acceptance_criteria": ["User-visible UI/behavior verified", "Deterministic pytest/tsc passes"],\n'
     '      "touches_overlay": false\n'
     "    }\n"
@@ -298,7 +306,7 @@ class ConveyorConfig:
     max_parallel_per_wave: int = 3
     max_item_strikes: int = 2
     max_consecutive_failed_waves: int = 3
-    refill_check_interval_s: float = 120.0
+    refill_check_interval_s: float = 60.0
     post_wave_settle_s: float = 6.0
     boot_resume_delay_s: float = 8.0
 
@@ -351,6 +359,54 @@ class GrandArchitectProducer:
         self.celestia_autonomy = celestia_autonomy
         self.scout = scout
         self._architect_runner = architect_runner
+        self._theme_cursor: int = 0
+
+    def _discover_fresh_repo_targets(self, recent_merged_diff_blob: str = "") -> dict[str, list[str]]:
+        """Scan real repo UI and core modules, prioritizing files NOT recently modified so Logos never runs dry."""
+        recent_low = str(recent_merged_diff_blob or "").lower()
+        cel_ui: list[str] = []
+        app_ui: list[str] = []
+        core_mods: list[str] = []
+
+        def _collect(rel_dir: str, glob_pat: str, out: list[str]) -> None:
+            base = self.repo_root / rel_dir
+            if not base.is_dir():
+                return
+            for p in sorted(base.rglob(glob_pat)):
+                if not p.is_file():
+                    continue
+                rel = p.relative_to(self.repo_root).as_posix()
+                if rel.endswith((".d.ts", "__init__.py")) or "/test" in rel.lower():
+                    continue
+                if rel in ("launcher.py", "core/tools/catastrophic_fuse.py", "core/web_server.py"):
+                    continue
+                out.append(rel)
+
+        _collect("web/src/components/celestia", "*.tsx", cel_ui)
+        _collect("web/src/views", "*.tsx", app_ui)
+        _collect("web/src/components", "*.tsx", app_ui)
+        _collect("core", "*.py", core_mods)
+        _collect("plugins/rules", "*.py", core_mods)
+
+        def _prefer_fresh(paths: list[str], limit: int) -> list[str]:
+            seen: set[str] = set()
+            fresh: list[str] = []
+            stale: list[str] = []
+            for p in paths:
+                if p in seen:
+                    continue
+                seen.add(p)
+                if p.lower() in recent_low:
+                    stale.append(p)
+                else:
+                    fresh.append(p)
+            return (fresh + stale)[:limit]
+
+        return {
+            "celestia_ui_fresh": _prefer_fresh(cel_ui, 12),
+            "app_ui_fresh": _prefer_fresh(app_ui, 10),
+            "core_and_plugins_fresh": _prefer_fresh(core_mods, 14),
+        }
 
     def _current_head_sha(self) -> str:
         try:
@@ -478,17 +534,36 @@ class GrandArchitectProducer:
             for it in (*open_items, *in_progress_items, *blocked_items)
         ]
 
+        merged_diff_blob = " ".join(str(r.get("diff_stat") or "") for r in recent_merged)
+        fresh_targets = self._discover_fresh_repo_targets(merged_diff_blob)
+        theme = _INNOVATION_THEMES[self._theme_cursor % len(_INNOVATION_THEMES)]
+        self._theme_cursor += 1
+
+        resolved_titles = []
+        if self.memory is not None and hasattr(self.memory, "list_rsi_backlog"):
+            try:
+                resolved_titles = [
+                    str(it.get("title") or "")
+                    for it in (self.memory.list_rsi_backlog(status="resolved", limit=20) or [])
+                    if str(it.get("title") or "").strip()
+                ]
+            except Exception:
+                pass
+
         return {
             "architect_shade": f"{SHADE_DISPLAY_NAMES.get(architect_shade_id, architect_shade_id)} ({architect_shade_id})",
             "scope_mode": scope_mode,
             "requested_blueprints": slots_to_fill,
+            "innovation_theme": theme,
             "domain_quota": {
                 "celestia": need_cel,
                 "kiri_core": need_core,
                 "celestia_focus_files": list(CELESTIA_SCOPE_HINTS),
                 "kiri_core_focus_files": list(KIRI_CORE_SCOPE_HINTS),
             },
+            "fresh_unexplored_files": fresh_targets,
             "recent_merged_runs": recent_merged,
+            "already_resolved_titles_do_not_repeat": resolved_titles[:20],
             "recent_git_commits": self._recent_git_commits(limit=6),
             "existing_pile_do_not_duplicate": existing_pile[:20],
             "arena_vulnerable_targets": arena_findings,
@@ -497,14 +572,27 @@ class GrandArchitectProducer:
         }
 
     def revalidate_pile_against_head(self, *, now_utc: datetime | None = None) -> dict[str, Any]:
-        """Prune open blueprints referencing deleted files or duplicated by recently merged runs."""
+        """Auto-clean open duplicates, stale deleted-file specs, and excess blocked items so the pile never clogs."""
         if self.memory is None or not hasattr(self.memory, "list_rsi_backlog"):
             return {"pruned": 0, "checked": 0}
         open_items = list(self.memory.list_rsi_backlog(status="open", limit=40) or [])
-        merged_runs = list(self.memory.list_rsi_runs(status="merged", limit=20) or []) if hasattr(self.memory, "list_rsi_runs") else []
+        resolved_items = list(self.memory.list_rsi_backlog(status="resolved", limit=40) or [])
+        blocked_items = list(self.memory.list_rsi_backlog(status="blocked", limit=20) or [])
+        merged_runs = list(self.memory.list_rsi_runs(status="merged", limit=25) or []) if hasattr(self.memory, "list_rsi_runs") else []
+
         merged_slugs = {str(r.get("slug") or "").strip().lower() for r in merged_runs if str(r.get("slug") or "").strip()}
-        merged_titles = [str(r.get("title") or "").strip() for r in merged_runs if str(r.get("title") or "").strip()]
-        merged_titles_low = {t.lower() for t in merged_titles}
+        resolved_titles = [
+            *(str(r.get("title") or "").strip() for r in merged_runs if str(r.get("title") or "").strip()),
+            *(str(it.get("title") or "").strip() for it in resolved_items if str(it.get("title") or "").strip()),
+        ]
+        resolved_titles_low = {t.lower() for t in resolved_titles}
+        resolved_test_files = {
+            str(f).replace("\\", "/").strip().lower()
+            for it in resolved_items
+            for f in (it.get("suggested_files") or ())
+            if str(f).replace("\\", "/").strip().lower().startswith("tests/test_")
+        }
+
         pruned = 0
         for it in open_items:
             bid = int(it["id"])
@@ -514,19 +602,32 @@ class GrandArchitectProducer:
             it_title = str(it.get("title") or "").strip()
             it_title_low = it_title.lower()
             files = [str(f).replace("\\", "/").strip() for f in (it.get("suggested_files") or ()) if str(f).strip()]
-            # Dismiss if slug/title or near-duplicate already merged cleanly
-            is_near_merged = any(title_similarity_jaccard(it_title, mt) >= 0.45 for mt in merged_titles)
-            if (bp_slug and bp_slug in merged_slugs) or (it_title_low and it_title_low in merged_titles_low) or is_near_merged:
+            item_test_files = {f.lower() for f in files if f.lower().startswith("tests/test_")}
+            is_near_merged = any(title_similarity_jaccard(it_title, mt) >= 0.45 for mt in resolved_titles)
+            shares_resolved_test = bool(item_test_files & resolved_test_files)
+            if (
+                (bp_slug and bp_slug in merged_slugs)
+                or (it_title_low and it_title_low in resolved_titles_low)
+                or is_near_merged
+                or shares_resolved_test
+            ):
                 self.memory.update_rsi_backlog_item(bid, status="dismissed", now=now_utc)
                 pruned += 1
                 continue
-            # Dismiss if an architect blueprint targets non-test source files that no longer exist on HEAD
             if str(it.get("source") or "") == "grand_architect" and files:
                 src_files = [f for f in files if not f.lower().startswith("tests/")]
                 if src_files and all(not (self.repo_root / f).exists() for f in src_files):
                     self.memory.update_rsi_backlog_item(bid, status="dismissed", now=now_utc)
                     pruned += 1
                     continue
+
+        # Auto-sweep oldest quarantined `blocked` items beyond 3 so failed specs never clog the UI bin
+        if len(blocked_items) > 3:
+            ordered_blocked = sorted(blocked_items, key=lambda x: str(x.get("updated_at") or ""))
+            for old_b in ordered_blocked[: len(blocked_items) - 3]:
+                self.memory.update_rsi_backlog_item(int(old_b["id"]), status="dismissed", now=now_utc)
+                pruned += 1
+
         return {"pruned": pruned, "checked": len(open_items)}
 
     async def stock_blueprints(
@@ -697,15 +798,22 @@ class GrandArchitectProducer:
 
         existing_fps = {str(it.get("fingerprint") or "") for it in (*open_items, *in_prog_items, *blocked_items)}
         existing_titles = {str(it.get("title") or "").strip().lower() for it in (*open_items, *in_prog_items, *blocked_items)}
+        resolved_backlog_rows = await asyncio.to_thread(self.memory.list_rsi_backlog, status="resolved", limit=40)
         recent_merged_rows = (
             await asyncio.to_thread(self.memory.list_rsi_runs, status="merged", limit=25)
             if hasattr(self.memory, "list_rsi_runs")
             else []
         )
         known_titles_for_jaccard: list[str] = [
-            *(str(it.get("title") or "") for it in (*open_items, *in_prog_items, *blocked_items)),
+            *(str(it.get("title") or "") for it in (*open_items, *in_prog_items, *blocked_items, *resolved_backlog_rows)),
             *(str(r.get("title") or "") for r in (recent_merged_rows or [])),
         ]
+        known_test_files: set[str] = {
+            str(f).replace("\\", "/").strip().lower()
+            for it in (*open_items, *in_prog_items, *blocked_items, *resolved_backlog_rows)
+            for f in (it.get("suggested_files") or ())
+            if str(f).replace("\\", "/").strip().lower().startswith("tests/test_")
+        }
         head_sha = await asyncio.to_thread(self._current_head_sha)
         stocked_items: list[dict[str, Any]] = []
         rejected_reasons: list[str] = []
@@ -758,6 +866,14 @@ class GrandArchitectProducer:
             if fp in existing_fps or prop.title.strip().lower() in existing_titles:
                 rejected_reasons.append(f"duplicate:{prop.slug}")
                 continue
+            cand_test_files = {
+                str(f).replace("\\", "/").strip().lower()
+                for f in prop.files_in_scope
+                if str(f).replace("\\", "/").strip().lower().startswith("tests/test_")
+            }
+            if cand_test_files & known_test_files:
+                rejected_reasons.append(f"duplicate_test_target:{prop.slug}")
+                continue
             near_dup_match = next(
                 (kt for kt in known_titles_for_jaccard if title_similarity_jaccard(prop.title, kt) >= 0.45),
                 None,
@@ -799,6 +915,7 @@ class GrandArchitectProducer:
             existing_fps.add(fp)
             existing_titles.add(prop.title.strip().lower())
             known_titles_for_jaccard.append(prop.title)
+            known_test_files.update(cand_test_files)
             stocked_items.append(saved)
 
         return {
@@ -1135,6 +1252,12 @@ class ArchitectConveyorDaemon:
             return {"ok": True, "skipped": True, "reason": "disabled_or_unhealthy"}
 
         out: dict[str, Any] = {"ok": True}
+        # Always auto-sweep stale/duplicate open & excess blocked items before counting the pile
+        if not self._architect_busy:
+            try:
+                await asyncio.to_thread(self.producer.revalidate_pile_against_head, now_utc=self._now_utc())
+            except Exception:
+                pass
         open_items = (
             await asyncio.to_thread(self.memory.list_rsi_backlog, status="open", limit=30)
             if (self.memory is not None and hasattr(self.memory, "list_rsi_backlog"))
