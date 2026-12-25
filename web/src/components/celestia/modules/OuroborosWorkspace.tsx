@@ -1,12 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Cpu,
   Gauge,
+  GitBranch,
   HeartPulse,
   Infinity as InfinityIcon,
+  MessageSquare,
   Pause,
   Play,
   RefreshCw,
@@ -20,6 +25,8 @@ import {
 import { isCelestiaPhaseTerminal, useCelestiaElapsed } from "../../../hooks/useCelestiaElapsed";
 import { useWorkbenchStore } from "../../../store";
 import type { CelestiaRunRecord } from "../../../types";
+import { EntitySigil } from "../../EntityVisuals";
+import { useCelestiaLayoutStore } from "../celestiaLayoutStore";
 import {
   EntityRailHeader,
   OrbitalBeacon,
@@ -27,8 +34,16 @@ import {
   PrecisionArcGauge,
   StatusChip,
   TelemetrySparkline,
+  type CelestiaTone,
 } from "../CelestiaPrimitives";
 import type { CelestiaModuleSlotProps } from "../types";
+import {
+  buildOuroborosCycleExplorer,
+  formatCycleDuration,
+  getCycleLinksForNode,
+  type CycleCausalLink,
+  type CycleFilterCategory,
+} from "./ouroborosCycleExplorer";
 
 const GOV_MODES = [
   { id: "apex", label: "Apex", desc: "Max cloud intelligence" },
@@ -71,6 +86,42 @@ function scoreTone(score: number, highTone: "ok" | "gold" = "ok") {
   return "err";
 }
 
+function toneCssVars(tone: CelestiaTone): { fg: string; soft: string; line: string } {
+  switch (tone) {
+    case "ok":
+      return { fg: "var(--cel-state-ok)", soft: "var(--cel-state-ok-soft)", line: "var(--cel-state-ok-line)" };
+    case "warn":
+      return { fg: "var(--cel-state-warn)", soft: "var(--cel-state-warn-soft)", line: "var(--cel-state-warn-line)" };
+    case "err":
+      return { fg: "var(--cel-state-err)", soft: "var(--cel-state-err-soft)", line: "var(--cel-state-err-line)" };
+    case "gold":
+      return { fg: "var(--cel-gold)", soft: "var(--cel-gold-soft)", line: "var(--cel-gold-line)" };
+    case "cyan":
+      return { fg: "var(--cel-cyan)", soft: "var(--cel-cyan-soft)", line: "var(--cel-cyan-line)" };
+    case "iris":
+      return { fg: "var(--cel-iris)", soft: "var(--cel-iris-soft)", line: "var(--cel-iris-line)" };
+    default:
+      return { fg: "var(--cel-text-3)", soft: "var(--cel-surface)", line: "var(--cel-hairline-strong)" };
+  }
+}
+
+const CYCLE_FILTER_OPTIONS: ReadonlyArray<{ id: CycleFilterCategory; label: string }> = [
+  { id: "all", label: "All" },
+  { id: "issues", label: "Issues" },
+  { id: "healthy", label: "Healthy" },
+  { id: "evolved", label: "Evolved" },
+  { id: "healed", label: "Healed" },
+  { id: "backlog", label: "Backlog" },
+];
+
+const CAUSAL_KIND_LABELS: Record<CycleCausalLink["kind"], string> = {
+  sequence: "Sequence",
+  regression_rollback: "Rollback",
+  heal_recovery: "Recovery",
+  skill_evolution: "Evolution",
+  backlog_to_rsi: "RSI Handoff",
+};
+
 export function OuroborosWorkspace({ density, isCompactStage }: CelestiaModuleSlotProps) {
   const data = useWorkbenchStore((s) => s.ouroborosOverview);
   const loading = useWorkbenchStore((s) => s.ouroborosLoading);
@@ -79,6 +130,10 @@ export function OuroborosWorkspace({ density, isCompactStage }: CelestiaModuleSl
   const activeWorkspace = useWorkbenchStore((s) => s.runtime.active_workspace_path);
   const celestiaRuns = useWorkbenchStore((s) => s.celestiaRuns);
   const celestiaRunOrder = useWorkbenchStore((s) => s.celestiaRunOrder);
+  const meetingsCache = useWorkbenchStore((s) => s.meetingsCache);
+  const shadesStatus = useWorkbenchStore((s) => s.shadesStatus);
+  const openCelestiaTab = useWorkbenchStore((s) => s.openCelestiaTab);
+  const selectShade = useCelestiaLayoutStore((s) => s.selectShade);
 
   const refreshOuroboros = useWorkbenchStore((s) => s.refreshOuroboros);
   const startOuroborosCycle = useWorkbenchStore((s) => s.startOuroborosCycle);
@@ -96,6 +151,11 @@ export function OuroborosWorkspace({ density, isCompactStage }: CelestiaModuleSl
   const [ledgerFilter, setLedgerFilter] = useState<"all" | "incidents" | "clusters">("all");
   const [ledgerQuery, setLedgerQuery] = useState("");
   const [savingBudget, setSavingBudget] = useState(false);
+  const [cycleFilter, setCycleFilter] = useState<CycleFilterCategory>("all");
+  const [cycleTriggerFilter, setCycleTriggerFilter] = useState("all");
+  const [selectedCycleId, setSelectedCycleId] = useState<string | null>(null);
+  const [inspectorExpanded, setInspectorExpanded] = useState(true);
+  const [highlightedLinkId, setHighlightedLinkId] = useState<string | null>(null);
 
   useEffect(() => {
     void refreshOuroboros(Boolean(data));
@@ -135,7 +195,6 @@ export function OuroborosWorkspace({ density, isCompactStage }: CelestiaModuleSl
   const trend = data?.sentinel?.trend || [];
   const incidents = data?.immune?.recent_incidents || [];
   const clusters = data?.immune?.error_clusters || [];
-  const recentCycles = data?.ouroboros?.recent_cycles || [];
   const cum = data?.ouroboros?.cumulative || {};
   const darwinian = data?.darwinian;
   const openBacklog = darwinian?.open_backlog || [];
@@ -179,6 +238,43 @@ export function OuroborosWorkspace({ density, isCompactStage }: CelestiaModuleSl
     }
     return [sentinelScore, sentinelScore];
   }, [trend, sentinelScore]);
+
+  const cycleExplorer = useMemo(
+    () =>
+      buildOuroborosCycleExplorer({
+        overview: data,
+        activeCycleRun,
+        celestiaRuns,
+        celestiaRunOrder,
+        meetingsCache,
+        shadesStatus,
+        filter: cycleFilter,
+        triggerFilter: cycleTriggerFilter,
+      }),
+    [data, activeCycleRun, celestiaRuns, celestiaRunOrder, meetingsCache, shadesStatus, cycleFilter, cycleTriggerFilter]
+  );
+
+  const selectedCycle = useMemo(() => {
+    const pool = cycleExplorer.nodes.length > 0 ? cycleExplorer.nodes : cycleExplorer.allNodes;
+    if (selectedCycleId) {
+      const exact = pool.find((n) => n.cycleId === selectedCycleId);
+      if (exact) return exact;
+    }
+    return pool[pool.length - 1] || null;
+  }, [cycleExplorer, selectedCycleId]);
+
+  const selectedCycleLinks = useMemo(
+    () =>
+      selectedCycle
+        ? getCycleLinksForNode(cycleExplorer.allLinks, selectedCycle.cycleId)
+        : { incoming: [], outgoing: [], selfLinks: [] },
+    [cycleExplorer.allLinks, selectedCycle]
+  );
+
+  const cycleNodeById = useMemo(
+    () => new Map(cycleExplorer.allNodes.map((n) => [n.cycleId, n])),
+    [cycleExplorer.allNodes]
+  );
 
   const phaseStats: Record<string, string> = {
     digest: `${cum.facts_linked ?? 0} linked`,
@@ -843,30 +939,367 @@ export function OuroborosWorkspace({ density, isCompactStage }: CelestiaModuleSl
           })}
         </div>
 
-        {/* Recent Metabolism Cycles History */}
-        {recentCycles.length > 0 && (
-          <div className="pt-2 border-t border-[var(--cel-hairline)] space-y-1.5">
-            <span className="cel-telemetry">RECENT METABOLISM CYCLES</span>
-            <div className="flex flex-wrap gap-1.5">
-              {recentCycles.slice(0, 6).map((c, i) => {
-                const st = String(c.status || "ok").toLowerCase();
-                const ok = st === "ok" || st === "completed" || Boolean(c.ok);
-                return (
-                  <span
-                    key={String(c.cycle_id ?? i)}
-                    className="px-2 py-1 rounded-[var(--cel-r-chip)] border border-[var(--cel-hairline)] bg-[var(--cel-void)] font-mono tabular-nums text-[10.5px] text-[var(--cel-text-2)] inline-flex items-center gap-1.5"
-                  >
-                    <span
-                      className="w-1.5 h-1.5 rounded-full shrink-0"
-                      style={{ backgroundColor: ok ? "var(--cel-state-ok)" : "var(--cel-state-err)" }}
-                    />
-                    #{String(c.cycle_id ?? i + 1)} · {String(c.trigger || "manual")} · {String(c.status || "ok")}
-                  </span>
-                );
-              })}
+        {/* Interactive Cycle Node Explorer, Phase Events & Causal Lineage Graph */}
+        <div
+          aria-label="Ouroboros Cycle Node Explorer"
+          className="pt-3 border-t border-[var(--cel-hairline)] space-y-2.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <span className="cel-telemetry inline-flex items-center gap-1.5">
+                <GitBranch className="w-3.5 h-3.5 text-[var(--cel-cyan)] shrink-0" />
+                CYCLE NODE EXPLORER ({cycleExplorer.nodes.length}/{cycleExplorer.counts.total})
+              </span>
+              {cycleExplorer.counts.issues > 0 && (
+                <StatusChip
+                  label={`${cycleExplorer.counts.issues} ISSUE${cycleExplorer.counts.issues === 1 ? "" : "S"}`}
+                  tone="err"
+                  dot
+                  size="sm"
+                />
+              )}
+              {cycleExplorer.counts.running > 0 && (
+                <StatusChip label="LIVE CYCLE" tone="gold" dot pulse size="sm" />
+              )}
             </div>
+
+            {cycleExplorer.allNodes.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Filter cycle status">
+                  {CYCLE_FILTER_OPTIONS.map((opt) => {
+                    const active = cycleFilter === opt.id;
+                    const count = opt.id === "all" ? cycleExplorer.counts.total : cycleExplorer.counts[opt.id];
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setCycleFilter(opt.id)}
+                        className={`px-2 py-0.5 rounded-[var(--cel-r-chip)] border text-[10px] font-mono uppercase transition ${
+                          active
+                            ? "border-[var(--cel-cyan-line)] bg-[var(--cel-cyan-soft)] text-[var(--cel-cyan)]"
+                            : "border-[var(--cel-hairline)] bg-[var(--cel-void)] text-[var(--cel-text-3)] hover:text-[var(--cel-text-1)]"
+                        }`}
+                      >
+                        {opt.label} {count}
+                      </button>
+                    );
+                  })}
+                </div>
+                {cycleExplorer.availableTriggers.length > 1 && (
+                  <div className="flex items-center gap-1 pl-1 border-l border-[var(--cel-hairline)]" role="group" aria-label="Filter cycle trigger">
+                    {(["all", ...cycleExplorer.availableTriggers] as const).map((trig) => {
+                      const active = cycleTriggerFilter === trig;
+                      return (
+                        <button
+                          key={trig}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => setCycleTriggerFilter(trig)}
+                          className={`px-1.5 py-0.5 rounded-[var(--cel-r-chip)] border text-[10px] font-mono transition ${
+                            active
+                              ? "border-[var(--cel-gold-line)] bg-[var(--cel-gold-soft)] text-[var(--cel-gold)]"
+                              : "border-[var(--cel-hairline)] bg-[var(--cel-void)] text-[var(--cel-text-3)] hover:text-[var(--cel-text-1)]"
+                          }`}
+                        >
+                          {trig === "all" ? "all triggers" : trig}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
-        )}
+
+          {cycleExplorer.allNodes.length === 0 ? (
+            <div className="px-3 py-3 rounded-[var(--cel-r-control)] border border-dashed border-[var(--cel-hairline)] text-[11.5px] text-[var(--cel-text-3)]">
+              No metabolism cycles recorded yet — run a cycle to populate the causal lineage graph.
+            </div>
+          ) : cycleExplorer.nodes.length === 0 ? (
+            <div className="px-3 py-3 rounded-[var(--cel-r-control)] border border-dashed border-[var(--cel-hairline)] text-[11.5px] text-[var(--cel-text-3)]">
+              No metabolism cycles match the active filter.
+            </div>
+          ) : (
+            <div className="rounded-[var(--cel-r-control)] border border-[var(--cel-hairline)] bg-[var(--cel-void)] overflow-hidden">
+              <div className="overflow-x-auto px-2 py-2">
+                <svg
+                  role="img"
+                  aria-label="Ouroboros Cycle Causal Lineage Graph"
+                  width={cycleExplorer.svgWidth}
+                  height={cycleExplorer.svgHeight}
+                  viewBox={`0 0 ${cycleExplorer.svgWidth} ${cycleExplorer.svgHeight}`}
+                  className="block select-none"
+                >
+                  <defs>
+                    {(["ok", "err", "warn", "gold", "cyan", "iris", "neutral"] as const).map((tk) => (
+                      <marker key={tk} id={`ouro-arrow-${tk}`} viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                        <path d="M 0 1 L 7 4 L 0 7 z" fill={toneCssVars(tk).fg} />
+                      </marker>
+                    ))}
+                  </defs>
+                  {cycleExplorer.links.map((link) => {
+                    const pal = toneCssVars(link.tone);
+                    const isHi = highlightedLinkId === link.id;
+                    const touchesSel = selectedCycle !== null && (link.fromCycleId === selectedCycle.cycleId || link.toCycleId === selectedCycle.cycleId);
+                    const op = isHi ? 1 : touchesSel ? 0.92 : link.kind === "sequence" ? 0.55 : 0.72;
+                    const mk = link.tone === "ok" || link.tone === "err" || link.tone === "warn" || link.tone === "gold" || link.tone === "cyan" || link.tone === "iris" ? link.tone : "neutral";
+                    const selectEdge = () => { setHighlightedLinkId(link.id); setSelectedCycleId(link.toCycleId); setInspectorExpanded(true); };
+                    return (
+                      <g
+                        key={link.id}
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`${CAUSAL_KIND_LABELS[link.kind]} link: ${link.detail}`}
+                        onClick={selectEdge}
+                        onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); selectEdge(); } }}
+                        onMouseEnter={() => setHighlightedLinkId(link.id)}
+                        onMouseLeave={() => setHighlightedLinkId((cur) => (cur === link.id ? null : cur))}
+                        style={{ cursor: "pointer" }}
+                      >
+                        <title>{link.detail}</title>
+                        <path d={link.pathD} fill="none" stroke="transparent" strokeWidth={12} />
+                        <path d={link.pathD} fill="none" stroke={pal.fg} strokeWidth={isHi ? 2.4 : link.kind === "sequence" ? 1.5 : 1.75} strokeDasharray={link.dashed ? "4 3" : undefined} strokeOpacity={op} markerEnd={`url(#ouro-arrow-${mk})`} />
+                        {link.label && (
+                          <text x={link.labelX} y={link.labelY} textAnchor="middle" fill={pal.fg} fontSize="9.5" fontFamily="var(--font-mono, monospace)" fontWeight={isHi || link.kind !== "sequence" ? 600 : 400} opacity={op}>
+                            {link.label}
+                          </text>
+                        )}
+                      </g>
+                    );
+                  })}
+                  {cycleExplorer.nodes.map((node) => {
+                    const pal = toneCssVars(node.tone);
+                    const isSel = selectedCycle?.cycleId === node.cycleId;
+                    const segW = (node.width - 18 - 8) / 5;
+                    const pick = () => { setSelectedCycleId(node.cycleId); setInspectorExpanded(true); };
+                    return (
+                      <g
+                        key={node.cycleId}
+                        role="button"
+                        tabIndex={0}
+                        aria-pressed={isSel}
+                        aria-label={`Cycle ${node.displayId} · ${node.trigger} · ${node.statusLabel}`}
+                        onClick={pick}
+                        onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(); } }}
+                        style={{ cursor: "pointer" }}
+                      >
+                        <title>{`${node.displayId} · ${node.trigger} · ${node.statusLabel}${node.sentinelScore !== null ? ` · IQ ${node.sentinelScore}` : ""}`}</title>
+                        <rect x={node.x} y={node.y} width={node.width} height={node.height} rx={6} fill={isSel ? pal.soft : "var(--cel-surface)"} stroke={isSel ? pal.fg : pal.line} strokeWidth={isSel ? 1.8 : 1.1} />
+                        <circle cx={node.x + 12} cy={node.y + 15} r={3.5} fill={pal.fg} />
+                        <text x={node.x + 21} y={node.y + 18.5} fill="var(--cel-text-1)" fontSize="10.5" fontFamily="var(--font-mono, monospace)" fontWeight={600}>
+                          {node.displayId.slice(0, 10)}
+                        </text>
+                        <text x={node.x + node.width - 8} y={node.y + 18.5} textAnchor="end" fill={pal.fg} fontSize="9" fontFamily="var(--font-mono, monospace)" fontWeight={600}>
+                          {node.statusLabel.toUpperCase()}
+                        </text>
+                        <text x={node.x + 9} y={node.y + 35} fill="var(--cel-text-3)" fontSize="9.5" fontFamily="var(--font-mono, monospace)">
+                          {node.trigger.slice(0, 11)}
+                        </text>
+                        <text x={node.x + node.width - 8} y={node.y + 35} textAnchor="end" fill={node.sentinelScore !== null ? "var(--cel-text-2)" : "var(--cel-text-4)"} fontSize="9.5" fontFamily="var(--font-mono, monospace)">
+                          {node.sentinelScore !== null ? `IQ ${Math.round(node.sentinelScore)}` : "IQ —"}
+                        </text>
+                        {node.phases.map((ph, pIdx) => (
+                          <rect key={ph.id} x={node.x + 9 + pIdx * (segW + 2)} y={node.y + 50} width={segW} height={6} rx={1.5} fill={toneCssVars(ph.tone).fg} fillOpacity={ph.status === "pending" ? 0.2 : ph.status === "skipped" ? 0.35 : 0.88} />
+                        ))}
+                      </g>
+                    );
+                  })}
+                </svg>
+              </div>
+              <div className="px-3 py-1.5 border-t border-[var(--cel-hairline)] flex flex-wrap items-center gap-3 text-[10px] font-mono text-[var(--cel-text-3)]">
+                {([["sequence", "neutral", "solid"], ["regression_rollback", "err", "dashed"], ["heal_recovery", "ok", "solid"], ["skill_evolution", "iris", "solid"], ["backlog_to_rsi", "cyan", "dashed"]] as const).map(([kind, tone, style]) => (
+                  <span key={kind} className="inline-flex items-center gap-1.5">
+                    <span className="inline-block w-4 h-0 border-t-[2px]" style={{ borderColor: toneCssVars(tone).fg, borderTopStyle: style }} />
+                    {CAUSAL_KIND_LABELS[kind]}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {selectedCycle && (
+            <div aria-label="Cycle Node Inspector" className="rounded-[var(--cel-r-control)] border border-[var(--cel-hairline)] bg-[var(--cel-surface-2)] overflow-hidden">
+              <div className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--cel-hairline)]">
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="font-mono text-[11.5px] font-semibold text-[var(--cel-text-1)]">{selectedCycle.displayId}</span>
+                  <StatusChip label={selectedCycle.statusLabel.toUpperCase()} tone={selectedCycle.tone} dot pulse={selectedCycle.isRunning} size="sm" />
+                  <span className="text-[10.5px] font-mono text-[var(--cel-text-3)]">{selectedCycle.trigger}</span>
+                  {selectedCycle.durationMs !== null && (
+                    <span className="text-[10.5px] font-mono tabular-nums text-[var(--cel-text-3)]">{formatCycleDuration(selectedCycle.durationMs)}</span>
+                  )}
+                  {selectedCycle.sentinelScore !== null && (
+                    <span className="text-[10.5px] font-mono tabular-nums text-[var(--cel-text-2)]">
+                      Sentinel {selectedCycle.sentinelScore}
+                      {selectedCycle.sentinelDelta !== null && (
+                        <span className="ml-1" style={{ color: selectedCycle.sentinelDelta > 0 ? "var(--cel-state-ok)" : selectedCycle.sentinelDelta < 0 ? "var(--cel-state-err)" : "var(--cel-text-3)" }}>
+                          ({selectedCycle.sentinelDelta > 0 ? "+" : ""}{selectedCycle.sentinelDelta})
+                        </span>
+                      )}
+                    </span>
+                  )}
+                </div>
+                <button type="button" aria-expanded={inspectorExpanded} onClick={() => setInspectorExpanded((v) => !v)} className="cel-btn h-6 px-2 text-[10px] font-mono">
+                  {inspectorExpanded ? <><ChevronUp className="w-3 h-3" /> Collapse</> : <><ChevronDown className="w-3 h-3" /> Expand</>}
+                </button>
+              </div>
+
+              {inspectorExpanded && (
+                <div className="p-3 space-y-3">
+                  {(selectedCycle.errors.length > 0 || selectedCycle.regressionDetected || selectedCycle.rolledBackDomains.length > 0) && (
+                    <div className="px-2.5 py-2 rounded-[var(--cel-r-chip)] border text-[11px] space-y-1" style={{ backgroundColor: "var(--cel-state-err-soft)", borderColor: "var(--cel-state-err-line)", color: "var(--cel-state-err)" }}>
+                      <div className="flex items-center gap-1.5 font-semibold">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          {selectedCycle.rolledBackDomains.length > 0
+                            ? `Regression rollback triggered for: ${selectedCycle.rolledBackDomains.join(", ")}`
+                            : selectedCycle.regressionDetected
+                            ? "Sentinel regression detected during this cycle"
+                            : `${selectedCycle.errors.length} phase error${selectedCycle.errors.length === 1 ? "" : "s"} recorded`}
+                        </span>
+                      </div>
+                      {selectedCycle.errors.slice(0, 3).map((err, i) => (
+                        <div key={i} className="font-mono text-[10.5px] opacity-90 truncate" title={err}>• {err}</div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="space-y-1.5">
+                    <span className="cel-telemetry">5-PHASE EVENT TIMELINE</span>
+                    <div className="grid grid-cols-1 md:grid-cols-5 gap-2">
+                      {selectedCycle.phases.map((ph) => {
+                        const pal = toneCssVars(ph.tone);
+                        return (
+                          <div key={ph.id} className="p-2 rounded-[var(--cel-r-chip)] border bg-[var(--cel-void)] space-y-1.5 min-w-0" style={{ borderColor: pal.line }}>
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="text-[9.5px] font-mono text-[var(--cel-text-3)]">P{ph.step} · {ph.shortTitle}</span>
+                              <StatusChip label={ph.status.toUpperCase()} tone={ph.tone} size="sm" />
+                            </div>
+                            <div className="text-[11px] font-medium text-[var(--cel-text-1)] leading-snug">{ph.summary}</div>
+                            <div className="flex items-center justify-between gap-1 text-[9.5px] font-mono text-[var(--cel-text-3)]">
+                              <button type="button" onClick={() => selectShade(ph.stewardShadeId, true)} className="inline-flex items-center gap-1 hover:text-[var(--cel-cyan)] truncate" title={`Inspect ${ph.stewardShadeName}`}>
+                                <EntitySigil entityId={ph.stewardShadeId} size={10} />
+                                <span className="truncate">{ph.stewardShadeName}</span>
+                              </button>
+                              {ph.durationMs !== null && <span className="tabular-nums shrink-0">{formatCycleDuration(ph.durationMs)}</span>}
+                            </div>
+                            {ph.metrics.domainsEvolved && ph.metrics.domainsEvolved.length > 0 && (
+                              <div className="flex flex-wrap gap-1">
+                                {ph.metrics.domainsEvolved.slice(0, 3).map((dom) => (
+                                  <span key={dom} className="px-1 py-[1px] rounded border border-[var(--cel-iris-line)] bg-[var(--cel-iris-soft)] text-[9.5px] font-mono text-[var(--cel-iris)]">{dom}</span>
+                                ))}
+                              </div>
+                            )}
+                            {ph.metrics.skillsSynthesized && ph.metrics.skillsSynthesized.length > 0 && (
+                              <div className="flex flex-wrap gap-1">
+                                {ph.metrics.skillsSynthesized.slice(0, 2).map((sk) => (
+                                  <span key={sk} className="px-1 py-[1px] rounded border border-[var(--cel-state-ok-line)] bg-[var(--cel-state-ok-soft)] text-[9.5px] font-mono text-[var(--cel-state-ok)] truncate max-w-full" title={sk}>{sk}</span>
+                                ))}
+                              </div>
+                            )}
+                            {ph.metrics.skillsRejectedValidation && ph.metrics.skillsRejectedValidation.length > 0 && (
+                              <div className="text-[9.5px] font-mono text-[var(--cel-state-warn)] truncate">
+                                Rejected: {ph.metrics.skillsRejectedValidation.map((r) => r.slug || r.title).join(", ")}
+                              </div>
+                            )}
+                            {ph.metrics.healActions && ph.metrics.healActions.length > 0 && (
+                              <div className="text-[9.5px] font-mono text-[var(--cel-state-ok)] truncate" title={ph.metrics.healActions.join(" · ")}>
+                                {ph.metrics.healActions.slice(0, 2).join(" · ")}
+                              </div>
+                            )}
+                            {ph.error && <div className="text-[9.5px] font-mono text-[var(--cel-state-err)] truncate" title={ph.error}>{ph.error}</div>}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-[var(--cel-hairline)]">
+                    <div className="space-y-1.5">
+                      <span className="cel-telemetry">PARTICIPATING SHADES &amp; CONCLAVES</span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {selectedCycle.participants.map((p) => (
+                          <button
+                            key={p.shadeId}
+                            type="button"
+                            onClick={() => selectShade(p.shadeId, true)}
+                            title={`${p.name} (${p.title}) — ${p.roles.join(", ")}`}
+                            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-[var(--cel-r-chip)] border border-[var(--cel-hairline)] bg-[var(--cel-void)] hover:border-[var(--cel-cyan-line)] text-[10.5px] font-mono text-[var(--cel-text-2)] transition"
+                          >
+                            <EntitySigil entityId={p.shadeId} size={11} />
+                            <span className="text-[var(--cel-text-1)]">{p.name}</span>
+                            <span className="text-[9.5px] text-[var(--cel-text-3)]">{p.roles[0]}</span>
+                          </button>
+                        ))}
+                      </div>
+                      {selectedCycle.linkedConclaves.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {selectedCycle.linkedConclaves.map((c) => (
+                            <button
+                              key={c.meetingId}
+                              type="button"
+                              onClick={() => openCelestiaTab("conclaves", c.callerId, c.meetingId)}
+                              className="inline-flex items-center gap-1.5 px-2 py-1 rounded-[var(--cel-r-chip)] border border-[var(--cel-gold-line)] bg-[var(--cel-gold-soft)] text-[10.5px] font-mono text-[var(--cel-gold)] hover:opacity-90 transition max-w-full"
+                              title={c.topic}
+                            >
+                              <MessageSquare className="w-3 h-3 shrink-0" />
+                              <span className="truncate">{c.topic}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {selectedCycle.matchedRsiRuns.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {selectedCycle.matchedRsiRuns.map((run) => (
+                            <span key={String(run.id)} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[var(--cel-r-chip)] border border-[var(--cel-cyan-line)] bg-[var(--cel-cyan-soft)] text-[10px] font-mono text-[var(--cel-cyan)]" title={run.title}>
+                              RSI #{String(run.id)} · {run.status}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <span className="cel-telemetry">CAUSAL LINEAGE LINKS</span>
+                      {selectedCycleLinks.incoming.length === 0 && selectedCycleLinks.outgoing.length === 0 && selectedCycleLinks.selfLinks.length === 0 ? (
+                        <div className="text-[11px] text-[var(--cel-text-3)]">Standalone cycle — no cross-cycle causal links yet.</div>
+                      ) : (
+                        <div className="flex flex-wrap gap-1.5">
+                          {selectedCycleLinks.incoming.map((link) => {
+                            const pal = toneCssVars(link.tone);
+                            return (
+                              <button key={link.id} type="button" onClick={() => { setHighlightedLinkId(link.id); setSelectedCycleId(link.fromCycleId); }} title={link.detail} className="inline-flex items-center gap-1 px-2 py-1 rounded-[var(--cel-r-chip)] border text-[10px] font-mono hover:opacity-90 transition" style={{ borderColor: pal.line, backgroundColor: pal.soft, color: pal.fg }}>
+                                <span>← {cycleNodeById.get(link.fromCycleId)?.displayId || link.fromCycleId}</span>
+                                <span className="opacity-80">{link.label || CAUSAL_KIND_LABELS[link.kind]}</span>
+                              </button>
+                            );
+                          })}
+                          {selectedCycleLinks.selfLinks.map((link) => {
+                            const pal = toneCssVars(link.tone);
+                            return (
+                              <span key={link.id} title={link.detail} className="inline-flex items-center gap-1 px-2 py-1 rounded-[var(--cel-r-chip)] border text-[10px] font-mono" style={{ borderColor: pal.line, backgroundColor: pal.soft, color: pal.fg }}>
+                                ↻ {link.label || CAUSAL_KIND_LABELS[link.kind]}
+                              </span>
+                            );
+                          })}
+                          {selectedCycleLinks.outgoing.map((link) => {
+                            const pal = toneCssVars(link.tone);
+                            return (
+                              <button key={link.id} type="button" onClick={() => { setHighlightedLinkId(link.id); setSelectedCycleId(link.toCycleId); }} title={link.detail} className="inline-flex items-center gap-1 px-2 py-1 rounded-[var(--cel-r-chip)] border text-[10px] font-mono hover:opacity-90 transition" style={{ borderColor: pal.line, backgroundColor: pal.soft, color: pal.fg }}>
+                                <span className="opacity-80">{link.label || CAUSAL_KIND_LABELS[link.kind]}</span>
+                                <span>{cycleNodeById.get(link.toCycleId)?.displayId || link.toCycleId} →</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       </section>
 
       {/* Bottom 2-Column Telemetry Grid: Governor + Sentinel/Immune */}
