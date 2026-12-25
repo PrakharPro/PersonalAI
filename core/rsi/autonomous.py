@@ -262,7 +262,7 @@ class AutonomousRSIDaemon:
             prio = int(it.get("priority") or 0)
             ev = it.get("evidence") if isinstance(it.get("evidence"), Mapping) else {}
             occ = int(ev.get("occurrences") or 0) if isinstance(ev, Mapping) else 0
-            if src in ("rollback_autopsy", "user_note", "user"):
+            if src in ("rollback_autopsy", "user_note", "user", "grand_architect"):
                 qualified.append(dict(it))
             elif occ >= min_occurrences or prio >= 8:
                 qualified.append(dict(it))

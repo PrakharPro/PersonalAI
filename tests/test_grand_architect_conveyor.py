@@ -506,3 +506,56 @@ def test_anti_bureaucracy_and_jaccard_near_duplicate_filters(tmp_path: Path) -> 
     assert res["items"][0]["title"] == "Live Throne Decree & Counterplay Timeline Visualizer"
 
 
+def test_self_cleaning_pile_prunes_resolved_duplicates_and_excess_blocked(tmp_path: Path) -> None:
+    mem = _make_memory(tmp_path)
+    (tmp_path / "web" / "src" / "components" / "celestia" / "modules").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "web" / "src" / "components" / "celestia" / "modules" / "ConclavesWorkspace.tsx").write_text(
+        "export const C = 1;\n", encoding="utf-8"
+    )
+    (tmp_path / "core").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "core" / "shades.py").write_text("# shades\n", encoding="utf-8")
+
+    # Seed resolved backlog #17
+    r17 = mem.upsert_rsi_backlog_item(
+        fingerprint="fp_res_17",
+        title="Conclave Drama Timeline & Intervention Effects",
+        problem_statement="Timeline",
+        source="grand_architect",
+        priority=8,
+        suggested_files=["web/src/components/celestia/modules/ConclavesWorkspace.tsx", "tests/test_conclave_drama_timeline.py"],
+    )
+    mem.update_rsi_backlog_item(r17["id"], status="resolved")
+
+    # Seed duplicate open #24 sharing same title stem & test file
+    d24 = mem.upsert_rsi_backlog_item(
+        fingerprint="fp_dup_24",
+        title="Conclave Drama Timeline & Intervention Effects Visualizer",
+        problem_statement="Visualizer",
+        source="grand_architect",
+        priority=9,
+        suggested_files=["web/src/components/celestia/modules/ConclavesWorkspace.tsx", "tests/test_conclave_drama_timeline.py"],
+    )
+
+    # Seed 5 blocked items to verify oldest 2 auto-sweep down to 3
+    for i in range(5):
+        b = mem.upsert_rsi_backlog_item(
+            fingerprint=f"fp_blk_{i}",
+            title=f"Blocked Spec {i}",
+            problem_statement="Err",
+            source="grand_architect",
+            priority=7,
+            suggested_files=["core/shades.py"],
+        )
+        mem.update_rsi_backlog_item(b["id"], status="blocked")
+
+    producer = GrandArchitectProducer(repo_root=tmp_path, memory=mem)
+    reval = producer.revalidate_pile_against_head()
+    assert reval["pruned"] >= 3  # d24 + 2 oldest blocked items
+    assert mem.get_rsi_backlog_item(d24["id"])["status"] == "dismissed"
+    assert len(mem.list_rsi_backlog(status="blocked")) == 3
+
+    fresh = producer._discover_fresh_repo_targets("core/shades.py")
+    assert "web/src/components/celestia/modules/ConclavesWorkspace.tsx" in fresh["celestia_ui_fresh"]
+
+
+
