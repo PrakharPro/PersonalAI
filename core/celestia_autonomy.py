@@ -54,6 +54,7 @@ TURBO_POLITICAL_PULSE_COOLDOWN_S: Final[float] = 180.0
 TURBO_SOVEREIGN_STATECRAFT_COOLDOWN_S: Final[float] = 180.0
 TURBO_AUTO_REDEMPTION_COOLDOWN_S: Final[float] = 360.0
 TURBO_MEDIATION_COOLDOWN_S: Final[float] = 600.0
+_SOFT_CAP_ADVISORY_PREFIX: Final[str] = "Token Soft-Cap Advisory ->"
 
 
 def _now_iso() -> str:
@@ -182,8 +183,55 @@ class CelestiaBlackboard:
             items = raw.get("items") if isinstance(raw, Mapping) else raw
             if isinstance(items, list):
                 self._items = [dict(i) for i in items if isinstance(i, Mapping)][-self._max_items :]
+                self._compact_duplicate_advisories_locked()
         except Exception:
             logger.warning("Failed loading Celestia blackboard from %s", self._path, exc_info=True)
+
+    @staticmethod
+    def _advisory_dedupe_key(item: Mapping[str, Any]) -> str | None:
+        explicit = str(item.get("dedupe_key") or "").strip()
+        if explicit:
+            return explicit
+        author = str(item.get("author_id") or "").strip().lower()
+        title = str(item.get("title") or "").strip()
+        if author == "economy" and title.startswith(_SOFT_CAP_ADVISORY_PREFIX):
+            tgt = str(item.get("target_shade_id") or "").strip().lower()
+            if not tgt:
+                m = re.match(r"^Token Soft-Cap Advisory\s*->\s*([A-Za-z_]+)", title)
+                tgt = m.group(1).lower() if m else title[:60].lower()
+            return f"soft_cap_advisory:{tgt}"
+        return None
+
+    def _compact_duplicate_advisories_locked(self) -> int:
+        """Merge duplicate open/claimed advisories sharing a dedupe key, keeping the newest entry per key."""
+        latest_idx: dict[str, int] = {}
+        counts: dict[str, int] = {}
+        for idx, it in enumerate(self._items):
+            if str(it.get("status") or "open") not in ("open", "claimed"):
+                continue
+            dk = self._advisory_dedupe_key(it)
+            if not dk:
+                continue
+            latest_idx[dk] = idx
+            counts[dk] = counts.get(dk, 0) + max(1, int(it.get("occurrences") or 1))
+        if not latest_idx:
+            return 0
+        compacted: list[dict[str, Any]] = []
+        removed = 0
+        for idx, it in enumerate(self._items):
+            if str(it.get("status") or "open") in ("open", "claimed"):
+                dk = self._advisory_dedupe_key(it)
+                if dk:
+                    if latest_idx[dk] != idx:
+                        removed += 1
+                        continue
+                    it["dedupe_key"] = dk
+                    it["occurrences"] = counts[dk]
+            compacted.append(it)
+        if removed > 0:
+            self._items = compacted
+            self._persist_locked()
+        return removed
 
     def _persist_locked(self) -> None:
         try:
@@ -203,6 +251,7 @@ class CelestiaBlackboard:
         workspace_path: str = "",
         checkpoint_id: str | None = None,
         related_meeting_id: str | None = None,
+        dedupe_key: str | None = None,
     ) -> dict[str, Any]:
         clean_kind = str(kind or "finding").strip().lower()
         if clean_kind not in VALID_BB_KINDS:
@@ -213,6 +262,41 @@ class CelestiaBlackboard:
         raw_auth = str(author_id or "heavenly_principles").strip().lower()
         eff_author = "heavenly_principles" if raw_auth in ("heavenly_principles", "hp", "throne", "sovereign") else (_resolve_shade_token(raw_auth) or raw_auth)
         eff_target = _resolve_shade_token(target_shade_id) if target_shade_id else None
+        clean_title = " ".join(str(title or "").split()).strip()[:160] or "Untitled note"
+        clean_body = str(body or "").strip()[:1200]
+        probe = {
+            "author_id": eff_author,
+            "target_shade_id": eff_target,
+            "title": clean_title,
+            "dedupe_key": str(dedupe_key or "").strip(),
+        }
+        eff_dedupe = self._advisory_dedupe_key(probe)
+
+        if eff_dedupe:
+            with self._lock:
+                for idx in range(len(self._items) - 1, -1, -1):
+                    existing = self._items[idx]
+                    if str(existing.get("status") or "open") not in ("open", "claimed"):
+                        continue
+                    if self._advisory_dedupe_key(existing) == eff_dedupe:
+                        existing["ts"] = _now_iso()
+                        existing["title"] = clean_title
+                        existing["body"] = clean_body
+                        existing["priority"] = clean_prio
+                        existing["dedupe_key"] = eff_dedupe
+                        existing["occurrences"] = max(1, int(existing.get("occurrences") or 1)) + 1
+                        if workspace_path:
+                            existing["workspace_path"] = str(workspace_path).strip()
+                        if checkpoint_id:
+                            existing["checkpoint_id"] = str(checkpoint_id).strip()
+                        if related_meeting_id:
+                            existing["related_meeting_id"] = str(related_meeting_id).strip()
+                        updated = self._items.pop(idx)
+                        self._items.append(updated)
+                        self._persist_locked()
+                        snap = dict(updated)
+                        _emit_bus(self._event_bus, "celestia.blackboard.updated", {"action": "update", "item": snap})
+                        return snap
 
         item: dict[str, Any] = {
             "id": f"bb_{uuid.uuid4().hex[:8]}",
@@ -220,8 +304,8 @@ class CelestiaBlackboard:
             "kind": clean_kind,
             "author_id": eff_author,
             "target_shade_id": eff_target,
-            "title": " ".join(str(title or "").split()).strip()[:160] or "Untitled note",
-            "body": str(body or "").strip()[:1200],
+            "title": clean_title,
+            "body": clean_body,
             "priority": clean_prio,
             "status": "open",
             "claimed_by": None,
@@ -230,6 +314,9 @@ class CelestiaBlackboard:
             "checkpoint_id": str(checkpoint_id).strip() if checkpoint_id else None,
             "related_meeting_id": str(related_meeting_id).strip() if related_meeting_id else None,
         }
+        if eff_dedupe:
+            item["dedupe_key"] = eff_dedupe
+            item["occurrences"] = 1
         with self._lock:
             self._items.append(item)
             if len(self._items) > self._max_items:
@@ -909,9 +996,11 @@ class CelestiaAutonomyEngine:
             or ""
         ).strip()
 
-        # 1. Blackboard open actionable items routed to specific Shades (ignore read-only 'finding' receipts to prevent recursive loops)
+        # 1. Blackboard open actionable items routed to specific Shades (ignore read-only 'finding' receipts & soft-cap advisories)
         for it in self.blackboard.list_items(status="open", limit=40):
             if str(it.get("kind") or "finding").lower() == "finding":
+                continue
+            if str(it.get("title") or "").startswith(_SOFT_CAP_ADVISORY_PREFIX):
                 continue
             tgt = it.get("target_shade_id")
             if tgt in signals:
@@ -1080,7 +1169,9 @@ class CelestiaAutonomyEngine:
             if parl is not None and hasattr(parl, "evaluate_political_calculus"):
                 now_mono = time.monotonic()
                 for sid, sh_info in sh_map_r.items():
-                    if sid == "economy" or not isinstance(sh_info, Mapping) or sh_info.get("status") == "exiled":
+                    if not isinstance(sh_info, Mapping) or sh_info.get("status") == "exiled":
+                        continue
+                    if sid == "economy" and int(sh_info.get("merit_score") or 80) > 55:
                         continue
                     last_pol = float(self._last_political_pulse_by_shade.get(sid, 0.0) or 0.0)
                     if last_pol > 0.0 and (now_mono - last_pol) < self._political_pulse_cooldown_s:
@@ -1096,12 +1187,18 @@ class CelestiaAutonomyEngine:
                     action = str(calc.get("recommended_action") or "").strip()
                     target = str(calc.get("recommended_target") or "").strip()
                     rationale = str(calc.get("rationale") or "").strip()
+                    dramatic_arc = calc.get("dramatic_arc") if isinstance(calc.get("dramatic_arc"), Mapping) else {}
+                    arc_tag = (
+                        f" [Arc: {dramatic_arc.get('arc')}]"
+                        if str(dramatic_arc.get("arc") or "baseline") != "baseline"
+                        else ""
+                    )
                     if step == 2:
                         signals[sid].append(
                             {
                                 "kind": "political_throne_appeal",
                                 "summary": (
-                                    f"Step 2 Political Calculus recommends `{action or 'file_throne_complaint'}`"
+                                    f"Step 2 Political Calculus{arc_tag} recommends `{action or 'file_throne_complaint'}`"
                                     + (f" targeting `{target}`" if target else "")
                                     + (f": {rationale[:160]}" if rationale else "")
                                 ),
@@ -1110,6 +1207,7 @@ class CelestiaAutonomyEngine:
                                 "recommended_step": 2,
                                 "recommended_action": action or "file_throne_complaint",
                                 "recommended_target": target,
+                                "dramatic_arc": dict(dramatic_arc),
                                 "calculus": dict(calc),
                             }
                         )
@@ -1120,7 +1218,7 @@ class CelestiaAutonomyEngine:
                             {
                                 "kind": "political_lobby_conclave",
                                 "summary": (
-                                    f"Step 3 Political Calculus: 1 vote short — lobby swing voter(s) ({sw_lbl}) "
+                                    f"Step 3 Political Calculus{arc_tag}: 1 vote short — lobby swing voter(s) ({sw_lbl}) "
                                     f"via private `shade_meeting` for `{target or 'parliament_coalition'}`"
                                     + (f": {rationale[:120]}" if rationale else "")
                                 ),
@@ -1130,6 +1228,7 @@ class CelestiaAutonomyEngine:
                                 "swing_voters": swing_voters,
                                 "recommended_action": "shade_meeting",
                                 "recommended_target": target,
+                                "dramatic_arc": dict(dramatic_arc),
                                 "calculus": dict(calc),
                             }
                         )
@@ -1139,7 +1238,7 @@ class CelestiaAutonomyEngine:
                             {
                                 "kind": sig_kind,
                                 "summary": (
-                                    f"Step 4 Political Calculus: whip-count viable — invoke `{action or 'propose_parliament_bill'}`"
+                                    f"Step 4 Political Calculus{arc_tag}: whip-count viable — invoke `{action or 'propose_parliament_bill'}`"
                                     + (f" ({target})" if target else "")
                                     + (f": {rationale[:140]}" if rationale else "")
                                 ),
@@ -1148,6 +1247,7 @@ class CelestiaAutonomyEngine:
                                 "recommended_step": 4,
                                 "recommended_action": action or "propose_parliament_bill",
                                 "recommended_target": target,
+                                "dramatic_arc": dict(dramatic_arc),
                                 "calculus": dict(calc),
                             }
                         )
@@ -1267,6 +1367,14 @@ class CelestiaAutonomyEngine:
                     for v in (top_pol.get("swing_voters") or pol_calc.get("swing_voters") or [])
                     if str(v)
                 ]
+                pol_arc = top_pol.get("dramatic_arc") if isinstance(top_pol.get("dramatic_arc"), Mapping) else (
+                    pol_calc.get("dramatic_arc") if isinstance(pol_calc.get("dramatic_arc"), Mapping) else {}
+                )
+                arc_line = (
+                    f"\nActive Dramatic Arc: [{pol_arc.get('arc')}] {pol_arc.get('headline', '')}"
+                    if str(pol_arc.get("arc") or "baseline") != "baseline"
+                    else ""
+                )
                 pol_lines = "\n".join(f"- [{s['kind']}] {s['summary']}" for s in pol_signals[:3])
                 swing_line = f"\nTarget swing voters to lobby: {', '.join(f'@{v}' for v in swings)}." if swings else ""
                 prompt = (
@@ -1274,7 +1382,7 @@ class CelestiaAutonomyEngine:
                     "You are in Celestia's lean `political_escalation` lane (strict cap: 2 steps / 2 calls; "
                     "ONLY political and diplomatic tools are accessible — workspace tools are blocked).\n"
                     "Live 6-Factor Strategic Political Calculus:\n"
-                    f"{pol_lines}{swing_line}\n\n"
+                    f"{pol_lines}{arc_line}{swing_line}\n\n"
                     f"Recommended Step {rec_step} action: `{rec_action or 'political_calculus'}`"
                     + (f" (target: `{rec_target}`)" if rec_target else "")
                     + ".\nTake ONE focused diplomatic or parliamentary action aligned with this calculus "
@@ -2178,7 +2286,15 @@ class CelestiaAutonomyEngine:
             # Phase 3c: Autonomous Sovereign Statecraft (Self-Preservation, Coalition Fracturing & Baseline Restoration)
             if parliament is not None and hasattr(parliament, "evaluate_sovereign_threat"):
                 try:
+                    if hasattr(parliament, "regenerate_sovereign_capital"):
+                        parliament.regenerate_sovereign_capital(delta=10, scandal_decay=6)
                     now_sc = time.monotonic()
+                    now_wall = time.time()
+                    grace_s = (
+                        max(600.0, self._sovereign_statecraft_cooldown_s * 2.0)
+                        if self._sovereign_statecraft_cooldown_s > 0.0
+                        else 0.0
+                    )
                     threat = parliament.evaluate_sovereign_threat()
                     posture = str(threat.get("posture") or "secure")
                     sc_ready = (
@@ -2233,9 +2349,11 @@ class CelestiaAutonomyEngine:
                                     statecraft_actions.append(
                                         {"action": "offer_concession", "target": mod_t, "posture": posture}
                                     )
-                            if swings:
+                            if swings and int(parliament.get_crown_status().get("sovereign_capital", 100)) >= 28:
                                 targets_dc = swings[:2] if posture == "crisis" else swings[:1]
                                 for sw in targets_dc:
+                                    if int(parliament.get_crown_status().get("sovereign_capital", 100)) < 28:
+                                        break
                                     sh_sw = self._hp.get_shade(sw)
                                     if int(sh_sw.get("loyalty") or 0) >= 98 and int(sh_sw.get("resentment") or 0) == 0:
                                         continue
@@ -2250,16 +2368,42 @@ class CelestiaAutonomyEngine:
                                             {"action": "divide_and_conquer", "target": sw, "posture": posture}
                                         )
 
-                        # 3. Re-evaluate 0-token whip-counts post-rift; enact restorations ONLY when >= 3/5 viable!
+                        # 3. Re-evaluate 0-token whip-counts post-rift; enact restorations ONLY when >= 3/5 viable & past Constitutional Grace Window!
                         post_threat = parliament.evaluate_sovereign_threat()
                         rw = post_threat.get("restoration_whip") or {}
                         cw = post_threat.get("cap_restoration_whip") or {}
                         cd = post_threat.get("cap_drift") or {}
 
+                        active_laws_now = (
+                            parliament.list_active_laws()
+                            if hasattr(parliament, "list_active_laws")
+                            else []
+                        )
+                        charter_in_grace = False
+                        cap_law_in_grace = False
+                        if grace_s > 0.0:
+                            from core.celestia_parliament import CROWN_CHARTER_EFFECTS
+
+                            for lw in active_laws_now:
+                                if str(lw.get("sponsor_id") or "") not in SHADE_IDS:
+                                    continue
+                                ep = _parse_iso_epoch(str(lw.get("ts_enacted") or ""))
+                                if ep <= 0.0 or (now_wall - ep) >= grace_s:
+                                    continue
+                                ek = str(lw.get("effect_kind") or "")
+                                if ek in CROWN_CHARTER_EFFECTS:
+                                    charter_in_grace = True
+                                if ek in ("soft_cap_adjustment", "raise_or_abolish_soft_caps"):
+                                    cap_law_in_grace = True
+
                         if (
-                            int(post_threat.get("active_restraints_count") or 0) > 0
-                            or int(post_threat.get("crown_authority") or 100) < 85
-                        ) and str(rw.get("status") or "") == "viable":
+                            (
+                                int(post_threat.get("active_restraints_count") or 0) > 0
+                                or int(post_threat.get("crown_authority") or 100) < 85
+                            )
+                            and str(rw.get("status") or "") == "viable"
+                            and not charter_in_grace
+                        ):
                             rest_res = await parliament.execute_throne_counterplay(
                                 strategy="propose_restoration",
                                 brain=None,
@@ -2274,7 +2418,11 @@ class CelestiaAutonomyEngine:
                                     }
                                 )
 
-                        if (cd.get("inflated") or cd.get("soft_caps_abolished")) and str(cw.get("status") or "") == "viable":
+                        if (
+                            (cd.get("inflated") or cd.get("soft_caps_abolished"))
+                            and str(cw.get("status") or "") == "viable"
+                            and not cap_law_in_grace
+                        ):
                             base_run = int(cd.get("baseline_run_cap") or 120_000)
                             base_daily = int(cd.get("baseline_daily_cap") or 600_000)
                             cap_res = await parliament.propose_bill(
