@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Mapping
 import hashlib
 import html
 import io
 import json
 import logging
+import math
 import time
 import uuid
 from typing import Any, Awaitable, Callable
@@ -78,9 +80,21 @@ async def _default_observe(step: int, target_hwnd: int | None) -> dict[str, Any]
 
     cap_task = asyncio.to_thread(capture_screen_on_demand, target_hwnd=target_hwnd, max_dimension=1600, quality=78)
     uia_task = enumerate_uia_elements(max_elements=60, target_hwnd=target_hwnd)
-    cap, uia_objs = await asyncio.gather(cap_task, uia_task)
+    cap_res, uia_res = await asyncio.gather(cap_task, uia_task, return_exceptions=True)
+    if isinstance(cap_res, BaseException):
+        raise cap_res
+    if isinstance(uia_res, BaseException) and not isinstance(uia_res, Exception):
+        raise uia_res
+    if cap_res is None:
+        raise RuntimeError("Screen capture returned no frame")
+    cap = cap_res
+    if isinstance(uia_res, Exception):
+        logger.warning("UIA enumeration failed during computer-use observe: %s", uia_res)
+        uia_objs: list[Any] = []
+    else:
+        uia_objs = list(uia_res) if uia_res is not None else []
 
-    elements = [e.to_dict() for e in uia_objs]
+    elements = [e.to_dict() for e in uia_objs if e is not None and hasattr(e, "to_dict")]
     ocr_words: list[dict[str, Any]] = []
     ocr_text = ""
     try:
@@ -125,9 +139,23 @@ def _find_ocr_target_center(target: str, ocr_words: list[dict[str, Any]]) -> tup
 async def _default_act(plan: dict[str, Any], obs: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     from core.tools.gui_tools import _handle_gui_act
 
+    if not isinstance(plan, Mapping):
+        return {"ok": False, "action": "", "method": "invalid", "error": "plan must be a mapping"}
+    if not isinstance(obs, Mapping):
+        obs = {}
+
     action = str(plan.get("action") or "").strip().lower()
     if not action or action == "wait":
-        await asyncio.sleep(min(3.0, float(plan.get("seconds") or 0.5)))
+        raw_sec = plan.get("seconds")
+        sec = 0.5
+        if raw_sec is not None and not isinstance(raw_sec, bool):
+            try:
+                parsed_sec = float(raw_sec)
+                if math.isfinite(parsed_sec):
+                    sec = max(0.0, min(3.0, parsed_sec))
+            except (TypeError, ValueError):
+                sec = 0.5
+        await asyncio.sleep(sec)
         return {"ok": True, "action": "wait", "method": "sleep"}
 
     # 1) Browser RPC route if planner emits browser_* action
@@ -135,8 +163,13 @@ async def _default_act(plan: dict[str, Any], obs: dict[str, Any], ctx: ToolConte
         from core.tools.web_tools import _call_browser_rpc
 
         rpc_act = action[len("browser_") :]
-        res = await _call_browser_rpc(ctx, rpc_act, dict(plan))
-        return {"ok": res.ok, "action": action, "method": "browser_rpc", "output": res.output[:300]}
+        try:
+            res = await _call_browser_rpc(ctx, rpc_act, dict(plan))
+        except Exception as exc:
+            return {"ok": False, "action": action, "method": "browser_rpc", "error": f"{type(exc).__name__}: {exc}"}
+        if res is None:
+            return {"ok": False, "action": action, "method": "browser_rpc", "error": "browser RPC returned no result"}
+        return {"ok": res.ok, "action": action, "method": "browser_rpc", "output": str(res.output or "")[:300]}
 
     # 2) UIA element resolution -> OCR word center fallback -> explicit x/y
     gui_args: dict[str, Any] = {
@@ -174,8 +207,13 @@ async def _default_act(plan: dict[str, Any], obs: dict[str, Any], ctx: ToolConte
                 gui_args["x"], gui_args["y"] = ocr_xy
                 method = "ocr_word_center"
 
-    res = await _handle_gui_act(gui_args, ctx)
-    return {"ok": res.ok, "action": action, "method": method, "summary": res.summary, "output": res.output[:300]}
+    try:
+        res = await _handle_gui_act(gui_args, ctx)
+    except Exception as exc:
+        return {"ok": False, "action": action, "method": method, "error": f"{type(exc).__name__}: {exc}"}
+    if res is None:
+        return {"ok": False, "action": action, "method": method, "error": "gui_act returned no result"}
+    return {"ok": res.ok, "action": action, "method": method, "summary": res.summary, "output": str(res.output or "")[:300]}
 
 
 def _render_replay_html(goal: str, status: str, summary: str, steps: list[dict[str, Any]]) -> str:
@@ -256,7 +294,12 @@ class ComputerUseAgent:
     """Closed-loop Observe -> Plan -> Act -> Verify autonomous desktop/browser agent with Action Replay."""
 
     def __init__(self, *, post_act_delay_s: float = 0.25) -> None:
-        self._post_act_delay_s = max(0.0, float(post_act_delay_s))
+        if isinstance(post_act_delay_s, bool) or not isinstance(post_act_delay_s, (int, float)):
+            raise ValueError("post_act_delay_s must be a non-negative finite number")
+        delay = float(post_act_delay_s)
+        if not math.isfinite(delay) or delay < 0.0:
+            raise ValueError("post_act_delay_s must be a non-negative finite number")
+        self._post_act_delay_s = delay
 
     async def _plan_next_step(
         self,
@@ -269,6 +312,8 @@ class ComputerUseAgent:
     ) -> dict[str, Any]:
         if brain is None:
             return {"thought": "No planner brain attached.", "action": "done", "done": True, "summary": "No planner brain available."}
+        if not isinstance(obs, Mapping):
+            obs = {}
 
         compact_elements = [
             {k: e.get(k) for k in ("som_id", "name", "control_type", "value", "center") if e.get(k) not in (None, "")}
@@ -289,31 +334,41 @@ class ComputerUseAgent:
         }
 
         if callable(getattr(brain, "plan_step", None)):
-            res = brain.plan_step(prompt_payload, obs)
-            return await res if asyncio.iscoroutine(res) else dict(res)
+            try:
+                res = brain.plan_step(prompt_payload, obs)
+                if asyncio.iscoroutine(res):
+                    res = await res
+            except Exception as exc:
+                return {"thought": f"Planner failed: {exc}", "action": "error", "done": False, "error": f"{type(exc).__name__}: {exc}"}
+            if isinstance(res, Mapping):
+                return dict(res)
+            return {"thought": "Planner returned invalid structure.", "action": "done", "done": True, "summary": "Planner output invalid."}
 
         if hasattr(brain, "call_structured_json"):
-            resp = await brain.call_structured_json(
-                [
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are Kiri's autonomous Windows Computer-Use Agent. Return ONLY a JSON object:\n"
-                            '{"thought": "brief reasoning", "action": "click|double_click|right_click|type|set_value|hotkey|press|scroll|wait|done", '
-                            '"target": "optional UI element name or text", "som_id": null, "x": null, "y": null, '
-                            '"text": null, "keys": null, "scroll_delta": null, "done": false, "summary": ""}\n'
-                            "Set done=true once the goal is visually verified complete."
-                        ),
-                    },
-                    {"role": "user", "content": json.dumps(prompt_payload, ensure_ascii=False)},
-                ],
-                max_tokens=450,
-                timeout_s=25.0,
-                model_tier="agent",
-            )
-            data = resp.get("data") if isinstance(resp, dict) else resp
-            if isinstance(data, dict):
-                return data
+            try:
+                resp = await brain.call_structured_json(
+                    [
+                        {
+                            "role": "system",
+                            "content": (
+                                "You are Kiri's autonomous Windows Computer-Use Agent. Return ONLY a JSON object:\n"
+                                '{"thought": "brief reasoning", "action": "click|double_click|right_click|type|set_value|hotkey|press|scroll|wait|done", '
+                                '"target": "optional UI element name or text", "som_id": null, "x": null, "y": null, '
+                                '"text": null, "keys": null, "scroll_delta": null, "done": false, "summary": ""}\n'
+                                "Set done=true once the goal is visually verified complete."
+                            ),
+                        },
+                        {"role": "user", "content": json.dumps(prompt_payload, ensure_ascii=False)},
+                    ],
+                    max_tokens=450,
+                    timeout_s=25.0,
+                    model_tier="agent",
+                )
+            except Exception as exc:
+                return {"thought": f"Planner call failed: {exc}", "action": "error", "done": False, "error": f"{type(exc).__name__}: {exc}"}
+            data = resp.get("data") if isinstance(resp, Mapping) else resp
+            if isinstance(data, Mapping):
+                return dict(data)
         return {"thought": "Planner returned invalid structure.", "action": "done", "done": True, "summary": "Planner output invalid."}
 
     async def run_task(
@@ -334,7 +389,12 @@ class ComputerUseAgent:
         if not clean_goal:
             return {"ok": False, "status": "error", "error": "goal must not be empty.", "steps": []}
 
-        cap_steps = max(1, min(30, int(max_steps or 12)))
+        if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 1:
+            return {"ok": False, "status": "error", "error": "max_steps must be a positive integer.", "steps": []}
+        if target_hwnd is not None and (isinstance(target_hwnd, bool) or not isinstance(target_hwnd, int) or target_hwnd <= 0):
+            return {"ok": False, "status": "error", "error": "target_hwnd must be a positive integer.", "steps": []}
+
+        cap_steps = min(30, max_steps)
         do_observe = observe_fn or _default_observe
         ctx = tool_ctx or ToolContext(bus=bus, thread_id=thread_id, on_artifact=on_artifact)
 
@@ -357,12 +417,103 @@ class ComputerUseAgent:
 
             step_t0 = time.monotonic()
             # 1) OBSERVE
-            obs_before = current_obs if current_obs is not None else await do_observe(step_num, target_hwnd)
+            if current_obs is not None:
+                obs_before = current_obs
+            else:
+                try:
+                    raw_obs_before = await do_observe(step_num, target_hwnd)
+                except Exception as exc:
+                    status = "error"
+                    final_summary = f"Observe failed: {type(exc).__name__}: {exc}"
+                    err_entry = {
+                        "step": step_num,
+                        "thought": final_summary,
+                        "action": "error",
+                        "target": "",
+                        "ok": False,
+                        "verified_delta": False,
+                        "recovery_hint_used": recovery_hint or None,
+                        "elapsed_ms": int((time.monotonic() - step_t0) * 1000),
+                        "thumb_b64": "",
+                    }
+                    steps_log.append(err_entry)
+                    self._emit_step_event(bus, clean_goal, err_entry)
+                    break
+                if not isinstance(raw_obs_before, Mapping):
+                    status = "error"
+                    final_summary = "Observe returned invalid state."
+                    err_entry = {
+                        "step": step_num,
+                        "thought": final_summary,
+                        "action": "error",
+                        "target": "",
+                        "ok": False,
+                        "verified_delta": False,
+                        "recovery_hint_used": recovery_hint or None,
+                        "elapsed_ms": int((time.monotonic() - step_t0) * 1000),
+                        "thumb_b64": "",
+                    }
+                    steps_log.append(err_entry)
+                    self._emit_step_event(bus, clean_goal, err_entry)
+                    break
+                obs_before = dict(raw_obs_before)
             before_hash = _compute_state_hash(obs_before)
 
             # 2) PLAN
             used_hint = recovery_hint
-            plan = await self._plan_next_step(clean_goal, step_num, obs_before, steps_log, recovery_hint, brain)
+            try:
+                plan = await self._plan_next_step(clean_goal, step_num, obs_before, steps_log, recovery_hint, brain)
+            except Exception as exc:
+                status = "error"
+                final_summary = f"Plan failed: {type(exc).__name__}: {exc}"
+                err_entry = {
+                    "step": step_num,
+                    "thought": final_summary,
+                    "action": "error",
+                    "target": "",
+                    "ok": False,
+                    "verified_delta": False,
+                    "recovery_hint_used": used_hint or None,
+                    "elapsed_ms": int((time.monotonic() - step_t0) * 1000),
+                    "thumb_b64": _make_thumbnail_b64(obs_before.get("image_b64")),
+                }
+                steps_log.append(err_entry)
+                self._emit_step_event(bus, clean_goal, err_entry)
+                break
+            if not isinstance(plan, Mapping):
+                status = "error"
+                final_summary = "Planner returned invalid structure."
+                err_entry = {
+                    "step": step_num,
+                    "thought": final_summary,
+                    "action": "error",
+                    "target": "",
+                    "ok": False,
+                    "verified_delta": False,
+                    "recovery_hint_used": used_hint or None,
+                    "elapsed_ms": int((time.monotonic() - step_t0) * 1000),
+                    "thumb_b64": _make_thumbnail_b64(obs_before.get("image_b64")),
+                }
+                steps_log.append(err_entry)
+                self._emit_step_event(bus, clean_goal, err_entry)
+                break
+            if str(plan.get("action") or "").strip().lower() == "error" and plan.get("error"):
+                status = "error"
+                final_summary = str(plan.get("error") or plan.get("thought") or "Planner error.")
+                err_entry = {
+                    "step": step_num,
+                    "thought": str(plan.get("thought") or final_summary).strip(),
+                    "action": "error",
+                    "target": "",
+                    "ok": False,
+                    "verified_delta": False,
+                    "recovery_hint_used": used_hint or None,
+                    "elapsed_ms": int((time.monotonic() - step_t0) * 1000),
+                    "thumb_b64": _make_thumbnail_b64(obs_before.get("image_b64")),
+                }
+                steps_log.append(err_entry)
+                self._emit_step_event(bus, clean_goal, err_entry)
+                break
             thought = str(plan.get("thought") or "").strip()
             action = str(plan.get("action") or "wait").strip().lower()
             target_label = str(plan.get("target") or plan.get("name") or (f"som#{plan['som_id']}" if plan.get("som_id") is not None else "")).strip()
@@ -386,16 +537,55 @@ class ComputerUseAgent:
                 break
 
             # 3) ACT
-            if act_fn is not None:
-                act_res = await act_fn(plan, obs_before)
-            else:
-                act_res = await _default_act(plan, obs_before, ctx)
+            try:
+                if act_fn is not None:
+                    act_res = await act_fn(dict(plan), obs_before)
+                else:
+                    act_res = await _default_act(dict(plan), obs_before, ctx)
+            except Exception as exc:
+                act_res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
             if self._post_act_delay_s > 0 and act_fn is None:
                 await asyncio.sleep(self._post_act_delay_s)
 
             # 4) VERIFY
-            obs_after = await do_observe(step_num, target_hwnd)
+            try:
+                raw_obs_after = await do_observe(step_num, target_hwnd)
+            except Exception as exc:
+                status = "error"
+                final_summary = f"Post-action observe failed: {type(exc).__name__}: {exc}"
+                err_entry = {
+                    "step": step_num,
+                    "thought": final_summary,
+                    "action": action,
+                    "target": target_label,
+                    "ok": False,
+                    "verified_delta": False,
+                    "recovery_hint_used": used_hint or None,
+                    "elapsed_ms": int((time.monotonic() - step_t0) * 1000),
+                    "thumb_b64": _make_thumbnail_b64(obs_before.get("image_b64")),
+                }
+                steps_log.append(err_entry)
+                self._emit_step_event(bus, clean_goal, err_entry)
+                break
+            if not isinstance(raw_obs_after, Mapping):
+                status = "error"
+                final_summary = "Post-action observe returned invalid state."
+                err_entry = {
+                    "step": step_num,
+                    "thought": final_summary,
+                    "action": action,
+                    "target": target_label,
+                    "ok": False,
+                    "verified_delta": False,
+                    "recovery_hint_used": used_hint or None,
+                    "elapsed_ms": int((time.monotonic() - step_t0) * 1000),
+                    "thumb_b64": _make_thumbnail_b64(obs_before.get("image_b64")),
+                }
+                steps_log.append(err_entry)
+                self._emit_step_event(bus, clean_goal, err_entry)
+                break
+            obs_after = dict(raw_obs_after)
             after_hash = _compute_state_hash(obs_after)
             verified_delta = after_hash != before_hash
             current_obs = obs_after
@@ -496,18 +686,37 @@ def register_computer_use_tools(
     agent: ComputerUseAgent | None = None,
 ) -> ComputerUseAgent:
     """Register the `desktop_agent_run` closed-loop autonomous Computer-Use tool."""
+    if registry is None or not callable(getattr(registry, "register", None)):
+        raise ValueError("registry must be a valid ToolRegistry")
     cu_agent = agent or _GLOBAL_COMPUTER_USE_AGENT
 
     async def _handle_desktop_agent_run(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         goal = str(args.get("goal") or "").strip()
         if not goal:
             return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "goal is required."}), summary="empty goal")
-        try:
-            max_steps = max(1, min(30, int(args.get("max_steps") or 12)))
-        except (TypeError, ValueError):
+        raw_max_steps = args.get("max_steps")
+        if raw_max_steps is None:
             max_steps = 12
+        elif isinstance(raw_max_steps, bool) or not isinstance(raw_max_steps, int) or raw_max_steps < 1:
+            return ToolResult(
+                ok=False,
+                output=json.dumps({"ok": False, "error": "max_steps must be a positive integer."}),
+                summary="invalid max_steps",
+            )
+        else:
+            max_steps = min(30, raw_max_steps)
+
         raw_hwnd = args.get("target_hwnd")
-        hwnd = int(raw_hwnd) if isinstance(raw_hwnd, int) and raw_hwnd > 0 else None
+        if raw_hwnd is None:
+            hwnd = None
+        elif isinstance(raw_hwnd, bool) or not isinstance(raw_hwnd, int) or raw_hwnd <= 0:
+            return ToolResult(
+                ok=False,
+                output=json.dumps({"ok": False, "error": "target_hwnd must be a positive integer."}),
+                summary="invalid target_hwnd",
+            )
+        else:
+            hwnd = raw_hwnd
 
         res = await cu_agent.run_task(
             goal,

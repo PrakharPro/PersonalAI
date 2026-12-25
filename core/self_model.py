@@ -5,7 +5,7 @@ import re
 from typing import Any, Final
 
 from core.tools.mcp_client import parse_mcp_servers
-from core.tools.registry import ToolRegistry, ToolTier
+from core.tools.registry import ToolRegistry
 
 _CTRL_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]+")
 _SLASH_SHORTCUTS: Final[tuple[str, ...]] = (

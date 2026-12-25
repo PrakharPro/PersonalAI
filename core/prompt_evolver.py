@@ -9,7 +9,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Iterator
+from typing import Any, Callable, Iterator
 
 from core.bus import Event, Priority
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier

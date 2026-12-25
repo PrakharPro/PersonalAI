@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 import json
 import logging
+import math
 import os
 import sqlite3
 import subprocess
@@ -32,7 +34,12 @@ class CapabilitySentinel:
         history_path: Path | str = Path("data/sentinel_history.json"),
         bus: Any = None,
     ) -> None:
-        self._history_path = Path(history_path)
+        if isinstance(history_path, bool) or not isinstance(history_path, (str, Path)):
+            raise ValueError("history_path must be a valid non-empty path")
+        hp_str = str(history_path)
+        if not hp_str.strip() or "\x00" in hp_str:
+            raise ValueError("history_path must be a valid non-empty path")
+        self._history_path = Path(hp_str)
         self._bus = bus
         self._lock = threading.RLock()
         self._runs: list[dict[str, Any]] = []
@@ -57,9 +64,17 @@ class CapabilitySentinel:
     def _save_history_unlocked(self) -> None:
         self._history_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {"version": 1, "updated_at": time.time(), "runs": self._runs[-_MAX_HISTORY_RUNS:]}
-        tmp = self._history_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, self._history_path)
+        tmp = self._history_path.with_name(f".{self._history_path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+        try:
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self._history_path)
+        except Exception:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+            raise
 
     async def _probe_memory_recall(self, memory_store: Any) -> dict[str, Any]:
         t0 = time.monotonic()
@@ -70,7 +85,8 @@ class CapabilitySentinel:
                     return {"name": "memory_recall", "ok": True, "score": 100.0, "detail": f"Active memories: {cnt}", "ms": int((time.monotonic() - t0) * 1000)}
                 if callable(getattr(memory_store, "list_active_compact", None)):
                     items = await asyncio.to_thread(memory_store.list_active_compact, 5)
-                    return {"name": "memory_recall", "ok": True, "score": 100.0, "detail": f"Listed {len(items)} memories", "ms": int((time.monotonic() - t0) * 1000)}
+                    items_list = list(items) if items is not None else []
+                    return {"name": "memory_recall", "ok": True, "score": 100.0, "detail": f"Listed {len(items_list)} memories", "ms": int((time.monotonic() - t0) * 1000)}
             # Standalone SQLite FTS5 self-check
             def _fts_check() -> str:
                 conn = sqlite3.connect(":memory:")
@@ -94,12 +110,15 @@ class CapabilitySentinel:
             if experience_engine is not None:
                 snap = await asyncio.to_thread(experience_engine.get_graph_snapshot, 15)
                 fixes = await asyncio.to_thread(experience_engine.list_fixes, 5)
-                nodes = len(snap.get("nodes") or []) if isinstance(snap, dict) else 0
+                is_map = isinstance(snap, Mapping)
+                raw_nodes = snap.get("nodes") if is_map else None
+                nodes = len(raw_nodes) if isinstance(raw_nodes, (list, tuple, set)) else 0
+                fix_count = len(fixes) if isinstance(fixes, (list, tuple, set)) else 0
                 return {
                     "name": "experience_graph",
-                    "ok": isinstance(snap, dict),
-                    "score": 100.0 if isinstance(snap, dict) else 0.0,
-                    "detail": f"{nodes} graph nodes, {len(fixes)} learned fixes",
+                    "ok": is_map,
+                    "score": 100.0 if is_map else 0.0,
+                    "detail": f"{nodes} graph nodes, {fix_count} learned fixes",
                     "ms": int((time.monotonic() - t0) * 1000),
                 }
             return {"name": "experience_graph", "ok": True, "score": 100.0, "detail": "Experience engine standby", "ms": int((time.monotonic() - t0) * 1000)}
@@ -113,8 +132,32 @@ class CapabilitySentinel:
 
             if prompt_evolver is not None:
                 st = await asyncio.to_thread(prompt_evolver.get_status)
-                champs = st.get("champions") or []
-                doms = {c["domain"] for c in champs if float(c.get("fitness_score", 0.0)) > 0}
+                if not isinstance(st, Mapping):
+                    return {
+                        "name": "prompt_evolver",
+                        "ok": False,
+                        "score": 0.0,
+                        "detail": "Invalid evolver status response",
+                        "ms": int((time.monotonic() - t0) * 1000),
+                    }
+                raw_champs = st.get("champions")
+                champs = raw_champs if isinstance(raw_champs, (list, tuple)) else []
+                doms: set[str] = set()
+                for c in champs:
+                    if not isinstance(c, Mapping):
+                        continue
+                    dom = c.get("domain")
+                    if not isinstance(dom, str) or not dom.strip():
+                        continue
+                    raw_fit = c.get("fitness_score", 0.0)
+                    if isinstance(raw_fit, bool) or raw_fit is None:
+                        continue
+                    try:
+                        fit_val = float(raw_fit)
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(fit_val) and fit_val > 0.0:
+                        doms.add(dom)
                 ok = set(EVOLVER_DOMAINS).issubset(doms)
                 score = round(100.0 * (len(doms & set(EVOLVER_DOMAINS)) / float(len(EVOLVER_DOMAINS))), 1)
                 return {
@@ -134,7 +177,17 @@ class CapabilitySentinel:
             if tool_registry is None:
                 return {"name": "tool_registry", "ok": True, "score": 100.0, "detail": "ToolRegistry standby", "ms": int((time.monotonic() - t0) * 1000)}
             schemas = tool_registry.get_openai_tools(scope="chat")
-            names = {s["function"]["name"] for s in schemas if isinstance(s, dict) and isinstance(s.get("function"), dict)}
+            schema_list = schemas if isinstance(schemas, (list, tuple)) else []
+            names: set[str] = set()
+            for s in schema_list:
+                if not isinstance(s, Mapping):
+                    continue
+                fn = s.get("function")
+                if not isinstance(fn, Mapping):
+                    continue
+                name = fn.get("name")
+                if isinstance(name, str) and name:
+                    names.add(name)
             present_core = [t for t in _CORE_TOOL_SAMPLES if t in names]
             if len(present_core) == len(_CORE_TOOL_SAMPLES):
                 return {
@@ -162,7 +215,20 @@ class CapabilitySentinel:
             if immune_system is not None and callable(getattr(immune_system, "check_health", None)):
                 res = immune_system.check_health()
                 health = await res if asyncio.iscoroutine(res) else res
-                h_score = float(health.get("health_score", health.get("score", 100.0))) if isinstance(health, dict) else 100.0
+                if isinstance(health, Mapping):
+                    raw_score = health.get("health_score")
+                    if raw_score is None:
+                        raw_score = health.get("score")
+                    if raw_score is None:
+                        h_score = 100.0
+                    elif isinstance(raw_score, bool):
+                        return {"name": "immune_health", "ok": False, "score": 0.0, "detail": "Invalid immune health score", "ms": int((time.monotonic() - t0) * 1000)}
+                    else:
+                        h_score = float(raw_score)
+                        if not math.isfinite(h_score):
+                            return {"name": "immune_health", "ok": False, "score": 0.0, "detail": "Non-finite immune health score", "ms": int((time.monotonic() - t0) * 1000)}
+                else:
+                    h_score = 100.0
                 ok = h_score >= 50.0
                 return {
                     "name": "immune_health",
@@ -215,16 +281,25 @@ class CapabilitySentinel:
         """Run all 6 fast capability probes, detect regressions, persist history, and emit sentinel.run.finished."""
         _ = (indexer, foresight_engine)
         t0 = time.monotonic()
-        probes = list(
-            await asyncio.gather(
-                self._probe_memory_recall(memory_store),
-                self._probe_experience_graph(experience_engine),
-                self._probe_prompt_evolver(prompt_evolver),
-                self._probe_tool_registry(tool_registry),
-                self._probe_immune_health(immune_system),
-                self._probe_python_sandbox(),
-            )
+        probe_pairs = (
+            ("memory_recall", self._probe_memory_recall(memory_store)),
+            ("experience_graph", self._probe_experience_graph(experience_engine)),
+            ("prompt_evolver", self._probe_prompt_evolver(prompt_evolver)),
+            ("tool_registry", self._probe_tool_registry(tool_registry)),
+            ("immune_health", self._probe_immune_health(immune_system)),
+            ("python_sandbox", self._probe_python_sandbox()),
         )
+        raw_probes = await asyncio.gather(*(c for _, c in probe_pairs), return_exceptions=True)
+        probes: list[dict[str, Any]] = []
+        for (probe_name, _), res in zip(probe_pairs, raw_probes):
+            if isinstance(res, BaseException) and not isinstance(res, Exception):
+                raise res
+            if isinstance(res, Exception):
+                probes.append({"name": probe_name, "ok": False, "score": 0.0, "detail": f"Error: {res}", "ms": 0})
+            elif not isinstance(res, Mapping):
+                probes.append({"name": probe_name, "ok": False, "score": 0.0, "detail": "Invalid probe result", "ms": 0})
+            else:
+                probes.append(dict(res))
         total = len(probes)
         passed = sum(1 for p in probes if p.get("ok"))
         failed = total - passed
@@ -276,17 +351,19 @@ class CapabilitySentinel:
         return {"ok": not regression_detected, **run_record}
 
     def get_history(self, *, limit: int = 25) -> dict[str, Any]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("limit must be a positive integer")
         with self._lock:
             self._load_history_unlocked()
-            subset = self._runs[-max(1, int(limit)) :]
+            subset = self._runs[-limit:]
             latest = dict(subset[-1]) if subset else None
             trend = [
                 {
-                    "run_id": r["run_id"],
-                    "score": r["score"],
-                    "passed": r["passed"],
-                    "total": r["total"],
-                    "ts": r["ts"],
+                    "run_id": r.get("run_id"),
+                    "score": r.get("score"),
+                    "passed": r.get("passed"),
+                    "total": r.get("total"),
+                    "ts": r.get("ts"),
                 }
                 for r in subset
             ]
@@ -308,6 +385,8 @@ def register_sentinel_tools(
     sentinel: CapabilitySentinel | None = None,
 ) -> CapabilitySentinel:
     """Register `sentinel_run` and `sentinel_history` tools."""
+    if registry is None or not callable(getattr(registry, "register", None)):
+        raise ValueError("registry must be a valid ToolRegistry")
     sent = sentinel or get_capability_sentinel()
 
     async def _handle_run(_args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -326,7 +405,27 @@ def register_sentinel_tools(
         )
 
     async def _handle_history(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
-        lim = max(1, min(50, int(args.get("limit") or 25)))
+        raw_lim = args.get("limit")
+        if raw_lim is None:
+            lim = 25
+        elif isinstance(raw_lim, bool) or isinstance(raw_lim, float):
+            err = {"ok": False, "error": "limit must be a positive integer"}
+            return ToolResult(ok=False, output=json.dumps(err, ensure_ascii=False), summary="invalid limit")
+        elif isinstance(raw_lim, int):
+            lim = raw_lim
+        elif isinstance(raw_lim, str):
+            try:
+                lim = int(raw_lim.strip())
+            except ValueError:
+                err = {"ok": False, "error": "limit must be a positive integer"}
+                return ToolResult(ok=False, output=json.dumps(err, ensure_ascii=False), summary="invalid limit")
+        else:
+            err = {"ok": False, "error": "limit must be a positive integer"}
+            return ToolResult(ok=False, output=json.dumps(err, ensure_ascii=False), summary="invalid limit")
+        if lim < 1:
+            err = {"ok": False, "error": "limit must be a positive integer"}
+            return ToolResult(ok=False, output=json.dumps(err, ensure_ascii=False), summary="invalid limit")
+        lim = min(50, lim)
         hist = sent.get_history(limit=lim)
         return ToolResult(ok=True, output=json.dumps(hist, ensure_ascii=False), summary=f"sentinel history ({len(hist['runs'])} runs)")
 

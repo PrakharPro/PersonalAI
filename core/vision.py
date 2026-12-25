@@ -4,6 +4,7 @@ import asyncio
 import base64
 import ctypes
 import io
+import logging
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +22,8 @@ from plugins.senses._win32 import (
     is_window_visible_uncloaked,
 )
 from ui.protocol import COMPANION_WINDOW_TITLES
+
+logger = logging.getLogger(__name__)
 
 _IGNORED_COMPANION_TITLES = COMPANION_WINDOW_TITLES
 _MIN_WINDOW_SPAN_PX = 32
@@ -446,7 +449,11 @@ async def capture_annotated_som(
     """Capture screen/window/region + <25ms UIA elements and render aligned Set-of-Mark badges."""
     from core.vision_som import enumerate_uia_elements, render_som_overlay
 
-    eff_hwnd = int(target_hwnd) if isinstance(target_hwnd, int) and target_hwnd > 0 else get_foreground_hwnd()
+    eff_hwnd = (
+        int(target_hwnd)
+        if isinstance(target_hwnd, int) and not isinstance(target_hwnd, bool) and target_hwnd > 0
+        else get_foreground_hwnd()
+    )
     info = get_window_info(eff_hwnd) if eff_hwnd else None
     if info is not None and info.title in _IGNORED_COMPANION_TITLES:
         eff_hwnd = 0
@@ -475,7 +482,19 @@ async def capture_annotated_som(
         max_elements=max_elements,
         target_hwnd=eff_hwnd or None,
     )
-    cap, elements = await asyncio.gather(cap_task, uia_task)
+    cap_res, uia_res = await asyncio.gather(cap_task, uia_task, return_exceptions=True)
+    if isinstance(cap_res, BaseException):
+        raise cap_res
+    if isinstance(uia_res, BaseException) and not isinstance(uia_res, Exception):
+        raise uia_res
+    if cap_res is None:
+        raise RuntimeError("Screen capture returned no frame")
+    cap = cap_res
+    if isinstance(uia_res, Exception):
+        logger.warning("UIA enumeration failed during capture_annotated_som: %s", uia_res)
+        elements: list[Any] = []
+    else:
+        elements = list(uia_res) if uia_res is not None else []
     img_bytes = cap.raw_bytes or base64.b64decode(cap.b64_jpeg)
     annotated_b64 = await asyncio.to_thread(
         render_som_overlay,
@@ -529,13 +548,18 @@ async def extract_screen_ocr(
             )
         else:
             cap = await asyncio.to_thread(capture_screen_on_demand, target_hwnd=target_hwnd)
+        if cap is None:
+            return {"ok": False, "error": "Screen capture failed", "text": "", "words": []}
         req["image_b64"] = cap.b64_jpeg
         origin_x = cap.origin_x
         origin_y = cap.origin_y
         inv_sx = (1.0 / cap.scale_x) if cap.scale_x > 0 else 1.0
         inv_sy = (1.0 / cap.scale_y) if cap.scale_y > 0 else 1.0
 
-    resp = await request_warm_vision_daemon(req, timeout_s=timeout_s)
+    try:
+        resp = await request_warm_vision_daemon(req, timeout_s=timeout_s)
+    except Exception as exc:
+        return {"ok": False, "error": f"OCR daemon error: {exc}", "text": "", "words": []}
     if not isinstance(resp, dict) or not resp.get("ok"):
         err_msg = str((resp or {}).get("error") or "OCR daemon unavailable")
         return {"ok": False, "error": err_msg, "text": "", "words": []}

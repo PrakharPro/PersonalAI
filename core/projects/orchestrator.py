@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import threading
 import time
 from typing import Any, Literal
 import uuid
@@ -123,6 +124,16 @@ def _format_version(ver: tuple[int, int, int] | None) -> str:
     return f"{ver[0]}.{ver[1]}.{ver[2]}"
 
 
+def _strip_win_extended_prefix(path: Path) -> Path:
+    """Strip Windows extended-length prefix (`\\\\?\\`) that Git for Windows rejects in `worktree add`."""
+    raw = str(path)
+    if raw.startswith("\\\\?\\UNC\\"):
+        return Path("\\\\" + raw[8:])
+    if raw.startswith("\\\\?\\"):
+        return Path(raw[4:])
+    return path
+
+
 def _classify_jail_error(exc: Exception) -> str:
     msg = str(exc).lower()
     if "no [projects.roots]" in msg or "no project roots" in msg:
@@ -173,7 +184,7 @@ class ProjectOrchestrator:
         self.state = state
         self.brain = brain
         self.rsi_orchestrator = rsi_orchestrator
-        self.data_dir = Path(data_dir).resolve(strict=False)
+        self.data_dir = _strip_win_extended_prefix(Path(data_dir).resolve(strict=False))
         self._custom_session_factory = session_factory
         self._now_utc_provider = now_utc_provider
         self._command_prefix = [str(p) for p in command_prefix] if command_prefix is not None else None
@@ -186,6 +197,7 @@ class ProjectOrchestrator:
         self._guards: dict[int, ProcessTreeGuard] = {}
         self._project_locks: dict[int, asyncio.Lock] = {}
         self._project_merge_locks: dict[int, asyncio.Lock] = {}
+        self._worktree_dir_lock = threading.Lock()
         self._verifier = ProjectVerifier(max_parallel=max(1, min(4, int(config.max_concurrent_runs))))
         self._create_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._concurrency_sem: asyncio.Semaphore | None = None
@@ -259,6 +271,7 @@ class ProjectOrchestrator:
         return True
 
     def _create_project_worktree_sync(self, project_dir: Path, *, project_id: int, run_id: int) -> tuple[Path, str, str]:
+        project_dir = _strip_win_extended_prefix(Path(project_dir))
         sha_proc = run_git_sync(project_dir, ["rev-parse", "HEAD"])
         if sha_proc.returncode != 0 or not sha_proc.stdout.strip():
             run_git_sync(project_dir, ["add", "-A"])
@@ -271,12 +284,13 @@ class ProjectOrchestrator:
             raise RuntimeError(f"git rev-parse HEAD failed in {project_dir}: {sha_proc.stderr.strip()}")
         base_sha = sha_proc.stdout.strip()
         branch_name = f"kiri/task-{run_id}"
-        wt_parent = (self.data_dir / "project_worktrees" / f"project_{project_id}").resolve()
-        wt_parent.mkdir(parents=True, exist_ok=True)
-        git_dir = project_dir / ".git"
-        if git_dir.is_dir():
-            (git_dir / "worktrees").mkdir(parents=True, exist_ok=True)
-        wt_path = (wt_parent / f"run_{run_id}").resolve()
+        with self._worktree_dir_lock:
+            wt_parent = _strip_win_extended_prefix((self.data_dir / "project_worktrees" / f"project_{project_id}").resolve())
+            wt_parent.mkdir(parents=True, exist_ok=True)
+            git_dir = project_dir / ".git"
+            if git_dir.is_dir():
+                (git_dir / "worktrees").mkdir(parents=True, exist_ok=True)
+            wt_path = _strip_win_extended_prefix(wt_parent / f"run_{run_id}")
         if wt_path.exists():
             run_git_sync(project_dir, ["worktree", "remove", "--force", str(wt_path)])
             if wt_path.exists():
@@ -286,10 +300,23 @@ class ProjectOrchestrator:
             if proc.returncode == 0:
                 break
             err_txt = (proc.stderr or proc.stdout).strip().lower()
-            if not any(tok in err_txt for tok in ("could not create leading directories", "file exists", "unable to create", "index.lock", "already exists")):
+            if not any(
+                tok in err_txt
+                for tok in (
+                    "could not create leading directories",
+                    "file exists",
+                    "unable to create",
+                    "index.lock",
+                    "already exists",
+                    "failed to read",
+                    "commondir",
+                    "is already used by worktree",
+                )
+            ):
                 break
             if wt_path.exists():
                 shutil.rmtree(wt_path, ignore_errors=True)
+            run_git_sync(project_dir, ["worktree", "prune"])
             time.sleep(0.10 * (_attempt + 1))
             proc = run_git_sync(project_dir, ["worktree", "add", "-B", branch_name, str(wt_path), base_sha], timeout_s=45.0)
         if proc.returncode != 0:

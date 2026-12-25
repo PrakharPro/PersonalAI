@@ -222,6 +222,10 @@ async def test_v11_playwright_shades_e2e(tmp_path: Path) -> None:
     from core.loader import PluginContext
     from plugins.reactions.avatar_ws import AvatarWsReaction
 
+    web_dist_dir = Path(__file__).resolve().parent.parent / "web" / "dist"
+    if not (web_dist_dir / "index.html").is_file():
+        pytest.skip("web/dist not built")
+
     pw = pytest.importorskip("playwright.async_api")
     wctx, mem, bus = _make_wctx(tmp_path, repo_root=tmp_path)
     mem.append_thread_message("default", role="user", content="ping")
