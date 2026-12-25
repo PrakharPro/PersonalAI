@@ -264,7 +264,10 @@ class RSIScout:
             "READ-ONLY CAMPAIGN SCOUT (PLAN MODE — DO NOT EDIT ANY FILES).\n\n"
             f"{_SCOUT_SYSTEM_PROMPT}\n\n"
             f"Inspect the repository read-only and identify up to {eff_max} concrete, file-disjoint upgrades. "
-            "Do NOT inspect `.git` or `.env*`.\n\n"
+            "CRITICAL: You are in read-only PLAN mode where `run_command` and shell/terminal commands are strictly "
+            "forbidden and immediately terminate your turn with an empty response. NEVER invoke `run_command` or any "
+            "shell command — use ONLY read-only file inspection tools (e.g., `read_file`) or synthesize directly from "
+            "`open_backlog_items` and `telemetry`. Do NOT inspect `.git` or `.env*`.\n\n"
             f"Context:\n{json.dumps(user_payload, ensure_ascii=True)}"
         )
 
@@ -272,9 +275,24 @@ class RSIScout:
             sess = self._create_scout_session()
             async with sess:
                 turn_res = await sess.send_turn(scout_prompt)
-            if turn_res.status != "success":
-                raise RuntimeError(turn_res.error or f"AGY scout returned status={turn_res.status!r}")
-            raw_data = extract_json_dict(str(turn_res.response or ""))
+                if turn_res.status != "success":
+                    raise RuntimeError(turn_res.error or f"AGY scout returned status={turn_res.status!r}")
+                raw_data = extract_json_dict(str(turn_res.response or ""))
+                if raw_data is None:
+                    logger.warning(
+                        "AGY RSIScout returned empty/non-JSON response (steps=%d, tool_errors=%d); sending JSON-only recovery turn.",
+                        len(getattr(turn_res, "step_updates", ()) or ()),
+                        len(getattr(turn_res, "tool_error_steps", ()) or ()),
+                    )
+                    retry_res = await sess.send_turn(
+                        "Do NOT call `run_command` or any tools. Output ONLY the single raw JSON object "
+                        "matching the required schema (`{\"no_upgrade_needed\": false, \"proposals\": [...]}`) "
+                        "grounded in the files you already read and `open_backlog_items`. No markdown fences or prose."
+                    )
+                    if retry_res.status == "success":
+                        raw_data = extract_json_dict(str(retry_res.response or ""))
+            if raw_data is None and self.config.enable_native_fallback and self.brain is not None:
+                raise RuntimeError("AGY scout returned empty or non-JSON response after recovery turn.")
         except Exception as agy_exc:
             if not (self.config.enable_native_fallback and self.brain is not None):
                 raise
