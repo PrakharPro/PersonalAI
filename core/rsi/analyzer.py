@@ -238,9 +238,18 @@ class RSIAnalyzer:
             except Exception:
                 snapshot_clean = {}
 
+        from core.rsi.capability_scorecard import compute_capability_scorecard
+
+        scorecard = await asyncio.to_thread(
+            compute_capability_scorecard,
+            memory=self.memory,
+            tool_failures_7d=len(tool_failures),
+        )
+
         return {
             "activity_log_7d": activity_lines[:40],
             "recent_tool_failures": tool_failures[:20],
             "trusted_user_chat_turns": trusted_user_turns[:25],
             "self_inspect": snapshot_clean,
+            "capability_scorecard": scorecard,
         }

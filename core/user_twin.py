@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
@@ -160,6 +161,7 @@ class UserTwinEngine:
 
         self._rules: list[dict[str, Any]] = []
         self._recent_turns: deque[dict[str, Any]] = deque(maxlen=MAX_RECENT_TURNS)
+        self._steward_feedback: dict[str, dict[str, int]] = {}
         self._stats: dict[str, int] = {
             "turns_observed": 0,
             "clean_wins": 0,
@@ -167,6 +169,8 @@ class UserTwinEngine:
             "file_rewrite_deltas": 0,
             "epistemic_catches": 0,
             "sycophancy_vetoes": 0,
+            "distillations_run": 0,
+            "steward_feedback_observed": 0,
         }
         self._recent_runtime_error_ts: float = 0.0
         self._unsubs: list[Callable[[], None]] = []
@@ -216,6 +220,15 @@ class UserTwinEngine:
                 return
             if isinstance(raw.get("rules"), list):
                 self._rules = [dict(r) for r in raw["rules"] if isinstance(r, Mapping)][-MAX_TWIN_RULES:]
+            if isinstance(raw.get("steward_feedback"), Mapping):
+                self._steward_feedback = {
+                    str(k): {
+                        "accepted": max(0, int(v.get("accepted") or 0)),
+                        "dismissed": max(0, int(v.get("dismissed") or 0)),
+                    }
+                    for k, v in raw["steward_feedback"].items()
+                    if isinstance(v, Mapping)
+                }
             if isinstance(raw.get("stats"), Mapping):
                 for k in self._stats:
                     if k in raw["stats"]:
@@ -227,6 +240,7 @@ class UserTwinEngine:
         with self._lock:
             payload = {
                 "rules": list(self._rules[-MAX_TWIN_RULES:]),
+                "steward_feedback": {k: dict(v) for k, v in self._steward_feedback.items()},
                 "stats": dict(self._stats),
                 "updated_at": self._now_iso(),
             }
@@ -554,6 +568,192 @@ class UserTwinEngine:
         self._emit("user_twin.reset", {})
         return {"ok": True, "status": self.get_status()}
 
+    def observe_steward_feedback(self, proposal_kind: str, *, accepted: bool) -> dict[str, Any]:
+        """Learn user proactivity preferences from Steward proposal approvals and dismissals."""
+        kind = str(proposal_kind or "generic").strip().lower()
+        if not kind:
+            return {"ok": False, "error": "empty_kind"}
+        with self._lock:
+            bucket = self._steward_feedback.setdefault(kind, {"accepted": 0, "dismissed": 0})
+            if accepted:
+                bucket["accepted"] = int(bucket.get("accepted", 0)) + 1
+            else:
+                bucket["dismissed"] = int(bucket.get("dismissed", 0)) + 1
+            self._stats["steward_feedback_observed"] = int(self._stats.get("steward_feedback_observed", 0)) + 1
+            acc = int(bucket["accepted"])
+            dis = int(bucket["dismissed"])
+        self._persist()
+
+        label = kind.replace("_", " ")
+        learned: dict[str, Any] | None = None
+        if dis >= 2 and dis >= acc * 2:
+            res = self.upsert_rule(
+                f"Suppress proactive '{label}' nudges unless critical — user consistently dismisses them.",
+                domain="steward",
+                source="steward_feedback",
+                weight=0.78,
+            )
+            if res.get("ok"):
+                learned = res.get("rule")
+        elif acc >= 2 and acc > dis:
+            res = self.upsert_rule(
+                f"User values proactive '{label}' assistance and approves it consistently.",
+                domain="steward",
+                source="steward_feedback",
+                weight=0.76,
+            )
+            if res.get("ok"):
+                learned = res.get("rule")
+        return {"ok": True, "kind": kind, "accepted": acc, "dismissed": dis, "rule": learned}
+
+    async def distill_behavioral_profile(
+        self,
+        *,
+        recall_engine: Any = None,
+        memory_store: Any = None,
+        steward_engine: Any = None,
+        use_llm: bool = True,
+    ) -> dict[str, Any]:
+        """Synthesize standing user behavioral rules from Temporal Recall, Chat History, and Steward Feedback."""
+        recall = recall_engine or self._resolve(None, "recall_engine")
+        mem = memory_store or self._resolve(None, "memory", "memory_store")
+        steward = steward_engine or self._resolve(None, "steward_engine")
+
+        candidates: list[tuple[str, str]] = []  # (rule_text, domain)
+        evidence_lines: list[str] = []
+
+        # 1. Temporal Recall: top apps & recurring research domains (7-day window)
+        if recall is not None and hasattr(recall, "summarize_activity"):
+            try:
+                rec_sum = await asyncio.to_thread(recall.summarize_activity, 168.0)
+                if isinstance(rec_sum, Mapping):
+                    top_apps = [
+                        str(a.get("app") or a.get("name") or "").strip() if isinstance(a, Mapping) else str(a).strip()
+                        for a in (rec_sum.get("top_apps") or [])[:5]
+                    ]
+                    top_apps = [a for a in top_apps if a]
+                    top_doms = [
+                        str(d.get("domain") or d.get("name") or "").strip() if isinstance(d, Mapping) else str(d).strip()
+                        for d in (rec_sum.get("top_domains") or [])[:4]
+                    ]
+                    top_doms = [d for d in top_doms if d]
+                    if top_apps:
+                        evidence_lines.append(f"Top apps (7d): {', '.join(top_apps[:4])}")
+                        if any(tok in " ".join(top_apps).lower() for tok in ("code", "cursor", "antigravity", "terminal", "powershell", "godot", "blender")):
+                            candidates.append(
+                                (
+                                    f"User's primary workspace stack includes {', '.join(top_apps[:3])}; bias defaults toward engineering & technical clarity.",
+                                    "coding",
+                                )
+                            )
+                    if top_doms:
+                        evidence_lines.append(f"Recurring domains (7d): {', '.join(top_doms[:4])}")
+            except Exception:
+                logger.debug("UserTwin recall distillation skipped", exc_info=True)
+
+        # 2. Chat history: communication style (brevity, directness, planning cues)
+        if mem is not None and (hasattr(mem, "list_trusted_user_chat_turns") or hasattr(mem, "list_chat_messages")):
+            try:
+                turns: list[Any] = []
+                if hasattr(mem, "list_trusted_user_chat_turns"):
+                    turns = list(await asyncio.to_thread(mem.list_trusted_user_chat_turns, limit=40, days=14) or [])
+                if not turns and hasattr(mem, "list_chat_messages"):
+                    turns = list(await asyncio.to_thread(mem.list_chat_messages, limit=40) or [])
+                user_msgs = [
+                    str(t.get("content") or "").strip()
+                    for t in turns
+                    if isinstance(t, Mapping) and str(t.get("role") or "").lower() == "user" and str(t.get("content") or "").strip()
+                ]
+                if len(user_msgs) >= 3:
+                    lengths = sorted(len(m) for m in user_msgs)
+                    med_len = lengths[len(lengths) // 2]
+                    evidence_lines.append(f"Chat turns (14d): {len(user_msgs)}, median_len={med_len} chars")
+                    if med_len <= 95:
+                        candidates.append(
+                            (
+                                "User communicates tersely and directly; keep replies crisp, action-first, and free of filler.",
+                                "general",
+                            )
+                        )
+                    joined_low = "\n".join(user_msgs).lower()
+                    if joined_low.count("plan") >= 2 or "/plan" in joined_low:
+                        candidates.append(
+                            (
+                                "User likes structured plans before big architectural changes; propose concise concrete options before large refactors.",
+                                "coding",
+                            )
+                        )
+                    if any(kw in joined_low for kw in ("without me explicitly telling", "handle my system", "autonom")):
+                        candidates.append(
+                            (
+                                "User wants proactive, autonomous system stewardship rather than waiting to be prompted for routine maintenance.",
+                                "steward",
+                            )
+                        )
+            except Exception:
+                logger.debug("UserTwin chat distillation skipped", exc_info=True)
+
+        # 3. Steward proposal acceptance vs dismissal telemetry
+        if steward is not None and hasattr(steward, "get_status"):
+            try:
+                sst = steward.get_status() or {}
+                s_stats = sst.get("stats") if isinstance(sst.get("stats"), Mapping) else {}
+                app_n = int(s_stats.get("proposals_approved") or 0)
+                dis_n = int(s_stats.get("proposals_dismissed") or 0)
+                if app_n + dis_n > 0:
+                    evidence_lines.append(f"Steward proposals: approved={app_n}, dismissed={dis_n}")
+            except Exception:
+                pass
+        with self._lock:
+            fb_copy = {k: dict(v) for k, v in self._steward_feedback.items()}
+        for k_fb, counts in fb_copy.items():
+            acc = int(counts.get("accepted") or 0)
+            dis = int(counts.get("dismissed") or 0)
+            lbl = k_fb.replace("_", " ")
+            if dis >= 2 and dis >= acc * 2:
+                candidates.append(
+                    (f"Suppress proactive '{lbl}' nudges unless critical — user consistently dismisses them.", "steward")
+                )
+            elif acc >= 2 and acc > dis:
+                candidates.append(
+                    (f"User values proactive '{lbl}' assistance and approves it consistently.", "steward")
+                )
+
+        # 4. Optional Key-2 LLM synthesis rule when evidence is rich
+        if use_llm and evidence_lines and self._resolve(self._brain, "brain") is not None:
+            llm_prompt = (
+                "Distill ONE concise (<22 words) standing user behavioral rule from this 14-day telemetry. "
+                "Output ONLY the imperative rule sentence (never weaken verification or truthfulness):\n"
+                + "\n".join(f"- {ln}" for ln in evidence_lines[:6])
+            )
+            fallback_rule = candidates[0][0] if candidates else ""
+            if fallback_rule:
+                distilled = await self._distill_rule_on_key2(llm_prompt, fallback_rule)
+                if distilled and distilled != fallback_rule:
+                    candidates.append((distilled, "general"))
+
+        applied: list[dict[str, Any]] = []
+        vetoed = 0
+        for rule_txt, dom in candidates[:5]:
+            res = self.upsert_rule(rule_txt, domain=dom, source="behavioral_distillation", weight=0.76)
+            if res.get("ok") and isinstance(res.get("rule"), Mapping):
+                applied.append(dict(res["rule"]))
+            elif res.get("vetoed"):
+                vetoed += 1
+
+        with self._lock:
+            self._stats["distillations_run"] = int(self._stats.get("distillations_run", 0)) + 1
+        self._persist()
+        out = {
+            "ok": True,
+            "rules_upserted": len(applied),
+            "vetoed": vetoed,
+            "evidence": evidence_lines,
+            "rules": applied,
+        }
+        self._emit("user_twin.distilled", out)
+        return out
+
     def get_status(self) -> dict[str, Any]:
         now_ts = float(self._clock())
         with self._lock:
@@ -571,6 +771,7 @@ class UserTwinEngine:
                 "rules": rules_out,
                 "active_directive": self.get_turn_directive("general"),
                 "survival_rate": survival_rate,
+                "steward_feedback": {k: dict(v) for k, v in self._steward_feedback.items()},
                 "stats": dict(self._stats),
             }
 
@@ -586,7 +787,7 @@ def register_user_twin_tools(registry: ToolRegistry, twin: UserTwinEngine) -> No
             summary=f"User Twin ({len(st['rules'])} rules, survival={st['survival_rate']:.0%})",
         )
 
-    async def _twin_manage(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
+    async def _twin_manage(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         action = str(args.get("action") or "").strip().lower()
         if action == "add":
             res = twin.upsert_rule(
@@ -599,6 +800,8 @@ def register_user_twin_tools(registry: ToolRegistry, twin: UserTwinEngine) -> No
             res = twin.pin_rule(str(args.get("id") or ""), pinned=(action == "pin"))
         elif action == "forget":
             res = twin.forget_rule(str(args.get("id") or ""))
+        elif action == "distill":
+            res = await twin.distill_behavioral_profile(memory_store=ctx.memory)
         elif action == "reset":
             res = twin.reset()
         else:
@@ -622,11 +825,11 @@ def register_user_twin_tools(registry: ToolRegistry, twin: UserTwinEngine) -> No
     registry.register(
         ToolSpec(
             name="user_twin_manage",
-            description="Add, pin, unpin, forget, or reset learned Counterfactual User Twin taste & invariant rules.",
+            description="Add, pin, unpin, forget, distill from history/recall, or reset learned Counterfactual User Twin taste & invariant rules.",
             parameters={
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["add", "pin", "unpin", "forget", "reset"]},
+                    "action": {"type": "string", "enum": ["add", "pin", "unpin", "forget", "distill", "reset"]},
                     "id": {"type": "string"},
                     "text": {"type": "string"},
                     "domain": {"type": "string"},

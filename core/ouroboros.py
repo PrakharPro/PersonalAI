@@ -310,10 +310,25 @@ class OuroborosEngine:
                         idx_res = {}
                     if isinstance(idx_res, Mapping):
                         indexed_files = int(idx_res.get("indexed_files", 0) or 0)
+
+                user_twin = self._resolve(None, "user_twin")
+                twin_rules_upserted = 0
+                if user_twin is not None and hasattr(user_twin, "distill_behavioral_profile"):
+                    try:
+                        tw_res = await user_twin.distill_behavioral_profile(
+                            recall_engine=recall,
+                            memory_store=memory_store,
+                            steward_engine=self._resolve(None, "steward_engine"),
+                        )
+                        if isinstance(tw_res, Mapping):
+                            twin_rules_upserted = int(tw_res.get("rules_upserted") or 0)
+                    except Exception:
+                        pass
                 phases["digest"] = {
                     "status": "completed",
                     "facts_linked": facts_linked,
                     "indexed_files": indexed_files,
+                    "twin_rules_upserted": twin_rules_upserted,
                     "duration_ms": int((time.monotonic() - p1_t0) * 1000),
                 }
             except Exception as exc:

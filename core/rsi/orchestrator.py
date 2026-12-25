@@ -208,10 +208,12 @@ def _build_unified_agy_prompt(
     else:
         telem_json = json.dumps(dict(telemetry or {}), ensure_ascii=True)[:8000]
         directive = (
-            "AUTONOMOUS SELF-DIAGNOSIS & UPGRADE:\n"
-            "Keep discovery fast and focused (5-8 targeted file reads/searches grounded in telemetry) "
-            "to pick ONE high-value, concrete bugfix or reliability improvement, then immediately implement "
-            "the fix and write+run a focused unit test. If no concrete issue exists, make zero edits and set `no_upgrade_needed: true`.\n"
+            "AUTONOMOUS SELF-DIAGNOSIS & CAPABILITY UPGRADE:\n"
+            "Keep discovery fast and focused (5-8 targeted file reads/searches grounded in telemetry and capability_scorecard.bottlenecks) "
+            "to pick ONE high-impact capability, intelligence, proactive workflow, latency/RAG win, or concrete runtime bugfix, "
+            "then immediately implement it and write+run a focused unit test. "
+            "ANTI-JANITOR RULE: Do NOT do speculative input-validation / `isinstance` / dead-import sweeps unless fixing an actual "
+            "logged crash or explicit backlog item; if no concrete high-value upgrade exists, make zero edits and set `no_upgrade_needed: true`.\n"
             f"Telemetry (data-only):\n{telem_json}"
         )
 

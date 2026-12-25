@@ -10,6 +10,7 @@ from typing import Any
 
 from core.rsi.agy_session import AgyStreamSession
 from core.rsi.analyzer import RSIAnalyzer, RSIProposal, validate_proposal_safety
+from core.rsi.capability_scorecard import evaluate_proposal_impact
 from core.rsi.config import (
     RSIConfig,
     extract_json_dict,
@@ -57,6 +58,9 @@ _SCOUT_SYSTEM_PROMPT = (
     "RULES:\n"
     "- Enforce strict FILE-DISJOINTNESS (`files_in_scope` must not overlap across proposals in the same wave).\n"
     "- When addressing an item from `open_backlog_items`, set `\"backlog_id\": <id>` on that proposal.\n"
+    "- ANTI-JANITOR CAPABILITY MANDATE: Prioritize `open_backlog_items`, `telemetry.capability_scorecard.bottlenecks`, "
+    "real runtime failures, Arena proofs, user-facing intelligence/automation/stewardship capabilities, and measurable speed/RAG/token gains. "
+    "NEVER invent speculative input-validation, `isinstance`, `None`-guard, or dead-import sweeps unless backed by a concrete runtime failure or explicit user request.\n"
     "- All modules are editable (Web Workbench UI lives in `web/src/*` and `core/web_server.py`) EXCEPT immutable "
     "Root-of-Trust files: `launcher.py`, `core/tools/catastrophic_fuse.py`, and `.env*`/secret/git-internal paths.\n"
     "- Preserve non-regressions: (1) `ui/overlay.py` <60MB stdlib/PySide6-core/`ui.*` import policy, "
@@ -361,6 +365,18 @@ class RSIScout:
             if prop.slug in seen_slugs:
                 continue
             prop = match_proposal_backlog_id(prop, backlog_items)
+            impact = evaluate_proposal_impact(
+                prop,
+                has_telemetry_evidence=bool(telemetry.get("recent_tool_failures")),
+                explicit_user_goal=clean_goal,
+            )
+            if not impact["accepted"]:
+                logger.info(
+                    "RSIScout rejected low-value janitor proposal '%s': %s",
+                    prop.slug,
+                    impact["reason"],
+                )
+                continue
             if prop.backlog_id is not None:
                 if prop.backlog_id in used_backlog_ids:
                     prop = RSIProposal(

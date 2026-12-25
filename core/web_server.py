@@ -692,6 +692,7 @@ def _get_steward_engine(wctx: WorkbenchContext) -> Any:
             indexer=wctx.indexer,
             foresight_engine=wctx.foresight_engine,
             compute_governor=wctx.compute_governor,
+            user_twin=_get_user_twin(wctx),
         )
         wctx.steward_engine = inst
         if wctx.state is not None:

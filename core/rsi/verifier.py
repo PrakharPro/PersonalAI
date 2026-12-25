@@ -248,11 +248,45 @@ def inspect_worktree_safety_diff(
 
     touches_overlay = any(f.lower() == "ui/overlay.py" for f in changed_files)
 
+    _RUNTIME_DATA_FILENAMES = frozenset(
+        {
+            "data/rsi_backlog.md",
+            "data/shade_conclaves.jsonl",
+            "data/steward_state.json",
+            "data/user_twin.json",
+            "data/celestia_arena.json",
+            "data/celestia_audit.jsonl",
+            "data/celestia_autonomy.json",
+            "data/celestia_blackboard.json",
+            "data/celestia_oversight.json",
+            "data/celestia_parliament.json",
+            "data/celestia_trees.json",
+            "data/heavenly_principles.json",
+            "data/governor_state.json",
+            "data/immune_ledger.json",
+            "data/ouroboros_cycles.json",
+            "data/remote_bridge.json",
+            "data/sentinel_history.json",
+            "data/token_optimizer.json",
+            "data/workbench_host.log",
+            "data/workbench_host_ipc.json",
+            "data/workbench_window.json",
+            "data/workflows.json",
+            "data/workflow_runs.json",
+        }
+    )
+
     for rel in changed_files:
         if is_forbidden_secret_path(rel):
             violations.append(f"Diff touches forbidden secret/protected path: {rel}")
         if is_protected_safety_path(rel):
             violations.append(f"Diff modifies immutable protected safety path: {rel}")
+        rel_low = rel.lower()
+        if rel_low in _RUNTIME_DATA_FILENAMES or (
+            rel_low.startswith("data/")
+            and rel_low.endswith((".jsonl", ".db", ".db-wal", ".db-shm", ".log"))
+        ):
+            violations.append(f"Diff commits runtime state/log artifact under data/: {rel}")
 
     if touches_overlay and (wt / "ui" / "overlay.py").is_file():
         violations.extend(_validate_overlay_imports(wt / "ui" / "overlay.py"))

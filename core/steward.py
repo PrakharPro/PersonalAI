@@ -110,6 +110,15 @@ INDEXABLE_DOC_EXTS: Final[frozenset[str]] = frozenset(
     }
 )
 
+DEV_MEDIC_PORTS: Final[tuple[int, ...]] = (3000, 5173, 5174, 8000, 8080)
+
+_DOWNLOAD_TRIAGE_RULES: Final[tuple[tuple[str, frozenset[str]], ...]] = (
+    ("Installers", frozenset({".exe", ".msi", ".msix", ".bat"})),
+    ("Archives", frozenset({".zip", ".7z", ".rar", ".tar", ".gz"})),
+    ("Documents", frozenset({".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".csv"})),
+    ("Media", frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mov", ".mkv", ".mp3", ".wav"})),
+)
+
 _DUP_COPY_RE: Final[re.Pattern[str]] = re.compile(
     r"^(?P<base>.+?)(?:\s*\(\d+\)|\s*-\s*Copy)(?P<ext>\.[^.\\/]+)?$",
     re.IGNORECASE,
@@ -301,6 +310,54 @@ def default_process_killer(pid: int, expected_name: str) -> tuple[bool, str]:
         return False, str(exc)[:180]
 
 
+def default_dev_port_scanner() -> list[dict[str, Any]]:
+    """Inspect local TCP listeners on common developer ports without flashing a console window."""
+    if sys.platform != "win32":
+        return []
+    ports_csv = ",".join(str(p) for p in DEV_MEDIC_PORTS)
+    ps_script = (
+        f"Get-NetTCPConnection -LocalPort {ports_csv} -State Listen -ErrorAction SilentlyContinue | "
+        "ForEach-Object { "
+        "$pidVal = [int]$_.OwningProcess; "
+        "$gp = Get-Process -Id $pidVal -ErrorAction SilentlyContinue; "
+        "[pscustomobject]@{ "
+        "port = [int]$_.LocalPort; "
+        "pid = $pidVal; "
+        "name = if ($gp) { [string]$gp.ProcessName + '.exe' } else { '' } "
+        "} } | ConvertTo-Json -Compress -Depth 2"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoLogo", "-NoProfile", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3.0,
+            check=False,
+            **hidden_window_creationflags(),
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return []
+        raw = json.loads(proc.stdout)
+        if isinstance(raw, Mapping):
+            raw = [raw]
+        if not isinstance(raw, list):
+            return []
+        return [
+            {
+                "port": int(it.get("port") or 0),
+                "pid": int(it.get("pid") or 0),
+                "name": str(it.get("name") or ""),
+            }
+            for it in raw
+            if isinstance(it, Mapping) and int(it.get("port") or 0) > 0
+        ]
+    except Exception:
+        logger.debug("Steward dev port scan failed", exc_info=True)
+        return []
+
+
 def _default_stats(date_str: str) -> dict[str, Any]:
     return {
         "subconscious_calls_today": 0,
@@ -308,8 +365,11 @@ def _default_stats(date_str: str) -> dict[str, Any]:
         "checkpoints_created": 0,
         "docs_indexed": 0,
         "files_quarantined": 0,
+        "files_triaged": 0,
         "bytes_reclaimed": 0,
         "processes_reaped": 0,
+        "dev_ports_flagged": 0,
+        "workspace_auto_syncs": 0,
         "ghost_shifts_run": 0,
         "shadow_patches_verified": 0,
         "shadow_patches_applied": 0,
@@ -567,6 +627,9 @@ class StewardEngine:
         daily_call_cap: int = 240,
         auto_quarantine_temp: bool = False,
         auto_reap_orphans: bool = False,
+        auto_sync_workspace: bool = True,
+        auto_triage_downloads: bool = False,
+        dev_port_medic_enabled: bool = True,
         ghost_shift_enabled: bool = True,
         auto_apply_verified_patches: bool = False,
         visual_struggle_enabled: bool = True,
@@ -574,10 +637,12 @@ class StewardEngine:
         dirty_checkpoint_idle_s: float = 900.0,
         handover_min_idle_s: float = 1800.0,
         stale_temp_age_hours: float = 48.0,
+        known_workspaces: Sequence[Path | str] | None = None,
         clock: Callable[[], float] = time.monotonic,
         now_dt_provider: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         process_scanner: Callable[[], list[dict[str, Any]]] | None = None,
         process_killer: Callable[[int, str], tuple[bool, str]] | None = None,
+        port_scanner: Callable[[], list[dict[str, Any]]] | None = None,
         screen_capturer: Callable[[], Any] | None = None,
     ) -> None:
         self._state_path = Path(state_path)
@@ -599,7 +664,14 @@ class StewardEngine:
         self._now_dt_provider = now_dt_provider
         self._process_scanner = process_scanner or default_process_scanner
         self._process_killer = process_killer or default_process_killer
+        self._port_scanner = port_scanner or default_dev_port_scanner
         self._screen_capturer = screen_capturer or _default_screen_capturer
+        self._explicit_workspaces: list[Path] | None = (
+            [Path(p).resolve(strict=False) for p in known_workspaces] if known_workspaces is not None else None
+        )
+        self._discovered_workspaces_cache: tuple[float, list[Path]] = (0.0, [])
+        self._last_workspace_sync_mono: float = -1e9
+        self._last_twin_distill_mono: float = -1e9
 
         self._config: dict[str, Any] = {
             "enabled": bool(enabled),
@@ -608,6 +680,9 @@ class StewardEngine:
             "daily_call_cap": max(1, int(daily_call_cap)),
             "auto_quarantine_temp": bool(auto_quarantine_temp),
             "auto_reap_orphans": bool(auto_reap_orphans),
+            "auto_sync_workspace": bool(auto_sync_workspace),
+            "auto_triage_downloads": bool(auto_triage_downloads),
+            "dev_port_medic_enabled": bool(dev_port_medic_enabled),
             "ghost_shift_enabled": bool(ghost_shift_enabled),
             "auto_apply_verified_patches": bool(auto_apply_verified_patches),
             "visual_struggle_enabled": bool(visual_struggle_enabled),
@@ -982,6 +1057,12 @@ class StewardEngine:
                 next_tau = min(MAX_THRESHOLD, round(cur_tau + 0.10, 4))
             self._thresholds[kind] = next_tau
         self._persist()
+        twin = self._resolve(self._user_twin, "user_twin")
+        if twin is not None and hasattr(twin, "observe_steward_feedback"):
+            try:
+                twin.observe_steward_feedback(kind, accepted=bool(accepted))
+            except Exception:
+                logger.debug("UserTwin steward feedback observation failed", exc_info=True)
         return {"ok": True, "kind": kind, "threshold": next_tau, "previous": cur_tau}
 
     # ------------------------------------------------------------------
@@ -1403,7 +1484,250 @@ class StewardEngine:
                 )
                 proposals.append(prop)
 
-        return {"ok": True, "orphans": orphans, "hogs": hogs, "reaped": reaped, "proposals": proposals}
+        # Dev Port-Collision & Orphan Dev-Server Medic
+        port_issues: list[dict[str, Any]] = []
+        if bool(self._config.get("dev_port_medic_enabled", True)):
+            try:
+                listeners = await asyncio.to_thread(self._port_scanner)
+            except Exception:
+                listeners = []
+            proc_by_pid = {int(p.get("pid") or 0): p for p in procs}
+            for lst in listeners or []:
+                l_port = int(lst.get("port") or 0)
+                l_pid = int(lst.get("pid") or 0)
+                l_name = str(lst.get("name") or "")
+                l_name_low = l_name.lower()
+                if l_port <= 0 or l_pid <= 4 or l_pid in self_pids or l_name_low in PROTECTED_PROCESS_NAMES:
+                    continue
+                pinfo = proc_by_pid.get(l_pid) or {}
+                l_ppid = int(pinfo.get("ppid") or 0)
+                l_has_win = bool(pinfo.get("has_window", False))
+                l_age = float(pinfo.get("age_s") or 0.0)
+                is_zombie_listener = (
+                    (l_ppid > 4 and l_ppid not in live_pids and not l_has_win and l_age >= 600.0)
+                    or bool(lst.get("orphaned"))
+                )
+                if is_zombie_listener:
+                    port_issues.append({"port": l_port, "pid": l_pid, "name": l_name or "dev_server"})
+                    with self._lock:
+                        self._stats["dev_ports_flagged"] = int(self._stats.get("dev_ports_flagged", 0)) + 1
+                    prop, _ = self._stage_proposal(
+                        kind="reap_process",
+                        dedupe_key=f"dev_port:{l_port}:{l_pid}",
+                        title=f"Free stuck dev port :{l_port} ({l_name or 'process'} PID {l_pid})",
+                        summary=f"Orphaned headless listener holding localhost:{l_port} (dead parent PPID {l_ppid}). Confirm to terminate.",
+                        payload={"pid": l_pid, "name": l_name or "python.exe", "port": l_port, "reason": "stuck_dev_port"},
+                        verified_value=0.84,
+                        flow_depth=0.22,
+                    )
+                    proposals.append(prop)
+
+        return {"ok": True, "orphans": orphans, "hogs": hogs, "reaped": reaped, "port_issues": port_issues, "proposals": proposals}
+
+    def _discover_known_workspaces(self) -> list[Path]:
+        if self._explicit_workspaces is not None:
+            return [p for p in self._explicit_workspaces if p.is_dir()]
+        now_m = self._clock()
+        cached_ts, cached_list = self._discovered_workspaces_cache
+        if cached_list and (now_m - cached_ts) < 300.0:
+            return cached_list
+        found: list[Path] = []
+        seen: set[str] = set()
+        proj_root = Path(__file__).resolve().parent.parent
+        candidates: list[Path] = [proj_root]
+        parent = proj_root.parent
+        if parent.is_dir():
+            try:
+                for child in sorted(parent.iterdir(), key=lambda p: p.name.lower()):
+                    if child.is_dir() and not child.name.startswith(".") and (child / ".git").exists():
+                        candidates.append(child)
+            except OSError:
+                pass
+        for cand in candidates:
+            key = os.path.normcase(str(cand.resolve(strict=False)))
+            if key not in seen and cand.is_dir():
+                seen.add(key)
+                found.append(cand.resolve(strict=False))
+        # Longest directory name first so more specific names match cleanly
+        found.sort(key=lambda p: len(p.name), reverse=True)
+        self._discovered_workspaces_cache = (now_m, found)
+        return found
+
+    def sync_active_workspace_from_window(
+        self,
+        window_title: str = "",
+        process_name: str = "",
+    ) -> dict[str, Any]:
+        """Auto-switch Kiri's active workspace when the user focuses a known local project repo."""
+        if not bool(self._config.get("auto_sync_workspace", True)):
+            return {"ok": True, "synced": False, "reason": "disabled"}
+        if self._state is None:
+            return {"ok": True, "synced": False, "reason": "no_state"}
+        title = str(window_title or "").strip()
+        proc = str(process_name or "").strip()
+        if not title:
+            return {"ok": True, "synced": False, "reason": "empty_title"}
+        blocked, b_reason = check_privacy_blackout(window_title=title, process_name=proc)
+        if blocked:
+            return {"ok": False, "synced": False, "reason": f"privacy_blackout:{b_reason}"}
+        regime = classify_regime(proc, title)
+        if regime not in ("coding", "terminal", "gamedev_3d"):
+            return {"ok": True, "synced": False, "reason": f"non_dev_regime:{regime}"}
+
+        title_low = title.lower()
+        matched: Path | None = None
+        for ws in self._discover_known_workspaces():
+            nm = ws.name.strip()
+            if len(nm) < 3:
+                continue
+            if re.search(rf"(?<![a-z0-9_]){re.escape(nm.lower())}(?![a-z0-9_])", title_low):
+                matched = ws
+                break
+        if matched is None:
+            return {"ok": True, "synced": False, "reason": "no_matching_workspace"}
+
+        cur_raw = str(getattr(self._state, "active_workspace_path", "") or "").strip()
+        if cur_raw and os.path.normcase(str(Path(cur_raw).resolve(strict=False))) == os.path.normcase(str(matched)):
+            return {"ok": True, "synced": False, "reason": "already_active", "workspace": str(matched)}
+
+        try:
+            setattr(self._state, "active_workspace_path", str(matched))
+        except Exception as exc:
+            return {"ok": False, "synced": False, "error": str(exc)}
+
+        self._last_workspace_sync_mono = self._clock()
+        with self._lock:
+            self._stats["workspace_auto_syncs"] = int(self._stats.get("workspace_auto_syncs", 0)) + 1
+        entry = self._record_ledger(
+            ring=0,
+            kind="auto_workspace_sync",
+            title=f"Auto-synced workspace → {matched.name}",
+            summary=f"Detected active work in {proc or 'editor'} ('{title[:70]}'); switched Kiri workspace automatically.",
+            undoable=False,
+            metadata={"workspace": str(matched), "previous_workspace": cur_raw, "process": proc},
+        )
+        self._emit("steward.workspace.synced", {"workspace": str(matched), "previous": cur_raw, "process": proc})
+        return {"ok": True, "synced": True, "workspace": str(matched), "previous": cur_raw, "ledger_entry": entry}
+
+    def _triage_files_sync(self, moves: Sequence[Mapping[str, Any]], *, reason: str) -> dict[str, Any]:
+        batch_id = f"triage_{uuid.uuid4().hex[:8]}"
+        batch_dir = self._quarantine_dir / batch_id
+        moved: list[dict[str, Any]] = []
+        total_bytes = 0
+        for spec in moves:
+            src = Path(str(spec.get("src") or ""))
+            dest = Path(str(spec.get("dest") or ""))
+            if not src.is_file() or src.is_symlink() or src == dest:
+                continue
+            try:
+                sz = int(src.stat().st_size)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                final_dest = dest
+                if final_dest.exists():
+                    stem = dest.stem
+                    suf = dest.suffix
+                    final_dest = dest.with_name(f"{stem}_{uuid.uuid4().hex[:4]}{suf}")
+                shutil.move(str(src), str(final_dest))
+                moved.append(
+                    {
+                        "original_path": str(src),
+                        "quarantined_path": str(final_dest),
+                        "name": src.name,
+                        "category": str(spec.get("category") or "Other"),
+                        "size_bytes": sz,
+                    }
+                )
+                total_bytes += sz
+            except Exception as exc:
+                logger.debug("Steward triage move failed for %s: %s", src, exc)
+        if not moved:
+            return {"ok": False, "error": "no_files_triaged"}
+        batch_dir.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "batch_id": batch_id,
+            "kind": "downloads_triage",
+            "created_at": self._now_iso(),
+            "reason": reason,
+            "items": moved,
+            "total_bytes": total_bytes,
+            "undone": False,
+        }
+        _write_json_atomic(batch_dir / "manifest.json", manifest)
+        with self._lock:
+            self._stats["files_triaged"] = int(self._stats.get("files_triaged", 0)) + len(moved)
+        cats = sorted({str(m["category"]) for m in moved})
+        entry = self._record_ledger(
+            ring=0 if reason.startswith("auto") else 1,
+            kind="triage_downloads",
+            title=f"Organized {len(moved)} download(s) into {', '.join(cats[:3])}",
+            summary=f"Sorted {len(moved)} file(s) into Organized/ subfolders (batch `{batch_id}`). Fully reversible via 1-click Undo.",
+            undoable=True,
+            metadata={"batch_id": batch_id, "manifest_path": str(batch_dir / "manifest.json"), "count": len(moved), "categories": cats},
+        )
+        return {"ok": True, "batch_id": batch_id, "moved": moved, "categories": cats, "ledger_entry": entry}
+
+    async def triage_downloads_by_category(
+        self,
+        downloads_dir: Path | str | None = None,
+        *,
+        min_age_hours: float = 24.0,
+        min_files: int = 3,
+    ) -> dict[str, Any]:
+        """Classify aged Downloads clutter into Organized/<Category>/ folders with 1-click Undo."""
+        target_dir = Path(downloads_dir) if downloads_dir is not None else self._downloads_dir
+        if not target_dir.is_dir():
+            return {"ok": True, "skipped": True, "reason": "downloads_dir_missing"}
+
+        now_ts = self._now_dt_provider().timestamp()
+        min_age_s = max(0.0, float(min_age_hours)) * 3600.0
+        plan: list[dict[str, Any]] = []
+        for fp in sorted((p for p in target_dir.iterdir() if p.is_file() and not p.is_symlink()), key=lambda p: p.name.lower()):
+            if fp.name.startswith("."):
+                continue
+            ext = fp.suffix.lower()
+            if ext in TEMP_CLUTTER_EXTS:
+                continue
+            try:
+                st = fp.stat()
+            except OSError:
+                continue
+            if max(0.0, now_ts - float(st.st_mtime)) < min_age_s:
+                continue
+            cat = ""
+            for cat_name, exts in _DOWNLOAD_TRIAGE_RULES:
+                if ext in exts:
+                    cat = cat_name
+                    break
+            if not cat:
+                continue
+            plan.append(
+                {
+                    "src": str(fp),
+                    "dest": str(target_dir / "Organized" / cat / fp.name),
+                    "name": fp.name,
+                    "category": cat,
+                    "size_bytes": int(st.st_size),
+                }
+            )
+        if len(plan) < max(1, int(min_files)):
+            return {"ok": True, "skipped": True, "reason": "below_min_files", "candidate_count": len(plan)}
+
+        if bool(self._config.get("auto_triage_downloads", False)):
+            res = await asyncio.to_thread(self._triage_files_sync, plan, reason=f"auto_triage:{target_dir.name}")
+            return {"ok": bool(res.get("ok")), "triaged": res, "candidate_count": len(plan)}
+
+        cats = sorted({p["category"] for p in plan})
+        sig = hashlib.sha256("|".join(sorted(p["src"] for p in plan)).encode("utf-8")).hexdigest()[:12]
+        prop, _ = self._stage_proposal(
+            kind="triage_downloads",
+            dedupe_key=f"triage:{target_dir}:{sig}",
+            title=f"Organize {len(plan)} download(s) into {', '.join(cats[:3])}",
+            summary=f"Group {len(plan)} older file(s) in {target_dir.name} into Organized/<Category>/ subfolders. 1-click Undo supported.",
+            payload={"moves": plan, "downloads_dir": str(target_dir), "categories": cats},
+            verified_value=0.74,
+            flow_depth=0.25,
+        )
+        return {"ok": True, "candidate_count": len(plan), "categories": cats, "proposal": prop}
 
     def _can_run_shadow_furnace(self) -> bool:
         st = self._state
@@ -1983,8 +2307,9 @@ class StewardEngine:
         if url:
             self._last_url = url
         now_m = self._clock()
+        ws_sync = self.sync_active_workspace_from_window(self._last_window_title, self._last_process_name)
         if (now_m - self._last_regime_change_mono) < MIN_REGIME_DEBOUNCE_S:
-            return {"ok": True, "debounced": True, "regime": self._current_regime}
+            return {"ok": True, "debounced": True, "regime": self._current_regime, "workspace_sync": ws_sync}
         next_regime = classify_regime(self._last_process_name, self._last_window_title)
         changed = next_regime != self._current_regime
         if changed:
@@ -1992,7 +2317,7 @@ class StewardEngine:
             self._last_regime_change_mono = now_m
             self._persist()
             self._emit("steward.regime.changed", {"regime": next_regime, "process": self._last_process_name})
-        return {"ok": True, "changed": changed, "regime": self._current_regime}
+        return {"ok": True, "changed": changed, "regime": self._current_regime, "workspace_sync": ws_sync}
 
     # ------------------------------------------------------------------
     # Proposal Actions, Undo & Configuration
@@ -2012,6 +2337,9 @@ class StewardEngine:
         if kind == "quarantine_clutter":
             files = [Path(str(c["path"])) for c in (payload.get("files") or []) if isinstance(c, Mapping) and c.get("path")]
             action_res = await asyncio.to_thread(self._quarantine_files, files, reason=f"approved_proposal:{proposal_id}")
+        elif kind == "triage_downloads":
+            moves = [m for m in (payload.get("moves") or []) if isinstance(m, Mapping)]
+            action_res = await asyncio.to_thread(self._triage_files_sync, moves, reason=f"approved_proposal:{proposal_id}")
         elif kind == "apply_shadow_patch":
             action_res = await asyncio.to_thread(
                 self._apply_verified_shadow_patch_sync,
@@ -2130,8 +2458,21 @@ class StewardEngine:
                 results["repo_insurance"] = await self.run_dirty_repo_insurance(workspace_path, force=force)
             if k in ("all", "downloads", "temp"):
                 results["downloads"] = await self.scan_downloads_and_temp()
+            if k in ("all", "downloads", "triage"):
+                results["downloads_triage"] = await self.triage_downloads_by_category()
             if k in ("all", "system", "pressure"):
                 results["system_pressure"] = await self.inspect_system_pressure()
+            if k in ("all", "twin"):
+                twin = self._resolve(self._user_twin, "user_twin")
+                if twin is not None and hasattr(twin, "distill_behavioral_profile"):
+                    now_m = self._clock()
+                    if force or (now_m - self._last_twin_distill_mono) >= 21600.0:
+                        self._last_twin_distill_mono = now_m
+                        results["user_twin_distill"] = await twin.distill_behavioral_profile(
+                            recall_engine=self._resolve(self._recall_engine, "recall_engine"),
+                            memory_store=self._resolve(self._memory_store, "memory_store", "memory"),
+                            steward_engine=self,
+                        )
             if k in ("ghost_shift", "ghost") or (k == "all" and force and bool(self._config.get("ghost_shift_enabled", True))):
                 results["ghost_shift"] = await self.run_ghost_shift(workspace_path, trigger="manual_sweep", force=force)
             return {"ok": True, "kind": k, "results": results, "status": self.get_status()}
@@ -2144,6 +2485,9 @@ class StewardEngine:
                 "enabled",
                 "auto_quarantine_temp",
                 "auto_reap_orphans",
+                "auto_sync_workspace",
+                "auto_triage_downloads",
+                "dev_port_medic_enabled",
                 "ghost_shift_enabled",
                 "auto_apply_verified_patches",
                 "visual_struggle_enabled",

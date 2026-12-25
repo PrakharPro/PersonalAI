@@ -41,6 +41,23 @@ data/_tmp_*
 data/steward_state.json
 data/steward_quarantine/
 data/user_twin.json
+data/shade_conclaves.jsonl
+data/celestia_*.json
+data/celestia_*.jsonl
+data/governor_state.json
+data/heavenly_principles.json
+data/immune_ledger.json
+data/ouroboros_cycles.json
+data/remote_bridge.json
+data/sentinel_history.json
+data/token_optimizer.json
+data/workbench_host*
+data/workbench_window.json
+data/workflow*.json
+data/backups/
+data/browser_profile/
+data/checkpoints/
+data/replay_*.json
 
 
 
