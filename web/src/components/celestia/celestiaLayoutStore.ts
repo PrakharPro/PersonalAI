@@ -237,6 +237,7 @@ export const useCelestiaLayoutStore = create<CelestiaLayoutStore>((set, get) => 
   isResizing: false,
   mobileLeftDrawerOpen: false,
   mobileRightDrawerOpen: false,
+  selectedTelemetryOpId: null,
 
   applyPreset: (preset) => {
     const next = getPresetDefaults(preset);
@@ -334,13 +335,20 @@ export const useCelestiaLayoutStore = create<CelestiaLayoutStore>((set, get) => 
     if (tab && (!s.bottomDrawerOpen || s.bottomDrawerTab !== tab)) {
       set({ bottomDrawerOpen: true, bottomDrawerTab: tab });
     } else {
-      set({ bottomDrawerOpen: !s.bottomDrawerOpen });
+      const nextOpen = !s.bottomDrawerOpen;
+      set({
+        bottomDrawerOpen: nextOpen,
+        selectedTelemetryOpId: nextOpen ? s.selectedTelemetryOpId : null,
+      });
     }
     writePrefs(extractPrefs(get()), true);
   },
 
   setBottomDrawerOpen: (open) => {
-    set({ bottomDrawerOpen: open });
+    set((s) => ({
+      bottomDrawerOpen: open,
+      selectedTelemetryOpId: open ? s.selectedTelemetryOpId : null,
+    }));
     writePrefs(extractPrefs(get()), true);
   },
 
@@ -480,4 +488,9 @@ export const useCelestiaLayoutStore = create<CelestiaLayoutStore>((set, get) => 
   setMobileLeftDrawerOpen: (open) => set({ mobileLeftDrawerOpen: open }),
   setMobileRightDrawerOpen: (open) => set({ mobileRightDrawerOpen: open }),
   closeMobileDrawers: () => set({ mobileLeftDrawerOpen: false, mobileRightDrawerOpen: false }),
+  openTelemetryForOp: (opId) => {
+    set({ selectedTelemetryOpId: opId, bottomDrawerOpen: true, bottomDrawerTab: "operations" });
+    writePrefs(extractPrefs(get()), true);
+  },
+  clearSelectedTelemetryOp: () => set({ selectedTelemetryOpId: null }),
 }));

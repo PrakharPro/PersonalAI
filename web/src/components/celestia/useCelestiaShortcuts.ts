@@ -53,6 +53,11 @@ export function useCelestiaShortcuts(): void {
           layout.closeMobileDrawers();
           return;
         }
+        if (layout.bottomDrawerOpen) {
+          e.preventDefault();
+          layout.setBottomDrawerOpen(false);
+          return;
+        }
         if (editable && e.target instanceof HTMLElement && e.target.closest(".celestia-deck")) {
           e.target.blur();
         }
