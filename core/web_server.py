@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -25,7 +26,7 @@ from python_multipart.multipart import MultipartParser, parse_options_header
 from starlette.applications import Starlette
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
-from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
@@ -320,6 +321,277 @@ def _to_jsonable(obj: Any) -> Any:
             if not str(k).startswith("_") and not callable(v)
         }
     return str(obj)
+
+
+_COMMAND_CENTER_ACTIVITY_TOPICS: tuple[str, ...] = (
+    "steward.*",
+    "chat.tool_trace",
+    "self_rag.*",
+    "rag.*",
+    "indexer.progress",
+    "memory.*",
+    "experience.fix.recorded",
+    "experience.playbook.recorded",
+    "experience.graph.updated",
+    "telemetry.turn.recorded",
+)
+_RAG_TOOL_NAMES: frozenset[str] = frozenset({"knowledge_search", "knowledge_manage"})
+_MEMORY_TOOL_NAMES: frozenset[str] = frozenset(
+    {"memory_add", "memory_manage", "memory_update", "memory_forget", "experience_record"}
+)
+
+
+def _normalize_rag_status(raw: Any) -> dict[str, Any]:
+    d = _to_jsonable(raw) if isinstance(raw, Mapping) else {}
+    if not isinstance(d, dict):
+        d = {}
+    raw_chunks = d.get("chunks") if d.get("chunks") is not None else (
+        d.get("total_chunks") if d.get("total_chunks") is not None else (d.get("chunk_count") or 0)
+    )
+    raw_files = d.get("files") if d.get("files") is not None else (
+        d.get("total_files") if d.get("total_files") is not None else (d.get("file_count") or 0)
+    )
+    try:
+        chunks = int(raw_chunks)
+    except (TypeError, ValueError):
+        chunks = 0
+    try:
+        files = int(raw_files)
+    except (TypeError, ValueError):
+        files = 0
+    d["chunks"] = chunks
+    d["total_chunks"] = chunks
+    d["files"] = files
+    d["total_files"] = files
+    return d
+
+
+def _parse_activity_ts(raw_ts: Any) -> tuple[float, str]:
+    epoch: float | None = None
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+        val = float(raw_ts)
+        if math.isfinite(val) and val > 0:
+            epoch = val
+    elif isinstance(raw_ts, str) and raw_ts.strip():
+        txt = raw_ts.strip()
+        try:
+            parsed = float(txt)
+            if math.isfinite(parsed) and parsed > 0:
+                epoch = parsed
+        except ValueError:
+            try:
+                dt = datetime.fromisoformat(txt.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                epoch = dt.timestamp()
+            except ValueError:
+                epoch = None
+    if epoch is None:
+        epoch = time.time()
+    iso_ts = datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return epoch, iso_ts
+
+
+def _sanitize_activity_details(obj: Any, *, depth: int = 0) -> Any:
+    if depth >= 4:
+        if isinstance(obj, str):
+            return sanitize_rsi_text(obj, max_len=300)
+        return _to_jsonable(obj) if isinstance(obj, (int, float, bool)) or obj is None else sanitize_rsi_text(str(obj), max_len=300)
+    j = _to_jsonable(obj)
+    if j is None or isinstance(j, (int, float, bool)):
+        return j
+    if isinstance(j, str):
+        return sanitize_rsi_text(j, max_len=1600)
+    if isinstance(j, list):
+        return [_sanitize_activity_details(v, depth=depth + 1) for v in j[:12]]
+    if isinstance(j, Mapping):
+        out: dict[str, Any] = {}
+        for idx, (k, v) in enumerate(j.items()):
+            if idx >= 24:
+                break
+            out[sanitize_rsi_text(str(k), max_len=64, single_line=True)] = _sanitize_activity_details(v, depth=depth + 1)
+        return out
+    return sanitize_rsi_text(str(j), max_len=400)
+
+
+def format_command_center_activity_event(
+    topic: str,
+    payload: Mapping[str, Any] | None,
+    *,
+    ts: Any = None,
+    source: str = "",
+    event_id: str | None = None,
+) -> dict[str, Any]:
+    tp = str(topic or "activity").strip() or "activity"
+    p: Mapping[str, Any] = payload if isinstance(payload, Mapping) else {}
+    epoch, iso_ts = _parse_activity_ts(ts if ts is not None else (p.get("ts") or p.get("created_at") or p.get("updated_at")))
+    details: dict[str, Any] = dict(p)
+    category = "tool"
+    eff_source = str(source or "").strip()
+    title = tp.replace(".", " ").title()
+    summary = tp
+    status = "ok"
+    eid = str(event_id or "").strip()
+
+    if tp == "chat.tool_trace":
+        tool_name = str(p.get("tool_name") or p.get("tool") or p.get("name") or "tool").strip()
+        raw_status = str(p.get("status") or "").strip().lower()
+        if raw_status == "running":
+            status = "running"
+        elif raw_status in ("err", "error", "failed") or p.get("ok") is False or bool(p.get("error")):
+            status = "error"
+        else:
+            status = "ok"
+        if not eid:
+            eid = f"tool:{p['trace_id']}" if p.get("trace_id") else f"tool:{tool_name}:{int(epoch * 1000)}"
+        if tool_name in _RAG_TOOL_NAMES:
+            category = "self_rag"
+            eff_source = eff_source or "self_rag"
+            parsed_out: Mapping[str, Any] | None = None
+            raw_preview = p.get("output_preview")
+            if isinstance(raw_preview, str) and raw_preview.strip().startswith("{"):
+                try:
+                    cand = json.loads(raw_preview)
+                    if isinstance(cand, Mapping):
+                        parsed_out = cand
+                except (ValueError, TypeError):
+                    parsed_out = None
+            hit_count: int | None = None
+            if parsed_out is not None and isinstance(parsed_out.get("results"), list):
+                res_list = parsed_out["results"]
+                details["chunks"] = res_list[:8]
+                if parsed_out.get("query") is not None:
+                    details["query"] = parsed_out.get("query")
+                if parsed_out.get("scope") is not None:
+                    details["scope"] = parsed_out.get("scope")
+                raw_cnt = parsed_out.get("count")
+                hit_count = int(raw_cnt) if isinstance(raw_cnt, (int, float)) and not isinstance(raw_cnt, bool) else len(res_list)
+                details["hit_count"] = hit_count
+            title = f"Self-RAG {tool_name} ({hit_count} hits)" if hit_count is not None else f"Self-RAG {tool_name}"
+            q_hint = str(parsed_out.get("query") or "") if parsed_out is not None else ""
+            summary = str(p.get("summary") or q_hint or p.get("args_preview") or tool_name)
+        elif tool_name in _MEMORY_TOOL_NAMES:
+            category = "memory"
+            eff_source = eff_source or "memory"
+            title = f"Memory tool: {tool_name}"
+            summary = str(p.get("summary") or p.get("args_preview") or tool_name)
+        else:
+            category = "tool"
+            eff_source = eff_source or "brain"
+            dur = p.get("duration_ms")
+            dur_suffix = f" ({int(dur)}ms)" if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur > 0 else ""
+            title = f"Tool: {tool_name}{dur_suffix}"
+            summary = str(p.get("summary") or p.get("error") or p.get("args_preview") or tool_name)
+    elif tp.startswith(("self_rag.", "rag.")) or tp == "indexer.progress":
+        category = "self_rag"
+        eff_source = eff_source or "indexer"
+        if tp == "indexer.progress":
+            st_lbl = str(p.get("status") or p.get("action") or "indexed").strip()
+            fp = str(p.get("file_path") or p.get("root_path") or "").strip()
+            title = f"RAG index {st_lbl}: {Path(fp).name if fp else 'workspace'}"
+            chunks_n = p.get("chunks_indexed") if p.get("chunks_indexed") is not None else p.get("files_indexed")
+            summary = str(p.get("message") or (f"{fp} ({chunks_n} chunks)" if chunks_n is not None and fp else fp or st_lbl))
+            status = "error" if st_lbl in ("error", "failed") else ("running" if st_lbl in ("started", "indexing") else "ok")
+        else:
+            raw_hits = p.get("chunks") if isinstance(p.get("chunks"), list) else (
+                p.get("hits") if isinstance(p.get("hits"), list) else (p.get("results") if isinstance(p.get("results"), list) else [])
+            )
+            raw_hc = p.get("hit_count")
+            hit_count = int(raw_hc) if isinstance(raw_hc, (int, float)) and not isinstance(raw_hc, bool) else len(raw_hits)
+            query = str(p.get("query") or "").strip()
+            scope = str(p.get("scope") or "all").strip()
+            if raw_hits:
+                details["chunks"] = raw_hits[:8]
+            title = str(p.get("title") or f"Self-RAG retrieval ({hit_count} hit{'s' if hit_count != 1 else ''})")
+            top_fp = ""
+            if raw_hits and isinstance(raw_hits[0], Mapping) and raw_hits[0].get("file_path"):
+                top_fp = Path(str(raw_hits[0]["file_path"])).name
+            if p.get("summary"):
+                summary = str(p["summary"])
+            elif query:
+                summary = f"[{scope}] {query}" + (f" -> {top_fp}" if top_fp else "")
+            else:
+                summary = top_fp or tp
+            status = "error" if p.get("error") else "ok"
+        if not eid:
+            seq_val = p.get("seq")
+            eid = f"rag:{tp}:{seq_val}" if seq_val is not None else f"rag:{tp}:{int(epoch * 1000)}"
+    elif tp.startswith("steward."):
+        category = "steward"
+        eff_source = eff_source or "steward"
+        title = str(p.get("title") or tp.replace(".", " ").title())
+        summary = str(p.get("summary") or p.get("where_you_left_off") or p.get("workspace") or p.get("regime") or p.get("status") or tp)
+        if tp == "steward.proposal.created" or str(p.get("status") or "").lower() == "pending":
+            status = "pending"
+        elif p.get("error"):
+            status = "error"
+        else:
+            status = "ok"
+        if not eid:
+            eid = f"steward:{p['id']}" if p.get("id") else f"steward:{tp}:{int(epoch * 1000)}"
+    elif tp.startswith(("memory.", "experience.")):
+        category = "memory"
+        eff_source = eff_source or ("experience" if tp.startswith("experience.") else "memory")
+        cat_tag = str(p.get("category") or p.get("action_type") or "").strip()
+        title = str(p.get("title") or p.get("error_signature") or (f"Memory write [{cat_tag}]" if cat_tag else tp.replace(".", " ").title()))
+        summary = str(p.get("summary") or p.get("content") or p.get("winning_fix") or tp)
+        status = "error" if p.get("error") else "ok"
+        if not eid:
+            eid = f"mem:{tp}:{p['id']}" if p.get("id") is not None else f"mem:{tp}:{int(epoch * 1000)}"
+    else:
+        category = "tool"
+        eff_source = eff_source or "brain"
+        prov = str(p.get("provider") or "brain").strip()
+        mod = str(p.get("model") or "").strip()
+        tk = str(p.get("task_kind") or "general").strip()
+        title = f"Brain turn: {prov}/{mod}" if mod else f"Brain turn: {prov}"
+        try:
+            total_ms = int(round(float(p.get("total_ms") or 0)))
+        except (TypeError, ValueError):
+            total_ms = 0
+        try:
+            in_t = int(p.get("input_tokens") or 0)
+        except (TypeError, ValueError):
+            in_t = 0
+        try:
+            hit_t = int(p.get("cached_tokens") or 0)
+        except (TypeError, ValueError):
+            hit_t = 0
+        try:
+            out_t = int(p.get("output_tokens") or 0)
+        except (TypeError, ValueError):
+            out_t = 0
+        summary = f"{tk} • {total_ms}ms • {in_t} in ({hit_t} cached) / {out_t} out"
+        status = "ok" if (p.get("ok", True) and not p.get("error_kind")) else "error"
+        if not eid:
+            eid = f"turn:{p['id']}" if p.get("id") is not None else f"turn:{prov}:{int(epoch * 1000)}"
+
+    clean_details = _sanitize_activity_details(details)
+    return {
+        "id": sanitize_rsi_text(eid, max_len=128, single_line=True),
+        "category": category,
+        "topic": sanitize_rsi_text(tp, max_len=80, single_line=True),
+        "title": sanitize_rsi_text(title, max_len=120, single_line=True),
+        "summary": sanitize_rsi_text(summary, max_len=240, single_line=True),
+        "status": status,
+        "ts": epoch,
+        "iso_ts": iso_ts,
+        "source": sanitize_rsi_text(eff_source or category, max_len=48, single_line=True),
+        "details": clean_details if isinstance(clean_details, dict) else {},
+    }
+
+
+def format_sse_event(data: Any, *, event: str = "activity", event_id: str | None = None) -> str:
+    lines: list[str] = []
+    if event_id:
+        clean_id = _CTRL_CHARS_RE.sub("", str(event_id)).strip()
+        if clean_id:
+            lines.append(f"id: {clean_id}")
+    clean_ev = _CTRL_CHARS_RE.sub("", str(event or "activity")).strip() or "activity"
+    lines.append(f"event: {clean_ev}")
+    payload = json.dumps(_to_jsonable(data), ensure_ascii=False, separators=(",", ":"))
+    lines.append(f"data: {payload}")
+    return "\n".join(lines) + "\n\n"
 
 
 def _resolve_indexer(wctx: WorkbenchContext) -> Any:
@@ -2155,6 +2427,28 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
     async def api_health(_request: Request) -> JSONResponse:
         return JSONResponse({"ok": True, "service": "kiri_workbench", "ws_url": wctx.ws_url})
 
+    # Bounded passive live ring buffer for Command Center activity feed (0% idle CPU)
+    live_activity_buf: deque[dict[str, Any]] = deque(maxlen=120)
+    if wctx.bus is not None and hasattr(wctx.bus, "subscribe"):
+        def _record_live_activity(evt: Any) -> None:
+            try:
+                live_activity_buf.append(
+                    format_command_center_activity_event(
+                        str(getattr(evt, "topic", "") or ""),
+                        getattr(evt, "payload", {}) if isinstance(getattr(evt, "payload", None), Mapping) else {},
+                        ts=getattr(evt, "ts", None),
+                        source=str(getattr(evt, "source", "") or ""),
+                    )
+                )
+            except Exception:
+                pass
+
+        for _act_topic in _COMMAND_CENTER_ACTIVITY_TOPICS:
+            try:
+                wctx.bus.subscribe(_act_topic, _record_live_activity, priority=Priority.LOW)
+            except Exception:
+                pass
+
     async def api_bootstrap(_request: Request) -> JSONResponse:
         st = wctx.state
         mem = wctx.memory
@@ -3307,6 +3601,13 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
 
             try:
                 created = await asyncio.to_thread(_create_mem_sync)
+                if wctx.bus is not None and hasattr(wctx.bus, "emit_nowait"):
+                    try:
+                        wctx.bus.emit_nowait(
+                            Event(topic="memory.written", payload=dict(created), source="web_server", priority=Priority.LOW)
+                        )
+                    except Exception:
+                        pass
                 return JSONResponse({"ok": True, "memory": created})
             except Exception as exc:
                 return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
@@ -4784,6 +5085,23 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             if "top_k" in sig.parameters:
                 kw["top_k"] = top_k
             results = await asyncio.to_thread(idx.search, query, **kw)
+            if wctx.bus is not None and hasattr(wctx.bus, "emit_nowait"):
+                try:
+                    wctx.bus.emit_nowait(
+                        Event(
+                            topic="self_rag.retrieval",
+                            payload={
+                                "query": query,
+                                "scope": scope,
+                                "hit_count": len(results or []),
+                                "chunks": _to_jsonable((results or [])[:6]),
+                            },
+                            source="indexer",
+                            priority=Priority.LOW,
+                        )
+                    )
+                except Exception:
+                    pass
             return JSONResponse({"ok": True, "query": query, "results": _to_jsonable(results)})
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
@@ -5061,7 +5379,9 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         ckpts = await asyncio.to_thread(cm.list_checkpoints, None, limit=15) if (cm and hasattr(cm, "list_checkpoints")) else []
         graph_snap = await asyncio.to_thread(ee.get_graph_snapshot, limit_nodes=40) if (ee and hasattr(ee, "get_graph_snapshot")) else {}
         recent_fixes = await asyncio.to_thread(ee.list_fixes, limit=8) if (ee and hasattr(ee, "list_fixes")) else []
-        rag_status = await asyncio.to_thread(idx.get_status) if (idx and hasattr(idx, "get_status")) else {"files": 0, "chunks": 0}
+        rag_status = _normalize_rag_status(
+            await asyncio.to_thread(idx.get_status) if (idx and hasattr(idx, "get_status")) else {"files": 0, "chunks": 0}
+        )
         teams = tc.list_runs(limit=15) if (tc and hasattr(tc, "list_runs")) else []
         workflows = we.list_workflows() if (we and hasattr(we, "list_workflows")) else []
 
@@ -5093,6 +5413,208 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 "workflows": _to_jsonable(workflows),
                 "vitals": vitals,
             }
+        )
+
+    async def _collect_activity_snapshot(*, limit: int = 40, category: str = "all") -> dict[str, Any]:
+        eff_cat = str(category or "all").strip().lower() or "all"
+        if eff_cat not in ("all", "self_rag", "steward", "memory", "tool"):
+            eff_cat = "all"
+
+        def _gather_sync() -> dict[str, Any]:
+            by_id: dict[str, dict[str, Any]] = {}
+
+            def _put(item: dict[str, Any]) -> None:
+                by_id[str(item["id"])] = item
+
+            st_eng = wctx.steward_engine or (getattr(wctx.state, "steward_engine", None) if wctx.state is not None else None)
+            if st_eng is not None and hasattr(st_eng, "get_status"):
+                try:
+                    st_data = st_eng.get_status() or {}
+                    for act in (st_data.get("recent_ledger") or [])[:15]:
+                        if isinstance(act, Mapping):
+                            _put(format_command_center_activity_event("steward.action.handled", act, ts=act.get("ts"), source="steward", event_id=f"steward:{act.get('id')}"))
+                    for prop in (st_data.get("pending_proposals") or [])[:10]:
+                        if isinstance(prop, Mapping):
+                            _put(format_command_center_activity_event("steward.proposal.created", prop, ts=prop.get("ts"), source="steward", event_id=f"steward:prop:{prop.get('id')}"))
+                except Exception:
+                    logger.debug("Activity snapshot steward read failed", exc_info=True)
+
+            idx = wctx.indexer or (getattr(wctx.state, "indexer", None) if wctx.state is not None else None)
+            rag_status = _normalize_rag_status({"files": 0, "chunks": 0})
+            if idx is not None:
+                try:
+                    if hasattr(idx, "get_status"):
+                        rag_status = _normalize_rag_status(idx.get_status())
+                    if hasattr(idx, "get_recent_changes"):
+                        for ch in idx.get_recent_changes(limit=20) or []:
+                            if isinstance(ch, Mapping):
+                                _put(format_command_center_activity_event("indexer.progress", ch, ts=ch.get("ts"), source="indexer", event_id=f"rag:chg:{ch.get('seq')}"))
+                except Exception:
+                    logger.debug("Activity snapshot indexer read failed", exc_info=True)
+
+            mem = wctx.memory
+            if mem is not None:
+                try:
+                    if hasattr(mem, "list_activity_log"):
+                        for a in mem.list_activity_log(days=14, limit=20) or []:
+                            if isinstance(a, Mapping):
+                                _put(format_command_center_activity_event("memory.activity", a, ts=a.get("created_at"), source="memory", event_id=f"mem:act:{a.get('id')}"))
+                    if hasattr(mem, "list_active_memories"):
+                        for m in mem.list_active_memories(limit=12) or []:
+                            if isinstance(m, Mapping):
+                                _put(format_command_center_activity_event("memory.written", m, ts=m.get("updated_at") or m.get("created_at"), source="memory", event_id=f"mem:rec:{m.get('id')}"))
+                    if hasattr(mem, "list_thread_messages"):
+                        active_tid = str(getattr(wctx.state, "active_thread_id", "default") or "default") if wctx.state is not None else "default"
+                        for msg in mem.list_thread_messages(active_tid, limit=10) or []:
+                            if isinstance(msg, Mapping):
+                                m_ts = msg.get("created_at")
+                                for tr in msg.get("tool_traces") or []:
+                                    if isinstance(tr, Mapping):
+                                        _put(format_command_center_activity_event("chat.tool_trace", tr, ts=tr.get("ts") or m_ts, source="brain"))
+                except Exception:
+                    logger.debug("Activity snapshot memory read failed", exc_info=True)
+
+            tel = wctx.telemetry_engine or (getattr(wctx.state, "telemetry_engine", None) if wctx.state is not None else None)
+            if tel is not None and hasattr(tel, "get_analytics"):
+                try:
+                    analytics = tel.get_analytics(hours=24.0) or {}
+                    for turn in (analytics.get("recent_turns") or [])[:10]:
+                        if isinstance(turn, Mapping):
+                            _put(format_command_center_activity_event("telemetry.turn.recorded", turn, ts=turn.get("ts") or turn.get("created_at"), source="router_intel"))
+                except Exception:
+                    logger.debug("Activity snapshot telemetry read failed", exc_info=True)
+
+            brain_stats: dict[str, int | float] = {}
+            raw_stats = getattr(wctx.brain, "stats", None) if wctx.brain is not None else None
+            if isinstance(raw_stats, Mapping):
+                for k, v in raw_stats.items():
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+                        brain_stats[str(k)] = v
+
+            # Live events take precedence over historical records with matching ID
+            for live_item in list(live_activity_buf):
+                _put(live_item)
+
+            all_items = sorted(by_id.values(), key=lambda x: (float(x.get("ts") or 0.0), str(x.get("id") or "")), reverse=True)
+            counts = {"all": len(all_items), "self_rag": 0, "steward": 0, "memory": 0, "tool": 0}
+            for it in all_items:
+                cat = str(it.get("category") or "tool")
+                if cat in counts:
+                    counts[cat] += 1
+            filtered = all_items if eff_cat == "all" else [it for it in all_items if it.get("category") == eff_cat]
+            return {
+                "ok": True,
+                "events": filtered[:limit],
+                "counts": counts,
+                "self_rag": rag_status,
+                "brain_stats": brain_stats,
+            }
+
+        return await asyncio.to_thread(_gather_sync)
+
+    async def api_command_center_activity(request: Request) -> JSONResponse:
+        limit = _safe_int_param(request.query_params.get("limit"), default=40, min_value=1, max_value=100)
+        category = str(request.query_params.get("category") or "all").strip().lower()
+        return JSONResponse(await _collect_activity_snapshot(limit=limit, category=category))
+
+    async def api_command_center_activity_stream(request: Request) -> StreamingResponse:
+        limit = _safe_int_param(request.query_params.get("limit"), default=30, min_value=1, max_value=100)
+        category = str(request.query_params.get("category") or "all").strip().lower() or "all"
+        once = str(request.query_params.get("once") or "").strip().lower() in ("1", "true", "yes")
+        max_events = _safe_int_param(request.query_params.get("max_events"), default=0, min_value=0, max_value=500)
+        try:
+            heartbeat_s = max(1.0, min(60.0, float(request.query_params.get("heartbeat_s") or 25.0)))
+        except (TypeError, ValueError):
+            heartbeat_s = 25.0
+
+        async def _event_stream():
+            queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
+            unsubs: list[Any] = []
+            loop = asyncio.get_running_loop()
+
+            def _enqueue(item: dict[str, Any]) -> None:
+                try:
+                    queue.put_nowait(item)
+                except asyncio.QueueFull:
+                    try:
+                        queue.get_nowait()
+                        queue.put_nowait(item)
+                    except Exception:
+                        pass
+
+            if wctx.bus is not None and hasattr(wctx.bus, "subscribe"):
+                def _on_evt(evt: Any) -> None:
+                    try:
+                        item = format_command_center_activity_event(
+                            str(getattr(evt, "topic", "") or ""),
+                            getattr(evt, "payload", {}) if isinstance(getattr(evt, "payload", None), Mapping) else {},
+                            ts=getattr(evt, "ts", None),
+                            source=str(getattr(evt, "source", "") or ""),
+                        )
+                        if category != "all" and item.get("category") != category:
+                            return
+                        try:
+                            curr_loop = asyncio.get_running_loop()
+                        except RuntimeError:
+                            curr_loop = None
+                        if curr_loop is loop:
+                            _enqueue(item)
+                        else:
+                            loop.call_soon_threadsafe(_enqueue, item)
+                    except Exception:
+                        pass
+
+                for topic in _COMMAND_CENTER_ACTIVITY_TOPICS:
+                    try:
+                        u = wctx.bus.subscribe(topic, _on_evt, priority=Priority.LOW)
+                        if callable(u):
+                            unsubs.append(u)
+                    except Exception:
+                        pass
+
+            try:
+                snap = await _collect_activity_snapshot(limit=limit, category=category)
+                seen_sig: set[tuple[str, str, float]] = {
+                    (str(e.get("id")), str(e.get("status")), float(e.get("ts") or 0.0))
+                    for e in snap.get("events", [])
+                }
+                yield format_sse_event(snap, event="snapshot")
+                if once:
+                    return
+                emitted = 0
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=heartbeat_s)
+                    except TimeoutError:
+                        if await request.is_disconnected():
+                            break
+                        yield ": keepalive\n\n"
+                        continue
+                    sig = (str(item.get("id")), str(item.get("status")), float(item.get("ts") or 0.0))
+                    if sig in seen_sig:
+                        continue
+                    seen_sig.add(sig)
+                    yield format_sse_event(item, event="activity", event_id=str(item.get("id") or ""))
+                    emitted += 1
+                    if max_events > 0 and emitted >= max_events:
+                        break
+            finally:
+                for u in unsubs:
+                    try:
+                        u()
+                    except Exception:
+                        pass
+
+        return StreamingResponse(
+            _event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
         )
 
     # --- Autonomous Missions ---
@@ -7904,6 +8426,8 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/research/run", api_research_run, methods=["POST"]),
         Route("/api/voice/presets", api_voice_presets, methods=["GET"]),
         Route("/api/command-center/overview", api_command_center_overview, methods=["GET"]),
+        Route("/api/command-center/activity", api_command_center_activity, methods=["GET"]),
+        Route("/api/command-center/activity/stream", api_command_center_activity_stream, methods=["GET"]),
         Route("/api/missions", api_missions, methods=["GET", "POST"]),
         Route("/api/missions/findings", api_mission_findings, methods=["GET"]),
         Route("/api/missions/findings/{finding_id}/ack", api_mission_finding_ack, methods=["POST"]),

@@ -17,6 +17,7 @@ import {
   Loader2,
   Network,
   Orbit,
+  Pause,
   Play,
   RefreshCw,
   RotateCcw,
@@ -24,6 +25,7 @@ import {
   Shield,
   Smartphone,
   Sparkles,
+  Terminal,
   Users,
   Wrench,
   X,
@@ -32,6 +34,48 @@ import { api } from "../api";
 import { EntityMedallion } from "../components/EntityVisuals";
 import { useWorkbenchStore } from "../store";
 import type { CommandCenterOverview, ForesightPrediction, MissionFinding, OuroborosOverview, ShadesStatusResponse, StewardStatusResponse, UserTwinStatusResponse } from "../types";
+
+type ActivityCategory = "all" | "self_rag" | "steward" | "memory" | "tool";
+
+interface ActivityFeedItem {
+  id: string;
+  category: Exclude<ActivityCategory, "all">;
+  topic: string;
+  title: string;
+  summary: string;
+  status: string;
+  ts: number;
+  iso_ts: string;
+  source: string;
+  details: Record<string, unknown>;
+}
+
+interface ActivitySnapshotPayload {
+  ok?: boolean;
+  events?: ActivityFeedItem[];
+  counts?: Record<string, number>;
+  self_rag?: Record<string, unknown>;
+  brain_stats?: Record<string, number>;
+}
+
+const ACTIVITY_CATEGORY_META: Record<
+  Exclude<ActivityCategory, "all">,
+  { label: string; pill: string; dot: string }
+> = {
+  self_rag: { label: "Self-RAG", pill: "bg-amber-500/15 text-amber-300 border-amber-400/30", dot: "bg-amber-400" },
+  steward: { label: "Steward", pill: "bg-cyan-500/15 text-cyan-300 border-cyan-400/30", dot: "bg-cyan-400" },
+  memory: { label: "Memory", pill: "bg-emerald-500/15 text-emerald-300 border-emerald-400/30", dot: "bg-emerald-400" },
+  tool: { label: "Tool", pill: "bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent)]/30", dot: "bg-[var(--accent)]" },
+};
+
+function formatActivityTime(ts: number): string {
+  if (!Number.isFinite(ts) || ts <= 0) return "--:--:--";
+  try {
+    return new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  } catch {
+    return "--:--:--";
+  }
+}
 
 export function CommandCenterView() {
   const setNav = useWorkbenchStore((s) => s.setNav);
@@ -55,6 +99,26 @@ export function CommandCenterView() {
   const [loading, setLoading] = useState(true);
   const [snapBusy, setSnapBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [activityEvents, setActivityEvents] = useState<ActivityFeedItem[]>([]);
+  const [activityFilter, setActivityFilter] = useState<ActivityCategory>("all");
+  const [selectedActivityId, setSelectedActivityId] = useState<string | null>(null);
+  const [streamState, setStreamState] = useState<"connecting" | "live" | "reconnecting" | "paused">("connecting");
+  const [feedPaused, setFeedPaused] = useState(false);
+  const [liveSelfRag, setLiveSelfRag] = useState<Record<string, unknown> | null>(null);
+  const [brainStats, setBrainStats] = useState<Record<string, number> | null>(null);
+
+  const fetchActivitySnapshot = useCallback(async () => {
+    try {
+      const res = await fetch("/api/command-center/activity?limit=50");
+      if (!res.ok) return;
+      const snap = (await res.json()) as ActivitySnapshotPayload;
+      if (Array.isArray(snap.events)) setActivityEvents(snap.events);
+      if (snap.self_rag && typeof snap.self_rag === "object") setLiveSelfRag(snap.self_rag);
+      if (snap.brain_stats && typeof snap.brain_stats === "object") setBrainStats(snap.brain_stats);
+    } catch {
+      // ignore transient fetch errors
+    }
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -66,6 +130,7 @@ export function CommandCenterView() {
         api.shadesStatus().catch(() => null),
         api.stewardStatus().catch(() => null),
         api.userTwinStatus().catch(() => null),
+        fetchActivitySnapshot(),
       ]);
       setData(res);
       setForesight(fRes.predictions || []);
@@ -96,14 +161,106 @@ export function CommandCenterView() {
     void load();
   }, [load]);
 
+  useEffect(() => {
+    if (feedPaused) {
+      setStreamState("paused");
+      return;
+    }
+    let closed = false;
+    let hasSnapshot = false;
+    setStreamState("connecting");
+    const es = new EventSource("/api/command-center/activity/stream?limit=50");
+
+    const onSnapshot = (ev: MessageEvent) => {
+      if (closed) return;
+      try {
+        const snap = JSON.parse(String(ev.data || "{}")) as ActivitySnapshotPayload;
+        hasSnapshot = true;
+        if (Array.isArray(snap.events)) setActivityEvents(snap.events);
+        if (snap.self_rag && typeof snap.self_rag === "object") setLiveSelfRag(snap.self_rag);
+        if (snap.brain_stats && typeof snap.brain_stats === "object") setBrainStats(snap.brain_stats);
+        setStreamState("live");
+      } catch {
+        // ignore malformed snapshot
+      }
+    };
+
+    const onActivity = (ev: MessageEvent) => {
+      if (closed) return;
+      try {
+        const item = JSON.parse(String(ev.data || "{}")) as ActivityFeedItem;
+        if (!item || !item.id) return;
+        setActivityEvents((prev) => {
+          const idx = prev.findIndex((p) => p.id === item.id);
+          if (idx >= 0) {
+            const next = prev.slice();
+            next[idx] = item;
+            return next.sort((a, b) => b.ts - a.ts).slice(0, 80);
+          }
+          return [item, ...prev].slice(0, 80);
+        });
+        setStreamState("live");
+      } catch {
+        // ignore malformed event
+      }
+    };
+
+    es.addEventListener("snapshot", onSnapshot as EventListener);
+    es.addEventListener("activity", onActivity as EventListener);
+    es.onopen = () => {
+      if (!closed) setStreamState("live");
+    };
+    es.onerror = () => {
+      if (closed) return;
+      setStreamState("reconnecting");
+      if (!hasSnapshot) void fetchActivitySnapshot();
+    };
+
+    return () => {
+      closed = true;
+      es.removeEventListener("snapshot", onSnapshot as EventListener);
+      es.removeEventListener("activity", onActivity as EventListener);
+      es.close();
+    };
+  }, [feedPaused, fetchActivitySnapshot]);
+
   const activeMissions = (data?.missions || []).filter((m) => String(m.status).toLowerCase() === "active").length;
   const forgedCount = (data?.forged_tools || []).length;
   const fixesCount = Number(data?.experience_stats?.total_fixes ?? 0);
   const nodesCount = Number(data?.experience_stats?.total_nodes ?? 0);
-  const ragChunks = Number(data?.knowledge_status?.chunks ?? data?.knowledge_status?.chunk_count ?? 0);
+  const ragChunks = Number(
+    liveSelfRag?.chunks ??
+      liveSelfRag?.total_chunks ??
+      data?.knowledge_status?.chunks ??
+      data?.knowledge_status?.total_chunks ??
+      data?.knowledge_status?.chunk_count ??
+      0
+  );
+  const ragFiles = Number(
+    liveSelfRag?.files ??
+      liveSelfRag?.total_files ??
+      data?.knowledge_status?.files ??
+      data?.knowledge_status?.total_files ??
+      data?.knowledge_status?.file_count ??
+      0
+  );
   const ckptCount = (data?.checkpoints || []).length;
   const findings = data?.findings || [];
   const recentFixes = data?.recent_fixes || [];
+  const activityCounts = activityEvents.reduce(
+    (acc, ev) => {
+      acc.all += 1;
+      if (ev.category in acc) acc[ev.category] += 1;
+      return acc;
+    },
+    { all: 0, self_rag: 0, steward: 0, memory: 0, tool: 0 }
+  );
+  const filteredActivity =
+    activityFilter === "all" ? activityEvents : activityEvents.filter((ev) => ev.category === activityFilter);
+  const selectedActivity = activityEvents.find((ev) => ev.id === selectedActivityId) || null;
+  const selectedChunks = Array.isArray(selectedActivity?.details?.chunks)
+    ? (selectedActivity.details.chunks as Array<Record<string, unknown>>)
+    : [];
 
   const createQuickSnapshot = async () => {
     setSnapBusy(true);
@@ -255,7 +412,7 @@ export function CommandCenterView() {
     {
       label: "RAG Chunks",
       value: ragChunks,
-      sub: `${Number(data?.knowledge_status?.files ?? data?.knowledge_status?.file_count ?? 0)} files`,
+      sub: `${ragFiles} files`,
       icon: Database,
       accent: "text-[var(--warn)]",
       onClick: () => setNav("memory"),
@@ -395,6 +552,236 @@ export function CommandCenterView() {
               </button>
             );
           })}
+        </section>
+
+        {/* Live Self-RAG & Activity Feed (Event-Driven SSE) */}
+        <section
+          aria-label="Live Self-RAG and Activity Feed"
+          className="p-4 rounded-2xl glass-card border-[var(--accent)]/25 space-y-3 text-xs"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  streamState === "live"
+                    ? "bg-emerald-400 animate-pulse"
+                    : streamState === "reconnecting"
+                    ? "bg-amber-400 animate-pulse"
+                    : "bg-[var(--text-muted)]"
+                }`}
+              />
+              <Activity className="w-4 h-4 text-[var(--accent)]" />
+              <span className="font-semibold text-[var(--text-primary)]">Live Self-RAG &amp; Activity Feed</span>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-mono border ${
+                  streamState === "live"
+                    ? "bg-emerald-500/15 text-emerald-300 border-emerald-400/30"
+                    : streamState === "reconnecting"
+                    ? "bg-amber-500/15 text-amber-300 border-amber-400/30"
+                    : "bg-[var(--bg-panel)] text-[var(--text-muted)] border-[var(--border-subtle)]"
+                }`}
+              >
+                {streamState === "live"
+                  ? "LIVE SSE"
+                  : streamState === "reconnecting"
+                  ? "RECONNECTING"
+                  : streamState === "paused"
+                  ? "PAUSED"
+                  : "CONNECTING"}
+              </span>
+              <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
+                RAG {ragChunks} chunks • {ragFiles} files
+                {typeof brainStats?.tool_calls_executed === "number"
+                  ? ` • Tools: ${brainStats.tool_calls_executed}`
+                  : ""}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setFeedPaused((p) => !p)}
+                className="px-2.5 py-1 rounded-lg bg-[var(--bg-base)] border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] text-[10.5px] font-medium inline-flex items-center gap-1"
+              >
+                {feedPaused ? <Play className="w-3 h-3" /> : <Pause className="w-3 h-3" />}
+                {feedPaused ? "Resume" : "Pause"}
+              </button>
+              <button
+                type="button"
+                onClick={() => void fetchActivitySnapshot()}
+                className="px-2.5 py-1 rounded-lg bg-[var(--bg-base)] border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] text-[10.5px] font-medium inline-flex items-center gap-1"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Sync
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                ["all", "All"],
+                ["self_rag", "Self-RAG"],
+                ["steward", "Steward"],
+                ["memory", "Memory"],
+                ["tool", "Tools"],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setActivityFilter(key)}
+                className={`px-2.5 py-1 rounded-lg text-[10.5px] font-medium border transition ${
+                  activityFilter === key
+                    ? "bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent)]/40"
+                    : "bg-[var(--bg-base)] text-[var(--text-muted)] border-[var(--border-subtle)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                {label} <span className="font-mono opacity-80">({activityCounts[key]})</span>
+              </button>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-5 gap-3">
+            <div className="lg:col-span-3 max-h-80 overflow-y-auto space-y-1.5 pr-1">
+              {filteredActivity.length === 0 ? (
+                <div className="p-6 rounded-xl bg-[var(--bg-base)] border border-[var(--border-subtle)] text-center text-[11px] text-[var(--text-muted)]">
+                  No activity events in this view yet. Self-RAG retrievals, steward actions, memory writes, and tool calls stream here live.
+                </div>
+              ) : (
+                filteredActivity.map((ev) => {
+                  const meta = ACTIVITY_CATEGORY_META[ev.category] || ACTIVITY_CATEGORY_META.tool;
+                  const active = ev.id === selectedActivityId;
+                  const statusCls =
+                    ev.status === "error"
+                      ? "bg-[var(--danger)]"
+                      : ev.status === "running" || ev.status === "pending"
+                      ? "bg-amber-400"
+                      : "bg-emerald-400";
+                  return (
+                    <button
+                      key={ev.id}
+                      type="button"
+                      onClick={() => setSelectedActivityId(ev.id)}
+                      className={`w-full p-2.5 rounded-xl border text-left transition space-y-1 ${
+                        active
+                          ? "bg-[var(--accent-soft)]/50 border-[var(--accent)]/60"
+                          : "bg-[var(--bg-base)] border-[var(--border-subtle)] hover:border-[var(--accent)]/40"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${statusCls}`} />
+                          <span className={`px-1.5 py-0 rounded border text-[9.5px] font-mono shrink-0 ${meta.pill}`}>
+                            {meta.label}
+                          </span>
+                          <span className="font-semibold text-[var(--text-primary)] truncate">{ev.title}</span>
+                        </div>
+                        <span className="font-mono text-[10px] text-[var(--text-muted)] shrink-0">
+                          {formatActivityTime(ev.ts)}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-[var(--text-secondary)] truncate">{ev.summary}</div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="lg:col-span-2 rounded-xl bg-[var(--bg-base)] border border-[var(--border-subtle)] p-3 max-h-80 overflow-y-auto space-y-2.5">
+              {!selectedActivity ? (
+                <div className="h-full min-h-[12rem] flex flex-col items-center justify-center text-center text-[11px] text-[var(--text-muted)] gap-1.5 px-3">
+                  <Terminal className="w-4 h-4 opacity-60" />
+                  <span>Click any activity entry to inspect its Self-RAG chunks, metadata, and JSON payload.</span>
+                </div>
+              ) : (
+                <>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`px-1.5 py-0 rounded border text-[9.5px] font-mono ${
+                            (ACTIVITY_CATEGORY_META[selectedActivity.category] || ACTIVITY_CATEGORY_META.tool).pill
+                          }`}
+                        >
+                          {(ACTIVITY_CATEGORY_META[selectedActivity.category] || ACTIVITY_CATEGORY_META.tool).label}
+                        </span>
+                        <span className="px-1.5 py-0 rounded bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-[9.5px] font-mono uppercase text-[var(--text-secondary)]">
+                          {selectedActivity.status}
+                        </span>
+                      </div>
+                      <div className="font-semibold text-[var(--text-primary)] break-words">
+                        {selectedActivity.title}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedActivityId(null)}
+                      title="Close detail"
+                      className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-muted)] shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  <div className="text-[10px] font-mono text-[var(--text-muted)] flex flex-wrap gap-x-2 gap-y-0.5">
+                    <span>{selectedActivity.topic}</span>
+                    <span>•</span>
+                    <span>{selectedActivity.source}</span>
+                    <span>•</span>
+                    <span>{selectedActivity.iso_ts}</span>
+                  </div>
+
+                  <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed break-words">
+                    {selectedActivity.summary}
+                  </p>
+
+                  {selectedChunks.length > 0 && (
+                    <div className="space-y-1.5 pt-1 border-t border-[var(--border-subtle)]">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+                        Retrieved Chunks ({selectedChunks.length})
+                      </div>
+                      {selectedChunks.map((ch, idx) => {
+                        const fp = String(ch.file_path || "");
+                        const sl = ch.start_line ?? 1;
+                        const el = ch.end_line ?? sl;
+                        const sym = String(ch.symbol || "");
+                        const score = typeof ch.score === "number" ? ch.score.toFixed(3) : "";
+                        const snippet = String(ch.snippet || ch.content || "").slice(0, 260);
+                        return (
+                          <div
+                            key={`${fp}:${String(sl)}:${idx}`}
+                            className="p-2 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] space-y-1"
+                          >
+                            <div className="flex items-center justify-between gap-2 font-mono text-[9.5px]">
+                              <span className="text-amber-200 truncate" title={fp}>
+                                {fp.split(/[\\/]/).pop() || fp}:{String(sl)}-{String(el)}
+                                {sym ? ` (${sym})` : ""}
+                              </span>
+                              {score && <span className="text-[var(--text-muted)] shrink-0">{score}</span>}
+                            </div>
+                            {snippet && (
+                              <pre className="text-[9.5px] font-mono text-[var(--text-secondary)] whitespace-pre-wrap break-words max-h-20 overflow-hidden">
+                                {snippet}
+                              </pre>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div className="space-y-1 pt-1 border-t border-[var(--border-subtle)]">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                      Payload Details
+                    </div>
+                    <pre className="p-2 rounded-lg bg-black/40 border border-white/10 overflow-x-auto font-mono text-[10px] text-[var(--text-secondary)] max-h-44 whitespace-pre-wrap break-words">
+                      {JSON.stringify(selectedActivity.details, null, 2)}
+                    </pre>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
         </section>
 
         {/* Throne of Celestia — Five Shades Strip (v11) */}
