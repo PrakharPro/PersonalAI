@@ -145,6 +145,25 @@ def _terminate_proc(proc: subprocess.Popen[Any] | None, *, wait_s: float = 2.0) 
         return
     if proc.poll() is not None:
         return
+    if sys.platform == "win32":
+        # On Windows, .venv\Scripts\pythonw.exe is a shim parent spawning the real Python child.
+        # Kill the entire process tree via taskkill /T /F so no orphaned child pythonw.exe survives.
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                text=True,
+                timeout=max(2.0, float(wait_s)),
+                check=False,
+                **_hidden_window_kwargs(),
+            )
+            try:
+                proc.wait(timeout=wait_s)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+        except Exception:
+            pass
     try:
         proc.terminate()
     except Exception:
@@ -326,6 +345,11 @@ class UpgradeSupervisor:
         if proc is not None:
             rc = proc.poll()
             self._overlay_proc = None
+            if rc == 0:
+                # Clean user-initiated quit (Quit Kiri / overlay window closed): never resurrect!
+                logger.info("Overlay process exited cleanly (rc=0); stopping supervisor and backend")
+                self._stop_requested = True
+                return
             if (now - self._overlay_last_started_at) >= 60.0:
                 self._overlay_respawn_attempts = 0
             delay_s = min(30.0, 2.0 ** min(self._overlay_respawn_attempts, 5))
@@ -510,6 +534,14 @@ class UpgradeSupervisor:
                 while proc.poll() is None and not self._stop_requested:
                     self._maybe_respawn_overlay(cfg, env)
                     time.sleep(0.25)
+                if self._stop_requested and proc.poll() is None:
+                    # Give backend a brief grace period to finish saving state if quit_app was received,
+                    # then force-terminate the full process tree so Kiri never hangs open on quit.
+                    try:
+                        proc.wait(timeout=4.0)
+                    except subprocess.TimeoutExpired:
+                        logger.warning("Backend did not exit within 4.0s after user quit; terminating process tree")
+                        _terminate_proc(proc, wait_s=2.0)
                 rc = proc.wait()
                 stderr_collector.join(timeout=1.0)
                 stderr_tail = stderr_collector.tail()

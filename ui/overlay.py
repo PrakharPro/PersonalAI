@@ -2058,6 +2058,24 @@ class AvatarOverlay(QWidget):
         self._update_scheduler(now=now)
 
     def closeEvent(self, event: Any) -> None:
+        if not self._quitting:
+            self._quitting = True
+            try:
+                self._ws_worker.send(msg_quit_app())
+            except Exception:
+                pass
+            try:
+                self._terminate_chat_window(quit_warm_host=True)
+            except Exception:
+                pass
+            try:
+                self._ws_worker.stop(timeout=0.5)
+            except Exception:
+                pass
+            try:
+                self._tray.hide()
+            except Exception:
+                pass
         self._anim_timer.stop()
         self._anim_fps = 0
         if self._dodge_restore_timer is not None:
@@ -3980,9 +3998,14 @@ class AvatarOverlay(QWidget):
         if self._quitting:
             return
         self._quitting = True
+        try:
+            self.hide()
+            self._tray.hide()
+        except Exception:
+            pass
         sent = self._ws_worker.send(msg_quit_app())
         if sent:
-            QTimer.singleShot(60, self._shutdown_local)
+            QTimer.singleShot(120, self._shutdown_local)
         else:
             self._shutdown_local()
 

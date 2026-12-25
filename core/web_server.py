@@ -7650,6 +7650,7 @@ class WorkbenchServer:
             port=self.port,
             log_level="warning",
             access_log=False,
+            timeout_graceful_shutdown=1,
         )
         self._server = uvicorn.Server(config)
         self._server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
@@ -7665,8 +7666,12 @@ class WorkbenchServer:
             self._server.should_exit = True
         if self._task is not None and not self._task.done():
             try:
-                await asyncio.wait_for(self._task, timeout=3.0)
+                await asyncio.wait_for(self._task, timeout=1.5)
             except TimeoutError:
                 self._task.cancel()
+                try:
+                    await self._task
+                except (asyncio.CancelledError, Exception):
+                    pass
         self._server = None
         self._task = None
