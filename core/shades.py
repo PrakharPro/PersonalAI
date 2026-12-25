@@ -17,6 +17,13 @@ from typing import Any, Final
 import uuid
 
 from core.bus import Event, Priority
+from core.token_budget import (
+    BudgetDecision,
+    ThrottleLevel,
+    ThrottlePolicy,
+    TokenBudgetManager,
+    policy_for_level,
+)
 from core.tools.policy import normalize_trust_mode
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
@@ -1422,6 +1429,411 @@ def grade_redemption_response(shade_id: str, text: str) -> tuple[bool, str]:
     return len(raw) >= 60, "Generic trial verified." if len(raw) >= 60 else "Submission too short."
 
 
+class BudgetExceededError(RuntimeError):
+    """Raised when a Shade context or RAG request exceeds its token budget or Conclave void oversight."""
+
+    def __init__(self, message: str, *, decision: BudgetDecision | None = None) -> None:
+        super().__init__(message)
+        self.decision = decision
+
+
+def _trim_to_chars(text: str, max_chars: int) -> str:
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 3:
+        return text[:max_chars]
+    return text[: max_chars - 3].rstrip() + "..."
+
+
+class Shade:
+    """Base Shade abstraction enforcing per-shade token budget checks, burn accounting, and throttled context/RAG assembly."""
+
+    def __init__(
+        self,
+        shade_id: str,
+        *,
+        hp: HeavenlyPrinciples | None = None,
+        budget_manager: TokenBudgetManager | None = None,
+        conclave: Any = None,
+        name: str | None = None,
+        title: str | None = None,
+    ) -> None:
+        raw_sid = str(shade_id or "").strip().lstrip("@").lower()
+        canon = SHADE_ALIASES.get(raw_sid, raw_sid)
+        if not canon:
+            raise ValueError("shade_id must not be empty")
+        dossier = SHADE_DOSSIERS.get(canon, {})
+        self.shade_id: str = canon
+        self.name: str = str(name or dossier.get("name") or canon.title())
+        self.title: str = str(title or dossier.get("title") or f"Shade of {self.name}")
+        self._hp: HeavenlyPrinciples | None = hp
+        self._budget_manager: TokenBudgetManager | None = (
+            budget_manager
+            if budget_manager is not None
+            else (getattr(hp, "token_budget", None) if hp is not None else None)
+        )
+        self._conclave: Any = conclave
+        self.last_budget_decision: BudgetDecision | None = None
+        self.last_throttle_policy: ThrottlePolicy = policy_for_level(ThrottleLevel.NONE)
+
+    @property
+    def budget_manager(self) -> TokenBudgetManager | None:
+        return self._budget_manager
+
+    @property
+    def conclave(self) -> Any:
+        return self._conclave
+
+    def attach_budget_manager(self, budget_manager: TokenBudgetManager) -> None:
+        self._budget_manager = budget_manager
+
+    def attach_conclave(self, conclave: Any) -> None:
+        self._conclave = conclave
+
+    @staticmethod
+    def estimate_tokens(text: str) -> int:
+        if not text:
+            return 0
+        return max(1, (len(text) + 3) // 4)
+
+    def check_budget(
+        self,
+        tokens_requested: int,
+        *,
+        essential: bool = False,
+        horizon_turns: int | None = None,
+    ) -> BudgetDecision:
+        """Check whether this Shade may spend `tokens_requested`, honoring Conclave void oversight."""
+        req = max(0, int(tokens_requested))
+        if self._conclave is not None and hasattr(self._conclave, "authorize_context"):
+            verdict = self._conclave.authorize_context(
+                self.shade_id,
+                req,
+                essential=essential,
+                horizon_turns=horizon_turns,
+            )
+            if isinstance(verdict, Mapping):
+                v_dec = verdict.get("decision")
+                if verdict.get("void_oversight") and not verdict.get("allowed"):
+                    if isinstance(v_dec, BudgetDecision):
+                        dec = v_dec
+                    else:
+                        bm = self._budget_manager
+                        base = (
+                            bm.check_budget(self.shade_id, req, essential=False, horizon_turns=horizon_turns)
+                            if bm is not None
+                            else None
+                        )
+                        dec = BudgetDecision(
+                            allowed=False,
+                            shade_id=self.shade_id,
+                            tokens_requested=req,
+                            tokens_used=base.tokens_used if base is not None else 0,
+                            daily_cap=base.daily_cap if base is not None else DEFAULT_DAILY_SOFT_CAP_TOKENS,
+                            effective_cap=base.effective_cap if base is not None else DEFAULT_DAILY_SOFT_CAP_TOKENS,
+                            remaining_tokens=base.remaining_tokens if base is not None else 0,
+                            utilization_ratio=base.utilization_ratio if base is not None else 1.0,
+                            throttle_level=ThrottleLevel.BLOCKED,
+                            policy=policy_for_level(ThrottleLevel.BLOCKED),
+                            forecast=base.forecast,  # type: ignore[arg-type]
+                            reason=str(verdict.get("reason") or "Blocked by Conclave void oversight."),
+                            essential_override=False,
+                            void_oversight_blocked=True,
+                        )
+                    self.last_budget_decision = dec
+                    self.last_throttle_policy = dec.policy
+                    return dec
+                if isinstance(v_dec, BudgetDecision):
+                    self.last_budget_decision = v_dec
+                    self.last_throttle_policy = v_dec.policy
+                    return v_dec
+
+        if self._budget_manager is None:
+            from core.token_budget import BurnForecast
+
+            fc = BurnForecast(
+                shade_id=self.shade_id,
+                ewma_tokens_per_turn=0.0,
+                ewma_variance=0.0,
+                ewma_std=0.0,
+                trend_per_turn=0.0,
+                projected_burn_per_turn=0.0,
+                remaining_tokens=DEFAULT_DAILY_SOFT_CAP_TOKENS,
+                turns_to_breach=None,
+                will_breach_within_n=False,
+                horizon_turns=horizon_turns or 3,
+                confidence=0.0,
+                sample_count=0,
+            )
+            dec = BudgetDecision(
+                allowed=True,
+                shade_id=self.shade_id,
+                tokens_requested=req,
+                tokens_used=0,
+                daily_cap=DEFAULT_DAILY_SOFT_CAP_TOKENS,
+                effective_cap=DEFAULT_DAILY_SOFT_CAP_TOKENS,
+                remaining_tokens=DEFAULT_DAILY_SOFT_CAP_TOKENS,
+                utilization_ratio=0.0,
+                throttle_level=ThrottleLevel.NONE,
+                policy=policy_for_level(ThrottleLevel.NONE),
+                forecast=fc,
+                reason="No TokenBudgetManager attached; unrestricted.",
+            )
+            self.last_budget_decision = dec
+            self.last_throttle_policy = dec.policy
+            return dec
+
+        dec = self._budget_manager.check_budget(
+            self.shade_id,
+            req,
+            essential=essential,
+            horizon_turns=horizon_turns,
+        )
+        self.last_budget_decision = dec
+        self.last_throttle_policy = dec.policy
+        return dec
+
+    def record_burn(
+        self,
+        tokens_used: int,
+        *,
+        turn_increment: bool = True,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Record actual token consumption for this Shade and notify the Conclave arbiter."""
+        burn = max(0, int(tokens_used))
+        if self._budget_manager is not None:
+            receipt = self._budget_manager.record_burn(
+                self.shade_id,
+                burn,
+                turn_increment=turn_increment,
+                metadata=metadata,
+            )
+            try:
+                lvl = ThrottleLevel(str(receipt.get("throttle_level") or "none"))
+            except ValueError:
+                lvl = ThrottleLevel.NONE
+            self.last_throttle_policy = policy_for_level(lvl)
+        else:
+            receipt = {
+                "ok": True,
+                "shade_id": self.shade_id,
+                "tokens_burned": burn,
+                "throttle_level": ThrottleLevel.NONE.value,
+                "metadata": dict(metadata) if metadata else {},
+            }
+        if self._conclave is not None and hasattr(self._conclave, "on_shade_burn"):
+            try:
+                self._conclave.on_shade_burn(self.shade_id, burn)
+            except Exception:
+                logger.debug("Conclave on_shade_burn failed for %s", self.shade_id, exc_info=True)
+        return receipt
+
+    def retrieve_rag_context(
+        self,
+        query: str,
+        retriever: Callable[[str, int], Sequence[Any]],
+        *,
+        default_top_k: int = 5,
+        tokens_requested: int | None = None,
+        essential: bool = False,
+    ) -> dict[str, Any]:
+        """Run budget-gated, throttle-aware RAG retrieval calling check_budget before and record_burn after."""
+        req = (
+            max(0, int(tokens_requested))
+            if tokens_requested is not None
+            else max(1, self.estimate_tokens(query) + max(0, int(default_top_k)) * 180)
+        )
+        decision = self.check_budget(req, essential=essential)
+        if not decision.allowed:
+            return {
+                "ok": False,
+                "blocked": True,
+                "void_oversight_blocked": decision.void_oversight_blocked,
+                "shade_id": self.shade_id,
+                "chunks": [],
+                "rag_throttled": True,
+                "top_k_used": 0,
+                "tokens_used": 0,
+                "throttle_level": decision.throttle_level.value,
+                "policy": decision.policy,
+                "decision": decision,
+                "reason": decision.reason,
+                "burn_receipt": None,
+            }
+
+        policy = decision.policy
+        eff_top_k = min(max(0, int(default_top_k)), max(0, int(policy.rag_top_k)))
+        if eff_top_k == 0:
+            return {
+                "ok": True,
+                "blocked": False,
+                "void_oversight_blocked": False,
+                "shade_id": self.shade_id,
+                "chunks": [],
+                "rag_throttled": True,
+                "top_k_used": 0,
+                "tokens_used": 0,
+                "throttle_level": decision.throttle_level.value,
+                "policy": policy,
+                "decision": decision,
+                "reason": decision.reason,
+                "burn_receipt": None,
+            }
+
+        raw_chunks = list(retriever(query, eff_top_k) or ())[:eff_top_k]
+        selected: list[str] = []
+        used_chars = 0
+        for item in raw_chunks:
+            chunk_str = str(item)
+            if policy.max_rag_chars <= 0 or used_chars >= policy.max_rag_chars:
+                break
+            remaining_chars = policy.max_rag_chars - used_chars
+            if len(chunk_str) > remaining_chars:
+                if not selected or remaining_chars >= 32:
+                    chunk_str = _trim_to_chars(chunk_str, remaining_chars)
+                else:
+                    break
+            selected.append(chunk_str)
+            used_chars += len(chunk_str)
+
+        rag_tokens = self.estimate_tokens("\n".join(selected)) if selected else 0
+        burn_receipt = self.record_burn(
+            rag_tokens,
+            metadata={
+                "phase": "rag_retrieval",
+                "throttle_level": decision.throttle_level.value,
+                "top_k_used": eff_top_k,
+                "chunks": len(selected),
+            },
+        )
+        return {
+            "ok": True,
+            "blocked": False,
+            "void_oversight_blocked": False,
+            "shade_id": self.shade_id,
+            "chunks": selected,
+            "rag_throttled": decision.throttle_level != ThrottleLevel.NONE,
+            "top_k_used": eff_top_k,
+            "tokens_used": rag_tokens,
+            "throttle_level": decision.throttle_level.value,
+            "policy": policy,
+            "decision": decision,
+            "reason": decision.reason,
+            "burn_receipt": burn_receipt,
+        }
+
+    def assemble_context(
+        self,
+        *,
+        task: str = "",
+        base_context: str = "",
+        rag_chunks: Sequence[Any] = (),
+        rag_retriever: Callable[[str, int], Sequence[Any]] | None = None,
+        volatile_context: str | None = None,
+        tokens_requested: int | None = None,
+        essential: bool = False,
+        raise_on_reject: bool = False,
+    ) -> dict[str, Any]:
+        """Assemble Shade context with pre-flight check_budget, throttle-aware RAG trimming, and post-flight record_burn."""
+        if tokens_requested is not None:
+            req_tokens = max(0, int(tokens_requested))
+        else:
+            rag_est_chars = sum(len(str(c)) for c in rag_chunks)
+            vol_est_chars = len(volatile_context or "")
+            est_chars = len(task) + len(base_context) + rag_est_chars + vol_est_chars
+            if rag_retriever is not None and not rag_chunks:
+                est_chars += 2_000
+            req_tokens = max(1, self.estimate_tokens("x" * est_chars)) if est_chars > 0 else 1
+
+        decision = self.check_budget(req_tokens, essential=essential)
+        if not decision.allowed:
+            if raise_on_reject:
+                raise BudgetExceededError(decision.reason, decision=decision)
+            return {
+                "ok": False,
+                "blocked": True,
+                "void_oversight_blocked": decision.void_oversight_blocked,
+                "shade_id": self.shade_id,
+                "context": "",
+                "rag_chunks": [],
+                "rag_throttled": True,
+                "throttle_level": decision.throttle_level.value,
+                "policy": decision.policy,
+                "decision": decision,
+                "tokens_used": 0,
+                "reason": decision.reason,
+                "burn_receipt": None,
+            }
+
+        policy = decision.policy
+        sections: list[str] = []
+
+        if base_context:
+            sections.append(str(base_context))
+
+        eff_vol = volatile_context
+        if eff_vol is None and self._hp is not None and hasattr(self._hp, "compile_entity_volatile_context"):
+            eff_vol = self._hp.compile_entity_volatile_context(self.shade_id)
+        if eff_vol:
+            trimmed_vol = _trim_to_chars(str(eff_vol), policy.max_volatile_chars)
+            if trimmed_vol:
+                sections.append(trimmed_vol)
+
+        selected_rag: list[str] = []
+        if policy.rag_top_k > 0:
+            raw_rag: Sequence[Any] = rag_chunks
+            if rag_retriever is not None:
+                raw_rag = list(rag_retriever(task, policy.rag_top_k) or ())
+            used_rag_chars = 0
+            for item in list(raw_rag)[: policy.rag_top_k]:
+                chunk_str = str(item)
+                if policy.max_rag_chars <= 0 or used_rag_chars >= policy.max_rag_chars:
+                    break
+                remaining_rag = policy.max_rag_chars - used_rag_chars
+                if len(chunk_str) > remaining_rag:
+                    if not selected_rag or remaining_rag >= 32:
+                        chunk_str = _trim_to_chars(chunk_str, remaining_rag)
+                    else:
+                        break
+                selected_rag.append(chunk_str)
+                used_rag_chars += len(chunk_str)
+            if selected_rag:
+                sections.append("[RAG CONTEXT]\n" + "\n".join(selected_rag))
+
+        if task:
+            sections.append(str(task))
+
+        assembled_text = "\n\n".join(s for s in sections if s)
+        assembled_text = _trim_to_chars(assembled_text, policy.max_context_chars)
+        actual_tokens = self.estimate_tokens(assembled_text)
+        burn_receipt = self.record_burn(
+            actual_tokens,
+            metadata={
+                "phase": "context_assembly",
+                "throttle_level": decision.throttle_level.value,
+                "rag_chunks": len(selected_rag),
+            },
+        )
+        return {
+            "ok": True,
+            "blocked": False,
+            "void_oversight_blocked": False,
+            "shade_id": self.shade_id,
+            "context": assembled_text,
+            "rag_chunks": selected_rag,
+            "rag_throttled": decision.throttle_level != ThrottleLevel.NONE,
+            "throttle_level": decision.throttle_level.value,
+            "policy": policy,
+            "decision": decision,
+            "tokens_used": actual_tokens,
+            "reason": decision.reason,
+            "burn_receipt": burn_receipt,
+        }
+
+
 class HeavenlyPrinciples:
     """Sovereign Meta-Governor orchestrating the Six Living Shades, Tribunal Edicts, Trials, Decrees & Soft-Cap Token Economy."""
 
@@ -1431,22 +1843,75 @@ class HeavenlyPrinciples:
         *,
         event_bus: Any = None,
         token_optimizer: Any = None,
+        token_budget: TokenBudgetManager | None = None,
     ) -> None:
         self._state_path = Path(state_path) if state_path is not None else DEFAULT_SHADES_STATE_PATH
         self._event_bus = event_bus
         self._token_optimizer = token_optimizer
+        self._token_budget: TokenBudgetManager = (
+            token_budget
+            if token_budget is not None
+            else TokenBudgetManager(
+                default_daily_cap=DEFAULT_DAILY_SOFT_CAP_TOKENS,
+                soft_threshold_ratio=SOFT_CAP_ADVISORY_RATIO,
+                event_bus=event_bus,
+            )
+        )
+        self._economy_arbiter: Any = None
         self._autonomy_engine: Any = None
         self._conclave_mgr: Any = None
         self._parliament: Any = None
         self._lock = threading.RLock()
         self._auto_tribunal: bool = True
         self._shades: dict[str, dict[str, Any]] = {}
+        self._shade_objects: dict[str, Shade] = {
+            sid: Shade(sid, hp=self, budget_manager=self._token_budget)
+            for sid in SHADE_IDS
+        }
         self._edicts: list[dict[str, Any]] = []
         self._sovereign_memories: list[dict[str, Any]] = []
         self._chamber_conversations: dict[str, list[dict[str, Any]]] = {}
         self._token_economy: dict[str, Any] = {}
         self._init_default_state()
         self._load()
+
+    @property
+    def token_budget(self) -> TokenBudgetManager:
+        return self._token_budget
+
+    def get_shade_instance(self, shade_id: str) -> Shade:
+        canon = self.resolve_shade_alias(shade_id)
+        if not canon:
+            raise ValueError(f"Unknown shade_id: {shade_id!r}")
+        return self._shade_objects[canon]
+
+    def attach_economy_arbiter(self, arbiter: Any) -> None:
+        self._economy_arbiter = arbiter
+        for sh_obj in self._shade_objects.values():
+            sh_obj.attach_conclave(arbiter)
+
+    def _sync_token_budget_locked(self, *, reset_ewma: bool = False) -> None:
+        econ = self._token_economy
+        if not isinstance(econ, dict) or not econ:
+            return
+        daily_cap = max(5_000, int(econ.get("daily_soft_cap_tokens") or DEFAULT_DAILY_SOFT_CAP_TOKENS))
+        day_str = str(econ.get("date") or self._utc_day_str())
+        by_shade = econ.get("by_shade") or {}
+        for sid in SHADE_IDS:
+            bucket = by_shade.get(sid) if isinstance(by_shade, Mapping) else None
+            if not isinstance(bucket, Mapping):
+                continue
+            disp = bucket.get("active_dispensation")
+            extra_daily = int(disp.get("extra_daily_tokens") or 0) if isinstance(disp, Mapping) else 0
+            used = max(0, int(bucket.get("daily_total_tokens") or 0))
+            self._token_budget.sync_usage(
+                sid,
+                tokens_used=used,
+                daily_cap=daily_cap,
+                extra_allowance=extra_daily,
+                day_str=day_str,
+                reset_ewma=reset_ewma,
+            )
 
     def _default_shade(self, sid: str) -> dict[str, Any]:
         d = SHADE_DOSSIERS[sid]
@@ -1549,6 +2014,7 @@ class HeavenlyPrinciples:
                 if isinstance(prev_disp, dict) and float(prev_disp.get("expires_epoch") or 0) > time.time():
                     bucket["active_dispensation"] = prev_disp
                 by_shade[sid] = bucket
+            self._sync_token_budget_locked(reset_ewma=False)
         else:
             for sid in SHADE_IDS:
                 if not isinstance(by_shade.get(sid), dict):
@@ -1581,6 +2047,8 @@ class HeavenlyPrinciples:
             and not bool(d.get("approved"))
             and str(d.get("ts") or "").startswith(today_str)
         )
+        tb_status = self._token_budget.get_shade_status(sid)
+        tb_fc = tb_status.get("forecast") or {}
         return {
             "steward": "Gremory (@gremory)",
             "hard_cap": False,
@@ -1590,6 +2058,7 @@ class HeavenlyPrinciples:
             "effective_daily_cap_tokens": eff_daily_cap,
             "daily_used_tokens": used,
             "daily_pct": round((used / float(eff_daily_cap)) * 100.0, 1) if eff_daily_cap > 0 else 0.0,
+            "remaining_daily_tokens": max(0, eff_daily_cap - used),
             "last_run_tokens": int(bucket.get("last_run_tokens") or 0),
             "runs_today": int(bucket.get("runs_today") or 0),
             "over_daily_soft_cap": used > eff_daily_cap,
@@ -1597,6 +2066,10 @@ class HeavenlyPrinciples:
             "advisories_count": int(bucket.get("advisories_count") or 0),
             "denials_today": denials_today,
             "active_dispensation": dict(disp) if disp else None,
+            "throttle_level": str(tb_status.get("throttle_level") or ThrottleLevel.NONE.value),
+            "ewma_tokens_per_turn": float(tb_fc.get("ewma_tokens_per_turn") or 0.0),
+            "turns_to_breach": tb_fc.get("turns_to_breach"),
+            "will_breach_soon": bool(tb_fc.get("will_breach_within_n", False)),
         }
 
     def _init_default_state(self) -> None:
@@ -1612,6 +2085,7 @@ class HeavenlyPrinciples:
         ]
         self._chamber_conversations = {}
         self._token_economy = self._default_token_economy()
+        self._sync_token_budget_locked(reset_ewma=True)
 
     def _load(self) -> None:
         if not self._state_path.is_file():
@@ -1691,6 +2165,7 @@ class HeavenlyPrinciples:
                     base_ec["dispensations"] = [dict(d) for d in inc_ec["dispensations"] if isinstance(d, dict)][-MAX_TOKEN_DISPENSATIONS:]
                 self._token_economy = base_ec
                 self._ensure_token_economy_day_locked()
+                self._sync_token_budget_locked(reset_ewma=False)
         except Exception:
             logger.warning("Failed loading HeavenlyPrinciples state from %s", self._state_path, exc_info=True)
 
@@ -2355,10 +2830,19 @@ class HeavenlyPrinciples:
                     if (sc["over_daily_soft_cap"] or sc["approaching_soft_cap"])
                     else ""
                 )
+                t_lvl_str = str(sc.get("throttle_level") or ThrottleLevel.NONE.value)
+                throttle_note = ""
+                if t_lvl_str != ThrottleLevel.NONE.value:
+                    ttb_v = sc.get("turns_to_breach")
+                    ttb_txt = f"{float(ttb_v):.1f}t" if ttb_v is not None else "n/a"
+                    throttle_note = (
+                        f" | Throttle: {t_lvl_str.upper()} "
+                        f"(EWMA {float(sc.get('ewma_tokens_per_turn') or 0.0):,.0f}/turn, breach in {ttb_txt})"
+                    )
                 parts.append(
                     f"[YOUR LIVE SOFT-CAP TOKEN METER — Steward: Gremory (@gremory)]\n"
                     f"- Today: {sc['daily_used_tokens']:,} / {sc['effective_daily_cap_tokens']:,} tokens ({sc['daily_pct']}%) | "
-                    f"Per-run soft cap: {sc['effective_run_cap_tokens']:,} tokens | Dispensation: {disp_note}{warn}"
+                    f"Per-run soft cap: {sc['effective_run_cap_tokens']:,} tokens | Dispensation: {disp_note}{throttle_note}{warn}"
                 )
         if self._parliament is not None:
             if hasattr(self._parliament, "format_restraints_for_prompt"):
@@ -2381,7 +2865,15 @@ class HeavenlyPrinciples:
             bb_txt = self._autonomy_engine.blackboard.format_context_for_entity(canon)
             if bb_txt:
                 parts.append(f"[CELESTIA SHARED BLACKBOARD]\n{bb_txt}")
-        return "\n\n".join(parts)
+        assembled = "\n\n".join(parts)
+        if canon in SHADE_IDS:
+            try:
+                t_lvl = self._token_budget.compute_throttle_level(canon)
+                if t_lvl in (ThrottleLevel.SOFT, ThrottleLevel.HARD):
+                    assembled = _trim_to_chars(assembled, policy_for_level(t_lvl).max_volatile_chars)
+            except Exception:
+                pass
+        return assembled
 
     def compile_entity_system_prompt(
         self,
@@ -2966,11 +3458,16 @@ class HeavenlyPrinciples:
             raise ValueError(f"Unknown shade_id: {shade_id!r}")
         with self._lock:
             self._shades[canon] = self._default_shade(canon)
+            econ = self._ensure_token_economy_day_locked()
+            econ["by_shade"][canon] = self._default_shade_token_bucket()
+            self._token_budget.reset_shade(canon, reset_ewma=True)
+            self._sync_token_budget_locked(reset_ewma=True)
             self._persist_locked()
         return {"ok": True, "shade": self.get_shade(canon)}
 
     def reset_throne(self) -> dict[str, Any]:
         with self._lock:
+            self._token_budget.reset_all(reset_ewma=True)
             self._init_default_state()
             self._persist_locked()
         if self._parliament is not None and hasattr(self._parliament, "reset"):
@@ -3299,6 +3796,12 @@ class HeavenlyPrinciples:
             "shades": summaries,
             "recent_advisories": list(reversed(econ.get("advisories") or []))[:20],
             "recent_dispensations": list(reversed(econ.get("dispensations") or []))[:20],
+            "guardian": self._token_budget.get_status(),
+            "conclave_oversight": (
+                self._economy_arbiter.get_economy_snapshot()
+                if self._economy_arbiter is not None and hasattr(self._economy_arbiter, "get_economy_snapshot")
+                else None
+            ),
         }
 
     def configure_soft_caps(
@@ -3313,6 +3816,7 @@ class HeavenlyPrinciples:
                 econ["per_run_soft_cap_tokens"] = max(5_000, int(per_run_soft_cap_tokens))
             if daily_soft_cap_tokens is not None:
                 econ["daily_soft_cap_tokens"] = max(20_000, int(daily_soft_cap_tokens))
+            self._sync_token_budget_locked(reset_ewma=False)
             self._persist_locked()
         st = self.get_economy_status()
         self._emit("celestia.economy.config_updated", st)
@@ -3631,6 +4135,7 @@ class HeavenlyPrinciples:
             econ = self._ensure_token_economy_day_locked()
             if disp_obj is not None:
                 econ["by_shade"][canon]["active_dispensation"] = disp_obj
+                self._sync_token_budget_locked(reset_ewma=False)
             econ.setdefault("dispensations", []).append(rec_entry)
             econ["dispensations"] = econ["dispensations"][-MAX_TOKEN_DISPENSATIONS:]
             if canon != "economy":
@@ -3736,6 +4241,13 @@ class HeavenlyPrinciples:
                 rem = int(disp.get("runs_remaining") or 1) - 1
                 if rem <= 0:
                     bucket["active_dispensation"] = None
+                    self._token_budget.sync_usage(
+                        canon,
+                        tokens_used=int(bucket.get("daily_total_tokens") or 0) - tot_tok,
+                        daily_cap=max(5_000, int(econ.get("daily_soft_cap_tokens") or DEFAULT_DAILY_SOFT_CAP_TOKENS)),
+                        extra_allowance=0,
+                        day_str=str(econ.get("date") or self._utc_day_str()),
+                    )
                 else:
                     disp["runs_remaining"] = rem
 
@@ -3751,6 +4263,17 @@ class HeavenlyPrinciples:
                     need_advisory_sev = "approaching_soft_cap"
             self._persist_locked()
 
+        guardian_receipt = self._token_budget.record_burn(
+            canon,
+            tot_tok,
+            metadata={"execution_source": execution_source, "model": model, "provider": provider},
+        )
+        if self._economy_arbiter is not None and hasattr(self._economy_arbiter, "on_shade_burn"):
+            try:
+                self._economy_arbiter.on_shade_burn(canon, tot_tok)
+            except Exception:
+                logger.debug("Conclave on_shade_burn failed for %s", canon, exc_info=True)
+
         advisory_res = None
         if need_advisory_sev is not None:
             advisory_res = self.issue_token_advisory(
@@ -3765,6 +4288,8 @@ class HeavenlyPrinciples:
             "run_tokens": tot_tok,
             "daily_tokens": new_daily,
             "est_cost_usd": cost_usd,
+            "throttle_level": guardian_receipt.get("throttle_level", ThrottleLevel.NONE.value),
+            "forecast": guardian_receipt.get("forecast"),
             "advisory": advisory_res.get("advisory") if isinstance(advisory_res, dict) else None,
         }
 
@@ -4153,6 +4678,7 @@ class HeavenlyPrinciples:
         eff_max_steps = max_steps
         eff_max_calls = max_calls
         bg_effort_override: str | None = None
+        drop_rag_refs: bool = False
 
         if is_grand_architect:
             # Politics-exempt Grand Architect lane: bypasses soft-cap deferral & censure blocks
@@ -4176,19 +4702,47 @@ class HeavenlyPrinciples:
                 and hasattr(self._parliament, "has_restraint")
                 and self._parliament.has_restraint("expand_autonomy")
             )
-            if soft_cap_info.get("over_daily_soft_cap") and not active_disp and not caps_abolished:
-                gate_task = (
-                    str(task or "")
-                    .split("\nOpen Blackboard context:", 1)[0]
-                    .split("\nAct autonomously within your active", 1)[0]
-                    .strip()
+            gate_task = (
+                str(task or "")
+                .split("\nOpen Blackboard context:", 1)[0]
+                .split("\nAct autonomously within your active", 1)[0]
+                .strip()
+            )
+            is_ess_bg = self.is_essential_workload(gate_task, execution_source=execution_source, requester=requester)
+            guardian_decision: BudgetDecision | None = None
+            if not caps_abolished and not is_ess_bg:
+                shade_inst = self.get_shade_instance(canon)
+                guardian_decision = shade_inst.check_budget(
+                    max(1_000, Shade.estimate_tokens(gate_task) + 2_000),
+                    essential=False,
                 )
+                if guardian_decision.void_oversight_blocked:
+                    shade_meta["stance"] = "reluctant"
+                    return {
+                        "ok": False,
+                        "blocked_void_oversight": True,
+                        "deferred_soft_cap": True,
+                        "shade_id": canon,
+                        "name": shade["name"],
+                        "mood_state": shade["mood_state"],
+                        "status": shade["status"],
+                        "stance": "reluctant",
+                        "tier": eff_tier,
+                        "throttle_level": ThrottleLevel.BLOCKED.value,
+                        "reply": guardian_decision.reason,
+                        "tool_calls": 0,
+                        "tool_traces": (),
+                        "pending_approval": None,
+                        "shade_meta": shade_meta,
+                        "status_snapshot": self.get_shade(canon),
+                    }
+            if soft_cap_info.get("over_daily_soft_cap") and not active_disp and not caps_abolished:
                 bypass_res = await self.request_token_bypass(
                     canon,
                     reason=f"Autonomous {execution_source}: {gate_task[:260]}",
                     task=gate_task[:400],
                     execution_source=execution_source,
-                    is_essential=self.is_essential_workload(gate_task, execution_source=execution_source, requester=requester),
+                    is_essential=is_ess_bg,
                     brain=brain,
                 )
                 if not bypass_res.get("approved"):
@@ -4232,6 +4786,19 @@ class HeavenlyPrinciples:
                 if eff_max_calls is None:
                     eff_max_calls = 10
                 bg_effort_override = "low"
+
+            if guardian_decision is not None:
+                if guardian_decision.throttle_level == ThrottleLevel.HARD:
+                    eff_max_steps = min(eff_max_steps, 1) if eff_max_steps is not None else 1
+                    eff_max_calls = min(eff_max_calls, 2) if eff_max_calls is not None else 2
+                    bg_effort_override = "low"
+                    eff_tier = _step_tier_down(eff_tier)
+                    drop_rag_refs = True
+                elif guardian_decision.throttle_level == ThrottleLevel.SOFT:
+                    eff_max_steps = min(eff_max_steps, 3) if eff_max_steps is not None else 3
+                    eff_max_calls = min(eff_max_calls, 4) if eff_max_calls is not None else 4
+                    bg_effort_override = "low"
+                    eff_tier = _step_tier_down(eff_tier)
 
         disp = self.evaluate_shade_disposition(canon, task, requester=requester)
         persona_block = self.compile_entity_system_prompt(
@@ -4312,7 +4879,13 @@ class HeavenlyPrinciples:
             )
             vol_ctx = self.compile_entity_volatile_context(canon)
             base_ctx = context if context is not None else BrainContext(thread_id=thread_id)
-            eff_refs = (*base_ctx.context_refs, f"[SHADE: LIVE LEDGER]\n{vol_ctx}") if vol_ctx else base_ctx.context_refs
+            base_refs = tuple(base_ctx.context_refs or ())
+            if drop_rag_refs:
+                base_refs = tuple(
+                    r for r in base_refs
+                    if str(r or "").strip().lower() not in ("@codebase", "codebase", "@docs", "docs")
+                )
+            eff_refs = (*base_refs, f"[SHADE: LIVE LEDGER]\n{vol_ctx}") if vol_ctx else base_refs
             want_stream = bool(getattr(base_ctx, "stream_mode", False) or on_text_delta or on_reasoning_delta)
             eff_prov_ov = str(provider_override or getattr(base_ctx, "provider_override", "") or "").strip()
             eff_lane = str(

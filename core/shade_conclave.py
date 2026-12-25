@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from enum import Enum
 import inspect
 import json
 import logging
@@ -16,7 +17,21 @@ import uuid
 
 from core.bus import Event, Priority
 from core.router_intel import estimate_cost_usd
-from core.shades import HeavenlyPrinciples, SHADE_DOSSIERS, SHADE_IDS, ShadeStreamSanitizer, strip_shade_stance_tag
+from core.shades import (
+    HeavenlyPrinciples,
+    SHADE_DOSSIERS,
+    SHADE_IDS,
+    Shade,
+    ShadeStreamSanitizer,
+    strip_shade_stance_tag,
+)
+from core.token_budget import (
+    BudgetDecision,
+    ThrottleLevel,
+    TokenBudgetManager,
+    policy_for_level,
+    stricter_throttle,
+)
 from core.tools.policy import normalize_trust_mode
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
@@ -60,6 +75,342 @@ class ActiveMeetingHandle:
     turn_seq: int = 0
 
 
+class OversightState(str, Enum):
+    HEALTHY = "healthy"
+    WATCH = "watch"
+    CRITICAL = "critical"
+    VOID_OVERSIGHT = "void_oversight"
+
+
+class Conclave:
+    """Global economy arbiter aggregating Shade budgets and enforcing the void oversight rule (bb_f1281be5)."""
+
+    def __init__(
+        self,
+        budget_manager: TokenBudgetManager | None = None,
+        *,
+        hp: HeavenlyPrinciples | None = None,
+        shades: Sequence[Shade] = (),
+        aggregate_daily_cap: int | None = None,
+        watch_utilization_threshold: float = 0.70,
+        critical_utilization_threshold: float = 0.85,
+        void_utilization_threshold: float = 0.90,
+        void_breaching_shades_threshold: int = 3,
+        steward_shade_id: str = "economy",
+        steward_active: bool = True,
+        event_bus: Any = None,
+    ) -> None:
+        self._hp = hp
+        if budget_manager is not None:
+            self._budget_manager = budget_manager
+        elif hp is not None and hasattr(hp, "token_budget"):
+            self._budget_manager = hp.token_budget
+        else:
+            self._budget_manager = TokenBudgetManager(event_bus=event_bus)
+        self._aggregate_daily_cap = max(1, int(aggregate_daily_cap)) if aggregate_daily_cap is not None else None
+        self._watch_threshold = max(0.05, min(1.0, float(watch_utilization_threshold)))
+        self._critical_threshold = max(self._watch_threshold, min(1.0, float(critical_utilization_threshold)))
+        self._void_threshold = max(self._critical_threshold, min(1.0, float(void_utilization_threshold)))
+        self._void_breaching_threshold = max(1, int(void_breaching_shades_threshold))
+        self._steward_shade_id = self._budget_manager.resolve_shade_id(steward_shade_id)
+        self._steward_active = bool(steward_active)
+        self._steward_reason = ""
+        self._manual_void_oversight = False
+        self._manual_void_reason = ""
+        self._event_bus = event_bus if event_bus is not None else getattr(hp, "_event_bus", None)
+        self._lock = threading.RLock()
+        self._shades: dict[str, Shade] = {}
+        self._last_state: OversightState = OversightState.HEALTHY
+        self._void_blocks_count: int = 0
+        for sh in shades:
+            self.register_shade(sh)
+
+    @property
+    def budget_manager(self) -> TokenBudgetManager:
+        return self._budget_manager
+
+    def _emit(self, topic: str, payload: dict[str, Any], priority: Priority = Priority.NORMAL) -> None:
+        bus = self._event_bus
+        if bus is None:
+            return
+        ev = Event(topic=topic, payload=payload, source="shade_conclave", priority=priority)
+        if hasattr(bus, "emit_nowait"):
+            try:
+                bus.emit_nowait(ev)
+                return
+            except Exception:
+                pass
+        if hasattr(bus, "publish"):
+            try:
+                asyncio.get_running_loop().create_task(bus.publish(ev))
+            except Exception:
+                pass
+
+    def register_shade(self, shade: Shade) -> None:
+        with self._lock:
+            shade.attach_budget_manager(self._budget_manager)
+            shade.attach_conclave(self)
+            self._shades[shade.shade_id] = shade
+            # Ensure shade exists in budget manager state
+            self._budget_manager.get_shade_status(shade.shade_id)
+
+    def set_steward_active(self, active: bool, *, reason: str = "") -> dict[str, Any]:
+        with self._lock:
+            self._steward_active = bool(active)
+            self._steward_reason = str(reason or "").strip()
+        return self.evaluate_oversight()
+
+    def enter_void_oversight(self, reason: str = "Manual void oversight engaged.") -> dict[str, Any]:
+        with self._lock:
+            self._manual_void_oversight = True
+            self._manual_void_reason = str(reason or "Manual void oversight engaged.").strip()
+        return self.evaluate_oversight()
+
+    def clear_void_oversight(self, reason: str = "") -> dict[str, Any]:
+        with self._lock:
+            self._manual_void_oversight = False
+            self._manual_void_reason = str(reason or "").strip()
+        return self.evaluate_oversight()
+
+    def _is_steward_live_locked(self) -> tuple[bool, str]:
+        if not self._steward_active:
+            return False, (self._steward_reason or f"Economy steward '{self._steward_shade_id}' is inactive.")
+        if self._hp is not None:
+            try:
+                steward_info = self._hp.get_shade(self._steward_shade_id)
+                if steward_info.get("status") == "exiled":
+                    return False, f"Economy steward '{steward_info.get('name', self._steward_shade_id)}' is exiled."
+                if steward_info.get("autonomy_paused"):
+                    return False, f"Economy steward '{steward_info.get('name', self._steward_shade_id)}' is paused."
+            except Exception:
+                pass
+        return True, ""
+
+    def _tracked_consumer_ids_locked(self) -> list[str]:
+        all_ids: set[str] = set(self._shades.keys())
+        all_ids.update(self._budget_manager.known_shades())
+        if self._hp is not None:
+            all_ids.update(SHADE_IDS)
+        consumers = sorted(sid for sid in all_ids if sid != self._steward_shade_id)
+        if consumers:
+            return consumers
+        return sorted(all_ids)
+
+    def evaluate_oversight(self) -> dict[str, Any]:
+        transition: tuple[str, str] | None = None
+        with self._lock:
+            consumer_ids = self._tracked_consumer_ids_locked()
+            statuses = {sid: self._budget_manager.get_shade_status(sid) for sid in consumer_ids}
+            agg_used = sum(int(st["tokens_used"]) for st in statuses.values())
+            sum_caps = sum(int(st["effective_cap"]) for st in statuses.values())
+            agg_cap = int(self._aggregate_daily_cap) if self._aggregate_daily_cap is not None else sum_caps
+            agg_rem = max(0, agg_cap - agg_used)
+            agg_util = (float(agg_used) / float(agg_cap)) if agg_cap > 0 else 0.0
+
+            breaching = [sid for sid, st in statuses.items() if bool(st["breached"]) or int(st["remaining_tokens"]) <= 0]
+            throttled = [sid for sid, st in statuses.items() if str(st["throttle_level"]) != ThrottleLevel.NONE.value]
+            predicted = [
+                sid
+                for sid, st in statuses.items()
+                if bool((st.get("forecast") or {}).get("will_breach_within_n"))
+            ]
+
+            steward_live, steward_note = self._is_steward_live_locked()
+            reasons: list[str] = []
+            if self._manual_void_oversight:
+                reasons.append(self._manual_void_reason or "Manual void oversight engaged.")
+            if not steward_live:
+                reasons.append(steward_note or "Economy oversight void: steward unavailable.")
+            if agg_cap > 0 and agg_util >= self._void_threshold:
+                reasons.append(
+                    f"Aggregate economy utilization {agg_util * 100:.1f}% >= {self._void_threshold * 100:.0f}% "
+                    f"({agg_used:,}/{agg_cap:,} tokens)."
+                )
+            if len(breaching) >= self._void_breaching_threshold:
+                reasons.append(
+                    f"{len(breaching)} shades breached daily caps ({', '.join(breaching)}); "
+                    f"threshold is {self._void_breaching_threshold}."
+                )
+
+            if reasons:
+                state = OversightState.VOID_OVERSIGHT
+            elif agg_util >= self._critical_threshold or len(breaching) >= 2:
+                state = OversightState.CRITICAL
+                reasons.append(
+                    f"Critical economy pressure: {agg_util * 100:.1f}% used, {len(breaching)} breaching shade(s)."
+                )
+            elif agg_util >= self._watch_threshold or len(breaching) >= 1 or len(predicted) >= 2:
+                state = OversightState.WATCH
+                reasons.append(
+                    f"Elevated economy watch: {agg_util * 100:.1f}% used, "
+                    f"{len(breaching)} breaching, {len(predicted)} predicted to breach soon."
+                )
+            else:
+                state = OversightState.HEALTHY
+
+            if state != self._last_state:
+                transition = (self._last_state.value, state.value)
+                self._last_state = state
+
+            report = {
+                "ok": True,
+                "state": state.value,
+                "void_oversight": state == OversightState.VOID_OVERSIGHT,
+                "steward_shade_id": self._steward_shade_id,
+                "steward_live": steward_live,
+                "aggregate_used_tokens": agg_used,
+                "aggregate_effective_cap_tokens": agg_cap,
+                "aggregate_remaining_tokens": agg_rem,
+                "aggregate_utilization_ratio": round(agg_util, 4),
+                "breaching_shades": breaching,
+                "throttled_shades": throttled,
+                "predicted_breach_shades": predicted,
+                "void_blocks_count": self._void_blocks_count,
+                "reasons": reasons,
+                "tracked_shades": consumer_ids,
+                "shades": statuses,
+            }
+
+        if transition is not None:
+            self._emit(
+                "celestia.conclave.oversight_state_changed",
+                {
+                    "previous_state": transition[0],
+                    "new_state": transition[1],
+                    "reasons": report["reasons"],
+                    "aggregate_utilization_ratio": report["aggregate_utilization_ratio"],
+                    "breaching_shades": report["breaching_shades"],
+                },
+                priority=Priority.HIGH if report["void_oversight"] else Priority.NORMAL,
+            )
+        return report
+
+    def is_void_oversight(self) -> bool:
+        return bool(self.evaluate_oversight()["void_oversight"])
+
+    def authorize_context(
+        self,
+        shade_id: str,
+        tokens_requested: int,
+        *,
+        essential: bool = False,
+        horizon_turns: int | None = None,
+    ) -> dict[str, Any]:
+        sid = self._budget_manager.resolve_shade_id(shade_id)
+        req = max(0, int(tokens_requested))
+        oversight = self.evaluate_oversight()
+        if oversight["void_oversight"] and not essential:
+            base_dec = self._budget_manager.check_budget(
+                sid,
+                req,
+                essential=False,
+                horizon_turns=horizon_turns,
+            )
+            detail = "; ".join(oversight["reasons"]) or "Aggregate economy is in void oversight."
+            reason = f"Conclave VOID_OVERSIGHT blocked new context for {sid} (Gremory oversight void): {detail}"
+            blocked_dec = BudgetDecision(
+                allowed=False,
+                shade_id=sid,
+                tokens_requested=req,
+                tokens_used=base_dec.tokens_used,
+                daily_cap=base_dec.daily_cap,
+                effective_cap=base_dec.effective_cap,
+                remaining_tokens=base_dec.remaining_tokens,
+                utilization_ratio=base_dec.utilization_ratio,
+                throttle_level=ThrottleLevel.BLOCKED,
+                policy=policy_for_level(ThrottleLevel.BLOCKED),
+                forecast=base_dec.forecast,
+                reason=reason,
+                essential_override=False,
+                void_oversight_blocked=True,
+            )
+            with self._lock:
+                self._void_blocks_count += 1
+            self._emit(
+                "celestia.conclave.void_oversight_blocked",
+                {
+                    "shade_id": sid,
+                    "tokens_requested": req,
+                    "reason": reason,
+                    "oversight_state": OversightState.VOID_OVERSIGHT.value,
+                },
+                priority=Priority.HIGH,
+            )
+            return {
+                "allowed": False,
+                "blocked": True,
+                "void_oversight": True,
+                "oversight_state": OversightState.VOID_OVERSIGHT.value,
+                "throttle_level": ThrottleLevel.BLOCKED.value,
+                "reason": reason,
+                "decision": blocked_dec,
+                "oversight": oversight,
+            }
+
+        dec = self._budget_manager.check_budget(
+            sid,
+            req,
+            essential=essential,
+            horizon_turns=horizon_turns,
+        )
+        if oversight["state"] == OversightState.CRITICAL.value and dec.throttle_level == ThrottleLevel.NONE:
+            elevated = stricter_throttle(dec.throttle_level, ThrottleLevel.SOFT)
+            dec = BudgetDecision(
+                allowed=dec.allowed,
+                shade_id=dec.shade_id,
+                tokens_requested=dec.tokens_requested,
+                tokens_used=dec.tokens_used,
+                daily_cap=dec.daily_cap,
+                effective_cap=dec.effective_cap,
+                remaining_tokens=dec.remaining_tokens,
+                utilization_ratio=dec.utilization_ratio,
+                throttle_level=elevated,
+                policy=policy_for_level(elevated),
+                forecast=dec.forecast,
+                reason=f"{dec.reason} [Conclave CRITICAL economy elevated throttle to soft]",
+                essential_override=dec.essential_override,
+                void_oversight_blocked=False,
+            )
+        return {
+            "allowed": dec.allowed,
+            "blocked": not dec.allowed,
+            "void_oversight": bool(oversight["void_oversight"]),
+            "oversight_state": oversight["state"],
+            "throttle_level": dec.throttle_level.value,
+            "reason": dec.reason,
+            "decision": dec,
+            "oversight": oversight,
+        }
+
+    check_shade_context = authorize_context
+
+    def record_shade_burn(
+        self,
+        shade_id: str,
+        tokens_used: int,
+        *,
+        turn_increment: bool = True,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        receipt = self._budget_manager.record_burn(
+            shade_id,
+            tokens_used,
+            turn_increment=turn_increment,
+            metadata=metadata,
+        )
+        oversight = self.evaluate_oversight()
+        receipt["oversight_state"] = oversight["state"]
+        receipt["void_oversight"] = oversight["void_oversight"]
+        return receipt
+
+    def on_shade_burn(self, shade_id: str, tokens_used: int) -> dict[str, Any]:
+        del shade_id, tokens_used
+        return self.evaluate_oversight()
+
+    def get_economy_snapshot(self) -> dict[str, Any]:
+        return self.evaluate_oversight()
+
+
 class ShadeConclaveManager:
     """Inter-Shade Conclaves, RSVPs, Sovereign Audiences, Reactive 'Step In', Accords & Revisioned JSONL Archive."""
 
@@ -81,7 +432,17 @@ class ShadeConclaveManager:
         self._last_auto_ts: float = 0.0
         self._active_meetings: dict[str, ActiveMeetingHandle] = {}
         self._meetings_by_id: dict[str, dict[str, Any]] = {}
+        self.economy_arbiter = Conclave(
+            budget_manager=getattr(hp, "token_budget", None),
+            hp=hp,
+            event_bus=event_bus,
+        )
+        if hasattr(hp, "attach_economy_arbiter"):
+            hp.attach_economy_arbiter(self.economy_arbiter)
         self._load_archive()
+
+    def get_economy_oversight(self) -> dict[str, Any]:
+        return self.economy_arbiter.get_economy_snapshot()
 
     def _load_archive(self) -> None:
         if not self._archive_path.is_file():
@@ -1419,11 +1780,27 @@ class ShadeConclaveManager:
                             on_turn_delta=_emit_turn_delta,
                         )
                         record["transcript"].append(turn)
-                        total_in += int(turn.get("tokens_in") or 0)
-                        total_out += int(turn.get("tokens_out") or 0)
-                        if turn.get("provider") not in (None, "", "offline", "runner"):
-                            last_provider = str(turn["provider"]).strip().lower()
+                        t_in = int(turn.get("tokens_in") or 0)
+                        t_out = int(turn.get("tokens_out") or 0)
+                        total_in += t_in
+                        total_out += t_out
+                        t_prov = turn.get("provider")
+                        if t_prov not in (None, "", "offline", "runner"):
+                            last_provider = str(t_prov).strip().lower()
                         last_model = str(turn.get("model") or last_model)
+                        if spk in SHADE_IDS and t_prov not in (None, "", "offline", "runner") and (t_in + t_out) > 0:
+                            try:
+                                self._hp.record_shade_token_usage(
+                                    spk,
+                                    input_tokens=t_in,
+                                    output_tokens=t_out,
+                                    provider=last_provider,
+                                    model=last_model,
+                                    execution_source="conclave_turn",
+                                    task=clean_topic,
+                                )
+                            except Exception:
+                                logger.debug("Failed recording conclave turn token usage for %s", spk, exc_info=True)
                         self._emit(
                             "celestia.meeting.turn",
                             {
