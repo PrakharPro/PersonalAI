@@ -27,6 +27,22 @@ _UNSUPPORTED_SCHEMA_KEYS: Final[frozenset[str]] = frozenset(
         "examples",
     }
 )
+_SCHEMA_MAP_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "properties",
+        "patternProperties",
+        "$defs",
+        "definitions",
+        "dependentSchemas",
+    }
+)
+_SCHEMA_DATA_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "default",
+        "enum",
+        "const",
+    }
+)
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _VALID_ACTIVITY_SOURCES: Final[frozenset[str]] = frozenset(
     {
@@ -102,6 +118,41 @@ def _is_optional_property_schema(prop_schema: Any) -> bool:
         ):
             return True
     return False
+
+
+def _find_unsupported_schema_keys(node: Any) -> list[str]:
+    """Recursively find unsupported JSON Schema keywords in a tool parameter schema.
+
+    User-defined property/definition names under mapping keywords like ``properties``
+    (e.g. a tool parameter named ``"title"``) and literal data values under
+    ``default``/``enum``/``const`` are not misclassified as schema keywords.
+    """
+    found: list[str] = []
+    if isinstance(node, (list, tuple)):
+        for item in node:
+            found.extend(_find_unsupported_schema_keys(item))
+        return found
+    if not isinstance(node, Mapping):
+        return found
+
+    for k, v in node.items():
+        key = str(k)
+        if key in _UNSUPPORTED_SCHEMA_KEYS:
+            found.append(key)
+            continue
+        if key in _SCHEMA_DATA_KEYS:
+            continue
+        if key in _SCHEMA_MAP_KEYS and isinstance(v, Mapping):
+            for prop_schema in v.values():
+                found.extend(_find_unsupported_schema_keys(prop_schema))
+        elif key == "items":
+            found.extend(_find_unsupported_schema_keys(v))
+        elif key in ("anyOf", "oneOf", "allOf", "prefixItems") and isinstance(v, (list, tuple)):
+            for item in v:
+                found.extend(_find_unsupported_schema_keys(item))
+        else:
+            found.extend(_find_unsupported_schema_keys(v))
+    return found
 
 
 def _normalize_schema_node(node: Any) -> Any:
@@ -311,6 +362,13 @@ class ToolRegistry:
         clean_name = str(spec.name).strip()
         if not clean_name:
             raise ValueError("Tool name must not be empty.")
+        if not isinstance(spec.parameters, dict):
+            raise ValueError("ToolSpec.parameters must be a dict.")
+        unsupported = sorted(set(_find_unsupported_schema_keys(spec.parameters)))
+        if unsupported:
+            raise ValueError(
+                f"Tool '{clean_name}' parameters contain unsupported schema keys: {', '.join(unsupported)}"
+            )
         spec.name = clean_name
         spec.parameters = normalize_openai_schema(spec.parameters)
         self._tools[clean_name] = spec
