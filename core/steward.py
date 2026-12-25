@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import ast
 import asyncio
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import difflib
 import hashlib
@@ -382,6 +383,11 @@ def _default_stats(date_str: str) -> dict[str, Any]:
         "actions_undone": 0,
         "privacy_blackouts": 0,
         "foreground_yields": 0,
+        "proactive_ticks_run": 0,
+        "proactive_patterns_detected": 0,
+        "proactive_proposals_staged": 0,
+        "skills_crystallized": 0,
+        "automations_suggested_approved": 0,
     }
 
 
@@ -688,6 +694,1185 @@ def _git_status_dirty(ws_path: Path) -> tuple[bool, list[str], str, str]:
         return False, [], "", ""
 
 
+_EPHEMERAL_NOISE_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?i)(?:\b(?:mtg|bb|ov|run|trial|ouro|job|sess|session|req|tmp)-[0-9a-f]{6,}\b"
+    r"|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"
+    r"|\bexecute\s+accord\b)"
+)
+_HEX_ADDR_RE: Final[re.Pattern[str]] = re.compile(r"\b0x[0-9a-fA-F]{4,}\b")
+_DURATION_IN_RE: Final[re.Pattern[str]] = re.compile(r"\s+in\s+\d+(?:\.\d+)?(?:ms|s|m)\b", re.IGNORECASE)
+_ISO_TS_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"
+)
+_LINE_NUM_RE: Final[re.Pattern[str]] = re.compile(r"\bline\s+\d+\b", re.IGNORECASE)
+_ERROR_TYPE_RE: Final[re.Pattern[str]] = re.compile(r"\b([A-Z][A-Za-z0-9_]*(?:Error|Exception|Warning|Timeout|Fault))\b")
+_PROACTIVE_ACTION_TYPES: Final[frozenset[str]] = frozenset(
+    {"skill_crystallization", "automation_suggestion", "workspace_sync"}
+)
+
+
+def _normalize_command_token(raw: str) -> str:
+    txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    txt = _HEX_ADDR_RE.sub("0xADDR", txt)
+    txt = _DURATION_IN_RE.sub("", txt)
+    return " ".join(txt.split())[:160]
+
+
+def _normalize_error_signature(raw: str) -> str:
+    txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    # Prefer the most informative error line when given a multiline traceback.
+    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    chosen = lines[-1] if lines else txt
+    for ln in reversed(lines):
+        if _ERROR_TYPE_RE.search(ln):
+            chosen = ln
+            break
+    chosen = _ISO_TS_RE.sub("<ts>", chosen)
+    chosen = _HEX_ADDR_RE.sub("0xADDR", chosen)
+    chosen = _DURATION_IN_RE.sub("", chosen)
+    chosen = _LINE_NUM_RE.sub("line <n>", chosen)
+    return " ".join(chosen.split())[:180]
+
+
+def _is_ephemeral_or_sensitive_text(text: str) -> bool:
+    s = str(text or "")
+    if not s.strip():
+        return False
+    if check_privacy_blackout(window_title=s)[0]:
+        return True
+    return bool(_EPHEMERAL_NOISE_RE.search(s))
+
+
+def _short_sig_hash(prefix: str, value: str) -> str:
+    digest = hashlib.sha256(str(value or "").encode("utf-8", errors="replace")).hexdigest()[:12]
+    return f"{prefix}:{digest}"
+
+
+def _derive_sequence_label(steps: Sequence[str]) -> str:
+    parts: list[str] = []
+    for step in steps[:3]:
+        tokens = str(step or "").strip().split()
+        if not tokens:
+            continue
+        head = Path(tokens[0]).name
+        parts.append(head if len(tokens) == 1 else f"{head} {tokens[1]}")
+    label = " → ".join(parts) if parts else "Repeated Workflow"
+    return label[:80]
+
+
+def _normalize_ws_key(raw: str) -> str:
+    clean = str(raw or "").strip()
+    if not clean:
+        return ""
+    try:
+        return os.path.normcase(str(Path(clean).resolve(strict=False)))
+    except Exception:
+        return os.path.normcase(clean)
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceEvent:
+    """Normalized workspace/OS signal captured by ProactiveOSMonitor."""
+
+    kind: str
+    name: str
+    ts: float
+    workspace: str = ""
+    path: str = ""
+    source: str = "monitor"
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "name": self.name,
+            "ts": float(self.ts),
+            "workspace": self.workspace,
+            "path": self.path,
+            "source": self.source,
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any], *, default_ts: float = 0.0) -> WorkspaceEvent:
+        kind = str(data.get("kind") or data.get("type") or data.get("event_type") or "manual_op").strip().lower()
+        name = str(
+            data.get("name")
+            or data.get("command")
+            or data.get("operation")
+            or data.get("signature")
+            or data.get("error")
+            or data.get("action")
+            or ""
+        ).strip()
+        workspace = str(
+            data.get("workspace")
+            or data.get("workspace_path")
+            or data.get("root_path")
+            or ""
+        ).strip()
+        path = str(data.get("path") or data.get("file_path") or "").strip()
+        source = str(data.get("source") or "monitor").strip() or "monitor"
+        raw_ts = data.get("ts")
+        if raw_ts is None or isinstance(raw_ts, bool):
+            ts_val = float(default_ts)
+        else:
+            try:
+                ts_val = float(raw_ts)
+            except (TypeError, ValueError):
+                ts_val = float(default_ts)
+        raw_meta = data.get("metadata")
+        meta = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+        for extra_k in ("process", "app", "status", "ok", "title", "category", "event_type"):
+            if extra_k in data and extra_k not in meta and data.get(extra_k) is not None:
+                meta[extra_k] = data.get(extra_k)
+        return cls(
+            kind=kind,
+            name=name,
+            ts=ts_val,
+            workspace=workspace,
+            path=path,
+            source=source,
+            metadata=meta,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceSnapshot:
+    """Point-in-time summary of workspace activity and indexed state."""
+
+    captured_at: float
+    captured_iso: str
+    active_workspace: str
+    known_workspaces: tuple[str, ...]
+    indexed_files_count: int
+    indexed_chunks_count: int
+    recent_file_changes: tuple[dict[str, Any], ...]
+    recent_events: tuple[WorkspaceEvent, ...]
+    event_counts_by_kind: dict[str, int]
+    command_sequence: tuple[str, ...]
+    error_signatures: tuple[str, ...]
+    manual_operations: tuple[str, ...]
+    workspace_focus_history: tuple[dict[str, Any], ...]
+    window_seconds: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "captured_at": float(self.captured_at),
+            "captured_iso": self.captured_iso,
+            "active_workspace": self.active_workspace,
+            "known_workspaces": list(self.known_workspaces),
+            "indexed_files_count": int(self.indexed_files_count),
+            "indexed_chunks_count": int(self.indexed_chunks_count),
+            "recent_file_changes": [dict(c) for c in self.recent_file_changes],
+            "recent_events": [ev.to_dict() for ev in self.recent_events],
+            "event_counts_by_kind": dict(self.event_counts_by_kind),
+            "command_sequence": list(self.command_sequence),
+            "error_signatures": list(self.error_signatures),
+            "manual_operations": list(self.manual_operations),
+            "workspace_focus_history": [dict(f) for f in self.workspace_focus_history],
+            "window_seconds": float(self.window_seconds),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class DetectedPattern:
+    """Actionable pattern extracted from a WorkspaceSnapshot."""
+
+    pattern_type: str
+    signature: str
+    title: str
+    summary: str
+    occurrences: int
+    confidence: float
+    workspace: str = ""
+    steps: tuple[str, ...] = ()
+    evidence: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pattern_type": self.pattern_type,
+            "signature": self.signature,
+            "title": self.title,
+            "summary": self.summary,
+            "occurrences": int(self.occurrences),
+            "confidence": float(self.confidence),
+            "workspace": self.workspace,
+            "steps": list(self.steps),
+            "evidence": dict(self.evidence),
+        }
+
+
+@dataclass(slots=True)
+class StewardProposal:
+    """Typed proactive Steward proposal ready for approval/execution."""
+
+    action_type: str
+    title: str
+    summary: str
+    confidence: float
+    dedupe_key: str
+    pattern_type: str
+    payload: dict[str, Any] = field(default_factory=dict)
+    verified_value: float = 0.78
+    flow_depth: float = 0.20
+    id: str = ""
+    status: str = "pending"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "action_type": self.action_type,
+            "kind": self.action_type,
+            "title": self.title,
+            "summary": self.summary,
+            "confidence": float(self.confidence),
+            "dedupe_key": self.dedupe_key,
+            "pattern_type": self.pattern_type,
+            "payload": dict(self.payload),
+            "verified_value": float(self.verified_value),
+            "flow_depth": float(self.flow_depth),
+            "status": self.status,
+        }
+
+
+class ProactiveOSMonitor:
+    """Event-driven monitor buffering workspace/indexer/error signals with zero polling threads."""
+
+    def __init__(
+        self,
+        *,
+        indexer: Any = None,
+        state: Any = None,
+        bus: Any = None,
+        clock: Callable[[], float] = time.monotonic,
+        now_dt_provider: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        max_events: int = 400,
+        window_seconds: float = 3600.0,
+        known_workspaces_provider: Callable[[], Sequence[Path]] | None = None,
+    ) -> None:
+        self._indexer: Any = None
+        self._state = state
+        self._bus = bus
+        self._clock = clock
+        self._now_dt_provider = now_dt_provider
+        self._max_events = max(20, int(max_events))
+        self._window_seconds = max(10.0, float(window_seconds))
+        self._known_workspaces_provider = known_workspaces_provider
+        self._records: deque[tuple[WorkspaceEvent, float, bool]] = deque(maxlen=self._max_events)
+        self._last_indexer_seq: int = 0
+        self._indexer_unsub: Callable[[], None] | None = None
+        self._last_snapshot: WorkspaceSnapshot | None = None
+        self._lock = threading.RLock()
+        if indexer is not None:
+            self.attach_indexer(indexer)
+
+    @property
+    def last_snapshot(self) -> WorkspaceSnapshot | None:
+        with self._lock:
+            return self._last_snapshot
+
+    def attach_indexer(self, indexer: Any) -> bool:
+        """Subscribe to an indexer's change hook if supported (no polling)."""
+        with self._lock:
+            self.detach_indexer()
+            self._indexer = indexer
+            if indexer is not None and hasattr(indexer, "register_change_hook"):
+                try:
+                    unsub = indexer.register_change_hook(self._on_indexer_change)
+                    if callable(unsub):
+                        self._indexer_unsub = unsub
+                        return True
+                except Exception:
+                    logger.debug("ProactiveOSMonitor failed attaching indexer hook", exc_info=True)
+        return False
+
+    def detach_indexer(self) -> None:
+        with self._lock:
+            unsub = self._indexer_unsub
+            self._indexer_unsub = None
+        if callable(unsub):
+            try:
+                unsub()
+            except Exception:
+                pass
+
+    def _on_indexer_change(self, change: Mapping[str, Any]) -> None:
+        if not isinstance(change, Mapping):
+            return
+        seq_raw = change.get("seq")
+        if isinstance(seq_raw, int) and not isinstance(seq_raw, bool):
+            with self._lock:
+                if seq_raw <= self._last_indexer_seq:
+                    return
+                self._last_indexer_seq = seq_raw
+
+        ev_type = str(change.get("event_type") or change.get("status") or "file_indexed").strip().lower()
+        root_path = str(change.get("root_path") or "").strip()
+        raw_ts = change.get("ts")
+        has_ts = isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool)
+        ts_val = float(raw_ts) if has_ts else self._clock()
+
+        if ev_type == "root_indexed":
+            indexed_files = [str(p) for p in (change.get("indexed_files") or ()) if str(p).strip()]
+            removed_files = [str(p) for p in (change.get("removed_files") or ()) if str(p).strip()]
+            if indexed_files or removed_files:
+                for fp in indexed_files[:25]:
+                    self.record_file_change(
+                        fp,
+                        workspace=root_path,
+                        action="indexed",
+                        source="indexer",
+                        ts=ts_val if has_ts else None,
+                    )
+                for fp in removed_files[:25]:
+                    self.record_file_change(
+                        fp,
+                        workspace=root_path,
+                        action="removed",
+                        source="indexer",
+                        ts=ts_val if has_ts else None,
+                    )
+            else:
+                self.record_file_change(
+                    root_path,
+                    workspace=root_path,
+                    action="root_indexed",
+                    source="indexer",
+                    ts=ts_val if has_ts else None,
+                    metadata={
+                        "files_indexed": int(change.get("files_indexed") or 0),
+                        "files_removed": int(change.get("files_removed") or 0),
+                        "chunks_indexed": int(change.get("chunks_indexed") or 0),
+                    },
+                )
+        else:
+            fp = str(change.get("file_path") or root_path).strip()
+            action = "removed" if ev_type == "file_removed" else "indexed"
+            self.record_file_change(
+                fp,
+                workspace=root_path,
+                action=action,
+                source="indexer",
+                ts=ts_val if has_ts else None,
+                metadata={"chunks_indexed": int(change.get("chunks_indexed") or 0)},
+            )
+
+    def _pull_indexer_changes(self) -> None:
+        indexer = self._indexer
+        if indexer is None and self._state is not None:
+            indexer = getattr(self._state, "indexer", None) or getattr(self._state, "knowledge_indexer", None)
+        if indexer is None or not hasattr(indexer, "get_recent_changes"):
+            return
+        with self._lock:
+            since_seq = self._last_indexer_seq
+        try:
+            changes = indexer.get_recent_changes(since_seq=since_seq, limit=100) or []
+        except Exception:
+            logger.debug("ProactiveOSMonitor failed pulling indexer changes", exc_info=True)
+            return
+        for ch in changes:
+            if isinstance(ch, Mapping):
+                self._on_indexer_change(ch)
+
+    def record_event(self, event: WorkspaceEvent | Mapping[str, Any]) -> WorkspaceEvent | None:
+        """Record a normalized workspace signal after privacy blackout filtering."""
+        now_m = self._clock()
+        if isinstance(event, WorkspaceEvent):
+            ev = event
+            has_explicit_ts = True
+        elif isinstance(event, Mapping):
+            has_explicit_ts = (
+                event.get("ts") is not None
+                and not isinstance(event.get("ts"), bool)
+            )
+            ev = WorkspaceEvent.from_mapping(event, default_ts=now_m)
+        else:
+            return None
+
+        proc_meta = str(ev.metadata.get("process") or ev.metadata.get("app") or "")
+        blocked, _reason = check_privacy_blackout(
+            window_title=ev.name,
+            process_name=proc_meta,
+            active_url=ev.path,
+        )
+        if blocked:
+            return None
+        with self._lock:
+            self._records.append((ev, now_m, has_explicit_ts))
+        return ev
+
+    def ingest_events(self, events: Sequence[WorkspaceEvent | Mapping[str, Any]]) -> list[WorkspaceEvent]:
+        accepted: list[WorkspaceEvent] = []
+        for raw in events or ():
+            ev = self.record_event(raw)
+            if ev is not None:
+                accepted.append(ev)
+        return accepted
+
+    def record_command(
+        self,
+        command: str,
+        *,
+        workspace: str = "",
+        source: str = "terminal",
+        ts: float | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> WorkspaceEvent | None:
+        clean = str(command or "").strip()
+        if not clean:
+            return None
+        payload: dict[str, Any] = {
+            "kind": "command",
+            "name": clean,
+            "workspace": str(workspace or ""),
+            "source": str(source or "terminal"),
+            "metadata": dict(metadata or {}),
+        }
+        if ts is not None:
+            payload["ts"] = float(ts)
+        return self.record_event(payload)
+
+    def record_error(
+        self,
+        error_text: str,
+        *,
+        source: str = "steward",
+        workspace: str = "",
+        ts: float | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> WorkspaceEvent | None:
+        clean = str(error_text or "").strip()
+        if not clean:
+            return None
+        payload: dict[str, Any] = {
+            "kind": "error",
+            "name": clean,
+            "workspace": str(workspace or ""),
+            "source": str(source or "steward"),
+            "metadata": dict(metadata or {}),
+        }
+        if ts is not None:
+            payload["ts"] = float(ts)
+        return self.record_event(payload)
+
+    def record_manual_operation(
+        self,
+        operation: str,
+        *,
+        workspace: str = "",
+        path: str = "",
+        source: str = "user",
+        ts: float | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> WorkspaceEvent | None:
+        clean = str(operation or "").strip()
+        if not clean:
+            return None
+        payload: dict[str, Any] = {
+            "kind": "manual_op",
+            "name": clean,
+            "workspace": str(workspace or ""),
+            "path": str(path or ""),
+            "source": str(source or "user"),
+            "metadata": dict(metadata or {}),
+        }
+        if ts is not None:
+            payload["ts"] = float(ts)
+        return self.record_event(payload)
+
+    def record_file_change(
+        self,
+        file_path: str,
+        *,
+        workspace: str = "",
+        action: str = "modified",
+        source: str = "indexer",
+        ts: float | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> WorkspaceEvent | None:
+        fp = str(file_path or "").strip()
+        if not fp:
+            return None
+        meta = dict(metadata or {})
+        meta.setdefault("action", str(action or "modified"))
+        payload: dict[str, Any] = {
+            "kind": "file_change",
+            "name": Path(fp).name or fp,
+            "workspace": str(workspace or ""),
+            "path": fp,
+            "source": str(source or "indexer"),
+            "metadata": meta,
+        }
+        if ts is not None:
+            payload["ts"] = float(ts)
+        return self.record_event(payload)
+
+    def record_workspace_signal(
+        self,
+        workspace: str,
+        *,
+        process: str = "",
+        title: str = "",
+        source: str = "window",
+        ts: float | None = None,
+    ) -> WorkspaceEvent | None:
+        ws = str(workspace or "").strip()
+        if not ws:
+            return None
+        payload: dict[str, Any] = {
+            "kind": "window_focus",
+            "name": str(title or Path(ws).name or ws),
+            "workspace": ws,
+            "source": str(source or "window"),
+            "metadata": {"process": str(process or ""), "title": str(title or "")},
+        }
+        if ts is not None:
+            payload["ts"] = float(ts)
+        return self.record_event(payload)
+
+    def poll_workspace_signals(
+        self,
+        *,
+        active_workspace: str | Path | None = None,
+        now_ts: float | None = None,
+    ) -> WorkspaceSnapshot:
+        """Pull unseen indexer change records and build a point-in-time WorkspaceSnapshot."""
+        self._pull_indexer_changes()
+
+        eff_now = float(now_ts) if now_ts is not None else float(self._clock())
+        cutoff_explicit = eff_now - self._window_seconds
+        domain_gap = max(self._window_seconds * 10.0, 86400.0)
+
+        with self._lock:
+            records = list(self._records)
+
+        foreign_ts = [
+            ev.ts
+            for ev, _ing, has_exp in records
+            if has_exp and abs(eff_now - ev.ts) > domain_gap
+        ]
+        max_foreign_ts = max(foreign_ts) if foreign_ts else None
+
+        active_events: list[WorkspaceEvent] = []
+        for ev, ingested_at, has_exp in records:
+            if now_ts is not None:
+                if ev.ts >= cutoff_explicit:
+                    active_events.append(ev)
+            elif has_exp and max_foreign_ts is not None and abs(eff_now - ev.ts) > domain_gap:
+                if ev.ts >= (max_foreign_ts - self._window_seconds) and ingested_at >= cutoff_explicit:
+                    active_events.append(ev)
+            else:
+                if ev.ts >= cutoff_explicit:
+                    active_events.append(ev)
+
+        if active_workspace is not None:
+            active_ws = str(active_workspace).strip()
+        elif self._state is not None:
+            active_ws = str(getattr(self._state, "active_workspace_path", "") or "").strip()
+        else:
+            active_ws = ""
+
+        known_ws: list[str] = []
+        if callable(self._known_workspaces_provider):
+            try:
+                known_ws = [str(p) for p in (self._known_workspaces_provider() or ())]
+            except Exception:
+                known_ws = []
+
+        indexed_files_count = 0
+        indexed_chunks_count = 0
+        indexer = self._indexer
+        if indexer is None and self._state is not None:
+            indexer = getattr(self._state, "indexer", None) or getattr(self._state, "knowledge_indexer", None)
+        if indexer is not None and hasattr(indexer, "get_status"):
+            try:
+                idx_st = indexer.get_status() or {}
+                if isinstance(idx_st, Mapping):
+                    indexed_files_count = int(idx_st.get("total_files") or 0)
+                    indexed_chunks_count = int(idx_st.get("total_chunks") or 0)
+            except Exception:
+                pass
+
+        counts_by_kind: dict[str, int] = {}
+        command_seq: list[str] = []
+        error_sigs: list[str] = []
+        manual_ops: list[str] = []
+        file_changes: list[dict[str, Any]] = []
+        focus_history: list[dict[str, Any]] = []
+
+        for ev in active_events:
+            counts_by_kind[ev.kind] = counts_by_kind.get(ev.kind, 0) + 1
+            if ev.kind == "command" and ev.name:
+                command_seq.append(ev.name)
+            elif ev.kind == "error" and ev.name:
+                error_sigs.append(ev.name)
+            elif ev.kind == "manual_op" and ev.name:
+                manual_ops.append(ev.name)
+            elif ev.kind == "file_change":
+                file_changes.append(
+                    {
+                        "path": ev.path or ev.name,
+                        "name": ev.name,
+                        "workspace": ev.workspace,
+                        "action": str(ev.metadata.get("action") or "modified"),
+                        "ts": ev.ts,
+                        "source": ev.source,
+                    }
+                )
+            elif ev.kind == "window_focus":
+                focus_history.append(
+                    {
+                        "workspace": ev.workspace,
+                        "title": ev.name,
+                        "process": str(ev.metadata.get("process") or ""),
+                        "ts": ev.ts,
+                    }
+                )
+
+        captured_iso = self._now_dt_provider().astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        snap = WorkspaceSnapshot(
+            captured_at=eff_now,
+            captured_iso=captured_iso,
+            active_workspace=active_ws,
+            known_workspaces=tuple(known_ws),
+            indexed_files_count=indexed_files_count,
+            indexed_chunks_count=indexed_chunks_count,
+            recent_file_changes=tuple(file_changes[-60:]),
+            recent_events=tuple(active_events),
+            event_counts_by_kind=counts_by_kind,
+            command_sequence=tuple(command_seq),
+            error_signatures=tuple(error_sigs),
+            manual_operations=tuple(manual_ops),
+            workspace_focus_history=tuple(focus_history[-40:]),
+            window_seconds=self._window_seconds,
+        )
+        with self._lock:
+            self._last_snapshot = snap
+        return snap
+
+    capture_snapshot = poll_workspace_signals
+
+    def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            last = self._last_snapshot
+            return {
+                "buffered_events": len(self._records),
+                "window_seconds": self._window_seconds,
+                "indexer_hook_attached": self._indexer_unsub is not None,
+                "last_indexer_seq": self._last_indexer_seq,
+                "last_snapshot_iso": last.captured_iso if last is not None else "",
+                "last_event_counts": dict(last.event_counts_by_kind) if last is not None else {},
+            }
+
+
+class PatternDetector:
+    """Deterministic pattern detector for command sequences, error signatures, manual ops, and workspace drift."""
+
+    def __init__(
+        self,
+        *,
+        min_sequence_repeats: int = 2,
+        min_sequence_len: int = 2,
+        max_sequence_len: int = 4,
+        min_error_repeats: int = 2,
+        min_manual_repeats: int = 3,
+        min_workspace_signals: int = 2,
+        min_confidence: float = 0.50,
+    ) -> None:
+        self._min_sequence_repeats = max(2, int(min_sequence_repeats))
+        self._min_sequence_len = max(2, int(min_sequence_len))
+        self._max_sequence_len = max(self._min_sequence_len, int(max_sequence_len))
+        self._min_error_repeats = max(2, int(min_error_repeats))
+        self._min_manual_repeats = max(2, int(min_manual_repeats))
+        self._min_workspace_signals = max(2, int(min_workspace_signals))
+        self._min_confidence = max(0.0, min(1.0, float(min_confidence)))
+
+    @staticmethod
+    def _count_non_overlapping(seq: Sequence[str], ngram: tuple[str, ...]) -> int:
+        n = len(ngram)
+        count = 0
+        idx = 0
+        limit = len(seq) - n
+        while idx <= limit:
+            if tuple(seq[idx : idx + n]) == ngram:
+                count += 1
+                idx += n
+            else:
+                idx += 1
+        return count
+
+    @staticmethod
+    def _is_subsequence_of(short: tuple[str, ...], long: tuple[str, ...]) -> bool:
+        n = len(short)
+        if n >= len(long):
+            return False
+        for i in range(len(long) - n + 1):
+            if long[i : i + n] == short:
+                return True
+        return False
+
+    def detect(self, snapshot: WorkspaceSnapshot) -> list[DetectedPattern]:
+        patterns: list[DetectedPattern] = []
+
+        # 1. Repeated command sequences (longest first, non-overlapping)
+        cmd_tokens: list[str] = []
+        cmd_workspaces: dict[str, list[str]] = {}
+        cmd_ev_list = [ev for ev in snapshot.recent_events if ev.kind == "command"]
+        if cmd_ev_list:
+            for ev in cmd_ev_list:
+                norm = _normalize_command_token(ev.name)
+                if not norm or _is_ephemeral_or_sensitive_text(norm):
+                    continue
+                cmd_tokens.append(norm)
+                if ev.workspace:
+                    cmd_workspaces.setdefault(norm, []).append(ev.workspace)
+        else:
+            for raw_cmd in snapshot.command_sequence:
+                norm = _normalize_command_token(raw_cmd)
+                if norm and not _is_ephemeral_or_sensitive_text(norm):
+                    cmd_tokens.append(norm)
+
+        selected_seqs: list[tuple[tuple[str, ...], int]] = []
+        cmds_in_sequences: set[str] = set()
+        if len(cmd_tokens) >= self._min_sequence_len * self._min_sequence_repeats:
+            for k in range(self._max_sequence_len, self._min_sequence_len - 1, -1):
+                if len(cmd_tokens) < k * self._min_sequence_repeats:
+                    continue
+                seen_ngrams: set[tuple[str, ...]] = set()
+                cands: list[tuple[int, tuple[str, ...]]] = []
+                for i in range(len(cmd_tokens) - k + 1):
+                    ng = tuple(cmd_tokens[i : i + k])
+                    if ng in seen_ngrams:
+                        continue
+                    seen_ngrams.add(ng)
+                    if len(set(ng)) < 2:
+                        continue
+                    occ = self._count_non_overlapping(cmd_tokens, ng)
+                    if occ >= self._min_sequence_repeats:
+                        cands.append((occ, ng))
+                cands.sort(key=lambda item: (item[0], len(item[1])), reverse=True)
+                for occ, ng in cands:
+                    if any(
+                        self._is_subsequence_of(ng, prev_ng) and prev_occ >= occ
+                        for prev_ng, prev_occ in selected_seqs
+                    ):
+                        continue
+                    selected_seqs.append((ng, occ))
+                    cmds_in_sequences.update(ng)
+                    conf = min(0.96, round(0.55 + 0.12 * (occ - 1) + 0.05 * (len(ng) - 1), 3))
+                    ws_hits: list[str] = []
+                    for step in ng:
+                        ws_hits.extend(cmd_workspaces.get(step, ()))
+                    top_ws = Counter(ws_hits).most_common(1)[0][0] if ws_hits else snapshot.active_workspace
+                    seq_label = _derive_sequence_label(ng)
+                    patterns.append(
+                        DetectedPattern(
+                            pattern_type="repeated_command_sequence",
+                            signature=_short_sig_hash("seq", " | ".join(ng)),
+                            title=f"Repeated workflow: {seq_label}",
+                            summary=f"Detected {occ} repetitions of a {len(ng)}-step command sequence: {' -> '.join(ng[:4])}.",
+                            occurrences=occ,
+                            confidence=conf,
+                            workspace=top_ws,
+                            steps=ng,
+                            evidence={"commands": list(ng), "sequence_length": len(ng)},
+                        )
+                    )
+
+        # 2. Repeated error signatures (vision / steward / tool logs)
+        err_groups: dict[str, dict[str, Any]] = {}
+        err_ev_list = [ev for ev in snapshot.recent_events if ev.kind == "error"]
+        if err_ev_list:
+            for ev in err_ev_list:
+                sig_txt = _normalize_error_signature(ev.name)
+                if not sig_txt or _is_ephemeral_or_sensitive_text(sig_txt):
+                    continue
+                grp = err_groups.setdefault(
+                    sig_txt.lower(),
+                    {"signature_text": sig_txt, "count": 0, "sources": set(), "workspaces": [], "processes": []},
+                )
+                grp["count"] += 1
+                grp["sources"].add(ev.source)
+                if ev.workspace:
+                    grp["workspaces"].append(ev.workspace)
+                proc = str(ev.metadata.get("process") or ev.metadata.get("app") or "").strip()
+                if proc:
+                    grp["processes"].append(proc)
+        else:
+            for raw_err in snapshot.error_signatures:
+                sig_txt = _normalize_error_signature(raw_err)
+                if not sig_txt or _is_ephemeral_or_sensitive_text(sig_txt):
+                    continue
+                grp = err_groups.setdefault(
+                    sig_txt.lower(),
+                    {"signature_text": sig_txt, "count": 0, "sources": set(["steward"]), "workspaces": [], "processes": []},
+                )
+                grp["count"] += 1
+
+        for grp in err_groups.values():
+            occ = int(grp["count"])
+            if occ < self._min_error_repeats:
+                continue
+            sig_txt = str(grp["signature_text"])
+            sources = sorted(str(s) for s in grp["sources"])
+            conf = min(0.95, round(0.60 + 0.10 * (occ - 1) + (0.05 if "vision" in sources else 0.0), 3))
+            top_ws = Counter(grp["workspaces"]).most_common(1)[0][0] if grp["workspaces"] else snapshot.active_workspace
+            top_proc = Counter(grp["processes"]).most_common(1)[0][0] if grp["processes"] else ""
+            patterns.append(
+                DetectedPattern(
+                    pattern_type="repeated_error_signature",
+                    signature=_short_sig_hash("err", sig_txt.lower()),
+                    title=f"Recurring error ({occ}x): {sig_txt[:72]}",
+                    summary=f"Error signature recurred {occ} times across {', '.join(sources)}: {sig_txt[:140]}.",
+                    occurrences=occ,
+                    confidence=conf,
+                    workspace=top_ws,
+                    steps=(f"Inspect recurring error: {sig_txt[:120]}",),
+                    evidence={
+                        "error_signature": sig_txt,
+                        "sources": sources,
+                        "process": top_proc,
+                    },
+                )
+            )
+
+        # 3. High-frequency manual operations & standalone repeated commands
+        manual_groups: dict[str, dict[str, Any]] = {}
+        manual_ev_list = [ev for ev in snapshot.recent_events if ev.kind == "manual_op"]
+        if manual_ev_list:
+            for ev in manual_ev_list:
+                op_txt = _normalize_command_token(ev.name)
+                if not op_txt or _is_ephemeral_or_sensitive_text(op_txt):
+                    continue
+                grp = manual_groups.setdefault(op_txt.lower(), {"op": op_txt, "count": 0, "workspaces": []})
+                grp["count"] += 1
+                if ev.workspace:
+                    grp["workspaces"].append(ev.workspace)
+        else:
+            for raw_op in snapshot.manual_operations:
+                op_txt = _normalize_command_token(raw_op)
+                if not op_txt or _is_ephemeral_or_sensitive_text(op_txt):
+                    continue
+                grp = manual_groups.setdefault(op_txt.lower(), {"op": op_txt, "count": 0, "workspaces": []})
+                grp["count"] += 1
+
+        # Include single repeated commands not already covered by multi-step sequences
+        cmd_counts = Counter(cmd_tokens)
+        for cmd_txt, cnt in cmd_counts.items():
+            if cnt >= self._min_manual_repeats and cmd_txt not in cmds_in_sequences:
+                grp = manual_groups.setdefault(cmd_txt.lower(), {"op": cmd_txt, "count": 0, "workspaces": []})
+                grp["count"] = max(int(grp["count"]), int(cnt))
+                grp["workspaces"].extend(cmd_workspaces.get(cmd_txt, ()))
+
+        for grp in manual_groups.values():
+            occ = int(grp["count"])
+            if occ < self._min_manual_repeats:
+                continue
+            op_txt = str(grp["op"])
+            conf = min(0.94, round(0.55 + 0.08 * (occ - self._min_manual_repeats + 1), 3))
+            top_ws = Counter(grp["workspaces"]).most_common(1)[0][0] if grp["workspaces"] else snapshot.active_workspace
+            patterns.append(
+                DetectedPattern(
+                    pattern_type="high_frequency_manual_op",
+                    signature=_short_sig_hash("man", op_txt.lower()),
+                    title=f"Frequent manual op ({occ}x): {op_txt[:72]}",
+                    summary=f"Manual operation '{op_txt[:100]}' ran {occ} times; candidate for automation.",
+                    occurrences=occ,
+                    confidence=conf,
+                    workspace=top_ws,
+                    steps=(op_txt,),
+                    evidence={"category": "manual_op", "operation": op_txt},
+                )
+            )
+
+        # File-change burst detection grouped by (directory, extension)
+        burst_groups: dict[tuple[str, str], dict[str, Any]] = {}
+        min_burst = max(self._min_manual_repeats, 4)
+        for ch in snapshot.recent_file_changes:
+            raw_p = str(ch.get("path") or "").strip()
+            if not raw_p or _is_ephemeral_or_sensitive_text(raw_p):
+                continue
+            p_obj = Path(raw_p)
+            parent_dir = str(p_obj.parent)
+            ext = p_obj.suffix.lower()
+            key = (os.path.normcase(parent_dir), ext)
+            grp = burst_groups.setdefault(
+                key,
+                {"directory": parent_dir, "extension": ext, "count": 0, "workspace": str(ch.get("workspace") or "")},
+            )
+            grp["count"] += 1
+        for grp in burst_groups.values():
+            occ = int(grp["count"])
+            if occ < min_burst:
+                continue
+            dir_str = str(grp["directory"])
+            ext_str = str(grp["extension"])
+            label_ext = f"*{ext_str}" if ext_str else "files"
+            conf = min(0.94, round(0.55 + 0.08 * (occ - min_burst + 1), 3))
+            patterns.append(
+                DetectedPattern(
+                    pattern_type="high_frequency_manual_op",
+                    signature=_short_sig_hash("burst", f"{dir_str}|{ext_str}"),
+                    title=f"File burst ({occ}x {label_ext}) in {Path(dir_str).name or dir_str}",
+                    summary=f"Observed {occ} {label_ext} changes in {dir_str}; candidate for a file_created automation.",
+                    occurrences=occ,
+                    confidence=conf,
+                    workspace=str(grp["workspace"] or snapshot.active_workspace),
+                    evidence={"category": "file_burst", "directory": dir_str, "extension": ext_str},
+                )
+            )
+
+        # 4. Workspace drift detection
+        active_key = _normalize_ws_key(snapshot.active_workspace)
+        ws_counts: Counter[str] = Counter()
+        ws_canon: dict[str, str] = {}
+        for ev in snapshot.recent_events:
+            if ev.kind not in ("window_focus", "file_change", "command"):
+                continue
+            ws_raw = str(ev.workspace or "").strip()
+            if not ws_raw or _is_ephemeral_or_sensitive_text(ws_raw):
+                continue
+            ws_key = _normalize_ws_key(ws_raw)
+            if not ws_key or ws_key == active_key:
+                continue
+            ws_counts[ws_key] += 1
+            ws_canon.setdefault(ws_key, ws_raw)
+        if ws_counts:
+            top_key, top_occ = ws_counts.most_common(1)[0]
+            if top_occ >= self._min_workspace_signals:
+                target_ws = ws_canon[top_key]
+                conf = min(0.95, round(0.62 + 0.09 * (top_occ - 1), 3))
+                patterns.append(
+                    DetectedPattern(
+                        pattern_type="workspace_drift",
+                        signature=_short_sig_hash("ws", top_key),
+                        title=f"Sync active workspace → {Path(target_ws).name or target_ws}",
+                        summary=f"Detected {top_occ} recent signal(s) in {target_ws} while active workspace is {snapshot.active_workspace or 'unset'}.",
+                        occurrences=top_occ,
+                        confidence=conf,
+                        workspace=target_ws,
+                        evidence={
+                            "target_workspace": target_ws,
+                            "active_workspace": snapshot.active_workspace,
+                            "signal_count": top_occ,
+                        },
+                    )
+                )
+
+        filtered = [p for p in patterns if p.confidence >= self._min_confidence]
+        filtered.sort(key=lambda p: (-p.confidence, -p.occurrences, p.signature))
+        return filtered
+
+    def detect_from_events(
+        self,
+        events: Sequence[WorkspaceEvent | Mapping[str, Any]],
+        *,
+        active_workspace: str = "",
+    ) -> list[DetectedPattern]:
+        monitor = ProactiveOSMonitor()
+        monitor.ingest_events(events)
+        snapshot = monitor.poll_workspace_signals(active_workspace=active_workspace)
+        return self.detect(snapshot)
+
+    def detect_proposals(
+        self,
+        snapshot: WorkspaceSnapshot,
+        *,
+        generator: StewardProposalGenerator | None = None,
+    ) -> list[StewardProposal]:
+        eff_gen = generator or StewardProposalGenerator(min_confidence=self._min_confidence)
+        return eff_gen.generate(self.detect(snapshot))
+
+
+class StewardProposalGenerator:
+    """Converts DetectedPattern records into typed, confidence-scored StewardProposal objects."""
+
+    def __init__(self, *, min_confidence: float = 0.55) -> None:
+        self._min_confidence = max(0.0, min(1.0, float(min_confidence)))
+
+    @property
+    def min_confidence(self) -> float:
+        return self._min_confidence
+
+    def generate_one(
+        self,
+        pattern: DetectedPattern,
+        *,
+        existing_skill_signatures: frozenset[str] = frozenset(),
+        existing_automation_signatures: frozenset[str] = frozenset(),
+    ) -> StewardProposal | None:
+        if pattern.confidence < self._min_confidence:
+            return None
+
+        if pattern.pattern_type == "repeated_command_sequence":
+            if pattern.signature in existing_skill_signatures:
+                return None
+            raw_steps = list(pattern.steps or pattern.evidence.get("commands") or ())
+            if len(raw_steps) < 2:
+                return None
+            seq_label = _derive_sequence_label(raw_steps)
+            skill_name = f"Workflow: {seq_label}"[:80]
+            actionable_steps = [f"Run command: {s}" for s in raw_steps]
+            first_word = re.sub(r"[^a-z0-9_-]+", "", raw_steps[0].split()[0].lower()) if raw_steps[0].split() else "workflow"
+            triggers = [f"workflow {first_word}", seq_label.lower().replace(" → ", " ")]
+            return StewardProposal(
+                action_type="skill_crystallization",
+                title=f"Crystallize skill: {seq_label}",
+                summary=pattern.summary,
+                confidence=float(pattern.confidence),
+                dedupe_key=f"proactive_skill:{pattern.signature}",
+                pattern_type=pattern.pattern_type,
+                payload={
+                    "skill_name": skill_name,
+                    "description": f"Auto-detected {len(raw_steps)}-step workflow ({pattern.occurrences}x).",
+                    "steps": actionable_steps,
+                    "triggers": triggers,
+                    "playbook_signature": pattern.signature,
+                    "workspace": pattern.workspace,
+                    "occurrences": pattern.occurrences,
+                    "confidence": float(pattern.confidence),
+                },
+                verified_value=min(0.95, round(0.68 + 0.25 * float(pattern.confidence), 3)),
+                flow_depth=0.20,
+            )
+
+        if pattern.pattern_type == "repeated_error_signature":
+            if pattern.signature in existing_automation_signatures:
+                return None
+            err_sig = str(pattern.evidence.get("error_signature") or pattern.title).strip()
+            proc = str(pattern.evidence.get("process") or "").strip()
+            if proc:
+                trigger_type = "app_event"
+                trigger_config: dict[str, Any] = {"pattern": proc, "cooldown_s": 120.0}
+            else:
+                trigger_type = "manual"
+                trigger_config = {"one_click": True, "error_signature": err_sig[:120]}
+            auto_name = f"Diagnose recurring error: {err_sig[:56]}"
+            action_prompt = (
+                f"Investigate recurring error ({pattern.occurrences}x): {err_sig}. "
+                f"Check workspace {pattern.workspace or 'current'}, summarize root cause, and propose a minimal fix."
+            )
+            return StewardProposal(
+                action_type="automation_suggestion",
+                title=f"Automate fix check: {err_sig[:64]}",
+                summary=pattern.summary,
+                confidence=float(pattern.confidence),
+                dedupe_key=f"proactive_auto:{pattern.signature}",
+                pattern_type=pattern.pattern_type,
+                payload={
+                    "automation_name": auto_name,
+                    "trigger_type": trigger_type,
+                    "trigger_config": trigger_config,
+                    "action_prompt": action_prompt,
+                    "dedupe_signature": pattern.signature,
+                    "sources": list(pattern.evidence.get("sources") or ()),
+                    "workspace": pattern.workspace,
+                    "occurrences": pattern.occurrences,
+                    "confidence": float(pattern.confidence),
+                },
+                verified_value=min(0.95, round(0.70 + 0.22 * float(pattern.confidence), 3)),
+                flow_depth=0.22,
+            )
+
+        if pattern.pattern_type == "high_frequency_manual_op":
+            if pattern.signature in existing_automation_signatures:
+                return None
+            if pattern.evidence.get("category") == "file_burst":
+                directory = str(pattern.evidence.get("directory") or "").strip()
+                ext = str(pattern.evidence.get("extension") or "").strip()
+                pat_glob = f"*{ext}" if ext else "*"
+                if not directory:
+                    return None
+                auto_name = f"Watch {Path(directory).name or directory} ({pat_glob})"
+                trigger_type = "file_created"
+                trigger_config = {"path": directory, "pattern": pat_glob, "cooldown_s": 15.0}
+                action_prompt = (
+                    f"Handle newly created {pat_glob} files in {directory} "
+                    f"(detected {pattern.occurrences}x recent activity burst)."
+                )
+            else:
+                op_name = str(pattern.evidence.get("operation") or pattern.title).strip()
+                auto_name = f"Shortcut: {op_name[:64]}"
+                trigger_type = "manual"
+                trigger_config = {"one_click": True, "operation": op_name[:120]}
+                action_prompt = (
+                    f"Execute frequent operation ({pattern.occurrences}x observed): {op_name} "
+                    f"in workspace {pattern.workspace or 'current'}."
+                )
+            return StewardProposal(
+                action_type="automation_suggestion",
+                title=f"Automate: {auto_name[:72]}",
+                summary=pattern.summary,
+                confidence=float(pattern.confidence),
+                dedupe_key=f"proactive_auto:{pattern.signature}",
+                pattern_type=pattern.pattern_type,
+                payload={
+                    "automation_name": auto_name,
+                    "trigger_type": trigger_type,
+                    "trigger_config": trigger_config,
+                    "action_prompt": action_prompt,
+                    "dedupe_signature": pattern.signature,
+                    "workspace": pattern.workspace,
+                    "occurrences": pattern.occurrences,
+                    "confidence": float(pattern.confidence),
+                },
+                verified_value=min(0.92, round(0.66 + 0.22 * float(pattern.confidence), 3)),
+                flow_depth=0.25,
+            )
+
+        if pattern.pattern_type == "workspace_drift":
+            target_ws = str(pattern.workspace or pattern.evidence.get("target_workspace") or "").strip()
+            if not target_ws:
+                return None
+            return StewardProposal(
+                action_type="workspace_sync",
+                title=f"Sync active workspace → {Path(target_ws).name or target_ws}",
+                summary=pattern.summary,
+                confidence=float(pattern.confidence),
+                dedupe_key=f"proactive_ws:{pattern.signature}",
+                pattern_type=pattern.pattern_type,
+                payload={
+                    "target_workspace": target_ws,
+                    "previous_workspace": str(pattern.evidence.get("active_workspace") or ""),
+                    "signal_count": pattern.occurrences,
+                    "confidence": float(pattern.confidence),
+                },
+                verified_value=min(0.95, round(0.70 + 0.24 * float(pattern.confidence), 3)),
+                flow_depth=0.15,
+            )
+
+        return None
+
+    def generate(
+        self,
+        patterns: Sequence[DetectedPattern],
+        *,
+        existing_skill_signatures: Sequence[str] = (),
+        existing_automation_signatures: Sequence[str] = (),
+    ) -> list[StewardProposal]:
+        skill_sigs = frozenset(str(s).strip() for s in existing_skill_signatures if str(s or "").strip())
+        auto_sigs = frozenset(str(s).strip() for s in existing_automation_signatures if str(s or "").strip())
+        seen_keys: set[str] = set()
+        out: list[StewardProposal] = []
+        for pattern in patterns or ():
+            prop = self.generate_one(
+                pattern,
+                existing_skill_signatures=skill_sigs,
+                existing_automation_signatures=auto_sigs,
+            )
+            if prop is None or prop.dedupe_key in seen_keys:
+                continue
+            seen_keys.add(prop.dedupe_key)
+            out.append(prop)
+        out.sort(key=lambda p: (-p.confidence, p.dedupe_key))
+        return out
+
+
 class StewardEngine:
     """Unprompted System & Human Stewardship daemon powered by the isolated NVIDIA Key-2 subconscious lane."""
 
@@ -708,6 +1893,8 @@ class StewardEngine:
         foresight_engine: Any = None,
         compute_governor: Any = None,
         user_twin: Any = None,
+        skill_manager: Any = None,
+        automation_engine: Any = None,
         enabled: bool = True,
         cadence_s: float = 300.0,
         max_rpm: int = 12,
@@ -726,6 +1913,13 @@ class StewardEngine:
         dirty_checkpoint_idle_s: float = 900.0,
         handover_min_idle_s: float = 1800.0,
         stale_temp_age_hours: float = 48.0,
+        proactive_os_enabled: bool = True,
+        proactive_interval_s: float = 300.0,
+        proactive_min_confidence: float = 0.55,
+        auto_sync_proactive_workspace: bool = False,
+        proactive_monitor: ProactiveOSMonitor | None = None,
+        pattern_detector: PatternDetector | None = None,
+        proposal_generator: StewardProposalGenerator | None = None,
         known_workspaces: Sequence[Path | str] | None = None,
         clock: Callable[[], float] = time.monotonic,
         now_dt_provider: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
@@ -749,6 +1943,8 @@ class StewardEngine:
         self._foresight_engine = foresight_engine
         self._compute_governor = compute_governor
         self._user_twin = user_twin
+        self._skill_manager = skill_manager
+        self._automation_engine = automation_engine
 
         self._clock = clock
         self._now_dt_provider = now_dt_provider
@@ -763,6 +1959,7 @@ class StewardEngine:
         self._discovered_workspaces_cache: tuple[float, list[Path]] = (0.0, [])
         self._last_workspace_sync_mono: float = -1e9
         self._last_twin_distill_mono: float = -1e9
+        self._last_proactive_tick_mono: float = -1e9
 
         self._config: dict[str, Any] = {
             "enabled": bool(enabled),
@@ -783,6 +1980,10 @@ class StewardEngine:
             "dirty_checkpoint_idle_s": max(60.0, float(dirty_checkpoint_idle_s)),
             "handover_min_idle_s": max(60.0, float(handover_min_idle_s)),
             "stale_temp_age_hours": max(24.0, float(stale_temp_age_hours)),
+            "proactive_os_enabled": bool(proactive_os_enabled),
+            "proactive_interval_s": max(10.0, float(proactive_interval_s)),
+            "proactive_min_confidence": max(0.0, min(1.0, float(proactive_min_confidence))),
+            "auto_sync_proactive_workspace": bool(auto_sync_proactive_workspace),
         }
         today = self._today_str()
         self._thresholds: dict[str, float] = {}
@@ -811,7 +2012,35 @@ class StewardEngine:
         self._stop_event = asyncio.Event()
         self._wake_event = asyncio.Event()
 
+        eff_indexer = self._resolve(self._indexer, "indexer", "knowledge_indexer")
+        self._proactive_monitor: ProactiveOSMonitor = proactive_monitor or ProactiveOSMonitor(
+            indexer=eff_indexer,
+            state=self._state,
+            bus=self._bus,
+            clock=self._clock,
+            now_dt_provider=self._now_dt_provider,
+            known_workspaces_provider=self._discover_known_workspaces,
+        )
+        self._pattern_detector: PatternDetector = pattern_detector or PatternDetector(
+            min_confidence=min(0.50, float(self._config["proactive_min_confidence"])),
+        )
+        self._proposal_generator: StewardProposalGenerator = proposal_generator or StewardProposalGenerator(
+            min_confidence=float(self._config["proactive_min_confidence"]),
+        )
+
         self._load()
+
+    @property
+    def proactive_monitor(self) -> ProactiveOSMonitor:
+        return self._proactive_monitor
+
+    @property
+    def pattern_detector(self) -> PatternDetector:
+        return self._pattern_detector
+
+    @property
+    def proposal_generator(self) -> StewardProposalGenerator:
+        return self._proposal_generator
 
     def _today_str(self) -> str:
         return self._now_dt_provider().astimezone(timezone.utc).strftime("%Y-%m-%d")
@@ -842,6 +2071,12 @@ class StewardEngine:
                 self._config["stale_temp_age_hours"] = max(24.0, float(self._config["stale_temp_age_hours"]))
                 self._config["speculative_solver_cooldown_s"] = max(
                     10.0, float(self._config.get("speculative_solver_cooldown_s", 180.0))
+                )
+                self._config["proactive_interval_s"] = max(
+                    10.0, float(self._config.get("proactive_interval_s", 300.0))
+                )
+                self._config["proactive_min_confidence"] = max(
+                    0.0, min(1.0, float(self._config.get("proactive_min_confidence", 0.55)))
                 )
             if isinstance(raw.get("thresholds"), Mapping):
                 self._thresholds = {
@@ -1013,6 +2248,8 @@ class StewardEngine:
                 self._bus.subscribe("sense.work.debug_spiral", self._handle_debug_spiral_event, priority=Priority.LOW, name="steward.debug_spiral"),
                 self._bus.subscribe("tool.error", self._handle_error_event, priority=Priority.LOW, name="steward.tool_err"),
                 self._bus.subscribe("chat.turn.error", self._handle_error_event, priority=Priority.LOW, name="steward.chat_err"),
+                self._bus.subscribe("indexer.progress", self._handle_indexer_progress_event, priority=Priority.LOW, name="steward.indexer_progress"),
+                self._bus.subscribe("chat.tool_trace", self._handle_tool_trace_event, priority=Priority.LOW, name="steward.tool_trace"),
             ]
         self._stop_event.clear()
         if self._task is None or self._task.done():
@@ -1092,6 +2329,40 @@ class StewardEngine:
         if not bool(self._config.get("enabled", True)):
             return
         await self.on_debug_spiral_event(ev.payload if isinstance(ev.payload, Mapping) else {})
+
+    def _handle_indexer_progress_event(self, ev: Event) -> None:
+        if not bool(self._config.get("enabled", True)):
+            return
+        p = ev.payload if isinstance(ev.payload, Mapping) else {}
+        status = str(p.get("status") or "").strip().lower()
+        if status not in ("indexed", "removed", "completed"):
+            return
+        fp = str(p.get("file_path") or "").strip()
+        root = str(p.get("root_path") or "").strip()
+        if fp:
+            self._proactive_monitor.record_file_change(fp, workspace=root, action=status, source="indexer")
+        elif status == "completed" and int(p.get("files_indexed") or 0) > 0 and root:
+            self._proactive_monitor.record_file_change(
+                root,
+                workspace=root,
+                action="root_indexed",
+                source="indexer",
+                metadata={"files_indexed": int(p.get("files_indexed") or 0)},
+            )
+
+    def _handle_tool_trace_event(self, ev: Event) -> None:
+        if not bool(self._config.get("enabled", True)):
+            return
+        p = ev.payload if isinstance(ev.payload, Mapping) else {}
+        t_name = str(p.get("tool") or p.get("tool_name") or p.get("name") or "").strip()
+        if not t_name:
+            return
+        ws = str(p.get("workspace_path") or p.get("workspace") or "").strip()
+        if p.get("ok") is False or p.get("error"):
+            err_msg = str(p.get("error") or p.get("summary") or t_name).strip()
+            self._proactive_monitor.record_error(err_msg, source="tool", workspace=ws)
+        else:
+            self._proactive_monitor.record_command(t_name, workspace=ws, source="tool_trace")
 
     def recent_error_streak(self) -> int:
         now_m = self._clock()
@@ -2713,6 +3984,12 @@ class StewardEngine:
             return {"ok": False, "skipped": True, "reason": str(vis_res.get("reason") or vis_res.get("error") or "vl_unavailable")}
 
         diagnosis = str(vis_res["text"]).strip()
+        self._proactive_monitor.record_error(
+            diagnosis[:240],
+            source="vision",
+            workspace=str(ws),
+            metadata={"process": cap_proc, "window_title": cap_title},
+        )
         with self._lock:
             self._stats["visual_diagnoses"] = int(self._stats.get("visual_diagnoses", 0)) + 1
         prop, _ = self._stage_proposal(
@@ -2793,6 +4070,14 @@ class StewardEngine:
         short_err = (
             str(payload.get("error") or payload.get("message") or payload.get("tool_name") or full_err_txt or "error")
         )[:160]
+        ws_hint = str(payload.get("workspace_path") or payload.get("workspace") or "").strip()
+        err_src = str(payload.get("source") or "steward").strip() or "steward"
+        self._proactive_monitor.record_error(
+            short_err,
+            source=err_src,
+            workspace=ws_hint,
+            metadata={"process": str(payload.get("process") or "")},
+        )
         with self._lock:
             self._error_events.append((now_m, short_err))
             while self._error_events and (now_m - self._error_events[0][0]) > 1200.0:
@@ -2875,6 +4160,13 @@ class StewardEngine:
             self._last_url = url
         now_m = self._clock()
         ws_sync = self.sync_active_workspace_from_window(self._last_window_title, self._last_process_name)
+        synced_ws = str(ws_sync.get("workspace") or "")
+        if synced_ws:
+            self._proactive_monitor.record_workspace_signal(
+                synced_ws,
+                process=self._last_process_name,
+                title=self._last_window_title,
+            )
         if (now_m - self._last_regime_change_mono) < MIN_REGIME_DEBOUNCE_S:
             return {"ok": True, "debounced": True, "regime": self._current_regime, "workspace_sync": ws_sync}
         next_regime = classify_regime(self._last_process_name, self._last_window_title)
@@ -2885,6 +4177,200 @@ class StewardEngine:
             self._persist()
             self._emit("steward.regime.changed", {"regime": next_regime, "process": self._last_process_name})
         return {"ok": True, "changed": changed, "regime": self._current_regime, "workspace_sync": ws_sync}
+
+    # ------------------------------------------------------------------
+    # Proactive OS Monitoring & Proposal Tick
+    # ------------------------------------------------------------------
+
+    def _collect_existing_signatures(self) -> tuple[list[str], list[str]]:
+        skill_sigs: list[str] = []
+        auto_sigs: list[str] = []
+        skills_mgr = self._resolve(self._skill_manager, "skill_manager")
+        if skills_mgr is not None and hasattr(skills_mgr, "list_skills"):
+            try:
+                for sk in skills_mgr.list_skills() or ():
+                    if isinstance(sk, Mapping):
+                        sig = str(sk.get("playbook_signature") or "").strip()
+                        if sig:
+                            skill_sigs.append(sig)
+            except Exception:
+                pass
+        mem = self._resolve(self._memory_store, "memory_store", "memory")
+        if mem is not None and hasattr(mem, "list_automations"):
+            try:
+                for au in mem.list_automations(enabled_only=False) or ():
+                    if not isinstance(au, Mapping):
+                        continue
+                    cfg = au.get("trigger_config")
+                    if isinstance(cfg, Mapping):
+                        sig = str(cfg.get("steward_signature") or cfg.get("playbook_signature") or "").strip()
+                        if sig:
+                            auto_sigs.append(sig)
+            except Exception:
+                pass
+        return skill_sigs, auto_sigs
+
+    def proactive_tick(
+        self,
+        *,
+        events: Sequence[WorkspaceEvent | Mapping[str, Any]] | None = None,
+        workspace_path: str | Path | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Evaluate buffered workspace events, detect patterns, and stage typed Steward proposals."""
+        if events:
+            self._proactive_monitor.ingest_events(events)
+
+        if not force and not bool(self._config.get("proactive_os_enabled", True)):
+            return {
+                "ok": True,
+                "skipped": True,
+                "reason": "proactive_os_disabled",
+                "snapshot": None,
+                "patterns": [],
+                "patterns_count": 0,
+                "proposals": [],
+                "newly_staged_count": 0,
+                "auto_synced_workspace": None,
+            }
+
+        now_m = float(self._clock())
+        interval_s = max(10.0, float(self._config.get("proactive_interval_s", 300.0)))
+        if not force and (now_m - self._last_proactive_tick_mono) < interval_s:
+            return {
+                "ok": True,
+                "skipped": True,
+                "reason": "proactive_interval_not_elapsed",
+                "snapshot": self._proactive_monitor.last_snapshot.to_dict()
+                if self._proactive_monitor.last_snapshot is not None
+                else None,
+                "patterns": [],
+                "patterns_count": 0,
+                "proposals": [],
+                "newly_staged_count": 0,
+                "auto_synced_workspace": None,
+            }
+
+        blocked, b_reason = self._current_privacy_context()
+        if blocked:
+            with self._lock:
+                self._stats["privacy_blackouts"] = int(self._stats.get("privacy_blackouts", 0)) + 1
+            self._persist()
+            return {
+                "ok": False,
+                "skipped": True,
+                "reason": f"privacy_blackout:{b_reason}",
+                "snapshot": None,
+                "patterns": [],
+                "patterns_count": 0,
+                "proposals": [],
+                "newly_staged_count": 0,
+                "auto_synced_workspace": None,
+            }
+
+        eff_ws = str(workspace_path).strip() if workspace_path is not None else None
+        snapshot = self._proactive_monitor.poll_workspace_signals(active_workspace=eff_ws)
+        patterns = self._pattern_detector.detect(snapshot)
+        skill_sigs, auto_sigs = self._collect_existing_signatures()
+        min_conf = float(self._config.get("proactive_min_confidence", 0.55))
+        eff_gen = (
+            self._proposal_generator
+            if abs(self._proposal_generator.min_confidence - min_conf) < 1e-6
+            else StewardProposalGenerator(min_confidence=min_conf)
+        )
+        generated = eff_gen.generate(
+            patterns,
+            existing_skill_signatures=skill_sigs,
+            existing_automation_signatures=auto_sigs,
+        )
+
+        staged_proposals: list[dict[str, Any]] = []
+        newly_staged_count = 0
+        auto_synced_workspace: str | None = None
+
+        for gprop in generated:
+            if (
+                gprop.action_type == "workspace_sync"
+                and bool(self._config.get("auto_sync_proactive_workspace", False))
+                and self._state is not None
+            ):
+                target_ws = str(gprop.payload.get("target_workspace") or "").strip()
+                if target_ws:
+                    prev_ws = str(getattr(self._state, "active_workspace_path", "") or "").strip()
+                    setattr(self._state, "active_workspace_path", target_ws)
+                    auto_synced_workspace = target_ws
+                    with self._lock:
+                        self._stats["workspace_auto_syncs"] = int(self._stats.get("workspace_auto_syncs", 0)) + 1
+                    self._record_ledger(
+                        ring=0,
+                        kind="workspace_sync",
+                        title=f"Auto-synced workspace → {Path(target_ws).name or target_ws}",
+                        summary=gprop.summary,
+                        undoable=False,
+                        metadata={
+                            "workspace": target_ws,
+                            "previous_workspace": prev_ws,
+                            "confidence": gprop.confidence,
+                            "source": "proactive_os",
+                        },
+                    )
+                    self._emit(
+                        "steward.workspace.synced",
+                        {"workspace": target_ws, "previous": prev_ws, "source": "proactive_os"},
+                    )
+                    continue
+
+            prop_payload = {
+                **gprop.payload,
+                "confidence": float(gprop.confidence),
+                "action_type": gprop.action_type,
+                "pattern_type": gprop.pattern_type,
+            }
+            staged, created_new = self._stage_proposal(
+                kind=gprop.action_type,
+                dedupe_key=gprop.dedupe_key,
+                title=gprop.title,
+                summary=gprop.summary,
+                payload=prop_payload,
+                verified_value=gprop.verified_value,
+                flow_depth=gprop.flow_depth,
+            )
+            gprop.id = str(staged.get("id") or "")
+            gprop.status = str(staged.get("status") or "pending")
+            staged_proposals.append(staged)
+            if created_new:
+                newly_staged_count += 1
+
+        with self._lock:
+            self._last_proactive_tick_mono = now_m
+            self._stats["proactive_ticks_run"] = int(self._stats.get("proactive_ticks_run", 0)) + 1
+            self._stats["proactive_patterns_detected"] = (
+                int(self._stats.get("proactive_patterns_detected", 0)) + len(patterns)
+            )
+            self._stats["proactive_proposals_staged"] = (
+                int(self._stats.get("proactive_proposals_staged", 0)) + newly_staged_count
+            )
+        self._persist()
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "skipped": False,
+            "snapshot": snapshot.to_dict(),
+            "patterns": [p.to_dict() for p in patterns],
+            "patterns_count": len(patterns),
+            "proposals": staged_proposals,
+            "newly_staged_count": newly_staged_count,
+            "auto_synced_workspace": auto_synced_workspace,
+        }
+        self._emit(
+            "steward.proactive.tick",
+            {
+                "patterns_count": len(patterns),
+                "newly_staged_count": newly_staged_count,
+                "auto_synced_workspace": auto_synced_workspace,
+            },
+        )
+        return out
 
     # ------------------------------------------------------------------
     # Proposal Actions, Undo & Configuration
@@ -2930,6 +4416,165 @@ class StewardEngine:
                     metadata={"pid": pid, "name": name, "proposal_id": proposal_id},
                 )
             action_res = {"ok": ok_kill, "detail": detail, "pid": pid, "name": name}
+        elif kind == "skill_crystallization":
+            skills_mgr = self._resolve(self._skill_manager, "skill_manager")
+            if skills_mgr is None or not hasattr(skills_mgr, "crystallize_from_pattern"):
+                entry = self._record_ledger(
+                    ring=1,
+                    kind="skill_crystallization",
+                    title=f"Approved skill proposal (deferred): {prop.get('title') or 'skill'}",
+                    summary="No SkillManager attached; recorded approval for manual crystallization.",
+                    undoable=False,
+                    metadata={"proposal_id": proposal_id, "deferred": True},
+                )
+                action_res = {"ok": True, "deferred": True, "ledger_entry": entry}
+            else:
+                c_res = await asyncio.to_thread(
+                    skills_mgr.crystallize_from_pattern,
+                    name=str(payload.get("skill_name") or prop.get("title") or "Workflow Skill"),
+                    description=str(payload.get("description") or prop.get("summary") or ""),
+                    steps=list(payload.get("steps") or ()),
+                    triggers=list(payload.get("triggers") or ()),
+                    source="steward",
+                    playbook_signature=str(payload.get("playbook_signature") or ""),
+                    shortcut=True,
+                )
+                if not c_res.get("ok"):
+                    return {"ok": False, "error": str(c_res.get("error") or "skill_crystallization_failed"), "validation": c_res.get("validation")}
+                skill_obj = c_res.get("skill") if isinstance(c_res.get("skill"), Mapping) else {}
+                slug = str(skill_obj.get("slug") or "")
+                auto_id: int | None = None
+                auto_eng = self._resolve(self._automation_engine, "automation_engine")
+                mem = self._resolve(self._memory_store, "memory_store", "memory")
+                if slug and auto_eng is not None and hasattr(auto_eng, "upsert_skill_shortcut"):
+                    sc_res = await auto_eng.upsert_skill_shortcut(
+                        slug,
+                        name=str(skill_obj.get("shortcut_label") or skill_obj.get("name") or slug),
+                        action_prompt=str(skill_obj.get("run_prompt") or f"Run skill /{slug}"),
+                        description=str(skill_obj.get("description") or ""),
+                        triggers=list(skill_obj.get("triggers") or ()),
+                        playbook_signature=str(payload.get("playbook_signature") or ""),
+                    )
+                    if isinstance(sc_res, Mapping) and sc_res.get("ok"):
+                        auto_id = sc_res.get("automation_id")
+                elif slug and mem is not None and hasattr(mem, "list_automations") and hasattr(mem, "create_automation"):
+                    from core.automations import upsert_skill_shortcut_record
+
+                    au_item, _au_created = await asyncio.to_thread(
+                        upsert_skill_shortcut_record,
+                        mem,
+                        slug,
+                        name=str(skill_obj.get("shortcut_label") or skill_obj.get("name") or slug),
+                        action_prompt=str(skill_obj.get("run_prompt") or f"Run skill /{slug}"),
+                        description=str(skill_obj.get("description") or ""),
+                        triggers=list(skill_obj.get("triggers") or ()),
+                        playbook_signature=str(payload.get("playbook_signature") or ""),
+                    )
+                    if isinstance(au_item, Mapping) and isinstance(au_item.get("id"), int):
+                        auto_id = int(au_item["id"])
+                with self._lock:
+                    if c_res.get("created", False):
+                        self._stats["skills_crystallized"] = int(self._stats.get("skills_crystallized", 0)) + 1
+                entry = self._record_ledger(
+                    ring=1,
+                    kind="skill_crystallization",
+                    title=f"Crystallized skill /{slug}",
+                    summary=f"Created validated SKILL.md from repeated workflow ({payload.get('occurrences', 0)}x).",
+                    undoable=False,
+                    metadata={"proposal_id": proposal_id, "slug": slug, "automation_id": auto_id, "created": bool(c_res.get("created"))},
+                )
+                action_res = {"ok": True, "slug": slug, "created": bool(c_res.get("created")), "automation_id": auto_id, "ledger_entry": entry}
+        elif kind == "automation_suggestion":
+            auto_eng = self._resolve(self._automation_engine, "automation_engine")
+            mem = self._resolve(self._memory_store, "memory_store", "memory")
+            a_name = str(payload.get("automation_name") or prop.get("title") or "Steward Automation")
+            a_trig = str(payload.get("trigger_type") or "manual")
+            a_cfg = dict(payload.get("trigger_config") or {})
+            a_prompt = str(payload.get("action_prompt") or prop.get("summary") or "")
+            a_sig = str(payload.get("dedupe_signature") or "")
+            handled_auto = False
+            au_id: Any = None
+            au_created = False
+            if auto_eng is not None and hasattr(auto_eng, "upsert_proactive_automation"):
+                au_res = await auto_eng.upsert_proactive_automation(
+                    name=a_name,
+                    trigger_type=a_trig,
+                    trigger_config=a_cfg,
+                    action_prompt=a_prompt,
+                    dedupe_signature=a_sig,
+                    source="steward",
+                    enabled=True,
+                )
+                if not au_res.get("ok"):
+                    return au_res
+                au_id = au_res.get("automation_id")
+                au_created = bool(au_res.get("created", False))
+                handled_auto = True
+            elif mem is not None and hasattr(mem, "list_automations") and hasattr(mem, "create_automation"):
+                from core.automations import upsert_proactive_automation_record
+
+                try:
+                    au_item, au_created = await asyncio.to_thread(
+                        upsert_proactive_automation_record,
+                        mem,
+                        name=a_name,
+                        trigger_type=a_trig,
+                        trigger_config=a_cfg,
+                        action_prompt=a_prompt,
+                        dedupe_signature=a_sig,
+                        source="steward",
+                        enabled=True,
+                    )
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
+                au_id = au_item.get("id") if isinstance(au_item, Mapping) else None
+                handled_auto = True
+            else:
+                entry = self._record_ledger(
+                    ring=1,
+                    kind="automation_suggestion",
+                    title=f"Approved automation (deferred): {a_name[:72]}",
+                    summary="No AutomationEngine or MemoryStore attached; recorded approval.",
+                    undoable=False,
+                    metadata={"proposal_id": proposal_id, "deferred": True},
+                )
+                action_res = {"ok": True, "deferred": True, "ledger_entry": entry}
+            if handled_auto:
+                with self._lock:
+                    self._stats["automations_suggested_approved"] = int(
+                        self._stats.get("automations_suggested_approved", 0)
+                    ) + 1
+                entry = self._record_ledger(
+                    ring=1,
+                    kind="automation_suggestion",
+                    title=f"Registered automation: {a_name[:72]}",
+                    summary=f"Saved proactive {a_trig} automation (#{au_id}).",
+                    undoable=False,
+                    metadata={"proposal_id": proposal_id, "automation_id": au_id, "trigger_type": a_trig, "created": au_created},
+                )
+                action_res = {"ok": True, "automation_id": au_id, "created": au_created, "ledger_entry": entry}
+        elif kind == "workspace_sync":
+            target_ws = str(payload.get("target_workspace") or "").strip()
+            if not target_ws:
+                return {"ok": False, "error": "missing_target_workspace"}
+            blocked, b_reason = check_privacy_blackout(window_title=target_ws)
+            if blocked:
+                return {"ok": False, "error": f"privacy_blackout:{b_reason}"}
+            prev_ws = str(getattr(self._state, "active_workspace_path", "") or "").strip() if self._state is not None else ""
+            if self._state is not None:
+                setattr(self._state, "active_workspace_path", target_ws)
+            with self._lock:
+                self._stats["workspace_auto_syncs"] = int(self._stats.get("workspace_auto_syncs", 0)) + 1
+            entry = self._record_ledger(
+                ring=1,
+                kind="workspace_sync",
+                title=f"Synced workspace → {Path(target_ws).name or target_ws}",
+                summary=f"Approved proactive switch from '{prev_ws or 'unset'}' to '{target_ws}'.",
+                undoable=False,
+                metadata={"proposal_id": proposal_id, "workspace": target_ws, "previous_workspace": prev_ws},
+            )
+            self._emit("steward.workspace.synced", {"workspace": target_ws, "previous": prev_ws, "source": "proactive_os"})
+            action_res = {"ok": True, "workspace": target_ws, "previous": prev_ws, "ledger_entry": entry}
         else:
             action_res = {"ok": True, "acknowledged": True, "kind": kind}
 
@@ -3050,6 +4695,8 @@ class StewardEngine:
                 )
             if k in ("ghost_shift", "ghost") or (k == "all" and force and bool(self._config.get("ghost_shift_enabled", True))):
                 results["ghost_shift"] = await self.run_ghost_shift(workspace_path, trigger="manual_sweep", force=force)
+            if k in ("all", "proactive", "proactive_os"):
+                results["proactive_os"] = self.proactive_tick(workspace_path=workspace_path, force=force)
             return {"ok": True, "kind": k, "results": results, "status": self.get_status()}
         finally:
             self._running_sweep = False
@@ -3067,11 +4714,17 @@ class StewardEngine:
                 "auto_apply_verified_patches",
                 "speculative_solver_enabled",
                 "visual_struggle_enabled",
+                "proactive_os_enabled",
+                "auto_sync_proactive_workspace",
             ):
                 if k in kwargs and kwargs[k] is not None:
                     self._config[k] = bool(kwargs[k])
             if "speculative_solver_cooldown_s" in kwargs and kwargs["speculative_solver_cooldown_s"] is not None:
                 self._config["speculative_solver_cooldown_s"] = max(10.0, float(kwargs["speculative_solver_cooldown_s"]))
+            if "proactive_interval_s" in kwargs and kwargs["proactive_interval_s"] is not None:
+                self._config["proactive_interval_s"] = max(10.0, float(kwargs["proactive_interval_s"]))
+            if "proactive_min_confidence" in kwargs and kwargs["proactive_min_confidence"] is not None:
+                self._config["proactive_min_confidence"] = max(0.0, min(1.0, float(kwargs["proactive_min_confidence"])))
             if "visual_cooldown_s" in kwargs and kwargs["visual_cooldown_s"] is not None:
                 self._config["visual_cooldown_s"] = max(30.0, float(kwargs["visual_cooldown_s"]))
             if "cadence_s" in kwargs and kwargs["cadence_s"] is not None:
@@ -3099,7 +4752,15 @@ class StewardEngine:
             rpm_used = sum(1 for ts in self._rpm_window if (now_m - ts) < 60.0)
             pending = [dict(p) for p in reversed(self._proposals) if p.get("status") == "pending"]
             recent_ledger = [dict(a) for a in reversed(self._ledger[-25:])]
+            all_ledger = [dict(a) for a in self._ledger]
             ho = dict(self._handover) if isinstance(self._handover, Mapping) else None
+            proactive_status = {
+                **self._proactive_monitor.get_status(),
+                "enabled": bool(self._config.get("proactive_os_enabled", True)),
+                "interval_s": float(self._config.get("proactive_interval_s", 300.0)),
+                "min_confidence": float(self._config.get("proactive_min_confidence", 0.55)),
+                "ticks_run": int(self._stats.get("proactive_ticks_run", 0)),
+            }
             return {
                 "enabled": bool(self._config.get("enabled", True)),
                 "daemon_active": bool(self._task is not None and not self._task.done()),
@@ -3116,6 +4777,8 @@ class StewardEngine:
                 "thresholds": dict(self._thresholds),
                 "pending_proposals": pending,
                 "recent_ledger": recent_ledger,
+                "ledger": all_ledger,
+                "proactive_os": proactive_status,
                 "handover": ho,
             }
 
@@ -3177,7 +4840,7 @@ def register_steward_tools(registry: ToolRegistry, steward: StewardEngine) -> No
             parameters={
                 "type": "object",
                 "properties": {
-                    "kind": {"type": "string", "enum": ["all", "repo", "downloads", "system", "ghost_shift", "speculative_solve"]},
+                    "kind": {"type": "string", "enum": ["all", "repo", "downloads", "system", "ghost_shift", "speculative_solve", "proactive"]},
                     "workspace_path": {"type": "string"},
                     "error_text": {"type": "string"},
                     "force": {"type": "boolean"},

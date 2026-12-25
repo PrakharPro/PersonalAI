@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -670,6 +670,142 @@ class SkillManager:
             "playbook_signature": eff_sig,
             "path": str(md_path),
             "builtin": False,
+        }
+
+    def crystallize_from_pattern(
+        self,
+        *,
+        name: str,
+        description: str,
+        steps: Sequence[str],
+        triggers: Sequence[str] | None = None,
+        slug_override: str | None = None,
+        source: str = "steward",
+        playbook_signature: str = "",
+        shortcut: bool = True,
+        shortcut_label: str | None = None,
+        run_prompt: str | None = None,
+        params: Sequence[str] | None = None,
+        tool_registry: Any = None,
+    ) -> dict[str, Any]:
+        """Validate and idempotently crystallize a repeated workflow pattern into a verified SKILL.md."""
+        if not isinstance(name, str) or not name.strip():
+            return {
+                "ok": False,
+                "created": False,
+                "error": "Skill name must be a non-empty string.",
+                "validation": None,
+            }
+        clean_name = name.strip()
+        if slug_override is not None:
+            slug = _normalize_lookup_slug(slug_override)
+            if not slug:
+                return {
+                    "ok": False,
+                    "created": False,
+                    "error": "slug_override must be a non-empty valid slug string.",
+                    "validation": None,
+                }
+        else:
+            slug = _slugify(clean_name)
+
+        clean_desc = str(description if description is not None else "").strip()
+        clean_sig = str(playbook_signature or "").strip()
+        clean_steps = [str(s or "").strip() for s in (steps or ()) if str(s or "").strip()]
+        numbered = "\n".join(f"{idx}. {step}" for idx, step in enumerate(clean_steps, start=1))
+        instructions = f"# {clean_name}\n\n## Steps\n{numbered}" if numbered else f"# {clean_name}"
+
+        trig_list: list[str] = []
+        seen_trigs: set[str] = set()
+        for raw_trig in list(triggers or ()) + [f"/{slug}"]:
+            t = str(raw_trig or "").strip()
+            if not t:
+                continue
+            low = t.lower()
+            if low not in seen_trigs:
+                seen_trigs.add(low)
+                trig_list.append(t)
+
+        eff_params = list(params) if params is not None else []
+        eff_shortcut_label = (str(shortcut_label).strip() if shortcut_label is not None else "") or clean_name[:64]
+        eff_run_prompt = (str(run_prompt).strip() if run_prompt is not None else "") or (
+            f"Run workflow skill /{slug}: {clean_name}"
+        )
+        eff_source = str(source or "steward").strip()
+
+        for existing in self.list_skills():
+            if existing.get("slug") == slug or (
+                clean_sig and str(existing.get("playbook_signature") or "").strip() == clean_sig
+            ):
+                val_existing = self.validate_skill(str(existing["slug"]), tool_registry=tool_registry)
+                return {
+                    "ok": True,
+                    "created": False,
+                    "skill": existing,
+                    "validation": val_existing,
+                }
+
+        candidate_payload = {
+            "slug": slug,
+            "name": clean_name,
+            "description": clean_desc,
+            "triggers": trig_list,
+            "instructions": instructions,
+            "shortcut": bool(shortcut),
+            "shortcut_label": eff_shortcut_label,
+            "source": eff_source,
+            "verified": True,
+            "run_prompt": eff_run_prompt,
+            "params": eff_params,
+            "playbook_signature": clean_sig,
+        }
+        val_pre = self.validate_skill(candidate_payload, tool_registry=tool_registry)
+        if not val_pre.get("valid", False):
+            return {
+                "ok": False,
+                "created": False,
+                "error": "; ".join(val_pre.get("errors") or ["Skill validation failed."]),
+                "validation": val_pre,
+            }
+
+        try:
+            created_skill = self.create_skill(
+                name=clean_name,
+                description=clean_desc,
+                instructions=instructions,
+                triggers=trig_list,
+                slug_override=slug,
+                shortcut=bool(shortcut),
+                shortcut_label=eff_shortcut_label,
+                source=eff_source,
+                verified=True,
+                run_prompt=eff_run_prompt,
+                params=eff_params,
+                playbook_signature=clean_sig,
+            )
+        except ValueError as exc:
+            return {
+                "ok": False,
+                "created": False,
+                "error": str(exc),
+                "validation": val_pre,
+            }
+
+        val_post = self.validate_skill(slug, tool_registry=tool_registry)
+        if not val_post.get("valid", False):
+            self.delete_skill(slug)
+            return {
+                "ok": False,
+                "created": False,
+                "error": "; ".join(val_post.get("errors") or ["Post-write skill validation failed."]),
+                "validation": val_post,
+            }
+
+        return {
+            "ok": True,
+            "created": True,
+            "skill": created_skill,
+            "validation": val_post,
         }
 
     def edit_skill(
