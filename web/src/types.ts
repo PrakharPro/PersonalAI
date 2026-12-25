@@ -1695,3 +1695,74 @@ export interface CelestiaJobSnapshot {
   error?: string | null;
   cancellable?: boolean;
 }
+
+export interface StewardProposal {
+  id: string;
+  ts: string;
+  updated_at?: string;
+  kind: string;
+  dedupe_key: string;
+  status: "pending" | "approved" | "dismissed" | string;
+  title: string;
+  summary: string;
+  evi: number;
+  threshold: number;
+  notify: boolean;
+  payload: Record<string, unknown>;
+}
+
+export interface StewardLedgerAction {
+  id: string;
+  ts: string;
+  ring: number;
+  kind: string;
+  title: string;
+  summary: string;
+  undoable: boolean;
+  undone: boolean;
+  metadata: Record<string, unknown>;
+}
+
+export interface StewardHandoverBrief {
+  id: string;
+  ts: string;
+  trigger: string;
+  workspace: string;
+  where_you_left_off: string;
+  ghost_shift_summary: string;
+  compile_checked: number;
+  compile_failures: string[];
+  system_handled_count: number;
+  pending_proposals_count: number;
+  resume_prompt: string;
+  acked: boolean;
+  used_model?: string;
+}
+
+export interface StewardStatusResponse {
+  enabled: boolean;
+  daemon_active: boolean;
+  running_sweep: boolean;
+  key_lane: string;
+  fast_model: string;
+  deep_model: string;
+  current_regime: string;
+  rpm_used: number;
+  config: {
+    enabled: boolean;
+    cadence_s: number;
+    max_rpm: number;
+    daily_call_cap: number;
+    auto_quarantine_temp: boolean;
+    auto_reap_orphans: boolean;
+    ghost_shift_enabled: boolean;
+    dirty_checkpoint_idle_s: number;
+    handover_min_idle_s: number;
+    stale_temp_age_hours: number;
+  };
+  stats: Record<string, number | string>;
+  thresholds: Record<string, number>;
+  pending_proposals: StewardProposal[];
+  recent_ledger: StewardLedgerAction[];
+  handover: StewardHandoverBrief | null;
+}

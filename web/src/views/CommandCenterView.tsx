@@ -19,7 +19,9 @@ import {
   Orbit,
   Play,
   RefreshCw,
+  RotateCcw,
   Scale,
+  Shield,
   Smartphone,
   Sparkles,
   Users,
@@ -29,7 +31,7 @@ import {
 import { api } from "../api";
 import { EntityMedallion } from "../components/EntityVisuals";
 import { useWorkbenchStore } from "../store";
-import type { CommandCenterOverview, ForesightPrediction, MissionFinding, OuroborosOverview, ShadesStatusResponse } from "../types";
+import type { CommandCenterOverview, ForesightPrediction, MissionFinding, OuroborosOverview, ShadesStatusResponse, StewardStatusResponse } from "../types";
 
 export function CommandCenterView() {
   const setNav = useWorkbenchStore((s) => s.setNav);
@@ -47,6 +49,8 @@ export function CommandCenterView() {
   const [foresight, setForesight] = useState<ForesightPrediction[]>([]);
   const [vitality, setVitality] = useState<OuroborosOverview | null>(null);
   const [shadesStatus, setShadesStatus] = useState<ShadesStatusResponse | null>(null);
+  const [steward, setSteward] = useState<StewardStatusResponse | null>(null);
+  const [stewardBusy, setStewardBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [snapBusy, setSnapBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -54,16 +58,18 @@ export function CommandCenterView() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [res, fRes, vRes, shRes] = await Promise.all([
+      const [res, fRes, vRes, shRes, stRes] = await Promise.all([
         api.commandCenterOverview(),
         api.celestiaForesight(activeWorkspace, 3).catch(() => ({ predictions: [] })),
         api.ouroborosOverview().catch(() => null),
         api.shadesStatus().catch(() => null),
+        api.stewardStatus().catch(() => null),
       ]);
       setData(res);
       setForesight(fRes.predictions || []);
       setVitality(vRes);
       setShadesStatus(shRes);
+      setSteward(stRes?.status ?? null);
     } catch {
       // ignore
     } finally {
@@ -117,6 +123,70 @@ export function CommandCenterView() {
   const ackFinding = async (f: MissionFinding) => {
     await api.ackMissionFinding(f.id).catch(() => {});
     await load();
+  };
+
+  const flashToast = (msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => setToast(null), 2400);
+  };
+
+  const runStewardSweep = async () => {
+    setStewardBusy(true);
+    try {
+      const res = await api.stewardSweep({ kind: "all", workspace_path: activeWorkspace || undefined, force: true });
+      if (res.status) setSteward(res.status);
+      flashToast("Steward sweep completed on Key-2.");
+    } catch (e) {
+      flashToast(e instanceof Error ? e.message : "Steward sweep failed");
+    } finally {
+      setStewardBusy(false);
+    }
+  };
+
+  const toggleStewardFlag = async (key: "enabled" | "auto_quarantine_temp" | "auto_reap_orphans" | "ghost_shift_enabled") => {
+    if (!steward) return;
+    try {
+      const res = await api.stewardConfigure({ [key]: !steward.config[key] });
+      setSteward(res.status);
+    } catch (e) {
+      flashToast(e instanceof Error ? e.message : "Update failed");
+    }
+  };
+
+  const resolveStewardProposal = async (id: string, approve: boolean) => {
+    setStewardBusy(true);
+    try {
+      if (approve) await api.stewardApproveProposal(id);
+      else await api.stewardDismissProposal(id);
+      const st = await api.stewardStatus();
+      setSteward(st.status);
+      flashToast(approve ? "Proposal applied." : "Proposal dismissed (threshold raised).");
+    } catch (e) {
+      flashToast(e instanceof Error ? e.message : "Action failed");
+    } finally {
+      setStewardBusy(false);
+    }
+  };
+
+  const undoStewardAction = async (id: string) => {
+    setStewardBusy(true);
+    try {
+      const res = await api.stewardUndoAction(id);
+      const st = await api.stewardStatus();
+      setSteward(st.status);
+      flashToast(`Restored ${(res.restored || []).length} file(s).`);
+    } catch (e) {
+      flashToast(e instanceof Error ? e.message : "Undo failed");
+    } finally {
+      setStewardBusy(false);
+    }
+  };
+
+  const ackStewardHandover = async (resumePrompt?: string) => {
+    await api.stewardAckHandover().catch(() => {});
+    const st = await api.stewardStatus().catch(() => null);
+    if (st) setSteward(st.status);
+    if (resumePrompt) injectComposerPrompt(resumePrompt);
   };
 
   const openFindingArtifact = (f: MissionFinding) => {
@@ -404,6 +474,182 @@ export function CommandCenterView() {
             </button>
           </div>
         </section>
+
+        {/* Autonomous Steward — Subconscious Key-2 Cockpit (Phase 1) */}
+        {steward && (
+          <section
+            aria-label="Autonomous Steward Strip"
+            className="p-4 rounded-2xl glass-card border-cyan-400/25 space-y-3 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <Shield className="w-4 h-4 text-cyan-300" />
+                <span className="font-semibold text-[var(--text-primary)]">
+                  Autonomous Steward — Subconscious Key-2 Cockpit
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-mono ${
+                    steward.enabled
+                      ? "bg-emerald-500/15 text-emerald-300 border border-emerald-400/30"
+                      : "bg-[var(--bg-panel)] text-[var(--text-muted)] border border-[var(--border-subtle)]"
+                  }`}
+                >
+                  {steward.enabled ? "ACTIVE" : "PAUSED"}
+                </span>
+                <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
+                  {steward.rpm_used}/{steward.config.max_rpm} RPM • {Number(steward.stats?.subconscious_calls_today ?? 0)}/{steward.config.daily_call_cap} today • Regime: {steward.current_regime}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    ["enabled", "Enabled"],
+                    ["auto_quarantine_temp", "Auto-Quarantine Temp"],
+                    ["auto_reap_orphans", "Auto-Reap Orphans"],
+                    ["ghost_shift_enabled", "Ghost Shift"],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => void toggleStewardFlag(key)}
+                    className={`px-2 py-1 rounded-lg text-[10.5px] font-medium border transition ${
+                      steward.config[key]
+                        ? "bg-cyan-500/15 text-cyan-200 border-cyan-400/40"
+                        : "bg-[var(--bg-base)] text-[var(--text-muted)] border-[var(--border-subtle)]"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  disabled={stewardBusy}
+                  onClick={() => void runStewardSweep()}
+                  className="px-2.5 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 border border-cyan-400/40 text-[11px] font-semibold inline-flex items-center gap-1"
+                >
+                  {stewardBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3" />}
+                  Run Sweep
+                </button>
+              </div>
+            </div>
+
+            {steward.handover && !steward.handover.acked && (
+              <div className="p-3 rounded-xl bg-cyan-500/10 border border-cyan-400/30 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-semibold text-cyan-200">
+                    Morning / Return Handover — {steward.handover.where_you_left_off}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void ackStewardHandover(steward.handover?.resume_prompt)}
+                      className="px-2 py-0.5 rounded bg-cyan-400/25 hover:bg-cyan-400/35 text-cyan-100 text-[10.5px] font-semibold"
+                    >
+                      Resume in Chat
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void ackStewardHandover()}
+                      className="px-2 py-0.5 rounded bg-[var(--bg-base)] border border-[var(--border-subtle)] text-[var(--text-secondary)] text-[10.5px]"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+                <div className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                  {steward.handover.ghost_shift_summary}
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  Ring-1 Proposals ({steward.pending_proposals.length})
+                </div>
+                {steward.pending_proposals.length === 0 ? (
+                  <div className="p-3 rounded-xl bg-[var(--bg-base)] border border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)]">
+                    No pending approvals — system is clean.
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {steward.pending_proposals.slice(0, 5).map((p) => (
+                      <div
+                        key={p.id}
+                        className="p-2.5 rounded-xl bg-[var(--bg-base)] border border-[var(--border-subtle)] flex items-start justify-between gap-2"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="font-semibold text-[var(--text-primary)] truncate">{p.title}</div>
+                          <div className="text-[11px] text-[var(--text-secondary)] line-clamp-2">{p.summary}</div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            disabled={stewardBusy}
+                            onClick={() => void resolveStewardProposal(p.id, true)}
+                            className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-200 border border-emerald-400/30 text-[10.5px] font-semibold"
+                          >
+                            Apply
+                          </button>
+                          <button
+                            type="button"
+                            disabled={stewardBusy}
+                            onClick={() => void resolveStewardProposal(p.id, false)}
+                            className="px-2 py-0.5 rounded bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-[var(--text-muted)] text-[10.5px]"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  Handled For You ({steward.recent_ledger.length})
+                </div>
+                {steward.recent_ledger.length === 0 ? (
+                  <div className="p-3 rounded-xl bg-[var(--bg-base)] border border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)]">
+                    Silent Ring-0 actions (crash checkpoints, indexed docs, quarantined junk) will appear here.
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {steward.recent_ledger.slice(0, 6).map((act) => (
+                      <div
+                        key={act.id}
+                        className="p-2.5 rounded-xl bg-[var(--bg-base)] border border-[var(--border-subtle)] flex items-start justify-between gap-2"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="font-medium text-[var(--text-primary)] flex items-center gap-1.5 truncate">
+                            <span className="px-1 py-0 rounded text-[9px] font-mono bg-white/10 text-[var(--text-muted)]">
+                              R{act.ring}
+                            </span>
+                            <span className={act.undone ? "line-through text-[var(--text-muted)]" : ""}>{act.title}</span>
+                          </div>
+                          <div className="text-[10.5px] text-[var(--text-secondary)] truncate">{act.summary}</div>
+                        </div>
+                        {act.undoable && !act.undone && (
+                          <button
+                            type="button"
+                            disabled={stewardBusy}
+                            onClick={() => void undoStewardAction(act.id)}
+                            className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-200 border border-amber-400/30 text-[10.5px] font-semibold inline-flex items-center gap-1 shrink-0"
+                          >
+                            <RotateCcw className="w-2.5 h-2.5" />
+                            Undo
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </section>
+        )}
 
         {/* Celestia Neural Foresight Strip + Cockpit Banner */}
         <section

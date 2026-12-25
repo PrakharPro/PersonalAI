@@ -589,6 +589,7 @@ class CelestiaAutonomyEngine:
         self._conclave_tick_timeout_s = max(0.05, float(conclave_tick_timeout_s))
         self._auto_approve_accords = bool(auto_approve_accords)
         self._auto_remediate = bool(auto_remediate)
+        self._external_anchor_priority: bool = True
         self._base_auto_redemption_cooldown_s = max(60.0, float(auto_redemption_cooldown_s))
         self._auto_redemption_cooldown_s = self._base_auto_redemption_cooldown_s
         self._mediation_cooldown_s: float = MEDIATION_COOLDOWN_S
@@ -662,6 +663,8 @@ class CelestiaAutonomyEngine:
                 self._auto_approve_accords = bool(raw["auto_approve_accords"])
             if "auto_remediate" in raw:
                 self._auto_remediate = bool(raw["auto_remediate"])
+            if "external_anchor_priority" in raw:
+                self._external_anchor_priority = bool(raw["external_anchor_priority"])
             if "tempo_mode" in raw:
                 tm = str(raw.get("tempo_mode") or "standard").strip().lower()
                 if tm in VALID_TEMPO_MODES:
@@ -714,6 +717,7 @@ class CelestiaAutonomyEngine:
                     "conclave_cadence_s": self._conclave_cadence_s,
                     "auto_approve_accords": self._auto_approve_accords,
                     "auto_remediate": self._auto_remediate,
+                    "external_anchor_priority": self._external_anchor_priority,
                 },
             )
         except Exception:
@@ -778,6 +782,7 @@ class CelestiaAutonomyEngine:
         conclave_cadence_s: float | None = None,
         auto_approve_accords: bool | None = None,
         auto_remediate: bool | None = None,
+        external_anchor_priority: bool | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             if enabled is not None:
@@ -798,6 +803,8 @@ class CelestiaAutonomyEngine:
                 self._auto_approve_accords = bool(auto_approve_accords)
             if auto_remediate is not None:
                 self._auto_remediate = bool(auto_remediate)
+            if external_anchor_priority is not None:
+                self._external_anchor_priority = bool(external_anchor_priority)
             self._persist_config()
         self._wake_event.set()
         st = self.get_status()
@@ -833,6 +840,7 @@ class CelestiaAutonomyEngine:
             "sovereign_statecraft_cooldown_s": self._sovereign_statecraft_cooldown_s,
             "auto_approve_accords": self._auto_approve_accords,
             "auto_remediate": self._auto_remediate,
+            "external_anchor_priority": self._external_anchor_priority,
             "open_blackboard_count": self.blackboard.count_open(),
             "unaudited_actions": self.audit_ledger.count_unaudited(),
             "pending_hp_accords": pending_hp_accords,
@@ -1214,16 +1222,21 @@ class CelestiaAutonomyEngine:
                 if status_map[chosen]["status"] == "exiled" or status_map[chosen].get("autonomy_paused"):
                     return {"ok": False, "skipped": True, "reason": f"{chosen} is exiled or paused"}
             else:
-                best_key: tuple[int, float] = (-1, 0.0)
+                best_key: tuple[int, int, float] = (-1, -1, 0.0)
                 for sid in SHADE_IDS:
                     sh = status_map[sid]
                     if sh["status"] == "exiled" or sh.get("autonomy_paused"):
                         continue
-                    sig_score = sum(int(s.get("score") or 0) for s in signals.get(sid, []))
+                    sig_list = signals.get(sid, [])
+                    ext_score = sum(int(s.get("score") or 0) for s in sig_list if not bool(s.get("political_only")))
+                    pol_score = sum(int(s.get("score") or 0) for s in sig_list if bool(s.get("political_only")))
+                    sig_score = ext_score + pol_score
                     if sig_score <= 0:
                         continue
-                    # Fairness tie-breaker: older last pulse wins
-                    key = (sig_score, -self._last_pulse_by_shade.get(sid, 0.0))
+                    anchor_rank = (1 if ext_score > 0 else 0) if self._external_anchor_priority else 0
+                    eff_score = sig_score + (25 if (self._external_anchor_priority and ext_score > 0) else 0)
+                    # External user/system anchors outrank internal political drama; older last pulse breaks ties.
+                    key = (anchor_rank, eff_score, -self._last_pulse_by_shade.get(sid, 0.0))
                     if key > best_key:
                         best_key = key
                         chosen = sid

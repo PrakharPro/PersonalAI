@@ -125,6 +125,7 @@ _EXPLICIT_TOOL_NAME_RE = re.compile(
     r"team_run|team_inspect|goal_plan_create|goal_plan_manage|workflow_manage|mission_manage|checkpoint_manage|"
     r"app_studio_publish|app_studio_manage|forge_tool|forge_manage|gui_inspect|gui_act|desktop_agent_run|remote_notify|remote_status|"
     r"ouroboros_status|ouroboros_run_cycle|immune_status|immune_heal_now|governor_status|governor_configure|sentinel_run|sentinel_history|routing_analytics|"
+    r"steward_status|steward_run_sweep|steward_act|"
     r"shade_invoke|sovereign_decree|heavenly_tribunal|shade_meeting|sovereign_audience|parliament_ledger|political_calculus|propose_parliament_bill|vote_parliament_bill|throne_stamp_bill|file_throne_complaint|adjudicate_throne_complaint|propose_crown_charter|override_throne_veto|throne_counter_maneuver|tool_expand|"
     r"project_run|project_inspect|project_create|project_run_task|"
     r"rsi_run|rsi_inspect|rsi_start_upgrade|rsi_list_runs|rsi_read_diff|rsi_merge_run|"
@@ -140,6 +141,7 @@ _TOOL_ACTION_TARGET_RE = re.compile(
     r"projects?|capabilities|features|senses|url|webpage|website|page|"
     r"missions?|council|celestia|ouroboros|immune|sentinel|governor|foresight|evolver|forge|checkpoints?|recall|clipboard|"
     r"shades?|tribunal|conclaves?|audiences?|decrees?|logos|asmoday|istaroth|naberius|ronova|token\s*optimizer|"
+    r"steward|handover|quarantine|"
     r"miniapps?|workflows?|teams?|arena|research|analytics|telemetry|rag|codebase|graph|playbooks?|vitality)\b",
     flags=re.IGNORECASE,
 )
@@ -1338,6 +1340,7 @@ class HybridBrain:
         self._autonomous_budget_date: str = ""
         self._autonomous_quips_used: int = 0
         self._autonomous_inflight: int = 0
+        self._foreground_inflight: int = 0
         self._capability_manifest: str = ""
         self._system_prompt: str = STATIC_SYSTEM_PROMPT
         self._last_finish_reason: str = "unknown"
@@ -1351,6 +1354,8 @@ class HybridBrain:
             "nvidia_key1_calls": 0,
             "nvidia_key2_calls": 0,
             "nvidia_key_failovers": 0,
+            "steward_calls": 0,
+            "steward_foreground_yields": 0,
             "nvidia_failures": 0,
             "nvidia_retries": 0,
             "gemini_calls": 0,
@@ -1397,6 +1402,10 @@ class HybridBrain:
     @property
     def privacy_mode(self) -> bool:
         return self._privacy_mode
+
+    @property
+    def is_foreground_busy(self) -> bool:
+        return self._foreground_inflight > 0
 
     @property
     def capability_manifest(self) -> str:
@@ -1607,7 +1616,12 @@ class HybridBrain:
             return nv_keys
         lane = str(key_lane or "").strip().lower()
         n = len(nv_keys)
-        if lane == "pantheon":
+        if lane in ("steward", "subconscious"):
+            if n >= 2 and self._foreground_inflight > 0:
+                self.stats["steward_foreground_yields"] += 1
+                return [nv_keys[1]]
+            offset = 1 % n
+        elif lane == "pantheon":
             offset = 1 % n
         elif lane.startswith("stripe_"):
             try:
@@ -2690,112 +2704,123 @@ class HybridBrain:
         on_meta: Callable[[dict[str, Any]], None] | None = None,
         cancel_event: asyncio.Event | None = None,
     ) -> tuple[str, str, str, list[dict[str, Any]], str | None, int, int, int]:
-        candidates = self._ordered_cloud_providers(
-            count_cooldown_skip=True,
-            provider_override=provider_override,
-            key_lane=key_lane,
-        )
-        if not candidates:
-            raise RuntimeError("No cloud LLM API key configured.")
-
-        if model_tier is not None:
-            eff_tier = str(model_tier).strip().lower()
-        elif bool(tools) or str(surface).strip().lower() == "chat_window" or mode == "tutor":
-            eff_tier = "agent"
-        else:
-            eff_tier = "fast"
-
-        has_backup = len(candidates) > 1
-        eff_total_timeout = max(0.05, float(timeout_override_s)) if timeout_override_s is not None else (self.config.tutor_timeout_s if mode == "tutor" else self.config.timeout_s)
-        short_budget = eff_total_timeout <= 6.0 and has_backup
-        deadline = self._monotonic_clock() + eff_total_timeout if short_budget else None
-
-        last_err: Exception | None = None
-        last_provider = candidates[0][0]
-        for idx, (provider, api_key) in enumerate(candidates):
-            model_name = self._model_for_provider(
-                provider,
-                tier=eff_tier,
-                persona_settings=persona_settings,
-                model_override=model_override if idx == 0 else None,
+        lane_norm = str(key_lane or "").strip().lower()
+        is_steward_lane = lane_norm in ("steward", "subconscious")
+        is_foreground_lane = lane_norm not in ("steward", "subconscious", "pantheon")
+        if is_steward_lane:
+            self.stats["steward_calls"] += 1
+        if is_foreground_lane:
+            self._foreground_inflight += 1
+        try:
+            candidates = self._ordered_cloud_providers(
+                count_cooldown_skip=True,
+                provider_override=provider_override,
+                key_lane=key_lane,
             )
-            if idx > 0:
-                self.stats["provider_failovers"] += 1
-                if last_provider == "nvidia" and provider == "nvidia":
-                    self.stats["nvidia_key_failovers"] += 1
-                logger.warning(
-                    "Cloud provider %s failed (%s); failing over to %s (%s).",
-                    last_provider,
-                    self._scrub_secret(str(last_err or "")),
+            if not candidates:
+                raise RuntimeError("No cloud LLM API key configured.")
+
+            if model_tier is not None:
+                eff_tier = str(model_tier).strip().lower()
+            elif bool(tools) or str(surface).strip().lower() == "chat_window" or mode == "tutor":
+                eff_tier = "agent"
+            else:
+                eff_tier = "fast"
+
+            has_backup = len(candidates) > 1
+            eff_total_timeout = max(0.05, float(timeout_override_s)) if timeout_override_s is not None else (self.config.tutor_timeout_s if mode == "tutor" else self.config.timeout_s)
+            short_budget = eff_total_timeout <= 6.0 and has_backup
+            deadline = self._monotonic_clock() + eff_total_timeout if short_budget else None
+
+            last_err: Exception | None = None
+            last_provider = candidates[0][0]
+            for idx, (provider, api_key) in enumerate(candidates):
+                model_name = self._model_for_provider(
                     provider,
-                    model_name,
+                    tier=eff_tier,
+                    persona_settings=persona_settings,
+                    model_override=model_override if idx == 0 else None,
                 )
-            per_provider_timeout = timeout_override_s
-            if deadline is not None:
-                rem = deadline - self._monotonic_clock()
-                if rem <= 0.15:
-                    break
-                per_provider_timeout = min(rem, eff_total_timeout * 0.65) if idx == 0 else rem
-            elif provider == "gemini" and has_backup and mode == "banter" and not is_worker and self.config.gemini_banter_timeout_s > 0.0:
-                per_provider_timeout = min(eff_total_timeout, float(self.config.gemini_banter_timeout_s))
-            elif provider == "nvidia" and self.config.nvidia_timeout_s > 0.0:
-                nv_cap = max(
-                    float(self.config.nvidia_timeout_s),
-                    45.0 if (is_worker or eff_tier == "deep" or bool(tools)) else float(self.config.nvidia_timeout_s),
-                )
-                per_provider_timeout = min(eff_total_timeout, nv_cap)
-            try:
-                eff_call_effort = effort_override
-                if eff_call_effort is None and provider == "deepseek" and eff_tier == "deep" and mode == "tutor":
-                    eff_call_effort = self.config.deepseek_deep_reasoning_effort
-                has_instant_sibling_key = (
-                    provider == "nvidia"
-                    and (idx + 1) < len(candidates)
-                    and candidates[idx + 1][0] == "nvidia"
-                )
-                content, tool_calls, reasoning_content, p_tok, c_tok, hit_tok = await self._call_provider_full(
-                    messages,
-                    provider=provider,
-                    mode=mode,
-                    api_key=api_key,
-                    min_max_tokens=min_max_tokens,
-                    timeout_override_s=per_provider_timeout,
-                    effort_override=eff_call_effort,
-                    max_tokens_override=max_tokens_override,
-                    tools=tools,
-                    tool_choice=tool_choice,
-                    allow_json_mode=allow_json_mode,
-                    affect_modulation=affect_modulation,
-                    surface=surface,
-                    is_worker=is_worker,
-                    allow_retries=(not short_budget) and (not has_instant_sibling_key),
-                    model_override=model_name,
-                    stream_mode=stream_mode,
-                    on_text_delta=on_text_delta,
-                    on_reasoning_delta=on_reasoning_delta,
-                    on_meta=on_meta,
-                    cancel_event=cancel_event,
-                )
-                self._mark_provider_success(provider, api_key=api_key)
-                return provider, model_name, content, tool_calls, reasoning_content, p_tok, c_tok, hit_tok
-            except _TurnCancelledError:
-                raise
-            except Exception as exc:
-                self.stats["cloud_failures"] += 1
-                if provider == "gemini":
-                    self.stats["gemini_failures"] += 1
-                elif provider == "nvidia":
-                    self.stats["nvidia_failures"] += 1
-                elif provider == "deepseek":
-                    self.stats["deepseek_failures"] += 1
-                self._mark_provider_failure(provider, exc, api_key=api_key)
-                last_err = exc
-                last_provider = provider
-                self._last_provider_used = provider
-                self._last_model_used = model_name
-        if last_err is not None:
-            raise last_err
-        raise RuntimeError("Cloud provider chain exhausted")
+                if idx > 0:
+                    self.stats["provider_failovers"] += 1
+                    if last_provider == "nvidia" and provider == "nvidia":
+                        self.stats["nvidia_key_failovers"] += 1
+                    logger.warning(
+                        "Cloud provider %s failed (%s); failing over to %s (%s).",
+                        last_provider,
+                        self._scrub_secret(str(last_err or "")),
+                        provider,
+                        model_name,
+                    )
+                per_provider_timeout = timeout_override_s
+                if deadline is not None:
+                    rem = deadline - self._monotonic_clock()
+                    if rem <= 0.15:
+                        break
+                    per_provider_timeout = min(rem, eff_total_timeout * 0.65) if idx == 0 else rem
+                elif provider == "gemini" and has_backup and mode == "banter" and not is_worker and self.config.gemini_banter_timeout_s > 0.0:
+                    per_provider_timeout = min(eff_total_timeout, float(self.config.gemini_banter_timeout_s))
+                elif provider == "nvidia" and self.config.nvidia_timeout_s > 0.0:
+                    nv_cap = max(
+                        float(self.config.nvidia_timeout_s),
+                        45.0 if (is_worker or eff_tier == "deep" or bool(tools)) else float(self.config.nvidia_timeout_s),
+                    )
+                    per_provider_timeout = min(eff_total_timeout, nv_cap)
+                try:
+                    eff_call_effort = effort_override
+                    if eff_call_effort is None and provider == "deepseek" and eff_tier == "deep" and mode == "tutor":
+                        eff_call_effort = self.config.deepseek_deep_reasoning_effort
+                    has_instant_sibling_key = (
+                        provider == "nvidia"
+                        and (idx + 1) < len(candidates)
+                        and candidates[idx + 1][0] == "nvidia"
+                    )
+                    content, tool_calls, reasoning_content, p_tok, c_tok, hit_tok = await self._call_provider_full(
+                        messages,
+                        provider=provider,
+                        mode=mode,
+                        api_key=api_key,
+                        min_max_tokens=min_max_tokens,
+                        timeout_override_s=per_provider_timeout,
+                        effort_override=eff_call_effort,
+                        max_tokens_override=max_tokens_override,
+                        tools=tools,
+                        tool_choice=tool_choice,
+                        allow_json_mode=allow_json_mode,
+                        affect_modulation=affect_modulation,
+                        surface=surface,
+                        is_worker=is_worker,
+                        allow_retries=(not short_budget) and (not has_instant_sibling_key),
+                        model_override=model_name,
+                        stream_mode=stream_mode,
+                        on_text_delta=on_text_delta,
+                        on_reasoning_delta=on_reasoning_delta,
+                        on_meta=on_meta,
+                        cancel_event=cancel_event,
+                    )
+                    self._mark_provider_success(provider, api_key=api_key)
+                    return provider, model_name, content, tool_calls, reasoning_content, p_tok, c_tok, hit_tok
+                except _TurnCancelledError:
+                    raise
+                except Exception as exc:
+                    self.stats["cloud_failures"] += 1
+                    if provider == "gemini":
+                        self.stats["gemini_failures"] += 1
+                    elif provider == "nvidia":
+                        self.stats["nvidia_failures"] += 1
+                    elif provider == "deepseek":
+                        self.stats["deepseek_failures"] += 1
+                    self._mark_provider_failure(provider, exc, api_key=api_key)
+                    last_err = exc
+                    last_provider = provider
+                    self._last_provider_used = provider
+                    self._last_model_used = model_name
+            if last_err is not None:
+                raise last_err
+            raise RuntimeError("Cloud provider chain exhausted")
+        finally:
+            if is_foreground_lane:
+                self._foreground_inflight = max(0, self._foreground_inflight - 1)
 
     async def call_structured_json(
         self,

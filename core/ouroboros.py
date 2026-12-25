@@ -21,6 +21,20 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUROBOROS_PATH = PROJECT_ROOT / "data" / "ouroboros_cycles.json"
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
+_EPHEMERAL_INTERNAL_PLAYBOOK_RE = re.compile(
+    r"(?:\b(?:mtg|bb|ov|run|trial)-[0-9a-f]{6,}\b"
+    r"|\bexecute\s+accord\b"
+    r"|\bobjective\s*:\s*audit\b"
+    r"|\blockdown\s+l-?\d"
+    r"|\bby\s+order\s+of\s+the\s+heavenly\s+principles\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_ephemeral_internal_playbook(title: str, trigger_pattern: str = "") -> bool:
+    """Reject one-off meeting/audit/accord UUID playbooks from crystallizing into permanent skills."""
+    blob = f"{title or ''} {trigger_pattern or ''}".strip()
+    return bool(blob and _EPHEMERAL_INTERNAL_PLAYBOOK_RE.search(blob))
 
 
 def _slugify(text: str) -> str:
@@ -333,6 +347,7 @@ class OuroborosEngine:
             # ---------------------------------------------------------------
             self._emit("ouroboros.cycle.progress", {"cycle_id": cycle_id, "phase": "synthesize", "status": "running", "trigger": trigger})
             p3_t0 = time.monotonic()
+            skipped_ephemeral = 0
             try:
                 if exp is not None and skills is not None and hasattr(exp, "list_playbooks") and hasattr(skills, "create_skill"):
                     playbooks = exp.list_playbooks(limit=30)
@@ -342,6 +357,9 @@ class OuroborosEngine:
                             continue
                         title = str(pb.get("title") or "").strip()
                         if not title:
+                            continue
+                        if _is_ephemeral_internal_playbook(title, str(pb.get("trigger_pattern") or "")):
+                            skipped_ephemeral += 1
                             continue
                         slug = _slugify(f"sop-{title}")
                         if hasattr(skills, "read_skill") and skills.read_skill(slug) is not None:
@@ -372,6 +390,7 @@ class OuroborosEngine:
                 phases["synthesize"] = {
                     "status": "completed",
                     "skills_synthesized": list(skills_synthesized),
+                    "skipped_ephemeral": skipped_ephemeral,
                     "duration_ms": int((time.monotonic() - p3_t0) * 1000),
                 }
             except Exception as exc:

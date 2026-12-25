@@ -260,6 +260,7 @@ class WorkbenchContext:
     celestia_autonomy: Any = None
     celestia_parliament: Any = None
     celestia_jobs: Any = None
+    steward_engine: Any = None
     ws_url: str = "ws://127.0.0.1:8765"
     web_dist_dir: Path | None = None
     repo_root: Path | None = None
@@ -612,6 +613,43 @@ def _get_celestia_parliament(wctx: WorkbenchContext) -> Any:
         return inst
     except Exception:
         logger.debug("CelestiaParliamentEngine unavailable", exc_info=True)
+        return None
+
+
+def _get_steward_engine(wctx: WorkbenchContext) -> Any:
+    if wctx.steward_engine is not None:
+        return wctx.steward_engine
+    if wctx.state is not None and getattr(wctx.state, "steward_engine", None) is not None:
+        inst = getattr(wctx.state, "steward_engine")
+        wctx.steward_engine = inst
+        return inst
+    try:
+        from core.steward import StewardEngine
+
+        data_dir = _v11_data_dir(wctx)
+        inst = StewardEngine(
+            state_path=data_dir / "steward_state.json",
+            quarantine_dir=data_dir / "steward_quarantine",
+            bus=wctx.bus,
+            state=wctx.state,
+            brain=wctx.brain,
+            memory_store=wctx.memory,
+            recall_engine=wctx.recall_engine,
+            experience_engine=wctx.experience_engine,
+            checkpoint_manager=wctx.checkpoint_manager,
+            indexer=wctx.indexer,
+            foresight_engine=wctx.foresight_engine,
+            compute_governor=wctx.compute_governor,
+        )
+        wctx.steward_engine = inst
+        if wctx.state is not None:
+            try:
+                setattr(wctx.state, "steward_engine", inst)
+            except Exception:
+                pass
+        return inst
+    except Exception:
+        logger.debug("StewardEngine unavailable", exc_info=True)
         return None
 
 
@@ -4349,6 +4387,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             "celestia.stream.*",
             "celestia.job.*",
             "token_optimizer.*",
+            "steward.*",
         )
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1024)
         unsubs: list[Any] = []
@@ -5837,6 +5876,67 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         res = ob.configure(**kw) if hasattr(ob, "configure") else {}
         return JSONResponse({"ok": True, "status": _to_jsonable(res)})
 
+    # --- Autonomous Steward (Phase 1: Unprompted System & Human Stewardship on Key-2) ---
+    async def api_steward_status(_request: Request) -> JSONResponse:
+        st_eng = _get_steward_engine(wctx)
+        if st_eng is None:
+            return JSONResponse({"ok": False, "error": "StewardEngine unavailable"}, status_code=503)
+        return JSONResponse({"ok": True, "status": _to_jsonable(st_eng.get_status())})
+
+    async def api_steward_config(request: Request) -> JSONResponse:
+        st_eng = _get_steward_engine(wctx)
+        if st_eng is None:
+            return JSONResponse({"ok": False, "error": "StewardEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        status = st_eng.configure(**dict(body))
+        return JSONResponse({"ok": True, "status": _to_jsonable(status)})
+
+    async def api_steward_sweep(request: Request) -> JSONResponse:
+        st_eng = _get_steward_engine(wctx)
+        if st_eng is None:
+            return JSONResponse({"ok": False, "error": "StewardEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        kind = str(body.get("kind") or "all").strip().lower()
+        force = bool(body.get("force", True))
+        raw_ws = str(body.get("workspace_path") or body.get("workspace") or "").strip() or None
+        ws_root = str(_resolve_workspace_root(wctx, raw_ws)) if raw_ws else None
+        res = await st_eng.run_sweep(kind=kind, workspace_path=ws_root, force=force)
+        return JSONResponse(_to_jsonable(res))
+
+    async def api_steward_proposal_approve(request: Request) -> JSONResponse:
+        st_eng = _get_steward_engine(wctx)
+        if st_eng is None:
+            return JSONResponse({"ok": False, "error": "StewardEngine unavailable"}, status_code=503)
+        pid = str(request.path_params.get("proposal_id") or "")
+        res = await st_eng.approve_proposal(pid)
+        code = 200 if res.get("ok") else 400
+        return JSONResponse(_to_jsonable(res), status_code=code)
+
+    async def api_steward_proposal_dismiss(request: Request) -> JSONResponse:
+        st_eng = _get_steward_engine(wctx)
+        if st_eng is None:
+            return JSONResponse({"ok": False, "error": "StewardEngine unavailable"}, status_code=503)
+        pid = str(request.path_params.get("proposal_id") or "")
+        res = st_eng.dismiss_proposal(pid)
+        code = 200 if res.get("ok") else 400
+        return JSONResponse(_to_jsonable(res), status_code=code)
+
+    async def api_steward_action_undo(request: Request) -> JSONResponse:
+        st_eng = _get_steward_engine(wctx)
+        if st_eng is None:
+            return JSONResponse({"ok": False, "error": "StewardEngine unavailable"}, status_code=503)
+        aid = str(request.path_params.get("action_id") or "")
+        res = await st_eng.undo_action(aid)
+        code = 200 if res.get("ok") else 400
+        return JSONResponse(_to_jsonable(res), status_code=code)
+
+    async def api_steward_handover_ack(_request: Request) -> JSONResponse:
+        st_eng = _get_steward_engine(wctx)
+        if st_eng is None:
+            return JSONResponse({"ok": False, "error": "StewardEngine unavailable"}, status_code=503)
+        res = st_eng.ack_handover()
+        return JSONResponse(_to_jsonable(res))
+
     async def api_immune_status(_request: Request) -> JSONResponse:
         im = _resolve_immune_system(wctx)
         if im is None:
@@ -7244,6 +7344,13 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/celestia/jobs/{run_id}/cancel", api_celestia_job_cancel, methods=["POST"]),
         Route("/api/telemetry/token-savings", api_token_savings_get, methods=["GET"]),
         Route("/api/telemetry/token-savings", api_token_savings_patch, methods=["PATCH"]),
+        Route("/api/steward/status", api_steward_status, methods=["GET"]),
+        Route("/api/steward/config", api_steward_config, methods=["PATCH"]),
+        Route("/api/steward/sweep", api_steward_sweep, methods=["POST"]),
+        Route("/api/steward/proposals/{proposal_id}/approve", api_steward_proposal_approve, methods=["POST"]),
+        Route("/api/steward/proposals/{proposal_id}/dismiss", api_steward_proposal_dismiss, methods=["POST"]),
+        Route("/api/steward/actions/{action_id}/undo", api_steward_action_undo, methods=["POST"]),
+        Route("/api/steward/handover/ack", api_steward_handover_ack, methods=["POST"]),
         Route("/mobile", mobile_pwa, methods=["GET"]),
         Route("/api/chat/approval", api_chat_approval, methods=["POST"]),
         Route("/api/trust", api_trust, methods=["GET", "POST"]),

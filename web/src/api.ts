@@ -1402,4 +1402,36 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(patch),
     }),
+  stewardStatus: () =>
+    req<{ ok: boolean; status: import("./types").StewardStatusResponse }>("/api/steward/status"),
+  stewardConfigure: (patch: Partial<import("./types").StewardStatusResponse["config"]>) =>
+    req<{ ok: boolean; status: import("./types").StewardStatusResponse }>("/api/steward/config", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  stewardSweep: (body?: { kind?: string; workspace_path?: string; force?: boolean }) =>
+    req<{ ok: boolean; status: import("./types").StewardStatusResponse; results?: Record<string, unknown> }>(
+      "/api/steward/sweep",
+      {
+        method: "POST",
+        body: JSON.stringify(body || { kind: "all", force: true }),
+      }
+    ),
+  stewardApproveProposal: (proposalId: string) =>
+    req<{ ok: boolean; error?: string }>(`/api/steward/proposals/${encodeURIComponent(proposalId)}/approve`, {
+      method: "POST",
+    }),
+  stewardDismissProposal: (proposalId: string) =>
+    req<{ ok: boolean; error?: string }>(`/api/steward/proposals/${encodeURIComponent(proposalId)}/dismiss`, {
+      method: "POST",
+    }),
+  stewardUndoAction: (actionId: string) =>
+    req<{ ok: boolean; restored?: string[]; error?: string }>(
+      `/api/steward/actions/${encodeURIComponent(actionId)}/undo`,
+      { method: "POST" }
+    ),
+  stewardAckHandover: () =>
+    req<{ ok: boolean; handover: import("./types").StewardHandoverBrief | null }>("/api/steward/handover/ack", {
+      method: "POST",
+    }),
 };

@@ -640,6 +640,25 @@ async def run_backend(
         parliament=celestia_parliament,
     )
 
+    from core.steward import StewardEngine, register_steward_tools
+
+    steward_engine = StewardEngine(
+        state_path=PROJECT_ROOT / "data" / "steward_state.json",
+        quarantine_dir=PROJECT_ROOT / "data" / "steward_quarantine",
+        bus=bus,
+        state=state,
+        brain=brain,
+        memory_store=memory_store,
+        recall_engine=recall_engine,
+        experience_engine=experience_engine,
+        checkpoint_manager=checkpoint_manager,
+        indexer=knowledge_indexer,
+        foresight_engine=foresight_engine,
+        compute_governor=compute_governor,
+    )
+    setattr(state, "steward_engine", steward_engine)
+    register_steward_tools(tool_registry, steward_engine)
+
     rsi_config = RSIConfig.from_mapping(rsi_cfg_raw, worker_cfg=worker_cfg)
     rsi_orchestrator: RSIOrchestrator | None = None
     rsi_deployer: RSIDeployer | None = None
@@ -867,6 +886,7 @@ async def run_backend(
         await immune_system.start()
         await ouroboros_engine.start()
         await celestia_autonomy.start()
+        await steward_engine.start()
         if autonomous_rsi_daemon is not None:
             await autonomous_rsi_daemon.start()
         start_gui_kill_hotkey(bus=bus)
@@ -945,6 +965,7 @@ async def run_backend(
                     shade_conclave=shade_conclave,
                     celestia_autonomy=celestia_autonomy,
                     celestia_parliament=celestia_parliament,
+                    steward_engine=steward_engine,
                     ws_url=f"ws://{ws_host_eff}:{bound_ws_port}",
                 )
                 _wb_sig_params = _wb_inspect.signature(WorkbenchContext).parameters
@@ -1084,6 +1105,7 @@ async def run_backend(
             logger.warning("Failed closing KnowledgeIndexer on shutdown", exc_info=True)
         if automation_engine is not None:
             await automation_engine.stop()
+        await steward_engine.stop()
         await celestia_autonomy.stop()
         await ouroboros_engine.stop()
         await immune_system.stop()

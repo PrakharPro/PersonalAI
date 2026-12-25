@@ -37,6 +37,9 @@ data/tool_spillover/
 data/uploads/
 data/rsi_backlog.md
 data/_tmp_*
+.kiri_shadow/
+data/steward_state.json
+data/steward_quarantine/
 
 
 

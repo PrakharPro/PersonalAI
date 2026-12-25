@@ -94,7 +94,7 @@ def build_static_capability_manifest(
         "[CAPABILITIES]\n"
         f"- Agency ({tool_note}): IDE/FS/Git/Shell/Python, Canvas, Checkpoints, UIA Computer-Use, Browser, Remote{ws_label}{mcp_label}.\n"
         "- Cognition: Hybrid Memory, @codebase RAG, Recall, Experience Graph, Celestia ToT/Council/Arena, Research, Foresight, Prompt Evolver.\n"
-        "- Autonomy & Ouroboros: Teams, Workflows, Planner, Missions, App Studio, Tool Forge, Projects/RSI, Immune Self-Heal, Governor, Sentinel, Heavenly Principles & 6 Shades (incl. Gremory of Economy & Celestia Parliament), Soft-Cap Token Optimizer. Call `self_inspect` for live status."
+        "- Autonomy & Ouroboros: Teams, Workflows, Planner, Missions, App Studio, Tool Forge, Projects/RSI, Immune Self-Heal, Governor, Sentinel, Heavenly Principles & 6 Shades (incl. Gremory of Economy & Celestia Parliament), Soft-Cap Token Optimizer, Autonomous Steward. Call `self_inspect` for live status."
     )
 
 
@@ -364,6 +364,12 @@ def build_capabilities_catalog(
             "installed": _has_any_tool("tool_expand"),
             "configured": True,
             "summary": "Precision-guarded 0ms 4-tier complexity routing (`nano`/`fast`/`agent`/`deep`), cache-friendly domain packs with `tool_expand`, and traceback-preserving output folding.",
+        },
+        "autonomous_steward": {
+            "status": "ready" if _has_any_tool("steward_status", "steward_run_sweep") else "installed_unconfigured",
+            "installed": _has_any_tool("steward_status", "steward_run_sweep"),
+            "configured": True,
+            "summary": "Unprompted System & Human Stewardship daemon on isolated NVIDIA Key-2 (`steward_status`, `steward_run_sweep`, `steward_act`): dirty-repo crash insurance, downloads auto-indexing & reversible quarantine, orphan process forensics, Ghost-Shift shadow verification, and Morning Handover.",
         },
     }
 
