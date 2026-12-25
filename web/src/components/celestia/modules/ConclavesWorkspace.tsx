@@ -97,6 +97,7 @@ interface UnifiedSessionView {
   topic: string;
   callerId: string;
   inviteeIds: string[];
+  attendees: string[];
   supervised: boolean;
   status: string;
   rsvps: Record<string, MeetingRsvp>;
@@ -153,6 +154,15 @@ function mergeSessionView(
     const rsvps =
       Object.keys(live.rsvps || {}).length > 0 ? live.rsvps : record?.rsvps || {};
 
+    const attendees = Array.from(
+      new Set([
+        ...(Array.isArray(record?.attendees) ? record.attendees : []),
+        ...mergedTurns
+          .map((t) => t.speaker_id)
+          .filter((id) => Boolean(id) && id !== "user"),
+      ])
+    );
+
     return {
       id: live.meetingId,
       mode: live.mode || record?.mode || "unsupervised_conclave",
@@ -161,6 +171,7 @@ function mergeSessionView(
       callerId: live.callerId || record?.caller_id || "reason",
       inviteeIds:
         live.inviteeIds.length > 0 ? live.inviteeIds : record?.invitee_ids || [],
+      attendees,
       supervised: live.supervised || Boolean(record?.supervised),
       status: liveActive ? live.status : record?.status || live.status,
       rsvps,
@@ -173,6 +184,16 @@ function mergeSessionView(
     };
   }
   const rec = record!;
+  const attendees = Array.from(
+    new Set([
+      ...(Array.isArray(rec.attendees) ? rec.attendees : []),
+      ...(Array.isArray(rec.transcript)
+        ? rec.transcript
+            .map((t) => t.speaker_id)
+            .filter((id) => Boolean(id) && id !== "user")
+        : []),
+    ])
+  );
   return {
     id: rec.id,
     mode: rec.mode,
@@ -180,6 +201,7 @@ function mergeSessionView(
     topic: rec.topic,
     callerId: rec.caller_id,
     inviteeIds: rec.invitee_ids || [],
+    attendees,
     supervised: Boolean(rec.supervised),
     status: rec.status,
     rsvps: rec.rsvps || {},
@@ -1144,7 +1166,8 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
                       )}
                     </div>
 
-                    {!activeSession.attendees.includes("heavenly_principles") &&
+                    {!(activeSession.attendees || []).includes("heavenly_principles") &&
+                      !activeSession.turns.some((t) => t.speaker_id === "heavenly_principles") &&
                       activeSession.callerId !== "heavenly_principles" && (
                         <button
                           type="button"
