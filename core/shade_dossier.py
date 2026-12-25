@@ -10,6 +10,34 @@ from core.shades import SHADE_ALIASES, SHADE_DOSSIERS, SHADE_IDS, SOVEREIGN_ALIA
 logger = logging.getLogger("desktop_friend.shade_dossier")
 
 _VALID_BINARY_VOTES = frozenset({"aye", "nay"})
+_CONCLAVE_ROLE_BASE: dict[str, float] = {
+    "convener": 30.0,
+    "arbiter": 26.0,
+    "lead_delegate": 22.0,
+    "attendee": 18.0,
+    "invitee": 8.0,
+    "declined": 4.0,
+}
+_NEG_INTERVENTION_ACTIONS = frozenset(
+    {"censure", "strip_authority", "exile", "veto_accord", "silence"}
+)
+_POS_INTERVENTION_ACTIONS = frozenset({"commend", "grant_authority", "approve_accord"})
+
+
+def _resolve_shade_id(shade_id: str, hp: Any = None) -> str:
+    canon = ""
+    if hp is not None and hasattr(hp, "resolve_shade_alias"):
+        try:
+            resolved = hp.resolve_shade_alias(shade_id)
+            if resolved:
+                canon = str(resolved)
+        except Exception:
+            canon = ""
+    if not canon:
+        canon = _norm_actor(shade_id, hp)
+    if not canon or canon not in SHADE_IDS:
+        raise ValueError(f"Unknown shade_id: {shade_id!r}")
+    return canon
 
 
 def _entity_display_name(entity_id: str) -> str:
@@ -657,6 +685,343 @@ def _build_recent_interactions(
     return items[:limit_interactions]
 
 
+def _compute_conclave_membership_entry(
+    canon: str,
+    meeting: Mapping[str, Any],
+    hp: Any,
+) -> dict[str, Any]:
+    conclave_id = str(meeting.get("id") or "").strip()
+    caller_id = _norm_actor(meeting.get("caller_id"), hp)
+    invitees = _norm_actors_list(meeting.get("invitee_ids") or (), hp)
+    attendees = _norm_actors_list(meeting.get("attendees") or (), hp)
+
+    raw_transcript = meeting.get("transcript") or []
+    transcript = [t for t in raw_transcript if isinstance(t, Mapping)] if isinstance(raw_transcript, Sequence) else []
+    speakers = _norm_actors_list([t.get("speaker_id") for t in transcript], hp)
+    participants = _norm_actors_list([caller_id, *invitees, *attendees, *speakers], hp)
+    other_participants = [a for a in participants if a != canon]
+
+    rsvps_raw = meeting.get("rsvps") if isinstance(meeting.get("rsvps"), Mapping) else {}
+    rsvp_decision: str | None = None
+    accepted_count = 0
+    rejected_count = 0
+    for r_key, r_val in rsvps_raw.items():
+        if not isinstance(r_val, Mapping):
+            continue
+        dec = str(r_val.get("decision") or "").strip().lower()
+        if dec in ("accepted", "mandatory"):
+            accepted_count += 1
+        elif dec in ("rejected", "blocked_exile"):
+            rejected_count += 1
+        if _norm_actor(r_key, hp) == canon:
+            rsvp_decision = dec or None
+
+    my_turn_records = [t for t in transcript if _norm_actor(t.get("speaker_id"), hp) == canon]
+    my_turns = len(my_turn_records)
+    total_turns = len(transcript)
+    turn_share_pct = round((my_turns / total_turns) * 100.0, 1) if total_turns > 0 else 0.0
+
+    accord = meeting.get("accord") if isinstance(meeting.get("accord"), Mapping) else None
+    accord_status: str | None = None
+    accord_summary = ""
+    in_dispatch = False
+    in_steps = False
+    is_approver = False
+    if accord is not None:
+        raw_acc_status = str(accord.get("approval_status") or "").strip().lower()
+        if raw_acc_status:
+            accord_status = raw_acc_status
+        elif accord.get("approved") is True:
+            accord_status = "approved"
+        else:
+            accord_status = "pending"
+        accord_summary = str(accord.get("summary") or "").strip()[:200]
+        dispatch = accord.get("dispatch")
+        if isinstance(dispatch, Mapping) and _norm_actor(dispatch.get("shade_id"), hp) == canon:
+            in_dispatch = True
+        steps = accord.get("steps")
+        if isinstance(steps, Sequence) and not isinstance(steps, (str, bytes)):
+            in_steps = any(
+                isinstance(st, Mapping) and _norm_actor(st.get("shade_id"), hp) == canon
+                for st in steps
+            )
+        approver_id = _norm_actor(accord.get("approver_id") or accord.get("approved_by"), hp)
+        is_approver = approver_id == canon
+
+    if caller_id == canon:
+        role = "convener"
+    elif is_approver:
+        role = "arbiter"
+    elif (
+        canon in attendees
+        and my_turns > 0
+        and (in_dispatch or in_steps or (total_turns > 0 and (my_turns / total_turns) >= 0.4))
+    ):
+        role = "lead_delegate"
+    elif canon in attendees:
+        role = "attendee"
+    elif rsvp_decision in ("rejected", "blocked_exile"):
+        role = "declined"
+    else:
+        role = "invitee"
+
+    role_base = _CONCLAVE_ROLE_BASE[role]
+    speaking = (
+        min(30.0, round((my_turns / total_turns) * 26.0 + min(4.0, my_turns * 1.5), 1))
+        if total_turns > 0 and my_turns > 0
+        else 0.0
+    )
+
+    accord_pts = 0.0
+    if accord_status == "approved":
+        if caller_id == canon or is_approver:
+            accord_pts = 18.0
+        elif in_dispatch or in_steps:
+            accord_pts = 14.0
+        elif canon in attendees:
+            accord_pts = 8.0
+    elif accord_status == "vetoed":
+        if caller_id == canon:
+            accord_pts = -8.0
+        elif in_dispatch or in_steps:
+            accord_pts = -4.0
+    elif accord_status == "pending":
+        if caller_id == canon or in_dispatch or in_steps:
+            accord_pts = 6.0
+        elif canon in attendees:
+            accord_pts = 3.0
+
+    incoming_bond_delta = 0.0
+    raw_bonds = meeting.get("bond_deltas") or []
+    if isinstance(raw_bonds, Sequence) and not isinstance(raw_bonds, (str, bytes)):
+        for bd in raw_bonds:
+            if not isinstance(bd, Mapping):
+                continue
+            if _norm_actor(bd.get("to_id"), hp) == canon:
+                try:
+                    incoming_bond_delta += float(bd.get("delta") or 0.0)
+                except (TypeError, ValueError):
+                    pass
+
+    merit_delta = 0.0
+    resentment_delta = 0.0
+    raw_psyche = meeting.get("psyche_deltas")
+    if isinstance(raw_psyche, Mapping):
+        for p_key, p_vals in raw_psyche.items():
+            if _norm_actor(p_key, hp) == canon and isinstance(p_vals, Mapping):
+                try:
+                    merit_delta += float(p_vals.get("merit_score") or p_vals.get("merit") or 0.0)
+                except (TypeError, ValueError):
+                    pass
+                try:
+                    resentment_delta += float(p_vals.get("resentment") or 0.0)
+                except (TypeError, ValueError):
+                    pass
+    bond_pts = max(-8.0, min(8.0, incoming_bond_delta * 0.5))
+    psyche_pts = max(-4.0, min(6.0, merit_delta * 0.6 - max(0.0, resentment_delta) * 0.2))
+    momentum = round(bond_pts + psyche_pts, 1)
+
+    iv_raw = meeting.get("interventions") or []
+    interventions_list = [iv for iv in iv_raw if isinstance(iv, Mapping)] if isinstance(iv_raw, Sequence) else []
+    iv_pts_raw = 0.0
+    for iv in interventions_list:
+        actor = _norm_actor(iv.get("actor"), hp)
+        target = _norm_actor(iv.get("target_shade_id"), hp)
+        act = str(iv.get("action") or "").strip().lower()
+        if actor == canon:
+            iv_pts_raw += 4.0
+        if target == canon:
+            if act in _NEG_INTERVENTION_ACTIONS:
+                iv_pts_raw -= 6.0
+            elif act in _POS_INTERVENTION_ACTIONS:
+                iv_pts_raw += 5.0
+    interventions_pts = round(max(-10.0, min(8.0, iv_pts_raw)), 1)
+
+    rsvp_pts = (
+        round(max(-6.0, min(6.0, accepted_count * 2.0 - rejected_count * 3.0)), 1)
+        if caller_id == canon
+        else 0.0
+    )
+
+    influence_score = round(
+        max(0.0, min(100.0, role_base + speaking + accord_pts + momentum + interventions_pts + rsvp_pts)),
+        1,
+    )
+
+    recent_turns = [
+        {
+            "round": int(t.get("round") or 0),
+            "ts": str(t.get("ts") or ""),
+            "stance": str(t.get("stance") or ""),
+            "mood_state": str(t.get("mood_state") or ""),
+            "text": str(t.get("text") or "")[:200],
+        }
+        for t in my_turn_records[-3:]
+    ]
+
+    drama_summary = meeting.get("drama_summary")
+    tension_score = drama_summary.get("tension_score") if isinstance(drama_summary, Mapping) else None
+    ts_start = str(meeting.get("ts_start") or "")
+    ts_end = str(meeting.get("ts_end") or "")
+
+    return {
+        "conclave_id": conclave_id,
+        "topic": str(meeting.get("topic") or "Conclave Session"),
+        "mode": str(meeting.get("mode") or "unsupervised_conclave"),
+        "status": str(meeting.get("status") or "completed"),
+        "supervised": bool(meeting.get("supervised")),
+        "ts": ts_end or ts_start,
+        "ts_start": ts_start,
+        "ts_end": ts_end,
+        "caller_id": caller_id or None,
+        "role": role,
+        "rsvp_decision": rsvp_decision,
+        "participants": participants,
+        "other_participants": other_participants,
+        "turn_count": my_turns,
+        "total_turns": total_turns,
+        "turn_share_pct": turn_share_pct,
+        "accord_status": accord_status,
+        "accord_summary": accord_summary,
+        "incoming_bond_delta": round(incoming_bond_delta, 1),
+        "interventions_count": len(interventions_list),
+        "tension_score": tension_score,
+        "influence_score": influence_score,
+        "influence_delta": None,
+        "score_breakdown": {
+            "role_base": role_base,
+            "speaking": speaking,
+            "accord": accord_pts,
+            "momentum": momentum,
+            "interventions": interventions_pts,
+            "rsvp": rsvp_pts,
+        },
+        "recent_turns": recent_turns,
+    }
+
+
+def _meeting_involves_shade(canon: str, meeting: Mapping[str, Any], hp: Any) -> bool:
+    if _norm_actor(meeting.get("caller_id"), hp) == canon:
+        return True
+    for key in ("invitee_ids", "attendees"):
+        if canon in _norm_actors_list(meeting.get(key) or (), hp):
+            return True
+    rsvps = meeting.get("rsvps")
+    if isinstance(rsvps, Mapping) and any(_norm_actor(k, hp) == canon for k in rsvps.keys()):
+        return True
+    transcript = meeting.get("transcript")
+    if isinstance(transcript, Sequence) and not isinstance(transcript, (str, bytes)):
+        if any(isinstance(t, Mapping) and _norm_actor(t.get("speaker_id"), hp) == canon for t in transcript):
+            return True
+    return False
+
+
+def get_shade_conclave_membership(
+    shade_id: str,
+    *,
+    hp: Any = None,
+    conclave: Any = None,
+    meetings: Sequence[Mapping[str, Any]] | None = None,
+    limit: int = 25,
+) -> dict[str, Any]:
+    """Return conclave membership entries, roles, and bounded per-conclave influence scores for a Shade."""
+    canon = _resolve_shade_id(shade_id, hp)
+    eff_limit = max(1, min(100, int(limit or 25)))
+
+    raw_meetings: list[Mapping[str, Any]] = []
+    if meetings is not None:
+        raw_meetings = [m for m in meetings if isinstance(m, Mapping) and _meeting_involves_shade(canon, m, hp)]
+    elif conclave is not None and hasattr(conclave, "query_meetings"):
+        try:
+            cres = conclave.query_meetings(shade_id=canon, limit=eff_limit)
+            if isinstance(cres, Mapping):
+                raw_meetings = [m for m in (cres.get("meetings") or []) if isinstance(m, Mapping)]
+        except Exception:
+            logger.debug("Conclave meetings unavailable for membership(%s)", canon, exc_info=True)
+
+    deduped: dict[str, Mapping[str, Any]] = {}
+    for m in raw_meetings:
+        mid = str(m.get("id") or "").strip()
+        if mid and mid not in deduped:
+            deduped[mid] = m
+
+    entries = [_compute_conclave_membership_entry(canon, m, hp) for m in deduped.values()]
+    entries.sort(key=lambda e: (e["ts"], e["conclave_id"]))
+
+    prev_score: float | None = None
+    for entry in entries:
+        if prev_score is not None:
+            entry["influence_delta"] = round(entry["influence_score"] - prev_score, 1)
+        prev_score = entry["influence_score"]
+
+    entries.reverse()
+    entries = entries[:eff_limit]
+
+    role_counts: dict[str, int] = {}
+    for entry in entries:
+        role = entry["role"]
+        role_counts[role] = role_counts.get(role, 0) + 1
+
+    influence_scores = [
+        {
+            "conclave_id": e["conclave_id"],
+            "topic": e["topic"],
+            "ts": e["ts"],
+            "role": e["role"],
+            "influence_score": e["influence_score"],
+            "influence_delta": e["influence_delta"],
+            "turn_share_pct": e["turn_share_pct"],
+            "status": e["status"],
+            "score_breakdown": e["score_breakdown"],
+        }
+        for e in entries
+    ]
+
+    if entries:
+        average_influence = round(sum(e["influence_score"] for e in entries) / len(entries), 1)
+        latest_influence: float | None = entries[0]["influence_score"]
+        peak_entry = max(entries, key=lambda e: (e["influence_score"], e["ts"]))
+        peak_influence = peak_entry["influence_score"]
+        peak_conclave_id: str | None = peak_entry["conclave_id"]
+        latest_delta = entries[0]["influence_delta"]
+        if latest_delta is not None and latest_delta >= 3.0:
+            influence_trend = "rising"
+        elif latest_delta is not None and latest_delta <= -3.0:
+            influence_trend = "falling"
+        else:
+            influence_trend = "steady"
+    else:
+        average_influence = 0.0
+        latest_influence = None
+        peak_influence = 0.0
+        peak_conclave_id = None
+        influence_trend = "steady"
+
+    shade_info = None
+    if hp is not None and hasattr(hp, "get_shade"):
+        try:
+            shade_info = hp.get_shade(canon)
+        except Exception:
+            shade_info = None
+
+    return {
+        "ok": True,
+        "shade_id": canon,
+        "alias": str((shade_info or {}).get("alias") or SHADE_DOSSIERS[canon]["alias"]),
+        "name": str((shade_info or {}).get("name") or _entity_display_name(canon)),
+        "total_conclaves": len(entries),
+        "conclave_ids": [e["conclave_id"] for e in entries],
+        "conclaves": entries,
+        "role_counts": role_counts,
+        "influence_scores": influence_scores,
+        "average_influence": average_influence,
+        "latest_influence": latest_influence,
+        "peak_influence": peak_influence,
+        "peak_conclave_id": peak_conclave_id,
+        "influence_trend": influence_trend,
+    }
+
+
 def build_shade_dossier(
     shade_id: str,
     *,
@@ -740,6 +1105,13 @@ def build_shade_dossier(
         limit_interactions=eff_limit,
     )
 
+    conclave_membership = get_shade_conclave_membership(
+        canon,
+        hp=hp,
+        meetings=meetings,
+        limit=eff_limit,
+    )
+
     return {
         "ok": True,
         "shade_id": canon,
@@ -755,4 +1127,5 @@ def build_shade_dossier(
         "faction": faction,
         "relationships": relationships,
         "recent_interactions": recent_interactions,
+        "conclave_membership": conclave_membership,
     }

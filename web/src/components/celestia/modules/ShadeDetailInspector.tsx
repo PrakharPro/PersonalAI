@@ -3,7 +3,9 @@ import {
   AlertTriangle,
   ArrowLeftRight,
   Award,
+  BarChart3,
   ExternalLink,
+  Filter,
   MessageSquare,
   Plus,
   RotateCcw,
@@ -11,9 +13,13 @@ import {
   ShieldOff,
   Sparkles,
   Star,
+  TrendingDown,
+  TrendingUp,
+  Users,
+  X,
 } from "lucide-react";
 import { useWorkbenchStore } from "../../../store";
-import type { ShadeInfo } from "../../../types";
+import type { MeetingRecord, ShadeInfo } from "../../../types";
 import { EntityMedallion, EntitySigil, resolveEntityVisual } from "../../EntityVisuals";
 import { useCelestiaLayoutStore } from "../celestiaLayoutStore";
 import {
@@ -35,6 +41,330 @@ import {
 
 const MEMORY_FILTERS = ["all", "grievance", "triumph", "rivalry", "redemption", "edict"] as const;
 const SIBLING_SHADE_SET = new Set<string>(CELESTIA_SHADE_IDS);
+
+type ShadeConclaveRole =
+  | "convener"
+  | "arbiter"
+  | "lead_delegate"
+  | "attendee"
+  | "invitee"
+  | "declined";
+
+interface ShadeConclaveTurnExcerpt {
+  round: number;
+  ts: string;
+  stance: string;
+  mood_state: string;
+  text: string;
+}
+
+interface ShadeConclaveScoreBreakdown {
+  role_base: number;
+  speaking: number;
+  accord: number;
+  momentum: number;
+  interventions: number;
+  rsvp: number;
+}
+
+interface ShadeConclaveMembershipItem {
+  conclave_id: string;
+  topic: string;
+  mode: string;
+  status: string;
+  supervised: boolean;
+  ts: string;
+  ts_start: string;
+  ts_end: string;
+  caller_id: string | null;
+  role: ShadeConclaveRole;
+  rsvp_decision: string | null;
+  participants: string[];
+  other_participants: string[];
+  turn_count: number;
+  total_turns: number;
+  turn_share_pct: number;
+  accord_status: string | null;
+  accord_summary: string;
+  incoming_bond_delta: number;
+  interventions_count: number;
+  tension_score: number | null;
+  influence_score: number;
+  influence_delta: number | null;
+  score_breakdown: ShadeConclaveScoreBreakdown;
+  recent_turns: ShadeConclaveTurnExcerpt[];
+}
+
+interface ShadeInfluenceScoreItem {
+  conclave_id: string;
+  topic: string;
+  ts: string;
+  role: ShadeConclaveRole;
+  influence_score: number;
+  influence_delta: number | null;
+  turn_share_pct: number;
+  status: string;
+  score_breakdown: ShadeConclaveScoreBreakdown;
+}
+
+interface ShadeConclaveMembershipResponse {
+  ok: boolean;
+  shade_id: string;
+  alias: string;
+  name: string;
+  total_conclaves: number;
+  conclave_ids: string[];
+  conclaves: ShadeConclaveMembershipItem[];
+  role_counts: Record<string, number>;
+  influence_scores: ShadeInfluenceScoreItem[];
+  average_influence: number;
+  latest_influence: number | null;
+  peak_influence: number;
+  peak_conclave_id: string | null;
+  influence_trend: "rising" | "falling" | "steady";
+}
+
+interface ShadeInfluenceResponse {
+  ok: boolean;
+  shade_id: string;
+  alias: string;
+  name: string;
+  total_conclaves: number;
+  filtered_conclave_id: string | null;
+  average_influence: number;
+  latest_influence: number | null;
+  peak_influence: number;
+  peak_conclave_id: string | null;
+  influence_trend: "rising" | "falling" | "steady";
+  scores: ShadeInfluenceScoreItem[];
+}
+
+const CONCLAVE_ROLE_META: Record<
+  ShadeConclaveRole,
+  { label: string; shortLabel: string; tone: CelestiaTone; base: number }
+> = {
+  convener: { label: "Convener", shortLabel: "Convener", tone: "gold", base: 30 },
+  arbiter: { label: "Arbiter", shortLabel: "Arbiter", tone: "iris", base: 26 },
+  lead_delegate: { label: "Lead Delegate", shortLabel: "Lead", tone: "cyan", base: 22 },
+  attendee: { label: "Attendee", shortLabel: "Member", tone: "ok", base: 18 },
+  invitee: { label: "Invitee", shortLabel: "Invited", tone: "neutral", base: 8 },
+  declined: { label: "Declined", shortLabel: "Declined", tone: "err", base: 4 },
+};
+
+const SHADE_ALIAS_NORM: Record<string, string> = {
+  logos: "reason",
+  asmoday: "space",
+  istaroth: "time",
+  naberius: "life",
+  ronova: "death",
+  gremory: "economy",
+  hp: "heavenly_principles",
+  throne: "heavenly_principles",
+  sovereign: "heavenly_principles",
+};
+
+function normEntityKey(raw?: string | null): string {
+  const s = String(raw || "").trim().replace(/^@/, "").toLowerCase();
+  return SHADE_ALIAS_NORM[s] || s;
+}
+
+function deriveFallbackConclaveMembership(
+  shadeId: string,
+  meetingsCache: MeetingRecord[]
+): ShadeConclaveMembershipResponse {
+  const canon = normEntityKey(shadeId);
+  const vis = resolveEntityVisual(canon);
+  const entries: ShadeConclaveMembershipItem[] = [];
+  const seen = new Set<string>();
+
+  for (const m of meetingsCache) {
+    const cid = String(m.id || "").trim();
+    if (!cid || seen.has(cid)) continue;
+    const callerId = normEntityKey(m.caller_id);
+    const invitees = (m.invitee_ids || []).map(normEntityKey).filter(Boolean);
+    const attendees = (m.attendees || []).map(normEntityKey).filter(Boolean);
+    const transcript = m.transcript || [];
+    const speakers = transcript.map((t) => normEntityKey(t.speaker_id)).filter(Boolean);
+    const rsvpKeys = Object.keys(m.rsvps || {}).map(normEntityKey);
+    const participants = Array.from(
+      new Set([callerId, ...invitees, ...attendees, ...speakers].filter(Boolean))
+    );
+    if (!participants.includes(canon) && !rsvpKeys.includes(canon)) continue;
+    seen.add(cid);
+
+    let rsvpDecision: string | null = null;
+    let accepted = 0;
+    let rejected = 0;
+    for (const [k, v] of Object.entries(m.rsvps || {})) {
+      const dec = String(v?.decision || "").toLowerCase();
+      if (dec === "accepted" || dec === "mandatory") accepted += 1;
+      else if (dec === "rejected" || dec === "blocked_exile") rejected += 1;
+      if (normEntityKey(k) === canon) rsvpDecision = dec || null;
+    }
+
+    const myTurns = transcript.filter((t) => normEntityKey(t.speaker_id) === canon);
+    const totalTurns = transcript.length;
+    const turnShare = totalTurns > 0 ? Math.round((myTurns.length / totalTurns) * 1000) / 10 : 0;
+
+    const acc = m.accord ?? null;
+    const accStatus = acc
+      ? String(acc.approval_status || (acc.approved ? "approved" : "pending")).toLowerCase()
+      : null;
+    const inDispatch = Boolean(acc?.dispatch?.shade_id && normEntityKey(acc.dispatch.shade_id) === canon);
+    const inSteps = Boolean(acc?.steps?.some((st) => normEntityKey(st.shade_id) === canon));
+    const isApprover = Boolean(
+      acc && normEntityKey(acc.approver_id || acc.approved_by) === canon
+    );
+
+    let role: ShadeConclaveRole = "invitee";
+    if (callerId === canon) role = "convener";
+    else if (isApprover) role = "arbiter";
+    else if (
+      attendees.includes(canon) &&
+      myTurns.length > 0 &&
+      (inDispatch || inSteps || (totalTurns > 0 && myTurns.length / totalTurns >= 0.4))
+    ) {
+      role = "lead_delegate";
+    } else if (attendees.includes(canon)) role = "attendee";
+    else if (rsvpDecision === "rejected" || rsvpDecision === "blocked_exile") role = "declined";
+
+    const roleBase = CONCLAVE_ROLE_META[role].base;
+    const speaking =
+      totalTurns > 0 && myTurns.length > 0
+        ? Math.min(30, Math.round(((myTurns.length / totalTurns) * 26 + Math.min(4, myTurns.length * 1.5)) * 10) / 10)
+        : 0;
+    let accordPts = 0;
+    if (accStatus === "approved") {
+      accordPts = callerId === canon || isApprover ? 18 : inDispatch || inSteps ? 14 : attendees.includes(canon) ? 8 : 0;
+    } else if (accStatus === "vetoed") {
+      accordPts = callerId === canon ? -8 : inDispatch || inSteps ? -4 : 0;
+    } else if (accStatus === "pending") {
+      accordPts = callerId === canon || inDispatch || inSteps ? 6 : attendees.includes(canon) ? 3 : 0;
+    }
+
+    const incomingBond = (m.bond_deltas || []).reduce(
+      (sum, bd) => sum + (normEntityKey(bd.to_id) === canon ? Number(bd.delta || 0) : 0),
+      0
+    );
+    const pVals = m.psyche_deltas?.[canon] || {};
+    const bondPts = Math.max(-8, Math.min(8, incomingBond * 0.5));
+    const psychePts = Math.max(
+      -4,
+      Math.min(6, Number(pVals.merit_score || 0) * 0.6 - Math.max(0, Number(pVals.resentment || 0)) * 0.2)
+    );
+    const momentum = Math.round((bondPts + psychePts) * 10) / 10;
+    const rsvpPts = callerId === canon ? Math.max(-6, Math.min(6, accepted * 2 - rejected * 3)) : 0;
+    const score = Math.round(Math.max(0, Math.min(100, roleBase + speaking + accordPts + momentum + rsvpPts)) * 10) / 10;
+
+    entries.push({
+      conclave_id: cid,
+      topic: m.topic || "Conclave Session",
+      mode: m.mode || "unsupervised_conclave",
+      status: m.status || "completed",
+      supervised: Boolean(m.supervised),
+      ts: m.ts_end || m.ts_start || "",
+      ts_start: m.ts_start || "",
+      ts_end: m.ts_end || "",
+      caller_id: callerId || null,
+      role,
+      rsvp_decision: rsvpDecision,
+      participants,
+      other_participants: participants.filter((p) => p !== canon),
+      turn_count: myTurns.length,
+      total_turns: totalTurns,
+      turn_share_pct: turnShare,
+      accord_status: accStatus,
+      accord_summary: String(acc?.summary || "").slice(0, 200),
+      incoming_bond_delta: Math.round(incomingBond * 10) / 10,
+      interventions_count: (m.interventions || []).length,
+      tension_score: null,
+      influence_score: score,
+      influence_delta: null,
+      score_breakdown: {
+        role_base: roleBase,
+        speaking,
+        accord: accordPts,
+        momentum,
+        interventions: 0,
+        rsvp: rsvpPts,
+      },
+      recent_turns: myTurns.slice(-3).map((t) => ({
+        round: t.round || 0,
+        ts: t.ts || "",
+        stance: t.stance || "",
+        mood_state: t.mood_state || "",
+        text: String(t.text || "").slice(0, 200),
+      })),
+    });
+  }
+
+  entries.sort((a, b) => a.ts.localeCompare(b.ts) || a.conclave_id.localeCompare(b.conclave_id));
+  let prev: number | null = null;
+  for (const e of entries) {
+    if (prev !== null) e.influence_delta = Math.round((e.influence_score - prev) * 10) / 10;
+    prev = e.influence_score;
+  }
+  entries.reverse();
+
+  const roleCounts: Record<string, number> = {};
+  for (const e of entries) roleCounts[e.role] = (roleCounts[e.role] || 0) + 1;
+  const influenceScores: ShadeInfluenceScoreItem[] = entries.map((e) => ({
+    conclave_id: e.conclave_id,
+    topic: e.topic,
+    ts: e.ts,
+    role: e.role,
+    influence_score: e.influence_score,
+    influence_delta: e.influence_delta,
+    turn_share_pct: e.turn_share_pct,
+    status: e.status,
+    score_breakdown: e.score_breakdown,
+  }));
+
+  const avg = entries.length
+    ? Math.round((entries.reduce((s, e) => s + e.influence_score, 0) / entries.length) * 10) / 10
+    : 0;
+  const peak = entries.reduce<ShadeConclaveMembershipItem | null>(
+    (best, e) => (!best || e.influence_score > best.influence_score ? e : best),
+    null
+  );
+  const latestDelta = entries[0]?.influence_delta ?? null;
+  const trend: "rising" | "falling" | "steady" =
+    latestDelta !== null && latestDelta >= 3
+      ? "rising"
+      : latestDelta !== null && latestDelta <= -3
+      ? "falling"
+      : "steady";
+
+  return {
+    ok: true,
+    shade_id: canon,
+    alias: canon,
+    name: vis.name,
+    total_conclaves: entries.length,
+    conclave_ids: entries.map((e) => e.conclave_id),
+    conclaves: entries,
+    role_counts: roleCounts,
+    influence_scores: influenceScores,
+    average_influence: avg,
+    latest_influence: entries[0]?.influence_score ?? null,
+    peak_influence: peak?.influence_score ?? 0,
+    peak_conclave_id: peak?.conclave_id ?? null,
+    influence_trend: trend,
+  };
+}
+
+function influenceBarColor(score: number, selected: boolean): string {
+  if (selected) return "var(--cel-cyan)";
+  if (score >= 70) return "var(--cel-gold)";
+  if (score >= 45) return "var(--cel-state-ok)";
+  if (score >= 25) return "var(--cel-iris)";
+  return "var(--cel-state-err)";
+}
+
+function formatSignedFloat(val: number): string {
+  const fixed = Number.isInteger(val) ? `${val}` : val.toFixed(1);
+  return val >= 0 ? `+${fixed}` : fixed;
+}
 
 function dispositionChip(shade: ShadeInfo): { label: string; tone: CelestiaTone } {
   if (shade.status === "exiled") return { label: "In Exile", tone: "neutral" };
@@ -77,6 +407,9 @@ export function ShadeDetailInspector({ shadeId }: ShadeDetailInspectorProps) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [remoteDossier, setRemoteDossier] = useState<ShadeDossier | null>(null);
+  const [remoteConclaves, setRemoteConclaves] = useState<ShadeConclaveMembershipResponse | null>(null);
+  const [remoteInfluence, setRemoteInfluence] = useState<ShadeInfluenceResponse | null>(null);
+  const [selectedConclaveId, setSelectedConclaveId] = useState<string | null>(null);
 
   const shade = shadesStatus?.shades?.[shadeId];
   const meta = resolveEntityVisual(shadeId);
@@ -85,6 +418,16 @@ export function ShadeDetailInspector({ shadeId }: ShadeDetailInspectorProps) {
     () => deriveFallbackShadeDossier(shadeId, shadesStatus, meetingsCache, blackboardItems),
     [shadeId, shadesStatus, meetingsCache, blackboardItems]
   );
+
+  const fallbackConclaves = useMemo(
+    () => deriveFallbackConclaveMembership(shadeId, meetingsCache),
+    [shadeId, meetingsCache]
+  );
+
+  // Reset active conclave filter when switching shades
+  useEffect(() => {
+    setSelectedConclaveId(null);
+  }, [shadeId]);
 
   // Strictly event-driven fetch on shadeId or celestiaVersion change (zero polling)
   useEffect(() => {
@@ -101,6 +444,25 @@ export function ShadeDetailInspector({ shadeId }: ShadeDetailInspectorProps) {
         if (err instanceof DOMException && err.name === "AbortError") return;
         // Fallback dossier stays displayed cleanly
       });
+
+    const safeId = encodeURIComponent(shadeId);
+    Promise.allSettled([
+      fetch(`/api/celestia/shade/${safeId}/conclaves`, { signal: ctrl.signal }).then((r) =>
+        r.ok ? (r.json() as Promise<ShadeConclaveMembershipResponse>) : null
+      ),
+      fetch(`/api/celestia/shade/${safeId}/influence`, { signal: ctrl.signal }).then((r) =>
+        r.ok ? (r.json() as Promise<ShadeInfluenceResponse>) : null
+      ),
+    ]).then(([conclavesRes, influenceRes]) => {
+      if (ctrl.signal.aborted) return;
+      if (conclavesRes.status === "fulfilled" && conclavesRes.value?.ok) {
+        setRemoteConclaves(conclavesRes.value);
+      }
+      if (influenceRes.status === "fulfilled" && influenceRes.value?.ok) {
+        setRemoteInfluence(influenceRes.value);
+      }
+    });
+
     return () => {
       ctrl.abort();
     };
@@ -109,6 +471,41 @@ export function ShadeDetailInspector({ shadeId }: ShadeDetailInspectorProps) {
   const dossier =
     (remoteDossier && remoteDossier.shade_id === shadeId ? remoteDossier : null) ??
     fallbackDossier;
+
+  const activeConclaves =
+    (remoteConclaves && remoteConclaves.shade_id === shadeId ? remoteConclaves : null) ??
+    fallbackConclaves;
+
+  const activeInfluenceScores =
+    remoteInfluence && remoteInfluence.shade_id === shadeId
+      ? remoteInfluence.scores
+      : activeConclaves.influence_scores;
+
+  const selectedConclave = useMemo(
+    () =>
+      selectedConclaveId
+        ? activeConclaves.conclaves.find((c) => c.conclave_id === selectedConclaveId) ?? null
+        : null,
+    [activeConclaves.conclaves, selectedConclaveId]
+  );
+
+  const displayedPeers = useMemo(() => {
+    const allPeers = dossier?.relationships.peers || [];
+    if (!selectedConclave || selectedConclave.other_participants.length === 0) return allPeers;
+    const memberSet = new Set(selectedConclave.other_participants);
+    const filtered = allPeers.filter((p) => memberSet.has(p.shade_id));
+    return filtered.length > 0 ? filtered : allPeers;
+  }, [dossier?.relationships.peers, selectedConclave]);
+
+  const displayedInteractions = useMemo(() => {
+    const allItems = dossier?.recent_interactions || [];
+    if (!selectedConclave) return allItems;
+    return allItems.filter(
+      (item) =>
+        item.meeting_id === selectedConclave.conclave_id ||
+        item.id === selectedConclave.conclave_id
+    );
+  }, [dossier?.recent_interactions, selectedConclave]);
 
   const filteredMemories = useMemo(() => {
     const raw = [...(shade?.memories || [])].reverse();
@@ -492,6 +889,342 @@ export function ShadeDetailInspector({ shadeId }: ShadeDetailInspectorProps) {
         </div>
       )}
 
+      {/* Conclave Membership & Influence Tracker */}
+      <div className="space-y-2" data-testid="conclave-membership-section">
+        <div className="flex items-center justify-between gap-2">
+          <span className="cel-telemetry inline-flex items-center gap-1">
+            <Users className="w-3 h-3" style={{ color: "var(--cel-iris)" }} />
+            Conclave Membership &amp; Influence
+          </span>
+          <div className="flex items-center gap-1.5">
+            {activeConclaves.total_conclaves > 0 && (
+              <StatusChip
+                label={`${activeConclaves.influence_trend} · avg ${activeConclaves.average_influence.toFixed(1)}`}
+                tone={
+                  activeConclaves.influence_trend === "rising"
+                    ? "ok"
+                    : activeConclaves.influence_trend === "falling"
+                    ? "err"
+                    : "neutral"
+                }
+                size="sm"
+              />
+            )}
+            <span className="text-[10px] font-mono tabular-nums text-[var(--cel-text-3)]">
+              {activeConclaves.total_conclaves}
+            </span>
+          </div>
+        </div>
+
+        <div className="cel-panel p-2.5 space-y-2.5 text-[11px]">
+          {activeConclaves.conclaves.length === 0 ? (
+            <div className="py-1.5 text-center text-[var(--cel-text-3)]">
+              No conclave memberships recorded yet.
+            </div>
+          ) : (
+            <>
+              {/* Clickable Conclave Membership Chips */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-mono uppercase tracking-[0.04em] text-[var(--cel-text-3)]">
+                    Memberships (click to filter)
+                  </span>
+                  {selectedConclave && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedConclaveId(null)}
+                      className="inline-flex items-center gap-0.5 text-[10px] font-mono text-[var(--cel-cyan)] hover:underline"
+                    >
+                      <X className="w-2.5 h-2.5" />
+                      Clear filter
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {activeConclaves.conclaves.slice(0, 8).map((c) => {
+                    const isSelected = selectedConclaveId === c.conclave_id;
+                    const rMeta = CONCLAVE_ROLE_META[c.role] || CONCLAVE_ROLE_META.invitee;
+                    return (
+                      <button
+                        key={c.conclave_id}
+                        type="button"
+                        aria-pressed={isSelected}
+                        data-conclave-id={c.conclave_id}
+                        onClick={() =>
+                          setSelectedConclaveId((prev) =>
+                            prev === c.conclave_id ? null : c.conclave_id
+                          )
+                        }
+                        title={`${c.topic} · ${rMeta.label} · Influence ${c.influence_score.toFixed(1)}`}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--cel-r-chip)] border text-[10px] transition max-w-full"
+                        style={{
+                          backgroundColor: isSelected
+                            ? "var(--cel-cyan-soft)"
+                            : "var(--cel-elevated)",
+                          borderColor: isSelected
+                            ? "var(--cel-cyan-line)"
+                            : "var(--cel-hairline-strong)",
+                          color: isSelected ? "var(--cel-cyan)" : "var(--cel-text-1)",
+                        }}
+                      >
+                        <StatusChip label={rMeta.shortLabel} tone={rMeta.tone} size="sm" />
+                        <span className="truncate max-w-[108px] font-medium">{c.topic}</span>
+                        <span className="font-mono tabular-nums font-semibold shrink-0">
+                          {Math.round(c.influence_score)}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Influence Mini-Bar Chart */}
+              <div
+                className="pt-2 border-t space-y-1.5"
+                style={{ borderColor: "var(--cel-hairline)" }}
+              >
+                <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
+                  <span className="inline-flex items-center gap-1 uppercase tracking-[0.04em] text-[var(--cel-text-3)]">
+                    <BarChart3 className="w-3 h-3" style={{ color: "var(--cel-cyan)" }} />
+                    Influence Across Conclaves
+                  </span>
+                  <span className="tabular-nums text-[var(--cel-text-2)]">
+                    Avg {activeConclaves.average_influence.toFixed(1)} · Peak{" "}
+                    {activeConclaves.peak_influence.toFixed(1)}
+                  </span>
+                </div>
+
+                <div className="space-y-1.5" role="list" aria-label="Conclave influence scores">
+                  {activeInfluenceScores.slice(0, 6).map((sc) => {
+                    const isSelected = selectedConclaveId === sc.conclave_id;
+                    const rMeta = CONCLAVE_ROLE_META[sc.role] || CONCLAVE_ROLE_META.invitee;
+                    const widthPct = Math.max(4, Math.min(100, sc.influence_score));
+                    const barColor = influenceBarColor(sc.influence_score, isSelected);
+                    return (
+                      <button
+                        key={`bar:${sc.conclave_id}`}
+                        type="button"
+                        role="listitem"
+                        onClick={() =>
+                          setSelectedConclaveId((prev) =>
+                            prev === sc.conclave_id ? null : sc.conclave_id
+                          )
+                        }
+                        className="w-full text-left rounded-[var(--cel-r-chip)] px-1.5 py-1 transition hover:bg-[var(--cel-elevated)]"
+                        style={{
+                          boxShadow: isSelected ? "inset 0 0 0 1px var(--cel-cyan-line)" : undefined,
+                          backgroundColor: isSelected ? "var(--cel-cyan-soft)" : "transparent",
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[10px] mb-0.5">
+                          <span className="truncate text-[var(--cel-text-2)]">
+                            <span className="font-medium text-[var(--cel-text-1)]">
+                              {sc.topic}
+                            </span>{" "}
+                            <span className="font-mono text-[var(--cel-text-4)]">
+                              · {rMeta.shortLabel}
+                            </span>
+                          </span>
+                          <span className="inline-flex items-center gap-1 font-mono tabular-nums shrink-0">
+                            <span className="font-semibold text-[var(--cel-text-1)]">
+                              {sc.influence_score.toFixed(1)}
+                            </span>
+                            {sc.influence_delta !== null && (
+                              <span
+                                className="inline-flex items-center gap-0.5"
+                                style={{
+                                  color:
+                                    sc.influence_delta > 0
+                                      ? "var(--cel-state-ok)"
+                                      : sc.influence_delta < 0
+                                      ? "var(--cel-state-err)"
+                                      : "var(--cel-text-3)",
+                                }}
+                              >
+                                {sc.influence_delta > 0 ? (
+                                  <TrendingUp className="w-2.5 h-2.5" />
+                                ) : sc.influence_delta < 0 ? (
+                                  <TrendingDown className="w-2.5 h-2.5" />
+                                ) : null}
+                                {formatSignedFloat(sc.influence_delta)}
+                              </span>
+                            )}
+                          </span>
+                        </div>
+                        <div
+                          className="h-1.5 w-full rounded-full overflow-hidden"
+                          style={{ backgroundColor: "var(--cel-elevated)" }}
+                        >
+                          <div
+                            className="h-full rounded-full transition-all duration-200"
+                            style={{ width: `${widthPct}%`, backgroundColor: barColor }}
+                          />
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Filtered Conclave Activity Context Card */}
+              {selectedConclave && (
+                <div
+                  className="pt-2 border-t space-y-2"
+                  style={{ borderColor: "var(--cel-hairline)" }}
+                  data-testid="conclave-filter-context"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex items-center gap-1 text-[10px] font-mono uppercase text-[var(--cel-cyan)]">
+                        <Filter className="w-2.5 h-2.5 shrink-0" />
+                        Filtered Context
+                      </div>
+                      <div className="font-semibold text-[var(--cel-text-1)] leading-snug truncate">
+                        {selectedConclave.topic}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openCelestiaTab("conclaves", shade.id, selectedConclave.conclave_id)
+                        }
+                        className="inline-flex items-center gap-0.5 text-[10px] font-mono text-[var(--cel-cyan)] hover:underline"
+                      >
+                        Open Conclave
+                        <ExternalLink className="w-2.5 h-2.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedConclaveId(null)}
+                        aria-label="Clear conclave filter"
+                        className="p-0.5 rounded hover:bg-[var(--cel-elevated)] text-[var(--cel-text-3)] hover:text-[var(--cel-text-1)]"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1">
+                    <StatusChip
+                      label={(CONCLAVE_ROLE_META[selectedConclave.role] || CONCLAVE_ROLE_META.invitee).label}
+                      tone={(CONCLAVE_ROLE_META[selectedConclave.role] || CONCLAVE_ROLE_META.invitee).tone}
+                      size="sm"
+                    />
+                    <StatusChip
+                      label={selectedConclave.status.replace(/_/g, " ")}
+                      tone="neutral"
+                      size="sm"
+                    />
+                    {selectedConclave.accord_status && (
+                      <StatusChip
+                        label={`Accord ${selectedConclave.accord_status}`}
+                        tone={
+                          selectedConclave.accord_status === "approved"
+                            ? "ok"
+                            : selectedConclave.accord_status === "vetoed"
+                            ? "err"
+                            : "warn"
+                        }
+                        size="sm"
+                      />
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5 text-[10px] font-mono tabular-nums">
+                    <div
+                      className="px-2 py-1 rounded-[var(--cel-r-chip)] border"
+                      style={{
+                        backgroundColor: "var(--cel-elevated)",
+                        borderColor: "var(--cel-hairline)",
+                      }}
+                    >
+                      <span className="text-[var(--cel-text-3)]">Turns </span>
+                      <span className="text-[var(--cel-text-1)] font-semibold">
+                        {selectedConclave.turn_count}/{selectedConclave.total_turns} (
+                        {Math.round(selectedConclave.turn_share_pct)}%)
+                      </span>
+                    </div>
+                    <div
+                      className="px-2 py-1 rounded-[var(--cel-r-chip)] border"
+                      style={{
+                        backgroundColor: "var(--cel-elevated)",
+                        borderColor: "var(--cel-hairline)",
+                      }}
+                    >
+                      <span className="text-[var(--cel-text-3)]">Bond Δ </span>
+                      <span
+                        className="font-semibold"
+                        style={{
+                          color:
+                            selectedConclave.incoming_bond_delta > 0
+                              ? "var(--cel-state-ok)"
+                              : selectedConclave.incoming_bond_delta < 0
+                              ? "var(--cel-state-err)"
+                              : "var(--cel-text-2)",
+                        }}
+                      >
+                        {formatSignedFloat(selectedConclave.incoming_bond_delta)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px] font-mono tabular-nums text-[var(--cel-text-3)]">
+                    <span>Role {selectedConclave.score_breakdown.role_base}</span>
+                    <span>Speech {selectedConclave.score_breakdown.speaking}</span>
+                    <span>Accord {formatSignedFloat(selectedConclave.score_breakdown.accord)}</span>
+                    <span>Momentum {formatSignedFloat(selectedConclave.score_breakdown.momentum)}</span>
+                  </div>
+
+                  {selectedConclave.accord_summary && (
+                    <p className="text-[10.5px] leading-relaxed text-[var(--cel-text-2)]">
+                      {selectedConclave.accord_summary}
+                    </p>
+                  )}
+
+                  {selectedConclave.other_participants.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1">
+                      <span className="text-[10px] font-mono text-[var(--cel-text-3)] mr-0.5">
+                        With
+                      </span>
+                      {selectedConclave.other_participants.map((aid) =>
+                        renderActorChip(aid, `cc:${selectedConclave.conclave_id}`)
+                      )}
+                    </div>
+                  )}
+
+                  {selectedConclave.recent_turns.length > 0 && (
+                    <div className="space-y-1">
+                      {selectedConclave.recent_turns.slice(-2).map((turn, idx) => (
+                        <div
+                          key={`rt:${selectedConclave.conclave_id}:${idx}`}
+                          className="px-2 py-1.5 rounded-[var(--cel-r-chip)] border text-[10.5px] space-y-0.5"
+                          style={{
+                            backgroundColor: "var(--cel-elevated)",
+                            borderColor: "var(--cel-hairline)",
+                          }}
+                        >
+                          <div className="flex items-center justify-between text-[9.5px] font-mono text-[var(--cel-text-3)]">
+                            <span>
+                              R{turn.round || idx + 1}
+                              {turn.stance ? ` · ${turn.stance}` : ""}
+                            </span>
+                            <span>{formatCompactTs(turn.ts)}</span>
+                          </div>
+                          <p className="text-[var(--cel-text-2)] line-clamp-2 leading-snug">
+                            {turn.text}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+
       {/* Soft-Cap Token Stewardship (Gremory) */}
       {shade.soft_cap && (
         <div className="space-y-2">
@@ -525,6 +1258,18 @@ export function ShadeDetailInspector({ shadeId }: ShadeDetailInspectorProps) {
             <ArrowLeftRight className="w-3 h-3" />
             Allies, Rivals &amp; Reciprocal Matrix
           </span>
+          {selectedConclave && selectedConclave.other_participants.length > 0 && (
+            <div className="flex items-center gap-1">
+              <StatusChip label="Conclave members" tone="cyan" size="sm" />
+              <button
+                type="button"
+                onClick={() => setSelectedConclaveId(null)}
+                className="text-[10px] font-mono text-[var(--cel-cyan)] hover:underline"
+              >
+                Show all
+              </button>
+            </div>
+          )}
         </div>
 
         {dossier &&
@@ -629,7 +1374,7 @@ export function ShadeDetailInspector({ shadeId }: ShadeDetailInspectorProps) {
         )}
 
         <div className="cel-panel divide-y" style={{ borderColor: "var(--cel-hairline)" }}>
-          {(dossier?.relationships.peers || []).map((peer) => {
+          {displayedPeers.map((peer) => {
             const tierMeta = RELATIONSHIP_TIER_META[peer.tier];
             const outClamped = Math.max(-100, Math.min(100, peer.outgoing_bond));
             const inClamped = Math.max(-100, Math.min(100, peer.incoming_bond));
@@ -1042,16 +1787,30 @@ export function ShadeDetailInspector({ shadeId }: ShadeDetailInspectorProps) {
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-2">
             <span className="cel-telemetry">
-              Recent Interactions ({dossier.recent_interactions.length})
+              Recent Interactions ({displayedInteractions.length})
             </span>
+            {selectedConclave && (
+              <div className="flex items-center gap-1">
+                <StatusChip label="Filtered by conclave" tone="cyan" size="sm" />
+                <button
+                  type="button"
+                  onClick={() => setSelectedConclaveId(null)}
+                  className="text-[10px] font-mono text-[var(--cel-cyan)] hover:underline"
+                >
+                  Show all
+                </button>
+              </div>
+            )}
           </div>
           <div className="cel-panel divide-y" style={{ borderColor: "var(--cel-hairline)" }}>
-            {dossier.recent_interactions.length === 0 ? (
+            {displayedInteractions.length === 0 ? (
               <div className="p-3 text-[11px] text-center text-[var(--cel-text-3)]">
-                No recent cross-engine interactions recorded.
+                {selectedConclave
+                  ? "No interactions recorded for this conclave."
+                  : "No recent cross-engine interactions recorded."}
               </div>
             ) : (
-              dossier.recent_interactions.map((item) => {
+              displayedInteractions.map((item) => {
                 const kMeta = INTERACTION_KIND_META[item.kind];
                 return (
                   <div
