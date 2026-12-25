@@ -7023,6 +7023,36 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
+    async def api_shades_dossier(request: Request) -> JSONResponse:
+        hp = _get_heavenly_principles(wctx)
+        if hp is None:
+            return JSONResponse({"ok": False, "error": "HeavenlyPrinciples unavailable"}, status_code=503)
+        shade_id = str(request.path_params.get("shade_id") or "").strip()
+        raw_limit = request.query_params.get("limit_interactions")
+        limit = 12
+        if raw_limit is not None:
+            try:
+                limit = int(raw_limit)
+            except (TypeError, ValueError):
+                limit = 12
+        parl = _get_celestia_parliament(wctx)
+        conclave = _get_shade_conclave(wctx)
+        auto = _get_celestia_autonomy(wctx)
+        try:
+            from core.shade_dossier import build_shade_dossier
+
+            dossier = build_shade_dossier(
+                shade_id,
+                hp=hp,
+                parliament=parl,
+                conclave=conclave,
+                autonomy=auto,
+                limit_interactions=limit,
+            )
+            return JSONResponse(_to_jsonable(dossier))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
     async def api_shades_decree(request: Request) -> JSONResponse:
         hp = _get_heavenly_principles(wctx)
         if hp is None:
@@ -7951,6 +7981,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/shades/meetings/{meeting_id}/export", api_shades_meeting_export, methods=["GET"]),
         Route("/api/shades/meetings/{meeting_id}/intervene", api_shades_meeting_intervene, methods=["POST"]),
         Route("/api/shades/{shade_id}/conversation", api_shades_conversation, methods=["GET", "DELETE"]),
+        Route("/api/shades/{shade_id}/dossier", api_shades_dossier, methods=["GET"]),
         Route("/api/shades/{shade_id}/invoke", api_shades_invoke, methods=["POST"]),
         Route("/api/celestia/autonomy/status", api_celestia_autonomy_status, methods=["GET"]),
         Route("/api/celestia/autonomy/config", api_celestia_autonomy_config, methods=["PATCH"]),
