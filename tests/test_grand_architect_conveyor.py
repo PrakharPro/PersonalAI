@@ -15,6 +15,8 @@ from core.rsi.conveyor import (
     ArchitectConveyorDaemon,
     ConveyorConfig,
     GrandArchitectProducer,
+    is_invisible_bureaucracy_blueprint,
+    title_similarity_jaccard,
 )
 from core.shades import GRAND_ARCHITECT_TOOLS, HeavenlyPrinciples
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
@@ -424,4 +426,83 @@ def test_legacy_rsi_backlog_migrates_blocked_constraint(tmp_path: Path) -> None:
     assert len(items) == 1 and items[0]["title"] == "Legacy Item"
     upd = mem.update_rsi_backlog_item(items[0]["id"], status="blocked")
     assert upd is not None and upd["status"] == "blocked"
+
+
+def test_anti_bureaucracy_and_jaccard_near_duplicate_filters(tmp_path: Path) -> None:
+    mem = _make_memory(tmp_path)
+    (tmp_path / "core").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "web" / "src" / "components" / "celestia" / "modules").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "core" / "shades.py").write_text("# shades\n", encoding="utf-8")
+    (tmp_path / "core" / "web_server.py").write_text("# web\n", encoding="utf-8")
+    (tmp_path / "web" / "src" / "components" / "celestia" / "modules" / "ThroneWorkspace.tsx").write_text(
+        "export const X = 1;\n", encoding="utf-8"
+    )
+
+    # Verify Jaccard catches paraphrased duplicates (#13 vs #16)
+    sim = title_similarity_jaccard(
+        "Celestia Token Soft-Cap Guardian with Predictive Throttle",
+        "Celestia Shade Token Budget Guardian with Predictive Throttle",
+    )
+    assert sim >= 0.45
+
+    # Seed an existing open blueprint to test near-duplicate blocking
+    mem.upsert_rsi_backlog_item(
+        fingerprint="fp_existing_ui",
+        title="Interactive Faction Rivalry Graph in Celestia Throne Room",
+        problem_statement="Show live Shade alliances visually",
+        source="grand_architect",
+        priority=9,
+        suggested_files=["web/src/components/celestia/modules/ThroneWorkspace.tsx"],
+    )
+
+    fake_batch = {
+        "blueprints": [
+            {
+                "slug": "conclave-quorum-ledger",
+                "domain": "celestia",
+                "priority": 10,
+                "title": "Celestia Shade Conclave Quorum Ledger & Handoff Courtesy",
+                "problem_statement": "Enforce quorum checks",
+                "user_value": "Internal governance tracking",
+                "proposed_architecture": "Add quorum ledger class to core/shades.py",
+                "files_in_scope": ["core/shades.py", "tests/test_q.py"],
+            },
+            {
+                "slug": "throne-faction-rivalry-graph-v2",
+                "domain": "celestia",
+                "priority": 9,
+                "title": "Interactive Celestia Throne Room Faction Rivalry Network Graph",
+                "problem_statement": "Visualize alliances",
+                "user_value": "Clickable rivalry map",
+                "proposed_architecture": "Render SVG graph in ThroneWorkspace.tsx",
+                "files_in_scope": ["web/src/components/celestia/modules/ThroneWorkspace.tsx", "tests/test_ui.py"],
+            },
+            {
+                "slug": "live-throne-decree-timeline-ui",
+                "domain": "celestia",
+                "priority": 9,
+                "title": "Live Throne Decree & Counterplay Timeline Visualizer",
+                "problem_statement": "Users cannot see how Throne decrees shift Shade loyalty visually.",
+                "user_value": "Interactive timeline in ThroneWorkspace showing decree impact & loyalty deltas.",
+                "proposed_architecture": "Add compact timeline component in ThroneWorkspace.tsx + /api/celestia/decrees/timeline.",
+                "files_in_scope": [
+                    "web/src/components/celestia/modules/ThroneWorkspace.tsx",
+                    "core/web_server.py",
+                    "tests/test_decree_timeline.py",
+                ],
+            },
+        ]
+    }
+    producer = GrandArchitectProducer(
+        repo_root=tmp_path,
+        memory=mem,
+        architect_runner=lambda **_kw: fake_batch,
+    )
+    res = asyncio.run(producer.stock_blueprints(architect_shade_id="reason", high_watermark=8))
+    assert res["ok"] is True
+    assert res["stocked"] == 1
+    assert any("bureaucracy_rejected:conclave-quorum-ledger" in r for r in res["rejected"])
+    assert any("near_duplicate:throne-faction-rivalry-graph-v2" in r for r in res["rejected"])
+    assert res["items"][0]["title"] == "Live Throne Decree & Counterplay Timeline Visualizer"
+
 

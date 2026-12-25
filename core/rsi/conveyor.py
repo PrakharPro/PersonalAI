@@ -35,48 +35,91 @@ SHADE_DISPLAY_NAMES: dict[str, str] = {
 }
 
 CELESTIA_SCOPE_HINTS: tuple[str, ...] = (
+    "web/src/components/celestia/modules/ThroneWorkspace.tsx",
+    "web/src/components/celestia/modules/ConclavesWorkspace.tsx",
+    "web/src/components/celestia/modules/ParliamentWorkspace.tsx",
+    "web/src/components/celestia/modules/OuroborosWorkspace.tsx",
+    "web/src/components/celestia/modules/ArenaWorkspace.tsx",
+    "web/src/components/celestia/modules/ShadeDetailInspector.tsx",
+    "web/src/slices/celestiaSlice.ts",
+    "core/web_server.py",
     "core/shades.py",
     "core/shade_conclave.py",
     "core/celestia_autonomy.py",
     "core/ouroboros.py",
-    "core/simulation_arena.py",
-    "core/foresight.py",
-    "core/prompt_evolver.py",
-    "core/tree_of_thought.py",
-    "core/web_server.py",
-    "web/src/components/celestia/",
-    "web/src/slices/celestiaSlice.ts",
 )
 
 KIRI_CORE_SCOPE_HINTS: tuple[str, ...] = (
+    "web/src/views/CommandCenterView.tsx",
+    "web/src/views/MemoryJournalView.tsx",
+    "web/src/views/RunsView.tsx",
     "core/brain.py",
     "core/steward.py",
     "core/indexer.py",
     "core/user_twin.py",
     "core/vision.py",
     "core/skills.py",
-    "core/automations.py",
-    "core/token_optimizer.py",
+)
+
+_BUREAUCRACY_TITLE_RE = re.compile(
+    r"\b(?:"
+    r"quorum(?:\s+ledger)?|"
+    r"handoff\s+courtesy|"
+    r"soft[-\s]?cap\s+guardian|"
+    r"token\s+budget\s+guardian|"
+    r"predictive\s+throttle|"
+    r"horizon\s+scanner|"
+    r"veto\s+arbitration|"
+    r"conflict\s+resolution|"
+    r"ambient\s+reflex\s+layer|"
+    r"autonomous\s+proposal\s+engine|"
+    r"proactive\s+rsi\s+pipeline|"
+    r"survival\s+analytics|"
+    r"rule\s+decay\s+detector"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_BUREAUCRACY_NEW_MODULE_RE = re.compile(
+    r"^core/[a-z0-9_]+(?:guardian|scanner|ledger|reflexes|throttle|arbitration|analytics|quorum)\.py$",
+    re.IGNORECASE,
+)
+
+_DEDUPE_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the", "and", "for", "with", "into", "from", "that", "this", "over", "under",
+        "add", "adds", "improve", "improves", "upgrade", "enhance", "build", "create",
+        "celestia", "kiri", "shade", "shades", "core", "system", "layer", "engine",
+        "module", "support", "feature", "autonomous", "proactive",
+    }
 )
 
 _ARCHITECT_SYSTEM_PROMPT = (
-    "You are the **Grand Architect of Celestia** — a full-time, politics-exempt Chief Systems Architect.\n"
-    "Your sole mission is to inspect Kiri & Celestia's real codebase, recent merged RSI upgrades, Arena probes, "
-    "Blackboard defects, and Capability Scorecard bottlenecks, and stock a queue of **concrete, high-ROI, "
-    "ready-to-build engineering blueprints**.\n\n"
+    "You are the **Grand Architect of Celestia** — a full-time, politics-exempt Chief Product & Systems Architect.\n"
+    "Your mission is to inspect Kiri & Celestia's real codebase, UI modules, recent merged RSI runs, and telemetry, "
+    "and stock a queue of **tangible, lean, high-impact engineering blueprints that the user can immediately SEE or FEEL**.\n\n"
     "STRICT ARCHITECTURAL RULES:\n"
-    "1. **ZERO JANITOR CHURN:** Never propose generic `isinstance` checks, `None` guards, docstring sweeps, or "
-    "cosmetic refactors. Every blueprint must deliver a visible new capability, deeper Celestia intelligence/agency, "
-    "richer Cockpit UX, or measurable speed/precision gain.\n"
-    "2. **COMPOUNDING ROADMAP:** Read `recent_merged_runs` carefully and build NEXT-STAGE upgrades that stack on "
-    "top of what already landed — never duplicate a recently merged run or any item in `existing_pile`.\n"
-    "3. **STRICT FILE-DISJOINTNESS:** Ensure proposed blueprints in this batch touch disjoint `files_in_scope` so "
+    "1. **BAN INVISIBLE BACKEND BUREAUCRACY:** NEVER propose standalone backend-only governance plumbing "
+    "(`quorum ledger`, `courtesy enforcement`, `token budget guardian`, `predictive throttle`, `horizon scanner`, "
+    "`veto arbitration`, `conflict resolution`, `ambient reflex layer`, `proposal engine`, `survival analytics`) "
+    "unless it directly powers a NEW interactive UI feature in `web/src/*`.\n"
+    "2. **USER-VISIBLE IMPACT MANDATE:** Every blueprint MUST deliver either:\n"
+    "   (A) A clickable, visual UI/UX upgrade in `web/src/*` (+ `core/web_server.py` if needed) — e.g., interactive "
+    "Celestia faction/rivalry relationship map, Conclave drama timeline & intervention effects, Throne decree impact "
+    "visualizer, clickable Steward activity/undo drawer, Command Center live Self-RAG/activity telemetry fixes, or "
+    "richer Chat/Memory UX; OR\n"
+    "   (B) A directly felt intelligence/UX upgrade (smarter Throne & Shade dialogue variety/memory, faster Chat "
+    "streaming/context recall, better Windows OS stewardship actions).\n"
+    "3. **LEAN DIFF DISCIPLINE (~150-450 LOC):** Edit existing owner files directly. NEVER spawn giant >400-line "
+    "standalone backend helper modules (`core/*_guardian.py`, `core/*_scanner.py`, `core/*_ledger.py`, `core/*_reflexes.py`).\n"
+    "4. **ZERO JANITOR CHURN & ZERO NEAR-DUPLICATES:** Never propose generic `isinstance` checks, `None` guards, "
+    "or paraphrased duplicates of `recent_merged_runs` or `existing_pile`.\n"
+    "5. **STRICT FILE-DISJOINTNESS:** Ensure proposed blueprints in this batch touch disjoint `files_in_scope` so "
     "up to 3 AGY worktrees can build them in parallel without merge conflicts.\n"
-    "4. **ROOT-OF-TRUST IMMUTABILITY:** Never target `launcher.py`, `core/tools/catastrophic_fuse.py`, `.env*`, "
-    "or `data/*`. Preserve `ui/overlay.py` <60MB stdlib/PySide6-core policy and byte-identical `STATIC_SYSTEM_PROMPT`.\n"
-    "5. **READY-TO-BUILD SPECS:** Every blueprint MUST specify exact existing repository paths in `files_in_scope` "
-    "(plus a dedicated `tests/test_*.py`), a concrete `proposed_architecture`, and verifiable `acceptance_criteria`.\n"
-    "6. **NEVER CALL SHELL/TERMINAL COMMANDS** during scouting; use only read-only file inspection tools or the provided context.\n\n"
+    "6. **ROOT-OF-TRUST IMMUTABILITY:** Never target `launcher.py`, `core/tools/catastrophic_fuse.py`, `.env*`, "
+    "or `data/*`. Preserve `ui/overlay.py` <60MB policy and byte-identical `STATIC_SYSTEM_PROMPT`.\n"
+    "7. **READY-TO-BUILD SPECS:** Every blueprint MUST reference exact existing repository paths in `files_in_scope` "
+    "(plus a dedicated `tests/test_*.py`), a concrete lean `proposed_architecture`, and verifiable `acceptance_criteria`.\n\n"
     "Respond with ONLY a single raw JSON object (no markdown fences, no commentary):\n"
     "{\n"
     '  "blueprints": [\n'
@@ -84,17 +127,48 @@ _ARCHITECT_SYSTEM_PROMPT = (
     '      "slug": "short-kebab-slug",\n'
     '      "domain": "celestia",\n'
     '      "priority": 9,\n'
-    '      "title": "Concise high-impact upgrade title",\n'
-    '      "problem_statement": "Concrete capability gap or defect grounded in actual Celestia/Kiri code",\n'
-    '      "user_value": "Measurable user-facing or Celestia intelligence benefit",\n'
-    '      "proposed_architecture": "Specific classes, methods, API/UI hooks, and deterministic unit tests",\n'
-    '      "files_in_scope": ["core/shades.py", "tests/test_example.py"],\n'
-    '      "acceptance_criteria": ["Concrete verifiable behavior 1", "Deterministic pytest passes"],\n'
+    '      "title": "Concise user-visible upgrade title",\n'
+    '      "problem_statement": "Concrete user-visible UX or intelligence gap in actual Celestia/Kiri files",\n'
+    '      "user_value": "Exactly what the user will see, click, or feel once merged",\n'
+    '      "proposed_architecture": "Lean (~150-450 LOC) concrete edits to existing owner files + unit tests",\n'
+    '      "files_in_scope": ["web/src/components/celestia/modules/ThroneWorkspace.tsx", "core/web_server.py", "tests/test_example.py"],\n'
+    '      "acceptance_criteria": ["User-visible UI/behavior verified", "Deterministic pytest/tsc passes"],\n'
     '      "touches_overlay": false\n'
     "    }\n"
     "  ]\n"
     "}"
 )
+
+
+def _significant_title_tokens(text: str) -> set[str]:
+    raw_tokens = re.findall(r"[a-z0-9]+", str(text or "").lower())
+    return {t for t in raw_tokens if len(t) >= 3 and t not in _DEDUPE_STOPWORDS}
+
+
+def title_similarity_jaccard(a: str, b: str) -> float:
+    """Return Jaccard overlap of significant title/slug tokens for near-duplicate blocking."""
+    ta = _significant_title_tokens(a)
+    tb = _significant_title_tokens(b)
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / float(len(ta | tb))
+
+
+def is_invisible_bureaucracy_blueprint(prop: RSIProposal, repo_root: Path | None = None) -> tuple[bool, str]:
+    """Reject backend-only governance-plumbing blueprints that add no visible UI or tangible user capability."""
+    norm_files = [str(f).replace("\\", "/").strip() for f in (prop.files_in_scope or ()) if str(f).strip()]
+    touches_ui = any(f.lower().startswith("web/src/") for f in norm_files)
+    if touches_ui:
+        return False, ""
+    blob = f"{prop.title} {prop.slug}"
+    m = _BUREAUCRACY_TITLE_RE.search(blob)
+    if m:
+        return True, f"backend-only governance bureaucracy ('{m.group(0)}') with no UI surface"
+    for f in norm_files:
+        if _BUREAUCRACY_NEW_MODULE_RE.match(f):
+            if repo_root is None or not (repo_root / f).exists():
+                return True, f"spawns standalone backend bureaucracy module '{f}' with no UI surface"
+    return False, ""
 
 
 def _now_iso(now_utc: datetime | None = None) -> str:
@@ -427,19 +501,22 @@ class GrandArchitectProducer:
         if self.memory is None or not hasattr(self.memory, "list_rsi_backlog"):
             return {"pruned": 0, "checked": 0}
         open_items = list(self.memory.list_rsi_backlog(status="open", limit=40) or [])
-        merged_runs = list(self.memory.list_rsi_runs(status="merged", limit=12) or []) if hasattr(self.memory, "list_rsi_runs") else []
+        merged_runs = list(self.memory.list_rsi_runs(status="merged", limit=20) or []) if hasattr(self.memory, "list_rsi_runs") else []
         merged_slugs = {str(r.get("slug") or "").strip().lower() for r in merged_runs if str(r.get("slug") or "").strip()}
-        merged_titles = {str(r.get("title") or "").strip().lower() for r in merged_runs if str(r.get("title") or "").strip()}
+        merged_titles = [str(r.get("title") or "").strip() for r in merged_runs if str(r.get("title") or "").strip()]
+        merged_titles_low = {t.lower() for t in merged_titles}
         pruned = 0
         for it in open_items:
             bid = int(it["id"])
             ev = dict(it.get("evidence") or {}) if isinstance(it.get("evidence"), Mapping) else {}
             bp = ev.get("blueprint") if isinstance(ev.get("blueprint"), Mapping) else {}
             bp_slug = str(bp.get("slug") or _slugify(str(it.get("title") or ""))).strip().lower()
-            it_title_low = str(it.get("title") or "").strip().lower()
+            it_title = str(it.get("title") or "").strip()
+            it_title_low = it_title.lower()
             files = [str(f).replace("\\", "/").strip() for f in (it.get("suggested_files") or ()) if str(f).strip()]
-            # Dismiss if slug/title already merged cleanly
-            if (bp_slug and bp_slug in merged_slugs) or (it_title_low and it_title_low in merged_titles):
+            # Dismiss if slug/title or near-duplicate already merged cleanly
+            is_near_merged = any(title_similarity_jaccard(it_title, mt) >= 0.45 for mt in merged_titles)
+            if (bp_slug and bp_slug in merged_slugs) or (it_title_low and it_title_low in merged_titles_low) or is_near_merged:
                 self.memory.update_rsi_backlog_item(bid, status="dismissed", now=now_utc)
                 pruned += 1
                 continue
@@ -521,7 +598,26 @@ class GrandArchitectProducer:
             except Exception as exc:
                 last_err = str(exc)
 
-        # 2. Live Grand Architect Shade invocation (politics-exempt, Key-2 subconscious lane)
+        # 2. Fast single-shot HybridBrain structured JSON sweep (~20s on Key-2, zero 150s tool-loop timeout)
+        if raw_data is None and self.brain is not None:
+            json_caller = getattr(self.brain, "call_structured_json", None) or getattr(self.brain, "call_deepseek_json", None)
+            if callable(json_caller):
+                try:
+                    resp_obj = await json_caller(
+                        [
+                            {"role": "system", "content": _ARCHITECT_SYSTEM_PROMPT},
+                            {"role": "user", "content": json.dumps(context_payload, ensure_ascii=True)},
+                        ],
+                        timeout_s=90.0,
+                    )
+                    if isinstance(resp_obj, Mapping) and isinstance(resp_obj.get("data"), Mapping):
+                        raw_data = dict(resp_obj["data"])
+                        runner_used = f"architect_fast_json:{architect_shade_id}"
+                except Exception as exc:
+                    last_err = f"Fast JSON architect sweep failed ({type(exc).__name__}: {exc})"
+                    logger.warning("GrandArchitect fast JSON sweep failed (%s): %s: %s", architect_shade_id, type(exc).__name__, exc)
+
+        # 3. Fallback: lean 2-step Shade invocation (politics-exempt, Key-2 subconscious lane)
         if raw_data is None and self.hp is not None and self.brain is not None and hasattr(self.hp, "invoke_shade"):
             try:
                 from core.tools.registry import ToolContext
@@ -563,38 +659,20 @@ class GrandArchitectProducer:
                         registry=self.tool_registry,
                         tool_ctx=tctx,
                         context=bctx,
-                        max_steps=4,
-                        max_calls=6,
+                        max_steps=2,
+                        max_calls=2,
                         mode="autonomous",
                         requester="grand_architect",
                         execution_source="grand_architect",
                     ),
-                    timeout=150.0,
+                    timeout=75.0,
                 )
                 raw_reply = str(res.get("reply") or "") if isinstance(res, Mapping) else str(res or "")
                 raw_data = extract_json_dict(raw_reply)
                 runner_used = f"shade:{architect_shade_id}"
             except Exception as exc:
-                last_err = f"Shade architect sweep failed: {exc}"
-                logger.warning("GrandArchitect Shade invocation failed (%s): %s", architect_shade_id, exc)
-
-        # 3. Fallback: direct HybridBrain structured JSON call (Key-2)
-        if raw_data is None and self.brain is not None:
-            json_caller = getattr(self.brain, "call_structured_json", None) or getattr(self.brain, "call_deepseek_json", None)
-            if callable(json_caller):
-                try:
-                    resp_obj = await json_caller(
-                        [
-                            {"role": "system", "content": _ARCHITECT_SYSTEM_PROMPT},
-                            {"role": "user", "content": json.dumps(context_payload, ensure_ascii=True)},
-                        ],
-                        timeout_s=120.0,
-                    )
-                    if isinstance(resp_obj, Mapping) and isinstance(resp_obj.get("data"), Mapping):
-                        raw_data = dict(resp_obj["data"])
-                        runner_used = "brain_json_fallback"
-                except Exception as exc:
-                    last_err = f"Brain JSON architect fallback failed: {exc}"
+                last_err = f"Shade architect sweep failed ({type(exc).__name__}: {exc})"
+                logger.warning("GrandArchitect Shade invocation failed (%s): %s: %s", architect_shade_id, type(exc).__name__, exc)
 
         if not isinstance(raw_data, Mapping):
             return {
@@ -619,6 +697,15 @@ class GrandArchitectProducer:
 
         existing_fps = {str(it.get("fingerprint") or "") for it in (*open_items, *in_prog_items, *blocked_items)}
         existing_titles = {str(it.get("title") or "").strip().lower() for it in (*open_items, *in_prog_items, *blocked_items)}
+        recent_merged_rows = (
+            await asyncio.to_thread(self.memory.list_rsi_runs, status="merged", limit=25)
+            if hasattr(self.memory, "list_rsi_runs")
+            else []
+        )
+        known_titles_for_jaccard: list[str] = [
+            *(str(it.get("title") or "") for it in (*open_items, *in_prog_items, *blocked_items)),
+            *(str(r.get("title") or "") for r in (recent_merged_rows or [])),
+        ]
         head_sha = await asyncio.to_thread(self._current_head_sha)
         stocked_items: list[dict[str, Any]] = []
         rejected_reasons: list[str] = []
@@ -645,6 +732,10 @@ class GrandArchitectProducer:
             if non_test_files and not any((self.repo_root / f).exists() for f in non_test_files):
                 rejected_reasons.append(f"missing_target_files:{prop.slug}")
                 continue
+            is_bur, bur_reason = is_invisible_bureaucracy_blueprint(prop, repo_root=self.repo_root)
+            if is_bur:
+                rejected_reasons.append(f"bureaucracy_rejected:{prop.slug}:{bur_reason}")
+                continue
             impact = evaluate_proposal_impact(
                 prop,
                 has_telemetry_evidence=bool(context_payload.get("arena_vulnerable_targets") or context_payload.get("blackboard_open_items")),
@@ -666,6 +757,13 @@ class GrandArchitectProducer:
             fp = _blueprint_fingerprint(prop.slug, prop.files_in_scope, prop.title)
             if fp in existing_fps or prop.title.strip().lower() in existing_titles:
                 rejected_reasons.append(f"duplicate:{prop.slug}")
+                continue
+            near_dup_match = next(
+                (kt for kt in known_titles_for_jaccard if title_similarity_jaccard(prop.title, kt) >= 0.45),
+                None,
+            )
+            if near_dup_match is not None:
+                rejected_reasons.append(f"near_duplicate:{prop.slug}:matches={near_dup_match[:60]}")
                 continue
 
             raw_prio = raw_bp.get("priority", 8)
@@ -700,6 +798,7 @@ class GrandArchitectProducer:
             )
             existing_fps.add(fp)
             existing_titles.add(prop.title.strip().lower())
+            known_titles_for_jaccard.append(prop.title)
             stocked_items.append(saved)
 
         return {

@@ -41,7 +41,9 @@ data/_tmp_*
 data/steward_state.json
 data/steward_quarantine/
 data/user_twin.json
-data/shade_conclaves.jsonl
+data/shade_conclaves*.jsonl
+data/token_budget*.json
+data/celestia_reflexes*.json
 data/*.bak
 data/architect_conveyor.json
 data/celestia_*.json
