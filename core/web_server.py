@@ -261,6 +261,7 @@ class WorkbenchContext:
     celestia_parliament: Any = None
     celestia_jobs: Any = None
     steward_engine: Any = None
+    user_twin: Any = None
     ws_url: str = "ws://127.0.0.1:8765"
     web_dist_dir: Path | None = None
     repo_root: Path | None = None
@@ -613,6 +614,36 @@ def _get_celestia_parliament(wctx: WorkbenchContext) -> Any:
         return inst
     except Exception:
         logger.debug("CelestiaParliamentEngine unavailable", exc_info=True)
+        return None
+
+
+def _get_user_twin(wctx: WorkbenchContext) -> Any:
+    if wctx.user_twin is not None:
+        return wctx.user_twin
+    if wctx.state is not None and getattr(wctx.state, "user_twin", None) is not None:
+        inst = getattr(wctx.state, "user_twin")
+        wctx.user_twin = inst
+        return inst
+    try:
+        from core.user_twin import UserTwinEngine
+
+        data_dir = _v11_data_dir(wctx)
+        inst = UserTwinEngine(
+            state_path=data_dir / "user_twin.json",
+            bus=wctx.bus,
+            state=wctx.state,
+            brain=wctx.brain,
+            prompt_evolver=wctx.prompt_evolver,
+        )
+        wctx.user_twin = inst
+        if wctx.state is not None:
+            try:
+                setattr(wctx.state, "user_twin", inst)
+            except Exception:
+                pass
+        return inst
+    except Exception:
+        logger.debug("UserTwinEngine unavailable", exc_info=True)
         return None
 
 
@@ -4388,6 +4419,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             "celestia.job.*",
             "token_optimizer.*",
             "steward.*",
+            "user_twin.*",
         )
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1024)
         unsubs: list[Any] = []
@@ -5937,6 +5969,36 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         res = st_eng.ack_handover()
         return JSONResponse(_to_jsonable(res))
 
+    async def api_steward_user_twin_get(_request: Request) -> JSONResponse:
+        twin = _get_user_twin(wctx)
+        if twin is None:
+            return JSONResponse({"ok": False, "error": "UserTwinEngine unavailable"}, status_code=503)
+        return JSONResponse({"ok": True, "status": _to_jsonable(twin.get_status())})
+
+    async def api_steward_user_twin_rules(request: Request) -> JSONResponse:
+        twin = _get_user_twin(wctx)
+        if twin is None:
+            return JSONResponse({"ok": False, "error": "UserTwinEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        action = str(body.get("action") or "").strip().lower()
+        if action == "add":
+            res = twin.upsert_rule(
+                str(body.get("text") or ""),
+                domain=str(body.get("domain") or "general"),
+                source="workbench_ui",
+                pinned=bool(body.get("pinned", False)),
+            )
+        elif action in ("pin", "unpin"):
+            res = twin.pin_rule(str(body.get("id") or ""), pinned=(action == "pin"))
+        elif action == "forget":
+            res = twin.forget_rule(str(body.get("id") or ""))
+        elif action == "reset":
+            res = twin.reset()
+        else:
+            res = {"ok": False, "error": f"Unknown action: {action}"}
+        code = 200 if res.get("ok") else 400
+        return JSONResponse({"ok": bool(res.get("ok")), "result": _to_jsonable(res), "status": _to_jsonable(twin.get_status())}, status_code=code)
+
     async def api_immune_status(_request: Request) -> JSONResponse:
         im = _resolve_immune_system(wctx)
         if im is None:
@@ -7351,6 +7413,8 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/steward/proposals/{proposal_id}/dismiss", api_steward_proposal_dismiss, methods=["POST"]),
         Route("/api/steward/actions/{action_id}/undo", api_steward_action_undo, methods=["POST"]),
         Route("/api/steward/handover/ack", api_steward_handover_ack, methods=["POST"]),
+        Route("/api/steward/user-twin", api_steward_user_twin_get, methods=["GET"]),
+        Route("/api/steward/user-twin/rules", api_steward_user_twin_rules, methods=["POST"]),
         Route("/mobile", mobile_pwa, methods=["GET"]),
         Route("/api/chat/approval", api_chat_approval, methods=["POST"]),
         Route("/api/trust", api_trust, methods=["GET", "POST"]),

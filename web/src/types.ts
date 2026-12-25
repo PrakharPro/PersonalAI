@@ -1747,6 +1747,8 @@ export interface StewardStatusResponse {
   fast_model: string;
   deep_model: string;
   current_regime: string;
+  vagus_regime?: string;
+  error_streak?: number;
   rpm_used: number;
   config: {
     enabled: boolean;
@@ -1756,6 +1758,9 @@ export interface StewardStatusResponse {
     auto_quarantine_temp: boolean;
     auto_reap_orphans: boolean;
     ghost_shift_enabled: boolean;
+    auto_apply_verified_patches?: boolean;
+    visual_struggle_enabled?: boolean;
+    visual_cooldown_s?: number;
     dirty_checkpoint_idle_s: number;
     handover_min_idle_s: number;
     stale_temp_age_hours: number;
@@ -1765,4 +1770,24 @@ export interface StewardStatusResponse {
   pending_proposals: StewardProposal[];
   recent_ledger: StewardLedgerAction[];
   handover: StewardHandoverBrief | null;
+}
+
+export interface UserTwinRule {
+  id: string;
+  text: string;
+  domain: string;
+  source: string;
+  weight: number;
+  effective_weight?: number;
+  confirmations: number;
+  pinned: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UserTwinStatusResponse {
+  rules: UserTwinRule[];
+  active_directive: string;
+  survival_rate: number;
+  stats: Record<string, number>;
 }

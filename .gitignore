@@ -40,6 +40,7 @@ data/_tmp_*
 .kiri_shadow/
 data/steward_state.json
 data/steward_quarantine/
+data/user_twin.json
 
 
 

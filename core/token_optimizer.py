@@ -25,6 +25,8 @@ INTERNAL_DIRECTIVE_PREFIXES: Final[tuple[str, ...]] = (
     "[ACTIVE CHAMPION DIRECTIVE",
     "[EXPERIENCE",
     "[SHADE:",
+    "[USER TWIN",
+    "[VAGUS",
 )
 
 CORE_ENGINEERING_PACK: Final[tuple[str, ...]] = tuple(
@@ -155,6 +157,9 @@ DOMAIN_PACKS: Final[dict[str, tuple[str, ...]]] = {
                 "remote_notify",
                 "routing_analytics",
                 "sentinel_run",
+                "steward_act",
+                "steward_run_sweep",
+                "steward_status",
             }
         )
     ),
@@ -205,6 +210,7 @@ _EXPLICIT_TOOL_RE = re.compile(
     r"screen_capture|screen_peek|gui_inspect|gui_act|desktop_agent_run|app_launch|window_manage|clipboard|ocr_extract|"
     r"web_search|web_fetch|web_download|browser_tabs|browser_navigate|browser_inspect|browser_act|remote_notify|remote_status|"
     r"ouroboros_status|ouroboros_run_cycle|immune_status|immune_heal_now|governor_status|governor_configure|sentinel_run|sentinel_history|routing_analytics|"
+    r"steward_status|steward_run_sweep|steward_act|user_twin_status|user_twin_manage|"
     r"process_manage|system_control|self_restart|shade_invoke|sovereign_decree|heavenly_tribunal|shade_meeting|sovereign_audience|sovereign_audit|"
     r"shade_consult|shade_handoff|celestia_blackboard|economy_ledger|request_token_bypass|judge_token_bypass|issue_token_advisory|"
     r"parliament_ledger|political_calculus|propose_parliament_bill|vote_parliament_bill|throne_stamp_bill|file_throne_complaint|adjudicate_throne_complaint|"

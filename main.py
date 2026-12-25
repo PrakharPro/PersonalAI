@@ -641,6 +641,17 @@ async def run_backend(
     )
 
     from core.steward import StewardEngine, register_steward_tools
+    from core.user_twin import UserTwinEngine, register_user_twin_tools
+
+    user_twin = UserTwinEngine(
+        state_path=PROJECT_ROOT / "data" / "user_twin.json",
+        bus=bus,
+        state=state,
+        brain=brain,
+        prompt_evolver=prompt_evolver,
+    )
+    setattr(state, "user_twin", user_twin)
+    register_user_twin_tools(tool_registry, user_twin)
 
     steward_engine = StewardEngine(
         state_path=PROJECT_ROOT / "data" / "steward_state.json",
@@ -655,6 +666,7 @@ async def run_backend(
         indexer=knowledge_indexer,
         foresight_engine=foresight_engine,
         compute_governor=compute_governor,
+        user_twin=user_twin,
     )
     setattr(state, "steward_engine", steward_engine)
     register_steward_tools(tool_registry, steward_engine)
@@ -966,6 +978,7 @@ async def run_backend(
                     celestia_autonomy=celestia_autonomy,
                     celestia_parliament=celestia_parliament,
                     steward_engine=steward_engine,
+                    user_twin=user_twin,
                     ws_url=f"ws://{ws_host_eff}:{bound_ws_port}",
                 )
                 _wb_sig_params = _wb_inspect.signature(WorkbenchContext).parameters

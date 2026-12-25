@@ -31,7 +31,7 @@ import {
 import { api } from "../api";
 import { EntityMedallion } from "../components/EntityVisuals";
 import { useWorkbenchStore } from "../store";
-import type { CommandCenterOverview, ForesightPrediction, MissionFinding, OuroborosOverview, ShadesStatusResponse, StewardStatusResponse } from "../types";
+import type { CommandCenterOverview, ForesightPrediction, MissionFinding, OuroborosOverview, ShadesStatusResponse, StewardStatusResponse, UserTwinStatusResponse } from "../types";
 
 export function CommandCenterView() {
   const setNav = useWorkbenchStore((s) => s.setNav);
@@ -50,6 +50,7 @@ export function CommandCenterView() {
   const [vitality, setVitality] = useState<OuroborosOverview | null>(null);
   const [shadesStatus, setShadesStatus] = useState<ShadesStatusResponse | null>(null);
   const [steward, setSteward] = useState<StewardStatusResponse | null>(null);
+  const [userTwin, setUserTwin] = useState<UserTwinStatusResponse | null>(null);
   const [stewardBusy, setStewardBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [snapBusy, setSnapBusy] = useState(false);
@@ -58,18 +59,20 @@ export function CommandCenterView() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [res, fRes, vRes, shRes, stRes] = await Promise.all([
+      const [res, fRes, vRes, shRes, stRes, utRes] = await Promise.all([
         api.commandCenterOverview(),
         api.celestiaForesight(activeWorkspace, 3).catch(() => ({ predictions: [] })),
         api.ouroborosOverview().catch(() => null),
         api.shadesStatus().catch(() => null),
         api.stewardStatus().catch(() => null),
+        api.userTwinStatus().catch(() => null),
       ]);
       setData(res);
       setForesight(fRes.predictions || []);
       setVitality(vRes);
       setShadesStatus(shRes);
       setSteward(stRes?.status ?? null);
+      setUserTwin(utRes?.status ?? null);
     } catch {
       // ignore
     } finally {
@@ -143,13 +146,30 @@ export function CommandCenterView() {
     }
   };
 
-  const toggleStewardFlag = async (key: "enabled" | "auto_quarantine_temp" | "auto_reap_orphans" | "ghost_shift_enabled") => {
+  const toggleStewardFlag = async (
+    key:
+      | "enabled"
+      | "auto_quarantine_temp"
+      | "auto_reap_orphans"
+      | "ghost_shift_enabled"
+      | "visual_struggle_enabled"
+      | "auto_apply_verified_patches"
+  ) => {
     if (!steward) return;
     try {
-      const res = await api.stewardConfigure({ [key]: !steward.config[key] });
+      const res = await api.stewardConfigure({ [key]: !Boolean(steward.config[key]) });
       setSteward(res.status);
     } catch (e) {
       flashToast(e instanceof Error ? e.message : "Update failed");
+    }
+  };
+
+  const actUserTwinRule = async (action: "pin" | "unpin" | "forget", id: string) => {
+    try {
+      const res = await api.userTwinManage({ action, id });
+      setUserTwin(res.status);
+    } catch (e) {
+      flashToast(e instanceof Error ? e.message : "User Twin update failed");
     }
   };
 
@@ -497,7 +517,7 @@ export function CommandCenterView() {
                   {steward.enabled ? "ACTIVE" : "PAUSED"}
                 </span>
                 <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
-                  {steward.rpm_used}/{steward.config.max_rpm} RPM • {Number(steward.stats?.subconscious_calls_today ?? 0)}/{steward.config.daily_call_cap} today • Regime: {steward.current_regime}
+                  {steward.rpm_used}/{steward.config.max_rpm} RPM • {Number(steward.stats?.subconscious_calls_today ?? 0)}/{steward.config.daily_call_cap} today • Regime: {steward.current_regime} • Vagus: {steward.vagus_regime || "baseline"}
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
@@ -507,6 +527,8 @@ export function CommandCenterView() {
                     ["auto_quarantine_temp", "Auto-Quarantine Temp"],
                     ["auto_reap_orphans", "Auto-Reap Orphans"],
                     ["ghost_shift_enabled", "Ghost Shift"],
+                    ["visual_struggle_enabled", "Visual Guard (120B VL)"],
+                    ["auto_apply_verified_patches", "Auto-Apply Patches"],
                   ] as const
                 ).map(([key, label]) => (
                   <button
@@ -514,7 +536,7 @@ export function CommandCenterView() {
                     type="button"
                     onClick={() => void toggleStewardFlag(key)}
                     className={`px-2 py-1 rounded-lg text-[10.5px] font-medium border transition ${
-                      steward.config[key]
+                      Boolean(steward.config[key])
                         ? "bg-cyan-500/15 text-cyan-200 border-cyan-400/40"
                         : "bg-[var(--bg-base)] text-[var(--text-muted)] border-[var(--border-subtle)]"
                     }`}
@@ -574,35 +596,51 @@ export function CommandCenterView() {
                   </div>
                 ) : (
                   <div className="space-y-1.5">
-                    {steward.pending_proposals.slice(0, 5).map((p) => (
-                      <div
-                        key={p.id}
-                        className="p-2.5 rounded-xl bg-[var(--bg-base)] border border-[var(--border-subtle)] flex items-start justify-between gap-2"
-                      >
-                        <div className="min-w-0 space-y-0.5">
-                          <div className="font-semibold text-[var(--text-primary)] truncate">{p.title}</div>
-                          <div className="text-[11px] text-[var(--text-secondary)] line-clamp-2">{p.summary}</div>
+                    {steward.pending_proposals.slice(0, 5).map((p) => {
+                      const diffText = typeof p.payload?.unified_diff === "string" ? p.payload.unified_diff : "";
+                      const applyLabel = p.kind === "apply_shadow_patch" ? "Apply Tested Patch" : "Apply";
+                      return (
+                        <div
+                          key={p.id}
+                          className="p-2.5 rounded-xl bg-[var(--bg-base)] border border-[var(--border-subtle)] space-y-2"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="font-semibold text-[var(--text-primary)] truncate">{p.title}</div>
+                              <div className="text-[11px] text-[var(--text-secondary)] line-clamp-2">{p.summary}</div>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                disabled={stewardBusy}
+                                onClick={() => void resolveStewardProposal(p.id, true)}
+                                className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-200 border border-emerald-400/30 text-[10.5px] font-semibold"
+                              >
+                                {applyLabel}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={stewardBusy}
+                                onClick={() => void resolveStewardProposal(p.id, false)}
+                                className="px-2 py-0.5 rounded bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-[var(--text-muted)] text-[10.5px]"
+                              >
+                                Dismiss
+                              </button>
+                            </div>
+                          </div>
+                          {diffText && (
+                            <details className="text-[10.5px]">
+                              <summary className="cursor-pointer text-cyan-300 font-mono">
+                                View verified unified diff
+                              </summary>
+                              <pre className="mt-1.5 p-2 rounded-lg bg-black/40 border border-white/10 overflow-x-auto font-mono text-[10px] text-emerald-200 max-h-44">
+                                {diffText}
+                              </pre>
+                            </details>
+                          )}
                         </div>
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            disabled={stewardBusy}
-                            onClick={() => void resolveStewardProposal(p.id, true)}
-                            className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-200 border border-emerald-400/30 text-[10.5px] font-semibold"
-                          >
-                            Apply
-                          </button>
-                          <button
-                            type="button"
-                            disabled={stewardBusy}
-                            onClick={() => void resolveStewardProposal(p.id, false)}
-                            className="px-2 py-0.5 rounded bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-[var(--text-muted)] text-[10.5px]"
-                          >
-                            Dismiss
-                          </button>
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -648,6 +686,53 @@ export function CommandCenterView() {
                 )}
               </div>
             </div>
+
+            {userTwin && (
+              <div className="pt-2 border-t border-[var(--border-subtle)] space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
+                  <span className="font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                    Counterfactual User Twin — Learned Taste &amp; Invariants ({userTwin.rules.length})
+                  </span>
+                  <span className="font-mono text-[var(--text-secondary)]">
+                    First-Shot Survival: {Math.round(Number(userTwin.survival_rate ?? 1) * 100)}% • Patches Verified: {Number(steward.stats?.shadow_patches_verified ?? 0)} • VL Diagnoses: {Number(steward.stats?.visual_diagnoses ?? 0)}
+                  </span>
+                </div>
+                {userTwin.rules.length === 0 ? (
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    Passively learns your coding &amp; workflow taste whenever you rewrite Kiri&apos;s edits or correct a turn (guarded by Ronova anti-sycophancy veto).
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+                    {userTwin.rules.slice(0, 4).map((r) => (
+                      <div
+                        key={r.id}
+                        className="px-2.5 py-2 rounded-lg bg-[var(--bg-base)] border border-[var(--border-subtle)] flex items-center justify-between gap-2"
+                      >
+                        <span className="text-[11px] text-[var(--text-primary)] truncate" title={r.text}>
+                          {r.pinned ? "📌 " : ""}{r.text}
+                        </span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => void actUserTwinRule(r.pinned ? "unpin" : "pin", r.id)}
+                            className="px-1.5 py-0.5 rounded bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-[10px] text-[var(--text-secondary)]"
+                          >
+                            {r.pinned ? "Unpin" : "Pin"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void actUserTwinRule("forget", r.id)}
+                            className="px-1.5 py-0.5 rounded bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-[10px] text-[var(--text-muted)]"
+                          >
+                            Forget
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </section>
         )}
 

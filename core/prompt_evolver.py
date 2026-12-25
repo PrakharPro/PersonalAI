@@ -187,6 +187,26 @@ def _deterministic_fitness(
     return total, win_rate
 
 
+def _hybrid_bayesian_fitness(
+    prior_score: float,
+    *,
+    alpha: float = 2.0,
+    beta: float = 2.0,
+    real_trials: int = 0,
+) -> tuple[float, float]:
+    """Blend cold-start structural rubric prior with Beta-Bernoulli real behavioral survival posterior."""
+    n = max(0, int(real_trials or 0))
+    p_score = round(max(0.0, min(100.0, float(prior_score))), 2)
+    if n <= 0:
+        return p_score, round(max(0.0, min(1.0, p_score / 100.0)), 3)
+    lam = float(n) / (float(n) + 5.0)
+    a = max(0.05, float(alpha))
+    b = max(0.05, float(beta))
+    theta_hat = max(0.0, min(1.0, a / (a + b)))
+    hybrid = round(min(100.0, max(0.0, (1.0 - lam) * p_score + lam * (100.0 * theta_hat))), 2)
+    return hybrid, round(max(0.0, min(1.0, hybrid / 100.0)), 3)
+
+
 def _deterministic_mutations(
     champion_text: str,
     domain: str,
@@ -299,6 +319,20 @@ class PromptEvolverEngine:
                 CREATE INDEX IF NOT EXISTS idx_evo_runs_domain ON evolution_runs(domain, created_at DESC);
                 """
             )
+            existing_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(prompt_genomes)").fetchall()
+            }
+            for col_name, col_ddl in (
+                ("alpha", "REAL NOT NULL DEFAULT 2.0"),
+                ("beta", "REAL NOT NULL DEFAULT 2.0"),
+                ("real_trials", "INTEGER NOT NULL DEFAULT 0"),
+                ("clean_wins", "INTEGER NOT NULL DEFAULT 0"),
+                ("user_corrections", "INTEGER NOT NULL DEFAULT 0"),
+                ("epistemic_catches", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE prompt_genomes ADD COLUMN {col_name} {col_ddl}")
             now = time.time()
             for dom in EVOLVER_DOMAINS:
                 row = conn.execute(
@@ -330,6 +364,7 @@ class PromptEvolverEngine:
 
     @staticmethod
     def _row_to_genome(row: sqlite3.Row) -> dict[str, Any]:
+        keys = set(row.keys())
         return {
             "id": int(row["id"]),
             "domain": str(row["domain"]),
@@ -342,6 +377,12 @@ class PromptEvolverEngine:
             "avg_tokens": int(row["avg_tokens"]),
             "is_champion": bool(row["is_champion"]),
             "created_at": float(row["created_at"]),
+            "alpha": float(row["alpha"]) if "alpha" in keys and row["alpha"] is not None else 2.0,
+            "beta": float(row["beta"]) if "beta" in keys and row["beta"] is not None else 2.0,
+            "real_trials": int(row["real_trials"]) if "real_trials" in keys and row["real_trials"] is not None else 0,
+            "clean_wins": int(row["clean_wins"]) if "clean_wins" in keys and row["clean_wins"] is not None else 0,
+            "user_corrections": int(row["user_corrections"]) if "user_corrections" in keys and row["user_corrections"] is not None else 0,
+            "epistemic_catches": int(row["epistemic_catches"]) if "epistemic_catches" in keys and row["epistemic_catches"] is not None else 0,
         }
 
     @staticmethod
@@ -477,6 +518,9 @@ class PromptEvolverEngine:
         lessons: list[str],
         telemetry: dict[str, Any],
         judge_fn: Callable[..., Any] | None = None,
+        alpha: float = 2.0,
+        beta: float = 2.0,
+        real_trials: int = 0,
     ) -> tuple[float, float]:
         if callable(judge_fn):
             res = judge_fn(prompt_text, domain, lessons, telemetry)
@@ -485,7 +529,100 @@ class PromptEvolverEngine:
                 return round(float(val[0]), 2), round(max(0.0, min(1.0, float(val[1]))), 3)
             score = round(float(val), 2)
             return score, round(max(0.0, min(1.0, score / 100.0)), 3)
-        return _deterministic_fitness(prompt_text, lessons=lessons, telemetry=telemetry)
+        prior_fit, _prior_wr = _deterministic_fitness(prompt_text, lessons=lessons, telemetry=telemetry)
+        return _hybrid_bayesian_fitness(prior_fit, alpha=alpha, beta=beta, real_trials=real_trials)
+
+    def record_turn_outcome(
+        self,
+        domain: str,
+        *,
+        genome_id: int | None = None,
+        clean_win: bool = True,
+        user_corrected: bool = False,
+        epistemic_catch: bool = False,
+    ) -> dict[str, Any]:
+        """Update Beta-Bernoulli survival posterior from real implicit post-turn behavioral evidence."""
+        dom = _normalize_domain(domain)
+        if self._conn is None:
+            self.initialize()
+
+        with self._tx() as conn:
+            if genome_id is not None and int(genome_id) > 0:
+                row = conn.execute(
+                    "SELECT * FROM prompt_genomes WHERE id = ? AND domain = ? LIMIT 1",
+                    (int(genome_id), dom),
+                ).fetchone()
+            else:
+                row = None
+            if row is None:
+                row = conn.execute(
+                    "SELECT * FROM prompt_genomes WHERE domain = ? AND is_champion = 1 ORDER BY id DESC LIMIT 1",
+                    (dom,),
+                ).fetchone()
+            if row is None:
+                return {"ok": False, "error": f"No genome found for domain {dom!r}"}
+
+            g = self._row_to_genome(row)
+            alpha = float(g.get("alpha", 2.0))
+            beta = float(g.get("beta", 2.0))
+            trials = int(g.get("real_trials", 0)) + 1
+            wins = int(g.get("clean_wins", 0))
+            corrs = int(g.get("user_corrections", 0))
+            catches = int(g.get("epistemic_catches", 0))
+
+            if epistemic_catch:
+                alpha += 1.5
+                catches += 1
+                wins += 1
+            elif user_corrected or not clean_win:
+                beta += 2.0
+                corrs += 1
+            else:
+                alpha += 1.0
+                wins += 1
+
+            prior_score, _ = _deterministic_fitness(g["prompt_text"], lessons=[], telemetry={})
+            new_fit, new_wr = _hybrid_bayesian_fitness(
+                prior_score,
+                alpha=alpha,
+                beta=beta,
+                real_trials=trials,
+            )
+            conn.execute(
+                """
+                UPDATE prompt_genomes
+                   SET alpha = ?, beta = ?, real_trials = ?, clean_wins = ?,
+                       user_corrections = ?, epistemic_catches = ?,
+                       fitness_score = ?, win_rate = ?
+                 WHERE id = ?
+                """,
+                (alpha, beta, trials, wins, corrs, catches, new_fit, new_wr, g["id"]),
+            )
+            updated_row = conn.execute("SELECT * FROM prompt_genomes WHERE id = ?", (g["id"],)).fetchone()
+            updated = self._row_to_genome(updated_row) if updated_row is not None else g
+
+        self._refresh_champion_cache()
+        if self._bus is not None and hasattr(self._bus, "emit_nowait"):
+            try:
+                self._bus.emit_nowait(
+                    Event(
+                        topic="evolver.outcome.recorded",
+                        payload={
+                            "domain": dom,
+                            "genome_id": updated["id"],
+                            "real_trials": updated["real_trials"],
+                            "fitness_score": updated["fitness_score"],
+                            "win_rate": updated["win_rate"],
+                            "user_corrected": bool(user_corrected),
+                            "epistemic_catch": bool(epistemic_catch),
+                        },
+                        source="prompt_evolver",
+                        priority=Priority.LOW,
+                    )
+                )
+            except Exception:
+                pass
+        return {"ok": True, "domain": dom, "genome": updated}
 
     async def evolve_domain(
         self,
@@ -506,13 +643,16 @@ class PromptEvolverEngine:
         lessons = _extract_fix_lessons(experience_engine, dom)
         telemetry = _extract_telemetry_notes(telemetry_engine, dom)
 
-        # Re-evaluate current champion under the current lesson/telemetry rubric for fair apples-to-apples comparison
+        # Re-evaluate current champion under the current lesson/telemetry rubric + real survival posterior
         champ_score, champ_wr = await self._score_candidate(
             champion["prompt_text"],
             domain=dom,
             lessons=lessons,
             telemetry=telemetry,
             judge_fn=judge_fn,
+            alpha=float(champion.get("alpha", 2.0)),
+            beta=float(champion.get("beta", 2.0)),
+            real_trials=int(champion.get("real_trials", 0)),
         )
 
         challengers = await self._generate_challengers(

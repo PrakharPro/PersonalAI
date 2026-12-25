@@ -5131,6 +5131,16 @@ class BrainChatRule:
                 )
 
             tools_registry = getattr(ctx, "tools", None)
+            user_twin_eng = getattr(state, "user_twin", None) if state is not None else None
+            if user_twin_eng is not None and trusted_user_turn and hasattr(user_twin_eng, "observe_user_turn"):
+                try:
+                    await user_twin_eng.observe_user_turn(
+                        clean_text,
+                        thread_id=thread_id,
+                        workspace_path=str(workspace_path or ""),
+                    )
+                except Exception:
+                    pass
             shade_directive = None
             hp_engine = getattr(state, "heavenly_principles", None) if state is not None else None
             if hp_engine is not None and trusted_user_turn:

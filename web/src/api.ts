@@ -1434,4 +1434,17 @@ export const api = {
     req<{ ok: boolean; handover: import("./types").StewardHandoverBrief | null }>("/api/steward/handover/ack", {
       method: "POST",
     }),
+  userTwinStatus: () =>
+    req<{ ok: boolean; status: import("./types").UserTwinStatusResponse }>("/api/steward/user-twin"),
+  userTwinManage: (body: {
+    action: "add" | "pin" | "unpin" | "forget" | "reset";
+    id?: string;
+    text?: string;
+    domain?: string;
+    pinned?: boolean;
+  }) =>
+    req<{ ok: boolean; status: import("./types").UserTwinStatusResponse }>("/api/steward/user-twin/rules", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 };

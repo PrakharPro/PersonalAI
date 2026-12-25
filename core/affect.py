@@ -575,5 +575,51 @@ class CompanionMood:
 
     from_db_dict = from_dict
 
+    def compute_vagus_modulation(
+        self,
+        *,
+        struggle: float = 0.0,
+        late_night: bool = False,
+        error_streak: int = 0,
+        frustration_active: bool = False,
+    ) -> VagusNeuromodulation:
+        """Compute additive neuromodulatory routing policy without capping output tokens or adding hesitation."""
+        st_val = _clamp(struggle, 0.0, 1.0, default=0.0)
+        errs = max(0, int(error_streak or 0))
+        if bool(late_night) and (st_val >= 0.45 or errs >= 2 or bool(frustration_active)):
+            return VagusNeuromodulation(
+                regime="night_guardian",
+                temp_offset=-0.18,
+                min_effort="high",
+                verify_before_patch=True,
+                directive=(
+                    "Late-night high-friction state: cut conversational filler by 60%, verify every file path, "
+                    "kwarg, and test with tools before emitting code, and offer a clean checkpointed stopping point."
+                ),
+            )
+        if bool(frustration_active) or st_val >= 0.55 or errs >= 3:
+            return VagusNeuromodulation(
+                regime="surgical_precision",
+                temp_offset=-0.15,
+                min_effort="high",
+                verify_before_patch=True,
+                directive=(
+                    "High-friction debugging state: lead directly with verified root cause and minimal patch; "
+                    "verify syntax, kwargs, and tests with tools before claiming resolution."
+                ),
+            )
+        return VagusNeuromodulation(regime="baseline")
+
+
+@dataclass(frozen=True, slots=True)
+class VagusNeuromodulation:
+    """Additive interoceptive compute modulation (preserves CompanionMood zero-handicap invariants)."""
+
+    regime: str = "baseline"
+    temp_offset: float = 0.0
+    min_effort: str = ""
+    verify_before_patch: bool = False
+    directive: str = ""
+
 
 KiriAffectEngine = CompanionMood

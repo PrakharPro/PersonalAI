@@ -125,7 +125,7 @@ _EXPLICIT_TOOL_NAME_RE = re.compile(
     r"team_run|team_inspect|goal_plan_create|goal_plan_manage|workflow_manage|mission_manage|checkpoint_manage|"
     r"app_studio_publish|app_studio_manage|forge_tool|forge_manage|gui_inspect|gui_act|desktop_agent_run|remote_notify|remote_status|"
     r"ouroboros_status|ouroboros_run_cycle|immune_status|immune_heal_now|governor_status|governor_configure|sentinel_run|sentinel_history|routing_analytics|"
-    r"steward_status|steward_run_sweep|steward_act|"
+    r"steward_status|steward_run_sweep|steward_act|user_twin_status|user_twin_manage|"
     r"shade_invoke|sovereign_decree|heavenly_tribunal|shade_meeting|sovereign_audience|parliament_ledger|political_calculus|propose_parliament_bill|vote_parliament_bill|throne_stamp_bill|file_throne_complaint|adjudicate_throne_complaint|propose_crown_charter|override_throne_veto|throne_counter_maneuver|tool_expand|"
     r"project_run|project_inspect|project_create|project_run_task|"
     r"rsi_run|rsi_inspect|rsi_start_upgrade|rsi_list_runs|rsi_read_diff|rsi_merge_run|"
@@ -4118,16 +4118,90 @@ class HybridBrain:
             except Exception:
                 pass
 
-        # Turn-0 Celestia Prompt Evolver Champion Directive injection (non-fatal)
-        evolver = getattr(getattr(tool_ctx, "state", None), "prompt_evolver", None) if tool_ctx is not None else None
-        if evolver is not None and not is_worker and not isolated_turn and hasattr(evolver, "get_active_directive"):
+        # Turn-0 Celestia Prompt Evolver Champion Directive + User Twin + Vagus Nerve injection (non-fatal)
+        turn_state = getattr(tool_ctx, "state", None) if tool_ctx is not None else None
+        evolver = getattr(turn_state, "prompt_evolver", None) if turn_state is not None else None
+        user_twin = getattr(turn_state, "user_twin", None) if turn_state is not None else None
+        active_t_kind = "general"
+        active_genome_id: int | None = None
+        if not is_worker and not isolated_turn:
             try:
                 from core.router_intel import classify_task_kind
 
-                t_kind = classify_task_kind(user_text)
-                directive = str(evolver.get_active_directive(t_kind) or "").strip()
+                active_t_kind = classify_task_kind(user_text)
+            except Exception:
+                active_t_kind = "general"
+
+        if user_twin is not None and not is_worker and not isolated_turn:
+            if hasattr(user_twin, "observe_user_turn"):
+                try:
+                    await user_twin.observe_user_turn(
+                        user_text,
+                        thread_id=eff_tid,
+                        workspace_path="" if exp_ws_scope == "global" else exp_ws_scope,
+                    )
+                except Exception:
+                    pass
+            if hasattr(user_twin, "get_turn_directive"):
+                try:
+                    twin_dir = str(user_twin.get_turn_directive(active_t_kind) or "").strip()
+                    if twin_dir:
+                        ctx = replace(ctx, context_refs=(*ctx.context_refs, twin_dir))
+                except Exception:
+                    pass
+
+        if evolver is not None and not is_worker and not isolated_turn and hasattr(evolver, "get_champion"):
+            try:
+                champ_obj = evolver.get_champion(active_t_kind)
+                if isinstance(champ_obj, Mapping):
+                    active_genome_id = int(champ_obj.get("id") or 0) or None
+                    directive = str(champ_obj.get("prompt_text") or "").strip()
+                else:
+                    directive = str(evolver.get_active_directive(active_t_kind) or "").strip()
                 if directive:
-                    ctx = replace(ctx, context_refs=(*ctx.context_refs, f"[ACTIVE CHAMPION DIRECTIVE ({t_kind})]\n{directive}"))
+                    ctx = replace(ctx, context_refs=(*ctx.context_refs, f"[ACTIVE CHAMPION DIRECTIVE ({active_t_kind})]\n{directive}"))
+            except Exception:
+                pass
+        elif evolver is not None and not is_worker and not isolated_turn and hasattr(evolver, "get_active_directive"):
+            try:
+                directive = str(evolver.get_active_directive(active_t_kind) or "").strip()
+                if directive:
+                    ctx = replace(ctx, context_refs=(*ctx.context_refs, f"[ACTIVE CHAMPION DIRECTIVE ({active_t_kind})]\n{directive}"))
+            except Exception:
+                pass
+
+        # Vagus Nerve: additive interoceptive compute & precision modulation
+        aff_eng = getattr(turn_state, "affect_engine", None) if turn_state is not None else None
+        steward_eng = getattr(turn_state, "steward_engine", None) if turn_state is not None else None
+        if aff_eng is not None and not is_worker and not isolated_turn and hasattr(aff_eng, "compute_vagus_modulation"):
+            try:
+                err_streak = int(steward_eng.recent_error_streak()) if (steward_eng is not None and hasattr(steward_eng, "recent_error_streak")) else 0
+                vagus = aff_eng.compute_vagus_modulation(
+                    struggle=0.65 if (ctx.frustration_active or err_streak >= 3) else 0.0,
+                    late_night=bool(ctx.late_night),
+                    error_streak=err_streak,
+                    frustration_active=bool(ctx.frustration_active),
+                )
+                if vagus.regime != "baseline":
+                    if vagus.directive:
+                        ctx = replace(ctx, context_refs=(*ctx.context_refs, f"[VAGUS NEUROMODULATION ({vagus.regime})]\n{vagus.directive}"))
+                    base_mod = ctx.affect_modulation
+                    base_temp = float(base_mod.temperature) if base_mod is not None else float(self.config.banter_temperature)
+                    base_top_p = float(base_mod.top_p) if base_mod is not None else 0.92
+                    ctx = replace(
+                        ctx,
+                        affect_modulation=AffectInferenceModulation(
+                            temperature=round(max(0.25, min(1.15, base_temp + float(vagus.temp_offset))), 4),
+                            top_p=base_top_p,
+                        ),
+                    )
+                    if (
+                        vagus.min_effort == "high"
+                        and effort_override is None
+                        and not ctx_effort
+                        and eff_effort in ("", "none", "minimal", "low", "medium")
+                    ):
+                        eff_effort = "high"
             except Exception:
                 pass
 
@@ -4246,6 +4320,19 @@ class HybridBrain:
                     list(resp.tool_traces),
                     str(resp.bubble or ""),
                     workspace_scope=exp_ws_scope,
+                )
+            except Exception:
+                pass
+        # Post-turn Counterfactual User Twin file/response snapshot for implicit behavioral delta tracking
+        if user_twin is not None and not is_worker and not isolated_turn and hasattr(user_twin, "record_assistant_turn"):
+            try:
+                user_twin.record_assistant_turn(
+                    thread_id=eff_tid,
+                    domain=active_t_kind,
+                    genome_id=active_genome_id,
+                    assistant_text=str(getattr(resp, "bubble", "") or ""),
+                    tool_traces=tuple(getattr(resp, "tool_traces", ()) or ()),
+                    workspace_path="" if exp_ws_scope == "global" else exp_ws_scope,
                 )
             except Exception:
                 pass

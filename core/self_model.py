@@ -369,7 +369,13 @@ def build_capabilities_catalog(
             "status": "ready" if _has_any_tool("steward_status", "steward_run_sweep") else "installed_unconfigured",
             "installed": _has_any_tool("steward_status", "steward_run_sweep"),
             "configured": True,
-            "summary": "Unprompted System & Human Stewardship daemon on isolated NVIDIA Key-2 (`steward_status`, `steward_run_sweep`, `steward_act`): dirty-repo crash insurance, downloads auto-indexing & reversible quarantine, orphan process forensics, Ghost-Shift shadow verification, and Morning Handover.",
+            "summary": "Unprompted System & Human Stewardship daemon on isolated NVIDIA Key-2 (`steward_status`, `steward_run_sweep`, `steward_act`): Shadow Patch Furnace (`pytest` tournament), 120B VL Visual Struggle Guard, dirty-repo crash insurance, downloads quarantine & Undo, and Morning Handover.",
+        },
+        "user_twin": {
+            "status": "ready" if _has_any_tool("user_twin_status", "user_twin_manage") else "installed_unconfigured",
+            "installed": _has_any_tool("user_twin_status", "user_twin_manage"),
+            "configured": True,
+            "summary": "Counterfactual User Twin (`user_twin_status`, `user_twin_manage`) distilling implicit coding taste & workflow invariants from post-turn rewrites and corrections with Ronova anti-sycophancy veto and Bayesian survival feedback.",
         },
     }
 

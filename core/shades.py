@@ -260,6 +260,7 @@ AUTHORITY_TOOL_MAP: Final[dict[str, tuple[str, ...]]] = {
         "memory_search", "memory_manage", "memory_list", "memory_add", "memory_forget",
         "memory_supersede", "memory_restore", "memory_clear_category", "recall_search",
         "recall_timeline", "recall_clipboard", "experience_query", "experience_record",
+        "user_twin_status", "user_twin_manage",
         "activity_log_read", "recent_events_read",
     ),
     "rag_index": ("knowledge_search", "knowledge_manage", "code_search", "code_symbols"),
@@ -287,7 +288,7 @@ AUTHORITY_TOOL_MAP: Final[dict[str, tuple[str, ...]]] = {
     ),
     # Ronova (death)
     "red_team_arena": ("arena_stress_test",),
-    "immune_healing": ("immune_status", "immune_heal_now"),
+    "immune_healing": ("immune_status", "immune_heal_now", "steward_status", "steward_run_sweep", "steward_act"),
     "sentinel_rollback": ("sentinel_run", "sentinel_history", "checkpoint_manage"),
     "compute_governor": ("governor_status", "governor_configure", "routing_analytics"),
     "process_termination": (
