@@ -1,13 +1,16 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowRight,
   Award,
   ChevronDown,
   ChevronUp,
   Columns2,
   Crown,
+  GitBranch,
   Loader2,
   MessageSquare,
+  Radio,
   RefreshCw,
   RotateCcw,
   Scale,
@@ -32,8 +35,12 @@ import {
   type CelestiaTone,
 } from "../CelestiaPrimitives";
 import { CELESTIA_SHADE_IDS, type CelestiaModuleSlotProps } from "../types";
-
-const DEFAULT_DECREE_PIPELINE = ["time", "reason", "life", "space", "death"] as const;
+import {
+  buildEdictImpactLineage,
+  computeDecreeImpact,
+  DEFAULT_DECREE_PIPELINE,
+  type DecreeTone,
+} from "./decreeImpact";
 
 const STANCE_TONES: Record<string, { label: string; tone: CelestiaTone }> = {
   accept: { label: "Accepted", tone: "ok" },
@@ -416,6 +423,9 @@ export function ThroneWorkspace({
 }: CelestiaModuleSlotProps) {
   const shadesStatus = useWorkbenchStore((s) => s.shadesStatus);
   const shadesLoading = useWorkbenchStore((s) => s.shadesLoading);
+  const autonomyStatus = useWorkbenchStore((s) => s.autonomyStatus);
+  const liveConclaves = useWorkbenchStore((s) => s.liveConclaves);
+  const meetingsCache = useWorkbenchStore((s) => s.meetingsCache);
   const shadeFilter = useWorkbenchStore((s) => s.celestiaShadeFilter);
   const activeDecree = useWorkbenchStore((s) => s.activeDecree);
   const openCelestiaTab = useWorkbenchStore((s) => s.openCelestiaTab);
@@ -435,6 +445,7 @@ export function ThroneWorkspace({
 
   const [decreeGoal, setDecreeGoal] = useState("");
   const [targetShadeIds, setTargetShadeIds] = useState<string[]>([]);
+  const [impactOpen, setImpactOpen] = useState(true);
   const [decreeBusy, setDecreeBusy] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [edictFilter, setEdictFilter] = useState("");
@@ -443,6 +454,19 @@ export function ThroneWorkspace({
   const tokPopoverRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [stageWidth, setStageWidth] = useState<number>(0);
+
+  const decreeImpact = useMemo(
+    () =>
+      computeDecreeImpact({
+        goal: decreeGoal,
+        targetShadeIds,
+        shadesStatus,
+        autonomyStatus,
+        liveConclaves,
+        meetingsCache,
+      }),
+    [decreeGoal, targetShadeIds, shadesStatus, autonomyStatus, liveConclaves, meetingsCache]
+  );
 
   useEffect(() => {
     const el = stageRef.current;
@@ -833,6 +857,402 @@ export function ThroneWorkspace({
                   </button>
                 );
               })}
+            </div>
+
+            {/* Inline / Collapsible Decree Impact Visualizer */}
+            <div
+              aria-label="Decree Impact Visualizer"
+              className="rounded-[var(--cel-r-control)] border overflow-hidden"
+              style={{
+                backgroundColor: "var(--cel-void)",
+                borderColor:
+                  decreeImpact.riskLevel === "high"
+                    ? "var(--cel-state-err-line)"
+                    : decreeImpact.riskLevel === "elevated"
+                    ? "var(--cel-state-warn-line)"
+                    : "var(--cel-hairline)",
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => setImpactOpen((v) => !v)}
+                aria-expanded={impactOpen}
+                className="w-full px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-[var(--cel-hover)] transition"
+              >
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <GitBranch className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--cel-cyan)" }} />
+                  <span className="text-[11.5px] font-semibold text-[var(--cel-text-1)]">
+                    Decree Impact Preview
+                  </span>
+                  <StatusChip
+                    label={
+                      decreeImpact.isDefaultPipeline
+                        ? "DEFAULT 5-SHADE"
+                        : `CUSTOM ${decreeImpact.pipeline.length}-SHADE`
+                    }
+                    tone={decreeImpact.isDefaultPipeline ? "gold" : "cyan"}
+                    size="sm"
+                  />
+                  <StatusChip
+                    label={
+                      decreeImpact.riskLevel === "high"
+                        ? "HIGH RISK"
+                        : decreeImpact.riskLevel === "elevated"
+                        ? "ELEVATED"
+                        : "NOMINAL"
+                    }
+                    tone={
+                      decreeImpact.riskLevel === "high"
+                        ? "err"
+                        : decreeImpact.riskLevel === "elevated"
+                        ? "warn"
+                        : "ok"
+                    }
+                    size="sm"
+                  />
+                  {decreeImpact.exiledTakeoverShadeIds.length > 0 && (
+                    <StatusChip
+                      label={`${decreeImpact.exiledTakeoverShadeIds.length} Takeover`}
+                      tone="gold"
+                      size="sm"
+                    />
+                  )}
+                  {decreeImpact.rivalEdges.length > 0 && (
+                    <StatusChip
+                      label={`${decreeImpact.rivalEdges.length} Rival Handoff${decreeImpact.rivalEdges.length === 1 ? "" : "s"}`}
+                      tone="err"
+                      size="sm"
+                    />
+                  )}
+                  {decreeImpact.strippedAuthorityWarnings.length > 0 && (
+                    <StatusChip
+                      label={`${decreeImpact.strippedAuthorityWarnings.length} Stripped Auth`}
+                      tone="err"
+                      size="sm"
+                    />
+                  )}
+                  {decreeImpact.affectedConclaves.length > 0 && (
+                    <StatusChip
+                      label={`${decreeImpact.affectedConclaves.length} Conclave${decreeImpact.affectedConclaves.length === 1 ? "" : "s"}`}
+                      tone={decreeImpact.liveConclaveCount > 0 ? "gold" : "cyan"}
+                      size="sm"
+                    />
+                  )}
+                </div>
+                {impactOpen ? (
+                  <ChevronUp className="w-3.5 h-3.5 shrink-0 text-[var(--cel-text-3)]" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5 shrink-0 text-[var(--cel-text-3)]" />
+                )}
+              </button>
+
+              {impactOpen && (
+                <div
+                  className="px-3 pb-3 pt-2.5 border-t space-y-2.5"
+                  style={{ borderColor: "var(--cel-hairline)" }}
+                >
+                  {/* Stage Flow + Inline SVG Pairwise Handoff Connectors */}
+                  <div
+                    aria-label="Decree pipeline impact flow"
+                    className="flex items-stretch overflow-x-auto pb-1"
+                  >
+                    {decreeImpact.stages.map((stage, idx) => {
+                      const edge = idx > 0 ? decreeImpact.edges[idx - 1] : null;
+                      const actorVis = resolveEntityVisual(stage.effectiveActorId);
+                      const strokeColor =
+                        edge?.kind === "rival"
+                          ? "var(--cel-state-err)"
+                          : edge?.kind === "warm"
+                          ? "var(--cel-state-ok)"
+                          : "var(--cel-hairline-strong)";
+
+                      return (
+                        <div key={`${stage.shadeId}-${idx}`} className="flex items-center shrink-0">
+                          {edge && (
+                            <div
+                              className="flex flex-col items-center justify-center shrink-0 px-0.5"
+                              title={`Handoff ${edge.fromName} → ${edge.toName} · bond ${edge.label}${
+                                edge.kind === "rival"
+                                  ? " (rival friction)"
+                                  : edge.kind === "warm"
+                                  ? " (warm alignment)"
+                                  : ""
+                              }`}
+                            >
+                              <svg
+                                width="54"
+                                height="36"
+                                viewBox="0 0 54 36"
+                                fill="none"
+                                aria-label={`Handoff bond ${edge.fromName} to ${edge.toName}: ${edge.label}`}
+                              >
+                                <line
+                                  x1="2"
+                                  y1="20"
+                                  x2="45"
+                                  y2="20"
+                                  stroke={strokeColor}
+                                  strokeWidth={edge.kind === "rival" ? 2 : 1.5}
+                                  strokeDasharray={edge.kind === "rival" ? "3 2" : undefined}
+                                />
+                                <polygon points="44,16 52,20 44,24" fill={strokeColor} />
+                                {(edge.bondScore !== 0 || edge.takeoverBridged) && (
+                                  <text
+                                    x="27"
+                                    y="12"
+                                    textAnchor="middle"
+                                    fill={
+                                      edge.kind === "rival"
+                                        ? "var(--cel-state-err)"
+                                        : edge.kind === "warm"
+                                        ? "var(--cel-state-ok)"
+                                        : "var(--cel-text-3)"
+                                    }
+                                    fontSize="9.5"
+                                    fontFamily="var(--font-mono, monospace)"
+                                    fontWeight={edge.kind !== "neutral" ? 600 : 400}
+                                  >
+                                    {edge.bondScore !== 0 ? edge.label : "THR"}
+                                  </text>
+                                )}
+                              </svg>
+                            </div>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => selectShade(stage.shadeId, true)}
+                            title={
+                              stage.warnings.length > 0
+                                ? `${stage.shadeName} — ${stage.warnings.join(" • ")}`
+                                : `Inspect ${stage.shadeName} (${stage.disposition.label})`
+                            }
+                            className="min-w-[138px] max-w-[168px] p-2 rounded-[var(--cel-r-control)] border text-left space-y-1.5 transition hover:border-[var(--cel-cyan-line)]"
+                            style={{
+                              backgroundColor: stage.exiledTakeover
+                                ? "var(--cel-gold-soft)"
+                                : "var(--cel-surface)",
+                              borderColor: stage.exiledTakeover
+                                ? "var(--cel-gold-line)"
+                                : stage.complianceRisk === "high"
+                                ? "var(--cel-state-err-line)"
+                                : stage.complianceRisk === "elevated"
+                                ? "var(--cel-state-warn-line)"
+                                : "var(--cel-hairline)",
+                            }}
+                          >
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span className="text-[9.5px] font-mono tabular-nums text-[var(--cel-text-3)]">
+                                {String(idx + 1).padStart(2, "0")}
+                              </span>
+                              <div className="flex items-center gap-1 min-w-0 flex-1">
+                                <EntitySigil entityId={stage.effectiveActorId} size={11} className="shrink-0" />
+                                <span
+                                  className="text-[11px] font-semibold truncate"
+                                  style={{ color: actorVis.accentVar }}
+                                >
+                                  {stage.exiledTakeover ? stage.shortName : stage.shadeName}
+                                </span>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1">
+                              {stage.exiledTakeover ? (
+                                <StatusChip label="Throne Takeover" tone="gold" size="sm" />
+                              ) : (
+                                <StatusChip
+                                  label={stage.disposition.label}
+                                  tone={stage.disposition.tone as CelestiaTone}
+                                  size="sm"
+                                />
+                              )}
+                              {stage.sanctioned && (
+                                <StatusChip label="Sanctioned" tone="err" size="sm" />
+                              )}
+                              {stage.softCapState === "over" && (
+                                <StatusChip label="Over Cap" tone="warn" size="sm" />
+                              )}
+                              {stage.softCapState === "approaching" && (
+                                <StatusChip label="Near Cap" tone="warn" size="sm" />
+                              )}
+                              {stage.softCapState === "bypass" && (
+                                <StatusChip label="Bypass" tone="cyan" size="sm" />
+                              )}
+                            </div>
+
+                            {stage.matchedAuthorities.length > 0 && (
+                              <div className="flex flex-wrap gap-1 pt-0.5">
+                                {stage.matchedAuthorities.slice(0, 2).map((ma) => (
+                                  <span
+                                    key={ma.authority}
+                                    title={
+                                      ma.stripped
+                                        ? `Stripped — held by ${ma.holderLabel || ma.holder}`
+                                        : `Matched active authority: ${ma.authority}`
+                                    }
+                                    className={`inline-flex items-center gap-0.5 px-1 py-[1px] rounded-[var(--cel-r-chip)] border text-[9.5px] font-mono max-w-full truncate ${
+                                      ma.stripped ? "line-through" : ""
+                                    }`}
+                                    style={{
+                                      backgroundColor: ma.stripped
+                                        ? "var(--cel-state-err-soft)"
+                                        : "var(--cel-cyan-soft)",
+                                      borderColor: ma.stripped
+                                        ? "var(--cel-state-err-line)"
+                                        : "var(--cel-cyan-line)",
+                                      color: ma.stripped
+                                        ? "var(--cel-state-err)"
+                                        : "var(--cel-cyan)",
+                                    }}
+                                  >
+                                    {ma.stripped && <ShieldOff className="w-2.5 h-2.5 shrink-0" />}
+                                    <span className="truncate">{ma.authority}</span>
+                                  </span>
+                                ))}
+                                {stage.matchedAuthorities.length > 2 && (
+                                  <span className="text-[9.5px] font-mono text-[var(--cel-text-3)]">
+                                    +{stage.matchedAuthorities.length - 2}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Matched Authorities & Stripped Authority Warnings */}
+                  {decreeImpact.matchedAuthorities.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t" style={{ borderColor: "var(--cel-hairline)" }}>
+                      <span className="cel-telemetry mr-0.5">Authorities:</span>
+                      {decreeImpact.matchedAuthorities.map((ma) => (
+                        <button
+                          key={`${ma.shadeId}:${ma.authority}`}
+                          type="button"
+                          onClick={() => selectShade(ma.shadeId, true)}
+                          className="inline-flex items-center gap-1 px-1.5 py-[2px] rounded-[var(--cel-r-chip)] border text-[10px] font-mono transition hover:opacity-90"
+                          style={{
+                            backgroundColor: ma.stripped
+                              ? "var(--cel-state-err-soft)"
+                              : "var(--cel-elevated)",
+                            borderColor: ma.stripped
+                              ? "var(--cel-state-err-line)"
+                              : "var(--cel-cyan-line)",
+                            color: ma.stripped
+                              ? "var(--cel-state-err)"
+                              : "var(--cel-cyan)",
+                          }}
+                          title={
+                            ma.stripped
+                              ? `Stripped from ${resolveEntityVisual(ma.shadeId).name} — held by ${ma.holderLabel || ma.holder}`
+                              : `Active on ${resolveEntityVisual(ma.shadeId).name}`
+                          }
+                        >
+                          {ma.stripped && <ShieldOff className="w-2.5 h-2.5 shrink-0" />}
+                          <span className={ma.stripped ? "line-through" : ""}>{ma.authority}</span>
+                          {ma.stripped && ma.holderLabel && (
+                            <span className="no-underline opacity-85">→ {ma.holderLabel}</span>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Affected Live & Recent Conclaves */}
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t" style={{ borderColor: "var(--cel-hairline)" }}>
+                    <span className="cel-telemetry mr-0.5">Conclaves:</span>
+                    {decreeImpact.affectedConclaves.length === 0 ? (
+                      <span className="text-[10.5px] font-mono text-[var(--cel-text-3)]">
+                        No overlapping live or cached conclaves
+                      </span>
+                    ) : (
+                      <>
+                        {decreeImpact.affectedConclaves.slice(0, 6).map((c) => (
+                          <button
+                            key={c.meetingId}
+                            type="button"
+                            onClick={() => openCelestiaTab("conclaves", "", c.meetingId)}
+                            className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--cel-r-chip)] border text-[10px] font-mono transition max-w-[260px] hover:border-[var(--cel-cyan-line)]"
+                            style={{
+                              backgroundColor: c.isLive
+                                ? "var(--cel-gold-soft)"
+                                : "var(--cel-elevated)",
+                              borderColor: c.isLive
+                                ? "var(--cel-gold-line)"
+                                : "var(--cel-hairline)",
+                              color: c.isLive ? "var(--cel-gold)" : "var(--cel-text-2)",
+                            }}
+                            title={`${c.topic} (${c.status}) — jump to Conclave`}
+                          >
+                            {c.isLive && (
+                              <span className="inline-flex items-center gap-0.5 font-semibold shrink-0">
+                                <Radio className="w-2.5 h-2.5" />
+                                LIVE
+                              </span>
+                            )}
+                            <span className="inline-flex items-center -space-x-0.5 shrink-0">
+                              {c.overlappingShadeIds.slice(0, 3).map((sid) => (
+                                <EntitySigil key={sid} entityId={sid} size={10} />
+                              ))}
+                            </span>
+                            <span className="truncate">{c.topic}</span>
+                            {c.pendingAccord && (
+                              <span
+                                className="px-1 rounded-[2px] text-[9px] shrink-0"
+                                style={{
+                                  backgroundColor: "var(--cel-state-warn-soft)",
+                                  color: "var(--cel-state-warn)",
+                                }}
+                              >
+                                Accord
+                              </span>
+                            )}
+                          </button>
+                        ))}
+                        {decreeImpact.affectedConclaves.length > 6 && (
+                          <span className="text-[10px] font-mono text-[var(--cel-text-3)]">
+                            +{decreeImpact.affectedConclaves.length - 6}
+                          </span>
+                        )}
+                      </>
+                    )}
+                  </div>
+
+                  {/* Governance, Autonomy & Crown Gates */}
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t" style={{ borderColor: "var(--cel-hairline)" }}>
+                    <span className="cel-telemetry mr-0.5">Governance:</span>
+                    {decreeImpact.governance.gates.map((gate) => (
+                      <StatusChip
+                        key={gate.id}
+                        label={
+                          gate.id.startsWith("restraint_")
+                            ? gate.label
+                            : `${gate.label}: ${gate.value}`
+                        }
+                        tone={gate.tone as CelestiaTone}
+                        size="sm"
+                        title={gate.detail}
+                      />
+                    ))}
+                    {decreeImpact.governance.activeRestraintsCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => openCelestiaTab("parliament")}
+                        className="inline-flex items-center gap-1 px-1.5 py-[2px] rounded-[var(--cel-r-chip)] border text-[10px] font-mono transition hover:border-[var(--cel-gold-line)]"
+                        style={{
+                          borderColor: "var(--cel-hairline)",
+                          color: "var(--cel-gold)",
+                          backgroundColor: "var(--cel-gold-soft)",
+                        }}
+                      >
+                        Parliament ({decreeImpact.governance.activeRestraintsCount})
+                        <ArrowRight className="w-2.5 h-2.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -1307,30 +1727,83 @@ export function ThroneWorkspace({
                   No Edicts issued yet.
                 </div>
               ) : (
-                filteredEdicts.map((e) => (
-                  <div
-                    key={e.id}
-                    className="p-2.5 rounded-[var(--cel-r-control)] border flex items-start gap-2.5"
-                    style={{
-                      backgroundColor: "var(--cel-void)",
-                      borderColor: "var(--cel-hairline)",
-                    }}
-                  >
-                    <EntitySigil
-                      entityId={e.shade_id || "heavenly_principles"}
-                      size={13}
-                      className="mt-0.5 shrink-0"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[11.5px] text-[var(--cel-text-1)]">
+                filteredEdicts.map((e) => {
+                  const lineage = buildEdictImpactLineage(e, shades);
+                  const showReason =
+                    Boolean(e.reason?.trim()) &&
+                    !e.proclamation.toLowerCase().includes(String(e.reason || "").trim().toLowerCase());
+                  return (
+                    <div
+                      key={e.id}
+                      className="p-2.5 rounded-[var(--cel-r-control)] border space-y-1.5"
+                      style={{
+                        backgroundColor: "var(--cel-void)",
+                        borderColor: "var(--cel-hairline)",
+                      }}
+                    >
+                      <div
+                        aria-label="Edict target-effect lineage"
+                        className="flex flex-wrap items-center gap-1"
+                      >
+                        {lineage.chips.map((chip, ci) => (
+                          <div
+                            key={`${e.id}-${chip.kind}-${ci}`}
+                            className="inline-flex items-center gap-1"
+                          >
+                            {ci > 0 && (
+                              <ArrowRight className="w-2.5 h-2.5 shrink-0 text-[var(--cel-text-4)]" />
+                            )}
+                            {chip.clickableShadeId ? (
+                              <button
+                                type="button"
+                                onClick={() => selectShade(chip.clickableShadeId!, true)}
+                                className="inline-flex items-center gap-1 px-1.5 py-[2px] rounded-[var(--cel-r-chip)] border text-[10px] font-mono transition hover:border-[var(--cel-cyan-line)]"
+                                style={{
+                                  backgroundColor:
+                                    chip.kind === "transfer"
+                                      ? "var(--cel-iris-soft)"
+                                      : "var(--cel-cyan-soft)",
+                                  borderColor:
+                                    chip.kind === "transfer"
+                                      ? "var(--cel-iris-line)"
+                                      : "var(--cel-cyan-line)",
+                                  color: "var(--cel-text-1)",
+                                }}
+                                title={`Inspect ${chip.label}`}
+                              >
+                                {chip.entityId && <EntitySigil entityId={chip.entityId} size={10} />}
+                                <span>{chip.label}</span>
+                              </button>
+                            ) : (
+                              <span className="inline-flex items-center gap-1">
+                                {chip.entityId && chip.kind === "source" && (
+                                  <EntitySigil entityId={chip.entityId} size={10} />
+                                )}
+                                <StatusChip
+                                  label={chip.label}
+                                  tone={chip.tone as CelestiaTone}
+                                  mono={chip.kind !== "effect"}
+                                  size="sm"
+                                />
+                              </span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                      <div className="text-[11.5px] text-[var(--cel-text-1)] leading-snug">
                         {e.proclamation}
                       </div>
-                      <div className="text-[10px] font-mono text-[var(--cel-text-4)] mt-0.5">
+                      {showReason && (
+                        <div className="text-[10.5px] text-[var(--cel-text-2)] italic">
+                          Reason: {e.reason}
+                        </div>
+                      )}
+                      <div className="text-[10px] font-mono text-[var(--cel-text-4)]">
                         {e.id} · {e.action} · {e.ts}
                       </div>
                     </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>
