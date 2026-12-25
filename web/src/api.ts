@@ -680,6 +680,46 @@ export const api = {
       body: JSON.stringify(payload),
       ...opts,
     }),
+  rsiConveyorStatus: (opts?: ReqOpts) =>
+    req<{ ok: boolean; conveyor?: import("./types").ArchitectConveyorStatus }>("/api/rsi/conveyor", opts),
+  rsiConveyorConfig: (
+    payload: {
+      enabled?: boolean;
+      auto_refill?: boolean;
+      auto_drain?: boolean;
+      architect_shade_id?: string;
+      scope_mode?: string;
+      low_watermark?: number;
+      high_watermark?: number;
+      max_parallel_per_wave?: number;
+      reset_circuit_breaker?: boolean;
+    },
+    opts?: ReqOpts
+  ) =>
+    req<{ ok: boolean; conveyor?: import("./types").ArchitectConveyorStatus }>("/api/rsi/conveyor/config", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+      ...opts,
+    }),
+  rsiConveyorRefill: (payload: { async_mode?: boolean } = { async_mode: true }, opts?: ReqOpts) =>
+    req<{ ok: boolean; accepted?: boolean; result?: Record<string, unknown>; conveyor?: import("./types").ArchitectConveyorStatus }>(
+      "/api/rsi/conveyor/refill",
+      { method: "POST", body: JSON.stringify(payload), ...opts }
+    ),
+  rsiConveyorDrain: (opts?: ReqOpts) =>
+    req<{ ok: boolean; result?: Record<string, unknown>; conveyor?: import("./types").ArchitectConveyorStatus }>(
+      "/api/rsi/conveyor/drain",
+      { method: "POST", body: JSON.stringify({}), ...opts }
+    ),
+  rsiConveyorManageItem: (
+    itemId: number,
+    payload: { action: "prioritize" | "dismiss" | "retry"; priority?: number },
+    opts?: ReqOpts
+  ) =>
+    req<{ ok: boolean; result?: Record<string, unknown>; conveyor?: import("./types").ArchitectConveyorStatus }>(
+      `/api/rsi/conveyor/items/${itemId}`,
+      { method: "POST", body: JSON.stringify(payload), ...opts }
+    ),
   immuneStatus: (opts?: ReqOpts) => req<{ ok: boolean; status?: Record<string, unknown> }>("/api/immune/status", opts),
   immuneHealNow: (payload: { run_id?: string; async_mode?: boolean } = {}, opts?: ReqOpts) =>
     req<{

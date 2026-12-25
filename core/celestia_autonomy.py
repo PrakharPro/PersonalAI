@@ -723,6 +723,7 @@ class CelestiaAutonomyEngine:
         self._memory = memory
         self._rsi_orchestrator = rsi_orchestrator
         self._rsi_deployer = rsi_deployer
+        self._architect_conveyor: Any = None
         self._project_orchestrator = project_orchestrator
         self._skill_manager = skill_manager
         self._subagent_manager = subagent_manager
@@ -937,6 +938,30 @@ class CelestiaAutonomyEngine:
         if self._repo_root and self._repo_root.is_dir():
             return str(self._repo_root)
         return ""
+
+    def set_architect_conveyor(self, conveyor: Any) -> None:
+        self._architect_conveyor = conveyor
+
+    def _resolve_architect_conveyor(self) -> Any:
+        if self._architect_conveyor is not None:
+            return self._architect_conveyor
+        return self._resolve(None, "architect_conveyor")
+
+    def _active_architect_shade_id(self) -> str | None:
+        conv = self._resolve_architect_conveyor()
+        if conv is None:
+            return None
+        cfg = getattr(conv, "config", None)
+        if cfg is not None and not bool(getattr(cfg, "enabled", False)):
+            return None
+        sid = str(getattr(conv, "architect_shade_id", "") or "").strip().lower()
+        return sid if sid in SHADE_IDS else None
+
+    def _is_conveyor_draining(self) -> bool:
+        conv = self._resolve_architect_conveyor()
+        if conv is None or not callable(getattr(conv, "is_auto_drain_active", None)):
+            return False
+        return bool(conv.is_auto_drain_active())
 
     def _build_tool_ctx(self, *, workspace_path: str = "", thread_id: str = "celestia_autonomy") -> ToolContext:
         eff_ws = self._resolve_effective_workspace(workspace_path)
@@ -1180,13 +1205,13 @@ class CelestiaAutonomyEngine:
                 }
             )
 
-        # 0b. Open RSI backlog execution -> Naberius (life)
+        # 0b. Open RSI backlog execution -> Naberius (life) (deferred when 24/7 Architect Conveyor is draining)
         orch_busy = bool(
             rsi_orch is not None
             and callable(getattr(rsi_orch, "is_busy", None))
             and rsi_orch.is_busy()
         )
-        if open_backlog and not orch_busy:
+        if open_backlog and not orch_busy and not self._is_conveyor_draining():
             bi = open_backlog[0]
             bid = bi.get("id")
             btitle = str(bi.get("title") or "RSI upgrade")[:95]
@@ -1333,7 +1358,7 @@ class CelestiaAutonomyEngine:
                         "score": 82,
                     }
                 )
-            if mem is not None and (
+            if mem is not None and not self._active_architect_shade_id() and (
                 self._last_arch_scout_mono == 0.0 or (now_mono_sig - self._last_arch_scout_mono) >= self._discovery_cooldown_s
             ):
                 signals["reason"].append(
@@ -1468,6 +1493,8 @@ class CelestiaAutonomyEngine:
             except Exception:
                 pass
 
+        arch_exempt_sid = self._active_architect_shade_id()
+
         # 9. Token Soft-Cap Watch -> Gremory (economy)
         #    Trigger whenever a sibling crosses their soft cap (or burns another +150K over cap
         #    since Gremory's last pulse) — never gated on advisories_count == 0 because
@@ -1475,7 +1502,7 @@ class CelestiaAutonomyEngine:
         try:
             sh_map = self._hp.get_status().get("shades") or {}
             for sid, sh_info in sh_map.items():
-                if sid == "economy" or not isinstance(sh_info, Mapping):
+                if sid == "economy" or sid == arch_exempt_sid or not isinstance(sh_info, Mapping):
                     continue
                 sc = sh_info.get("soft_cap") or {}
                 used = int(sc.get("daily_used_tokens") or 0)
@@ -1528,7 +1555,7 @@ class CelestiaAutonomyEngine:
                 sorted_b = sorted(peer_burns)
                 median_b = sorted_b[len(sorted_b) // 2] if sorted_b else 0
                 for sid, sh_info in sh_map_g.items():
-                    if sid == "economy" or not isinstance(sh_info, Mapping) or sh_info.get("status") == "exiled":
+                    if sid == "economy" or sid == arch_exempt_sid or not isinstance(sh_info, Mapping) or sh_info.get("status") == "exiled":
                         continue
                     used_g = int(((sh_info.get("soft_cap") or {}).get("daily_used_tokens") or 0))
                     already_sanc = bool(
@@ -1613,7 +1640,7 @@ class CelestiaAutonomyEngine:
             if parl is not None and hasattr(parl, "evaluate_political_calculus"):
                 now_mono = time.monotonic()
                 for sid, sh_info in sh_map_r.items():
-                    if not isinstance(sh_info, Mapping) or sh_info.get("status") == "exiled":
+                    if sid == arch_exempt_sid or not isinstance(sh_info, Mapping) or sh_info.get("status") == "exiled":
                         continue
                     if sid == "economy" and int(sh_info.get("merit_score") or 80) > 55:
                         continue
@@ -1700,7 +1727,7 @@ class CelestiaAutonomyEngine:
                     b for b in (parl.get_status().get("bills") or []) if b.get("status") == "vetoed_by_throne"
                 ]
                 for sid, sh_info in sh_map_r.items():
-                    if sid == "economy" or not isinstance(sh_info, Mapping) or sh_info.get("status") == "exiled":
+                    if sid == "economy" or sid == arch_exempt_sid or not isinstance(sh_info, Mapping) or sh_info.get("status") == "exiled":
                         continue
                     st_val = str(sh_info.get("status") or "active")
                     resent = int(sh_info.get("resentment") or 0)
@@ -1728,6 +1755,12 @@ class CelestiaAutonomyEngine:
                         )
         except Exception:
             pass
+
+        if arch_exempt_sid and arch_exempt_sid in signals:
+            signals[arch_exempt_sid] = [
+                s for s in signals[arch_exempt_sid]
+                if not bool(s.get("political_only")) and str(s.get("kind") or "") not in _POLITICAL_SIGNAL_KINDS
+            ]
 
         return signals
 
@@ -2025,10 +2058,13 @@ class CelestiaAutonomyEngine:
             )
         )
 
+        arch_exempt_conclave = self._active_architect_shade_id()
         # 0. Strategic Political Calculus Step 3: lobby exact swing voters (rate-limited by "Earn Your Drama")
         if political_conclave_allowed:
             lobby_candidates: list[tuple[int, str, dict[str, Any]]] = []
             for sid in active:
+                if sid == arch_exempt_conclave:
+                    continue
                 for sig in signals.get(sid, []):
                     if sig.get("kind") == "political_lobby_conclave":
                         lobby_candidates.append((int(sig.get("score") or 0), sid, sig))
@@ -2039,7 +2075,7 @@ class CelestiaAutonomyEngine:
                 invitees: list[str] = []
                 for raw_v in raw_swings:
                     v_id = _resolve_shade_token(str(raw_v))
-                    if v_id and v_id in active and v_id != caller and v_id not in invitees:
+                    if v_id and v_id in active and v_id != caller and v_id != arch_exempt_conclave and v_id not in invitees:
                         invitees.append(v_id)
                     if len(invitees) >= 2:
                         break
@@ -2107,8 +2143,10 @@ class CelestiaAutonomyEngine:
         if political_conclave_allowed:
             worst_pair: tuple[int, str, str] = (999, active[0], active[1])
             for a in active:
+                if a == arch_exempt_conclave:
+                    continue
                 for b in active:
-                    if a == b:
+                    if a == b or b == arch_exempt_conclave:
                         continue
                     bond = int((status_map[a].get("bonds") or {}).get(b, 0))
                     if bond < worst_pair[0]:

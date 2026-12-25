@@ -733,6 +733,7 @@ async def run_backend(
 
     rsi_merge_queue: LocalMergeQueue | None = None
     autonomous_rsi_daemon: AutonomousRSIDaemon | None = None
+    architect_conveyor: Any = None
     if rsi_orchestrator is not None and rsi_deployer is not None and memory_store is not None:
         rsi_merge_queue = LocalMergeQueue(
             repo_root=PROJECT_ROOT,
@@ -757,6 +758,26 @@ async def run_backend(
             config=rsi_config,
         )
         setattr(state, "autonomous_rsi_daemon", autonomous_rsi_daemon)
+        from core.rsi.conveyor import ArchitectConveyorDaemon
+
+        architect_conveyor = ArchitectConveyorDaemon(
+            repo_root=PROJECT_ROOT,
+            memory=memory_store,
+            orchestrator=rsi_orchestrator,
+            brain=brain,
+            heavenly_principles=heavenly_principles,
+            tool_registry=tool_registry,
+            bus=bus,
+            state=state,
+            celestia_autonomy=celestia_autonomy,
+            simulation_arena=simulation_arena,
+            user_twin=user_twin,
+            indexer=knowledge_indexer,
+            project_orchestrator=project_orchestrator,
+        )
+        setattr(state, "architect_conveyor", architect_conveyor)
+        if hasattr(celestia_autonomy, "set_architect_conveyor"):
+            celestia_autonomy.set_architect_conveyor(architect_conveyor)
 
     worker: BackgroundWorker | None = None
     if memory_store is not None:
@@ -901,6 +922,8 @@ async def run_backend(
         await steward_engine.start()
         if autonomous_rsi_daemon is not None:
             await autonomous_rsi_daemon.start()
+        if architect_conveyor is not None:
+            await architect_conveyor.start()
         start_gui_kill_hotkey(bus=bus)
         if worker is not None:
             bus.subscribe(
@@ -1160,6 +1183,8 @@ async def run_backend(
             await worker.stop()
         if project_orchestrator is not None:
             await project_orchestrator.stop()
+        if architect_conveyor is not None:
+            await architect_conveyor.stop()
         if autonomous_rsi_daemon is not None:
             await autonomous_rsi_daemon.stop()
         if rsi_merge_queue is not None:

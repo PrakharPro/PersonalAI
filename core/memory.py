@@ -220,6 +220,7 @@ VALID_RSI_CAMPAIGN_STATUSES: tuple[str, ...] = (
 VALID_RSI_BACKLOG_STATUSES: tuple[str, ...] = (
     "open",
     "in_progress",
+    "blocked",
     "resolved",
     "dismissed",
 )
@@ -1585,7 +1586,7 @@ class MemoryStore:
                     source               TEXT NOT NULL DEFAULT 'code_audit',
                     priority             INTEGER NOT NULL DEFAULT 5 CHECK (priority BETWEEN 1 AND 10),
                     status               TEXT NOT NULL DEFAULT 'open' CHECK (status IN (
-                        'open', 'in_progress', 'resolved', 'dismissed'
+                        'open', 'in_progress', 'blocked', 'resolved', 'dismissed'
                     )),
                     title                TEXT NOT NULL,
                     problem_statement    TEXT NOT NULL DEFAULT '',
@@ -1883,6 +1884,56 @@ class MemoryStore:
                         "CREATE INDEX IF NOT EXISTS idx_memories_scope_pinned "
                         "ON memories(is_deleted, valid_to, pinned DESC, scope)"
                     )
+                    # Upgrade legacy rsi_backlog CHECK constraint to include 'blocked' (2-strike quarantine)
+                    bl_row = conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'rsi_backlog'"
+                    ).fetchone()
+                    bl_sql = str(bl_row["sql"] or "") if bl_row is not None else ""
+                    if bl_sql and "'blocked'" not in bl_sql.lower():
+                        conn.execute("DROP TABLE IF EXISTS _rsi_backlog_old")
+                        conn.execute("ALTER TABLE rsi_backlog RENAME TO _rsi_backlog_old")
+                        conn.execute(
+                            """
+                            CREATE TABLE rsi_backlog (
+                                id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+                                created_at           TEXT NOT NULL,
+                                updated_at           TEXT NOT NULL,
+                                fingerprint          TEXT NOT NULL UNIQUE,
+                                source               TEXT NOT NULL DEFAULT 'code_audit',
+                                priority             INTEGER NOT NULL DEFAULT 5 CHECK (priority BETWEEN 1 AND 10),
+                                status               TEXT NOT NULL DEFAULT 'open' CHECK (status IN (
+                                    'open', 'in_progress', 'blocked', 'resolved', 'dismissed'
+                                )),
+                                title                TEXT NOT NULL,
+                                problem_statement    TEXT NOT NULL DEFAULT '',
+                                suggested_files_json TEXT NOT NULL DEFAULT '[]',
+                                evidence_json        TEXT NOT NULL DEFAULT '{}',
+                                occurrence_count     INTEGER NOT NULL DEFAULT 1,
+                                linked_run_id        INTEGER NULL
+                            )
+                            """
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO rsi_backlog (
+                                id, created_at, updated_at, fingerprint, source, priority, status,
+                                title, problem_statement, suggested_files_json, evidence_json,
+                                occurrence_count, linked_run_id
+                            )
+                            SELECT
+                                id, created_at, updated_at, fingerprint, source, priority, status,
+                                title, problem_statement, suggested_files_json, evidence_json,
+                                occurrence_count, linked_run_id
+                            FROM _rsi_backlog_old
+                            """
+                        )
+                        conn.execute("DROP TABLE _rsi_backlog_old")
+                        conn.execute(
+                            """
+                            CREATE INDEX IF NOT EXISTS idx_rsi_backlog_status_prio
+                                ON rsi_backlog(status, priority DESC, updated_at DESC)
+                            """
+                        )
                     # Upgrade legacy memories_fts tokenizer/columns if needed
                     mfts_row = conn.execute(
                         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memories_fts'"
@@ -5019,16 +5070,38 @@ class MemoryStore:
             if existing is not None:
                 new_prio = max(int(existing["priority"]), eff_prio)
                 new_count = int(existing["occurrence_count"] or 1) + 1
-                new_status = "open" if str(existing["status"]) == "dismissed" else str(existing["status"])
+                ex_status = str(existing["status"])
+                new_status = "open" if ex_status == "dismissed" else ex_status
+                try:
+                    ex_ev = json.loads(str(existing["evidence_json"] or "{}"))
+                    if not isinstance(ex_ev, dict):
+                        ex_ev = {}
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    ex_ev = {}
+                merged_ev = {**ex_ev, **dict(evidence or {})}
+                merged_ev_json = json.dumps(merged_ev, ensure_ascii=True, sort_keys=True)
+                has_new_files = bool([str(f) for f in suggested_files if str(f).strip()])
                 conn.execute(
                     """
                     UPDATE rsi_backlog
                     SET updated_at = ?, priority = ?, occurrence_count = ?, status = ?,
                         problem_statement = CASE WHEN ? != '' THEN ? ELSE problem_statement END,
+                        suggested_files_json = CASE WHEN ? THEN ? ELSE suggested_files_json END,
                         evidence_json = ?
                     WHERE id = ?
                     """,
-                    (now_iso, new_prio, new_count, new_status, clean_prob, clean_prob, ev_json, int(existing["id"])),
+                    (
+                        now_iso,
+                        new_prio,
+                        new_count,
+                        new_status,
+                        clean_prob,
+                        clean_prob,
+                        1 if has_new_files else 0,
+                        files_json,
+                        merged_ev_json,
+                        int(existing["id"]),
+                    ),
                 )
                 row = conn.execute("SELECT * FROM rsi_backlog WHERE id = ?", (int(existing["id"]),)).fetchone()
             else:
@@ -5083,6 +5156,9 @@ class MemoryStore:
         status: Any = _RSI_UNSET,
         priority: Any = _RSI_UNSET,
         linked_run_id: Any = _RSI_UNSET,
+        evidence: Any = _RSI_UNSET,
+        suggested_files: Any = _RSI_UNSET,
+        problem_statement: Any = _RSI_UNSET,
         now: float | int | datetime | str | None = None,
     ) -> dict[str, Any] | None:
         now_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
@@ -5100,6 +5176,17 @@ class MemoryStore:
         if linked_run_id is not _RSI_UNSET:
             sets.append("linked_run_id = ?")
             params.append(None if linked_run_id is None else int(linked_run_id))
+        if evidence is not _RSI_UNSET:
+            ev_dict = dict(evidence) if isinstance(evidence, Mapping) else {}
+            sets.append("evidence_json = ?")
+            params.append(json.dumps(ev_dict, ensure_ascii=True, sort_keys=True))
+        if suggested_files is not _RSI_UNSET:
+            f_list = [str(f).strip() for f in (suggested_files or ()) if str(f).strip()][:20]
+            sets.append("suggested_files_json = ?")
+            params.append(json.dumps(f_list, ensure_ascii=True))
+        if problem_statement is not _RSI_UNSET:
+            sets.append("problem_statement = ?")
+            params.append(str(problem_statement or "").strip()[:4000])
         params.append(int(item_id))
         with self._write_tx() as conn:
             cur = conn.execute(
@@ -5110,6 +5197,42 @@ class MemoryStore:
                 return None
             row = conn.execute("SELECT * FROM rsi_backlog WHERE id = ?", (int(item_id),)).fetchone()
         return self._row_to_rsi_backlog_dict(row) if row is not None else None
+
+    def recover_orphaned_in_progress_backlog(
+        self,
+        active_run_ids: Sequence[int] = (),
+        *,
+        now: float | int | datetime | str | None = None,
+    ) -> int:
+        """Reset `in_progress` backlog items whose linked RSI run is not active (or mark resolved if merged)."""
+        active_set = {int(r) for r in active_run_ids if not isinstance(r, bool)}
+        now_iso = _format_utc_iso(_to_utc_datetime(now, self._clock))
+        recovered = 0
+        with self._write_tx() as conn:
+            rows = conn.execute(
+                "SELECT id, linked_run_id FROM rsi_backlog WHERE status = 'in_progress'"
+            ).fetchall()
+            for r in rows:
+                bid = int(r["id"])
+                lrid = int(r["linked_run_id"]) if r["linked_run_id"] is not None else None
+                if lrid is not None and lrid in active_set:
+                    continue
+                target_status = "open"
+                keep_run_id = None
+                if lrid is not None:
+                    run_row = conn.execute(
+                        "SELECT status FROM rsi_runs WHERE id = ?",
+                        (lrid,),
+                    ).fetchone()
+                    if run_row is not None and str(run_row["status"] or "").lower() == "merged":
+                        target_status = "resolved"
+                        keep_run_id = lrid
+                conn.execute(
+                    "UPDATE rsi_backlog SET status = ?, linked_run_id = ?, updated_at = ? WHERE id = ?",
+                    (target_status, keep_run_id, now_iso, bid),
+                )
+                recovered += 1
+        return recovered
 
     def render_rsi_backlog_markdown(self, target_path: Path | str) -> None:
         items = self.list_rsi_backlog(limit=60)

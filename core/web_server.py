@@ -6187,6 +6187,13 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         except Exception:
             pass
 
+        conveyor_inst = getattr(wctx.state, "architect_conveyor", None) if wctx.state is not None else None
+        conveyor_st = (
+            await asyncio.to_thread(conveyor_inst.get_status)
+            if (conveyor_inst is not None and hasattr(conveyor_inst, "get_status"))
+            else None
+        )
+
         darwinian = {
             "open_backlog_count": open_backlog_count,
             "open_backlog": open_backlog_rows,
@@ -6198,6 +6205,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             "last_royal_tribunal": list(auto_st.get("last_royal_tribunal") or []),
             "rag_chunks": rag_chunks,
             "rag_files": rag_files,
+            "conveyor": conveyor_st,
         }
 
         return JSONResponse(
@@ -7753,6 +7761,76 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         )
         return JSONResponse({"ok": True, "stats": _to_jsonable(stats)})
 
+    async def api_rsi_conveyor_get(_request: Request) -> JSONResponse:
+        conv = getattr(wctx.state, "architect_conveyor", None) if wctx.state is not None else None
+        if conv is None or not hasattr(conv, "get_status"):
+            return JSONResponse({"ok": False, "error": "Grand Architect conveyor unavailable"}, status_code=503)
+        st = await asyncio.to_thread(conv.get_status)
+        return JSONResponse({"ok": True, "conveyor": _to_jsonable(st)})
+
+    async def api_rsi_conveyor_config(request: Request) -> JSONResponse:
+        conv = getattr(wctx.state, "architect_conveyor", None) if wctx.state is not None else None
+        if conv is None or not hasattr(conv, "update_config"):
+            return JSONResponse({"ok": False, "error": "Grand Architect conveyor unavailable"}, status_code=503)
+        body = await _json_body(request)
+        kw: dict[str, Any] = {}
+        for k in (
+            "enabled",
+            "auto_refill",
+            "auto_drain",
+            "architect_shade_id",
+            "scope_mode",
+            "low_watermark",
+            "high_watermark",
+            "max_parallel_per_wave",
+            "reset_circuit_breaker",
+        ):
+            if k in body and body[k] is not None:
+                kw[k] = body[k]
+        try:
+            st = await asyncio.to_thread(conv.update_config, **kw)
+            return JSONResponse({"ok": True, "conveyor": _to_jsonable(st)})
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def api_rsi_conveyor_refill(request: Request) -> JSONResponse:
+        conv = getattr(wctx.state, "architect_conveyor", None) if wctx.state is not None else None
+        if conv is None or not hasattr(conv, "run_architect_refill"):
+            return JSONResponse({"ok": False, "error": "Grand Architect conveyor unavailable"}, status_code=503)
+        body = await _json_body(request)
+        async_mode = bool(body.get("async_mode", True))
+        if async_mode and hasattr(conv, "_spawn_bg"):
+            conv._spawn_bg(conv.run_architect_refill(force=True), name="api.conveyor_refill")
+            st = await asyncio.to_thread(conv.get_status)
+            return JSONResponse({"ok": True, "accepted": True, "conveyor": _to_jsonable(st)}, status_code=202)
+        res = await conv.run_architect_refill(force=True)
+        st = await asyncio.to_thread(conv.get_status)
+        return JSONResponse({"ok": bool(res.get("ok", True)), "result": _to_jsonable(res), "conveyor": _to_jsonable(st)})
+
+    async def api_rsi_conveyor_drain(_request: Request) -> JSONResponse:
+        conv = getattr(wctx.state, "architect_conveyor", None) if wctx.state is not None else None
+        if conv is None or not hasattr(conv, "drain_next_wave"):
+            return JSONResponse({"ok": False, "error": "Grand Architect conveyor unavailable"}, status_code=503)
+        res = await conv.drain_next_wave(force=True)
+        st = await asyncio.to_thread(conv.get_status)
+        return JSONResponse({"ok": bool(res.get("ok", True)), "result": _to_jsonable(res), "conveyor": _to_jsonable(st)})
+
+    async def api_rsi_conveyor_item(request: Request) -> JSONResponse:
+        conv = getattr(wctx.state, "architect_conveyor", None) if wctx.state is not None else None
+        if conv is None or not hasattr(conv, "manage_item"):
+            return JSONResponse({"ok": False, "error": "Grand Architect conveyor unavailable"}, status_code=503)
+        try:
+            item_id = int(request.path_params.get("item_id", "0"))
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "Invalid item_id"}, status_code=400)
+        body = await _json_body(request)
+        action = str(body.get("action") or "").strip().lower()
+        prio = body.get("priority")
+        res = await conv.manage_item(item_id, action, priority=int(prio) if prio is not None else None)
+        st = await asyncio.to_thread(conv.get_status)
+        code = 200 if res.get("ok") else 400
+        return JSONResponse({"ok": bool(res.get("ok")), "result": _to_jsonable(res), "conveyor": _to_jsonable(st)}, status_code=code)
+
     routes: list[Any] = [
         Route("/api/health", api_health, methods=["GET"]),
         Route("/api/bootstrap", api_bootstrap, methods=["GET"]),
@@ -7919,6 +7997,11 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/events", api_events_ingress, methods=["POST"]),
         Route("/api/runs", api_runs, methods=["GET"]),
         Route("/api/rsi/overview", api_rsi_overview, methods=["GET"]),
+        Route("/api/rsi/conveyor", api_rsi_conveyor_get, methods=["GET"]),
+        Route("/api/rsi/conveyor/config", api_rsi_conveyor_config, methods=["PATCH"]),
+        Route("/api/rsi/conveyor/refill", api_rsi_conveyor_refill, methods=["POST"]),
+        Route("/api/rsi/conveyor/drain", api_rsi_conveyor_drain, methods=["POST"]),
+        Route("/api/rsi/conveyor/items/{item_id}", api_rsi_conveyor_item, methods=["POST"]),
         Route("/api/projects/runs/{run_id}/logs", api_project_run_logs, methods=["GET"]),
         Route("/api/projects/runs/{run_id}/diff", api_project_run_diff, methods=["GET"]),
         Route("/api/rsi/runs/{run_id}/diff", api_rsi_run_diff, methods=["GET"]),

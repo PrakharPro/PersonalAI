@@ -212,6 +212,20 @@ export interface CelestiaSlice {
   startSentinelBenchmark: () => Promise<string | null>;
   setOuroborosNotice: (msg: string | null) => void;
   updateOuroborosConfig: (patch: { enabled?: boolean; cadence_s?: number }) => Promise<void>;
+  updateConveyorConfig: (patch: {
+    enabled?: boolean;
+    auto_refill?: boolean;
+    auto_drain?: boolean;
+    architect_shade_id?: string;
+    scope_mode?: string;
+    low_watermark?: number;
+    high_watermark?: number;
+    max_parallel_per_wave?: number;
+    reset_circuit_breaker?: boolean;
+  }) => Promise<void>;
+  triggerConveyorRefill: () => Promise<void>;
+  triggerConveyorDrain: () => Promise<void>;
+  manageConveyorItem: (itemId: number, action: "prioritize" | "dismiss" | "retry", priority?: number) => Promise<void>;
   setGovernorMode: (mode: string) => Promise<void>;
   saveGovernorBudget: (budgetUsd: number) => Promise<void>;
   startOversightAudit: (opts?: { trigger?: string; workspacePath?: string }) => Promise<string | null>;
@@ -2505,6 +2519,76 @@ export const createCelestiaSlice: StateCreator<WorkbenchStore, [], [], CelestiaS
         };
       });
       await api.ouroborosConfig(patch);
+      void get().refreshOuroboros(true);
+    },
+
+    updateConveyorConfig: async (patch) => {
+      const res = await api.rsiConveyorConfig(patch);
+      if (res.conveyor) {
+        set((s) => {
+          if (!s.ouroborosOverview) return s;
+          return {
+            ouroborosNotice: patch.reset_circuit_breaker
+              ? "24/7 Conveyor circuit-breaker reset and resumed."
+              : "Grand Architect Conveyor updated.",
+            ouroborosOverview: {
+              ...s.ouroborosOverview,
+              darwinian: { ...(s.ouroborosOverview.darwinian || {}), conveyor: res.conveyor },
+            },
+          };
+        });
+      }
+      void get().refreshOuroboros(true);
+    },
+
+    triggerConveyorRefill: async () => {
+      const res = await api.rsiConveyorRefill({ async_mode: true });
+      set((s) => ({
+        ouroborosNotice: "Grand Architect sweep dispatched — stocking Celestia-First blueprints...",
+        ...(s.ouroborosOverview && res.conveyor
+          ? {
+              ouroborosOverview: {
+                ...s.ouroborosOverview,
+                darwinian: { ...(s.ouroborosOverview.darwinian || {}), conveyor: res.conveyor },
+              },
+            }
+          : {}),
+      }));
+      void get().refreshOuroboros(true);
+    },
+
+    triggerConveyorDrain: async () => {
+      const res = await api.rsiConveyorDrain();
+      set((s) => ({
+        ouroborosNotice: res.ok
+          ? "Conveyor wave drain triggered."
+          : String((res.result as Record<string, unknown> | undefined)?.reason || "Conveyor drain skipped."),
+        ...(s.ouroborosOverview && res.conveyor
+          ? {
+              ouroborosOverview: {
+                ...s.ouroborosOverview,
+                darwinian: { ...(s.ouroborosOverview.darwinian || {}), conveyor: res.conveyor },
+              },
+            }
+          : {}),
+      }));
+      void get().refreshOuroboros(true);
+    },
+
+    manageConveyorItem: async (itemId, action, priority) => {
+      const res = await api.rsiConveyorManageItem(itemId, { action, ...(priority != null ? { priority } : {}) });
+      if (res.conveyor) {
+        set((s) => {
+          if (!s.ouroborosOverview) return s;
+          return {
+            ouroborosNotice: `Blueprint #${itemId}: ${action} applied.`,
+            ouroborosOverview: {
+              ...s.ouroborosOverview,
+              darwinian: { ...(s.ouroborosOverview.darwinian || {}), conveyor: res.conveyor },
+            },
+          };
+        });
+      }
       void get().refreshOuroboros(true);
     },
 

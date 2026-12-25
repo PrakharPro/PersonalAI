@@ -570,7 +570,7 @@ class RSIOrchestrator:
             if used_user >= self.config.max_user_rsi_runs_per_day:
                 return False, f"Daily user-requested RSI cap reached ({used_user}/{self.config.max_user_rsi_runs_per_day})."
 
-        if self.config.cooldown_minutes > 0:
+        if self.config.cooldown_minutes > 0 and src != "grand_architect_conveyor":
             latest_iso = await asyncio.to_thread(self.memory.latest_rsi_run_time)
             latest_dt = _parse_iso_utc(latest_iso)
             if latest_dt is not None:
@@ -1885,7 +1885,10 @@ class RSIOrchestrator:
                 src_norm = str(trigger_source or "user_request").strip().lower()
                 should_auto_land = (
                     (src_norm == "user_request" and bool(getattr(self.config, "land_user_requests_on_target_branch", True)))
-                    or (src_norm == "self_diagnosis" and bool(getattr(self.config, "land_autonomous_runs_on_target_branch", True)))
+                    or (
+                        src_norm in ("self_diagnosis", "grand_architect_conveyor")
+                        and bool(getattr(self.config, "land_autonomous_runs_on_target_branch", True))
+                    )
                 )
                 use_merge_queue = bool(should_auto_land and self.merge_queue is not None)
                 verify_fn = (
@@ -2215,7 +2218,9 @@ class RSIOrchestrator:
                             "slug": rsi_slug,
                             "status": rsi_finish_status,
                             "summary": rsi_finish_summary or run_title,
+                            "error": rsi_finish_summary if rsi_finish_status in ("failed", "rejected") else None,
                             "campaign_id": campaign_id,
+                            "backlog_id": backlog_id,
                             "builder_backend": builder_backend,
                             "thread_id": eff_tid,
                         },

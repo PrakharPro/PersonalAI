@@ -222,6 +222,24 @@ POLITICAL_ESCALATION_TOOLS: Final[frozenset[str]] = frozenset(
     }
 )
 
+GRAND_ARCHITECT_TOOLS: Final[frozenset[str]] = frozenset(
+    {
+        "fs_read",
+        "fs_list",
+        "fs_grep",
+        "code_search",
+        "code_outline",
+        "code_refs",
+        "self_inspect",
+        "rsi_backlog",
+        "rsi_inspect",
+        "rsi_list_runs",
+        "knowledge_query",
+        "user_twin_status",
+        "celestia_blackboard",
+    }
+)
+
 MAX_CHAMBER_TURNS: Final[int] = 40
 MAX_SOVEREIGN_MEMORIES: Final[int] = 25
 
@@ -935,8 +953,12 @@ class ScopedToolRegistry:
         self._meeting_id = str(meeting_id).strip() if meeting_id else None
 
     def _allowed_set(self) -> set[str]:
+        src_low = self._execution_source.lower()
+        if src_low == "grand_architect":
+            base_tools = getattr(self._base, "_tools", {}) or {}
+            return {name for name in GRAND_ARCHITECT_TOOLS if name in base_tools}
         allowed = set(self._hp.get_allowed_tools_for_shade(self.shade_id, self._base))
-        if self._execution_source.lower() == "political_escalation":
+        if src_low == "political_escalation":
             return allowed & POLITICAL_ESCALATION_TOOLS
         return allowed
 
@@ -1050,6 +1072,19 @@ class ScopedToolRegistry:
         auths = resolve_tool_authorities(clean, spec)
         ws_path = str(getattr(ctx, "active_workspace_path", "") or "").strip()
         mod_paths = self._extract_modified_paths(eff_args)
+        if self._execution_source.lower() == "grand_architect" and clean not in GRAND_ARCHITECT_TOOLS:
+            msg = (
+                f"GRAND_ARCHITECT_SCOPE_DENIED: Tool '{clean}' is not permitted in the read-only grand_architect lane "
+                f"(allowed: {', '.join(sorted(GRAND_ARCHITECT_TOOLS))})."
+            )
+            await self._base.log_denial(clean, ToolTier.BLOCKED, msg, ctx)
+            return ToolResult(
+                ok=False,
+                denied=True,
+                tier=ToolTier.BLOCKED,
+                output=msg,
+                summary="grand architect scope denied",
+            )
         if self._execution_source.lower() == "political_escalation" and clean not in POLITICAL_ESCALATION_TOOLS:
             msg = (
                 f"POLITICAL_LANE_SCOPE_DENIED: Tool '{clean}' is not permitted in the lean political_escalation lane "
@@ -4105,6 +4140,7 @@ class HeavenlyPrinciples:
         # Soft-Cap Governance & Gremory Bypass Gate for Autonomous Background Runs
         src_norm = str(execution_source or "interactive").strip().lower()
         is_political_escalation = src_norm == "political_escalation"
+        is_grand_architect = src_norm == "grand_architect"
         is_bg_run = src_norm in (
             "autonomous_pulse",
             "private_accord",
@@ -4118,7 +4154,12 @@ class HeavenlyPrinciples:
         eff_max_calls = max_calls
         bg_effort_override: str | None = None
 
-        if is_political_escalation:
+        if is_grand_architect:
+            # Politics-exempt Grand Architect lane: bypasses soft-cap deferral & censure blocks
+            eff_max_steps = min(eff_max_steps, 4) if eff_max_steps is not None else 4
+            eff_max_calls = min(eff_max_calls, 6) if eff_max_calls is not None else 6
+            bg_effort_override = "medium"
+        elif is_political_escalation:
             # Lean diplomatic/parliamentary lane: bypasses non-essential workspace soft-cap deferral
             # while enforcing strict step/call/effort ceilings and restricting tools to POLITICAL_ESCALATION_TOOLS.
             eff_max_steps = min(eff_max_steps, 2) if eff_max_steps is not None else 2

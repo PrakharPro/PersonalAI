@@ -971,7 +971,60 @@ export interface OuroborosOverview {
     }>;
     rag_chunks?: number;
     rag_files?: number;
+    conveyor?: ArchitectConveyorStatus | null;
   };
+}
+
+export interface ArchitectBlueprintItem {
+  id?: number;
+  title?: string;
+  priority?: number;
+  status?: "open" | "in_progress" | "blocked" | "resolved" | "dismissed" | string;
+  source?: string;
+  domain?: "celestia" | "kiri_core" | string;
+  files_in_scope?: string[];
+  has_blueprint?: boolean;
+  strikes?: number;
+  max_strikes?: number;
+  last_error?: string;
+  linked_run_id?: number | null;
+  updated_at?: string;
+}
+
+export interface ArchitectConveyorStatus {
+  enabled: boolean;
+  auto_refill: boolean;
+  auto_drain: boolean;
+  auto_drain_active?: boolean;
+  architect_shade_id: string;
+  architect_shade_name?: string;
+  scope_mode: "celestia_first" | "celestia_only" | "balanced" | string;
+  low_watermark: number;
+  high_watermark: number;
+  max_parallel_per_wave: number;
+  max_item_strikes?: number;
+  max_consecutive_failed_waves?: number;
+  architect_busy?: boolean;
+  drainer_busy?: boolean;
+  open_count?: number;
+  in_progress_count?: number;
+  blocked_count?: number;
+  celestia_open_count?: number;
+  kiri_core_open_count?: number;
+  active_wave_campaign_id?: number | null;
+  active_wave_backlog_ids?: number[];
+  blueprints_stocked_total?: number;
+  waves_launched_total?: number;
+  upgrades_merged_total?: number;
+  items_quarantined_total?: number;
+  consecutive_failed_waves?: number;
+  circuit_breaker_tripped?: boolean;
+  circuit_breaker_reason?: string;
+  last_architect_sweep_at?: string | null;
+  last_architect_summary?: string;
+  last_wave_at?: string | null;
+  last_wave_summary?: string;
+  pile_items?: ArchitectBlueprintItem[];
 }
 
 // v11 THE HEAVENLY PRINCIPLES, Five Living Shades, Conclave Chronicle & Token Optimizer

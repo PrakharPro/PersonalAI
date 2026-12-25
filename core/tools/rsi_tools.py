@@ -438,6 +438,37 @@ async def _handle_rsi_manage_backlog(args: dict[str, Any], ctx: ToolContext) -> 
             summary="backlog unavailable",
         )
     action = str(args.get("action") or "list").strip().lower()
+    conveyor = getattr(ctx.state, "architect_conveyor", None) if getattr(ctx, "state", None) is not None else None
+    if action == "conveyor_status":
+        if conveyor is None or not hasattr(conveyor, "get_status"):
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Grand Architect conveyor unavailable."}), summary="conveyor unavailable")
+        st = conveyor.get_status()
+        return ToolResult(ok=True, output=json.dumps({"ok": True, "conveyor": st}, ensure_ascii=True), summary=f"conveyor open={st.get('open_count', 0)}/{st.get('high_watermark', 8)}")
+    if action == "refill":
+        if conveyor is None or not hasattr(conveyor, "run_architect_refill"):
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Grand Architect conveyor unavailable."}), summary="conveyor unavailable")
+        res = await conveyor.run_architect_refill(force=True)
+        return ToolResult(ok=bool(res.get("ok", True)), output=json.dumps(res, ensure_ascii=True), summary=f"architect refill stocked {res.get('stocked', 0)}")
+    if action == "drain":
+        if conveyor is None or not hasattr(conveyor, "drain_next_wave"):
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Grand Architect conveyor unavailable."}), summary="conveyor unavailable")
+        res = await conveyor.drain_next_wave(force=True)
+        return ToolResult(ok=bool(res.get("ok", True)), output=json.dumps(res, ensure_ascii=True), summary="triggered conveyor wave drain")
+    if action in ("pause_conveyor", "resume_conveyor"):
+        if conveyor is None or not hasattr(conveyor, "update_config"):
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Grand Architect conveyor unavailable."}), summary="conveyor unavailable")
+        resuming = action == "resume_conveyor"
+        st = conveyor.update_config(auto_drain=resuming, auto_refill=resuming, reset_circuit_breaker=resuming)
+        return ToolResult(ok=True, output=json.dumps({"ok": True, "conveyor": st}, ensure_ascii=True), summary=f"{'resumed' if resuming else 'paused'} 24/7 conveyor")
+    if action == "retry_blocked":
+        item_id = _parse_run_id(args.get("item_id"))
+        if item_id is None:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Valid positive integer item_id is required."}), summary="invalid item_id")
+        if conveyor is not None and hasattr(conveyor, "manage_item"):
+            res = await conveyor.manage_item(item_id, "retry")
+            return ToolResult(ok=bool(res.get("ok")), output=json.dumps(res, ensure_ascii=True), summary=f"reset blocked backlog #{item_id}")
+        upd = await asyncio.to_thread(ctx.memory.update_rsi_backlog_item, item_id, status="open", linked_run_id=None)
+        return ToolResult(ok=upd is not None, output=json.dumps({"ok": upd is not None, "item": upd}, ensure_ascii=True), summary=f"reopened backlog #{item_id}")
     if action == "list":
         status = str(args.get("status") or "").strip().lower() or None
         items = await asyncio.to_thread(ctx.memory.list_rsi_backlog, status=status, limit=40)
@@ -461,6 +492,22 @@ async def _handle_rsi_manage_backlog(args: dict[str, Any], ctx: ToolContext) -> 
             if isinstance(args.get("suggested_files"), list)
             else []
         )
+        ev_add: dict[str, Any] = {}
+        raw_dom = str(args.get("domain") or "").strip().lower()
+        if raw_dom in ("celestia", "kiri_core"):
+            ev_add["domain"] = raw_dom
+        raw_arch = sanitize_rsi_text(args.get("proposed_architecture") or "", max_len=2000)
+        if raw_arch and files:
+            ev_add["blueprint"] = {
+                "slug": "-".join(title.lower().split())[:42],
+                "title": title,
+                "problem_statement": prob,
+                "user_value": f"Delivers prioritized upgrade: {title}",
+                "proposed_architecture": raw_arch,
+                "files_in_scope": files,
+                "acceptance_criteria": ["Implementation matches architecture and deterministic unit tests pass."],
+                "touches_overlay": any("overlay.py" in f.lower() for f in files),
+            }
         item = await asyncio.to_thread(
             ctx.memory.upsert_rsi_backlog_item,
             fingerprint="",
@@ -469,7 +516,11 @@ async def _handle_rsi_manage_backlog(args: dict[str, Any], ctx: ToolContext) -> 
             source="user_note",
             priority=prio,
             suggested_files=files,
+            evidence=ev_add or None,
         )
+        if getattr(ctx, "bus", None) is not None and hasattr(ctx.bus, "emit_nowait"):
+            from core.bus import Event
+            ctx.bus.emit_nowait(Event(topic="rsi.backlog.updated", payload={"item_id": item["id"], "action": "add"}, source="rsi_tools"))
         return ToolResult(
             ok=True,
             output=json.dumps({"ok": True, "item": item}, ensure_ascii=True),
@@ -726,15 +777,31 @@ def register_rsi_tools(registry: ToolRegistry) -> None:
     registry.register(
         ToolSpec(
             name="rsi_backlog",
-            description="List, add, prioritize, or dismiss items in Kiri's persistent autonomous RSI self-improvement backlog.",
+            description="List, add, prioritize, dismiss, or operate Kiri's 24/7 Grand Architect RSI backlog conveyor.",
             parameters={
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["list", "add", "prioritize", "dismiss"]},
-                    "status": {"type": ["string", "null"], "enum": ["open", "in_progress", "resolved", "dismissed", "all", None]},
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "list",
+                            "add",
+                            "prioritize",
+                            "dismiss",
+                            "retry_blocked",
+                            "conveyor_status",
+                            "refill",
+                            "drain",
+                            "pause_conveyor",
+                            "resume_conveyor",
+                        ],
+                    },
+                    "status": {"type": ["string", "null"], "enum": ["open", "in_progress", "blocked", "resolved", "dismissed", "all", None]},
                     "item_id": {"type": ["integer", "null"]},
                     "title": {"type": ["string", "null"]},
                     "problem_statement": {"type": ["string", "null"]},
+                    "proposed_architecture": {"type": ["string", "null"]},
+                    "domain": {"type": ["string", "null"], "enum": ["celestia", "kiri_core", None]},
                     "priority": {"type": ["integer", "null"]},
                     "suggested_files": {"type": ["array", "null"], "items": {"type": "string"}},
                 },

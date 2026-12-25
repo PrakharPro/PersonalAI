@@ -85,6 +85,10 @@ export function OuroborosWorkspace({ density, isCompactStage }: CelestiaModuleSl
   const startImmuneHeal = useWorkbenchStore((s) => s.startImmuneHeal);
   const startSentinelBenchmark = useWorkbenchStore((s) => s.startSentinelBenchmark);
   const updateOuroborosConfig = useWorkbenchStore((s) => s.updateOuroborosConfig);
+  const updateConveyorConfig = useWorkbenchStore((s) => s.updateConveyorConfig);
+  const triggerConveyorRefill = useWorkbenchStore((s) => s.triggerConveyorRefill);
+  const triggerConveyorDrain = useWorkbenchStore((s) => s.triggerConveyorDrain);
+  const manageConveyorItem = useWorkbenchStore((s) => s.manageConveyorItem);
   const setGovernorMode = useWorkbenchStore((s) => s.setGovernorMode);
   const saveGovernorBudget = useWorkbenchStore((s) => s.saveGovernorBudget);
 
@@ -144,6 +148,13 @@ export function OuroborosWorkspace({ density, isCompactStage }: CelestiaModuleSl
   const lastTribunal = darwinian?.last_royal_tribunal || [];
   const ragChunks = Number(darwinian?.rag_chunks ?? 0);
   const ragFiles = Number(darwinian?.rag_files ?? 0);
+  const conveyor = darwinian?.conveyor || null;
+  const conveyorPile = conveyor?.pile_items || [];
+  const conveyorOpenCount = Number(conveyor?.open_count ?? openBacklogCount);
+  const conveyorHighWatermark = Number(conveyor?.high_watermark ?? 8);
+  const conveyorActive = Boolean(conveyor?.auto_drain_active ?? (conveyor?.enabled && conveyor?.auto_drain && !conveyor?.circuit_breaker_tripped));
+  const conveyorArchitectId = String(conveyor?.architect_shade_id || "reason");
+  const conveyorScopeMode = String(conveyor?.scope_mode || "celestia_first");
   const daemonEnabled = data?.ouroboros?.enabled !== false;
   const cadenceMin = data?.ouroboros?.cadence_s
     ? Math.max(1, Math.round(Number(data.ouroboros.cadence_s) / 60))
@@ -379,25 +390,31 @@ export function OuroborosWorkspace({ density, isCompactStage }: CelestiaModuleSl
         </div>
       )}
 
-      {/* Ouroboros-Prime: Darwinian RSI & Adversarial Evolution Pipeline */}
+      {/* Ouroboros-Prime: Grand Architect & 24/7 Perpetual RSI Conveyor */}
       <section className="cel-panel p-4 space-y-3" data-testid="darwinian-rsi-pipeline">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <Activity className="w-4 h-4 text-[var(--cel-cyan)] shrink-0" />
             <h3 className="cel-pane-title truncate">
-              Darwinian RSI &amp; Adversarial Evolution Pipeline
+              Grand Architect &amp; 24/7 Perpetual RSI Conveyor
             </h3>
           </div>
           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
             <StatusChip
-              label={autoMergeRsi ? "ROYAL AUTO-MERGE ON" : "MANUAL MERGE"}
-              tone={autoMergeRsi ? "gold" : "neutral"}
+              label={
+                conveyor?.circuit_breaker_tripped
+                  ? "BREAKER TRIPPED"
+                  : conveyorActive
+                  ? "24/7 CONVEYOR ON"
+                  : "CONVEYOR PAUSED"
+              }
+              tone={conveyor?.circuit_breaker_tripped ? "err" : conveyorActive ? "ok" : "warn"}
               dot
               size="sm"
             />
             <StatusChip
-              label={`WORK ${workPulses} · POLITICS ${politicalPulses}`}
-              tone={workPulses >= politicalPulses ? "ok" : "warn"}
+              label={autoMergeRsi ? "ROYAL AUTO-MERGE ON" : "MANUAL MERGE"}
+              tone={autoMergeRsi ? "gold" : "neutral"}
               size="sm"
             />
             <StatusChip
@@ -408,39 +425,220 @@ export function OuroborosWorkspace({ density, isCompactStage }: CelestiaModuleSl
           </div>
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
-          {/* Column 1: Open RSI Backlog */}
-          <div className="rounded-[var(--cel-r-control)] border border-[var(--cel-hairline)] bg-[var(--cel-surface-2)] p-3 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <span className="cel-telemetry">Open RSI Hypotheses</span>
-              <span className="text-[11px] font-mono tabular-nums text-[var(--cel-gold)]">
-                {openBacklogCount} open
+        {/* Grand Architect Conveyor Control Bar */}
+        {conveyor && (
+          <div
+            className="rounded-[var(--cel-r-control)] border border-[var(--cel-hairline)] bg-[var(--cel-surface-2)] p-3 space-y-2.5"
+            data-testid="architect-conveyor-controls"
+          >
+            {conveyor.circuit_breaker_tripped && (
+              <div
+                className="px-3 py-2 rounded border flex flex-wrap items-center justify-between gap-2 text-[11.5px]"
+                style={{
+                  borderColor: "var(--cel-state-err-line)",
+                  backgroundColor: "var(--cel-state-err-soft)",
+                  color: "var(--cel-state-err)",
+                }}
+              >
+                <span className="inline-flex items-center gap-1.5 font-medium">
+                  <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                  {conveyor.circuit_breaker_reason || "Conveyor paused after consecutive failed waves."}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void updateConveyorConfig({ enabled: true, auto_drain: true, auto_refill: true, reset_circuit_breaker: true })}
+                  className="cel-btn px-2.5 py-1 text-[11px] font-medium"
+                >
+                  Reset Breaker &amp; Resume
+                </button>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2 text-[11.5px]">
+                <label className="inline-flex items-center gap-1.5 text-[var(--cel-text-2)]">
+                  <span className="cel-telemetry">ARCHITECT (POLITICS-EXEMPT)</span>
+                  <select
+                    aria-label="Grand Architect Shade"
+                    value={conveyorArchitectId}
+                    onChange={(e) => void updateConveyorConfig({ architect_shade_id: e.target.value })}
+                    className="rounded border border-[var(--cel-hairline)] bg-[var(--cel-void)] px-2 py-1 text-[11.5px] text-[var(--cel-gold)] font-medium"
+                  >
+                    <option value="reason">Logos (Reason)</option>
+                    <option value="life">Naberius (Life)</option>
+                    <option value="space">Asmoday (Space)</option>
+                    <option value="time">Istaroth (Time)</option>
+                    <option value="death">Ronova (Death)</option>
+                    <option value="economy">Gremory (Economy)</option>
+                  </select>
+                </label>
+
+                <label className="inline-flex items-center gap-1.5 text-[var(--cel-text-2)]">
+                  <span className="cel-telemetry">SCOPE</span>
+                  <select
+                    aria-label="Blueprint Scope Mode"
+                    value={conveyorScopeMode}
+                    onChange={(e) => void updateConveyorConfig({ scope_mode: e.target.value })}
+                    className="rounded border border-[var(--cel-hairline)] bg-[var(--cel-void)] px-2 py-1 text-[11.5px] text-[var(--cel-text-1)]"
+                  >
+                    <option value="celestia_first">Celestia-First (70/30)</option>
+                    <option value="celestia_only">100% Celestia Only</option>
+                    <option value="balanced">Balanced (50/50)</option>
+                  </select>
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void triggerConveyorRefill()}
+                  disabled={Boolean(conveyor.architect_busy)}
+                  className="cel-btn px-2.5 py-1 text-[11px] font-medium"
+                >
+                  <Sparkles className="w-3 h-3 text-[var(--cel-gold)]" />
+                  {conveyor.architect_busy ? "Architect Scouting..." : "Stock Pile Now"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void triggerConveyorDrain()}
+                  disabled={Boolean(conveyor.drainer_busy) || conveyorOpenCount === 0}
+                  className="cel-btn px-2.5 py-1 text-[11px] font-medium"
+                >
+                  <ArrowRight className="w-3 h-3 text-[var(--cel-cyan)]" />
+                  Drain Wave Now
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void updateConveyorConfig({
+                      enabled: !conveyorActive,
+                      auto_drain: !conveyorActive,
+                      auto_refill: !conveyorActive,
+                      ...(conveyor.circuit_breaker_tripped ? { reset_circuit_breaker: true } : {}),
+                    })
+                  }
+                  className="cel-btn px-2.5 py-1 text-[11px] font-medium"
+                  style={
+                    conveyorActive
+                      ? {
+                          borderColor: "var(--cel-state-ok-line)",
+                          backgroundColor: "var(--cel-state-ok-soft)",
+                          color: "var(--cel-state-ok)",
+                        }
+                      : undefined
+                  }
+                >
+                  {conveyorActive ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+                  {conveyorActive ? "Pause 24/7 Loop" : "Resume 24/7 Loop"}
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] font-mono text-[var(--cel-text-3)]">
+              <span>
+                PILE {conveyorOpenCount}/{conveyorHighWatermark} OPEN · {conveyor.in_progress_count ?? 0} BUILDING ·{" "}
+                {conveyor.blocked_count ?? 0} BLOCKED · WAVES {conveyor.waves_launched_total ?? 0} · MERGED{" "}
+                {conveyor.upgrades_merged_total ?? 0}
+              </span>
+              <span className="truncate max-w-[420px]" title={conveyor.last_architect_summary || conveyor.last_wave_summary || ""}>
+                {conveyor.last_architect_summary || conveyor.last_wave_summary || `WORK ${workPulses} · POLITICS ${politicalPulses}`}
               </span>
             </div>
-            {openBacklog.length === 0 ? (
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+          {/* Column 1: Grand Architect Blueprint Pile */}
+          <div className="rounded-[var(--cel-r-control)] border border-[var(--cel-hairline)] bg-[var(--cel-surface-2)] p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="cel-telemetry">Architect Blueprint Pile</span>
+              <span className="text-[11px] font-mono tabular-nums text-[var(--cel-gold)]">
+                {conveyorOpenCount}/{conveyorHighWatermark} queued
+              </span>
+            </div>
+            {conveyorPile.length === 0 && openBacklog.length === 0 ? (
               <p className="text-[11.5px] text-[var(--cel-text-3)] leading-relaxed">
-                Backlog clean — Ronova Arena &amp; Logos Scout run every 30m when idle (0-token sleep between sweeps).
+                Blueprint pile empty — {conveyor?.architect_shade_name || "Logos"} stocks Celestia-First upgrades automatically.
               </p>
             ) : (
               <ul className="space-y-1.5">
-                {openBacklog.slice(0, 5).map((item, idx) => (
-                  <li
-                    key={item.id ?? idx}
-                    className="rounded border border-[var(--cel-hairline)] px-2.5 py-1.5 text-[11.5px] space-y-0.5"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono text-[10.5px] text-[var(--cel-gold)]">
-                        #{item.id ?? idx + 1} · P{item.priority ?? 5}
-                      </span>
-                      <span className="text-[10px] font-mono uppercase text-[var(--cel-text-3)]">
-                        {item.source || "audit"}
-                      </span>
-                    </div>
-                    <div className="text-[var(--cel-text-1)] truncate" title={item.title || ""}>
-                      {item.title || "Untitled hypothesis"}
-                    </div>
-                  </li>
-                ))}
+                {(conveyorPile.length > 0 ? conveyorPile : openBacklog).slice(0, 6).map((item, idx) => {
+                  const st = String(item.status || "open").toLowerCase();
+                  const bpItem = item as {
+                    id?: number;
+                    title?: string;
+                    priority?: number;
+                    domain?: string;
+                    files_in_scope?: string[];
+                    strikes?: number;
+                    max_strikes?: number;
+                    last_error?: string;
+                    source?: string;
+                  };
+                  const isCel = bpItem.domain === "celestia";
+                  return (
+                    <li
+                      key={item.id ?? idx}
+                      className="rounded border border-[var(--cel-hairline)] px-2.5 py-1.5 text-[11.5px] space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="font-mono text-[10px] text-[var(--cel-gold)]">
+                          #{item.id ?? idx + 1} · P{item.priority ?? 5}
+                        </span>
+                        <div className="flex items-center gap-1">
+                          {bpItem.domain && (
+                            <StatusChip
+                              label={isCel ? "CELESTIA" : "CORE"}
+                              tone={isCel ? "gold" : "cyan"}
+                              size="sm"
+                            />
+                          )}
+                          <StatusChip
+                            label={st === "in_progress" ? "BUILDING" : st === "blocked" ? `BLOCKED (${bpItem.strikes ?? 2})` : "QUEUED"}
+                            tone={st === "in_progress" ? "cyan" : st === "blocked" ? "err" : "ok"}
+                            size="sm"
+                          />
+                        </div>
+                      </div>
+                      <div className="text-[var(--cel-text-1)] truncate" title={item.title || ""}>
+                        {item.title || "Untitled blueprint"}
+                      </div>
+                      {bpItem.files_in_scope && bpItem.files_in_scope.length > 0 && (
+                        <div className="text-[10px] font-mono text-[var(--cel-text-3)] truncate">
+                          {bpItem.files_in_scope.slice(0, 2).join(", ")}
+                        </div>
+                      )}
+                      {item.id != null && st !== "in_progress" && (
+                        <div className="flex items-center gap-1.5 pt-0.5">
+                          {st === "blocked" ? (
+                            <button
+                              type="button"
+                              onClick={() => void manageConveyorItem(Number(item.id), "retry")}
+                              className="text-[10px] font-mono text-[var(--cel-cyan)] hover:underline"
+                            >
+                              Retry
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => void manageConveyorItem(Number(item.id), "prioritize")}
+                              className="text-[10px] font-mono text-[var(--cel-gold)] hover:underline"
+                            >
+                              +Priority
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void manageConveyorItem(Number(item.id), "dismiss")}
+                            className="text-[10px] font-mono text-[var(--cel-text-3)] hover:text-[var(--cel-state-err)]"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </div>

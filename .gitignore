@@ -43,6 +43,7 @@ data/steward_quarantine/
 data/user_twin.json
 data/shade_conclaves.jsonl
 data/*.bak
+data/architect_conveyor.json
 data/celestia_*.json
 data/celestia_*.jsonl
 data/governor_state.json

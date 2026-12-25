@@ -285,6 +285,9 @@ class AutonomousRSIDaemon:
     async def maybe_run_autonomous_cycle(self) -> dict[str, Any] | None:
         if self.orchestrator is None or not self.config.enabled:
             return None
+        conveyor = getattr(self.state, "architect_conveyor", None) if self.state is not None else None
+        if conveyor is not None and callable(getattr(conveyor, "is_auto_drain_active", None)) and conveyor.is_auto_drain_active():
+            return None
         if not self._is_system_healthy_for_autonomous_rsi():
             return None
         if self.orchestrator.is_busy():
