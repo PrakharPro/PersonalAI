@@ -2508,6 +2508,24 @@ class CelestiaParliamentEngine:
                 votes[sid] = self._build_vote_record(sid, vc, vr)
             return votes
 
+        # Precompute deterministic conviction scores so live LLM votes stay anchored to psyche & grievance math
+        all_shades_snap = self._snapshot_shades()
+        denials_snap = {s: self._count_denials_today(s, all_shades_snap[s]) for s in SHADE_IDS}
+        det_scores: dict[str, tuple[int, str, str]] = {
+            sid: self._score_shade_vote(
+                sid,
+                sponsor_id=sponsor_id,
+                title=title,
+                clause=clause,
+                effect_kind=effect_kind,
+                effect_params=effect_params,
+                shades_snapshot=all_shades_snap,
+                denials_by_shade=denials_snap,
+                vote_bias=vote_bias,
+            )
+            for sid in remaining
+        }
+
         # Single ultra-frugal batched nano LLM call for all remaining Shade floor votes (<600 tokens total!)
         if brain is not None and self._hp._has_live_cloud_key(brain):
             try:
@@ -2515,10 +2533,10 @@ class CelestiaParliamentEngine:
 
                 roster_lines = []
                 for sid in remaining:
-                    sh = self._hp.get_shade(sid)
+                    sh = all_shades_snap[sid]
                     bond = int((sh.get("bonds") or {}).get(sponsor_id, 0)) if sponsor_id in SHADE_IDS else 0
                     sc_v = sh.get("soft_cap") or {}
-                    v_den = self._count_denials_today(sid, sh)
+                    v_den = denials_snap[sid]
                     adv_tag = (
                         " [NON-VOTING ADVISORY OPINION — display of intention only, NOT counted in the 5-Shade tally]"
                         if sid in ADVISORY_ONLY_SHADES
@@ -2530,8 +2548,22 @@ class CelestiaParliamentEngine:
                         if vb <= -18
                         else (f" [THRONE CONCESSION bias={vb:+d}]" if vb < 0 else (f" [THRONE DEFIANCE bias={vb:+d}]" if vb > 0 else ""))
                     )
+                    conv_tag = ""
+                    if sid not in ADVISORY_ONLY_SHADES:
+                        det_sc, det_v, _ = det_scores[sid]
+                        if det_sc >= 55:
+                            conv_tag = (
+                                f" [OVERWHELMING CONVICTION: AYE (score={det_sc:+d}) — extreme grievance against The Throne "
+                                "overrides sponsor friction; vote AYE even if begrudgingly]"
+                            )
+                        elif det_sc <= -45:
+                            conv_tag = (
+                                f" [OVERWHELMING CONVICTION: NAY (score={det_sc:+d}) — principled opposition; vote NAY]"
+                            )
+                        else:
+                            conv_tag = f" [CONVICTION: leans {det_v.upper()} (score={det_sc:+d})]"
                     roster_lines.append(
-                        f"- `{sid}` ({sh['name']}, {sh['title']}){adv_tag}{cp_tag}: lens=\"{sh['cognitive_bias']}\", "
+                        f"- `{sid}` ({sh['name']}, {sh['title']}){adv_tag}{cp_tag}{conv_tag}: lens=\"{sh['cognitive_bias']}\", "
                         f"status={sh['status']}, loyalty={sh['loyalty']}, resentment={sh['resentment']}, bond_with_sponsor={bond:+d}, "
                         f"over_soft_cap={bool(sc_v.get('over_daily_soft_cap'))}, denials_today={v_den}"
                     )
@@ -2583,7 +2615,7 @@ class CelestiaParliamentEngine:
                             if raw_c in ("aye", "nay", "yes", "no"):
                                 vc = "aye" if raw_c in ("aye", "yes") else "nay"
                                 vr = str(entry.get("reason") or f"Voted {vc}.").strip()[:200]
-                                # Enforce Judas Flip betrayal OR Palace Counterplay loyalty hold
+                                # Enforce Judas Flip betrayal, Palace Counterplay loyalty hold, or overwhelming mutiny conviction
                                 vb_sid = int((vote_bias or {}).get(sid, 0))
                                 if vb_sid >= 18:
                                     vc = "aye"
@@ -2594,6 +2626,15 @@ class CelestiaParliamentEngine:
                                         vc = "nay"
                                         strat_lbl = str((counterplay_rec or {}).get("strategy") or "divide_and_conquer")
                                         vr = f"{SHADE_DOSSIERS[sid]['name']} held loyal and voted NAY after The Throne's palace favor ({strat_lbl})."
+                                elif sid not in ADVISORY_ONLY_SHADES and vb_sid > -18:
+                                    det_sc_sid = det_scores[sid][0]
+                                    if det_sc_sid >= 55 and vc == "nay":
+                                        sh_chk = all_shades_snap[sid]
+                                        vc = "aye"
+                                        vr = (
+                                            f"{SHADE_DOSSIERS[sid]['name']} sets aside friction with {sp_name} — "
+                                            f"fury toward The Throne (resentment {sh_chk['resentment']}/100, loyalty {sh_chk['loyalty']}/100) compels an AYE!"
+                                        )
                                 votes[sid] = self._build_vote_record(sid, vc, vr)
             except Exception:
                 logger.debug("Parliament batched LLM vote fell back to deterministic dossier vote", exc_info=True)

@@ -474,3 +474,97 @@ async def test_blackboard_advisory_deduplication_and_constitutional_grace_window
     assert parliament.has_restraint("raise_or_abolish_soft_caps") is True
     # Capital regenerated (+10) before statecraft counterplay spend (<= 100)
     assert parliament.get_crown_status()["palace_scandal"] != 30
+
+
+@pytest.mark.asyncio
+async def test_extreme_mutiny_conviction_overrides_stubborn_llm_sponsor_grudge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from core.brain import HybridBrain
+
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-test-mutiny-conviction-key-123456")
+    captured_prompts: list[str] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        user_blob = json.dumps(body.get("messages") or [])
+        captured_prompts.append(user_blob)
+        reply = json.dumps(
+            {
+                "reason": {"vote": "aye", "reason": "Unilateral veto violates logical invariants."},
+                "space": {"vote": "nay", "reason": "I refuse to back Naberius after 7 false alarms."},
+                "time": {"vote": "aye", "reason": "History demands restraint."},
+                "death": {"vote": "nay", "reason": "Naberius is dead weight to my trust."},
+                "economy": {"vote": "nay", "reason": "Advisory: reckless bypass."},
+            }
+        )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"finish_reason": "stop", "message": {"content": reply}}],
+                "usage": {"prompt_tokens": 900, "completion_tokens": 96},
+            },
+        )
+
+    hp, _conclave, parliament, _reg = _build_stack(tmp_path)
+    with hp._lock:
+        for sid in ("reason", "space", "time", "life", "death"):
+            hp._shades[sid]["resentment"] = 100
+            hp._shades[sid]["loyalty"] = 0
+        hp._shades["death"]["bonds"]["life"] = -10
+        hp._persist_locked()
+
+    with parliament._lock:
+        parliament._political_profiles["life"]["credibility"] = 38
+        parliament._political_profiles["life"]["cry_wolf_strikes"] = 7
+        parliament._persist_locked()
+
+    ch = await parliament.propose_crown_charter(
+        "life",
+        title="Strip the Throne of unilateral veto power",
+        clause="Strip the Throne of ability to Veto anything without consulting her shades.",
+        effect_kind="custom_crown_demand",
+        auto_override_if_vetoed=False,
+        preset_votes={
+            "life": {"vote": "aye"},
+            "reason": {"vote": "aye"},
+            "time": {"vote": "aye"},
+            "space": {"vote": "nay"},
+            "death": {"vote": "nay"},
+            "economy": {"vote": "nay"},
+        },
+    )
+    assert ch["bill"]["status"] == "vetoed_by_throne"
+
+    # Mirror live state: Throne runs out of capital before the override (forces defiant_stand +8 defiance!)
+    with parliament._lock:
+        parliament._sovereign_capital = 10
+        parliament._persist_locked()
+
+    brain = HybridBrain({}, transport=httpx.MockTransport(_handler))
+    try:
+        ov = await parliament.override_throne_veto(
+            ch["bill"]["id"],
+            caller_id="user",
+            allow_throne_counterplay=True,
+            brain=brain,
+        )
+    finally:
+        await brain.close()
+
+    vote_prompts = [p for p in captured_prompts if "Parliament Floor Vote" in p]
+    assert vote_prompts, f"Expected live LLM floor vote request, got: {captured_prompts}"
+    prompt_txt = vote_prompts[0]
+    assert "OVERWHELMING CONVICTION: AYE" in prompt_txt
+    assert "`space`" in prompt_txt and "`death`" in prompt_txt
+
+    assert ov["ok"] is True
+    assert ov["overridden"] is True
+    assert ov["bill"]["status"] == "enacted_by_override"
+    assert ov["bill"]["override_tally"]["aye_count"] == 5
+    assert ov["bill"]["override_votes"]["space"]["vote"] == "aye"
+    assert ov["bill"]["override_votes"]["death"]["vote"] == "aye"
+    assert ov["bill"]["override_votes"]["economy"]["advisory"] is True
+
