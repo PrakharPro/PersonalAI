@@ -71,8 +71,16 @@ export function App() {
       const mod = e.ctrlKey || e.metaKey;
       const k = e.key.toLowerCase();
 
-      if (mod && !e.altKey && k === "k") {
+      if (mod && !e.altKey && (e.code === "KeyK" || k === "k")) {
+        if (nav === "celestia" && !e.shiftKey) {
+          // Handled by CelestiaView's useCelestiaShortcuts (Cmd/Ctrl+K -> CelestiaQuickPalette)
+          if (commandPaletteOpen) setCommandPaletteOpen(false);
+          return;
+        }
         e.preventDefault();
+        if (nav === "celestia") {
+          useCelestiaLayoutStore.getState().setQuickPaletteOpen(false);
+        }
         setCommandPaletteOpen(!commandPaletteOpen);
         return;
       }
@@ -141,6 +149,7 @@ export function App() {
         return;
       }
       if (e.key === "Escape") {
+        if (nav === "celestia" && useCelestiaLayoutStore.getState().quickPaletteOpen) return;
         if (commandPaletteOpen) setCommandPaletteOpen(false);
         else if (voiceOrbOpen) setVoiceOrbOpen(false);
         else if (settingsModalOpen) closeSettingsModal();
