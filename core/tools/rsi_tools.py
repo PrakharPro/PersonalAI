@@ -667,7 +667,10 @@ def register_rsi_tools(registry: ToolRegistry) -> None:
     registry.register(
         ToolSpec(
             name="rsi_decide",
-            description="Merge (action='merge') a verified ready_to_merge RSI run onto main or reject/discard (action='reject') it.",
+            description=(
+                "Merge (action='merge') a verified ready_to_merge RSI run onto main or reject/discard (action='reject') it. "
+                "Note: active building/verifying AGY runs commonly take 2-8 minutes — wait for completion instead of rejecting mid-build unless genuinely stuck."
+            ),
             parameters={
                 "type": "object",
                 "properties": {

@@ -30,6 +30,47 @@ _SECRET_BASENAME_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r".*(?:secret|credential|oauth|token|private_?key).*", flags=re.IGNORECASE),
 )
 
+_SECRET_DIR_PATTERN = re.compile(
+    r"^(?:\.?secrets?|\.?credentials?|\.ssh|\.aws|\.gnupg|\.env.*)$",
+    flags=re.IGNORECASE,
+)
+
+_HARMLESS_SOURCE_CODE_EXTS: frozenset[str] = frozenset(
+    {
+        ".py",
+        ".pyi",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".css",
+        ".scss",
+        ".html",
+        ".md",
+        ".rst",
+        ".svg",
+    }
+)
+
+_BARE_SECRET_CODE_STEMS: frozenset[str] = frozenset(
+    {
+        "secret",
+        "secrets",
+        "credential",
+        "credentials",
+        "private_key",
+        "privatekey",
+        "oauth_token",
+        "access_token",
+        "api_token",
+        "auth_token",
+        "token",
+        "tokens",
+    }
+)
+
 
 def sanitize_rsi_text(text: Any, *, max_len: int = 4000, single_line: bool = False) -> str:
     """Scrub secrets, control characters, and huge base64 blobs from RSI text/transcripts."""
@@ -82,17 +123,37 @@ def is_forbidden_secret_path(rel_path: str) -> bool:
         return True
     if any(p.lower() == ".git" for p in parts):
         return True
-    # Allow harmless code filenames like token_counter.py while still blocking real .env/key/secret files
-    last_low = parts[-1].lower()
+    # Allow harmless template files
+    last = parts[-1]
+    last_low = last.lower()
     if last_low in (".env.example", ".env.sample", ".env.template"):
         return False
+
+    # Any parent directory named secrets/, credentials/, .ssh/, .aws/, .env* is always blocked
+    for dir_part in parts[:-1]:
+        if _SECRET_DIR_PATTERN.fullmatch(dir_part):
+            return True
+
+    # Inspect filename itself (and any raw-part variants)
     for part in parts:
         if re.fullmatch(r"^\.env.*$", part, flags=re.IGNORECASE):
             if part.lower() not in (".env.example", ".env.sample", ".env.template"):
                 return True
-        for pat in _SECRET_BASENAME_PATTERNS[1:]:
+        # SSH keys and crypto key/vault extensions are ALWAYS blocked regardless of name
+        for pat in _SECRET_BASENAME_PATTERNS[1:3]:
             if pat.fullmatch(part):
                 return True
+
+    # Keyword-based secret filename check: allow normal source/test/doc code files like
+    # core/token_optimizer.py or tests/test_v11_shades_and_tokens.py while blocking secret data files
+    # (e.g. oauth_token.json, credentials.yaml, api_token.txt, private_key) and bare secrets.py dumps.
+    if _SECRET_BASENAME_PATTERNS[3].fullmatch(last):
+        suffix = Path(last).suffix.lower()
+        stem = Path(last).stem.lower()
+        if suffix not in _HARMLESS_SOURCE_CODE_EXTS:
+            return True
+        if stem in _BARE_SECRET_CODE_STEMS:
+            return True
     return False
 
 

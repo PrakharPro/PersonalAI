@@ -267,6 +267,22 @@ class ToolSpec:
     max_output_chars: int | None = None
     hidden_from_llm: bool = False
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("ToolSpec.name must be a non-empty string.")
+        if not isinstance(self.description, str):
+            raise ValueError("ToolSpec.description must be a string.")
+        if not isinstance(self.parameters, dict):
+            raise ValueError("ToolSpec.parameters must be a dict.")
+        if not isinstance(self.tier, ToolTier):
+            raise ValueError("ToolSpec.tier must be a ToolTier.")
+        if self.max_output_chars is not None and (
+            isinstance(self.max_output_chars, bool)
+            or not isinstance(self.max_output_chars, int)
+            or self.max_output_chars < 0
+        ):
+            raise ValueError("ToolSpec.max_output_chars must be a non-negative int or None.")
+
     def to_openai_tool(self) -> dict[str, Any]:
         return {
             "type": "function",
