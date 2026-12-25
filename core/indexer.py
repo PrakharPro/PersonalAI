@@ -82,6 +82,133 @@ _CODE_SYMBOL_RE: Final[re.Pattern[str]] = re.compile(
     flags=re.MULTILINE,
 )
 _MD_HEADING_RE: Final[re.Pattern[str]] = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
+_CAMEL_BOUNDARY_RE: Final[re.Pattern[str]] = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_CODE_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"[_\-./\\:\s]+")
+_RAW_IDENT_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_]+(?:[.\-/\\:][A-Za-z0-9_]+)*")
+_SYM_SUFFIX_RE: Final[re.Pattern[str]] = re.compile(r"\s+\((?:part\s+\d+|top)\)\s*$", flags=re.IGNORECASE)
+_ALNUM_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]+")
+_CODE_GLUE_STOPWORDS: Final[frozenset[str]] = frozenset(
+    {"a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "into", "is", "it", "of", "on", "or", "the", "to", "with"}
+)
+
+
+def _expand_code_tokens(
+    text: str | Sequence[str],
+    *,
+    max_tokens: int = 32,
+    drop_stopwords: bool = False,
+) -> list[str]:
+    """Expand camelCase, snake_case, acronyms, and file path segments into searchable lowercase tokens."""
+    parts = [text] if isinstance(text, str) else [str(item or "") for item in text]
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> bool:
+        clean = tok.strip("._-/\\:").casefold()
+        if not clean:
+            return False
+        if len(clean) < 2 and clean not in ("c", "r", "go"):
+            return False
+        if drop_stopwords and clean in _CODE_GLUE_STOPWORDS:
+            return False
+        if clean in seen:
+            return False
+        seen.add(clean)
+        out.append(clean)
+        return len(out) >= max_tokens
+
+    for part in parts:
+        for raw_span in _RAW_IDENT_RE.findall(part):
+            if _add(raw_span):
+                return out
+            path_segs = [seg for seg in re.split(r"[/\\]+", raw_span) if seg]
+            for seg in path_segs:
+                if _add(seg):
+                    return out
+                if "." in seg:
+                    stem = seg.rsplit(".", 1)[0]
+                    if stem and _add(stem):
+                        return out
+                for sub in _CODE_SPLIT_RE.split(seg):
+                    if not sub:
+                        continue
+                    if _add(sub):
+                        return out
+                    camel_parts = _CAMEL_BOUNDARY_RE.split(sub)
+                    if len(camel_parts) > 1:
+                        for cp in camel_parts:
+                            if _add(cp):
+                                return out
+    return out
+
+
+def _relative_path_hint(file_path: str, root_path: str | None = None) -> str:
+    """Return a normalized path relative to `root_path` (or basename fallback) so parent/temp dirs never leak."""
+    fp_str = str(file_path or "")
+    if root_path:
+        try:
+            return Path(fp_str).relative_to(Path(root_path)).as_posix()
+        except (ValueError, OSError):
+            pass
+    try:
+        return Path(fp_str).name or fp_str
+    except Exception:
+        return fp_str
+
+
+def _build_chunk_embed_text(file_path: str, chunk: RawChunk, *, root_path: str | None = None) -> str:
+    """Build enriched embedding text combining symbol, path hint, expanded identifiers, and chunk content."""
+    path_hint = _relative_path_hint(file_path, root_path)
+    header_src = f"{chunk.symbol} {path_hint}".strip()
+    header_tokens = " ".join(_expand_code_tokens(header_src, max_tokens=24, drop_stopwords=True))
+    body_tokens = " ".join(_expand_code_tokens(chunk.content[:1200], max_tokens=48, drop_stopwords=True))
+    sections: list[str] = []
+    if chunk.symbol:
+        sections.append(chunk.symbol)
+    if path_hint:
+        sections.append(path_hint)
+    if header_tokens:
+        sections.append(header_tokens)
+    if body_tokens:
+        sections.append(body_tokens)
+    if chunk.content:
+        sections.append(chunk.content)
+    return "\n".join(sections)
+
+
+def _build_fts_fields(
+    file_path: str,
+    symbol: str,
+    content: str,
+    *,
+    root_path: str | None = None,
+) -> tuple[str, str, str]:
+    """Build code-token-expanded `(content, symbol, file_path)` strings for standalone FTS5 indexing."""
+    sym_clean = str(symbol or "").strip()
+    sym_exp = " ".join(
+        t for t in _expand_code_tokens(sym_clean, max_tokens=24, drop_stopwords=True) if t != sym_clean.casefold()
+    )
+    fts_symbol = f"{sym_clean} {sym_exp}".strip() if sym_exp else sym_clean
+
+    path_hint = _relative_path_hint(file_path, root_path)
+    path_exp = " ".join(
+        t for t in _expand_code_tokens(path_hint, max_tokens=24, drop_stopwords=True) if t != path_hint.casefold()
+    )
+    fts_path = f"{path_hint} {path_exp}".strip() if path_exp else path_hint
+
+    body = str(content or "")
+    body_exp = " ".join(_expand_code_tokens(body[:1200], max_tokens=48, drop_stopwords=True))
+    fts_content = f"{body}\n{body_exp}" if body_exp else body
+    return fts_content, fts_symbol, fts_path
+
+
+@dataclass(slots=True)
+class _VectorCacheEntry:
+    chunk_ids: tuple[int, ...]
+    dim: int
+    matrix: Any
+    is_numpy: bool
+    version: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -438,6 +565,8 @@ class KnowledgeIndexer:
         self.db_path: Path | str = ":memory:" if str(db_path) == ":memory:" else Path(db_path)
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
+        self._vec_cache: dict[tuple[str, str], _VectorCacheEntry] = {}
+        self._vec_cache_version: int = 0
         if embedder is not None:
             self._embedder: Embedder = embedder
         else:
@@ -532,13 +661,27 @@ class KnowledgeIndexer:
                 """,
                 "CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_file ON knowledge_chunks(file_path)",
                 "CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_root ON knowledge_chunks(root_path, scope)",
+            ):
+                conn.execute(ddl)
+
+            fts_meta = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'knowledge_chunks_fts'"
+            ).fetchone()
+            needs_fts_migration = bool(
+                fts_meta is not None and "content=" in str(fts_meta["sql"] or "").lower()
+            )
+            if needs_fts_migration:
+                conn.execute("DROP TRIGGER IF EXISTS knowledge_chunks_ai")
+                conn.execute("DROP TRIGGER IF EXISTS knowledge_chunks_ad")
+                conn.execute("DROP TRIGGER IF EXISTS knowledge_chunks_au")
+                conn.execute("DROP TABLE IF EXISTS knowledge_chunks_fts")
+
+            for ddl in (
                 """
                 CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_chunks_fts USING fts5(
                     content,
                     symbol,
                     file_path,
-                    content='knowledge_chunks',
-                    content_rowid='id',
                     tokenize="porter unicode61 tokenchars '_-./'"
                 )
                 """,
@@ -550,14 +693,12 @@ class KnowledgeIndexer:
                 """,
                 """
                 CREATE TRIGGER IF NOT EXISTS knowledge_chunks_ad AFTER DELETE ON knowledge_chunks BEGIN
-                    INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts, rowid, content, symbol, file_path)
-                    VALUES ('delete', old.id, old.content, old.symbol, old.file_path);
+                    DELETE FROM knowledge_chunks_fts WHERE rowid = old.id;
                 END
                 """,
                 """
                 CREATE TRIGGER IF NOT EXISTS knowledge_chunks_au AFTER UPDATE OF content, symbol, file_path ON knowledge_chunks BEGIN
-                    INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts, rowid, content, symbol, file_path)
-                    VALUES ('delete', old.id, old.content, old.symbol, old.file_path);
+                    DELETE FROM knowledge_chunks_fts WHERE rowid = old.id;
                     INSERT INTO knowledge_chunks_fts(rowid, content, symbol, file_path)
                     VALUES (new.id, new.content, new.symbol, new.file_path);
                 END
@@ -565,8 +706,94 @@ class KnowledgeIndexer:
             ):
                 conn.execute(ddl)
 
+            if needs_fts_migration:
+                existing_chunks = conn.execute(
+                    "SELECT id, file_path, root_path, symbol, content FROM knowledge_chunks"
+                ).fetchall()
+                for row in existing_chunks:
+                    fts_content, fts_symbol, fts_path = _build_fts_fields(
+                        str(row["file_path"] or ""),
+                        str(row["symbol"] or ""),
+                        str(row["content"] or ""),
+                        root_path=str(row["root_path"] or "") or None,
+                    )
+                    conn.execute(
+                        "INSERT INTO knowledge_chunks_fts(rowid, content, symbol, file_path) VALUES (?, ?, ?, ?)",
+                        (int(row["id"]), fts_content, fts_symbol, fts_path),
+                    )
+
+    def _invalidate_vector_cache(self) -> None:
+        with self._lock:
+            self._vec_cache.clear()
+            self._vec_cache_version += 1
+
+    def _get_vector_cache_entry(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        cache_key: tuple[str, str],
+        plain_where_sql: str,
+        where_params: Sequence[Any],
+        expected_dim: int,
+    ) -> _VectorCacheEntry:
+        """Return cached float32 matrix (or stdlib array tuple) for `(scope, root_path)`. Caller holds `self._lock`."""
+        use_np = _np is not None
+        cached = self._vec_cache.get(cache_key)
+        if (
+            cached is not None
+            and cached.is_numpy == use_np
+            and (not cached.chunk_ids or cached.dim == expected_dim)
+        ):
+            return cached
+
+        rows_vec = conn.execute(
+            f"SELECT c.id, c.embedding FROM knowledge_chunks c {plain_where_sql}",
+            list(where_params),
+        ).fetchall()
+        expected_bytes = expected_dim * 4
+        valid_ids: list[int] = []
+        valid_blobs: list[bytes] = []
+        for r in rows_vec:
+            blob = r["embedding"]
+            if not blob:
+                continue
+            b = bytes(blob)
+            if len(b) != expected_bytes:
+                continue
+            valid_ids.append(int(r["id"]))
+            valid_blobs.append(b)
+
+        if use_np:
+            if valid_ids:
+                buf = b"".join(valid_blobs)
+                mat: Any = _np.frombuffer(buf, dtype=_np.float32).reshape(len(valid_ids), expected_dim).copy()
+            else:
+                mat = _np.empty((0, expected_dim), dtype=_np.float32)
+        else:
+            arr_rows: list[array[float]] = []
+            for b in valid_blobs:
+                af = array("f")
+                af.frombytes(b)
+                arr_rows.append(af)
+            mat = tuple(arr_rows)
+
+        entry = _VectorCacheEntry(
+            chunk_ids=tuple(valid_ids),
+            dim=expected_dim,
+            matrix=mat,
+            is_numpy=use_np,
+            version=self._vec_cache_version,
+        )
+        if len(self._vec_cache) >= 16 and cache_key not in self._vec_cache:
+            oldest_key = next(iter(self._vec_cache))
+            self._vec_cache.pop(oldest_key, None)
+        self._vec_cache[cache_key] = entry
+        return entry
+
     def close(self) -> None:
         with self._lock:
+            self._vec_cache.clear()
+            self._vec_cache_version += 1
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
@@ -641,6 +868,7 @@ class KnowledgeIndexer:
         files_indexed = 0
         files_skipped = 0
         chunks_indexed = 0
+        removed_empty = 0
 
         for idx, fp in enumerate(files_on_disk, start=1):
             fp_str = str(fp.resolve())
@@ -663,17 +891,18 @@ class KnowledgeIndexer:
                     with self._write_tx() as conn:
                         conn.execute("DELETE FROM knowledge_chunks WHERE file_path = ?", (fp_str,))
                         conn.execute("DELETE FROM indexed_files WHERE path = ?", (fp_str,))
+                    removed_empty += 1
                 files_skipped += 1
                 continue
 
-            texts = [f"{c.symbol}\n{c.content}" if c.symbol else c.content for c in raw_chunks]
+            texts = [_build_chunk_embed_text(fp_str, c, root_path=root_str) for c in raw_chunks]
             vectors = self._embedder.embed_batch(texts) if texts else []
             now_iso = _utc_now_iso()
 
             with self._write_tx() as conn:
                 conn.execute("DELETE FROM knowledge_chunks WHERE file_path = ?", (fp_str,))
                 for ch, vec in zip(raw_chunks, vectors):
-                    conn.execute(
+                    cur = conn.execute(
                         """
                         INSERT INTO knowledge_chunks (
                             file_path, root_path, scope, kind, symbol, start_line, end_line, content, embedding
@@ -690,6 +919,15 @@ class KnowledgeIndexer:
                             ch.content,
                             _pack_vec(vec),
                         ),
+                    )
+                    cid = int(cur.lastrowid)
+                    fts_content, fts_symbol, fts_path = _build_fts_fields(
+                        fp_str, ch.symbol, ch.content, root_path=root_str
+                    )
+                    conn.execute("DELETE FROM knowledge_chunks_fts WHERE rowid = ?", (cid,))
+                    conn.execute(
+                        "INSERT INTO knowledge_chunks_fts(rowid, content, symbol, file_path) VALUES (?, ?, ?, ?)",
+                        (cid, fts_content, fts_symbol, fts_path),
                     )
                 conn.execute(
                     """
@@ -725,6 +963,9 @@ class KnowledgeIndexer:
                     conn.execute("DELETE FROM knowledge_chunks WHERE file_path = ?", (rp,))
                     conn.execute("DELETE FROM indexed_files WHERE path = ?", (rp,))
 
+        if files_indexed > 0 or removed_paths or removed_empty > 0:
+            self._invalidate_vector_cache()
+
         # Ensure folder is tracked in knowledge_folders
         now_iso = _utc_now_iso()
         with self._write_tx() as conn:
@@ -749,6 +990,205 @@ class KnowledgeIndexer:
         }
         self._emit_progress(bus, {**summary, "status": "completed"})
         return summary
+
+    def index_file(
+        self,
+        file_path: Path | str,
+        *,
+        kind: str = "docs",
+        root_path: Path | str | None = None,
+        bus: Any = None,
+    ) -> dict[str, Any]:
+        """Incrementally index, skip (unchanged mtime/size), or remove a single file."""
+        clean_kind = "workspace" if str(kind or "docs").strip().lower() == "workspace" else "docs"
+        fp = Path(file_path).resolve()
+        fp_str = str(fp)
+        root_str = str(Path(root_path).resolve()) if root_path is not None else str(fp.parent)
+        t0 = time.perf_counter()
+
+        with self._lock:
+            conn = self._require_conn()
+            prev_row = conn.execute(
+                "SELECT mtime_ns, size_bytes, chunk_count FROM indexed_files WHERE path = ?",
+                (fp_str,),
+            ).fetchone()
+
+        if not fp.exists() or not fp.is_file():
+            if prev_row is not None:
+                with self._write_tx() as conn:
+                    conn.execute("DELETE FROM knowledge_chunks WHERE file_path = ?", (fp_str,))
+                    conn.execute("DELETE FROM indexed_files WHERE path = ?", (fp_str,))
+                self._invalidate_vector_cache()
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                summary = {
+                    "file_path": fp_str,
+                    "root_path": root_str,
+                    "kind": clean_kind,
+                    "status": "removed",
+                    "indexed": False,
+                    "skipped": False,
+                    "removed": True,
+                    "chunks_indexed": 0,
+                    "elapsed_ms": elapsed_ms,
+                }
+                self._emit_progress(bus, summary)
+                return summary
+            return {
+                "file_path": fp_str,
+                "root_path": root_str,
+                "kind": clean_kind,
+                "status": "missing",
+                "indexed": False,
+                "skipped": True,
+                "removed": False,
+                "chunks_indexed": 0,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+        try:
+            st = fp.stat()
+        except OSError:
+            return {
+                "file_path": fp_str,
+                "root_path": root_str,
+                "kind": clean_kind,
+                "status": "skipped",
+                "indexed": False,
+                "skipped": True,
+                "removed": False,
+                "chunks_indexed": 0,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+        if fp.suffix.lower() not in SUPPORTED_EXTS or st.st_size > MAX_FILE_BYTES:
+            if prev_row is not None:
+                with self._write_tx() as conn:
+                    conn.execute("DELETE FROM knowledge_chunks WHERE file_path = ?", (fp_str,))
+                    conn.execute("DELETE FROM indexed_files WHERE path = ?", (fp_str,))
+                self._invalidate_vector_cache()
+            return {
+                "file_path": fp_str,
+                "root_path": root_str,
+                "kind": clean_kind,
+                "status": "skipped",
+                "indexed": False,
+                "skipped": True,
+                "removed": False,
+                "chunks_indexed": 0,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+        if prev_row is not None and (int(prev_row["mtime_ns"]), int(prev_row["size_bytes"])) == (
+            int(st.st_mtime_ns),
+            int(st.st_size),
+        ):
+            return {
+                "file_path": fp_str,
+                "root_path": root_str,
+                "kind": clean_kind,
+                "status": "skipped",
+                "indexed": False,
+                "skipped": True,
+                "removed": False,
+                "chunks_indexed": int(prev_row["chunk_count"] or 0),
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+        raw_chunks = chunk_file(fp)
+        if not raw_chunks:
+            if prev_row is not None:
+                with self._write_tx() as conn:
+                    conn.execute("DELETE FROM knowledge_chunks WHERE file_path = ?", (fp_str,))
+                    conn.execute("DELETE FROM indexed_files WHERE path = ?", (fp_str,))
+                self._invalidate_vector_cache()
+            return {
+                "file_path": fp_str,
+                "root_path": root_str,
+                "kind": clean_kind,
+                "status": "skipped",
+                "indexed": False,
+                "skipped": True,
+                "removed": False,
+                "chunks_indexed": 0,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+        texts = [_build_chunk_embed_text(fp_str, c, root_path=root_str) for c in raw_chunks]
+        vectors = self._embedder.embed_batch(texts) if texts else []
+        now_iso = _utc_now_iso()
+        root_label = Path(root_str).name or root_str
+
+        with self._write_tx() as conn:
+            conn.execute("DELETE FROM knowledge_chunks WHERE file_path = ?", (fp_str,))
+            for ch, vec in zip(raw_chunks, vectors):
+                cur = conn.execute(
+                    """
+                    INSERT INTO knowledge_chunks (
+                        file_path, root_path, scope, kind, symbol, start_line, end_line, content, embedding
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        fp_str,
+                        root_str,
+                        clean_kind,
+                        ch.kind,
+                        ch.symbol,
+                        int(ch.start_line),
+                        int(ch.end_line),
+                        ch.content,
+                        _pack_vec(vec),
+                    ),
+                )
+                cid = int(cur.lastrowid)
+                fts_content, fts_symbol, fts_path = _build_fts_fields(
+                    fp_str, ch.symbol, ch.content, root_path=root_str
+                )
+                conn.execute("DELETE FROM knowledge_chunks_fts WHERE rowid = ?", (cid,))
+                conn.execute(
+                    "INSERT INTO knowledge_chunks_fts(rowid, content, symbol, file_path) VALUES (?, ?, ?, ?)",
+                    (cid, fts_content, fts_symbol, fts_path),
+                )
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO indexed_files (
+                    path, root_path, mtime_ns, size_bytes, chunk_count, indexed_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (fp_str, root_str, int(st.st_mtime_ns), int(st.st_size), len(raw_chunks), now_iso),
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO knowledge_folders (path, label, kind, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (root_str, root_label, clean_kind, now_iso),
+            )
+
+        self._invalidate_vector_cache()
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        summary = {
+            "file_path": fp_str,
+            "root_path": root_str,
+            "kind": clean_kind,
+            "status": "indexed",
+            "indexed": True,
+            "skipped": False,
+            "removed": False,
+            "chunks_indexed": len(raw_chunks),
+            "elapsed_ms": elapsed_ms,
+        }
+        self._emit_progress(bus, summary)
+        return summary
+
+    async def index_file_async(
+        self,
+        file_path: Path | str,
+        *,
+        kind: str = "docs",
+        root_path: Path | str | None = None,
+        bus: Any = None,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(self.index_file, file_path, kind=kind, root_path=root_path, bus=bus)
 
     async def index_root_async(
         self,
@@ -819,7 +1259,10 @@ class KnowledgeIndexer:
             conn.execute("DELETE FROM knowledge_chunks WHERE root_path = ?", (folder_path,))
             conn.execute("DELETE FROM indexed_files WHERE root_path = ?", (folder_path,))
             cur = conn.execute("DELETE FROM knowledge_folders WHERE id = ?", (folder_id,))
-            return cur.rowcount > 0
+            removed = cur.rowcount > 0
+        if removed:
+            self._invalidate_vector_cache()
+        return removed
 
     def list_folders(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -869,22 +1312,38 @@ class KnowledgeIndexer:
         scope: str = "all",
         workspace_path: Path | str | None = None,
         top_k: int = 10,
+        max_per_file: int = 3,
     ) -> list[dict[str, Any]]:
-        """Hybrid FTS5 BM25 + dense vector cosine Reciprocal Rank Fusion search."""
+        """Hybrid weighted FTS5 BM25 + vectorized cosine RRF search with code-identifier expansion and diversity."""
         raw_q = str(query or "").strip()
         eff_k = max(1, min(50, int(top_k)))
+        eff_max_per_file = int(max_per_file)
         if not raw_q:
             return []
 
         clean_q, tokens = extract_retrieval_query(raw_q)
-        embed_input = clean_q or raw_q
-        q_vec = self._embedder.embed(embed_input)
+        expanded_tokens = _expand_code_tokens(tokens or [raw_q], max_tokens=24, drop_stopwords=True)
+        embed_parts = list(dict.fromkeys([clean_q or raw_q, *expanded_tokens]))
+        q_vec = self._embedder.embed(" ".join(embed_parts))
         q_norm_sq = sum(float(v) * float(v) for v in q_vec)
         has_q_vec = bool(q_vec) and math.isfinite(q_norm_sq) and q_norm_sq > 1e-12
+
+        orig_fts_tokens = list(dict.fromkeys(s for s in (t.replace('"', "").strip() for t in tokens) if s))
+        atomic_expanded = [
+            s
+            for s in (t.replace('"', "").strip() for t in expanded_tokens)
+            if s and "_" not in s and "." not in s and "/" not in s and "\\" not in s
+        ]
+        if len(orig_fts_tokens) >= 2:
+            or_fts_tokens = list(dict.fromkeys([*orig_fts_tokens, *(t.replace('"', "").strip() for t in expanded_tokens)]))
+        else:
+            or_fts_tokens = list(orig_fts_tokens)
+        or_fts_tokens = [t for t in or_fts_tokens if t][:24]
 
         eff_scope = str(scope or "all").strip().lower()
         where_clauses: list[str] = []
         where_params: list[Any] = []
+        ws_norm = ""
         if eff_scope in ("workspace", "docs"):
             where_clauses.append("c.scope = ?")
             where_params.append(eff_scope)
@@ -899,6 +1358,8 @@ class KnowledgeIndexer:
 
         where_sql = f"AND {' AND '.join(where_clauses)}" if where_clauses else ""
         plain_where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+        cache_root = "" if eff_scope == "docs" else (ws_norm if workspace_path else "")
+        cache_key = (eff_scope, cache_root)
 
         fts_ranks: dict[int, int] = {}
         vec_ranks: dict[int, int] = {}
@@ -906,19 +1367,25 @@ class KnowledgeIndexer:
         with self._lock:
             conn = self._require_conn()
 
-            # 1. Two-tier FTS5 BM25 ranking
-            if tokens:
-                fts_pool = max(eff_k * 6, 40)
+            # 1. Multi-tier weighted FTS5 BM25 ranking (content=1.0, symbol=3.0, file_path=2.0)
+            if or_fts_tokens:
+                fts_pool = max(eff_k * 8, 60)
                 fts_sql = (
-                    f"SELECT c.id, bm25(knowledge_chunks_fts) AS bm25_score "
+                    f"SELECT c.id, bm25(knowledge_chunks_fts, 1.0, 3.0, 2.0) AS bm25_score "
                     f"FROM knowledge_chunks_fts "
                     f"JOIN knowledge_chunks c ON c.id = knowledge_chunks_fts.rowid "
                     f"WHERE knowledge_chunks_fts MATCH ? {where_sql} "
                     f"ORDER BY bm25_score ASC, c.id DESC LIMIT ?"
                 )
                 ordered_fts: list[int] = []
-                if len(tokens) >= 2:
-                    and_expr = " AND ".join(f'"{t}"' for t in tokens[:6])
+                and_exprs: list[str] = []
+                if len(orig_fts_tokens) >= 2:
+                    and_exprs.append(" AND ".join(f'"{t}"' for t in orig_fts_tokens[:6]))
+                if len(atomic_expanded) >= 2:
+                    atomic_and = " AND ".join(f'"{t}"' for t in atomic_expanded[:6])
+                    if atomic_and not in and_exprs:
+                        and_exprs.append(atomic_and)
+                for and_expr in and_exprs:
                     try:
                         for r in conn.execute(fts_sql, [and_expr, *where_params, fts_pool]).fetchall():
                             cid = int(r["id"])
@@ -927,7 +1394,7 @@ class KnowledgeIndexer:
                                 fts_ranks[cid] = len(ordered_fts)
                     except sqlite3.OperationalError:
                         pass
-                or_expr = " OR ".join(f'"{t}"' for t in tokens)
+                or_expr = " OR ".join(f'"{t}"' for t in or_fts_tokens)
                 try:
                     for r in conn.execute(fts_sql, [or_expr, *where_params, fts_pool]).fetchall():
                         cid = int(r["id"])
@@ -937,24 +1404,36 @@ class KnowledgeIndexer:
                 except sqlite3.OperationalError:
                     pass
 
-            # 2. Vector cosine ranking over embedding BLOBs
+            # 2. Vectorized matrix cosine scoring via write-invalidated cache
             if has_q_vec:
-                rows_vec = conn.execute(
-                    f"SELECT c.id, c.embedding FROM knowledge_chunks c {plain_where_sql}",
-                    where_params,
-                ).fetchall()
+                entry = self._get_vector_cache_entry(
+                    conn,
+                    cache_key=cache_key,
+                    plain_where_sql=plain_where_sql,
+                    where_params=where_params,
+                    expected_dim=len(q_vec),
+                )
                 scored_vec: list[tuple[float, int]] = []
-                for r in rows_vec:
-                    blob = r["embedding"]
-                    if not blob:
-                        continue
-                    cid = int(r["id"])
-                    sim = _cosine_dot(q_vec, bytes(blob))
-                    min_sim = 0.10 if cid in fts_ranks else 0.22
-                    if math.isfinite(sim) and sim >= min_sim:
-                        scored_vec.append((sim, cid))
+                if entry.chunk_ids:
+                    if entry.is_numpy and _np is not None:
+                        q_arr = _np.asarray(q_vec, dtype=_np.float32)
+                        sims = entry.matrix @ q_arr
+                        cand_indices = _np.flatnonzero(_np.isfinite(sims) & (sims >= 0.10))
+                        for idx_arr in cand_indices:
+                            i = int(idx_arr)
+                            cid = entry.chunk_ids[i]
+                            sim = float(sims[i])
+                            min_sim = 0.10 if cid in fts_ranks else 0.22
+                            if sim >= min_sim:
+                                scored_vec.append((sim, cid))
+                    else:
+                        for cid, arr_f in zip(entry.chunk_ids, entry.matrix):
+                            sim = float(sum(a * b for a, b in zip(q_vec, arr_f)))
+                            min_sim = 0.10 if cid in fts_ranks else 0.22
+                            if math.isfinite(sim) and sim >= min_sim:
+                                scored_vec.append((sim, cid))
                 scored_vec.sort(key=lambda x: (x[0], x[1]), reverse=True)
-                for rank_i, (_sim, cid) in enumerate(scored_vec[: max(eff_k * 6, 60)], start=1):
+                for rank_i, (_sim, cid) in enumerate(scored_vec[: max(eff_k * 10, 80)], start=1):
                     vec_ranks[cid] = rank_i
 
             candidate_ids = list(dict.fromkeys([*fts_ranks.keys(), *vec_ranks.keys()]))
@@ -968,7 +1447,15 @@ class KnowledgeIndexer:
                 candidate_ids,
             ).fetchall()
 
-        tokens_low = {t.casefold() for t in tokens}
+        raw_q_low = raw_q.casefold()
+        raw_q_alnum = _ALNUM_RE.sub("", raw_q_low)
+        orig_tokens_low = {t.casefold() for t in tokens}
+        slash_tokens_low = [t.replace("\\", "/").casefold() for t in tokens if "/" in t or "\\" in t]
+        query_atomic = {t for t in expanded_tokens if "_" not in t and "." not in t and "/" not in t and "\\" not in t}
+        if not query_atomic:
+            query_atomic = orig_tokens_low
+        q_atomic_count = max(1, len(query_atomic))
+
         max_rrf = 2.0 / (RRF_K + 1.0)
         scored_out: list[tuple[float, dict[str, Any]]] = []
         for r in chunk_rows:
@@ -977,9 +1464,56 @@ class KnowledgeIndexer:
             vr = vec_ranks.get(cid)
             rrf_raw = (1.0 / (RRF_K + fr) if fr is not None else 0.0) + (1.0 / (RRF_K + vr) if vr is not None else 0.0)
             rrf_norm = rrf_raw / max_rrf if max_rrf > 0 else 0.0
+
             sym = str(r["symbol"] or "")
-            sym_boost = 0.12 if (sym and any(tok in sym.casefold() for tok in tokens_low)) else 0.0
-            score = round(rrf_norm + sym_boost, 5)
+            clean_sym = _SYM_SUFFIX_RE.sub("", sym).strip()
+            clean_sym_low = clean_sym.casefold()
+            leaf_sym_low = clean_sym_low.rsplit(".", 1)[-1] if clean_sym_low else ""
+            sym_boost = 0.0
+            if clean_sym_low:
+                sym_alnum = _ALNUM_RE.sub("", clean_sym_low)
+                leaf_alnum = _ALNUM_RE.sub("", leaf_sym_low)
+                is_exact_sym = (
+                    clean_sym_low == raw_q_low
+                    or leaf_sym_low == raw_q_low
+                    or (len(clean_sym_low) >= 3 and clean_sym_low in orig_tokens_low)
+                    or (len(leaf_sym_low) >= 3 and leaf_sym_low in orig_tokens_low)
+                    or (len(raw_q_alnum) >= 4 and (sym_alnum == raw_q_alnum or leaf_alnum == raw_q_alnum))
+                )
+                if is_exact_sym:
+                    sym_boost = 0.35
+                else:
+                    sym_tokens = set(_expand_code_tokens(clean_sym, max_tokens=24, drop_stopwords=True))
+                    matched_sym = query_atomic & sym_tokens
+                    if matched_sym:
+                        q_cov = len(matched_sym) / q_atomic_count
+                        sym_atomic = {t for t in sym_tokens if "_" not in t and "." not in t and "/" not in t} or sym_tokens
+                        s_cov = len(matched_sym) / max(1, len(sym_atomic))
+                        sym_boost = min(0.26, 0.22 * q_cov + 0.04 * s_cov)
+
+            fp_str = str(r["file_path"] or "")
+            root_str_row = str(r["root_path"] or "")
+            rel_hint = _relative_path_hint(fp_str, root_str_row or None).replace("\\", "/").casefold()
+            basename_low = rel_hint.rsplit("/", 1)[-1] if rel_hint else ""
+            stem_low = basename_low.rsplit(".", 1)[0] if "." in basename_low else basename_low
+            path_boost = 0.0
+            if rel_hint:
+                is_exact_path = (
+                    basename_low == raw_q_low
+                    or basename_low in orig_tokens_low
+                    or (len(stem_low) >= 3 and (stem_low == raw_q_low or stem_low in orig_tokens_low))
+                    or any(rel_hint.endswith(st_tok) for st_tok in slash_tokens_low)
+                )
+                if is_exact_path:
+                    path_boost = 0.20
+                else:
+                    base_tokens = set(_expand_code_tokens(basename_low, max_tokens=16, drop_stopwords=True))
+                    rel_tokens = set(_expand_code_tokens(rel_hint, max_tokens=24, drop_stopwords=True))
+                    base_cov = len(query_atomic & base_tokens) / q_atomic_count if base_tokens else 0.0
+                    rel_cov = len(query_atomic & rel_tokens) / q_atomic_count if rel_tokens else 0.0
+                    path_boost = min(0.14, max(0.12 * base_cov, 0.06 * rel_cov))
+
+            score = round(rrf_norm + sym_boost + path_boost, 5)
             content = str(r["content"] or "")
             snippet = content if len(content) <= 500 else (content[:497].rstrip() + "...")
             scored_out.append(
@@ -987,7 +1521,7 @@ class KnowledgeIndexer:
                     score,
                     {
                         "id": cid,
-                        "file_path": str(r["file_path"]),
+                        "file_path": fp_str,
                         "root_path": str(r["root_path"]),
                         "scope": str(r["scope"]),
                         "kind": str(r["kind"]),
@@ -1002,5 +1536,31 @@ class KnowledgeIndexer:
                     },
                 )
             )
+
         scored_out.sort(key=lambda item: (item[0], -item[1]["id"]), reverse=True)
-        return [item[1] for item in scored_out[:eff_k]]
+
+        # 3. Per-file diversity cap & overlapping line-range deduplication
+        results: list[dict[str, Any]] = []
+        per_file_counts: dict[str, int] = {}
+        accepted_ranges: dict[str, list[tuple[int, int]]] = {}
+        for _score, item in scored_out:
+            fp_key = os.path.normcase(str(item["file_path"]))
+            if eff_max_per_file > 0 and per_file_counts.get(fp_key, 0) >= eff_max_per_file:
+                continue
+            sl = int(item["start_line"])
+            el = int(item["end_line"])
+            overlaps = False
+            for ps, pe in accepted_ranges.get(fp_key, ()):
+                overlap = max(0, min(el, pe) - max(sl, ps) + 1)
+                min_span = max(1, min(el - sl + 1, pe - ps + 1))
+                if (overlap / min_span) >= 0.5:
+                    overlaps = True
+                    break
+            if overlaps:
+                continue
+            results.append(item)
+            per_file_counts[fp_key] = per_file_counts.get(fp_key, 0) + 1
+            accepted_ranges.setdefault(fp_key, []).append((sl, el))
+            if len(results) >= eff_k:
+                break
+        return results
