@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -14,6 +15,7 @@ import os
 from pathlib import Path
 import sys
 import threading
+import time
 from typing import Any, Final, TextIO
 import uuid
 
@@ -35,6 +37,10 @@ DEFAULT_TREND_BETA: Final[float] = 0.20
 DEFAULT_TREND_DAMPING: Final[float] = 0.80
 DEFAULT_FORECAST_HORIZON_TURNS: Final[int] = 3
 MAX_RECENT_BURNS: Final[int] = 50
+DEFAULT_MOVING_AVERAGE_WINDOW_S: Final[float] = 3600.0
+DEFAULT_PREDICTIVE_HORIZON_S: Final[float] = 7200.0
+DEFAULT_MOVING_AVERAGE_SAMPLES: Final[int] = 12
+DEFAULT_MIN_THROTTLE_FACTOR: Final[float] = 0.1
 
 SHADE_BUDGET_ALIASES: Final[dict[str, str]] = {
     "reason": "reason",
@@ -319,6 +325,402 @@ def _write_json_atomic(path: Path, payload: Any) -> None:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, path)
+
+
+@dataclass(slots=True)
+class TokenBudget:
+    """Live per-shade token budget snapshot with moving-average burn rate and exhaustion prediction."""
+
+    shade_id: str
+    daily_soft_cap: int = DEFAULT_DAILY_SOFT_CAP_TOKENS
+    tokens_used: int = 0
+    burn_rate_per_hour: float = 0.0
+    predicted_exhaustion_ts: float | None = None
+    throttle_factor: float = 1.0
+
+    @property
+    def remaining_tokens(self) -> int:
+        return max(0, int(self.daily_soft_cap) - int(self.tokens_used))
+
+    @property
+    def utilization_ratio(self) -> float:
+        cap = max(1, int(self.daily_soft_cap))
+        return float(self.tokens_used) / float(cap)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "shade_id": self.shade_id,
+            "daily_soft_cap": int(self.daily_soft_cap),
+            "tokens_used": int(self.tokens_used),
+            "remaining_tokens": self.remaining_tokens,
+            "utilization_ratio": round(self.utilization_ratio, 4),
+            "burn_rate_per_hour": round(float(self.burn_rate_per_hour), 2),
+            "predicted_exhaustion_ts": (
+                round(float(self.predicted_exhaustion_ts), 3)
+                if self.predicted_exhaustion_ts is not None
+                else None
+            ),
+            "throttle_factor": round(float(self.throttle_factor), 4),
+        }
+
+
+@dataclass(slots=True)
+class _GuardianShadeState:
+    budget: TokenBudget
+    day_str: str
+    extra_allowance: int = 0
+    samples: deque[tuple[float, int]] = field(default_factory=deque)
+    throttle_reason: str = ""
+    throttle_applied_ts: float | None = None
+
+
+class TokenBudgetGuardian:
+    """Time-windowed moving-average burn-rate guardian with predictive pre-cap throttling.
+
+    Purely deterministic and event-driven (zero background polling, zero LLM, zero network).
+    Uses `time.time()` dynamically (unless an explicit `time_fn` is passed) so monkeypatched
+    clocks work seamlessly both before and after construction.
+    """
+
+    def __init__(
+        self,
+        *,
+        default_daily_soft_cap: int = DEFAULT_DAILY_SOFT_CAP_TOKENS,
+        per_shade_caps: Mapping[str, int] | None = None,
+        window_seconds: float = DEFAULT_MOVING_AVERAGE_WINDOW_S,
+        window_samples: int = DEFAULT_MOVING_AVERAGE_SAMPLES,
+        horizon_seconds: float = DEFAULT_PREDICTIVE_HORIZON_S,
+        warning_utilization_ratio: float = DEFAULT_SOFT_THRESHOLD_RATIO,
+        min_throttle_factor: float = DEFAULT_MIN_THROTTLE_FACTOR,
+        auto_daily_reset: bool = True,
+        budget_manager: TokenBudgetManager | None = None,
+        time_fn: Callable[[], float] | None = None,
+    ) -> None:
+        self._default_daily_soft_cap = max(1, int(default_daily_soft_cap))
+        self._per_shade_caps: dict[str, int] = {}
+        if per_shade_caps:
+            for k, v in per_shade_caps.items():
+                sid = self.resolve_shade_id(k)
+                self._per_shade_caps[sid] = max(1, int(v))
+        self._window_seconds = max(1.0, float(window_seconds))
+        self._window_samples = max(1, int(window_samples))
+        self._horizon_seconds = max(1.0, float(horizon_seconds))
+        self._warning_utilization_ratio = max(0.05, min(0.99, float(warning_utilization_ratio)))
+        self._min_throttle_factor = max(0.01, min(1.0, float(min_throttle_factor)))
+        self._auto_daily_reset = bool(auto_daily_reset)
+        self._budget_manager = budget_manager
+        self._time_fn = time_fn
+        self._lock = threading.RLock()
+        self._max_history = max(MAX_RECENT_BURNS, self._window_samples * 4)
+        self._states: dict[str, _GuardianShadeState] = {}
+
+    @staticmethod
+    def resolve_shade_id(shade_id: str) -> str:
+        return TokenBudgetManager.resolve_shade_id(shade_id)
+
+    @property
+    def min_throttle_factor(self) -> float:
+        return self._min_throttle_factor
+
+    def _now(self) -> float:
+        return float(self._time_fn()) if self._time_fn is not None else float(time.time())
+
+    @staticmethod
+    def _day_str(ts: float) -> str:
+        return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%Y-%m-%d")
+
+    @staticmethod
+    def _snapshot(budget: TokenBudget) -> TokenBudget:
+        return TokenBudget(
+            shade_id=budget.shade_id,
+            daily_soft_cap=int(budget.daily_soft_cap),
+            tokens_used=int(budget.tokens_used),
+            burn_rate_per_hour=float(budget.burn_rate_per_hour),
+            predicted_exhaustion_ts=(
+                float(budget.predicted_exhaustion_ts)
+                if budget.predicted_exhaustion_ts is not None
+                else None
+            ),
+            throttle_factor=float(budget.throttle_factor),
+        )
+
+    def _get_or_create_locked(self, shade_id: str, now: float) -> _GuardianShadeState:
+        sid = self.resolve_shade_id(shade_id)
+        st = self._states.get(sid)
+        if st is None:
+            cap = self._per_shade_caps.get(sid, self._default_daily_soft_cap)
+            st = _GuardianShadeState(
+                budget=TokenBudget(shade_id=sid, daily_soft_cap=cap),
+                day_str=self._day_str(now),
+            )
+            self._states[sid] = st
+        return st
+
+    def _maybe_rollover_locked(self, st: _GuardianShadeState, now: float) -> bool:
+        if not self._auto_daily_reset:
+            return False
+        cur_day = self._day_str(now)
+        if st.day_str == cur_day:
+            return False
+        st.day_str = cur_day
+        st.budget.tokens_used = 0
+        st.extra_allowance = 0
+        st.samples.clear()
+        st.budget.burn_rate_per_hour = 0.0
+        st.budget.predicted_exhaustion_ts = None
+        st.budget.throttle_factor = 1.0
+        st.throttle_reason = ""
+        st.throttle_applied_ts = None
+        return True
+
+    def _compute_burn_rate_locked(self, st: _GuardianShadeState, now: float) -> float:
+        while st.samples and (now - st.samples[0][0]) > self._window_seconds:
+            st.samples.popleft()
+        if not st.samples:
+            return 0.0
+        recent = list(st.samples)[-self._window_samples:]
+        if len(recent) == 1:
+            return float(recent[0][1]) / (self._window_seconds / 3600.0)
+        t_first = recent[0][0]
+        t_last = recent[-1][0]
+        if t_last <= t_first:
+            total = sum(amount for _, amount in recent)
+            return float(total) / (self._window_seconds / 3600.0)
+        span_s = max(t_last - t_first, now - t_first, 1e-6)
+        interval_tokens = sum(amount for ts, amount in recent if ts > t_first)
+        return float(interval_tokens) / (span_s / 3600.0)
+
+    def _project_exhaustion_locked(self, st: _GuardianShadeState, now: float) -> float | None:
+        rate = self._compute_burn_rate_locked(st, now)
+        st.budget.burn_rate_per_hour = rate
+        eff_cap = max(1, int(st.budget.daily_soft_cap) + int(st.extra_allowance))
+        remaining = max(0, eff_cap - int(st.budget.tokens_used))
+        if remaining <= 0:
+            st.budget.predicted_exhaustion_ts = now
+            return now
+        if rate <= 0.0:
+            st.budget.predicted_exhaustion_ts = None
+            return None
+        exhaustion_ts = now + (float(remaining) / rate) * 3600.0
+        st.budget.predicted_exhaustion_ts = exhaustion_ts
+        return exhaustion_ts
+
+    def record_burn(
+        self,
+        shade_id: str,
+        amount: int,
+        *,
+        ts: float | None = None,
+    ) -> TokenBudget:
+        """Record token burn for `shade_id` and update moving-average exhaustion projection."""
+        burn = max(0, int(amount))
+        now = float(ts) if ts is not None else self._now()
+        with self._lock:
+            st = self._get_or_create_locked(shade_id, now)
+            self._maybe_rollover_locked(st, now)
+            st.budget.tokens_used = int(st.budget.tokens_used) + burn
+            if burn > 0:
+                st.samples.append((now, burn))
+                while len(st.samples) > self._max_history:
+                    st.samples.popleft()
+            self._project_exhaustion_locked(st, now)
+            return self._snapshot(st.budget)
+
+    def project_exhaustion(
+        self,
+        shade_id: str,
+        *,
+        now_ts: float | None = None,
+    ) -> float | None:
+        """Return predicted UTC epoch timestamp when `shade_id` will exhaust its daily soft cap."""
+        now = float(now_ts) if now_ts is not None else self._now()
+        with self._lock:
+            st = self._get_or_create_locked(shade_id, now)
+            self._maybe_rollover_locked(st, now)
+            return self._project_exhaustion_locked(st, now)
+
+    def should_throttle(
+        self,
+        shade_id: str,
+        *,
+        window_seconds: float | None = None,
+        now_ts: float | None = None,
+    ) -> tuple[bool, float]:
+        """Return `(should_throttle, recommended_factor)` using moving-average exhaustion prediction.
+
+        `recommended_factor` is in `[0.0, 1.0]`, where `1.0` means full speed and `0.0` means exhausted.
+        """
+        horizon = max(1.0, float(window_seconds if window_seconds is not None else self._horizon_seconds))
+        now = float(now_ts) if now_ts is not None else self._now()
+        with self._lock:
+            st = self._get_or_create_locked(shade_id, now)
+            self._maybe_rollover_locked(st, now)
+            exhaustion_ts = self._project_exhaustion_locked(st, now)
+            eff_cap = max(1, int(st.budget.daily_soft_cap) + int(st.extra_allowance))
+            remaining = max(0, eff_cap - int(st.budget.tokens_used))
+            util = float(st.budget.tokens_used) / float(eff_cap)
+            if remaining <= 0:
+                return (True, 0.0)
+
+            factors: list[float] = []
+            if exhaustion_ts is not None and (exhaustion_ts - now) <= horizon:
+                tte = max(0.0, exhaustion_ts - now)
+                pred_factor = max(self._min_throttle_factor, min(0.75, round(tte / horizon, 4)))
+                factors.append(pred_factor)
+            if util >= self._warning_utilization_ratio:
+                headroom = max(0.0, 1.0 - util) / max(1e-6, 1.0 - self._warning_utilization_ratio)
+                util_factor = max(self._min_throttle_factor, min(0.75, round(0.25 + 0.5 * headroom, 4)))
+                factors.append(util_factor)
+
+            if factors:
+                return (True, min(factors))
+            return (False, 1.0)
+
+    def apply_throttle(
+        self,
+        shade_id: str,
+        factor: float,
+        *,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Apply a throttle factor in `[0.0, 1.0]` to `shade_id` and return the effective policy receipt."""
+        eff_factor = max(0.0, min(1.0, float(factor)))
+        now = self._now()
+        if eff_factor >= 1.0:
+            level = ThrottleLevel.NONE
+        elif eff_factor > 0.35:
+            level = ThrottleLevel.SOFT
+        elif eff_factor > 0.0:
+            level = ThrottleLevel.HARD
+        else:
+            level = ThrottleLevel.BLOCKED
+
+        with self._lock:
+            st = self._get_or_create_locked(shade_id, now)
+            self._maybe_rollover_locked(st, now)
+            self._project_exhaustion_locked(st, now)
+            st.budget.throttle_factor = eff_factor
+            st.throttle_reason = str(reason or "").strip()[:240]
+            st.throttle_applied_ts = now if eff_factor < 1.0 else None
+            applied_reason = st.throttle_reason
+            snap = self._snapshot(st.budget)
+
+        base_policy = policy_for_level(level)
+        policy_dict = base_policy.to_dict()
+        if 0.0 < eff_factor < 1.0 and base_policy.max_context_chars > 0:
+            scaled_ctx = max(1_000, int(round(policy_for_level(ThrottleLevel.NONE).max_context_chars * eff_factor)))
+            policy_dict["max_context_chars"] = min(base_policy.max_context_chars, scaled_ctx)
+        policy_dict["throttle_factor"] = round(eff_factor, 4)
+
+        return {
+            "ok": True,
+            "shade_id": snap.shade_id,
+            "throttle_factor": round(eff_factor, 4),
+            "throttle_level": level.value,
+            "throttled": eff_factor < 1.0,
+            "blocked": eff_factor <= 0.0,
+            "reason": applied_reason,
+            "policy": policy_dict,
+            "budget": snap.to_dict(),
+        }
+
+    def get_budget(self, shade_id: str, *, now_ts: float | None = None) -> TokenBudget:
+        now = float(now_ts) if now_ts is not None else self._now()
+        with self._lock:
+            st = self._get_or_create_locked(shade_id, now)
+            self._maybe_rollover_locked(st, now)
+            self._project_exhaustion_locked(st, now)
+            return self._snapshot(st.budget)
+
+    def get_throttle_factor(self, shade_id: str) -> float:
+        now = self._now()
+        with self._lock:
+            st = self._get_or_create_locked(shade_id, now)
+            self._maybe_rollover_locked(st, now)
+            return float(st.budget.throttle_factor)
+
+    def set_daily_soft_cap(self, shade_id: str, daily_soft_cap: int) -> TokenBudget:
+        cap = max(1, int(daily_soft_cap))
+        now = self._now()
+        with self._lock:
+            sid = self.resolve_shade_id(shade_id)
+            self._per_shade_caps[sid] = cap
+            st = self._get_or_create_locked(sid, now)
+            self._maybe_rollover_locked(st, now)
+            st.budget.daily_soft_cap = cap
+            self._project_exhaustion_locked(st, now)
+            return self._snapshot(st.budget)
+
+    def sync_usage(
+        self,
+        shade_id: str,
+        *,
+        tokens_used: int,
+        daily_soft_cap: int | None = None,
+        extra_allowance: int | None = None,
+        reset_history: bool = False,
+    ) -> TokenBudget:
+        now = self._now()
+        with self._lock:
+            st = self._get_or_create_locked(shade_id, now)
+            if daily_soft_cap is not None:
+                st.budget.daily_soft_cap = max(1, int(daily_soft_cap))
+            if extra_allowance is not None:
+                st.extra_allowance = max(0, int(extra_allowance))
+            st.budget.tokens_used = max(0, int(tokens_used))
+            if reset_history:
+                st.samples.clear()
+                st.budget.burn_rate_per_hour = 0.0
+                st.budget.predicted_exhaustion_ts = None
+                st.budget.throttle_factor = 1.0
+                st.throttle_reason = ""
+                st.throttle_applied_ts = None
+            self._project_exhaustion_locked(st, now)
+            return self._snapshot(st.budget)
+
+    def reset_shade(self, shade_id: str) -> TokenBudget:
+        now = self._now()
+        with self._lock:
+            sid = self.resolve_shade_id(shade_id)
+            cap = self._per_shade_caps.get(sid, self._default_daily_soft_cap)
+            st = self._get_or_create_locked(sid, now)
+            st.day_str = self._day_str(now)
+            st.budget = TokenBudget(shade_id=sid, daily_soft_cap=cap)
+            st.extra_allowance = 0
+            st.samples.clear()
+            st.throttle_reason = ""
+            st.throttle_applied_ts = None
+            return self._snapshot(st.budget)
+
+    def reset_all(self) -> dict[str, Any]:
+        with self._lock:
+            for sid in list(self._states.keys()):
+                self.reset_shade(sid)
+        return self.get_status()
+
+    def get_status(self) -> dict[str, Any]:
+        now = self._now()
+        with self._lock:
+            budgets: dict[str, dict[str, Any]] = {}
+            throttled_shades: list[str] = []
+            for sid in sorted(self._states.keys()):
+                st = self._states[sid]
+                self._maybe_rollover_locked(st, now)
+                self._project_exhaustion_locked(st, now)
+                budgets[sid] = st.budget.to_dict()
+                if st.budget.throttle_factor < 1.0:
+                    throttled_shades.append(sid)
+        return {
+            "ok": True,
+            "default_daily_soft_cap": self._default_daily_soft_cap,
+            "window_seconds": self._window_seconds,
+            "window_samples": self._window_samples,
+            "horizon_seconds": self._horizon_seconds,
+            "warning_utilization_ratio": self._warning_utilization_ratio,
+            "min_throttle_factor": self._min_throttle_factor,
+            "throttled_shades": throttled_shades,
+            "shades": budgets,
+        }
 
 
 class TokenBudgetManager:

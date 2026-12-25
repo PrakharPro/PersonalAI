@@ -11,7 +11,8 @@ import struct
 import threading
 import time
 from array import array
-from collections.abc import Iterator, Sequence
+from collections import deque
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -567,6 +568,9 @@ class KnowledgeIndexer:
         self._conn: sqlite3.Connection | None = None
         self._vec_cache: dict[tuple[str, str], _VectorCacheEntry] = {}
         self._vec_cache_version: int = 0
+        self._change_hooks: list[Callable[[dict[str, Any]], Any]] = []
+        self._recent_changes: deque[dict[str, Any]] = deque(maxlen=256)
+        self._change_seq: int = 0
         if embedder is not None:
             self._embedder: Embedder = embedder
         else:
@@ -798,6 +802,49 @@ class KnowledgeIndexer:
                 self._conn.close()
                 self._conn = None
 
+    def register_change_hook(self, callback: Callable[[dict[str, Any]], Any]) -> Callable[[], None]:
+        """Register an event-driven callback invoked on real index mutations; returns an idempotent unsubscribe."""
+        if not callable(callback):
+            raise TypeError("change hook callback must be callable.")
+        with self._lock:
+            if callback not in self._change_hooks:
+                self._change_hooks.append(callback)
+
+        def _unsubscribe() -> None:
+            with self._lock:
+                try:
+                    self._change_hooks.remove(callback)
+                except ValueError:
+                    pass
+
+        return _unsubscribe
+
+    def get_recent_changes(self, *, since_seq: int = 0, limit: int = 100) -> list[dict[str, Any]]:
+        """Return shallow copies of recent index change events with `seq > since_seq` (oldest-to-newest)."""
+        eff_since = int(since_seq)
+        eff_limit = max(0, int(limit))
+        if eff_limit == 0:
+            return []
+        with self._lock:
+            matched = [dict(item) for item in self._recent_changes if int(item.get("seq", 0)) > eff_since]
+        return matched[-eff_limit:]
+
+    def _notify_change_hooks(self, payload: dict[str, Any]) -> None:
+        with self._lock:
+            self._change_seq += 1
+            event: dict[str, Any] = {
+                **payload,
+                "seq": self._change_seq,
+                "ts": float(payload.get("ts") or time.time()),
+            }
+            self._recent_changes.append(dict(event))
+            hooks = list(self._change_hooks)
+        for hook in hooks:
+            try:
+                hook(dict(event))
+            except Exception:
+                logger.debug("KnowledgeIndexer change hook failed", exc_info=True)
+
     @staticmethod
     def _emit_progress(bus: Any, payload: dict[str, Any]) -> None:
         if bus is None:
@@ -869,6 +916,7 @@ class KnowledgeIndexer:
         files_skipped = 0
         chunks_indexed = 0
         removed_empty = 0
+        indexed_file_paths: list[str] = []
 
         for idx, fp in enumerate(files_on_disk, start=1):
             fp_str = str(fp.resolve())
@@ -939,6 +987,7 @@ class KnowledgeIndexer:
                 )
             files_indexed += 1
             chunks_indexed += len(raw_chunks)
+            indexed_file_paths.append(fp_str)
 
             if bus is not None and idx % 20 == 0:
                 self._emit_progress(
@@ -965,6 +1014,21 @@ class KnowledgeIndexer:
 
         if files_indexed > 0 or removed_paths or removed_empty > 0:
             self._invalidate_vector_cache()
+
+        if files_indexed > 0 or removed_paths:
+            self._notify_change_hooks(
+                {
+                    "event_type": "root_indexed",
+                    "root_path": root_str,
+                    "kind": clean_kind,
+                    "files_indexed": files_indexed,
+                    "files_removed": len(removed_paths),
+                    "chunks_indexed": chunks_indexed,
+                    "indexed_files": indexed_file_paths[:50],
+                    "removed_files": removed_paths[:50],
+                    "status": "completed",
+                }
+            )
 
         # Ensure folder is tracked in knowledge_folders
         now_iso = _utc_now_iso()
@@ -1032,6 +1096,16 @@ class KnowledgeIndexer:
                     "elapsed_ms": elapsed_ms,
                 }
                 self._emit_progress(bus, summary)
+                self._notify_change_hooks(
+                    {
+                        "event_type": "file_removed",
+                        "file_path": fp_str,
+                        "root_path": root_str,
+                        "kind": clean_kind,
+                        "chunks_indexed": 0,
+                        "status": "removed",
+                    }
+                )
                 return summary
             return {
                 "file_path": fp_str,
@@ -1178,6 +1252,16 @@ class KnowledgeIndexer:
             "elapsed_ms": elapsed_ms,
         }
         self._emit_progress(bus, summary)
+        self._notify_change_hooks(
+            {
+                "event_type": "file_indexed",
+                "file_path": fp_str,
+                "root_path": root_str,
+                "kind": clean_kind,
+                "chunks_indexed": len(raw_chunks),
+                "status": "indexed",
+            }
+        )
         return summary
 
     async def index_file_async(

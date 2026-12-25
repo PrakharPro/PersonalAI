@@ -21,8 +21,11 @@ from core.token_budget import (
     BudgetDecision,
     ThrottleLevel,
     ThrottlePolicy,
+    TokenBudget,
+    TokenBudgetGuardian,
     TokenBudgetManager,
     policy_for_level,
+    stricter_throttle,
 )
 from core.tools.policy import normalize_trust_mode
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
@@ -1447,7 +1450,158 @@ def _trim_to_chars(text: str, max_chars: int) -> str:
     return text[: max_chars - 3].rstrip() + "..."
 
 
-class Shade:
+class ShadeBudgetMonitor:
+    """Mixin enabling Shades to run predictive pre/post-reasoning token budget throttling."""
+
+    @property
+    def budget_guardian(self) -> TokenBudgetGuardian | None:
+        direct = getattr(self, "_budget_guardian", None)
+        if direct is not None:
+            return direct
+        hp = getattr(self, "_hp", None)
+        return getattr(hp, "token_budget_guardian", None) if hp is not None else None
+
+    def attach_budget_guardian(self, guardian: TokenBudgetGuardian | None) -> None:
+        self._budget_guardian = guardian
+
+    def pre_reasoning_budget_check(
+        self,
+        *,
+        essential: bool = False,
+        window_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Check predictive exhaustion risk before reasoning and apply any recommended throttle."""
+        guardian = self.budget_guardian
+        if guardian is None:
+            return {
+                "ok": True,
+                "should_throttle": False,
+                "throttled": False,
+                "blocked": False,
+                "throttle_factor": 1.0,
+                "recommended_factor": 1.0,
+                "throttle_level": ThrottleLevel.NONE.value,
+                "predicted_exhaustion_ts": None,
+                "burn_rate_per_hour": 0.0,
+                "essential_override": False,
+                "budget": None,
+            }
+
+        sid = str(getattr(self, "shade_id", ""))
+        should_thr, rec_factor = guardian.should_throttle(sid, window_seconds=window_seconds)
+        applied_factor = rec_factor if should_thr else 1.0
+        essential_override = False
+        reason = ""
+        if should_thr:
+            if essential and rec_factor <= 0.0:
+                applied_factor = max(0.25, guardian.min_throttle_factor)
+                essential_override = True
+                reason = "Essential reasoning override: clamped throttle factor above block threshold."
+            else:
+                reason = f"Predictive pre-reasoning throttle (factor={applied_factor:.4f})."
+        receipt = guardian.apply_throttle(sid, applied_factor, reason=reason)
+        budget_info = receipt.get("budget") or {}
+        enriched = {
+            **receipt,
+            "should_throttle": bool(should_thr),
+            "recommended_factor": round(float(rec_factor), 4),
+            "predicted_exhaustion_ts": budget_info.get("predicted_exhaustion_ts"),
+            "burn_rate_per_hour": float(budget_info.get("burn_rate_per_hour") or 0.0),
+            "essential_override": essential_override,
+        }
+        self.last_throttle_factor = float(enriched["throttle_factor"])
+        self.last_guardian_receipt = enriched
+        return enriched
+
+    def post_reasoning_budget_record(
+        self,
+        tokens_burned: int,
+        *,
+        ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Record actual tokens burned after reasoning and refresh predictive throttle state."""
+        burn = max(0, int(tokens_burned))
+        guardian = self.budget_guardian
+        if guardian is None:
+            return {
+                "ok": True,
+                "recorded": False,
+                "tokens_burned": burn,
+                "should_throttle": False,
+                "throttled": False,
+                "blocked": False,
+                "throttle_factor": 1.0,
+                "throttle_level": ThrottleLevel.NONE.value,
+                "predicted_exhaustion_ts": None,
+                "burn_rate_per_hour": 0.0,
+                "budget": None,
+            }
+
+        sid = str(getattr(self, "shade_id", ""))
+        budget = guardian.record_burn(sid, burn, ts=ts)
+        should_thr, factor = guardian.should_throttle(sid, now_ts=ts)
+        reason = (
+            f"Post-reasoning predictive throttle (factor={factor:.4f})."
+            if should_thr
+            else ""
+        )
+        receipt = guardian.apply_throttle(sid, factor if should_thr else 1.0, reason=reason)
+        enriched = {
+            **receipt,
+            "recorded": True,
+            "tokens_burned": burn,
+            "should_throttle": bool(should_thr),
+            "recommended_factor": round(float(factor), 4),
+            "predicted_exhaustion_ts": budget.predicted_exhaustion_ts,
+            "burn_rate_per_hour": float(budget.burn_rate_per_hour),
+        }
+        self.last_throttle_factor = float(enriched["throttle_factor"])
+        self.last_guardian_receipt = enriched
+        return enriched
+
+    def apply_throttle_to_limits(
+        self,
+        *,
+        max_steps: int | None = None,
+        max_calls: int | None = None,
+        tier: str | None = None,
+        factor: float | None = None,
+    ) -> dict[str, Any]:
+        """Translate a predictive throttle factor into tightened step, tool-call, tier, and RAG ceilings."""
+        raw_factor = (
+            factor
+            if factor is not None
+            else getattr(self, "last_throttle_factor", 1.0)
+        )
+        eff_factor = max(0.0, min(1.0, float(raw_factor)))
+        eff_steps = max_steps
+        eff_calls = max_calls
+        eff_tier = tier
+        drop_rag_refs = False
+        if eff_factor < 1.0:
+            if eff_steps is not None:
+                eff_steps = max(1, int(round(eff_steps * eff_factor)))
+            if eff_calls is not None:
+                eff_calls = max(1, int(round(eff_calls * eff_factor)))
+            if eff_tier is not None:
+                eff_tier = _step_tier_down(eff_tier)
+            if eff_factor <= 0.35:
+                eff_steps = min(eff_steps, 1) if eff_steps is not None else 1
+                eff_calls = min(eff_calls, 2) if eff_calls is not None else 2
+                drop_rag_refs = True
+            else:
+                eff_steps = min(eff_steps, 3) if eff_steps is not None else 3
+                eff_calls = min(eff_calls, 4) if eff_calls is not None else 4
+        return {
+            "throttle_factor": round(eff_factor, 4),
+            "max_steps": eff_steps,
+            "max_calls": eff_calls,
+            "tier": eff_tier,
+            "drop_rag_refs": drop_rag_refs,
+        }
+
+
+class Shade(ShadeBudgetMonitor):
     """Base Shade abstraction enforcing per-shade token budget checks, burn accounting, and throttled context/RAG assembly."""
 
     def __init__(
@@ -1456,6 +1610,7 @@ class Shade:
         *,
         hp: HeavenlyPrinciples | None = None,
         budget_manager: TokenBudgetManager | None = None,
+        budget_guardian: TokenBudgetGuardian | None = None,
         conclave: Any = None,
         name: str | None = None,
         title: str | None = None,
@@ -1474,9 +1629,16 @@ class Shade:
             if budget_manager is not None
             else (getattr(hp, "token_budget", None) if hp is not None else None)
         )
+        self._budget_guardian: TokenBudgetGuardian | None = (
+            budget_guardian
+            if budget_guardian is not None
+            else (getattr(hp, "token_budget_guardian", None) if hp is not None else None)
+        )
         self._conclave: Any = conclave
         self.last_budget_decision: BudgetDecision | None = None
         self.last_throttle_policy: ThrottlePolicy = policy_for_level(ThrottleLevel.NONE)
+        self.last_throttle_factor: float = 1.0
+        self.last_guardian_receipt: dict[str, Any] | None = None
 
     @property
     def budget_manager(self) -> TokenBudgetManager | None:
@@ -1748,7 +1910,28 @@ class Shade:
                 est_chars += 2_000
             req_tokens = max(1, self.estimate_tokens("x" * est_chars)) if est_chars > 0 else 1
 
+        pre_check = self.pre_reasoning_budget_check(essential=essential)
         decision = self.check_budget(req_tokens, essential=essential)
+        if self._budget_manager is None and pre_check.get("blocked") and not essential:
+            reason_blk = str(pre_check.get("reason") or "Token budget exhausted by predictive guardian.")
+            if raise_on_reject:
+                raise BudgetExceededError(reason_blk, decision=decision)
+            return {
+                "ok": False,
+                "blocked": True,
+                "void_oversight_blocked": False,
+                "shade_id": self.shade_id,
+                "context": "",
+                "rag_chunks": [],
+                "rag_throttled": True,
+                "throttle_level": ThrottleLevel.BLOCKED.value,
+                "policy": policy_for_level(ThrottleLevel.BLOCKED),
+                "decision": decision,
+                "tokens_used": 0,
+                "reason": reason_blk,
+                "burn_receipt": None,
+                "predictive_throttle": pre_check,
+            }
         if not decision.allowed:
             if raise_on_reject:
                 raise BudgetExceededError(decision.reason, decision=decision)
@@ -1769,6 +1952,20 @@ class Shade:
             }
 
         policy = decision.policy
+        eff_throttle_level = decision.throttle_level
+        if pre_check.get("throttled"):
+            try:
+                pred_level = ThrottleLevel(str(pre_check.get("throttle_level") or "none"))
+            except ValueError:
+                pred_level = ThrottleLevel.NONE
+            eff_throttle_level = stricter_throttle(eff_throttle_level, pred_level)
+            policy = policy_for_level(eff_throttle_level)
+            if pred_level == ThrottleLevel.BLOCKED and essential:
+                eff_throttle_level = stricter_throttle(decision.throttle_level, ThrottleLevel.HARD)
+                policy = policy_for_level(eff_throttle_level)
+            pred_ctx_cap = int((pre_check.get("policy") or {}).get("max_context_chars") or 0)
+            if pred_ctx_cap > 0 and pred_ctx_cap < policy.max_context_chars:
+                policy = replace(policy, max_context_chars=pred_ctx_cap)
         sections: list[str] = []
 
         if base_context:
@@ -1813,10 +2010,11 @@ class Shade:
             actual_tokens,
             metadata={
                 "phase": "context_assembly",
-                "throttle_level": decision.throttle_level.value,
+                "throttle_level": eff_throttle_level.value,
                 "rag_chunks": len(selected_rag),
             },
         )
+        post_check = self.post_reasoning_budget_record(actual_tokens)
         return {
             "ok": True,
             "blocked": False,
@@ -1824,13 +2022,15 @@ class Shade:
             "shade_id": self.shade_id,
             "context": assembled_text,
             "rag_chunks": selected_rag,
-            "rag_throttled": decision.throttle_level != ThrottleLevel.NONE,
-            "throttle_level": decision.throttle_level.value,
+            "rag_throttled": eff_throttle_level != ThrottleLevel.NONE,
+            "throttle_level": eff_throttle_level.value,
             "policy": policy,
             "decision": decision,
             "tokens_used": actual_tokens,
             "reason": decision.reason,
             "burn_receipt": burn_receipt,
+            "predictive_throttle": pre_check if self.budget_guardian is not None else None,
+            "predictive_post_record": post_check if self.budget_guardian is not None else None,
         }
 
 
@@ -1857,6 +2057,11 @@ class HeavenlyPrinciples:
                 event_bus=event_bus,
             )
         )
+        self._token_budget_guardian: TokenBudgetGuardian = TokenBudgetGuardian(
+            default_daily_soft_cap=DEFAULT_DAILY_SOFT_CAP_TOKENS,
+            warning_utilization_ratio=SOFT_CAP_ADVISORY_RATIO,
+            budget_manager=self._token_budget,
+        )
         self._economy_arbiter: Any = None
         self._autonomy_engine: Any = None
         self._conclave_mgr: Any = None
@@ -1865,7 +2070,12 @@ class HeavenlyPrinciples:
         self._auto_tribunal: bool = True
         self._shades: dict[str, dict[str, Any]] = {}
         self._shade_objects: dict[str, Shade] = {
-            sid: Shade(sid, hp=self, budget_manager=self._token_budget)
+            sid: Shade(
+                sid,
+                hp=self,
+                budget_manager=self._token_budget,
+                budget_guardian=self._token_budget_guardian,
+            )
             for sid in SHADE_IDS
         }
         self._edicts: list[dict[str, Any]] = []
@@ -1878,6 +2088,10 @@ class HeavenlyPrinciples:
     @property
     def token_budget(self) -> TokenBudgetManager:
         return self._token_budget
+
+    @property
+    def token_budget_guardian(self) -> TokenBudgetGuardian:
+        return self._token_budget_guardian
 
     def get_shade_instance(self, shade_id: str) -> Shade:
         canon = self.resolve_shade_alias(shade_id)
@@ -1911,6 +2125,13 @@ class HeavenlyPrinciples:
                 extra_allowance=extra_daily,
                 day_str=day_str,
                 reset_ewma=reset_ewma,
+            )
+            self._token_budget_guardian.sync_usage(
+                sid,
+                tokens_used=used,
+                daily_soft_cap=daily_cap,
+                extra_allowance=extra_daily,
+                reset_history=reset_ewma,
             )
 
     def _default_shade(self, sid: str) -> dict[str, Any]:
@@ -2049,6 +2270,7 @@ class HeavenlyPrinciples:
         )
         tb_status = self._token_budget.get_shade_status(sid)
         tb_fc = tb_status.get("forecast") or {}
+        tg_budget = self._token_budget_guardian.get_budget(sid)
         return {
             "steward": "Gremory (@gremory)",
             "hard_cap": False,
@@ -2070,6 +2292,13 @@ class HeavenlyPrinciples:
             "ewma_tokens_per_turn": float(tb_fc.get("ewma_tokens_per_turn") or 0.0),
             "turns_to_breach": tb_fc.get("turns_to_breach"),
             "will_breach_soon": bool(tb_fc.get("will_breach_within_n", False)),
+            "burn_rate_per_hour": round(float(tg_budget.burn_rate_per_hour), 2),
+            "predicted_exhaustion_ts": (
+                round(float(tg_budget.predicted_exhaustion_ts), 3)
+                if tg_budget.predicted_exhaustion_ts is not None
+                else None
+            ),
+            "predictive_throttle_factor": round(float(tg_budget.throttle_factor), 4),
         }
 
     def _init_default_state(self) -> None:
@@ -3461,6 +3690,7 @@ class HeavenlyPrinciples:
             econ = self._ensure_token_economy_day_locked()
             econ["by_shade"][canon] = self._default_shade_token_bucket()
             self._token_budget.reset_shade(canon, reset_ewma=True)
+            self._token_budget_guardian.reset_shade(canon)
             self._sync_token_budget_locked(reset_ewma=True)
             self._persist_locked()
         return {"ok": True, "shade": self.get_shade(canon)}
@@ -3468,6 +3698,7 @@ class HeavenlyPrinciples:
     def reset_throne(self) -> dict[str, Any]:
         with self._lock:
             self._token_budget.reset_all(reset_ewma=True)
+            self._token_budget_guardian.reset_all()
             self._init_default_state()
             self._persist_locked()
         if self._parliament is not None and hasattr(self._parliament, "reset"):
@@ -3797,6 +4028,7 @@ class HeavenlyPrinciples:
             "recent_advisories": list(reversed(econ.get("advisories") or []))[:20],
             "recent_dispensations": list(reversed(econ.get("dispensations") or []))[:20],
             "guardian": self._token_budget.get_status(),
+            "predictive_guardian": self._token_budget_guardian.get_status(),
             "conclave_oversight": (
                 self._economy_arbiter.get_economy_snapshot()
                 if self._economy_arbiter is not None and hasattr(self._economy_arbiter, "get_economy_snapshot")
@@ -4268,6 +4500,7 @@ class HeavenlyPrinciples:
             tot_tok,
             metadata={"execution_source": execution_source, "model": model, "provider": provider},
         )
+        pred_rec = self._shade_objects[canon].post_reasoning_budget_record(tot_tok)
         if self._economy_arbiter is not None and hasattr(self._economy_arbiter, "on_shade_burn"):
             try:
                 self._economy_arbiter.on_shade_burn(canon, tot_tok)
@@ -4289,6 +4522,8 @@ class HeavenlyPrinciples:
             "daily_tokens": new_daily,
             "est_cost_usd": cost_usd,
             "throttle_level": guardian_receipt.get("throttle_level", ThrottleLevel.NONE.value),
+            "throttle_factor": pred_rec.get("throttle_factor", 1.0),
+            "predicted_exhaustion_ts": pred_rec.get("predicted_exhaustion_ts"),
             "forecast": guardian_receipt.get("forecast"),
             "advisory": advisory_res.get("advisory") if isinstance(advisory_res, dict) else None,
         }
@@ -4710,17 +4945,19 @@ class HeavenlyPrinciples:
             )
             is_ess_bg = self.is_essential_workload(gate_task, execution_source=execution_source, requester=requester)
             guardian_decision: BudgetDecision | None = None
+            predictive_check: dict[str, Any] | None = None
             if not caps_abolished and not is_ess_bg:
                 shade_inst = self.get_shade_instance(canon)
                 guardian_decision = shade_inst.check_budget(
                     max(1_000, Shade.estimate_tokens(gate_task) + 2_000),
                     essential=False,
                 )
-                if guardian_decision.void_oversight_blocked:
+                predictive_check = shade_inst.pre_reasoning_budget_check(essential=False)
+                if guardian_decision.void_oversight_blocked or guardian_decision.throttle_level == ThrottleLevel.BLOCKED:
                     shade_meta["stance"] = "reluctant"
                     return {
                         "ok": False,
-                        "blocked_void_oversight": True,
+                        "blocked_void_oversight": guardian_decision.void_oversight_blocked,
                         "deferred_soft_cap": True,
                         "shade_id": canon,
                         "name": shade["name"],
@@ -4800,6 +5037,21 @@ class HeavenlyPrinciples:
                     bg_effort_override = "low"
                     eff_tier = _step_tier_down(eff_tier)
 
+            if predictive_check is not None and predictive_check.get("throttled"):
+                lim = self.get_shade_instance(canon).apply_throttle_to_limits(
+                    max_steps=eff_max_steps,
+                    max_calls=eff_max_calls,
+                    tier=eff_tier,
+                    factor=predictive_check.get("throttle_factor"),
+                )
+                eff_max_steps = lim["max_steps"]
+                eff_max_calls = lim["max_calls"]
+                if lim["tier"] is not None:
+                    eff_tier = str(lim["tier"])
+                if lim["drop_rag_refs"]:
+                    drop_rag_refs = True
+                bg_effort_override = "low"
+
         disp = self.evaluate_shade_disposition(canon, task, requester=requester)
         persona_block = self.compile_entity_system_prompt(
             canon, task=task, requester=requester, active_rival=active_rival
@@ -4855,6 +5107,9 @@ class HeavenlyPrinciples:
                     err_kind = str(res_val.get("error_kind") or "")
                     err_text = str(res_val.get("error") or "")
                     failed_tool = str(res_val.get("failed_tool") or "")
+                    runner_tokens = int(res_val.get("tokens_used") or 0)
+                    if runner_tokens > 0:
+                        self.get_shade_instance(canon).post_reasoning_budget_record(runner_tokens)
                 else:
                     reply_text = str(res_val or "")
                 provider_used = "runner"
