@@ -121,3 +121,65 @@ def test_toolspec_post_init_validation() -> None:
         ToolSpec(name="x", description="d", parameters={}, tier=ToolTier.READ_ONLY, handler=_noop, max_output_chars=-1)
     with pytest.raises(ValueError, match="max_output_chars"):
         ToolSpec(name="x", description="d", parameters={}, tier=ToolTier.READ_ONLY, handler=_noop, max_output_chars=True)
+
+
+@pytest.mark.asyncio
+async def test_rsi_inspect_exposes_live_steps_and_fresh_activity_age(tmp_path: Path) -> None:
+    import json
+    from core.memory import MemoryStore
+    from core.tools.registry import ToolContext, ToolRegistry
+    from core.tools.rsi_tools import register_rsi_tools
+
+    mem = MemoryStore(tmp_path / "mem.db")
+    mem.initialize()
+    try:
+        run = mem.create_rsi_run(
+            slug="live-progress-test",
+            title="Live AGY build test",
+            trigger_source="user_request",
+            proposal={"goal": "Test live steps"},
+            status="building",
+            now="2026-12-25T10:00:00Z",
+        )
+        rid = int(run["id"])
+
+        class _FakeOrch:
+            def active_run_ids(self) -> tuple[int, ...]:
+                return (rid,)
+
+            def get_active_run_info(self, run_id: int) -> dict[str, object] | None:
+                if int(run_id) != rid:
+                    return None
+                return {
+                    "run_id": rid,
+                    "stage": "building",
+                    "step_count": 14,
+                    "last_step_age_seconds": 3.2,
+                    "latest_step": "tool:edit_file (DONE)",
+                    "steps": [
+                        {"step_type": "tool", "tool_name": "read_file", "state": "DONE", "summary": "tool:read_file (DONE)", "elapsed_ms": 1200},
+                        {"step_type": "tool", "tool_name": "edit_file", "state": "DONE", "summary": "tool:edit_file (DONE)", "elapsed_ms": 8400},
+                    ],
+                }
+
+        reg = ToolRegistry()
+        register_rsi_tools(reg)
+        ctx = ToolContext(memory=mem, rsi_orchestrator=_FakeOrch())
+
+        insp = await reg.execute("rsi_inspect", {"action": "inspect", "run_id": rid}, ctx)
+        assert insp.ok is True
+        body = json.loads(insp.output)
+        assert body["run"]["live_step_count"] == 14
+        assert body["run"]["last_step_age_seconds"] == 3.2
+        assert body["run"]["latest_step"] == "tool:edit_file (DONE)"
+        assert len(body["run"]["recent_live_steps"]) == 2
+        assert body["run"]["seconds_since_update"] <= 4
+
+        lst = await reg.execute("rsi_inspect", {"action": "list"}, ctx)
+        assert lst.ok is True
+        lbody = json.loads(lst.output)
+        assert lbody["runs"][0]["live_step_count"] == 14
+        assert lbody["runs"][0]["latest_step"] == "tool:edit_file (DONE)"
+        assert lbody["runs"][0]["seconds_since_update"] <= 4
+    finally:
+        mem.close()

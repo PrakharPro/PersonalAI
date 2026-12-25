@@ -101,6 +101,13 @@ async def _handle_rsi_list_runs(args: dict[str, Any], ctx: ToolContext) -> ToolR
             if (is_act and orch is not None and callable(getattr(orch, "get_active_run_info", None)))
             else None
         )
+        db_since_upd = _elapsed_seconds(r.get("updated_at"), now_utc)
+        live_age = act_info.get("last_step_age_seconds") if isinstance(act_info, dict) else None
+        eff_since_upd = (
+            min(db_since_upd, int(live_age))
+            if (is_act and isinstance(live_age, (int, float)) and db_since_upd is not None)
+            else (int(live_age) if (is_act and isinstance(live_age, (int, float))) else db_since_upd)
+        )
         compact.append(
             {
                 "id": rid,
@@ -110,13 +117,18 @@ async def _handle_rsi_list_runs(args: dict[str, Any], ctx: ToolContext) -> ToolR
                 "status": r["status"],
                 "is_active": is_act,
                 "active_stage": (act_info or {}).get("stage") if is_act else None,
+                "live_step_count": int((act_info or {}).get("step_count") or 0) if is_act else 0,
+                "last_step_age_seconds": live_age if is_act else None,
+                "latest_step": sanitize_rsi_text((act_info or {}).get("latest_step") or "", max_len=160, single_line=True)
+                if is_act
+                else "",
                 "campaign_id": r.get("campaign_id"),
                 "builder_backend": r.get("builder_backend", "agy"),
                 "branch_name": r.get("branch_name"),
                 "created_at": r["created_at"],
                 "updated_at": r["updated_at"],
                 "age_seconds": _elapsed_seconds(r.get("created_at"), now_utc),
-                "seconds_since_update": _elapsed_seconds(r.get("updated_at"), now_utc),
+                "seconds_since_update": eff_since_upd,
                 "verification_summary": (r.get("verification") or {}).get("summary", ""),
                 "error": r.get("error"),
             }
@@ -198,6 +210,25 @@ async def _handle_rsi_inspect_run(args: dict[str, Any], ctx: ToolContext) -> Too
         for item in (run.get("transcript") or [])[:12]
         if isinstance(item, dict)
     ]
+    raw_live_steps = list((act_info or {}).get("steps") or []) if (is_active and isinstance(act_info, dict)) else []
+    recent_live_steps = [
+        {
+            "step_type": str(st.get("step_type", "")),
+            "tool_name": str(st.get("tool_name", "")),
+            "state": str(st.get("state", "")),
+            "summary": sanitize_rsi_text(st.get("summary", ""), max_len=180, single_line=True),
+            "elapsed_ms": st.get("elapsed_ms"),
+        }
+        for st in raw_live_steps[-10:]
+        if isinstance(st, dict)
+    ]
+    live_step_age = (act_info or {}).get("last_step_age_seconds") if (is_active and isinstance(act_info, dict)) else None
+    db_since_upd = _elapsed_seconds(run.get("updated_at"), now_utc)
+    eff_since_upd = (
+        min(db_since_upd, int(live_step_age))
+        if (is_active and isinstance(live_step_age, (int, float)) and db_since_upd is not None)
+        else (int(live_step_age) if (is_active and isinstance(live_step_age, (int, float))) else db_since_upd)
+    )
     payload = {
         "ok": True,
         "now_utc": now_utc.isoformat().replace("+00:00", "Z"),
@@ -209,6 +240,12 @@ async def _handle_rsi_inspect_run(args: dict[str, Any], ctx: ToolContext) -> Too
             "status": run["status"],
             "is_active": is_active,
             "active_stage": active_stage,
+            "live_step_count": int((act_info or {}).get("step_count") or len(raw_live_steps)) if is_active else 0,
+            "last_step_age_seconds": live_step_age,
+            "latest_step": sanitize_rsi_text((act_info or {}).get("latest_step") or "", max_len=180, single_line=True)
+            if is_active
+            else "",
+            "recent_live_steps": recent_live_steps,
             "builder_backend": run.get("builder_backend", "agy"),
             "branch_name": run.get("branch_name"),
             "base_sha": run.get("base_sha"),
@@ -218,7 +255,7 @@ async def _handle_rsi_inspect_run(args: dict[str, Any], ctx: ToolContext) -> Too
             "created_at": run.get("created_at"),
             "updated_at": run.get("updated_at"),
             "age_seconds": _elapsed_seconds(run.get("created_at"), now_utc),
-            "seconds_since_update": _elapsed_seconds(run.get("updated_at"), now_utc),
+            "seconds_since_update": eff_since_upd,
             "proposal": run.get("proposal") or {},
             "diff_stat": run.get("diff_stat") or "",
             "verification": run.get("verification") or {},
