@@ -16,6 +16,7 @@ import threading
 from typing import Any, Iterator
 from urllib.parse import urlparse
 
+from core.cognition import memory_consolidation
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("kiri.recall")
@@ -179,6 +180,7 @@ class TemporalRecallEngine:
         db_path: Path | str = DEFAULT_RECALL_DB_PATH,
         *,
         bus: Any = None,
+        workspace_root: Path | str | None = None,
     ) -> None:
         if db_path is None or isinstance(db_path, bool) or not isinstance(db_path, (str, Path)):
             raise ValueError("db_path must be a non-empty path or ':memory:'.")
@@ -187,6 +189,7 @@ class TemporalRecallEngine:
             raise ValueError("db_path must be a non-empty path or ':memory:'.")
         cleaned_db_path = raw_db_path.strip()
         self.db_path: Path | str = ":memory:" if cleaned_db_path == ":memory:" else Path(cleaned_db_path)
+        self.workspace_root: Path | None = Path(workspace_root) if workspace_root is not None else Path.cwd()
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._bus: Any = None
@@ -465,11 +468,15 @@ class TemporalRecallEngine:
         kind: str | None = None,
         since_hours: float = 168.0,
         limit: int = 20,
+        consolidate: bool = True,
+        include_superseded: bool = False,
+        workspace_root: Path | str | None = None,
     ) -> list[dict[str, Any]]:
         """Full-text FTS5 (AND -> OR -> LIKE fallback) search ranked by relevance + recency."""
         if query is not None and not isinstance(query, str):
             raise ValueError("query must be a string.")
         eff_limit = _validate_positive_int(limit, name="limit", minimum=1, maximum=100)
+        candidate_limit = max(eff_limit * 4, 60)
         eff_hours = (
             _validate_finite_float(since_hours, name="since_hours", min_value=0.0, max_value=_MAX_RECALL_HOURS)
             if since_hours is not None
@@ -520,7 +527,7 @@ class TemporalRecallEngine:
                             ORDER BY bm25_score ASC, s.created_at DESC
                             LIMIT ?
                             """,
-                            [expr, *where_params, eff_limit * 4],
+                            [expr, *where_params, candidate_limit],
                         ).fetchall()
                         for rank_i, r in enumerate(rows, start=1):
                             sid = int(r["id"])
@@ -552,7 +559,7 @@ class TemporalRecallEngine:
                         ORDER BY s.created_at DESC, s.id DESC
                         LIMIT ?
                         """,
-                        [*where_params, pat, pat, pat, pat, eff_limit * 3],
+                        [*where_params, pat, pat, pat, pat, candidate_limit],
                     ).fetchall()
                     for r in rows:
                         sid = int(r["id"])
@@ -567,12 +574,20 @@ class TemporalRecallEngine:
             key=lambda item: (item[0], str(item[1]["created_at"]), int(item[1]["id"])),
             reverse=True,
         )
-        out: list[dict[str, Any]] = []
-        for score, r in ranked[:eff_limit]:
+        candidates: list[dict[str, Any]] = []
+        for score, r in ranked[:candidate_limit]:
             d = self._row_to_snapshot(r)
             d["score"] = score
-            out.append(d)
-        return out
+            candidates.append(d)
+        if consolidate and candidates:
+            eff_root = workspace_root if workspace_root is not None else self.workspace_root
+            report = memory_consolidation.consolidate_and_supersede(
+                candidates,
+                workspace_root=eff_root,
+                include_superseded=include_superseded,
+            )
+            return report["records"][:eff_limit]
+        return candidates[:eff_limit]
 
     def get_timeline(
         self,
@@ -703,6 +718,18 @@ def register_recall_tools(registry: ToolRegistry, engine: TemporalRecallEngine) 
         raw_kind = safe_args.get("kind")
         kind = str(raw_kind).strip().lower() if raw_kind else None
         raw_since = safe_args.get("since_hours")
+        raw_workspace_root = safe_args.get("workspace_root")
+        raw_include_superseded = safe_args.get("include_superseded")
+        if raw_include_superseded is not None and not isinstance(raw_include_superseded, bool):
+            return _err("include_superseded must be a boolean.")
+        include_superseded = bool(raw_include_superseded) if raw_include_superseded is not None else False
+        if raw_workspace_root is not None and not isinstance(raw_workspace_root, str):
+            return _err("workspace_root must be a string.")
+        eff_workspace_root = (
+            raw_workspace_root.strip()
+            if isinstance(raw_workspace_root, str) and raw_workspace_root.strip()
+            else (_ctx.active_workspace_path or None)
+        )
         try:
             since_hours = (
                 168.0
@@ -713,7 +740,15 @@ def register_recall_tools(registry: ToolRegistry, engine: TemporalRecallEngine) 
             limit = 15 if raw_limit is None else _validate_positive_int(raw_limit, name="limit", minimum=1, maximum=50)
         except ValueError as exc:
             return _err(str(exc))
-        hits = await asyncio.to_thread(engine.search, query, kind=kind, since_hours=since_hours, limit=limit)
+        hits = await asyncio.to_thread(
+            engine.search,
+            query,
+            kind=kind,
+            since_hours=since_hours,
+            limit=limit,
+            include_superseded=include_superseded,
+            workspace_root=eff_workspace_root,
+        )
         return ToolResult(
             ok=True,
             output=json.dumps(
@@ -777,6 +812,14 @@ def register_recall_tools(registry: ToolRegistry, engine: TemporalRecallEngine) 
                     },
                     "since_hours": {"type": "number", "description": "Lookback window in hours (default 168 = 7 days)."},
                     "limit": {"type": "integer", "description": "Maximum results to return (1-50, default 15)."},
+                    "workspace_root": {
+                        "type": "string",
+                        "description": "Optional workspace directory root used for disk-verified stale-path superseding.",
+                    },
+                    "include_superseded": {
+                        "type": "boolean",
+                        "description": "Include superseded stale/conflicting records in the results (default false).",
+                    },
                 },
                 "required": ["query"],
             },
