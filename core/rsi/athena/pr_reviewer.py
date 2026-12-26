@@ -14,9 +14,9 @@ from core.rsi.analyzer import RSIProposal
 from core.rsi.athena.codebase_map import (
     MONOLITH_WARN_LOC,
     classify_engineering_track,
-    count_python_ast_references,
     extract_global_shortcuts,
     extract_python_public_definitions,
+    extract_python_public_definitions_and_refs,
     extract_starlette_routes,
     extract_ts_exported_symbols,
 )
@@ -292,7 +292,7 @@ def inspect_diff_engineering_gates(
 
         if rel.endswith(".py"):
             pre_names = {d["name"] for d in extract_python_public_definitions(pre_txt)}
-            post_defs = extract_python_public_definitions(post_txt)
+            post_defs, post_refs = extract_python_public_definitions_and_refs(post_txt)
             for d in post_defs:
                 name = d["name"]
                 if name in pre_names or len(name) < 6:
@@ -304,8 +304,7 @@ def inspect_diff_engineering_gates(
                 )
                 if other_ref:
                     continue
-                own_refs = count_python_ast_references(post_txt, name)
-                if own_refs == 0:
+                if post_refs.get(name, 0) == 0:
                     island_symbols.append(f"{rel}:{name}")
 
             # Check newly added Starlette routes for collisions

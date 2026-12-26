@@ -43,6 +43,7 @@ export function AthenaChancelleryPanel({
   const [subTab, setSubTab] = useState<ChancellerySubTab>("queue");
   const [directiveDraft, setDirectiveDraft] = useState("");
   const [refreshingHealth, setRefreshingHealth] = useState(false);
+  const [togglingLoop, setTogglingLoop] = useState(false);
 
   const athena: AthenaStatusSnapshot | null = localAthena || data?.darwinian?.athena || (data?.darwinian?.conveyor as AthenaStatusSnapshot | undefined) || null;
 
@@ -70,54 +71,81 @@ export function AthenaChancelleryPanel({
   const autoMergeRsi = data?.darwinian?.auto_merge_verified_rsi ?? true;
 
   const patchConfig = async (patch: Parameters<typeof api.athenaConfig>[0], msg: string) => {
-    const res = await api.athenaConfig(patch);
-    if (res.athena) setLocalAthena(res.athena);
-    onNotice(msg);
-    void refreshOuroboros(true);
+    setTogglingLoop(true);
+    try {
+      const res = await api.athenaConfig(patch);
+      if (res.athena) setLocalAthena(res.athena);
+      onNotice(msg);
+      void refreshOuroboros(true);
+    } catch (err) {
+      onNotice(`Athena config update failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setTogglingLoop(false);
+    }
   };
 
   const handleAddDirective = async () => {
     const clean = directiveDraft.trim();
     if (!clean) return;
-    const res = await api.athenaAddDirective(clean);
-    if (res.athena) setLocalAthena(res.athena);
-    setDirectiveDraft("");
-    onNotice(`Executive directive delivered to Athena: "${clean}"`);
+    try {
+      const res = await api.athenaAddDirective(clean);
+      if (res.athena) setLocalAthena(res.athena);
+      setDirectiveDraft("");
+      onNotice(`Executive directive delivered to Athena: "${clean}"`);
+    } catch (err) {
+      onNotice(`Failed recording directive: ${err instanceof Error ? err.message : String(err)}`);
+    }
   };
 
   const handleDeleteDirective = async (id: string) => {
-    const res = await api.athenaDeleteDirective(id);
-    if (res.athena) setLocalAthena(res.athena);
+    try {
+      const res = await api.athenaDeleteDirective(id);
+      if (res.athena) setLocalAthena(res.athena);
+    } catch (err) {
+      onNotice(`Failed removing directive: ${err instanceof Error ? err.message : String(err)}`);
+    }
   };
 
   const handleConveneSummit = async (userPitch: string) => {
     onNotice("Athena is convening the Upgrade Cabinet Summit...");
-    const res = await api.athenaConveneSummit({ user_pitch: userPitch, async_mode: false });
-    if (res.athena) setLocalAthena(res.athena);
-    const stocked = res.result?.stocked ?? 0;
-    onNotice(
-      res.result?.skipped
-        ? `Cabinet paused: queue already at watermark (${openCount}/${highWm}).`
-        : res.result?.error
-        ? `Cabinet Summit error: ${res.result.error}`
-        : `Athena concluded the Upgrade Cabinet Summit — ${stocked} blueprint(s) approved.`
-    );
-    setSubTab("summits");
-    void refreshOuroboros(true);
+    try {
+      const res = await api.athenaConveneSummit({ user_pitch: userPitch, async_mode: false });
+      if (res.athena) setLocalAthena(res.athena);
+      const stocked = res.result?.stocked ?? 0;
+      onNotice(
+        res.result?.skipped
+          ? `Cabinet paused: queue already at watermark (${openCount}/${highWm}).`
+          : res.result?.error
+          ? `Cabinet Summit error: ${res.result.error}`
+          : `Athena concluded the Upgrade Cabinet Summit — ${stocked} blueprint(s) approved.`
+      );
+      setSubTab("summits");
+      void refreshOuroboros(true);
+    } catch (err) {
+      onNotice(`Cabinet Summit failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
   };
 
   const handleDrain = async () => {
-    const res = await api.athenaDrain();
-    if (res.athena) setLocalAthena(res.athena);
-    onNotice("Athena launched a quality-gated 2-wide RSI wave.");
-    void refreshOuroboros(true);
+    try {
+      const res = await api.athenaDrain();
+      if (res.athena) setLocalAthena(res.athena);
+      onNotice("Athena launched a quality-gated 2-wide RSI wave.");
+      void refreshOuroboros(true);
+    } catch (err) {
+      onNotice(`Wave launch failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
   };
 
   const handleManageItem = async (itemId: number, action: "prioritize" | "dismiss" | "retry") => {
-    const res = await api.athenaManageItem(itemId, { action });
-    if (res.athena) setLocalAthena(res.athena);
-    onNotice(`Athena ${action}d blueprint #${itemId}.`);
-    void refreshOuroboros(true);
+    try {
+      const res = await api.athenaManageItem(itemId, { action });
+      if (res.athena) setLocalAthena(res.athena);
+      onNotice(`Athena ${action}d blueprint #${itemId}.`);
+      void refreshOuroboros(true);
+    } catch (err) {
+      onNotice(`Failed updating blueprint #${itemId}: ${err instanceof Error ? err.message : String(err)}`);
+    }
   };
 
   const handleRefreshHealth = async () => {
@@ -277,6 +305,7 @@ export function AthenaChancelleryPanel({
             </button>
             <button
               type="button"
+              disabled={togglingLoop}
               onClick={() =>
                 void patchConfig(
                   {
@@ -300,7 +329,7 @@ export function AthenaChancelleryPanel({
               }
             >
               {active ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-              {active ? "Pause Loop" : "Resume Loop"}
+              {togglingLoop ? "Updating..." : active ? "Pause Loop" : "Resume Loop"}
             </button>
           </div>
         </div>

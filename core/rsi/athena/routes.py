@@ -174,7 +174,7 @@ def build_athena_routes(wctx: Any, *, to_jsonable: Callable[[Any], Any] = lambda
             if k in body
         }
         try:
-            st = await asyncio.to_thread(pm.update_config, **kw)
+            st = pm.update_config(**kw)
             return JSONResponse({"ok": True, "athena": to_jsonable(st)})
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)

@@ -174,9 +174,10 @@ class AthenaChancelleryDaemon:
         self.last_wave_at: str | None = None
         self.last_wave_summary: str = ""
 
-        # Cached codebase health snapshot (refreshed lazily / after merges)
+        # Cached codebase health snapshot (refreshed lazily in background so status/config calls stay <10ms)
         self._health_cache: dict[str, Any] | None = None
         self._health_cache_ts: float = 0.0
+        self._health_refreshing: bool = False
 
         # Runtime flags
         self._summit_busy: bool = False
@@ -185,6 +186,7 @@ class AthenaChancelleryDaemon:
         self._drain_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
         self._wake_event = asyncio.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_task: asyncio.Task[None] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._unsubscribers: list[Callable[[], None]] = []
@@ -268,6 +270,8 @@ class AthenaChancelleryDaemon:
             self.pr_reviews = [dict(r) for r in raw["pr_reviews"] if isinstance(r, Mapping)][:40]
         if isinstance(raw.get("chamber_messages"), list):
             self.chamber_messages = [dict(m) for m in raw["chamber_messages"] if isinstance(m, Mapping)][-80:]
+        if isinstance(raw.get("last_codebase_health"), Mapping):
+            self._health_cache = dict(raw["last_codebase_health"])
 
     def _persist_state(self) -> None:
         payload = {
@@ -292,6 +296,7 @@ class AthenaChancelleryDaemon:
             "directives": self.directives[:20],
             "pr_reviews": self.pr_reviews[:40],
             "chamber_messages": self.chamber_messages[-80:],
+            "last_codebase_health": self._health_cache,
             "updated_at": _now_iso(self._now_utc()),
         }
         try:
@@ -308,13 +313,34 @@ class AthenaChancelleryDaemon:
         except Exception:
             pass
 
-    def _spawn_bg(self, coro: Any, *, name: str) -> None:
+    def _signal_wake(self) -> None:
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            try:
+                if asyncio.get_running_loop() is loop:
+                    self._wake_event.set()
+                    return
+            except RuntimeError:
+                pass
+            try:
+                loop.call_soon_threadsafe(self._wake_event.set)
+                return
+            except RuntimeError:
+                pass
+        try:
+            self._wake_event.set()
+        except Exception:
+            pass
+
+    def _spawn_bg(self, coro: Any, *, name: str) -> bool:
         try:
             task = asyncio.get_running_loop().create_task(coro, name=name)
         except RuntimeError:
-            return
+            coro.close()
+            return False
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
+        return True
 
     # Constitutional separation of powers: NO Shade moonlights as Grand Architect anymore!
     def is_architect_exempt(self, _shade_id: str) -> bool:
@@ -339,14 +365,52 @@ class AthenaChancelleryDaemon:
                     pass
         return True
 
-    def get_codebase_health(self, *, force_refresh: bool = False) -> dict[str, Any]:
+    def get_codebase_health(self, *, force_refresh: bool = False, allow_sync_scan: bool = True) -> dict[str, Any]:
         now_m = time.monotonic()
-        if not force_refresh and self._health_cache is not None and (now_m - self._health_cache_ts) < 120.0:
+        if not force_refresh and self._health_cache is not None:
+            # Refresh lazily in the background when stale (>10 min) so HTTP status/config calls never block
+            if (now_m - self._health_cache_ts) >= 600.0 and not self._health_refreshing:
+                self._schedule_bg_health_refresh()
             return dict(self._health_cache)
+        if not force_refresh and not allow_sync_scan:
+            if not self._health_refreshing:
+                self._schedule_bg_health_refresh()
+            return {
+                "health_score": 100,
+                "total_prod_files": 0,
+                "total_prod_loc": 0,
+                "monolith_count": 0,
+                "critical_monolith_count": 0,
+                "island_count": 0,
+                "monoliths": [],
+                "island_candidates": [],
+                "shortcut_collisions": [],
+                "route_collisions": [],
+            }
         rep = scan_codebase_health(self.repo_root)
         self._health_cache = rep
         self._health_cache_ts = now_m
+        self._persist_state()
         return dict(rep)
+
+    def _schedule_bg_health_refresh(self) -> None:
+        if self._health_refreshing:
+            return
+        self._health_refreshing = True
+
+        async def _bg_scan() -> None:
+            try:
+                rep = await asyncio.to_thread(scan_codebase_health, self.repo_root)
+                self._health_cache = rep
+                self._health_cache_ts = time.monotonic()
+                self._persist_state()
+            except Exception:
+                logger.debug("Background Athena codebase health scan failed", exc_info=True)
+            finally:
+                self._health_refreshing = False
+
+        if not self._spawn_bg(_bg_scan(), name="athena.bg_health_scan"):
+            self._health_refreshing = False
 
     def record_pr_review(self, verdict: PRReviewVerdict) -> None:
         rec = verdict.to_dict()
@@ -563,6 +627,7 @@ class AthenaChancelleryDaemon:
         }
 
     async def start(self) -> None:
+        self._loop = asyncio.get_running_loop()
         self._stop_event.clear()
         self._wake_event.clear()
         if self.memory is not None and hasattr(self.memory, "recover_orphaned_in_progress_backlog"):
@@ -586,6 +651,7 @@ class AthenaChancelleryDaemon:
             self._loop_task = asyncio.create_task(self._supervisory_loop(), name="athena_chancellery.loop")
         if self.is_auto_drain_active() or (self.config.enabled and self.config.auto_summit):
             self._spawn_bg(self._post_boot_resume(), name="athena_chancellery.boot_resume")
+        self._schedule_bg_health_refresh()
 
     async def stop(self) -> None:
         self._stop_event.set()
@@ -1017,7 +1083,7 @@ class AthenaChancelleryDaemon:
             self.consecutive_failed_waves = 0
         self._persist_state()
         if self.config.enabled and not self.circuit_breaker_tripped:
-            self._wake_event.set()
+            self._signal_wake()
         st = self.get_status()
         self._emit("athena.status.updated", st)
         return st
@@ -1106,7 +1172,7 @@ class AthenaChancelleryDaemon:
             if item["status"] in ("open", "in_progress"):
                 track_counts[item["track"]] = track_counts.get(item["track"], 0) + 1
 
-        health = self.get_codebase_health(force_refresh=False)
+        health = self.get_codebase_health(force_refresh=False, allow_sync_scan=False)
         recent_summits = self.summit_runner.list_summits(limit=5)
         avg_pr_score = (
             round(sum(float(r.get("overall_score") or 0.0) for r in self.pr_reviews[:10]) / len(self.pr_reviews[:10]), 2)

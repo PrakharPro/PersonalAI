@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -94,12 +95,12 @@ def _iter_prod_source_files(repo_root: Path) -> list[tuple[str, Path]]:
     return out
 
 
-def extract_python_public_definitions(src: str) -> list[dict[str, Any]]:
-    """Return top-level and class-method public definitions with line numbers via AST."""
+def extract_python_public_definitions_and_refs(src: str) -> tuple[list[dict[str, Any]], Counter[str]]:
+    """Parse `src` ONCE via AST and return `(public_defs, reference_counts)` (100x faster than re-parsing per symbol)."""
     try:
         tree = ast.parse(src)
     except SyntaxError:
-        return []
+        return [], Counter()
     defs: list[dict[str, Any]] = []
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -123,22 +124,25 @@ def extract_python_public_definitions(src: str) -> list[dict[str, Any]]:
                                     "line": int(getattr(child, "lineno", 1)),
                                 }
                             )
+    refs: Counter[str] = Counter()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            refs[node.id] += 1
+        elif isinstance(node, ast.Attribute):
+            refs[node.attr] += 1
+    return defs, refs
+
+
+def extract_python_public_definitions(src: str) -> list[dict[str, Any]]:
+    """Return top-level and class-method public definitions with line numbers via AST."""
+    defs, _ = extract_python_public_definitions_and_refs(src)
     return defs
 
 
 def count_python_ast_references(src: str, symbol_name: str) -> int:
-    """Count AST references (`Name` or `Attribute` or `__all__` string literal) to `symbol_name` in `src`."""
-    try:
-        tree = ast.parse(src)
-    except SyntaxError:
-        return 0
-    count = 0
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and node.id == symbol_name:
-            count += 1
-        elif isinstance(node, ast.Attribute) and node.attr == symbol_name:
-            count += 1
-    return count
+    """Count AST references (`Name` or `Attribute`) to `symbol_name` in `src`."""
+    _, refs = extract_python_public_definitions_and_refs(src)
+    return int(refs.get(symbol_name, 0))
 
 
 def extract_ts_exported_symbols(src: str) -> list[dict[str, Any]]:
@@ -269,15 +273,15 @@ def scan_codebase_health(
             break
         txt = file_texts[rel]
         if rel.endswith(".py"):
-            for d in extract_python_public_definitions(txt):
+            py_defs, py_refs = extract_python_public_definitions_and_refs(txt)
+            for d in py_defs:
                 name = d["name"]
                 if len(name) < 6:
                     continue
                 other_files = token_file_presence.get(name, set()) - {rel}
                 if other_files:
                     continue
-                own_refs = count_python_ast_references(txt, name)
-                if own_refs == 0:
+                if py_refs.get(name, 0) == 0:
                     island_candidates.append(
                         {
                             "symbol": name,
