@@ -17,7 +17,7 @@ import uuid
 
 from core.belief_graph import BeliefGraph
 from core.bus import Event, Priority
-from core.cognition import compute_escalator
+from core.cognition import compute_escalator, failure_autopsy
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.celestia_reasoner")
@@ -261,6 +261,7 @@ class CelestiaReasoner:
         escalator: compute_escalator.ComputeEscalator | None = None,
         belief_graph: BeliefGraph | None = None,
         belief_db_path: Path | str | None = None,
+        autopsy_engine: failure_autopsy.FailureAutopsyEngine | None = None,
     ) -> None:
         self._trees_path = Path(trees_path)
         self._brain = brain
@@ -275,12 +276,47 @@ class CelestiaReasoner:
             self._belief_graph = BeliefGraph(db_path=self._trees_path.with_name("belief_graph.sqlite3"))
         else:
             self._belief_graph = BeliefGraph()
+        self._autopsy = autopsy_engine if autopsy_engine is not None else failure_autopsy.FailureAutopsyEngine()
+        self._captured_tool_errors: list[dict[str, Any]] = []
         self._runs: list[dict[str, Any]] = []
         self._load()
 
     @property
     def belief_graph(self) -> BeliefGraph:
         return self._belief_graph
+
+    def resolve_compute_plan(
+        self,
+        *,
+        compute_gear: str | None = None,
+        route_recommendation: Mapping[str, Any] | None = None,
+        branches: int | None = None,
+        depth: int | None = None,
+        verify_code: bool | None = None,
+        tool_errors: Sequence[Mapping[str, Any] | str] | None = None,
+        mark_rules_injected: bool = True,
+    ) -> dict[str, Any]:
+        """Resolve compute plan and distill captured tool errors into scored test-time avoidance rules."""
+        plan = resolve_compute_plan(
+            compute_gear=compute_gear,
+            route_recommendation=route_recommendation,
+            branches=branches,
+            depth=depth,
+            verify_code=verify_code,
+        )
+        pending_errors: list[Mapping[str, Any] | str] = list(self._captured_tool_errors)
+        self._captured_tool_errors.clear()
+        if tool_errors:
+            pending_errors.extend(tool_errors)
+        autopsy = failure_autopsy.analyze_and_score_rules(
+            tool_errors=pending_errors,
+            engine=self._autopsy,
+            mark_injected=mark_rules_injected,
+        )
+        plan["avoidance_rules"] = autopsy["active_rules"]
+        plan["pruned_rules"] = autopsy["pruned_rules"]
+        plan["avoidance_prompt_block"] = autopsy["prompt_block"]
+        return plan
 
     def _load(self) -> None:
         if not self._trees_path.is_file():
@@ -420,18 +456,23 @@ class CelestiaReasoner:
         route_recommendation: Mapping[str, Any] | None = None,
         escalator: compute_escalator.ComputeEscalator | None = None,
         belief_graph: BeliefGraph | None = None,
+        tool_errors: Sequence[Mapping[str, Any] | str] | None = None,
     ) -> dict[str, Any]:
         clean_problem = str(problem or "").strip()
         if not clean_problem:
             raise ValueError("Problem must not be empty.")
         raw_gear = str(compute_gear or "").strip().lower()
-        plan = resolve_compute_plan(
+        plan = self.resolve_compute_plan(
             compute_gear=compute_gear,
             route_recommendation=route_recommendation,
             branches=branches,
             depth=depth,
             verify_code=verify_code,
+            tool_errors=tool_errors,
+            mark_rules_injected=True,
         )
+        avoidance_rules = plan["avoidance_rules"]
+        avoidance_block = plan["avoidance_prompt_block"]
         n_branches = plan["branches"]
         n_depth = plan["depth"]
         eff_verify_code = plan["verify_code"]
@@ -475,10 +516,17 @@ class CelestiaReasoner:
                 raise asyncio.CancelledError("Tree-of-Thought cancelled")
             proposal = str(raw.get("proposal") or "").strip()
             snippet = _extract_python_snippet(proposal, str(raw.get("code_snippet") or ""))
+            avoidance_hits = (
+                [h["rule_id"] for h in self._autopsy.test_candidate(f"{proposal}\n{snippet}")]
+                if avoidance_rules
+                else []
+            )
             ver_ok: bool | None = None
             ver_out = ""
             if eff_verify_code and snippet:
                 ver_ok, ver_out = await asyncio.to_thread(_run_python_snippet_sync, snippet)
+                if ver_ok is False:
+                    self._captured_tool_errors.append({"tool": "python_verify", "error": ver_out})
             score, axes = self._score_branch(raw.get("scores"), ver_ok)
             node_obj = {
                 "id": nid,
@@ -491,6 +539,7 @@ class CelestiaReasoner:
                 "score": score,
                 "scores": axes,
                 "pruned": False,
+                "avoidance_hits": avoidance_hits,
                 "verification_ok": ver_ok,
                 "verification_output": ver_out,
             }
@@ -503,7 +552,7 @@ class CelestiaReasoner:
 
         d1_nodes = list(
             await asyncio.gather(
-                *(_eval_one(i, name, hint, 1, None, "") for i, (name, hint) in enumerate(selected_strats))
+                *(_eval_one(i, name, hint, 1, None, avoidance_block) for i, (name, hint) in enumerate(selected_strats))
             )
         )
         if cancel_event is not None and cancel_event.is_set():
@@ -607,6 +656,8 @@ class CelestiaReasoner:
             winner_id=best_node["id"],
             run_id=eff_run_id,
         )
+        if avoidance_rules and best_node["verification_ok"] is True:
+            self._autopsy.record_outcome([r["rule_id"] for r in avoidance_rules], prevented_error=True)
 
         result = {
             "ok": True,
@@ -620,6 +671,8 @@ class CelestiaReasoner:
             "html_report": html_report,
             "compute_gear": eff_gear,
             "voi_flipped": voi_flipped,
+            "avoidance_rules": avoidance_rules,
+            "pruned_rules": plan["pruned_rules"],
             "duration_ms": duration_ms,
             "created_at": time.time(),
             "belief_ledger": belief_ledger,
