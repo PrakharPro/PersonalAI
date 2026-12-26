@@ -14,9 +14,10 @@ import threading
 import time
 import traceback
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from core.bus import Event, Priority
+from core.tools import forge_bench
 from core.tools.registry import (
     ToolContext,
     ToolRegistry,
@@ -423,6 +424,8 @@ class ToolForge:
         code: str,
         *,
         test_code: str = "",
+        test_cases: Sequence[Mapping[str, Any]] | None = None,
+        verify_behavior: bool = True,
         tier: str = "SAFE_WRITE",
         overwrite: bool = True,
     ) -> dict[str, Any]:
@@ -443,6 +446,20 @@ class ToolForge:
         eff_tier = _parse_tier(tier)
         eff_params = normalize_openai_schema(parameters if isinstance(parameters, Mapping) else {"type": "object", "properties": {}})
         eff_desc = str(description or f"Forged tool {reg_name}").strip()
+
+        bench: dict[str, Any] | None = None
+        if verify_behavior:
+            bench = forge_bench.verify_forged_tool(code, parameters=eff_params, test_cases=test_cases)
+            if not bench.get("ok"):
+                return {
+                    "ok": False,
+                    "stage": "forge_bench",
+                    "error": str(bench.get("reason") or "Behavioral verification failed."),
+                    "stdout": str(bench.get("stdout") or ""),
+                    "stderr": str(bench.get("stderr") or ""),
+                    "results": list(bench.get("results") or ()),
+                    "forge_bench": bench,
+                }
 
         with self._lock:
             if not overwrite and slug in self._meta:
@@ -508,7 +525,10 @@ class ToolForge:
             self._meta[slug] = meta
             self._save_metadata_unlocked()
             self._emit_updated("forged", meta)
-            return {"ok": True, "tool": dict(meta), "test_output": stdout}
+            out: dict[str, Any] = {"ok": True, "tool": dict(meta), "test_output": stdout}
+            if bench is not None:
+                out["forge_bench"] = bench
+            return out
 
     def load_all(self) -> dict[str, Any]:
         """Auto-load all enabled persisted forged tools into ToolRegistry on boot."""
@@ -616,16 +636,47 @@ def register_forge_tools(registry: ToolRegistry, forge: ToolForge | None = None)
     async def _handle_forge_tool(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         if ctx.bus is not None and eng._bus is None:
             eng.bind_bus(ctx.bus)
+        code = str(args.get("code") or "")
+        params = args.get("parameters") if isinstance(args.get("parameters"), Mapping) else None
+        raw_cases = args.get("test_cases") if isinstance(args.get("test_cases"), list) else None
+        ws_root = Path(ctx.active_workspace_path) if getattr(ctx, "active_workspace_path", None) else None
+        bench = await asyncio.to_thread(
+            forge_bench.verify_forged_tool,
+            code,
+            parameters=params,
+            test_cases=raw_cases,
+            workspace_root=ws_root,
+        )
+        if not bench.get("ok"):
+            reason = str(bench.get("reason") or "Behavioral verification failed.")
+            err_payload = {
+                "ok": False,
+                "stage": "forge_bench",
+                "error": reason,
+                "stdout": str(bench.get("stdout") or ""),
+                "stderr": str(bench.get("stderr") or ""),
+                "results": list(bench.get("results") or ()),
+                "forge_bench": bench,
+            }
+            return ToolResult(
+                ok=False,
+                output=json.dumps(err_payload, ensure_ascii=False),
+                summary=f"forge_tool {args.get('name')} (forge_bench): {reason}",
+            )
         res = await asyncio.to_thread(
             eng.forge_tool,
             str(args.get("name") or ""),
             str(args.get("description") or ""),
-            args.get("parameters") if isinstance(args.get("parameters"), Mapping) else None,
-            str(args.get("code") or ""),
+            params,
+            code,
             test_code=str(args.get("test_code") or ""),
+            test_cases=raw_cases,
+            verify_behavior=False,
             tier=str(args.get("tier") or "SAFE_WRITE"),
             overwrite=bool(args.get("overwrite", True)),
         )
+        if res.get("ok"):
+            res = {**res, "forge_bench": bench}
         return ToolResult(
             ok=bool(res.get("ok")),
             output=json.dumps(res, ensure_ascii=False),
@@ -675,6 +726,7 @@ def register_forge_tools(registry: ToolRegistry, forge: ToolForge | None = None)
                     "parameters": {"type": ["object", "null"], "description": "JSON Schema object for tool parameters."},
                     "code": {"type": "string", "description": "Python module source defining run(args, ctx)."},
                     "test_code": {"type": ["string", "null"], "description": "Optional Python verification snippet run with `mod` and `run` in scope."},
+                    "test_cases": {"type": ["array", "null"], "description": "Optional list of behavioral test cases (at least 2 differing inputs)."},
                     "tier": {"type": ["string", "null"], "enum": ["READ_ONLY", "SAFE_WRITE", "APPROVAL_REQUIRED", None]},
                     "overwrite": {"type": ["boolean", "null"]},
                 },
