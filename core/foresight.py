@@ -16,6 +16,7 @@ import uuid
 from core.synapses.council_foresight_synapse import council_foresight_synapse
 from core.synapses.foresight_indexer_synapse import foresight_indexer_synapse
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
+from plugins.senses.semantic_clipboard import ForesightClipboardAdapter, SemanticClipboardSense
 
 logger = logging.getLogger("kiri.foresight")
 
@@ -127,6 +128,7 @@ class ForesightEngine:
         db_path: Path | str = DEFAULT_FORESIGHT_DB_PATH,
         *,
         bus: Any = None,
+        clipboard_adapter: ForesightClipboardAdapter | None = None,
     ) -> None:
         self.db_path: Path | str = ":memory:" if str(db_path) == ":memory:" else Path(db_path)
         self._bus = bus
@@ -134,6 +136,9 @@ class ForesightEngine:
         self._conn: sqlite3.Connection | None = None
         self._last_prewarm: dict[str, Any] | None = None
         self._last_council_review: dict[str, Any] | None = None
+        self._clipboard_adapter: ForesightClipboardAdapter = (
+            clipboard_adapter if clipboard_adapter is not None else ForesightClipboardAdapter(bus=bus)
+        )
         self.initialize()
 
     def _open_conn(self) -> sqlite3.Connection:
@@ -205,6 +210,7 @@ class ForesightEngine:
 
     def close(self) -> None:
         with self._lock:
+            self._clipboard_adapter.close()
             if self._conn is not None:
                 try:
                     self._conn.close()
@@ -333,6 +339,11 @@ class ForesightEngine:
         state: Any = None,
         bus: Any = None,
         limit: int = 6,
+        clipboard_text: str | None = None,
+        clipboard_window_title: str = "",
+        clipboard_app_name: str = "",
+        clipboard_sense: SemanticClipboardSense | None = None,
+        read_clipboard: bool = False,
     ) -> dict[str, Any]:
         """Synthesize multi-signal local context into ranked anticipated next actions (zero cloud latency)."""
         ws_str = _norm_ws(workspace_path)
@@ -494,6 +505,21 @@ class ForesightEngine:
                 route_hint="chat",
             )
 
+        # 2b. Secret-Redacted Semantic Clipboard Signal
+        clipboard_signal = self._clipboard_adapter.resolve_signal(
+            clipboard_text=clipboard_text,
+            clipboard_window_title=clipboard_window_title,
+            clipboard_app_name=clipboard_app_name,
+            clipboard_sense=clipboard_sense,
+            recent_snaps=recent_snaps,
+            recall_engine=recall_engine,
+            read_clipboard=read_clipboard,
+        )
+        if clipboard_signal is not None:
+            cb_cand = self._clipboard_adapter.build_candidate(clipboard_signal)
+            if cb_cand is not None:
+                _add_candidate(**cb_cand)
+
         # 3. Autonomous Missions & Open Loops Signal
         if mission_engine is not None:
             try:
@@ -647,6 +673,8 @@ class ForesightEngine:
         }
         if prewarm_report is not None:
             payload["prewarm"] = prewarm_report
+        if clipboard_signal is not None:
+            payload["clipboard_signal"] = clipboard_signal
         updated_payload: dict[str, Any] = {
             "count": len(top_preds),
             "signals_detected": all_signals,
@@ -656,6 +684,8 @@ class ForesightEngine:
         }
         if prewarm_report is not None:
             updated_payload["prewarm"] = prewarm_report
+        if clipboard_signal is not None:
+            updated_payload["clipboard_signal"] = clipboard_signal
         self._emit_event(
             "foresight.predictions.updated",
             updated_payload,
@@ -917,6 +947,10 @@ def register_foresight_tools(
             indexer=indexer or getattr(ctx, "indexer", None),
             bus=getattr(ctx, "bus", None),
             limit=limit,
+            clipboard_text=str(args["clipboard_text"]) if "clipboard_text" in args and args["clipboard_text"] is not None else None,
+            clipboard_window_title=str(args.get("clipboard_window_title") or ""),
+            clipboard_app_name=str(args.get("clipboard_app_name") or ""),
+            read_clipboard=bool(args.get("read_clipboard", False)),
         )
         return ToolResult(ok=True, output=json.dumps({"ok": True, **result}, ensure_ascii=False))
 
@@ -949,6 +983,10 @@ def register_foresight_tools(
                 "properties": {
                     "workspace": {"type": "string", "description": "Optional workspace path to analyze."},
                     "limit": {"type": "integer", "description": "Maximum predicted intents to return (1-15, default 6)."},
+                    "clipboard_text": {"type": "string", "description": "Optional copied snippet to classify with secret redaction."},
+                    "clipboard_window_title": {"type": "string", "description": "Optional active window title for privacy filtering."},
+                    "clipboard_app_name": {"type": "string", "description": "Optional active app name for privacy filtering."},
+                    "read_clipboard": {"type": "boolean", "description": "Read the live OS clipboard on demand when no cached signal exists."},
                 },
             },
             handler=_handle_foresight_predict,
