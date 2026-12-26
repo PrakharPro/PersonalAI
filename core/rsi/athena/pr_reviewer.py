@@ -45,7 +45,7 @@ _ATHENA_PR_REVIEW_SYSTEM_PROMPT = (
     "- NEVER penalize extracted submodules created in compliance with Turn-1 `repair_instructions`, and NEVER invent brand-new stylistic or UX-preference objections that were omitted on Turn 1!\n\n"
     "Evaluate the diff honestly on four strict axes (0.0 to 10.0):\n"
     "1. `wiring_completeness`: Are ALL new backend helpers, routes, and UI components actually wired end-to-end into live runtime callers / views (not dead island code tested only by isolated unit tests)?\n"
-    "2. `user_value`: Does this deliver a tangible, real improvement the user will immediately see, click, or feel — OR measurable tech-debt reduction for a refactor?\n"
+    "2. `user_value`: For `synaptogenesis`, `feature`, and `iq_gauntlet` tracks, grade real **`capability_delta`** — what can Kiri now sense, forge, automate, anticipate, or solve end-to-end that she literally could NOT do before? Penalize zero-capability file shuffles or passive read-only status badges disguised as features; reward bounded (<=360 LOC) cross-organ bridges with live triggers and behavioral tests.\n"
     "3. `modularity`: Is the code clean, lean, well-decomposed into appropriate modules (not stuffing huge blocks into already-massive files)?\n"
     "4. `non_redundancy`: Does it avoid duplicating existing features, shortcuts (like Ctrl+K), routes, or palettes?\n\n"
     "DECISION RULES:\n"

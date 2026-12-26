@@ -8,7 +8,13 @@ from pathlib import Path
 import re
 from typing import Any
 
-VALID_ENGINEERING_TRACKS: tuple[str, ...] = ("feature", "wiring_polish", "monolith_split")
+VALID_ENGINEERING_TRACKS: tuple[str, ...] = (
+    "synaptogenesis",
+    "feature",
+    "iq_gauntlet",
+    "wiring_polish",
+    "monolith_split",
+)
 
 MONOLITH_WARN_LOC: int = 2000
 MONOLITH_CRITICAL_LOC: int = 3500
@@ -17,6 +23,14 @@ _SKIP_DIRS: frozenset[str] = frozenset(
     {".git", ".venv", "venv", "node_modules", "dist", "build", "__pycache__", ".pytest_cache", ".rsi_worktrees", "data"}
 )
 
+_SYNAPTOGENESIS_RE = re.compile(
+    r"\b(?:synapse|synaptogenesis|organ[\s-]?fusion|cross[\s-]?organ|bridge\s+\w+\s+(?:and|with|to))\b",
+    re.IGNORECASE,
+)
+_IQ_GAUNTLET_RE = re.compile(
+    r"\b(?:gauntlet|red[\s-]?queen|iq\s+probe|capability\s+frontier)\b",
+    re.IGNORECASE,
+)
 _MONOLITH_SPLIT_RE = re.compile(
     r"\b(?:split|extract|modulariz|decompose|refactor|de-?bloat|consolidat|deduplicat|sub-?module|sub-?component|cleanup)\b",
     re.IGNORECASE,
@@ -383,16 +397,24 @@ def classify_engineering_track(
     files_in_scope: Sequence[str] = (),
     explicit_track: str = "",
 ) -> str:
-    """Classify a blueprint or backlog item into `feature`, `wiring_polish`, or `monolith_split`."""
+    """Classify a blueprint or backlog item into one of Athena's engineering genome tracks."""
     clean = str(explicit_track or "").strip().lower().replace("-", "_")
     if clean in VALID_ENGINEERING_TRACKS:
         return clean
+    if clean in ("organ_fusion", "synapse", "cross_organ"):
+        return "synaptogenesis"
+    if clean in ("red_queen", "gauntlet", "iq_probe"):
+        return "iq_gauntlet"
     if clean in ("refactor", "split", "modularize", "cleanup"):
         return "monolith_split"
     if clean in ("wiring", "polish", "integration", "bugfix", "fix"):
         return "wiring_polish"
     blob = f"{title} {problem_statement} {proposed_architecture}"
-    if _MONOLITH_SPLIT_RE.search(title) or (_MONOLITH_SPLIT_RE.search(blob) and "monolith" in blob.lower()):
+    if _SYNAPTOGENESIS_RE.search(title) or any("core/synapses/" in str(f).replace("\\", "/").lower() for f in files_in_scope):
+        return "synaptogenesis"
+    if _IQ_GAUNTLET_RE.search(title):
+        return "iq_gauntlet"
+    if _MONOLITH_SPLIT_RE.search(title) or "monolith" in title.lower():
         return "monolith_split"
     if _WIRING_POLISH_RE.search(title) or ("wire" in blob.lower() and "orphan" in blob.lower()):
         return "wiring_polish"
@@ -405,18 +427,24 @@ def compute_track_quotas(
     slots_to_fill: int,
     weights: Mapping[str, float] | None = None,
 ) -> dict[str, int]:
-    """Compute desired counts per track (`feature` 50% / `wiring_polish` 25% / `monolith_split` 25%)."""
-    if slots_to_fill <= 0:
-        return {"feature": 0, "wiring_polish": 0, "monolith_split": 0}
-    w = {
-        "feature": float((weights or {}).get("feature", 0.50)),
-        "wiring_polish": float((weights or {}).get("wiring_polish", 0.25)),
-        "monolith_split": float((weights or {}).get("monolith_split", 0.25)),
-    }
-    w_sum = sum(max(0.0, v) for v in w.values()) or 1.0
-    w = {k: max(0.0, v) / w_sum for k, v in w.items()}
+    """Compute desired counts per track (legacy 50/25/25 when `weights=None`, or custom genome keys when provided)."""
+    if weights is None:
+        keys: tuple[str, ...] = ("feature", "wiring_polish", "monolith_split")
+        raw_w = {"feature": 0.50, "wiring_polish": 0.25, "monolith_split": 0.25}
+    else:
+        keys = tuple(k for k in VALID_ENGINEERING_TRACKS if float(weights.get(k, 0.0) or 0.0) > 0.0)
+        if not keys:
+            keys = ("feature", "wiring_polish", "monolith_split")
+            raw_w = {"feature": 0.50, "wiring_polish": 0.25, "monolith_split": 0.25}
+        else:
+            raw_w = {k: float(weights.get(k, 0.0) or 0.0) for k in keys}
 
-    counts: dict[str, int] = {"feature": 0, "wiring_polish": 0, "monolith_split": 0}
+    if slots_to_fill <= 0:
+        return {k: 0 for k in keys}
+    w_sum = sum(max(0.0, v) for v in raw_w.values()) or 1.0
+    w = {k: max(0.0, raw_w[k]) / w_sum for k in keys}
+
+    counts: dict[str, int] = {k: 0 for k in keys}
     for it in active_items:
         ev = it.get("evidence") if isinstance(it.get("evidence"), Mapping) else {}
         bp = ev.get("blueprint") if isinstance(ev.get("blueprint"), Mapping) else {}
@@ -427,19 +455,14 @@ def compute_track_quotas(
             files_in_scope=it.get("suggested_files") or (),
             explicit_track=str(ev.get("track") or bp.get("track") or ""),
         )
-        counts[tr] += 1
+        if tr in counts:
+            counts[tr] += 1
 
     final_total = len(active_items) + slots_to_fill
-    deficits: dict[str, float] = {
-        k: (final_total * w[k]) - counts[k] for k in VALID_ENGINEERING_TRACKS
-    }
-    alloc: dict[str, int] = {"feature": 0, "wiring_polish": 0, "monolith_split": 0}
+    deficits: dict[str, float] = {k: (final_total * w[k]) - counts[k] for k in keys}
+    alloc: dict[str, int] = {k: 0 for k in keys}
     for _ in range(slots_to_fill):
-        # Pick track with largest remaining deficit (tie-break: monolith_split -> wiring_polish -> feature when feature already ahead)
-        best = max(
-            VALID_ENGINEERING_TRACKS,
-            key=lambda k: (round(deficits[k], 6), 1 if k != "feature" else 0),
-        )
+        best = max(keys, key=lambda k: (round(deficits[k], 6), 1 if k != "feature" else 0))
         alloc[best] += 1
         deficits[best] -= 1.0
     return alloc

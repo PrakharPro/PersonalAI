@@ -21,7 +21,9 @@ from core.rsi.athena.codebase_map import (
     classify_engineering_track,
     scan_codebase_health,
 )
+from core.rsi.athena.iq_gauntlet import append_fitness_snapshot, evaluate_red_queen_gauntlet
 from core.rsi.athena.pr_reviewer import AthenaPRReviewer, PRReviewConfig, PRReviewVerdict
+from core.rsi.athena.synaptogenesis import scan_organ_synaptogenesis
 from core.rsi.config import sanitize_rsi_text
 from core.rsi.conveyor import _classify_blueprint_domain, _proposal_from_backlog_item
 from core.rsi.scout import _normalize_scope_set
@@ -86,7 +88,12 @@ class AthenaChancelleryConfig:
     boot_resume_delay_s: float = 8.0
     min_review_score: float = 7.5
     track_weights: dict[str, float] = field(
-        default_factory=lambda: {"feature": 0.50, "wiring_polish": 0.25, "monolith_split": 0.25}
+        default_factory=lambda: {
+            "synaptogenesis": 0.45,
+            "feature": 0.35,
+            "iq_gauntlet": 0.10,
+            "monolith_split": 0.10,
+        }
     )
 
     def to_dict(self) -> dict[str, Any]:
@@ -178,8 +185,10 @@ class AthenaChancelleryDaemon:
         self.last_wave_at: str | None = None
         self.last_wave_summary: str = ""
 
-        # Cached codebase health snapshot (refreshed lazily in background so status/config calls stay <10ms)
+        # Cached codebase health & evolution fitness snapshots (refreshed lazily in background so status/config calls stay <10ms)
         self._health_cache: dict[str, Any] | None = None
+        self._fitness_cache: dict[str, Any] | None = None
+        self._fitness_history_path: Path = self._state_path.parent / "athena_fitness_history.jsonl"
         self._health_cache_ts: float = 0.0
         self._health_refreshing: bool = False
 
@@ -189,6 +198,7 @@ class AthenaChancelleryDaemon:
         self._topup_scheduled: bool = False
         self._sliding_pool_migrated: bool = False
         self._evergreen_buffer_migrated: bool = False
+        self._synaptogenesis_genome_migrated: bool = False
         self.horizon_theme_cursor: int = 0
         self.consecutive_empty_summits: int = 0
         self._summit_lock = asyncio.Lock()
@@ -258,9 +268,11 @@ class AthenaChancelleryDaemon:
             self.config.min_review_score = max(5.0, min(9.5, float(cfg["min_review_score"])))
         if isinstance(cfg.get("track_weights"), Mapping):
             tw = cfg["track_weights"]
-            self.config.track_weights = {
-                k: float(tw.get(k, self.config.track_weights[k])) for k in VALID_ENGINEERING_TRACKS
+            parsed_tw = {
+                k: float(tw[k]) for k in VALID_ENGINEERING_TRACKS if k in tw and float(tw[k] or 0.0) > 0.0
             }
+            if parsed_tw:
+                self.config.track_weights = parsed_tw
 
         if not bool(raw.get("sliding_pool_migrated", False)):
             if (
@@ -283,6 +295,18 @@ class AthenaChancelleryDaemon:
             self._evergreen_buffer_migrated = True
         else:
             self._evergreen_buffer_migrated = True
+
+        if not bool(raw.get("synaptogenesis_genome_migrated", False)):
+            if "synaptogenesis" not in self.config.track_weights:
+                self.config.track_weights = {
+                    "synaptogenesis": 0.45,
+                    "feature": 0.35,
+                    "iq_gauntlet": 0.10,
+                    "monolith_split": 0.10,
+                }
+            self._synaptogenesis_genome_migrated = True
+        else:
+            self._synaptogenesis_genome_migrated = True
 
         stats = raw.get("stats") if isinstance(raw.get("stats"), Mapping) else {}
         self.horizon_theme_cursor = int(stats.get("horizon_theme_cursor") or 0)
@@ -309,6 +333,8 @@ class AthenaChancelleryDaemon:
             self.chamber_messages = [dict(m) for m in raw["chamber_messages"] if isinstance(m, Mapping)][-80:]
         if isinstance(raw.get("last_codebase_health"), Mapping):
             self._health_cache = dict(raw["last_codebase_health"])
+        if isinstance(raw.get("last_evolution_fitness"), Mapping):
+            self._fitness_cache = dict(raw["last_evolution_fitness"])
 
     def _persist_state(self) -> None:
         payload = {
@@ -317,6 +343,7 @@ class AthenaChancelleryDaemon:
             "title": "Prime Minister of Celestia",
             "sliding_pool_migrated": True,
             "evergreen_buffer_migrated": True,
+            "synaptogenesis_genome_migrated": True,
             "config": self.config.to_dict(),
             "stats": {
                 "horizon_theme_cursor": self.horizon_theme_cursor,
@@ -339,6 +366,7 @@ class AthenaChancelleryDaemon:
             "pr_reviews": self.pr_reviews[:40],
             "chamber_messages": self.chamber_messages[-80:],
             "last_codebase_health": self._health_cache,
+            "last_evolution_fitness": self._fitness_cache,
             "updated_at": _now_iso(self._now_utc()),
         }
         try:
@@ -430,7 +458,16 @@ class AthenaChancelleryDaemon:
                 "route_collisions": [],
             }
         rep = scan_codebase_health(self.repo_root)
+        syn = scan_organ_synaptogenesis(self.repo_root)
+        fit = evaluate_red_queen_gauntlet(self.repo_root, synaptogenesis_report=syn)
         self._health_cache = rep
+        self._fitness_cache = {
+            "gauntlet_score": fit["gauntlet_score"],
+            "synapse_density_pct": fit["synapse_density_pct"],
+            "unlocked_tier": fit["unlocked_tier"],
+            "active_synapses_count": fit["active_synapses_count"],
+            "total_organs": fit["total_organs"],
+        }
         self._health_cache_ts = now_m
         self._persist_state()
         return dict(rep)
@@ -443,7 +480,16 @@ class AthenaChancelleryDaemon:
         async def _bg_scan() -> None:
             try:
                 rep = await asyncio.to_thread(scan_codebase_health, self.repo_root)
+                syn = await asyncio.to_thread(scan_organ_synaptogenesis, self.repo_root)
+                fit = await asyncio.to_thread(evaluate_red_queen_gauntlet, self.repo_root, synaptogenesis_report=syn)
                 self._health_cache = rep
+                self._fitness_cache = {
+                    "gauntlet_score": fit["gauntlet_score"],
+                    "synapse_density_pct": fit["synapse_density_pct"],
+                    "unlocked_tier": fit["unlocked_tier"],
+                    "active_synapses_count": fit["active_synapses_count"],
+                    "total_organs": fit["total_organs"],
+                }
                 self._health_cache_ts = time.monotonic()
                 self._persist_state()
             except Exception:
@@ -1237,6 +1283,30 @@ class AthenaChancelleryDaemon:
                 await asyncio.to_thread(self.summit_runner.revalidate_pile_against_head, now_utc=self._now_utc())
             except Exception:
                 pass
+            merged_rid = raw_rid
+            merged_title = str(p.get("summary") or "")
+
+            async def _record_fitness() -> None:
+                try:
+                    syn = await asyncio.to_thread(scan_organ_synaptogenesis, self.repo_root)
+                    fit = await asyncio.to_thread(evaluate_red_queen_gauntlet, self.repo_root, synaptogenesis_report=syn)
+                    self._fitness_cache = {
+                        "gauntlet_score": fit["gauntlet_score"],
+                        "synapse_density_pct": fit["synapse_density_pct"],
+                        "unlocked_tier": fit["unlocked_tier"],
+                        "active_synapses_count": fit["active_synapses_count"],
+                        "total_organs": fit["total_organs"],
+                    }
+                    await asyncio.to_thread(
+                        append_fitness_snapshot,
+                        self._fitness_history_path,
+                        {**self._fitness_cache, "merged_run_id": merged_rid, "title": merged_title},
+                    )
+                    self._persist_state()
+                except Exception:
+                    logger.debug("Failed recording Athena fitness snapshot", exc_info=True)
+
+            self._spawn_bg(_record_fitness(), name="athena.record_fitness")
             self._persist_state()
         elif status in ("failed", "rejected"):
             if bid is not None:
@@ -1457,7 +1527,13 @@ class AthenaChancelleryDaemon:
             }
 
         pile_items = [_compact(i) for i in (*in_prog_items, *open_items, *blocked_items)]
-        track_counts = {"feature": 0, "wiring_polish": 0, "monolith_split": 0}
+        track_counts = {
+            "synaptogenesis": 0,
+            "feature": 0,
+            "iq_gauntlet": 0,
+            "wiring_polish": 0,
+            "monolith_split": 0,
+        }
         for item in pile_items:
             if item["status"] in ("open", "in_progress"):
                 track_counts[item["track"]] = track_counts.get(item["track"], 0) + 1
@@ -1520,6 +1596,7 @@ class AthenaChancelleryDaemon:
             "recent_summits": recent_summits,
             "recent_pr_reviews": list(self.pr_reviews[:12]),
             "avg_pr_review_score": avg_pr_score,
+            "evolution_fitness": dict(self._fitness_cache) if self._fitness_cache is not None else None,
             "codebase_health": {
                 "health_score": health.get("health_score"),
                 "total_prod_files": health.get("total_prod_files"),

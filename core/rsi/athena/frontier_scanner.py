@@ -7,6 +7,8 @@ import re
 from typing import Any
 
 from core.rsi.athena.codebase_map import extract_ts_exported_symbols
+from core.rsi.athena.iq_gauntlet import evaluate_red_queen_gauntlet
+from core.rsi.athena.synaptogenesis import scan_organ_synaptogenesis
 from core.rsi.config import run_git_sync
 from core.rsi.conveyor import _blueprint_fingerprint, _slugify, title_similarity_jaccard
 
@@ -246,6 +248,8 @@ def build_summit_frontier_packet(
             "fresh_rank": (1 if is_blocked_or_active else 0, -fresh_score, loc),
         }
         for cl in clusters:
+            if rel.lower().startswith("core/rsi/"):
+                continue
             c_name = str(cl["name"])
             c_snake = _to_snake(c_name)
             if _is_symbol_claimed(c_name) or _is_symbol_claimed(c_snake):
@@ -296,9 +300,15 @@ def build_summit_frontier_packet(
                 )
         dossiers[speaker_id] = picked
 
+    synaptogenesis = scan_organ_synaptogenesis(root, claimed_text=claimed_blob, cursor=cursor)
+    iq_gauntlet = evaluate_red_queen_gauntlet(root, synaptogenesis_report=synaptogenesis, claimed_text=claimed_blob)
+
     return {
         "theme_cursor": cursor,
         "product_horizon_theme": active_theme,
+        "synaptogenesis_catalysts": synaptogenesis["unwired_synergy_catalysts"][:6],
+        "synapse_density_pct": synaptogenesis["synapse_density_pct"],
+        "iq_gauntlet": iq_gauntlet,
         "debaited_health": {
             "health_score": health_map.get("health_score"),
             "top_monoliths": list(health_map.get("monoliths") or [])[:6],
@@ -356,46 +366,71 @@ def synthesize_evergreen_blueprints(
         existing_titles_low.add(title.lower())
         return True
 
-    # Source 1: Real >=120-LOC unextracted classes inside >=1,800-LOC monoliths
-    for cl in (packet.get("unsplit_monolith_clusters") or ()):
+    # Source 1: Cross-lobe Synaptogenesis organ-fusion bridges (highest evolutionary leverage!)
+    for cat in (packet.get("synaptogenesis_catalysts") or ()):
         if len(results) >= target_n:
             break
-        src_file = str(cl.get("file") or "").replace("\\", "/").strip()
-        cls_name = str(cl.get("name") or "").strip()
-        span = int(cl.get("loc") or 0)
-        if not src_file or not cls_name or not (root / src_file).is_file():
+        oa = str(cat.get("organ_a") or "").replace("\\", "/").strip()
+        ob = str(cat.get("organ_b") or "").replace("\\", "/").strip()
+        bridge = str(cat.get("suggested_bridge_module") or "").replace("\\", "/").strip()
+        if not oa or not ob or not bridge or not (root / oa).is_file() or not (root / ob).is_file():
             continue
-        cls_snake = _to_snake(cls_name)
-        parent_stem = Path(src_file).stem
-        pkg_dir = Path(src_file).parent.as_posix()
-        sibling_path = f"{pkg_dir}/{parent_stem}_{cls_snake}.py" if pkg_dir != "." else f"core/{cls_snake}.py"
-        if (root / sibling_path).exists():
+        if (root / bridge).exists():
             continue
-        slug = _slugify(f"extract-{cls_snake}-from-{parent_stem}")
+        sa, sb = Path(oa).stem, Path(ob).stem
+        slug = _slugify(f"synapse-{sa}-{sb}")
         _try_accept(
             {
                 "slug": slug,
-                "track": "monolith_split",
-                "domain": "celestia" if any(k in src_file.lower() for k in ("shade", "celestia", "ouroboros", "arena")) else "kiri_core",
-                "priority": 8,
-                "title": f"Extract {cls_name} from {parent_stem} Monolith",
-                "problem_statement": f"{src_file} embeds {cls_name} (~{span} LOC) inline, increasing monolith maintenance bloat and diff risk.",
-                "user_value": f"Reduces {src_file} monolith size by ~{span} LOC via a clean, reusable {sibling_path} module with full backward compatibility.",
+                "track": "synaptogenesis",
+                "domain": "celestia" if any(k in f"{oa} {ob}".lower() for k in ("celestia", "shade", "arena", "foresight")) else "kiri_core",
+                "priority": 9,
+                "title": f"Synapse Bridge: Fuse {sa} and {sb}",
+                "problem_statement": f"Organs {oa} and {ob} are unconnected across lobes ({cat.get('lobe_bridge')}).",
+                "user_value": str(cat.get("thesis") or f"Unlocks cross-lobe capability bridging {sa} with {sb}."),
                 "proposed_architecture": (
-                    f"Move class {cls_name} (lines {cl.get('start_line')}-{cl.get('end_line')}) from {src_file} into "
-                    f"{sibling_path} and re-export {cls_name} from {src_file} so all existing callers continue working unchanged."
+                    f"Create a lean <=280-LOC bridge module {bridge} connecting {oa} and {ob}, "
+                    f"wire a thin <=40-LOC live hook in {oa}, and add focused behavioral pytest coverage."
                 ),
-                "entry_point_wiring": f"Import and re-export {cls_name} inside {src_file} so every existing caller resolves seamlessly.",
-                "files_in_scope": [src_file, sibling_path, f"tests/test_extract_{cls_snake}.py"],
+                "entry_point_wiring": f"Invoke the bridge entry point inside {oa}'s live runtime flow targeting {ob}.",
+                "files_in_scope": [oa, ob, bridge, f"tests/test_synapse_{_to_snake(sa)}_{_to_snake(sb)}.py"],
                 "acceptance_criteria": [
-                    f"{cls_name} lives in {sibling_path} and is re-exported cleanly by {src_file}",
-                    "Deterministic unit tests verify import compatibility and core behavior",
+                    f"{bridge} connects {oa} and {ob} with live non-dead-branch wiring",
+                    "Behavioral pytest proves end-to-end cross-organ flow",
                 ],
                 "touches_overlay": False,
             }
         )
 
-    # Source 2: Unclaimed zero-caller island symbols
+    # Source 2: Red-Queen IQ Gauntlet frontier challenges
+    gauntlet = packet.get("iq_gauntlet") if isinstance(packet.get("iq_gauntlet"), Mapping) else {}
+    for ch in (gauntlet.get("frontier_challenges") or ()):
+        if len(results) >= target_n:
+            break
+        files = [str(f).replace("\\", "/").strip() for f in (ch.get("files_in_scope") or ()) if str(f).strip()]
+        if not files:
+            continue
+        _try_accept(
+            {
+                "slug": _slugify(f"iq-{ch.get('probe_id') or 'probe'}"),
+                "track": "iq_gauntlet",
+                "domain": "kiri_core",
+                "priority": 9,
+                "title": str(ch.get("title") or "IQ Gauntlet Frontier Upgrade"),
+                "problem_statement": str(ch.get("detail") or "Red-Queen capability probe not yet passed."),
+                "user_value": f"Advances Red-Queen Gauntlet probe '{ch.get('probe_id')}' from FAIL to PASS.",
+                "proposed_architecture": str(ch.get("proposed_architecture") or ""),
+                "entry_point_wiring": str(ch.get("entry_point_wiring") or ""),
+                "files_in_scope": files,
+                "acceptance_criteria": [
+                    f"Red-Queen probe '{ch.get('probe_id')}' flips to PASS",
+                    "Deterministic unit tests pass with zero regressions",
+                ],
+                "touches_overlay": False,
+            }
+        )
+
+    # Source 3: Unclaimed zero-caller island symbols
     debaited = packet.get("debaited_health") if isinstance(packet.get("debaited_health"), Mapping) else {}
     for isl in (debaited.get("unclaimed_island_candidates") or ()):
         if len(results) >= target_n:
@@ -425,6 +460,49 @@ def synthesize_evergreen_blueprints(
                 "touches_overlay": False,
             }
         )
+
+    # Source 4: At most 1 non-core/rsi/* monolith_split strictly as last resort
+    split_added = 0
+    for cl in (packet.get("unsplit_monolith_clusters") or ()):
+        if len(results) >= target_n or split_added >= 1:
+            break
+        src_file = str(cl.get("file") or "").replace("\\", "/").strip()
+        if src_file.lower().startswith("core/rsi/"):
+            continue
+        cls_name = str(cl.get("name") or "").strip()
+        span = int(cl.get("loc") or 0)
+        if not src_file or not cls_name or not (root / src_file).is_file():
+            continue
+        cls_snake = _to_snake(cls_name)
+        parent_stem = Path(src_file).stem
+        pkg_dir = Path(src_file).parent.as_posix()
+        sibling_path = f"{pkg_dir}/{parent_stem}_{cls_snake}.py" if pkg_dir != "." else f"core/{cls_snake}.py"
+        if (root / sibling_path).exists():
+            continue
+        slug = _slugify(f"extract-{cls_snake}-from-{parent_stem}")
+        if _try_accept(
+            {
+                "slug": slug,
+                "track": "monolith_split",
+                "domain": "celestia" if any(k in src_file.lower() for k in ("shade", "celestia", "ouroboros", "arena")) else "kiri_core",
+                "priority": 7,
+                "title": f"Extract {cls_name} from {parent_stem} Monolith",
+                "problem_statement": f"{src_file} embeds {cls_name} (~{span} LOC) inline, increasing monolith maintenance bloat and diff risk.",
+                "user_value": f"Reduces {src_file} monolith size by ~{span} LOC via a clean, reusable {sibling_path} module with full backward compatibility.",
+                "proposed_architecture": (
+                    f"Move class {cls_name} (lines {cl.get('start_line')}-{cl.get('end_line')}) from {src_file} into "
+                    f"{sibling_path} and re-export {cls_name} from {src_file} so all existing callers continue working unchanged."
+                ),
+                "entry_point_wiring": f"Import and re-export {cls_name} inside {src_file} so every existing caller resolves seamlessly.",
+                "files_in_scope": [src_file, sibling_path, f"tests/test_extract_{cls_snake}.py"],
+                "acceptance_criteria": [
+                    f"{cls_name} lives in {sibling_path} and is re-exported cleanly by {src_file}",
+                    "Deterministic unit tests verify import compatibility and core behavior",
+                ],
+                "touches_overlay": False,
+            }
+        ):
+            split_added += 1
 
     # Source 3: Fresh untouched UI / backend dossiers (fallback feature track)
     dossiers = packet.get("attendee_frontier_dossiers") if isinstance(packet.get("attendee_frontier_dossiers"), Mapping) else {}

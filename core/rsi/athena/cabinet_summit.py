@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import json
 import logging
 from pathlib import Path
+import re
 from typing import Any
 import uuid
 
@@ -38,6 +39,31 @@ logger = logging.getLogger("desktop_friend.rsi.athena.summit")
 
 _SUMMIT_SAME_UI_JACCARD_THRESHOLD: float = 0.42
 
+_COSMETIC_BADGE_FLUFF_RE = re.compile(
+    r"\b(?:telemetry\s+badge|soft[\s-]?cap\s+(?:telemetry\s+)?badge|status\s+(?:badge|pill|indicator)|visibility\s+panel|budget\s+visibility\s+panel)\b",
+    re.IGNORECASE,
+)
+_ACTIVE_CAPABILITY_RE = re.compile(
+    r"\b(?:click|execute|trigger|forge|automate|synapse|undo|rescue|spawn|compile|predict|dispatch|probe|repair)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_cosmetic_badge_fluff(prop: RSIProposal) -> bool:
+    if not _COSMETIC_BADGE_FLUFF_RE.search(prop.title or ""):
+        return False
+    return not bool(_ACTIVE_CAPABILITY_RE.search(prop.proposed_architecture or ""))
+
+
+def _is_self_refactor_rsi_split(prop: RSIProposal, track: str) -> bool:
+    if track != "monolith_split":
+        return False
+    return any(
+        str(f).replace("\\", "/").strip().lower().startswith("core/rsi/")
+        for f in (prop.files_in_scope or ())
+        if not str(f).replace("\\", "/").strip().lower().startswith("tests/")
+    )
+
 CABINET_ATTENDEES: tuple[dict[str, str], ...] = (
     {"id": "heavenly_principles", "name": "The Heavenly Principles", "role": "President · Sovereign Meta-Governor"},
     {"id": "reason", "name": "Logos", "role": "Shade of Reason · Deep Reasoning & Architecture"},
@@ -59,11 +85,12 @@ _SUMMIT_SYSTEM_PROMPT = (
     "   - NEVER recycle titles or symbols listed in `do_not_repeat_recent_slugs`, `active_or_blocked_titles`, or `avoid_pass1_titles`!\n"
     "2. **Athena's Ruthless Triage & Verdict:** Athena evaluates every pitch against:\n"
     "   - Active `user_executive_directives` (TOP PRIORITY!),\n"
-    "   - The de-baited `codebase_health` report (monolith files >= 2,000 LOC, unclaimed zero-caller island symbols, shortcut/route collisions),\n"
-    "   - The 50/25/25 `track_quotas` (`feature` 50% exciting visible capabilities, `wiring_polish` 25% real hookups, `monolith_split` 25% concrete class extractions),\n"
-    "   - Strict engineering craft: NO bloating >=2,000-line monoliths by >+120 net LOC, NO bloating 800-1,999-line files by >+180 net LOC, "
-    "NO single new non-test module >360 LOC (450 for `monolith_split`), explicitly include a clean sibling sub-module/sub-component path in `files_in_scope` "
-    "alongside a thin hook in any large parent, declare explicit `entry_point_wiring`, NO island code, "
+    "   - The de-baited `codebase_health` report, **`synaptogenesis_catalysts`** (unwired cross-lobe organ fusions), and **`iq_gauntlet`** (Red-Queen capability probes),\n"
+    "   - The **45/35/10/10 Evolution Genome** `track_quotas` (`synaptogenesis` 45% cross-organ bridges, `feature` 35% high-agency capabilities, `iq_gauntlet` 10% Red-Queen frontier probes, `monolith_split` 10% HARD CAP <=1 active split),\n"
+    "   - Strict bans: **NO self-refactoring `core/rsi/*`**, **NO passive read-only telemetry-badge / status-pill fluff**, "
+    "NO bloating >=2,000-line monoliths by >+120 net LOC, NO bloating 800-1,999-line files by >+180 net LOC, "
+    "NO single new non-test module >360 LOC (450 for `monolith_split`), explicitly include a clean sibling/synapse module path in `files_in_scope` "
+    "alongside a thin hook in the parent, declare explicit `entry_point_wiring`, NO island code, "
     "NO duplicate global shortcuts like `Ctrl+K`, NO invisible backend bureaucracy, and NO `.ts`/`.tsx` test files under `tests/` (ONLY `tests/test_*.py`!).\n"
     "3. **Parallel File-Disjoint Approvals:** Mark up to `requested_slots` genuinely exciting, **mutually file-disjoint** pitches as `APPROVED` "
     "(at most 1-2 `web/src/*` frontend blueprints per batch; the rest disjoint backend modules so 4-5 sliding slots run simultaneously!).\n\n"
@@ -337,6 +364,9 @@ class UpgradeCabinetSummitRunner:
                 "requested_slots": batch_target,
                 "track_quotas": track_quotas,
                 "product_horizon_theme": pkt.get("product_horizon_theme"),
+                "synaptogenesis_catalysts": pkt.get("synaptogenesis_catalysts"),
+                "synapse_density_pct": pkt.get("synapse_density_pct"),
+                "iq_gauntlet": pkt.get("iq_gauntlet"),
                 "attendee_frontier_dossiers": pkt.get("attendee_frontier_dossiers"),
                 "unsplit_monolith_clusters": pkt.get("unsplit_monolith_clusters"),
                 "fresh_unexplored_files": pkt.get("fresh_unexplored_files"),
@@ -428,7 +458,22 @@ class UpgradeCabinetSummitRunner:
         rejected_reasons: list[str] = []
         summit_id = f"summit_{uuid.uuid4().hex[:8]}"
 
+        active_split_count = sum(
+            1
+            for it in active_items
+            if classify_engineering_track(
+                title=str(it.get("title") or ""),
+                problem_statement=str(it.get("problem_statement") or ""),
+                files_in_scope=it.get("suggested_files") or (),
+                explicit_track=str(
+                    ((it.get("evidence") or {}) if isinstance(it.get("evidence"), Mapping) else {}).get("track") or ""
+                ),
+            )
+            == "monolith_split"
+        )
+
         async def _evaluate_and_stock_pitches(raw_pitches_in: Sequence[Any]) -> None:
+            nonlocal active_split_count
             for raw_p in raw_pitches_in:
                 if not isinstance(raw_p, Mapping):
                     continue
@@ -505,6 +550,12 @@ class UpgradeCabinetSummitRunner:
                             gate_note = f"unsafe:{safe_reason}"
                         elif not prop.files_in_scope:
                             gate_note = "no_files_in_scope"
+                        elif _is_self_refactor_rsi_split(prop, track):
+                            gate_note = "self_refactor_banned:core/rsi/* cannot be scheduled for monolith_split"
+                        elif track == "monolith_split" and active_split_count >= 1:
+                            gate_note = "split_quota_full:max 1 active monolith_split allowed in queue"
+                        elif track in ("feature", "wiring_polish") and _is_cosmetic_badge_fluff(prop):
+                            gate_note = "cosmetic_badge_rejected:passive badge/indicator fluff without active action"
                         elif bad_tests:
                             gate_note = f"invalid_test_path:{bad_tests[0]}"
                         elif non_test_files and not any((self.repo_root / f).exists() for f in non_test_files):
@@ -574,6 +625,8 @@ class UpgradeCabinetSummitRunner:
                             existing_titles.add(prop.title.strip().lower())
                             known_titles.append(prop.title)
                             known_tests.update(cand_tests)
+                            if track == "monolith_split":
+                                active_split_count += 1
                             stocked_items.append(saved)
 
                     if gate_note:

@@ -21,10 +21,11 @@ export function AthenaHealthAndReviews({
   const routeCollisions = health?.route_collisions || [];
   const healthScore = health?.health_score ?? 100;
 
-  const tcFeature = trackCounts?.feature ?? 0;
-  const tcWiring = trackCounts?.wiring_polish ?? 0;
+  const tcSynapse = trackCounts?.synaptogenesis ?? 0;
+  const tcFeature = (trackCounts?.feature ?? 0) + (trackCounts?.wiring_polish ?? 0);
+  const tcIq = trackCounts?.iq_gauntlet ?? 0;
   const tcSplit = trackCounts?.monolith_split ?? 0;
-  const tcTotal = Math.max(1, tcFeature + tcWiring + tcSplit);
+  const tcTotal = Math.max(1, tcSynapse + tcFeature + tcIq + tcSplit);
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-3" data-testid="athena-health-and-reviews">
@@ -46,22 +47,26 @@ export function AthenaHealthAndReviews({
           </button>
         </div>
 
-        {/* 50 / 25 / 25 Portfolio Mix Bar */}
+        {/* 4-Track Evolution Genome Mix Bar */}
         <div className="space-y-1">
           <div className="flex items-center justify-between text-[10.5px] font-mono text-[var(--cel-text-3)]">
-            <span>3-TRACK MIX (TARGET 50 / 25 / 25)</span>
+            <span>EVOLUTION GENOME (45% SYN · 35% CAP · 10% IQ · 10% SPL)</span>
             <span>
-              F:{tcFeature} · W:{tcWiring} · S:{tcSplit}
+              SYN:{tcSynapse} · CAP:{tcFeature} · IQ:{tcIq} · SPL:{tcSplit}
             </span>
           </div>
           <div className="h-2 rounded-full overflow-hidden flex bg-[var(--cel-void)] border border-[var(--cel-hairline)]">
             <div
-              style={{ width: `${(tcFeature / tcTotal) * 100}%`, backgroundColor: "var(--cel-cyan)" }}
-              title={`Features: ${tcFeature}`}
+              style={{ width: `${(tcSynapse / tcTotal) * 100}%`, backgroundColor: "var(--cel-gold)" }}
+              title={`Synaptogenesis: ${tcSynapse}`}
             />
             <div
-              style={{ width: `${(tcWiring / tcTotal) * 100}%`, backgroundColor: "var(--cel-gold)" }}
-              title={`Wiring & Polish: ${tcWiring}`}
+              style={{ width: `${(tcFeature / tcTotal) * 100}%`, backgroundColor: "var(--cel-cyan)" }}
+              title={`Capability Features: ${tcFeature}`}
+            />
+            <div
+              style={{ width: `${(tcIq / tcTotal) * 100}%`, backgroundColor: "var(--cel-state-ok)" }}
+              title={`IQ Gauntlet: ${tcIq}`}
             />
             <div
               style={{ width: `${(tcSplit / tcTotal) * 100}%`, backgroundColor: "var(--cel-iris)" }}

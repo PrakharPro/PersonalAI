@@ -21,9 +21,17 @@ from core.rsi.athena.frontier_scanner import (
     build_summit_frontier_packet,
     synthesize_evergreen_blueprints,
 )
+from core.rsi.athena.iq_gauntlet import (
+    append_fitness_snapshot,
+    evaluate_red_queen_gauntlet,
+)
 from core.rsi.athena.preflight import (
     compile_athena_contract,
     format_athena_contract_for_prompt,
+)
+from core.rsi.athena.synaptogenesis import (
+    KIRI_ORGAN_CATALOG,
+    scan_organ_synaptogenesis,
 )
 from core.rsi.athena.pr_reviewer import (
     AthenaPRReviewer,
@@ -45,11 +53,13 @@ __all__ = [
     "AthenaChancelleryDaemon",
     "AthenaPRReviewer",
     "CABINET_ATTENDEES",
+    "KIRI_ORGAN_CATALOG",
     "PRReviewConfig",
     "PRReviewVerdict",
     "PRODUCT_HORIZON_THEMES",
     "UpgradeCabinetSummitRunner",
     "VALID_ENGINEERING_TRACKS",
+    "append_fitness_snapshot",
     "build_athena_review_repair_prompt",
     "build_athena_routes",
     "build_summit_frontier_packet",
@@ -57,11 +67,13 @@ __all__ = [
     "compile_athena_contract",
     "compute_track_quotas",
     "diagnose_rsi_failure",
+    "evaluate_red_queen_gauntlet",
     "format_athena_contract_for_prompt",
     "handle_athena_chamber_conversation",
     "handle_athena_chamber_invoke",
     "inspect_diff_engineering_gates",
     "is_athena_entity_id",
     "scan_codebase_health",
+    "scan_organ_synaptogenesis",
     "synthesize_evergreen_blueprints",
 ]

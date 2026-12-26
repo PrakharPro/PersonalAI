@@ -1341,5 +1341,192 @@ def test_chancellery_lookahead_open_buffer_prefetches_while_slots_running(tmp_pa
     assert summit_called[0] >= 1
 
 
+def test_synaptogenesis_ast_graph_discovers_unwired_cross_lobe_organ_pairs(tmp_path: Path) -> None:
+    from core.rsi.athena import scan_organ_synaptogenesis
+
+    (tmp_path / "plugins" / "senses").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "core").mkdir(parents=True, exist_ok=True)
+
+    # Create 6 organs across 4 lobes; wire browser_bridge -> research directly
+    (tmp_path / "plugins" / "senses" / "browser_bridge.py").write_text(
+        "from core.research import queue_research_brief\n\ndef on_tab_thrash():\n    return queue_research_brief('err')\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "core" / "research.py").write_text("def queue_research_brief(q: str) -> str:\n    return q\n", encoding="utf-8")
+    (tmp_path / "core" / "user_twin.py").write_text("def detect_habit():\n    return []\n", encoding="utf-8")
+    (tmp_path / "core" / "tool_forge.py").write_text("def forge_tool(spec: dict):\n    return spec\n", encoding="utf-8")
+    (tmp_path / "core" / "steward.py").write_text("def run_steward_sweep():\n    return {}\n", encoding="utf-8")
+    (tmp_path / "core" / "miniapps.py").write_text("def create_miniapp(name: str):\n    return name\n", encoding="utf-8")
+
+    rep = scan_organ_synaptogenesis(tmp_path, claimed_text="steward and miniapps already queued")
+    assert rep["total_organs"] == 6
+    assert rep["active_synapses_count"] >= 1
+    assert rep["synapse_density_pct"] > 0.0
+    pairs = {(c["organ_a"], c["organ_b"]) for c in rep["unwired_synergy_catalysts"]}
+    # Already-wired pair & claimed pair must be excluded; unwired user_twin <-> tool_forge surfaced!
+    assert ("plugins/senses/browser_bridge.py", "core/research.py") not in pairs
+    assert ("core/steward.py", "core/miniapps.py") not in pairs
+    assert ("core/user_twin.py", "core/tool_forge.py") in pairs
+
+
+def test_red_queen_iq_gauntlet_progressive_tiers_and_fitness_ledger(tmp_path: Path) -> None:
+    from core.rsi.athena import append_fitness_snapshot, evaluate_red_queen_gauntlet
+
+    (tmp_path / "plugins" / "senses").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "core").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "plugins" / "senses" / "browser_bridge.py").write_text("def watch_tabs():\n    return []\n", encoding="utf-8")
+    (tmp_path / "core" / "research.py").write_text("def run_brief(q: str):\n    return q\n", encoding="utf-8")
+    (tmp_path / "core" / "user_twin.py").write_text("def detect_habit():\n    return []\n", encoding="utf-8")
+    (tmp_path / "core" / "tool_forge.py").write_text("def forge_tool(s):\n    return s\n", encoding="utf-8")
+    (tmp_path / "core" / "vision_som.py").write_text("def annotate_som():\n    return {}\n", encoding="utf-8")
+    (tmp_path / "core" / "steward.py").write_text("def sweep():\n    return {}\n", encoding="utf-8")
+    (tmp_path / "core" / "episodic.py").write_text("def open_loops():\n    return []\n", encoding="utf-8")
+    (tmp_path / "core" / "voice.py").write_text("def speak(t: str):\n    return t\n", encoding="utf-8")
+
+    # Baseline: disconnected organs -> Tier 1 with failing probes & frontier challenges
+    g0 = evaluate_red_queen_gauntlet(tmp_path)
+    assert g0["unlocked_tier"] == 1
+    assert g0["passed_count"] == 0
+    assert len(g0["frontier_challenges"]) >= 3
+
+    # Wire 3 organs across lobes -> score increases & Tier 2 unlocks!
+    (tmp_path / "core" / "user_twin.py").write_text("from core.tool_forge import forge_tool\n", encoding="utf-8")
+    (tmp_path / "plugins" / "senses" / "browser_bridge.py").write_text("from core.research import run_brief\n", encoding="utf-8")
+    (tmp_path / "core" / "steward.py").write_text("from core.vision_som import annotate_som\n", encoding="utf-8")
+
+    g1 = evaluate_red_queen_gauntlet(tmp_path)
+    assert g1["gauntlet_score"] > g0["gauntlet_score"]
+    assert g1["passed_count"] >= 3
+    assert g1["unlocked_tier"] >= 2
+
+    hist = tmp_path / "data" / "athena_fitness_history.jsonl"
+    append_fitness_snapshot(hist, {**g1, "merged_run_id": 105, "title": "Synapse upgrade"})
+    rows = [json.loads(ln) for ln in hist.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(rows) == 1
+    assert rows[0]["merged_run_id"] == 105
+    assert rows[0]["gauntlet_score"] == g1["gauntlet_score"]
+
+
+def test_cabinet_summit_enforces_hard_10pct_split_cap_self_refactor_ban_and_badge_ban(tmp_path: Path) -> None:
+    mem = _make_memory(tmp_path)
+    (tmp_path / "core" / "rsi" / "athena").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "web" / "src" / "components").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "core" / "rsi" / "athena" / "chancellery.py").write_text("# athena\n", encoding="utf-8")
+    (tmp_path / "core" / "shades.py").write_text("# shades\n", encoding="utf-8")
+    (tmp_path / "core" / "brain.py").write_text("# brain\n", encoding="utf-8")
+    (tmp_path / "core" / "user_twin.py").write_text("# twin\n", encoding="utf-8")
+    (tmp_path / "core" / "tool_forge.py").write_text("# forge\n", encoding="utf-8")
+    (tmp_path / "web" / "src" / "components" / "Drawer.tsx").write_text("export const D = 1;\n", encoding="utf-8")
+
+    fake_pitches = {
+        "pitches": [
+            {
+                "speaker_id": "reason",
+                "speaker_name": "Logos",
+                "track": "monolith_split",
+                "verdict": "APPROVED",
+                "score": 8.0,
+                "blueprint": {
+                    "slug": "split-athena-chancellery",
+                    "track": "monolith_split",
+                    "title": "Extract Athena Chancellery Config into Sibling",
+                    "problem_statement": "Large file",
+                    "user_value": "Smaller file",
+                    "proposed_architecture": "Move config out of core/rsi/athena/chancellery.py",
+                    "files_in_scope": ["core/rsi/athena/chancellery.py", "tests/test_split_athena.py"],
+                },
+            },
+            {
+                "speaker_id": "death",
+                "speaker_name": "Ronova",
+                "track": "monolith_split",
+                "verdict": "APPROVED",
+                "score": 8.1,
+                "blueprint": {
+                    "slug": "split-shades-helper",
+                    "track": "monolith_split",
+                    "title": "Extract Shade Helper from shades Monolith",
+                    "problem_statement": "Large shades file",
+                    "user_value": "Modular shades",
+                    "proposed_architecture": "Extract helper out of core/shades.py into core/shades_helper.py",
+                    "files_in_scope": ["core/shades.py", "core/shades_helper.py", "tests/test_shades_helper.py"],
+                },
+            },
+            {
+                "speaker_id": "economy",
+                "speaker_name": "Gremory",
+                "track": "monolith_split",
+                "verdict": "APPROVED",
+                "score": 8.2,
+                "blueprint": {
+                    "slug": "split-brain-helper",
+                    "track": "monolith_split",
+                    "title": "Extract Brain Utility from brain Monolith",
+                    "problem_statement": "Large brain file",
+                    "user_value": "Modular brain",
+                    "proposed_architecture": "Extract helper out of core/brain.py into core/brain_helper.py",
+                    "files_in_scope": ["core/brain.py", "core/brain_helper.py", "tests/test_brain_helper.py"],
+                },
+            },
+            {
+                "speaker_id": "space",
+                "speaker_name": "Asmoday",
+                "track": "feature",
+                "verdict": "APPROVED",
+                "score": 7.9,
+                "blueprint": {
+                    "slug": "token-soft-cap-badge",
+                    "track": "feature",
+                    "title": "Token Soft-Cap Telemetry Badge in Celestia Drawer",
+                    "problem_statement": "Show soft cap number",
+                    "user_value": "Read-only badge",
+                    "proposed_architecture": "Render a static badge inside Drawer.tsx displaying current token count.",
+                    "files_in_scope": ["web/src/components/Drawer.tsx", "tests/test_token_badge.py"],
+                },
+            },
+            {
+                "speaker_id": "life",
+                "speaker_name": "Naberius",
+                "track": "synaptogenesis",
+                "verdict": "APPROVED",
+                "score": 9.3,
+                "blueprint": {
+                    "slug": "synapse-user-twin-tool-forge",
+                    "track": "synaptogenesis",
+                    "title": "Synapse Bridge: Habit-to-Tool-Forge Compiler",
+                    "problem_statement": "user_twin and tool_forge are disconnected across lobes.",
+                    "user_value": "Auto-compiles repeated user habits into verified hot-loaded Python tools.",
+                    "proposed_architecture": "Create core/synapses/user_twin_tool_forge_synapse.py linking user_twin habits to tool_forge.",
+                    "entry_point_wiring": "Invoke from user_twin.py habit distillation.",
+                    "files_in_scope": [
+                        "core/user_twin.py",
+                        "core/tool_forge.py",
+                        "core/synapses/user_twin_tool_forge_synapse.py",
+                        "tests/test_synapse_twin_forge.py",
+                    ],
+                },
+            },
+        ]
+    }
+
+    runner = UpgradeCabinetSummitRunner(
+        repo_root=tmp_path,
+        memory=mem,
+        summits_path=tmp_path / "summits_genome.jsonl",
+        summit_runner=lambda **_kw: fake_pitches,
+    )
+    res = asyncio.run(runner.convene_summit(high_watermark=12, max_new_per_summit=6))
+    rej = "\n".join(res["rejected"])
+    assert "self_refactor_banned" in rej
+    assert "split_quota_full" in rej
+    assert "cosmetic_badge_rejected" in rej
+    # Only the 1 allowed monolith_split + the synaptogenesis bridge were stocked!
+    assert res["stocked"] == 2
+    stocked_titles = {it["title"] for it in res["items"]}
+    assert "Extract Shade Helper from shades Monolith" in stocked_titles
+    assert "Synapse Bridge: Habit-to-Tool-Forge Compiler" in stocked_titles
+
+
+
 
 

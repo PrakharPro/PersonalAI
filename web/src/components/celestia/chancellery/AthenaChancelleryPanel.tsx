@@ -23,7 +23,9 @@ import { AthenaSummitViewer } from "./AthenaSummitViewer";
 type ChancellerySubTab = "queue" | "summits" | "health";
 
 const TRACK_BADGE: Record<string, { label: string; tone: CelestiaTone }> = {
+  synaptogenesis: { label: "SYNAPSE", tone: "gold" },
   feature: { label: "FEATURE", tone: "cyan" },
+  iq_gauntlet: { label: "IQ GAUNTLET", tone: "ok" },
   wiring_polish: { label: "WIRING", tone: "gold" },
   monolith_split: { label: "SPLIT", tone: "iris" },
 };
@@ -208,6 +210,13 @@ export function AthenaChancelleryPanel({
             tone={ragChunks > 0 ? "cyan" : "warn"}
             size="sm"
           />
+          {athena?.evolution_fitness && (
+            <StatusChip
+              label={`SYNAPSE ${Math.round(athena.evolution_fitness.synapse_density_pct)}% · IQ T${athena.evolution_fitness.unlocked_tier} (${athena.evolution_fitness.gauntlet_score})`}
+              tone="ok"
+              size="sm"
+            />
+          )}
         </div>
       </div>
 
@@ -249,7 +258,7 @@ export function AthenaChancelleryPanel({
           <div className="flex flex-wrap items-center gap-1.5">
             {(
               [
-                { id: "queue", label: `3-Track Queue (${openCount}/${highWm})` },
+                { id: "queue", label: `Evolution Queue (${openCount}/${highWm})` },
                 { id: "summits", label: `Cabinet Summits (${athena?.recent_summits?.length ?? 0})` },
                 { id: "health", label: `Health (${athena?.codebase_health?.health_score ?? 100}) & PR Reviews` },
               ] as const
@@ -438,7 +447,7 @@ export function AthenaChancelleryPanel({
           {/* Column 1: 3-Track Engineering Queue */}
           <div className="rounded-[var(--cel-r-control)] border border-[var(--cel-hairline)] bg-[var(--cel-surface-2)] p-3 space-y-2">
             <div className="flex items-center justify-between gap-2">
-              <span className="cel-telemetry">Athena 3-Track Queue</span>
+              <span className="cel-telemetry">Athena Evolution Queue</span>
               <span className="text-[11px] font-mono tabular-nums text-[var(--cel-iris)]">
                 {openCount}/{highWm} queued
               </span>
