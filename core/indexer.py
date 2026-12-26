@@ -889,6 +889,23 @@ class KnowledgeIndexer:
                     found.append(fp)
         return found
 
+    @staticmethod
+    def _resolve_covering_root(
+        conn: sqlite3.Connection,
+        resolved_root: Path,
+        clean_kind: str,
+    ) -> tuple[str, bool]:
+        """Return (storage_root_str, is_subpath) reusing any already-registered parent root of the same kind."""
+        rows = conn.execute(
+            "SELECT path FROM knowledge_folders WHERE kind = ?",
+            (clean_kind,),
+        ).fetchall()
+        for r in rows:
+            ex_p = Path(str(r["path"])).resolve()
+            if resolved_root != ex_p and resolved_root.is_relative_to(ex_p):
+                return str(ex_p), True
+        return str(resolved_root), False
+
     def index_root(
         self,
         root_path: Path | str,
@@ -908,13 +925,21 @@ class KnowledgeIndexer:
         disk_set: set[str] = set()
         with self._lock:
             conn = self._require_conn()
+            storage_root_str, is_subpath = self._resolve_covering_root(conn, root, clean_kind)
             existing_rows = conn.execute(
                 "SELECT path, mtime_ns, size_bytes FROM indexed_files WHERE root_path = ?",
-                (root_str,),
+                (storage_root_str,),
             ).fetchall()
-        existing_map: dict[str, tuple[int, int]] = {
-            str(r["path"]): (int(r["mtime_ns"]), int(r["size_bytes"])) for r in existing_rows
-        }
+        if is_subpath:
+            existing_map: dict[str, tuple[int, int]] = {
+                str(r["path"]): (int(r["mtime_ns"]), int(r["size_bytes"]))
+                for r in existing_rows
+                if Path(str(r["path"])).resolve().is_relative_to(root)
+            }
+        else:
+            existing_map = {
+                str(r["path"]): (int(r["mtime_ns"]), int(r["size_bytes"])) for r in existing_rows
+            }
 
         self._emit_progress(
             bus,
@@ -976,7 +1001,7 @@ class KnowledgeIndexer:
                         """,
                         (
                             fp_str,
-                            root_str,
+                            storage_root_str,
                             clean_kind,
                             ch.kind,
                             ch.symbol,
@@ -988,7 +1013,7 @@ class KnowledgeIndexer:
                     )
                     cid = int(cur.lastrowid)
                     fts_content, fts_symbol, fts_path = _build_fts_fields(
-                        fp_str, ch.symbol, ch.content, root_path=root_str
+                        fp_str, ch.symbol, ch.content, root_path=storage_root_str
                     )
                     conn.execute("DELETE FROM knowledge_chunks_fts WHERE rowid = ?", (cid,))
                     conn.execute(
@@ -1001,7 +1026,7 @@ class KnowledgeIndexer:
                         path, root_path, mtime_ns, size_bytes, chunk_count, indexed_at
                     ) VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    (fp_str, root_str, int(st.st_mtime_ns), int(st.st_size), len(raw_chunks), now_iso),
+                    (fp_str, storage_root_str, int(st.st_mtime_ns), int(st.st_size), len(raw_chunks), now_iso),
                 )
             files_indexed += 1
             chunks_indexed += len(raw_chunks)
@@ -1048,16 +1073,17 @@ class KnowledgeIndexer:
                 }
             )
 
-        # Ensure folder is tracked in knowledge_folders
-        now_iso = _utc_now_iso()
-        with self._write_tx() as conn:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO knowledge_folders (path, label, kind, created_at)
-                VALUES (?, ?, ?, ?)
-                """,
-                (root_str, root.name or root_str, clean_kind, now_iso),
-            )
+        # Ensure folder is tracked in knowledge_folders (skip when covered by an existing parent root)
+        if not is_subpath:
+            now_iso = _utc_now_iso()
+            with self._write_tx() as conn:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO knowledge_folders (path, label, kind, created_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (storage_root_str, Path(storage_root_str).name or storage_root_str, clean_kind, now_iso),
+                )
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         summary = {
@@ -1090,6 +1116,7 @@ class KnowledgeIndexer:
 
         with self._lock:
             conn = self._require_conn()
+            storage_root_str, is_subpath = self._resolve_covering_root(conn, Path(root_str), clean_kind)
             prev_row = conn.execute(
                 "SELECT mtime_ns, size_bytes, chunk_count FROM indexed_files WHERE path = ?",
                 (fp_str,),
@@ -1210,10 +1237,10 @@ class KnowledgeIndexer:
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
 
-        texts = [_build_chunk_embed_text(fp_str, c, root_path=root_str) for c in raw_chunks]
+        texts = [_build_chunk_embed_text(fp_str, c, root_path=storage_root_str) for c in raw_chunks]
         vectors = self._embedder.embed_batch(texts) if texts else []
         now_iso = _utc_now_iso()
-        root_label = Path(root_str).name or root_str
+        root_label = Path(storage_root_str).name or storage_root_str
 
         with self._write_tx() as conn:
             conn.execute("DELETE FROM knowledge_chunks WHERE file_path = ?", (fp_str,))
@@ -1226,7 +1253,7 @@ class KnowledgeIndexer:
                     """,
                     (
                         fp_str,
-                        root_str,
+                        storage_root_str,
                         clean_kind,
                         ch.kind,
                         ch.symbol,
@@ -1238,7 +1265,7 @@ class KnowledgeIndexer:
                 )
                 cid = int(cur.lastrowid)
                 fts_content, fts_symbol, fts_path = _build_fts_fields(
-                    fp_str, ch.symbol, ch.content, root_path=root_str
+                    fp_str, ch.symbol, ch.content, root_path=storage_root_str
                 )
                 conn.execute("DELETE FROM knowledge_chunks_fts WHERE rowid = ?", (cid,))
                 conn.execute(
@@ -1251,15 +1278,16 @@ class KnowledgeIndexer:
                     path, root_path, mtime_ns, size_bytes, chunk_count, indexed_at
                 ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (fp_str, root_str, int(st.st_mtime_ns), int(st.st_size), len(raw_chunks), now_iso),
+                (fp_str, storage_root_str, int(st.st_mtime_ns), int(st.st_size), len(raw_chunks), now_iso),
             )
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO knowledge_folders (path, label, kind, created_at)
-                VALUES (?, ?, ?, ?)
-                """,
-                (root_str, root_label, clean_kind, now_iso),
-            )
+            if not is_subpath:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO knowledge_folders (path, label, kind, created_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (storage_root_str, root_label, clean_kind, now_iso),
+                )
 
         self._invalidate_vector_cache()
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)

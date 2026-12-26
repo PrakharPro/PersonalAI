@@ -437,7 +437,12 @@ async def run_backend(
     setattr(state, "experience_engine", experience_engine)
     register_learning_tools(tool_registry, experience_engine)
 
-    tool_forge = ToolForge(registry=tool_registry, forged_dir=PROJECT_ROOT / "skills" / "forged_tools", bus=bus)
+    tool_forge = ToolForge(
+        registry=tool_registry,
+        forged_dir=PROJECT_ROOT / "data" / "forged_tools",
+        seed_dir=PROJECT_ROOT / "skills" / "forged_tools",
+        bus=bus,
+    )
     forged_loaded = tool_forge.load_all()
     if forged_loaded:
         logger.info("Hot-loaded %d persisted forged tool(s)", len(forged_loaded))

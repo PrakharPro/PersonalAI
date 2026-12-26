@@ -283,6 +283,7 @@ def test_indexer_skips_lockfiles_and_nested_roots(tmp_path: Path) -> None:
     ws = tmp_path / "repo"
     sub = ws / "core"
     sub.mkdir(parents=True)
+    (ws / "sibling.py").write_text("def keep_me() -> int:\n    return 42\n", encoding="utf-8")
     (sub / "mod.py").write_text("def compute(x: int) -> int:\n    return x * 2\n", encoding="utf-8")
     (ws / "package-lock.json").write_text('{"name":"lock","lockfileVersion":3}\n', encoding="utf-8")
     (ws / "~$template.docx").write_bytes(b"lock")
@@ -291,12 +292,29 @@ def test_indexer_skips_lockfiles_and_nested_roots(tmp_path: Path) -> None:
     idx.initialize()
     try:
         parent_res = idx.add_folder(ws, label="repo", kind="workspace")
-        assert parent_res["index_stats"]["files_indexed"] == 1
+        assert parent_res["index_stats"]["files_indexed"] == 2
         nested_res = idx.add_folder(sub, label="core", kind="workspace")
         assert nested_res.get("covered_by_parent") is True
         assert len(idx.list_folders()) == 1
+
+        # Direct index_root() & index_file() on covered subpath MUST NOT add a nested folder or drop sibling.py
+        (sub / "mod.py").write_text("def compute(x: int) -> int:\n    return x * 3\n", encoding="utf-8")
+        sub_stats = idx.index_root(sub, kind="workspace")
+        assert sub_stats["files_removed"] == 0
+        assert len(idx.list_folders()) == 1
+        (sub / "extra.py").write_text("def extra() -> str:\n    return 'ok'\n", encoding="utf-8")
+        idx.index_file(sub / "extra.py", kind="workspace", root_path=sub)
+        assert len(idx.list_folders()) == 1
+        assert idx.get_status()["total_files"] == 3
     finally:
         idx.close()
+
+
+def test_main_py_isolates_tool_forge_runtime_dir() -> None:
+    main_src = Path("main.py").read_text(encoding="utf-8")
+    assert 'forged_dir=PROJECT_ROOT / "data" / "forged_tools"' in main_src
+    assert 'seed_dir=PROJECT_ROOT / "skills" / "forged_tools"' in main_src
+    assert 'forged_dir=PROJECT_ROOT / "skills" / "forged_tools"' not in main_src
 
 
 @pytest.mark.asyncio
