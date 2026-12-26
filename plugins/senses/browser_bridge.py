@@ -11,6 +11,7 @@ from typing import Any
 
 from core.bus import Event, Priority
 from core.loader import PluginContext, sense
+from core.synapses.browser_bridge_research_synapse import BrowserBridgeResearchSynapse
 
 logger = logging.getLogger(__name__)
 
@@ -78,13 +79,18 @@ def normalize_browser_message(raw_msg: Mapping[str, Any]) -> tuple[str, int, dic
 class BrowserBridgeSense:
     """Stdlib asyncio TCP NDJSON server on 127.0.0.1:8766 (4 MB frames, zero polling)."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, research_synapse: BrowserBridgeResearchSynapse | None = None) -> None:
         self._ctx: PluginContext | None = None
         self._server: asyncio.AbstractServer | None = None
         self._clients: set[asyncio.StreamWriter] = set()
         self._max_line_bytes: int = _DEFAULT_MAX_LINE_BYTES
         self._pending_rpcs: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._active_tab: dict[str, Any] | None = None
+        self._research_synapse = research_synapse or BrowserBridgeResearchSynapse()
+
+    @property
+    def research_synapse(self) -> BrowserBridgeResearchSynapse:
+        return self._research_synapse
 
     @property
     def bound_port(self) -> int:
@@ -292,4 +298,13 @@ class BrowserBridgeSense:
                 priority=priority,
             )
         )
+        if topic == "sense.browser.active_tab":
+            try:
+                self._research_synapse.observe_tab_event(
+                    payload,
+                    bus=self._ctx.bus,
+                    state=self._ctx.state,
+                )
+            except Exception as exc:
+                logger.debug("browser_bridge_research_synapse observe failed: %s", exc)
         return True
