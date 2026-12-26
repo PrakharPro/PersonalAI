@@ -914,16 +914,20 @@ def get_prompt_evolver() -> PromptEvolverEngine:
 def register_evolver_tools(
     registry: ToolRegistry,
     engine: PromptEvolverEngine | None = None,
+    user_twin: Any = None,
 ) -> PromptEvolverEngine:
     """Register `evolver_status` and `evolver_run` tools into ToolRegistry."""
+    from core.synapses import prompt_evolver_user_twin_synapse
+
     eng = engine or get_prompt_evolver()
 
     async def _handle_status(_args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
         st = await asyncio.to_thread(eng.get_status)
+        screened = prompt_evolver_user_twin_synapse.filter_status_payload(st)
         return ToolResult(
             ok=True,
-            output=json.dumps(st, ensure_ascii=False),
-            summary=f"evolver status ({len(st['champions'])} champions, {st['total_generations']} genomes)",
+            output=json.dumps(screened, ensure_ascii=False),
+            summary=f"evolver status ({len(screened['champions'])} champions, {screened['total_generations']} genomes)",
         )
 
     async def _handle_run(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -934,8 +938,22 @@ def register_evolver_tools(
             res = await asyncio.to_thread(eng.rollback_domain, domain, target_genome_id=tid)
             return ToolResult(ok=bool(res.get("ok")), output=json.dumps(res, ensure_ascii=False), summary=f"evolver rollback {domain}")
         if action == "evolve":
-            res = await eng.evolve_domain(
+            state_obj = getattr(ctx, "state", None)
+            resolved_twin = (
+                user_twin
+                or getattr(ctx, "user_twin", None)
+                or (getattr(state_obj, "user_twin", None) if state_obj is not None else None)
+            )
+            if resolved_twin is None:
+                return ToolResult(
+                    ok=False,
+                    output=json.dumps({"ok": False, "error": "UserTwinEngine is required to screen evolved rules."}),
+                    summary="evolver evolve blocked: missing user_twin",
+                )
+            res = await prompt_evolver_user_twin_synapse.evolve_and_quarantine(
+                eng,
                 domain,
+                user_twin=resolved_twin,
                 experience_engine=getattr(ctx, "experience_engine", None),
                 telemetry_engine=getattr(ctx, "telemetry_engine", None),
                 brain=getattr(ctx, "brain", None),
