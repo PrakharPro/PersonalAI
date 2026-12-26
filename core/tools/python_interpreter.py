@@ -11,6 +11,7 @@ import time
 from typing import Any, Final
 
 from core.tools.artifact_tools import emit_artifact_to_context, get_artifact_store
+from core.tools.lab_bench import LabContainmentError, run_lab_experiment
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 from core.tools.workspace import (
     build_subprocess_env,
@@ -378,6 +379,12 @@ def get_python_interpreter_manager() -> PythonInterpreterManager:
 
 
 async def _handle_python_exec(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    lab_exp = args.get("lab_experiment")
+    if isinstance(lab_exp, dict) and lab_exp:
+        merged = dict(lab_exp)
+        if args.get("cwd") is not None and "cwd" not in merged:
+            merged["cwd"] = args.get("cwd")
+        return await _handle_lab_bench(merged, ctx)
     code = str(args.get("code") or "")
     if not code.strip():
         return ToolResult(
@@ -442,8 +449,98 @@ async def _handle_python_exec(args: dict[str, Any], ctx: ToolContext) -> ToolRes
     )
 
 
+async def _handle_lab_bench(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    cwd = _resolve_workspace_cwd(args.get("cwd"), ctx)
+    mode = str(args.get("mode") or "").strip().lower()
+    if mode not in ("regex", "stats", "profile", "property"):
+        return ToolResult(
+            ok=False,
+            output=json.dumps({"ok": False, "error": f"Invalid mode: {mode!r}."}),
+            summary=f"lab_bench invalid mode: {mode}",
+            is_dev_tool=True,
+        )
+    try:
+        res = await asyncio.to_thread(
+            run_lab_experiment,
+            mode,
+            workspace_root=cwd,
+            path=args.get("path"),
+            pattern=args.get("pattern"),
+            flags=str(args.get("flags") or ""),
+            samples=args.get("samples"),
+            fuzz_count=int(args.get("fuzz_count") or 0),
+            seed=int(args.get("seed") if args.get("seed") is not None else 42),
+            values=args.get("values"),
+            column=args.get("column"),
+            bins=int(args.get("bins") if args.get("bins") is not None else 8),
+            data=args.get("data"),
+            fmt=args.get("fmt"),
+            checks=args.get("checks"),
+            timeout_s=float(args.get("timeout_s") if args.get("timeout_s") is not None else 3.0),
+        )
+    except LabContainmentError as exc:
+        return ToolResult(
+            ok=False,
+            denied=True,
+            output=json.dumps({"ok": False, "blocked": True, "error": str(exc)}),
+            summary=f"lab_bench blocked: {exc}"[:120],
+            is_dev_tool=True,
+        )
+    ok = bool(res.get("ok"))
+    summary = f"lab_bench ({mode}) ok ({res.get('duration_ms', 0)}ms)" if ok else str(res.get("error") or "lab_bench failed")[:120]
+    return ToolResult(
+        ok=ok,
+        output=json.dumps(res, ensure_ascii=False),
+        summary=summary,
+        is_dev_tool=True,
+    )
+
+
+def register_lab_bench_tool(registry: ToolRegistry) -> None:
+    """Idempotently register the sandboxed `lab_bench` empirical experiment tool."""
+    if registry.get("lab_bench") is not None:
+        return
+    registry.register(
+        ToolSpec(
+            name="lab_bench",
+            description=(
+                "Run a bounded (<5s), deterministic, workspace-contained empirical micro-experiment with secret redaction. "
+                "Modes: 'regex' (pattern fuzzing & match rates), 'stats' (numeric distributions/quantiles/histogram), "
+                "'profile' (CSV/JSON/JSONL column profiling), 'property' (declarative row invariant checks)."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "enum": ["regex", "stats", "profile", "property"]},
+                    "cwd": {"type": ["string", "null"], "description": "Optional workspace root directory."},
+                    "path": {"type": ["string", "null"], "description": "Relative/contained file path inside workspace."},
+                    "pattern": {"type": ["string", "null"], "description": "Regex pattern for mode='regex'."},
+                    "flags": {"type": ["string", "null"], "description": "Regex flags ('i', 'm', 's')."},
+                    "samples": {"type": ["array", "null"], "items": {"type": "string"}},
+                    "fuzz_count": {"type": ["integer", "null"], "description": "Seeded mutation trials (0..200)."},
+                    "seed": {"type": ["integer", "null"], "description": "Deterministic PRNG seed (default 42)."},
+                    "values": {"type": ["array", "null"], "description": "Inline numeric values for mode='stats'."},
+                    "column": {"type": ["string", "null"], "description": "Column name for CSV/JSON stats."},
+                    "bins": {"type": ["integer", "null"], "description": "Histogram bins (2..20, default 8)."},
+                    "data": {"description": "Inline records list/dict for mode='profile' or 'property'."},
+                    "fmt": {"type": ["string", "null"], "enum": ["csv", "json", "jsonl", "lines", None]},
+                    "checks": {"type": ["array", "null"], "items": {"type": "object"}},
+                    "timeout_s": {"type": ["number", "null"], "description": "Timeout bound in seconds (0.05..4.9, default 3.0)."},
+                },
+                "required": ["mode"],
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_lab_bench,
+            mutating=False,
+            worker_allowed=True,
+            is_dev_tool=True,
+            source="lab_bench",
+        )
+    )
+
+
 def register_python_interpreter_tools(registry: ToolRegistry) -> None:
-    """Register the stateful `python_exec` Code Interpreter tool."""
+    """Register the stateful `python_exec` Code Interpreter tool and `lab_bench` runner."""
     registry.register(
         ToolSpec(
             name="python_exec",
@@ -472,6 +569,10 @@ def register_python_interpreter_tools(registry: ToolRegistry) -> None:
                         "type": ["boolean", "null"],
                         "description": "Restart a clean interpreter namespace before executing.",
                     },
+                    "lab_experiment": {
+                        "type": ["object", "null"],
+                        "description": "Optional sandboxed lab_bench experiment payload (mode: regex|stats|profile|property) delegated to the contained runner.",
+                    },
                 },
                 "required": ["code"],
             },
@@ -483,3 +584,4 @@ def register_python_interpreter_tools(registry: ToolRegistry) -> None:
             source="python_interpreter",
         )
     )
+    register_lab_bench_tool(registry)
