@@ -328,6 +328,8 @@ _DISJOINT_SAFE_WRITE_TOOLS: Final[frozenset[str]] = frozenset({"fs_write", "fs_e
 _COMPACT_TRIGGER_CHARS: Final[int] = 140_000
 _MAX_RAG_BLOCK_CHARS: Final[int] = 8_000
 _MAX_CONTEXT_REFS_TOTAL_CHARS: Final[int] = 32_000
+_SELF_RAG_SEARCH_TOOLS: Final[frozenset[str]] = frozenset({"knowledge_search", "memory_search"})
+_RETRIEVED_MEMORY_LINE_RE = re.compile(r"^id=(\d+)\s+\[([^\]]+)\]\s*(.+)$")
 _INTERNAL_DIRECTIVE_PREFIXES: Final[tuple[str, ...]] = (
     "[ACTIVE CHAMPION DIRECTIVE",
     "[USER TWIN ",
@@ -442,6 +444,146 @@ def _sanitize_single_line_untrusted(text: Any, max_len: int = 200) -> str:
 def _sanitize_xml_attr(val: Any, max_len: int = 260) -> str:
     cleaned = _sanitize_single_line_untrusted(val, max_len=max_len)
     return cleaned.replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _normalize_rag_chunk(
+    raw: Mapping[str, Any],
+    *,
+    idx: int,
+    source_type: str = "file",
+    default_scope: str = "workspace",
+) -> dict[str, Any]:
+    raw_score = raw.get("score")
+    if raw_score is None:
+        raw_score = raw.get("similarity")
+    if raw_score is None:
+        raw_score = raw.get("rrf_score")
+    score: float | None = None
+    if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
+        f_score = float(raw_score)
+        if math.isfinite(f_score):
+            score = round(f_score, 4)
+
+    if source_type == "memory":
+        raw_mid = raw.get("memory_id") if raw.get("memory_id") is not None else raw.get("id")
+        memory_id: int | None = None
+        if isinstance(raw_mid, (int, str)) and not isinstance(raw_mid, bool):
+            try:
+                parsed_mid = int(str(raw_mid).strip())
+                if parsed_mid > 0:
+                    memory_id = parsed_mid
+            except ValueError:
+                memory_id = None
+        category = str(raw.get("category") or "facts").strip() or "facts"
+        snippet = _sanitize_single_line_untrusted(raw.get("snippet") or raw.get("content") or "", max_len=320)
+        label = f"Memory #{memory_id} [{category}]" if memory_id is not None else f"Memory [{category}]"
+        return {
+            "citation_id": f"M{idx}",
+            "source_type": "memory",
+            "label": label,
+            "file_path": "",
+            "start_line": 0,
+            "end_line": 0,
+            "symbol": "",
+            "memory_id": memory_id,
+            "category": category,
+            "scope": "memory",
+            "score": score,
+            "snippet": snippet,
+        }
+
+    file_path = str(raw.get("file_path") or "").strip()
+    start_line = _parse_clamped_int(raw.get("start_line"), 1, min_val=0)
+    end_line = _parse_clamped_int(raw.get("end_line"), start_line, min_val=start_line)
+    symbol = str(raw.get("symbol") or "").strip()
+    scope = str(raw.get("scope") or default_scope).strip() or default_scope
+    category = str(raw.get("kind") or scope).strip() or scope
+    snippet = str(raw.get("snippet") or raw.get("content") or "").strip()[:320]
+    basename = Path(file_path).name if file_path else "source"
+    line_suffix = f"{start_line}-{end_line}" if end_line != start_line else f"{start_line}"
+    label = f"{basename}:{line_suffix}"
+    return {
+        "citation_id": f"S{idx}",
+        "source_type": "file",
+        "label": label,
+        "file_path": file_path,
+        "start_line": start_line,
+        "end_line": end_line,
+        "symbol": symbol,
+        "memory_id": None,
+        "category": category,
+        "scope": scope,
+        "score": score,
+        "snippet": snippet,
+    }
+
+
+def _parse_retrieved_memory_chunks(lines: Sequence[str]) -> list[dict[str, Any]]:
+    chunks: list[dict[str, Any]] = []
+    for raw_line in lines:
+        line = str(raw_line or "").strip()
+        if not line:
+            continue
+        m = _RETRIEVED_MEMORY_LINE_RE.match(line)
+        idx = len(chunks) + 1
+        if m:
+            chunks.append(
+                _normalize_rag_chunk(
+                    {"memory_id": int(m.group(1)), "category": m.group(2).strip(), "snippet": m.group(3).strip()},
+                    idx=idx,
+                    source_type="memory",
+                    default_scope="memory",
+                )
+            )
+        else:
+            chunks.append(
+                _normalize_rag_chunk(
+                    {"memory_id": None, "category": "memory", "snippet": line[:320]},
+                    idx=idx,
+                    source_type="memory",
+                    default_scope="memory",
+                )
+            )
+        if len(chunks) >= 8:
+            break
+    return chunks
+
+
+def _extract_rag_chunks_from_tool_output(
+    tool_name: str,
+    raw_output: str,
+    *,
+    default_scope: str = "all",
+) -> list[dict[str, Any]]:
+    text = str(raw_output or "").strip()
+    if not text.startswith("{"):
+        return []
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(data, Mapping):
+        return []
+    if tool_name == "knowledge_search":
+        raw_items = data.get("results")
+        if not isinstance(raw_items, list):
+            return []
+        eff_scope = str(data.get("scope") or default_scope).strip() or default_scope
+        return [
+            _normalize_rag_chunk(it, idx=i, source_type="file", default_scope=eff_scope)
+            for i, it in enumerate((x for x in raw_items if isinstance(x, Mapping)), start=1)
+        ][:8]
+    if tool_name == "memory_search":
+        raw_items = data.get("memories")
+        if not isinstance(raw_items, list):
+            raw_items = data.get("results")
+        if not isinstance(raw_items, list):
+            return []
+        return [
+            _normalize_rag_chunk(it, idx=i, source_type="memory", default_scope="memory")
+            for i, it in enumerate((x for x in raw_items if isinstance(x, Mapping)), start=1)
+        ][:8]
+    return []
 
 
 def _is_sensitive_auto_inline_path(path: Path | str) -> bool:
@@ -1968,6 +2110,7 @@ class HybridBrain:
         self._system_prompt: str = STATIC_SYSTEM_PROMPT
         self._system_prompt_cache: OrderedDict[tuple[str, str, str, str], str] = OrderedDict()
         self._last_finish_reason: str = "unknown"
+        self._rag_trace_seq: int = 0
         self._last_effort_used: str = ""
         self._last_tokens: tuple[int, int, int] = (0, 0, 0)
         if capability_manifest:
@@ -2390,6 +2533,63 @@ class HybridBrain:
         scrubbed = _BEARER_RE.sub(r"\1***", scrubbed)
         scrubbed = _HEADER_OR_QUERY_SECRET_RE.sub(r"\1***", scrubbed)
         return _DIAG_SECRET_RE.sub("***", scrubbed)
+
+    def _next_rag_trace_id(self, thread_id: str) -> str:
+        self._rag_trace_seq += 1
+        clean_tid = re.sub(r"[^A-Za-z0-9_-]", "_", str(thread_id or "default"))[:32] or "default"
+        return f"rag_{clean_tid}_{self._rag_trace_seq}"
+
+    def _emit_rag_trace(
+        self,
+        *,
+        event_type: str,
+        payload: Mapping[str, Any],
+        tool_ctx: ToolContext | None,
+        on_rag_trace: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        evt_payload = dict(payload)
+        evt_payload["stage"] = event_type
+        evt_payload["ts"] = float(payload.get("ts") or time.time())
+        if "query" in evt_payload and evt_payload["query"] is not None:
+            evt_payload["query"] = self._scrub_secret(str(evt_payload["query"]))
+        if "error" in evt_payload and evt_payload["error"] is not None:
+            evt_payload["error"] = self._scrub_secret(str(evt_payload["error"]))
+        for list_key in ("chunks", "citations"):
+            raw_list = evt_payload.get(list_key)
+            if isinstance(raw_list, list):
+                cleaned_list: list[dict[str, Any]] = []
+                for item in raw_list:
+                    if not isinstance(item, Mapping):
+                        continue
+                    c_item = dict(item)
+                    if "snippet" in c_item and c_item["snippet"] is not None:
+                        c_item["snippet"] = self._scrub_secret(str(c_item["snippet"]))
+                    cleaned_list.append(c_item)
+                evt_payload[list_key] = cleaned_list
+        if callable(on_rag_trace):
+            try:
+                on_rag_trace(dict(evt_payload))
+            except Exception:
+                pass
+        bus = None
+        if tool_ctx is not None:
+            bus = getattr(tool_ctx, "bus", None)
+            if bus is None:
+                bus = getattr(getattr(tool_ctx, "state", None), "bus", None)
+        if bus is not None and hasattr(bus, "emit_nowait"):
+            try:
+                from core.bus import Event, Priority
+
+                bus.emit_nowait(
+                    Event(
+                        topic=f"self_rag.{event_type}",
+                        payload=evt_payload,
+                        source="brain",
+                        priority=Priority.LOW,
+                    )
+                )
+            except Exception:
+                pass
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -4099,6 +4299,7 @@ class HybridBrain:
         on_text_delta: Callable[[str], None] | None = None,
         on_reasoning_delta: Callable[[str], None] | None = None,
         on_meta: Callable[[dict[str, Any]], None] | None = None,
+        on_rag_trace: Callable[[dict[str, Any]], None] | None = None,
         initial_tool_traces: Sequence[Mapping[str, Any]] = (),
         pending_remaining_calls: Sequence[Mapping[str, Any]] = (),
         model_tier: str = "agent",
@@ -4215,6 +4416,85 @@ class HybridBrain:
             }
             return result, trace
 
+        def _emit_tool_rag_start(tc_id: str, tname: str, pargs: Mapping[str, Any]) -> None:
+            if tname not in _SELF_RAG_SEARCH_TOOLS:
+                return
+            is_mem = tname == "memory_search"
+            q_val = _sanitize_single_line_untrusted(pargs.get("query") or pargs.get("category") or user_text, max_len=240)
+            sc_val = "memory" if is_mem else (str(pargs.get("scope") or "all").strip() or "all")
+            self._emit_rag_trace(
+                event_type="retrieval_start",
+                payload={
+                    "trace_id": tc_id,
+                    "thread_id": eff_tid,
+                    "tool_name": tname,
+                    "query": q_val,
+                    "scope": sc_val,
+                    "source_kind": "memory" if is_mem else "file",
+                },
+                tool_ctx=tool_ctx,
+                on_rag_trace=on_rag_trace,
+            )
+
+        def _emit_tool_rag_result(tc_id: str, tname: str, pargs: Mapping[str, Any], result: ToolResult, dur_ms: int) -> None:
+            if tname not in _SELF_RAG_SEARCH_TOOLS:
+                return
+            is_mem = tname == "memory_search"
+            q_val = _sanitize_single_line_untrusted(pargs.get("query") or pargs.get("category") or user_text, max_len=240)
+            sc_val = "memory" if is_mem else (str(pargs.get("scope") or "all").strip() or "all")
+            if not result.ok:
+                self._emit_rag_trace(
+                    event_type="chunks_fetched",
+                    payload={
+                        "trace_id": tc_id,
+                        "thread_id": eff_tid,
+                        "tool_name": tname,
+                        "query": q_val,
+                        "scope": sc_val,
+                        "source_kind": "memory" if is_mem else "file",
+                        "hit_count": 0,
+                        "duration_ms": max(0, int(dur_ms)),
+                        "chunks": [],
+                        "error": str(result.summary or "failed"),
+                    },
+                    tool_ctx=tool_ctx,
+                    on_rag_trace=on_rag_trace,
+                )
+                return
+            chunks = _extract_rag_chunks_from_tool_output(tname, result.output, default_scope=sc_val)
+            self._emit_rag_trace(
+                event_type="chunks_fetched",
+                payload={
+                    "trace_id": tc_id,
+                    "thread_id": eff_tid,
+                    "tool_name": tname,
+                    "query": q_val,
+                    "scope": sc_val,
+                    "source_kind": "memory" if is_mem else "file",
+                    "hit_count": len(chunks),
+                    "duration_ms": max(0, int(dur_ms)),
+                    "chunks": chunks[:8],
+                },
+                tool_ctx=tool_ctx,
+                on_rag_trace=on_rag_trace,
+            )
+            if chunks:
+                self._emit_rag_trace(
+                    event_type="citation_ready",
+                    payload={
+                        "trace_id": tc_id,
+                        "thread_id": eff_tid,
+                        "tool_name": tname,
+                        "query": q_val,
+                        "scope": sc_val,
+                        "source_kind": "memory" if is_mem else "file",
+                        "citation_count": len(chunks),
+                        "citations": chunks[:12],
+                    },
+                    tool_ctx=tool_ctx,
+                    on_rag_trace=on_rag_trace,
+                )
+
         async def _execute_tool_calls_wave(
             wave_calls: Sequence[Mapping[str, Any]],
             *,
@@ -4287,13 +4567,14 @@ class HybridBrain:
                     probe_calls += 1
 
                 if len(batch) >= 2:
-                    for j, b_id, b_name, _, b_prev in batch:
+                    for j, b_id, b_name, b_args, b_prev in batch:
                         consumed[j] = True
                         if callable(on_tool_start):
                             try:
                                 on_tool_start(b_name)
                             except Exception:
                                 pass
+                        _emit_tool_rag_start(b_id, b_name, b_args)
                         if callable(trace_cb):
                             try:
                                 trace_cb({"trace_id": b_id, "tool_name": b_name, "status": "running", "args_preview": b_prev, "summary": f"Running {b_name}...", "output_preview": "", "duration_ms": 0})
@@ -4303,8 +4584,9 @@ class HybridBrain:
                     tools_executed = True
                     self.stats["tool_calls_executed"] += len(batch)
                     gathered = await asyncio.gather(*(_execute_one(b_id, b_name, b_args, b_prev) for _, b_id, b_name, b_args, b_prev in batch))
-                    for (_, b_id, b_name, _, _), (result, trace_entry) in zip(batch, gathered):
+                    for (_, b_id, b_name, b_args, _), (result, trace_entry) in zip(batch, gathered):
                         turn_tool_traces.append(trace_entry)
+                        _emit_tool_rag_result(b_id, b_name, b_args, result, int(trace_entry.get("duration_ms") or 0))
                         if callable(trace_cb):
                             try:
                                 trace_cb(dict(trace_entry))
@@ -4477,6 +4759,7 @@ class HybridBrain:
                         on_tool_start(tool_name)
                     except Exception:
                         pass
+                _emit_tool_rag_start(tc_id, tool_name, parsed_args)
                 if callable(trace_cb):
                     try:
                         trace_cb({"trace_id": tc_id, "tool_name": tool_name, "status": "running", "args_preview": args_prev, "summary": f"Running {tool_name}...", "output_preview": "", "duration_ms": 0})
@@ -4487,6 +4770,7 @@ class HybridBrain:
                 self.stats["tool_calls_executed"] += 1
                 result, trace_entry = await _execute_one(tc_id, tool_name, parsed_args, args_prev)
                 turn_tool_traces.append(trace_entry)
+                _emit_tool_rag_result(tc_id, tool_name, parsed_args, result, int(trace_entry.get("duration_ms") or 0))
                 if callable(trace_cb):
                     try:
                         trace_cb(dict(trace_entry))
@@ -4957,6 +5241,7 @@ class HybridBrain:
         on_text_delta: Callable[[str], None] | None = None,
         on_reasoning_delta: Callable[[str], None] | None = None,
         on_meta: Callable[[dict[str, Any]], None] | None = None,
+        on_rag_trace: Callable[[dict[str, Any]], None] | None = None,
         model_tier: str | None = None,
     ) -> BrainResponse:
         ctx = context or BrainContext()
@@ -5012,8 +5297,27 @@ class HybridBrain:
                     explicit_file_ranges.setdefault(fp_key, []).append((f_sl, f_el))
                     file_ref_indices.append((idx_r, ref_s))
 
+            pre_trace_id = ""
+            rag_t0 = 0.0
+            rag_query_clean = _sanitize_single_line_untrusted(user_text, max_len=240)
             gather_coros: list[Awaitable[Any]] = []
             if has_idxr:
+                if rag_scopes_ordered:
+                    pre_trace_id = self._next_rag_trace_id(eff_tid)
+                    rag_t0 = self._monotonic_clock()
+                    self._emit_rag_trace(
+                        event_type="retrieval_start",
+                        payload={
+                            "trace_id": pre_trace_id,
+                            "thread_id": eff_tid,
+                            "query": rag_query_clean,
+                            "scope": ",".join(rag_scopes_ordered),
+                            "scopes": list(rag_scopes_ordered),
+                            "source_kind": "codebase" if "workspace" in rag_scopes_ordered else "docs",
+                        },
+                        tool_ctx=tool_ctx,
+                        on_rag_trace=on_rag_trace,
+                    )
                 for scope_val in rag_scopes_ordered:
                     gather_coros.append(
                         asyncio.to_thread(
@@ -5044,6 +5348,7 @@ class HybridBrain:
                 emitted_rag_scopes: set[str] = set()
                 seen_rag_ranges: dict[str, list[tuple[int, int]]] = {}
                 seen_rag_snippets: set[tuple[str, str]] = set()
+                accepted_rag_chunks: list[dict[str, Any]] = []
                 changed_refs = False
 
                 for idx_r, ref in enumerate(ctx.context_refs):
@@ -5096,9 +5401,25 @@ class HybridBrain:
                                         avail = max(0, _MAX_RAG_BLOCK_CHARS - block_len - len(hdr) - 8)
                                         if avail > 0:
                                             lines.append(f"- {hdr}\n{snippet[:avail].rstrip()}...")
+                                            accepted_rag_chunks.append(
+                                                _normalize_rag_chunk(
+                                                    h,
+                                                    idx=len(accepted_rag_chunks) + 1,
+                                                    source_type="file",
+                                                    default_scope=scope_val,
+                                                )
+                                            )
                                     break
                                 lines.append(entry)
                                 block_len += len(entry) + 1
+                                accepted_rag_chunks.append(
+                                    _normalize_rag_chunk(
+                                        h,
+                                        idx=len(accepted_rag_chunks) + 1,
+                                        source_type="file",
+                                        default_scope=scope_val,
+                                    )
+                                )
                                 if fp_key:
                                     seen_rag_ranges.setdefault(fp_key, []).append((sl, el))
                                 if snippet:
@@ -5114,6 +5435,87 @@ class HybridBrain:
                     new_refs.append(ref_s)
                 if changed_refs:
                     ctx = replace(ctx, context_refs=tuple(new_refs))
+                if pre_trace_id:
+                    rag_dur_ms = max(0, int((self._monotonic_clock() - rag_t0) * 1000))
+                    scope_label = ",".join(rag_scopes_ordered)
+                    self._emit_rag_trace(
+                        event_type="chunks_fetched",
+                        payload={
+                            "trace_id": pre_trace_id,
+                            "thread_id": eff_tid,
+                            "query": rag_query_clean,
+                            "scope": scope_label,
+                            "source_kind": "file",
+                            "hit_count": len(accepted_rag_chunks),
+                            "duration_ms": rag_dur_ms,
+                            "chunks": accepted_rag_chunks[:8],
+                        },
+                        tool_ctx=tool_ctx,
+                        on_rag_trace=on_rag_trace,
+                    )
+                    if accepted_rag_chunks:
+                        self._emit_rag_trace(
+                            event_type="citation_ready",
+                            payload={
+                                "trace_id": pre_trace_id,
+                                "thread_id": eff_tid,
+                                "query": rag_query_clean,
+                                "scope": scope_label,
+                                "source_kind": "file",
+                                "citation_count": len(accepted_rag_chunks),
+                                "citations": accepted_rag_chunks[:12],
+                            },
+                            tool_ctx=tool_ctx,
+                            on_rag_trace=on_rag_trace,
+                        )
+
+        # Turn-0 recalled long-term memories trace emission
+        if not is_worker and getattr(ctx, "retrieved_memories", ()):
+            mem_chunks = _parse_retrieved_memory_chunks(ctx.retrieved_memories)
+            if mem_chunks:
+                mem_trace_id = self._next_rag_trace_id(eff_tid)
+                mem_query_clean = _sanitize_single_line_untrusted(user_text, max_len=240)
+                self._emit_rag_trace(
+                    event_type="retrieval_start",
+                    payload={
+                        "trace_id": mem_trace_id,
+                        "thread_id": eff_tid,
+                        "query": mem_query_clean,
+                        "scope": "memory",
+                        "source_kind": "memory",
+                    },
+                    tool_ctx=tool_ctx,
+                    on_rag_trace=on_rag_trace,
+                )
+                self._emit_rag_trace(
+                    event_type="chunks_fetched",
+                    payload={
+                        "trace_id": mem_trace_id,
+                        "thread_id": eff_tid,
+                        "query": mem_query_clean,
+                        "scope": "memory",
+                        "source_kind": "memory",
+                        "hit_count": len(mem_chunks),
+                        "duration_ms": 0,
+                        "chunks": mem_chunks[:8],
+                    },
+                    tool_ctx=tool_ctx,
+                    on_rag_trace=on_rag_trace,
+                )
+                self._emit_rag_trace(
+                    event_type="citation_ready",
+                    payload={
+                        "trace_id": mem_trace_id,
+                        "thread_id": eff_tid,
+                        "query": mem_query_clean,
+                        "scope": "memory",
+                        "source_kind": "memory",
+                        "citation_count": len(mem_chunks),
+                        "citations": mem_chunks[:12],
+                    },
+                    tool_ctx=tool_ctx,
+                    on_rag_trace=on_rag_trace,
+                )
 
         # Turn-0 Self-Learning Experience & Knowledge Graph injection when ExperienceEngine is attached
         isolated_turn = bool(getattr(ctx, "isolate_from_kiri_persona", False) or getattr(ctx, "active_shade_id", "") or getattr(ctx, "system_prompt_override", ""))
@@ -5304,6 +5706,7 @@ class HybridBrain:
             on_text_delta=on_text_delta,
             on_reasoning_delta=on_reasoning_delta,
             on_meta=on_meta,
+            on_rag_trace=on_rag_trace,
             model_tier=eff_model_tier,
             token_optimizer=tok_opt if opt_active else None,
             opt_metrics=opt_metrics if opt_active else None,

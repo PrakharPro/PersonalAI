@@ -16,7 +16,7 @@ import sys
 import time
 import uuid
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -485,6 +485,8 @@ def format_command_center_activity_event(
     elif tp.startswith(("self_rag.", "rag.")) or tp == "indexer.progress":
         category = "self_rag"
         eff_source = eff_source or "indexer"
+        stage_val = str(p.get("stage") or "").strip().lower()
+        trace_id_val = str(p.get("trace_id") or "").strip()
         if tp == "indexer.progress":
             st_lbl = str(p.get("status") or p.get("action") or "indexed").strip()
             fp = str(p.get("file_path") or p.get("root_path") or "").strip()
@@ -492,6 +494,52 @@ def format_command_center_activity_event(
             chunks_n = p.get("chunks_indexed") if p.get("chunks_indexed") is not None else p.get("files_indexed")
             summary = str(p.get("message") or (f"{fp} ({chunks_n} chunks)" if chunks_n is not None and fp else fp or st_lbl))
             status = "error" if st_lbl in ("error", "failed") else ("running" if st_lbl in ("started", "indexing") else "ok")
+        elif tp == "self_rag.retrieval_start" or stage_val == "retrieval_start":
+            eff_source = str(source or "brain").strip() or "brain"
+            query = str(p.get("query") or "").strip()
+            scope = str(p.get("scope") or "all").strip()
+            details["stage"] = "retrieval_start"
+            title = str(p.get("title") or f"Self-RAG retrieval started ({scope})")
+            summary = str(p.get("summary") or (f"[{scope}] {query}" if query else f"Searching {scope}..."))
+            status = "running"
+            if not eid:
+                eid = f"rag:start:{trace_id_val}" if trace_id_val else f"rag:{tp}:{int(epoch * 1_000_000)}"
+        elif tp == "self_rag.chunks_fetched" or stage_val == "chunks_fetched":
+            eff_source = str(source or "brain").strip() or "brain"
+            raw_hits = p.get("chunks") if isinstance(p.get("chunks"), list) else []
+            raw_hc = p.get("hit_count")
+            hit_count = int(raw_hc) if isinstance(raw_hc, (int, float)) and not isinstance(raw_hc, bool) else len(raw_hits)
+            query = str(p.get("query") or "").strip()
+            scope = str(p.get("scope") or "all").strip()
+            details["stage"] = "chunks_fetched"
+            details["chunks"] = raw_hits[:8]
+            details["hit_count"] = hit_count
+            dur = p.get("duration_ms")
+            dur_s = f" ({int(dur)}ms)" if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur > 0 else ""
+            title = str(p.get("title") or f"Self-RAG fetched {hit_count} chunk{'s' if hit_count != 1 else ''}{dur_s}")
+            summary = str(p.get("summary") or (f"[{scope}] {query}" if query else f"{hit_count} chunk(s) retrieved"))
+            status = "error" if p.get("error") else "ok"
+            if not eid:
+                eid = f"rag:chunks:{trace_id_val}" if trace_id_val else f"rag:{tp}:{int(epoch * 1_000_000)}"
+        elif tp == "self_rag.citation_ready" or stage_val == "citation_ready":
+            eff_source = str(source or "brain").strip() or "brain"
+            raw_cites = p.get("citations") if isinstance(p.get("citations"), list) else []
+            raw_cc = p.get("citation_count")
+            cite_count = int(raw_cc) if isinstance(raw_cc, (int, float)) and not isinstance(raw_cc, bool) else len(raw_cites)
+            details["stage"] = "citation_ready"
+            details["citations"] = raw_cites[:12]
+            details["citation_count"] = cite_count
+            title = str(p.get("title") or f"Self-RAG citations ready ({cite_count})")
+            cite_labels = [
+                str(c.get("label") or (Path(str(c["file_path"])).name if c.get("file_path") else ""))
+                for c in raw_cites[:3]
+                if isinstance(c, Mapping)
+            ]
+            cite_labels = [lbl for lbl in cite_labels if lbl]
+            summary = str(p.get("summary") or (", ".join(cite_labels) if cite_labels else f"{cite_count} verified source(s)"))
+            status = "error" if p.get("error") else "ok"
+            if not eid:
+                eid = f"rag:cite:{trace_id_val}" if trace_id_val else f"rag:{tp}:{int(epoch * 1_000_000)}"
         else:
             raw_hits = p.get("chunks") if isinstance(p.get("chunks"), list) else (
                 p.get("hits") if isinstance(p.get("hits"), list) else (p.get("results") if isinstance(p.get("results"), list) else [])
@@ -579,6 +627,138 @@ def format_command_center_activity_event(
         "source": sanitize_rsi_text(eff_source or category, max_len=48, single_line=True),
         "details": clean_details if isinstance(clean_details, dict) else {},
     }
+
+
+def _derive_citation_from_chunk(raw: Mapping[str, Any], idx: int) -> dict[str, Any]:
+    fp = str(raw.get("file_path") or "").strip()
+    raw_mid = raw.get("memory_id") if raw.get("memory_id") is not None else (raw.get("id") if str(raw.get("source_type") or "") == "memory" else None)
+    memory_id: int | None = None
+    if isinstance(raw_mid, (int, str)) and not isinstance(raw_mid, bool):
+        try:
+            cand = int(str(raw_mid).strip())
+            if cand > 0:
+                memory_id = cand
+        except ValueError:
+            memory_id = None
+    is_mem = str(raw.get("source_type") or "") == "memory" or (not fp and memory_id is not None)
+    raw_score = raw.get("score")
+    score: float | None = None
+    if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool) and math.isfinite(float(raw_score)):
+        score = round(float(raw_score), 4)
+    sl = int(raw.get("start_line") or 0) if isinstance(raw.get("start_line"), (int, float)) and not isinstance(raw.get("start_line"), bool) else 0
+    el = int(raw.get("end_line") or sl) if isinstance(raw.get("end_line"), (int, float)) and not isinstance(raw.get("end_line"), bool) else sl
+    category = str(raw.get("category") or raw.get("kind") or ("memory" if is_mem else "code")).strip()
+    default_label = (
+        (f"Memory #{memory_id} [{category}]" if memory_id is not None else f"Memory [{category}]")
+        if is_mem
+        else f"{Path(fp).name if fp else 'source'}:{sl}-{el}" if el != sl else f"{Path(fp).name if fp else 'source'}:{sl}"
+    )
+    return {
+        "citation_id": str(raw.get("citation_id") or (f"M{idx}" if is_mem else f"S{idx}")),
+        "source_type": "memory" if is_mem else "file",
+        "label": str(raw.get("label") or default_label),
+        "file_path": fp,
+        "start_line": sl,
+        "end_line": el,
+        "symbol": str(raw.get("symbol") or ""),
+        "memory_id": memory_id,
+        "category": category,
+        "scope": str(raw.get("scope") or ("memory" if is_mem else "workspace")),
+        "score": score,
+        "snippet": str(raw.get("snippet") or raw.get("content") or "")[:320],
+    }
+
+
+def aggregate_rag_traces(events: Sequence[Mapping[str, Any]], *, limit: int = 20) -> list[dict[str, Any]]:
+    ordered_stages = ("retrieval_start", "chunks_fetched", "citation_ready")
+    by_trace: dict[str, dict[str, Any]] = {}
+    chronological = sorted(
+        (ev for ev in events if isinstance(ev, Mapping)),
+        key=lambda e: (float(e.get("ts") or 0.0), str(e.get("id") or "")),
+    )
+    for ev in chronological:
+        if ev.get("category") != "self_rag":
+            continue
+        topic = str(ev.get("topic") or "")
+        if topic == "indexer.progress":
+            continue
+        details = ev.get("details") if isinstance(ev.get("details"), Mapping) else {}
+        trace_id = str(details.get("trace_id") or ev.get("id") or "").strip()
+        if not trace_id:
+            continue
+        rec = by_trace.get(trace_id)
+        if rec is None:
+            rec = {
+                "trace_id": trace_id,
+                "thread_id": str(details.get("thread_id") or ""),
+                "query": str(details.get("query") or ""),
+                "scope": str(details.get("scope") or "all"),
+                "source_kind": str(details.get("source_kind") or ("memory" if details.get("scope") == "memory" else "file")),
+                "status": "retrieving",
+                "stages": [],
+                "hit_count": 0,
+                "duration_ms": None,
+                "chunks": [],
+                "citations": [],
+                "ts": float(ev.get("ts") or 0.0),
+                "iso_ts": str(ev.get("iso_ts") or ""),
+            }
+            by_trace[trace_id] = rec
+        ev_ts = float(ev.get("ts") or 0.0)
+        if ev_ts >= float(rec["ts"]):
+            rec["ts"] = ev_ts
+            rec["iso_ts"] = str(ev.get("iso_ts") or rec["iso_ts"])
+        if details.get("query"):
+            rec["query"] = str(details["query"])
+        if details.get("scope"):
+            rec["scope"] = str(details["scope"])
+        if details.get("source_kind"):
+            rec["source_kind"] = str(details["source_kind"])
+        if details.get("thread_id"):
+            rec["thread_id"] = str(details["thread_id"])
+        dur = details.get("duration_ms")
+        if isinstance(dur, (int, float)) and not isinstance(dur, bool) and math.isfinite(float(dur)):
+            rec["duration_ms"] = int(round(float(dur)))
+        raw_stage = str(details.get("stage") or "").strip().lower()
+        if not raw_stage:
+            if topic.endswith("retrieval_start"):
+                raw_stage = "retrieval_start"
+            elif topic.endswith("chunks_fetched"):
+                raw_stage = "chunks_fetched"
+            elif topic.endswith("citation_ready"):
+                raw_stage = "citation_ready"
+        if raw_stage in ordered_stages and raw_stage not in rec["stages"]:
+            rec["stages"] = [s for s in ordered_stages if s in rec["stages"] or s == raw_stage]
+        if isinstance(details.get("chunks"), list) and details["chunks"]:
+            rec["chunks"] = [dict(c) for c in details["chunks"][:8] if isinstance(c, Mapping)]
+        if isinstance(details.get("hit_count"), (int, float)) and not isinstance(details.get("hit_count"), bool):
+            rec["hit_count"] = int(details["hit_count"])
+        elif rec["chunks"] and not rec["hit_count"]:
+            rec["hit_count"] = len(rec["chunks"])
+        if isinstance(details.get("citations"), list) and details["citations"]:
+            rec["citations"] = [
+                _derive_citation_from_chunk(c, i)
+                for i, c in enumerate((x for x in details["citations"][:12] if isinstance(x, Mapping)), start=1)
+            ]
+        ev_status = str(ev.get("status") or "").lower()
+        if ev_status == "error" or details.get("error"):
+            rec["status"] = "error"
+        elif "citation_ready" in rec["stages"] or (topic in ("self_rag.retrieval", "chat.tool_trace") and ev_status == "ok"):
+            rec["status"] = "ready"
+        elif "chunks_fetched" in rec["stages"]:
+            rec["status"] = "fetched"
+        else:
+            rec["status"] = "retrieving"
+
+    out = list(by_trace.values())
+    for rec in out:
+        if not rec["citations"] and rec["chunks"]:
+            rec["citations"] = [
+                _derive_citation_from_chunk(c, i)
+                for i, c in enumerate((x for x in rec["chunks"][:12] if isinstance(x, Mapping)), start=1)
+            ]
+    out.sort(key=lambda r: (float(r.get("ts") or 0.0), str(r.get("trace_id") or "")), reverse=True)
+    return out[: max(1, int(limit))]
 
 
 def format_sse_event(data: Any, *, event: str = "activity", event_id: str | None = None) -> str:
@@ -5504,6 +5684,8 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             "token_optimizer.*",
             "steward.*",
             "user_twin.*",
+            "self_rag.*",
+            "rag.*",
         )
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1024)
         unsubs: list[Any] = []
@@ -5514,9 +5696,15 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
 
             def _on_evt(evt: Any) -> None:
                 topic_str = str(getattr(evt, "topic", "") or "")
+                raw_payload = getattr(evt, "payload", {}) or {}
+                safe_payload = (
+                    _sanitize_activity_details(raw_payload)
+                    if topic_str.startswith(("self_rag.", "rag."))
+                    else _to_jsonable(raw_payload)
+                )
                 item = {
                     "type": topic_str,
-                    "payload": _to_jsonable(getattr(evt, "payload", {}) or {}),
+                    "payload": safe_payload,
                 }
                 try:
                     queue.put_nowait(item)
@@ -6084,6 +6272,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 "counts": counts,
                 "self_rag": rag_status,
                 "brain_stats": brain_stats,
+                "rag_traces": aggregate_rag_traces(all_items, limit=min(limit, 25)),
             }
 
         return await asyncio.to_thread(_gather_sync)
