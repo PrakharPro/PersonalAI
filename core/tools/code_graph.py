@@ -37,11 +37,14 @@ def _default_db_path(root: Path) -> Path:
     return Path(tempfile.gettempdir()) / "kiri_code_graph" / f"{hashlib.sha1(str(root.resolve()).encode('utf-8')).hexdigest()[:16]}.sqlite3"
 
 
-def _module_name(rel_path: str) -> str:
+def module_name(rel_path: str) -> str:
     norm = rel_path.replace("\\", "/")
     if norm == "__init__.py": return ""
     if norm.endswith("/__init__.py"): return norm[:-12].replace("/", ".")
     return (norm[:-3] if norm.endswith(".py") else norm).replace("/", ".")
+
+
+_module_name = module_name
 
 
 def _dotted_name(expr: ast.AST) -> str:
@@ -196,7 +199,7 @@ class CodeGraphIndex:
         conn.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)", [("git_head", head), ("git_max_commits", str(max_commits))])
         return True
 
-    def refresh(self, *, max_commits: int = 200) -> dict[str, Any]:
+    def refresh(self, *, max_commits: int = 200, include_git: bool = True) -> dict[str, Any]:
         """Incrementally refresh changed Python files and git co-change stats."""
         disk: dict[str, tuple[Path, int, int]] = {}
         for dirpath, dirnames, filenames in os.walk(self.root):
@@ -231,7 +234,7 @@ class CodeGraphIndex:
                 parsed += 1
             if parsed or deleted:
                 self._resolve_calls(conn)
-            git_refreshed = self._refresh_git(conn, max_commits=max(1, int(max_commits)))
+            git_refreshed = self._refresh_git(conn, max_commits=max(1, int(max_commits))) if include_git else False
             conn.commit()
         return {"parsed_files": parsed, "deleted_files": deleted, "git_refreshed": git_refreshed}
 

@@ -12,6 +12,8 @@ from pathlib import Path
 import re
 from typing import Any
 
+from core.synapses import code_graph_claim_synapse
+
 _FENCED_RE = re.compile(r"```[\s\S]*?```")
 _INLINE_TICK_RE = re.compile(r"`([^`\n]+)`")
 _URL_RE = re.compile(r"^(?:https?|wss?|file|ftp)://", re.IGNORECASE)
@@ -301,6 +303,13 @@ def verify_draft_claims(draft_text: str, repo_root: str | Path | None = None) ->
                     _rec(ClaimFinding("class_member", tok, "verified", symbol=sym, reason="Class member verified."))
                 else:
                     _rec(ClaimFinding("missing_symbol", tok, "falsified", symbol=sym, reason=f"Member '{sym}' not found on class."))
+
+    for reach_finding in code_graph_claim_synapse.check_claim_symbol_reachability(
+        stripped,
+        root,
+        verified_findings=tuple(f for f in findings if f.status == "verified"),
+    ):
+        _rec(reach_finding)
 
     verified = tuple(f for f in findings if f.status == "verified")
     falsified = tuple(f for f in findings if f.status == "falsified")
