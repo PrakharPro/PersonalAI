@@ -8,8 +8,11 @@ import {
   Columns2,
   Crown,
   Download,
+  ExternalLink,
   Filter,
   Flame,
+  LayoutGrid,
+  MessageSquare,
   MoreHorizontal,
   Plus,
   RefreshCw,
@@ -55,6 +58,19 @@ import {
   type ConclaveInterventionEffects,
   type InterventionWithEffects,
 } from "./conclaveDrama";
+import {
+  buildConclaveVoteMatrix,
+  CONCLAVE_STATUS_FILTERS,
+  FACTION_BLOC_META,
+  filterVoteMatrixRows,
+  MATRIX_MEMBER_IDS,
+  VOTE_POSITION_META,
+  type ConclaveStatusFilter,
+  type FactionBloc,
+  type VoteMatrixCell,
+  type VoteMatrixModel,
+  type VoteMatrixRow,
+} from "./conclaveVoteMatrix";
 
 const DRAMA_FILTERS: ReadonlyArray<{ id: ConclaveDramaFilter; label: string }> = [
   { id: "all", label: "All" },
@@ -241,8 +257,413 @@ function EffectPills({
   );
 }
 
-type ViewTab = "all" | "conclaves" | "sovereign" | "chronicle";
+type ViewTab = "all" | "conclaves" | "sovereign" | "matrix" | "chronicle";
 type ConveneMode = "private" | "supervised" | "audience";
+
+const MATRIX_TONE_STYLES: Record<CelestiaTone, { bg: string; line: string; fg: string }> = {
+  ok: {
+    bg: "var(--cel-state-ok-soft)",
+    line: "var(--cel-state-ok-line)",
+    fg: "var(--cel-state-ok)",
+  },
+  err: {
+    bg: "var(--cel-state-err-soft)",
+    line: "var(--cel-state-err-line)",
+    fg: "var(--cel-state-err)",
+  },
+  warn: {
+    bg: "var(--cel-state-warn-soft)",
+    line: "var(--cel-state-warn-line)",
+    fg: "var(--cel-state-warn)",
+  },
+  cyan: {
+    bg: "var(--cel-cyan-soft)",
+    line: "var(--cel-cyan-line)",
+    fg: "var(--cel-cyan)",
+  },
+  iris: {
+    bg: "var(--cel-iris-soft)",
+    line: "var(--cel-iris-line)",
+    fg: "var(--cel-iris)",
+  },
+  gold: {
+    bg: "var(--cel-gold-soft)",
+    line: "var(--cel-gold-line)",
+    fg: "var(--cel-gold)",
+  },
+  autonomy: {
+    bg: "var(--cel-state-autonomy-soft)",
+    line: "var(--cel-state-autonomy-line)",
+    fg: "var(--cel-state-autonomy)",
+  },
+  neutral: {
+    bg: "var(--cel-void)",
+    line: "var(--cel-hairline)",
+    fg: "var(--cel-text-3)",
+  },
+};
+
+function VoteMatrixGrid({
+  model,
+  statusFilter,
+  onStatusFilterChange,
+  lastSyncedAt,
+  loading,
+  onSync,
+  onInspectRow,
+  onInspectShade,
+  onOpenChamber,
+}: {
+  model: VoteMatrixModel;
+  statusFilter: ConclaveStatusFilter;
+  onStatusFilterChange: (next: ConclaveStatusFilter) => void;
+  lastSyncedAt: string;
+  loading: boolean;
+  onSync: () => void;
+  onInspectRow: (row: VoteMatrixRow) => void;
+  onInspectShade: (conclaveId: string, shadeId: string) => void;
+  onOpenChamber: (conclaveId: string) => void;
+}) {
+  const filteredRows = useMemo(
+    () => filterVoteMatrixRows(model.rows, statusFilter),
+    [model.rows, statusFilter]
+  );
+
+  const renderVoteChip = (row: VoteMatrixRow, cell: VoteMatrixCell) => {
+    if (cell.position === "uninvolved") {
+      return (
+        <span
+          className="inline-flex items-center justify-center min-w-[44px] text-[11px] font-mono"
+          style={{ color: "var(--cel-text-3)" }}
+          title={cell.reason}
+        >
+          —
+        </span>
+      );
+    }
+    const st = MATRIX_TONE_STYLES[cell.tone] || MATRIX_TONE_STYLES.neutral;
+    return (
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onInspectShade(row.conclaveId, cell.shadeId);
+        }}
+        title={`${model.factions[cell.shadeId].shortName} · ${cell.label} (${cell.reason})`}
+        aria-label={`${model.factions[cell.shadeId].shortName} voted ${cell.label} on ${row.topic}`}
+        className="inline-flex items-center justify-center gap-1 min-w-[56px] px-2 py-0.5 rounded-[var(--cel-r-chip)] border font-mono text-[10px] font-semibold tracking-[0.04em] transition hover:brightness-110"
+        style={{
+          backgroundColor: st.bg,
+          borderColor: st.line,
+          color: st.fg,
+        }}
+      >
+        {cell.isSpeaking && (
+          <span
+            className="w-1.5 h-1.5 rounded-full animate-pulse shrink-0"
+            style={{ backgroundColor: "var(--cel-cyan)" }}
+          />
+        )}
+        <span>{cell.label}</span>
+      </button>
+    );
+  };
+
+  return (
+    <div className="cel-panel flex-1 min-h-0 flex flex-col overflow-hidden">
+      <div className="cel-coord-bar shrink-0">
+        <span>
+          LIVE VOTE MATRIX · {filteredRows.length}/{model.rows.length} CONCLAVES
+        </span>
+        <div className="flex items-center gap-2">
+          {model.statusCounts.active > 0 ? (
+            <span
+              className="inline-flex items-center gap-1 font-mono"
+              style={{ color: "var(--cel-cyan)" }}
+            >
+              <OrbitalBeacon phase="meeting_round" size={14} />
+              {model.statusCounts.active} LIVE
+            </span>
+          ) : (
+            <span style={{ color: "var(--cel-state-ok)" }}>WS LIVE SYNC</span>
+          )}
+          <span className="hidden sm:inline tabular-nums">SYNCED {lastSyncedAt}</span>
+          <button
+            type="button"
+            onClick={onSync}
+            className="cel-btn px-2 py-0.5 text-[10px]"
+            aria-label="Sync vote matrix"
+          >
+            <RefreshCw className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} />
+            Sync
+          </button>
+        </div>
+      </div>
+
+      {/* Filter Pills + Faction Alignment & Vote Legend */}
+      <div
+        className="px-3 py-2 border-b flex flex-wrap items-center justify-between gap-2 shrink-0"
+        style={{
+          borderColor: "var(--cel-hairline)",
+          backgroundColor: "var(--cel-deck)",
+        }}
+      >
+        <div
+          role="group"
+          aria-label="Filter conclaves by status"
+          className="flex flex-wrap items-center gap-1"
+        >
+          {CONCLAVE_STATUS_FILTERS.map((f) => {
+            const active = statusFilter === f.id;
+            const count = model.statusCounts[f.id];
+            return (
+              <button
+                key={f.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => onStatusFilterChange(f.id)}
+                className={`cel-btn px-2.5 py-1 text-[11px] ${
+                  active ? "cel-btn-gold font-semibold" : ""
+                }`}
+              >
+                <span>{f.label}</span>
+                <span className="font-mono text-[10px] tabular-nums opacity-80">
+                  {count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div
+          aria-label="Faction alignment and vote legend"
+          className="flex flex-wrap items-center gap-1.5"
+        >
+          <span className="cel-telemetry mr-0.5">Votes:</span>
+          {(["for", "against", "abstain"] as const).map((pos) => (
+            <StatusChip
+              key={pos}
+              label={VOTE_POSITION_META[pos].label}
+              tone={VOTE_POSITION_META[pos].tone}
+              size="sm"
+            />
+          ))}
+          <span
+            className="mx-1 h-3 w-px"
+            style={{ backgroundColor: "var(--cel-hairline-strong)" }}
+          />
+          <span className="cel-telemetry mr-0.5">Factions:</span>
+          {(["loyalist", "swing", "opposition", "advisory"] as FactionBloc[]).map(
+            (bloc) => {
+              const meta = FACTION_BLOC_META[bloc];
+              return (
+                <StatusChip
+                  key={bloc}
+                  label={`${meta.label} ${model.factionCounts[bloc]}`}
+                  tone={meta.tone}
+                  dot
+                  size="sm"
+                  title={meta.description}
+                />
+              );
+            }
+          )}
+        </div>
+      </div>
+
+      {/* Matrix Table */}
+      <div className="flex-1 min-h-0 overflow-auto">
+        {filteredRows.length === 0 ? (
+          <div
+            className="py-16 px-4 text-center space-y-2.5 text-[12px]"
+            style={{ color: "var(--cel-text-3)" }}
+          >
+            <div>
+              No conclaves match the <strong>{statusFilter}</strong> status filter.
+            </div>
+            {statusFilter !== "all" && (
+              <button
+                type="button"
+                onClick={() => onStatusFilterChange("all")}
+                className="cel-btn cel-btn-gold px-3 py-1 text-[11px]"
+              >
+                Show All Statuses
+              </button>
+            )}
+          </div>
+        ) : (
+          <table
+            role="grid"
+            aria-label="Conclave Live Vote Matrix Grid"
+            className="w-full min-w-[920px] border-collapse text-left"
+          >
+            <thead
+              className="sticky top-0 z-10"
+              style={{
+                backgroundColor: "var(--cel-surface)",
+                borderBottom: "1px solid var(--cel-hairline-strong)",
+              }}
+            >
+              <tr>
+                <th className="cel-telemetry px-3 py-2 text-left w-[240px]">Conclave</th>
+                <th className="cel-telemetry px-2 py-2 text-center w-[92px]">Status</th>
+                {MATRIX_MEMBER_IDS.map((sid) => {
+                  const fac = model.factions[sid];
+                  return (
+                    <th key={sid} className="px-1.5 py-2 text-center w-[92px]">
+                      <button
+                        type="button"
+                        onClick={() => onInspectShade(filteredRows[0]?.conclaveId || "", sid)}
+                        title={`Inspect ${fac.shortName} (${fac.label})`}
+                        className="inline-flex flex-col items-center gap-0.5 px-1.5 py-0.5 rounded-[var(--cel-r-chip)] transition hover:bg-[var(--cel-hover)]"
+                      >
+                        <div className="inline-flex items-center gap-1">
+                          <EntityMedallion entityId={sid} size="xs" variant="orbital" />
+                          <span
+                            className="text-[11px] font-semibold"
+                            style={{ color: "var(--cel-text-1)" }}
+                          >
+                            {fac.shortName}
+                          </span>
+                        </div>
+                        <StatusChip label={fac.shortLabel} tone={fac.tone} size="sm" />
+                      </button>
+                    </th>
+                  );
+                })}
+                <th className="cel-telemetry px-2.5 py-2 text-left w-[156px]">
+                  Faction Alignment
+                </th>
+                <th className="cel-telemetry px-3 py-2 text-right w-[136px]">Detail</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredRows.map((row) => {
+                const mm = modeMeta(row.mode, row.trigger);
+                const statusChip =
+                  row.statusBucket === "active"
+                    ? { label: "Active", tone: "cyan" as CelestiaTone, pulse: true }
+                    : row.statusBucket === "pending"
+                    ? { label: "Pending", tone: "warn" as CelestiaTone, pulse: false }
+                    : row.accordStatus === "vetoed"
+                    ? { label: "Closed", tone: "err" as CelestiaTone, pulse: false }
+                    : row.accordStatus === "approved"
+                    ? { label: "Closed", tone: "ok" as CelestiaTone, pulse: false }
+                    : { label: "Closed", tone: "neutral" as CelestiaTone, pulse: false };
+
+                return (
+                  <tr
+                    key={row.conclaveId}
+                    tabIndex={0}
+                    onClick={() => onInspectRow(row)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        onInspectRow(row);
+                      }
+                    }}
+                    className="border-b transition cursor-pointer hover:bg-[var(--cel-hover)] focus:outline-none focus:bg-[var(--cel-hover)]"
+                    style={{
+                      borderColor: "var(--cel-hairline)",
+                      backgroundColor: row.isLive ? "var(--cel-cyan-soft)" : undefined,
+                    }}
+                  >
+                    <td className="px-3 py-2.5 align-middle">
+                      <div className="space-y-1 min-w-0 max-w-[230px]">
+                        <div
+                          className="text-[12px] font-medium truncate"
+                          style={{ color: "var(--cel-text-1)" }}
+                          title={row.topic}
+                        >
+                          {row.topic}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <StatusChip label={mm.label} tone={mm.tone} size="sm" />
+                          <span
+                            className="font-mono text-[10px] tabular-nums"
+                            style={{ color: "var(--cel-text-3)" }}
+                          >
+                            R{row.activeRound}/{row.maxRounds} · {row.turnCount}t
+                          </span>
+                          <span
+                            className="font-mono text-[10px] tabular-nums"
+                            style={{ color: "var(--cel-text-2)" }}
+                          >
+                            {row.tally.forCount}F·{row.tally.againstCount}A·{row.tally.abstainCount}Ab
+                          </span>
+                        </div>
+                      </div>
+                    </td>
+
+                    <td className="px-2 py-2.5 text-center align-middle">
+                      <StatusChip
+                        label={statusChip.label}
+                        tone={statusChip.tone}
+                        dot
+                        pulse={statusChip.pulse}
+                        size="sm"
+                      />
+                    </td>
+
+                    {MATRIX_MEMBER_IDS.map((sid) => (
+                      <td key={sid} className="px-1.5 py-2.5 text-center align-middle">
+                        {renderVoteChip(row, row.cells[sid])}
+                      </td>
+                    ))}
+
+                    <td className="px-2.5 py-2.5 align-middle">
+                      <div className="flex flex-col items-start gap-1">
+                        <StatusChip
+                          label={row.alignment.label}
+                          tone={row.alignment.tone}
+                          dot
+                          size="sm"
+                        />
+                        <StatusChip
+                          label={row.alignmentShift.label}
+                          tone={row.alignmentShift.tone}
+                          size="sm"
+                        />
+                      </div>
+                    </td>
+
+                    <td className="px-3 py-2.5 align-middle">
+                      <div className="flex items-center justify-end gap-1">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onInspectRow(row);
+                          }}
+                          className="cel-btn cel-btn-gold px-2 py-1 text-[10.5px]"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          View Detail
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenChamber(row.conclaveId);
+                          }}
+                          title="Open transcript chamber"
+                          aria-label={`Open chamber for ${row.topic}`}
+                          className="cel-btn p-1"
+                        >
+                          <MessageSquare className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </div>
+  );
+}
 
 type StreamEntry =
   | { kind: "turn"; ts: string; seq: number; data: MeetingTurn }
@@ -423,6 +844,7 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
   const meetingsLoading = useWorkbenchStore((s) => s.meetingsLoading);
   const chronicleEvents = useWorkbenchStore((s) => s.chronicleEvents);
   const liveConclaves = useWorkbenchStore((s) => s.liveConclaves);
+  const shadesStatus = useWorkbenchStore((s) => s.shadesStatus);
   const autonomyStatus = useWorkbenchStore((s) => s.autonomyStatus);
   const celestiaRuns = useWorkbenchStore((s) => s.celestiaRuns);
   const celestiaRunOrder = useWorkbenchStore((s) => s.celestiaRunOrder);
@@ -430,6 +852,7 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
 
   const refreshConclaves = useWorkbenchStore((s) => s.refreshConclaves);
   const refreshChronicle = useWorkbenchStore((s) => s.refreshChronicle);
+  const refreshShadesStatus = useWorkbenchStore((s) => s.refreshShadesStatus);
   const loadMeetingDetail = useWorkbenchStore((s) => s.loadMeetingDetail);
   const startConclave = useWorkbenchStore((s) => s.startConclave);
   const startSovereignAudience = useWorkbenchStore((s) => s.startSovereignAudience);
@@ -442,9 +865,14 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
   const setActiveModal = useCelestiaLayoutStore((s) => s.setActiveModal);
   const pinSplit = useCelestiaLayoutStore((s) => s.pinSplit);
   const setDetailFocus = useCelestiaLayoutStore((s) => s.setDetailFocus);
+  const selectShade = useCelestiaLayoutStore((s) => s.selectShade);
   const setRightInspectorTab = useCelestiaLayoutStore((s) => s.setRightInspectorTab);
 
   const [tab, setTab] = useState<ViewTab>("all");
+  const [matrixStatusFilter, setMatrixStatusFilter] = useState<ConclaveStatusFilter>("all");
+  const [lastSyncedAt, setLastSyncedAt] = useState<string>(() =>
+    new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+  );
   const [search, setSearch] = useState("");
   const [onlyRejected, setOnlyRejected] = useState(false);
   const [onlyInterventions, setOnlyInterventions] = useState(false);
@@ -531,6 +959,12 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
     }
   }, [celestiaVersion, loadList]);
 
+  useEffect(() => {
+    setLastSyncedAt(
+      new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+    );
+  }, [celestiaVersion, meetingsCache, liveConclaves]);
+
   // Build merged session list (live in-flight first, then archived filtered by tab)
   const visibleMeetings = useMemo<UnifiedSessionView[]>(() => {
     const map = new Map<string, UnifiedSessionView>();
@@ -583,6 +1017,11 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
     });
     return list;
   }, [liveConclaves, meetingsCache, tab, shadeFilter, search, onlyRejected, onlyInterventions]);
+
+  const voteMatrixModel = useMemo(
+    () => buildConclaveVoteMatrix(visibleMeetings, shadesStatus),
+    [visibleMeetings, shadesStatus]
+  );
 
   // Keep selectedMeetingId pointing to a valid session; auto-focus live sessions unless user explicitly picked another
   const firstLiveMeeting = useMemo(
@@ -855,6 +1294,7 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
               { id: "all", label: "All" },
               { id: "conclaves", label: "Conclaves" },
               { id: "sovereign", label: "Sovereign" },
+              { id: "matrix", label: "Vote Matrix" },
               { id: "chronicle", label: "Chronicle" },
             ] as const
           ).map((f) => {
@@ -866,14 +1306,26 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
                 role="tab"
                 aria-selected={active}
                 onClick={() => setTab(f.id)}
-                className="px-2.5 py-1 rounded-[var(--cel-r-chip)] text-[11.5px] font-medium transition"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[var(--cel-r-chip)] text-[11.5px] font-medium transition"
                 style={{
                   backgroundColor: active ? "var(--cel-gold-soft)" : "transparent",
                   color: active ? "var(--cel-gold)" : "var(--cel-text-2)",
                   boxShadow: active ? "inset 0 0 0 1px var(--cel-gold-line)" : undefined,
                 }}
               >
-                {f.label}
+                {f.id === "matrix" && <LayoutGrid className="w-3 h-3" />}
+                <span>{f.label}</span>
+                {f.id === "matrix" && voteMatrixModel.statusCounts.active > 0 && (
+                  <span
+                    className="font-mono text-[9.5px] tabular-nums px-1 rounded"
+                    style={{
+                      backgroundColor: "var(--cel-cyan-soft)",
+                      color: "var(--cel-cyan)",
+                    }}
+                  >
+                    {voteMatrixModel.statusCounts.active}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -1037,6 +1489,7 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
               userPickedMeetingRef.current = true;
               setSelectedMeetingId(firstLiveMeeting.id);
               setDetailFocus("module");
+              if (tab === "matrix") setTab("all");
             }}
             className="cel-btn cel-btn-cyan px-2.5 py-0.5 text-[11px] shrink-0"
           >
@@ -1046,7 +1499,37 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
       )}
 
       {/* Main Content Area */}
-      {tab === "chronicle" ? (
+      {tab === "matrix" ? (
+        <VoteMatrixGrid
+          model={voteMatrixModel}
+          statusFilter={matrixStatusFilter}
+          onStatusFilterChange={setMatrixStatusFilter}
+          lastSyncedAt={lastSyncedAt}
+          loading={meetingsLoading}
+          onSync={() => {
+            void loadList(false);
+            void refreshShadesStatus(true);
+          }}
+          onInspectRow={(row) => {
+            userPickedMeetingRef.current = true;
+            setSelectedMeetingId(row.conclaveId);
+            selectShade(row.leadShadeId, true);
+          }}
+          onInspectShade={(conclaveId, shadeId) => {
+            if (conclaveId) {
+              userPickedMeetingRef.current = true;
+              setSelectedMeetingId(conclaveId);
+            }
+            selectShade(shadeId, true);
+          }}
+          onOpenChamber={(conclaveId) => {
+            userPickedMeetingRef.current = true;
+            setSelectedMeetingId(conclaveId);
+            setDetailFocus("module");
+            setTab("all");
+          }}
+        />
+      ) : tab === "chronicle" ? (
         <div className="cel-panel flex-1 min-h-0 overflow-y-auto p-3 space-y-1.5">
           {chronicleEvents.length === 0 ? (
             <div
@@ -1116,7 +1599,23 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
             <div className="hidden xl:flex flex-col w-[264px] shrink-0 cel-panel overflow-hidden min-h-0">
               <div className="cel-coord-bar shrink-0">
                 <span>SESSIONS · {visibleMeetings.length}</span>
-                <span>{visibleMeetings.filter((m) => m.isLive).length} LIVE</span>
+                <div className="flex items-center gap-1.5">
+                  <span>{visibleMeetings.filter((m) => m.isLive).length} LIVE</span>
+                  <button
+                    type="button"
+                    onClick={() => setTab("matrix")}
+                    className="inline-flex items-center gap-0.5 font-mono text-[9.5px] px-1 py-[1px] rounded border transition hover:brightness-110"
+                    style={{
+                      backgroundColor: "var(--cel-gold-soft)",
+                      borderColor: "var(--cel-gold-line)",
+                      color: "var(--cel-gold)",
+                    }}
+                    title="Open Live Vote Matrix Grid"
+                  >
+                    <LayoutGrid className="w-2.5 h-2.5" />
+                    Matrix
+                  </button>
+                </div>
               </div>
               <div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-1">
                 {visibleMeetings.length === 0 ? (

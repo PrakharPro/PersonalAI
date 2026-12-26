@@ -9,6 +9,7 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 from pathlib import Path
 import re
 import threading
@@ -43,6 +44,15 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONCLAVE_ARCHIVE_PATH = PROJECT_ROOT / "data" / "shade_conclaves.jsonl"
 DEFAULT_QUORUM_LEDGER_PATH = PROJECT_ROOT / "data" / "celestia_quorum_ledger.jsonl"
 CORE_SHADE_IDS: Final[tuple[str, ...]] = ("reason", "space", "time", "life", "death")
+DEFAULT_RITUAL_ESSENCE_POOL: Final[int] = 100
+SHADE_SUMMON_RITUAL_CONFIG: Final[dict[str, dict[str, Any]]] = {
+    "reason": {"ritual_cost": 25, "cooldown_s": 45, "ritual_name": "Syllogism Invocation"},
+    "space": {"ritual_cost": 20, "cooldown_s": 35, "ritual_name": "Rift Tether"},
+    "time": {"ritual_cost": 20, "cooldown_s": 40, "ritual_name": "Astrolabe Recall"},
+    "life": {"ritual_cost": 25, "cooldown_s": 45, "ritual_name": "Alchemical Summons"},
+    "death": {"ritual_cost": 30, "cooldown_s": 50, "ritual_name": "Eclipse Call"},
+    "economy": {"ritual_cost": 15, "cooldown_s": 30, "ritual_name": "Ledger Writ"},
+}
 HANDOFF_COURTESY_STATUTE_ID: Final[str] = "law_1cf06b"
 _VALID_VOTE_POSITIONS: Final[dict[str, str]] = {
     "aye": "aye",
@@ -1759,6 +1769,10 @@ class ShadeConclaveManager:
         self._last_auto_ts: float = 0.0
         self._active_meetings: dict[str, ActiveMeetingHandle] = {}
         self._meetings_by_id: dict[str, dict[str, Any]] = {}
+        self._ritual_essence: int = DEFAULT_RITUAL_ESSENCE_POOL
+        self._summon_cooldowns: dict[str, float] = {}
+        self._last_summoned_at: dict[str, str] = {}
+        self._summon_history: list[dict[str, Any]] = []
         self.quorum_ledger = ConclaveQuorumLedger(eff_ql_path, event_bus=event_bus)
         self.economy_arbiter = Conclave(
             budget_manager=getattr(hp, "token_budget", None),
@@ -1774,6 +1788,136 @@ class ShadeConclaveManager:
 
     def get_economy_oversight(self) -> dict[str, Any]:
         return self.economy_arbiter.get_economy_snapshot()
+
+    def list_summonable_shades(
+        self, *, conclave_id: str | None = None, now: float | None = None
+    ) -> dict[str, Any]:
+        now_ts = float(time.time() if now is None else now)
+        cid = str(conclave_id or "").strip() or None
+        with self._lock:
+            active_conclaves = [
+                {
+                    "id": str(h.record["id"]),
+                    "topic": str(h.record.get("topic") or "Active Conclave"),
+                    "status": str(h.record.get("status") or "active"),
+                    "mode": str(h.record.get("mode") or "supervised_conclave"),
+                    "attendees": list(h.record.get("attendees") or []),
+                }
+                for h in self._active_meetings.values()
+            ]
+            target_rec: dict[str, Any] | None = None
+            if cid:
+                ah = self._active_meetings.get(cid)
+                target_rec = ah.record if ah is not None else self._meetings_by_id.get(cid)
+            elif self._active_meetings:
+                target_rec = next(iter(self._active_meetings.values())).record
+            target_id = str(target_rec["id"]) if target_rec else None
+            target_attendees = set(target_rec.get("attendees") or []) if target_rec else set()
+            essence = self._ritual_essence
+            shades_list: list[dict[str, Any]] = []
+            for sid in SHADE_IDS:
+                cfg = SHADE_SUMMON_RITUAL_CONFIG[sid]
+                info = self._hp.get_shade(sid)
+                status = str(info.get("status") or "active")
+                exp = float(self._summon_cooldowns.get(sid) or 0.0)
+                rem = max(0, int(math.ceil(exp - now_ts))) if exp > now_ts else 0
+                in_conclave = sid in target_attendees
+                cost = int(cfg["ritual_cost"])
+                unavail: str | None = None
+                if status == "exiled":
+                    unavail = "exiled"
+                elif rem > 0:
+                    unavail = "on_cooldown"
+                elif in_conclave:
+                    unavail = "already_in_conclave"
+                elif essence < cost:
+                    unavail = "insufficient_essence"
+                exp_iso = (
+                    datetime.fromtimestamp(exp, tz=timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+                    if rem > 0
+                    else None
+                )
+                shades_list.append({
+                    "id": sid,
+                    "alias": str(info.get("alias") or sid),
+                    "name": str(info.get("name") or self._entity_name(sid)),
+                    "title": str(info.get("title") or ""),
+                    "status": status,
+                    "mood_state": str(info.get("mood_state") or "focused"),
+                    "ritual_name": str(cfg["ritual_name"]),
+                    "ritual_cost": cost,
+                    "cooldown_s": int(cfg["cooldown_s"]),
+                    "cooldown_remaining_s": rem,
+                    "cooldown_expires_at": exp_iso,
+                    "last_summoned_at": self._last_summoned_at.get(sid),
+                    "already_in_conclave": in_conclave,
+                    "available": unavail is None,
+                    "unavailable_reason": unavail,
+                })
+        return {
+            "ok": True,
+            "ritual_essence": essence,
+            "max_ritual_essence": DEFAULT_RITUAL_ESSENCE_POOL,
+            "active_conclave_id": target_id,
+            "active_conclaves": active_conclaves,
+            "shades": shades_list,
+        }
+
+    def summon_shade(
+        self, shade_id: str, *, conclave_id: str | None = None, reason: str = "", now: float | None = None
+    ) -> dict[str, Any]:
+        sid = self._resolve_entity(shade_id)
+        if sid not in SHADE_IDS:
+            raise ValueError(f"Cannot summon non-shade entity: {shade_id!r}")
+        cfg = SHADE_SUMMON_RITUAL_CONFIG[sid]
+        cost, cooldown_s, now_ts = int(cfg["ritual_cost"]), int(cfg["cooldown_s"]), float(time.time() if now is None else now)
+        shade_info = self._hp.get_shade(sid)
+        name, status = str(shade_info.get("name") or self._entity_name(sid)), str(shade_info.get("status") or "active")
+        if status == "exiled":
+            raise ValueError(f"{name} is exiled and cannot be summoned.")
+        cid, clean_reason = str(conclave_id or "").strip() or None, str(reason or "").strip()
+        with self._lock:
+            rem = self._summon_cooldowns.get(sid, 0.0) - now_ts
+            if rem > 0:
+                raise ValueError(f"{name} is on summoning cooldown ({int(math.ceil(rem))}s remaining).")
+            if self._ritual_essence < cost:
+                raise ValueError(f"Insufficient ritual essence ({self._ritual_essence} < {cost}).")
+            if cid:
+                ah = self._active_meetings.get(cid)
+                target_rec = ah.record if ah is not None else self._meetings_by_id.get(cid)
+                if target_rec is None:
+                    raise LookupError(f"Conclave '{cid}' not found.")
+                if sid in (target_rec.get("attendees") or []):
+                    raise ValueError(f"{name} is already attending conclave '{cid}'.")
+            else:
+                target_rec = next((h.record for h in self._active_meetings.values() if sid not in (h.record.get("attendees") or [])), None)
+                if target_rec is None:
+                    target_rec = self.prepare_meeting(
+                        "heavenly_principles", [sid], topic=clean_reason or f"Throne Summoning Ritual — {name}", supervised=True, trigger="summon_ritual"
+                    ).record
+            self._ritual_essence -= cost
+            expires_at, ts_now = now_ts + cooldown_s, _now_iso()
+            self._summon_cooldowns[sid], self._last_summoned_at[sid] = expires_at, ts_now
+            exp_iso = datetime.fromtimestamp(expires_at, tz=timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            attendees, invitees = target_rec.setdefault("attendees", []), target_rec.setdefault("invitee_ids", [])
+            if sid not in attendees:
+                attendees.append(sid)
+            if sid not in invitees:
+                invitees.append(sid)
+            target_rec.setdefault("rsvps", {})[sid] = {"decision": "summoned", "reason": clean_reason or cfg["ritual_name"]}
+            if target_rec.get("status") == "inviting":
+                target_rec["status"] = "active"
+            payload: dict[str, Any] = {
+                "ok": True, "ritual_id": f"rit_{uuid.uuid4().hex[:8]}", "shade_id": sid, "shade_name": name,
+                "ritual_name": str(cfg["ritual_name"]), "conclave_id": str(target_rec["id"]),
+                "conclave_topic": str(target_rec.get("topic") or "Active Conclave"), "cost_deducted": cost,
+                "ritual_essence_remaining": self._ritual_essence, "max_ritual_essence": DEFAULT_RITUAL_ESSENCE_POOL,
+                "cooldown_s": cooldown_s, "cooldown_remaining_s": cooldown_s, "cooldown_expires_at": exp_iso,
+                "attendees": list(attendees), "shade_status": status, "summoned_at": ts_now,
+            }
+            self._summon_history = [payload, *self._summon_history[:19]]
+        self._emit("celestia.meeting.shade_summoned", payload)
+        return payload
 
     def _load_archive(self) -> None:
         if not self._archive_path.is_file():
