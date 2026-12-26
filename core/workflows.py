@@ -409,6 +409,7 @@ class WorkflowEngine:
         prompt_runner: PromptRunnerFn | None = None,
         tool_runner: ToolRunnerFn | None = None,
         max_runs: int = 80,
+        enable_window_synapse: bool = True,
     ) -> None:
         self._workflows_path = Path(workflows_path)
         self._runs_path = Path(runs_path)
@@ -421,7 +422,92 @@ class WorkflowEngine:
         self._max_runs = max(10, int(max_runs))
         self._workflows: dict[str, WorkflowDefinition] = {}
         self._runs: list[dict[str, Any]] = []
+        self._enable_window_synapse = bool(enable_window_synapse)
+        self._win32_window_synapse: Any = None
         self._load_or_seed()
+        if self._enable_window_synapse:
+            self._attach_window_snapshot_hook()
+
+    async def _dispatch_window_match(
+        self,
+        match: Any,
+        bound_node: WorkflowNode | Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        spec = match.trigger
+        rendered_input = str(match.rendered_input or "")
+        tid = f"win32:{spec.trigger_id}"
+        if bound_node is not None:
+            return await self.run_node(
+                bound_node,
+                initial_input=rendered_input,
+                thread_id=tid,
+                workflow_id=spec.workflow_id or f"win32_node_{spec.trigger_id}",
+                workflow_name=f"Window Trigger: {spec.trigger_id}",
+            )
+        if spec.node_id:
+            wf = self.get_workflow(spec.workflow_id)
+            target = next(
+                (n for n in (wf or {}).get("nodes", ()) if isinstance(n, Mapping) and n.get("id") == spec.node_id),
+                None,
+            )
+            if target is not None:
+                return await self.run_node(
+                    target,
+                    initial_input=rendered_input,
+                    thread_id=tid,
+                    workflow_id=spec.workflow_id,
+                    workflow_name=str((wf or {}).get("name") or spec.workflow_id),
+                )
+        return await self.run_workflow(spec.workflow_id, initial_input=rendered_input, thread_id=tid)
+
+    def _attach_window_snapshot_hook(self) -> Any:
+        from core.synapses import win32_window_workflows_synapse
+
+        if self._win32_window_synapse is not None:
+            self.detach_window_snapshot_hook()
+        self._win32_window_synapse = win32_window_workflows_synapse.register_snapshot_hook(
+            self, bus=self._bus, on_match=self._dispatch_window_match
+        )
+        return self._win32_window_synapse
+
+    def detach_window_snapshot_hook(self) -> None:
+        if self._win32_window_synapse is not None:
+            self._win32_window_synapse.detach()
+            self._win32_window_synapse = None
+
+    def register_window_trigger(
+        self,
+        *,
+        trigger_id: str,
+        workflow_id: str = "",
+        node: WorkflowNode | Mapping[str, Any] | None = None,
+        node_id: str = "",
+        event_kind: str = "fullscreen_enter",
+        process_pattern: str = "",
+        title_pattern: str = "",
+        class_pattern: str = "",
+        primary_monitor_only: bool = False,
+        cooldown_s: float = 5.0,
+        input_template: str = "",
+    ) -> dict[str, Any]:
+        from core.synapses.win32_window_workflows_synapse import WindowTriggerSpec
+
+        synapse = self._win32_window_synapse or self._attach_window_snapshot_hook()
+        wf_node = WorkflowNode.from_dict(node) if isinstance(node, Mapping) else node
+        spec = WindowTriggerSpec(
+            trigger_id=trigger_id,
+            workflow_id=workflow_id,
+            node_id=node_id or (wf_node.id if wf_node is not None else ""),
+            event_kind=event_kind,
+            process_pattern=process_pattern,
+            title_pattern=title_pattern,
+            class_pattern=class_pattern,
+            primary_monitor_only=primary_monitor_only,
+            cooldown_s=cooldown_s,
+            input_template=input_template,
+        )
+        synapse.register_trigger(spec, node=wf_node)
+        return spec.to_dict()
 
     def _load_or_seed(self) -> None:
         if self._workflows_path.is_file():
@@ -638,6 +724,33 @@ class WorkflowEngine:
                 return bool(res.ok), str(res.output or "")
         return False, f"Tool {tool_name!r} unavailable for {kind} node."
 
+    async def run_node(
+        self,
+        node: WorkflowNode | Mapping[str, Any],
+        *,
+        initial_input: str = "",
+        workspace_path: str | None = None,
+        thread_id: str = "default",
+        workflow_id: str = "",
+        workflow_name: str = "",
+    ) -> dict[str, Any]:
+        if self._win32_window_synapse is not None:
+            self._win32_window_synapse.bind_loop(asyncio.get_running_loop())
+        elif self._enable_window_synapse:
+            self._attach_window_snapshot_hook()
+        wf_node = WorkflowNode.from_dict(node) if isinstance(node, Mapping) else node
+        wf = WorkflowDefinition(
+            id=workflow_id or f"node_{wf_node.id}",
+            name=workflow_name or wf_node.label,
+            nodes=[wf_node],
+        )
+        return await self._execute_workflow_definition(
+            wf,
+            initial_input=initial_input,
+            workspace_path=workspace_path,
+            thread_id=thread_id,
+        )
+
     async def run_workflow(
         self,
         wf_id: str,
@@ -646,9 +759,28 @@ class WorkflowEngine:
         workspace_path: str | None = None,
         thread_id: str = "default",
     ) -> dict[str, Any]:
+        if self._win32_window_synapse is not None:
+            self._win32_window_synapse.bind_loop(asyncio.get_running_loop())
+        elif self._enable_window_synapse:
+            self._attach_window_snapshot_hook()
         wf = self._workflows.get(str(wf_id or "").strip())
         if wf is None:
             return {"ok": False, "error": f"Unknown workflow: {wf_id}"}
+        return await self._execute_workflow_definition(
+            wf,
+            initial_input=initial_input,
+            workspace_path=workspace_path,
+            thread_id=thread_id,
+        )
+
+    async def _execute_workflow_definition(
+        self,
+        wf: WorkflowDefinition,
+        *,
+        initial_input: str = "",
+        workspace_path: str | None = None,
+        thread_id: str = "default",
+    ) -> dict[str, Any]:
 
         run_id = f"wfrun_{uuid.uuid4().hex[:8]}"
         eff_ws = str(workspace_path or (getattr(self._state, "active_workspace_path", "") if self._state else "") or "").strip()
@@ -894,6 +1026,31 @@ def register_workflow_tools(registry: ToolRegistry, engine: WorkflowEngine | Non
                 output=json.dumps(res, ensure_ascii=False),
                 summary=f"workflow {wf_id}: {res.get('status', 'error')}",
             )
+        if action == "window_triggers":
+            syn = eng._win32_window_synapse
+            trigs = syn.list_triggers() if syn is not None else []
+            return ToolResult(ok=True, output=json.dumps({"ok": True, "triggers": trigs}, ensure_ascii=False), summary=f"{len(trigs)} window triggers")
+        if action == "register_trigger":
+            tid = str(safe_args.get("trigger_id") or "").strip()
+            wf_id = str(safe_args.get("workflow_id") or safe_args.get("id") or "").strip()
+            if not tid or not wf_id:
+                return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "trigger_id and workflow_id are required."}), summary="missing trigger args")
+            try:
+                spec = eng.register_window_trigger(
+                    trigger_id=tid,
+                    workflow_id=wf_id,
+                    event_kind=str(safe_args.get("event_kind") or "fullscreen_enter"),
+                    process_pattern=str(safe_args.get("process_pattern") or ""),
+                    title_pattern=str(safe_args.get("title_pattern") or ""),
+                )
+            except ValueError as exc:
+                return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary="invalid trigger")
+            return ToolResult(ok=True, output=json.dumps({"ok": True, "trigger": spec}, ensure_ascii=False), summary=f"registered {tid}")
+        if action == "unregister_trigger":
+            tid = str(safe_args.get("trigger_id") or "").strip()
+            syn = eng._win32_window_synapse
+            ok = syn.unregister_trigger(tid) if (syn is not None and tid) else False
+            return ToolResult(ok=ok, output=json.dumps({"ok": ok, "trigger_id": tid}), summary=f"unregister {tid}: {ok}")
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Unknown action: {action}"}), summary="invalid action")
 
     def _tier_resolver(args: dict[str, Any]) -> ToolTier:
