@@ -442,6 +442,74 @@ class AppStudioEngine:
             os.replace(tmp, st_path)
             return {"ok": True, "slug": clean, "state": st_obj}
 
+    def register_miniapp_tools(self, registry: ToolRegistry) -> AppStudioEngine:
+        """Register Mini-App tools bound to this engine idempotently."""
+        if hasattr(registry, "get") and registry.get("app_studio_publish") is not None:
+            return self
+        return register_miniapp_tools(registry, engine=self)
+
+    def publish_diagnostic_app(
+        self,
+        slug: str,
+        title: str,
+        html_code: str,
+        *,
+        description: str = "",
+        icon: str = "activity",
+        incident: Mapping[str, Any] | None = None,
+        drama_tier: str = "imperious",
+        max_history: int = 20,
+    ) -> dict[str, Any]:
+        """Publish or update a diagnostic Mini-App while preserving notes and incident history."""
+        clean = _clean_slug(slug)
+        if not _VALID_SLUG_RE.match(clean):
+            return {"ok": False, "error": f"Invalid app slug: {slug!r}"}
+        existing = self.get_state(clean)
+        history = list(existing.get("history") or [])
+        if incident is not None:
+            history.append(dict(incident))
+        cap = max(1, int(max_history))
+        if len(history) > cap:
+            history = history[-cap:]
+        merged_state: dict[str, Any] = {
+            **existing,
+            "notes": str(existing.get("notes") or ""),
+            "resolved": False,
+            "drama_tier": str(drama_tier or "imperious"),
+            "occurrences": len(history),
+            "history": history,
+            "last_updated": time.time(),
+        }
+        res = self.publish_app(
+            clean,
+            title,
+            html_code,
+            description=description,
+            icon=icon,
+            category="Diagnostics",
+            initial_state=merged_state,
+        )
+        if res.get("ok") and self._bus is not None and hasattr(self._bus, "emit_nowait"):
+            try:
+                self._bus.emit_nowait(
+                    Event(
+                        topic="miniapp.diagnostic.spawned",
+                        payload={
+                            **dict(res.get("app") or {}),
+                            "drama_tier": merged_state["drama_tier"],
+                            "occurrences": merged_state["occurrences"],
+                        },
+                        source="miniapps",
+                        priority=Priority.NORMAL,
+                    )
+                )
+            except Exception:
+                pass
+        if res.get("ok"):
+            res["state"] = merged_state
+            res["url"] = f"/api/apps/{clean}"
+        return res
+
 
 _GLOBAL_APP_STUDIO: AppStudioEngine | None = None
 
