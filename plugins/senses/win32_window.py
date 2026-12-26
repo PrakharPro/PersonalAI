@@ -6,6 +6,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass
+import threading
 from typing import Any, Callable
 
 from core.bus import Event, Priority
@@ -110,6 +111,39 @@ def evaluate_fullscreen_state(
     return FullscreenDecision(False, "normal")
 
 
+_SNAPSHOT_HOOKS_LOCK = threading.RLock()
+_SNAPSHOT_HOOKS: list[Callable[[FullscreenSnapshot], Any]] = []
+
+
+def register_snapshot_hook(callback: Callable[[FullscreenSnapshot], Any]) -> Callable[[], None]:
+    """Idempotently register an event-driven hook invoked after live snapshot capture."""
+    with _SNAPSHOT_HOOKS_LOCK:
+        if callback not in _SNAPSHOT_HOOKS:
+            _SNAPSHOT_HOOKS.append(callback)
+    return lambda: unregister_snapshot_hook(callback)
+
+
+def unregister_snapshot_hook(callback: Callable[[FullscreenSnapshot], Any]) -> None:
+    """Remove a previously registered snapshot hook if present."""
+    with _SNAPSHOT_HOOKS_LOCK:
+        try:
+            _SNAPSHOT_HOOKS.remove(callback)
+        except ValueError:
+            pass
+
+
+def _notify_snapshot_hooks(snapshot: FullscreenSnapshot) -> None:
+    if not _SNAPSHOT_HOOKS:
+        return
+    with _SNAPSHOT_HOOKS_LOCK:
+        hooks = tuple(_SNAPSHOT_HOOKS)
+    for hook in hooks:
+        try:
+            hook(snapshot)
+        except Exception:
+            logger.debug("Snapshot hook failed", exc_info=True)
+
+
 def capture_live_snapshot(
     own_pid: int,
     *,
@@ -148,7 +182,7 @@ def capture_live_snapshot(
     mon_rect = mon[0] if mon else None
     mon_primary = mon[2] if mon else True
 
-    return FullscreenSnapshot(
+    snap = FullscreenSnapshot(
         quns_state=quns,
         hwnd=fg_hwnd,
         pid=pid,
@@ -164,6 +198,8 @@ def capture_live_snapshot(
         monitor_is_primary=mon_primary,
         own_pid=own_pid,
     )
+    _notify_snapshot_hooks(snap)
+    return snap
 
 
 @sense("win32_window", description="Unified foreground window, DWM geometry & zero-polling fullscreen detector")
@@ -695,5 +731,9 @@ class Win32WindowSense:
                     priority=Priority.NORMAL,
                 )
             )
+            if _SNAPSHOT_HOOKS:
+                _notify_snapshot_hooks(
+                    self._build_fullscreen_snapshot(hwnd=info.hwnd, info=info, is_shell=is_shell)
+                )
 
         self._emit_geometry(info.hwnd, info=info, is_shell=is_shell)
