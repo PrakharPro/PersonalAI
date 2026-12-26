@@ -13,6 +13,7 @@ import threading
 from typing import Any, Iterator, Mapping, Sequence
 import uuid
 
+from core.synapses.foresight_indexer_synapse import foresight_indexer_synapse
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("kiri.foresight")
@@ -130,6 +131,7 @@ class ForesightEngine:
         self._bus = bus
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
+        self._last_prewarm: dict[str, Any] | None = None
         self.initialize()
 
     def _open_conn(self) -> sqlite3.Connection:
@@ -225,6 +227,11 @@ class ForesightEngine:
             conn = self._require_conn()
             rows = conn.execute("SELECT action_kind, weight FROM foresight_weights").fetchall()
         return {str(r["action_kind"]): float(r["weight"]) for r in rows}
+
+    def get_last_prewarm(self) -> dict[str, Any] | None:
+        """Return a shallow copy of the most recent Foresight-to-RAG pre-warm report."""
+        with self._lock:
+            return dict(self._last_prewarm) if self._last_prewarm is not None else None
 
     def get_weights(self) -> list[dict[str, Any]]:
         """Return all learned per-action_kind anticipation weights."""
@@ -616,6 +623,18 @@ class ForesightEngine:
                 """
             )
 
+        prewarm_report: dict[str, Any] | None = None
+        try:
+            prewarm_report = foresight_indexer_synapse(
+                top_preds,
+                indexer=indexer,
+                workspace_root=ws_str or None,
+                bus=bus if bus is not None else self._bus,
+            )
+            self._last_prewarm = prewarm_report
+        except Exception as exc:
+            logger.warning("Foresight indexer pre-warm failed: %s", exc)
+
         all_signals = sorted({sig for p in top_preds for sig in p["signals"]})
         payload = {
             "predictions": top_preds,
@@ -624,15 +643,20 @@ class ForesightEngine:
             "workspace_path": ws_str,
             "generated_at": now,
         }
+        if prewarm_report is not None:
+            payload["prewarm"] = prewarm_report
+        updated_payload: dict[str, Any] = {
+            "count": len(top_preds),
+            "signals_detected": all_signals,
+            "predictions": top_preds,
+            "workspace_path": ws_str,
+            "generated_at": now,
+        }
+        if prewarm_report is not None:
+            updated_payload["prewarm"] = prewarm_report
         self._emit_event(
             "foresight.predictions.updated",
-            {
-                "count": len(top_preds),
-                "signals_detected": all_signals,
-                "predictions": top_preds,
-                "workspace_path": ws_str,
-                "generated_at": now,
-            },
+            updated_payload,
             bus=bus,
         )
         return payload
@@ -684,14 +708,29 @@ class ForesightEngine:
             scope_mode=scope_mode,
             limit=limit,
             domain_quota=domain_quota,
+            _prewarm=False,
         )
+        prewarm_report: dict[str, Any] | None = None
+        try:
+            prewarm_report = foresight_indexer_synapse(
+                candidates,
+                indexer=indexer,
+                workspace_root=repo_root,
+                bus=bus if bus is not None else self._bus,
+            )
+            self._last_prewarm = prewarm_report
+        except Exception as exc:
+            logger.warning("Foresight horizon pre-warm failed: %s", exc)
+        horizon_payload: dict[str, Any] = {
+            "count": len(candidates),
+            "slugs": [str(c.get("slug") or "") for c in candidates],
+            "scope_mode": scope_mode,
+        }
+        if prewarm_report is not None:
+            horizon_payload["prewarm"] = prewarm_report
         self._emit_event(
             "foresight.horizon.scanned",
-            {
-                "count": len(candidates),
-                "slugs": [str(c.get("slug") or "") for c in candidates],
-                "scope_mode": scope_mode,
-            },
+            horizon_payload,
             bus=bus,
         )
         return candidates
@@ -719,6 +758,7 @@ def get_upgrade_candidates(
     scope_mode: str = "celestia_first",
     limit: int = 5,
     domain_quota: Mapping[str, Any] | None = None,
+    _prewarm: bool = True,
 ) -> list[dict[str, Any]]:
     """Run `HorizonScanner` and return disjoint next-stage RSI blueprint candidates."""
     from core.foresight_scanner import HorizonScanner
@@ -736,7 +776,7 @@ def get_upgrade_candidates(
         )
     )
     if has_explicit_context:
-        return scanner.scan(
+        candidates = scanner.scan(
             context,
             recent_merged_runs=recent_merged_runs,
             existing_pile=existing_pile,
@@ -748,20 +788,27 @@ def get_upgrade_candidates(
             limit=limit,
             domain_quota=domain_quota,
         )
-    return scanner.scan_from_sources(
-        memory=memory_store,
-        celestia_autonomy=celestia_autonomy,
-        blackboard=blackboard,
-        simulation_arena=simulation_arena,
-        indexer=indexer,
-        user_twin=user_twin,
-        steward_engine=steward_engine,
-        token_optimizer=token_optimizer,
-        data_dir=data_dir,
-        scope_mode=scope_mode,
-        limit=limit,
-        domain_quota=domain_quota,
-    )
+    else:
+        candidates = scanner.scan_from_sources(
+            memory=memory_store,
+            celestia_autonomy=celestia_autonomy,
+            blackboard=blackboard,
+            simulation_arena=simulation_arena,
+            indexer=indexer,
+            user_twin=user_twin,
+            steward_engine=steward_engine,
+            token_optimizer=token_optimizer,
+            data_dir=data_dir,
+            scope_mode=scope_mode,
+            limit=limit,
+            domain_quota=domain_quota,
+        )
+    if _prewarm and indexer is not None:
+        try:
+            foresight_indexer_synapse(candidates, indexer=indexer, workspace_root=repo_root)
+        except Exception as exc:
+            logger.warning("Foresight indexer pre-warm failed: %s", exc)
+    return candidates
 
 
 def register_foresight_tools(
