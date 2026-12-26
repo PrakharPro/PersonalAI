@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import lru_cache
+import hashlib
 import json
 import logging
 import math
@@ -17,6 +18,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Final
 import urllib.parse
@@ -1301,6 +1303,10 @@ class BrainConfig:
     max_tool_steps: int = -1
     max_tool_calls_per_turn: int = -1
     debug_reasoning_effort: str = "medium"
+    rag_cache_enabled: bool = True
+    rag_cache_max_entries: int = 128
+    rag_cache_ttl_s: float = 300.0
+    rag_cache_similarity_threshold: float = 0.85
 
     @classmethod
     def from_mapping(
@@ -1452,6 +1458,10 @@ class BrainConfig:
             max_tool_steps=_parse_brain_cap_int(agent.get("max_tool_steps", raw.get("max_tool_steps")), -1, min_positive=1),
             max_tool_calls_per_turn=_parse_brain_cap_int(agent.get("max_tool_calls_per_turn", raw.get("max_tool_calls_per_turn")), -1, min_positive=1),
             debug_reasoning_effort=str(agent.get("debug_reasoning_effort", raw.get("debug_reasoning_effort", "medium"))).strip() or "medium",
+            rag_cache_enabled=bool(raw.get("rag_cache_enabled", True)),
+            rag_cache_max_entries=_parse_clamped_int(raw.get("rag_cache_max_entries"), 128, min_val=0, max_val=4096),
+            rag_cache_ttl_s=_parse_finite_float(raw.get("rag_cache_ttl_s"), 300.0, min_val=0.0),
+            rag_cache_similarity_threshold=_parse_finite_float(raw.get("rag_cache_similarity_threshold"), 0.85, min_val=0.0, max_val=1.0),
         )
 
 
@@ -2501,6 +2511,454 @@ def _compact_tool_output_for_history(content: str, *, max_chars: int = 2400) -> 
     return f"{head}\n... [compacted {len(raw) - len(head) - len(tail)} chars for history] ...\n{tail}"
 
 
+_CONTEXT_CACHE_WORD_RE = re.compile(r"\w+", flags=re.UNICODE)
+
+
+def _normalize_context_cache_query(query: str) -> str:
+    return " ".join(str(query or "").strip().casefold().split())
+
+
+def _normalize_context_cache_workspace(workspace_path: str | Path | None) -> str:
+    raw = str(workspace_path or "").strip()
+    if not raw:
+        return ""
+    try:
+        return os.path.normcase(str(Path(raw).resolve(strict=False)))
+    except (OSError, ValueError):
+        return os.path.normcase(raw)
+
+
+def _l2_normalize_vector(values: Sequence[float] | None) -> tuple[float, ...]:
+    if not values:
+        return ()
+    vec: list[float] = []
+    norm_sq = 0.0
+    for item in values:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            return ()
+        val = float(item)
+        if not math.isfinite(val):
+            return ()
+        vec.append(val)
+        norm_sq += val * val
+    if norm_sq <= 1e-24:
+        return ()
+    norm = math.sqrt(norm_sq)
+    if norm <= 1e-12:
+        return ()
+    inv = 1.0 / norm
+    return tuple(v * inv for v in vec)
+
+
+def _fallback_context_embed(text: str, *, dim: int = 256) -> tuple[float, ...]:
+    """Pure-stdlib signed word + char-3gram feature hashing embedder with L2 normalization."""
+    normalized = _normalize_context_cache_query(text)
+    if not normalized or dim <= 0:
+        return ()
+    vec = [0.0] * dim
+
+    def _project(feature: str, weight: float) -> None:
+        digest = hashlib.blake2b(feature.encode("utf-8"), digest_size=8).digest()
+        h = int.from_bytes(digest, "little", signed=False)
+        idx = h % dim
+        sign = 1.0 if ((h >> 63) & 1) == 0 else -1.0
+        vec[idx] += sign * weight
+
+    for word in _CONTEXT_CACHE_WORD_RE.findall(normalized):
+        _project(f"w:{word}", 1.5)
+        padded = f" {word} "
+        for i in range(len(padded) - 2):
+            _project(f"wc3:{padded[i : i + 3]}", 0.75)
+
+    stream = f" {normalized} "
+    for i in range(len(stream) - 2):
+        _project(f"c3:{stream[i : i + 3]}", 1.0)
+
+    return _l2_normalize_vector(vec)
+
+
+def _clone_cache_value(val: Any) -> Any:
+    if isinstance(val, Mapping):
+        return {k: _clone_cache_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_clone_cache_value(v) for v in val]
+    if isinstance(val, tuple):
+        return tuple(_clone_cache_value(v) for v in val)
+    return val
+
+
+@dataclass(frozen=True, slots=True)
+class ContextCacheLookupResult:
+    """Result returned by HybridContextCache lookups."""
+
+    hit: bool
+    hit_type: str
+    chunks: tuple[dict[str, Any], ...] = ()
+    similarity: float = 0.0
+    matched_query: str = ""
+    age_s: float = 0.0
+
+
+@dataclass(slots=True)
+class _ContextCacheEntry:
+    key: tuple[str, str, int, str]
+    query: str
+    normalized_query: str
+    scope: str
+    workspace: str
+    index_version: int
+    top_k: int
+    chunks: tuple[dict[str, Any], ...]
+    embedding: tuple[float, ...]
+    embedder_sig: str
+    created_at: float
+    expires_at: float
+    last_accessed_at: float
+    hit_count: int = 0
+
+
+class HybridContextCache:
+    """Thread-safe exact-LRU + cosine semantic RAG context cache with deterministic TTL eviction."""
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = 128,
+        ttl_s: float = 300.0,
+        similarity_threshold: float = 0.85,
+        embedder: Any = None,
+        embed_fn: Callable[[str], Sequence[float]] | None = None,
+        fallback_dim: int = 256,
+        monotonic_clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._max_entries = max(0, int(max_entries))
+        self._ttl_s = _parse_finite_float(ttl_s, 300.0, min_val=0.0)
+        self._similarity_threshold = _parse_finite_float(similarity_threshold, 0.85, min_val=0.0, max_val=1.0)
+        self._embedder = embedder
+        self._embed_fn = embed_fn
+        self._fallback_dim = max(16, int(fallback_dim))
+        self._clock = monotonic_clock
+        self._lock = threading.RLock()
+        self._entries: OrderedDict[tuple[str, str, int, str], _ContextCacheEntry] = OrderedDict()
+        self._stats: dict[str, int] = {
+            "exact_hits": 0,
+            "semantic_hits": 0,
+            "misses": 0,
+            "puts": 0,
+            "evictions_lru": 0,
+            "evictions_ttl": 0,
+            "invalidations": 0,
+        }
+
+    @property
+    def max_entries(self) -> int:
+        return self._max_entries
+
+    @property
+    def ttl_s(self) -> float:
+        return self._ttl_s
+
+    @property
+    def similarity_threshold(self) -> float:
+        return self._similarity_threshold
+
+    @property
+    def size(self) -> int:
+        with self._lock:
+            self._evict_expired_locked(float(self._clock()))
+            return len(self._entries)
+
+    def __len__(self) -> int:
+        return self.size
+
+    @staticmethod
+    def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
+        """Compute cosine similarity between two finite equal-length vectors."""
+        if not vec_a or not vec_b or len(vec_a) != len(vec_b):
+            return 0.0
+        dot = 0.0
+        norm_a_sq = 0.0
+        norm_b_sq = 0.0
+        for a_raw, b_raw in zip(vec_a, vec_b):
+            if (
+                isinstance(a_raw, bool)
+                or isinstance(b_raw, bool)
+                or not isinstance(a_raw, (int, float))
+                or not isinstance(b_raw, (int, float))
+            ):
+                return 0.0
+            a = float(a_raw)
+            b = float(b_raw)
+            if not (math.isfinite(a) and math.isfinite(b)):
+                return 0.0
+            dot += a * b
+            norm_a_sq += a * a
+            norm_b_sq += b * b
+        if norm_a_sq <= 1e-24 or norm_b_sq <= 1e-24:
+            return 0.0
+        denom = math.sqrt(norm_a_sq) * math.sqrt(norm_b_sq)
+        if denom <= 1e-12:
+            return 0.0
+        sim = dot / denom
+        if not math.isfinite(sim):
+            return 0.0
+        return max(-1.0, min(1.0, sim))
+
+    def _resolve_embedding(
+        self,
+        normalized_query: str,
+        *,
+        embedding: Sequence[float] | None = None,
+        embedder: Any = None,
+    ) -> tuple[tuple[float, ...], str]:
+        if embedding is not None:
+            vec = _l2_normalize_vector(embedding)
+            return vec, (f"explicit:{len(vec)}" if vec else "")
+        emb = embedder if embedder is not None else self._embedder
+        if emb is not None and callable(getattr(emb, "embed", None)):
+            try:
+                raw_vec = emb.embed(normalized_query)
+                vec = _l2_normalize_vector(raw_vec)
+                if vec:
+                    emb_name = str(getattr(emb, "name", "") or type(emb).__name__)
+                    return vec, f"{emb_name}:{len(vec)}"
+            except Exception:
+                logger.debug("HybridContextCache embedder failed; falling back to hash embedder", exc_info=True)
+        elif callable(self._embed_fn):
+            try:
+                raw_vec = self._embed_fn(normalized_query)
+                vec = _l2_normalize_vector(raw_vec)
+                if vec:
+                    return vec, f"fn:{id(self._embed_fn)}:{len(vec)}"
+            except Exception:
+                logger.debug("HybridContextCache embed_fn failed; falling back to hash embedder", exc_info=True)
+        vec = _fallback_context_embed(normalized_query, dim=self._fallback_dim)
+        return vec, (f"builtin_hash:{self._fallback_dim}" if vec else "")
+
+    def _evict_expired_locked(self, now: float) -> int:
+        expired_keys = [k for k, entry in self._entries.items() if now >= entry.expires_at]
+        for k in expired_keys:
+            self._entries.pop(k, None)
+        if expired_keys:
+            self._stats["evictions_ttl"] += len(expired_keys)
+        return len(expired_keys)
+
+    def evict_expired(self) -> int:
+        with self._lock:
+            return self._evict_expired_locked(float(self._clock()))
+
+    def lookup(
+        self,
+        query: str,
+        *,
+        scope: str = "all",
+        workspace_path: str | Path | None = None,
+        top_k: int = 5,
+        index_version: int = 0,
+        embedding: Sequence[float] | None = None,
+        embedder: Any = None,
+        allow_semantic: bool = True,
+    ) -> ContextCacheLookupResult:
+        norm_q = _normalize_context_cache_query(query)
+        norm_scope = str(scope or "all").strip().lower() or "all"
+        norm_ws = _normalize_context_cache_workspace(workspace_path)
+        ver = int(index_version)
+        eff_k = max(1, int(top_k))
+        if not norm_q or self._max_entries <= 0:
+            with self._lock:
+                self._stats["misses"] += 1
+            return ContextCacheLookupResult(hit=False, hit_type="miss")
+
+        exact_key = (norm_scope, norm_ws, ver, norm_q)
+        with self._lock:
+            now = float(self._clock())
+            self._evict_expired_locked(now)
+            exact_entry = self._entries.get(exact_key)
+            if exact_entry is not None and exact_entry.top_k >= eff_k:
+                self._entries.move_to_end(exact_key)
+                exact_entry.last_accessed_at = now
+                exact_entry.hit_count += 1
+                self._stats["exact_hits"] += 1
+                return ContextCacheLookupResult(
+                    hit=True,
+                    hit_type="exact",
+                    chunks=tuple(_clone_cache_value(c) for c in exact_entry.chunks[:eff_k]),
+                    similarity=1.0,
+                    matched_query=exact_entry.query,
+                    age_s=max(0.0, now - exact_entry.created_at),
+                )
+            has_semantic_candidate = allow_semantic and any(
+                e.scope == norm_scope
+                and e.workspace == norm_ws
+                and e.index_version == ver
+                and e.top_k >= eff_k
+                and bool(e.embedding)
+                for e in self._entries.values()
+            )
+            if not has_semantic_candidate:
+                self._stats["misses"] += 1
+                return ContextCacheLookupResult(hit=False, hit_type="miss")
+
+        q_vec, q_sig = self._resolve_embedding(norm_q, embedding=embedding, embedder=embedder)
+        if not q_vec:
+            with self._lock:
+                self._stats["misses"] += 1
+            return ContextCacheLookupResult(hit=False, hit_type="miss")
+
+        q_len = len(q_vec)
+        with self._lock:
+            now = float(self._clock())
+            self._evict_expired_locked(now)
+            best_entry: _ContextCacheEntry | None = None
+            best_sim = -2.0
+            for entry in self._entries.values():
+                if (
+                    entry.scope != norm_scope
+                    or entry.workspace != norm_ws
+                    or entry.index_version != ver
+                    or entry.top_k < eff_k
+                    or entry.embedder_sig != q_sig
+                    or len(entry.embedding) != q_len
+                ):
+                    continue
+                sim = sum(a * b for a, b in zip(q_vec, entry.embedding))
+                if not math.isfinite(sim):
+                    continue
+                sim = max(-1.0, min(1.0, sim))
+                if best_entry is None or sim > best_sim or (
+                    sim == best_sim
+                    and (entry.last_accessed_at, entry.key) > (best_entry.last_accessed_at, best_entry.key)
+                ):
+                    best_entry = entry
+                    best_sim = sim
+            if best_entry is not None and best_sim >= self._similarity_threshold:
+                self._entries.move_to_end(best_entry.key)
+                best_entry.last_accessed_at = now
+                best_entry.hit_count += 1
+                self._stats["semantic_hits"] += 1
+                return ContextCacheLookupResult(
+                    hit=True,
+                    hit_type="semantic",
+                    chunks=tuple(_clone_cache_value(c) for c in best_entry.chunks[:eff_k]),
+                    similarity=round(best_sim, 6),
+                    matched_query=best_entry.query,
+                    age_s=max(0.0, now - best_entry.created_at),
+                )
+            self._stats["misses"] += 1
+            return ContextCacheLookupResult(hit=False, hit_type="miss")
+
+    def get(self, query: str, **kwargs: Any) -> list[dict[str, Any]] | None:
+        res = self.lookup(query, **kwargs)
+        return [dict(c) for c in res.chunks] if res.hit else None
+
+    def put(
+        self,
+        query: str,
+        chunks: Sequence[Mapping[str, Any]],
+        *,
+        scope: str = "all",
+        workspace_path: str | Path | None = None,
+        top_k: int = 5,
+        index_version: int = 0,
+        ttl_s: float | None = None,
+        embedding: Sequence[float] | None = None,
+        embedder: Any = None,
+    ) -> bool:
+        norm_q = _normalize_context_cache_query(query)
+        if not norm_q or self._max_entries <= 0:
+            return False
+        eff_ttl = self._ttl_s if ttl_s is None else _parse_finite_float(ttl_s, self._ttl_s, min_val=0.0)
+        if eff_ttl <= 0.0:
+            return False
+        norm_scope = str(scope or "all").strip().lower() or "all"
+        norm_ws = _normalize_context_cache_workspace(workspace_path)
+        ver = int(index_version)
+        cloned = tuple(_clone_cache_value(dict(c)) for c in chunks if isinstance(c, Mapping))
+        stored_top_k = max(1, int(top_k), len(cloned))
+        vec, sig = self._resolve_embedding(norm_q, embedding=embedding, embedder=embedder)
+        key = (norm_scope, norm_ws, ver, norm_q)
+        with self._lock:
+            now = float(self._clock())
+            self._evict_expired_locked(now)
+            self._entries[key] = _ContextCacheEntry(
+                key=key,
+                query=str(query or "").strip(),
+                normalized_query=norm_q,
+                scope=norm_scope,
+                workspace=norm_ws,
+                index_version=ver,
+                top_k=stored_top_k,
+                chunks=cloned,
+                embedding=vec,
+                embedder_sig=sig,
+                created_at=now,
+                expires_at=now + eff_ttl,
+                last_accessed_at=now,
+            )
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+                self._stats["evictions_lru"] += 1
+            self._stats["puts"] += 1
+        return True
+
+    def invalidate(
+        self,
+        *,
+        scope: str | None = None,
+        workspace_path: str | Path | None = None,
+        index_version: int | None = None,
+    ) -> int:
+        norm_scope = str(scope).strip().lower() if scope is not None else None
+        norm_ws = _normalize_context_cache_workspace(workspace_path) if workspace_path is not None else None
+        ver = int(index_version) if index_version is not None else None
+        with self._lock:
+            if norm_scope is None and norm_ws is None and ver is None:
+                removed = len(self._entries)
+                self._entries.clear()
+            else:
+                to_drop = [
+                    k
+                    for k, entry in self._entries.items()
+                    if (norm_scope is None or entry.scope == norm_scope)
+                    and (norm_ws is None or entry.workspace == norm_ws)
+                    and (ver is None or entry.index_version == ver)
+                ]
+                for k in to_drop:
+                    self._entries.pop(k, None)
+                removed = len(to_drop)
+            if removed:
+                self._stats["invalidations"] += removed
+            return removed
+
+    def clear(self) -> int:
+        return self.invalidate()
+
+    def get_stats(self) -> dict[str, Any]:
+        with self._lock:
+            self._evict_expired_locked(float(self._clock()))
+            exact = self._stats["exact_hits"]
+            sem = self._stats["semantic_hits"]
+            misses = self._stats["misses"]
+            hits = exact + sem
+            total = hits + misses
+            return {
+                "entries": len(self._entries),
+                "max_entries": self._max_entries,
+                "ttl_s": self._ttl_s,
+                "similarity_threshold": self._similarity_threshold,
+                "exact_hits": exact,
+                "semantic_hits": sem,
+                "hits": hits,
+                "misses": misses,
+                "hit_rate": round(hits / total, 4) if total > 0 else 0.0,
+                "puts": self._stats["puts"],
+                "evictions_lru": self._stats["evictions_lru"],
+                "evictions_ttl": self._stats["evictions_ttl"],
+                "invalidations": self._stats["invalidations"],
+            }
+
+
 class HybridBrain:
     """Native-streaming multi-provider brain with tool-trajectory memory, parallel DAG tool execution, and rolling compaction."""
 
@@ -2516,6 +2974,7 @@ class HybridBrain:
         sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
         monotonic_clock: Callable[[], float] = time.monotonic,
         capability_manifest: str = "",
+        context_cache: HybridContextCache | None = None,
     ) -> None:
         self.config: BrainConfig = (
             config if isinstance(config, BrainConfig) else BrainConfig.from_mapping(config, agent_cfg=agent_config)
@@ -2566,6 +3025,16 @@ class HybridBrain:
         self._system_prompt_cache: OrderedDict[tuple[str, str, str, str], str] = OrderedDict()
         self._last_finish_reason: str = "unknown"
         self._rag_trace_seq: int = 0
+        self._context_cache: HybridContextCache = (
+            context_cache
+            if context_cache is not None
+            else HybridContextCache(
+                max_entries=int(self.config.rag_cache_max_entries) if self.config.rag_cache_enabled else 0,
+                ttl_s=float(self.config.rag_cache_ttl_s),
+                similarity_threshold=float(self.config.rag_cache_similarity_threshold),
+                monotonic_clock=self._monotonic_clock,
+            )
+        )
         self._last_effort_used: str = ""
         self._last_tokens: tuple[int, int, int] = (0, 0, 0)
         self._pantheon_hp: Any = None
@@ -2614,6 +3083,9 @@ class HybridBrain:
             "tool_loops": 0,
             "tool_calls_executed": 0,
             "context_compactions": 0,
+            "rag_cache_exact_hits": 0,
+            "rag_cache_semantic_hits": 0,
+            "rag_cache_misses": 0,
         }
 
     def __repr__(self) -> str:
@@ -2642,6 +3114,87 @@ class HybridBrain:
     @property
     def system_prompt(self) -> str:
         return self._system_prompt
+
+    @property
+    def context_cache(self) -> HybridContextCache:
+        return self._context_cache
+
+    def invalidate_context_cache(
+        self,
+        *,
+        scope: str | None = None,
+        workspace_path: str | Path | None = None,
+        index_version: int | None = None,
+    ) -> int:
+        return self._context_cache.invalidate(
+            scope=scope,
+            workspace_path=workspace_path,
+            index_version=index_version,
+        )
+
+    @staticmethod
+    def _resolve_indexer_cache_meta(indexer: Any) -> tuple[int, Any]:
+        raw_ver = getattr(indexer, "_vec_cache_version", 0)
+        try:
+            idx_ver = int(raw_ver) if not isinstance(raw_ver, bool) else 0
+        except (TypeError, ValueError):
+            idx_ver = 0
+        emb = getattr(indexer, "embedder", None)
+        idx_emb = emb if (emb is not None and callable(getattr(emb, "embed", None))) else None
+        return idx_ver, idx_emb
+
+    async def retrieve_context(
+        self,
+        query: str,
+        *,
+        indexer: Any,
+        scope: str = "workspace",
+        workspace_path: str | None = None,
+        top_k: int = 5,
+        use_cache: bool = True,
+        allow_semantic: bool = True,
+    ) -> tuple[list[dict[str, Any]], ContextCacheLookupResult]:
+        """Retrieve RAG chunks via HybridContextCache before falling back to indexer.search."""
+        miss = ContextCacheLookupResult(hit=False, hit_type="miss")
+        if indexer is None or not hasattr(indexer, "search") or not str(query or "").strip():
+            return [], miss
+        idx_ver, idx_embedder = self._resolve_indexer_cache_meta(indexer)
+        cache_active = bool(use_cache and self.config.rag_cache_enabled and self._context_cache.max_entries > 0)
+        if cache_active:
+            cached = self._context_cache.lookup(
+                query,
+                scope=scope,
+                workspace_path=workspace_path,
+                top_k=top_k,
+                index_version=idx_ver,
+                embedder=idx_embedder,
+                allow_semantic=allow_semantic,
+            )
+            if cached.hit:
+                stat_key = "rag_cache_exact_hits" if cached.hit_type == "exact" else "rag_cache_semantic_hits"
+                self.stats[stat_key] = self.stats.get(stat_key, 0) + 1
+                return [dict(c) for c in cached.chunks], cached
+            self.stats["rag_cache_misses"] = self.stats.get("rag_cache_misses", 0) + 1
+
+        raw_hits = await asyncio.to_thread(
+            indexer.search,
+            query,
+            scope=scope,
+            workspace_path=workspace_path or None,
+            top_k=top_k,
+        )
+        hits = [dict(h) for h in raw_hits if isinstance(h, Mapping)] if raw_hits else []
+        if cache_active and hits:
+            self._context_cache.put(
+                query,
+                hits,
+                scope=scope,
+                workspace_path=workspace_path,
+                top_k=top_k,
+                index_version=idx_ver,
+                embedder=idx_embedder,
+            )
+        return hits, miss
 
     def _ensure_thread_history(
         self, thread_id: str = "default"
@@ -5978,9 +6531,9 @@ class HybridBrain:
                     )
                 for scope_val in rag_scopes_ordered:
                     gather_coros.append(
-                        asyncio.to_thread(
-                            idxr.search,
+                        self.retrieve_context(
                             user_text,
+                            indexer=idxr,
                             scope=scope_val,
                             workspace_path=ws_eff or None,
                             top_k=5,
@@ -5993,9 +6546,15 @@ class HybridBrain:
                 gather_results = await asyncio.gather(*gather_coros, return_exceptions=True)
                 n_rag = len(rag_scopes_ordered) if has_idxr else 0
                 rag_hits_by_scope: dict[str, list[Any] | None] = {}
+                rag_cache_hit_types: list[str] = []
                 for i, scope_val in enumerate(rag_scopes_ordered if has_idxr else ()):
                     res = gather_results[i]
-                    rag_hits_by_scope[scope_val] = res if (not isinstance(res, BaseException) and res) else None
+                    if not isinstance(res, BaseException) and isinstance(res, tuple) and len(res) == 2:
+                        scope_hits, lookup_res = res
+                        rag_hits_by_scope[scope_val] = scope_hits if scope_hits else None
+                        rag_cache_hit_types.append(str(getattr(lookup_res, "hit_type", "miss") or "miss"))
+                    else:
+                        rag_hits_by_scope[scope_val] = None
                 hydrated_files_by_idx: dict[int, str] = {}
                 for j, (idx_r, _ref_s) in enumerate(file_ref_indices):
                     res = gather_results[n_rag + j]
@@ -6096,6 +6655,15 @@ class HybridBrain:
                 if pre_trace_id:
                     rag_dur_ms = max(0, int((self._monotonic_clock() - rag_t0) * 1000))
                     scope_label = ",".join(rag_scopes_ordered)
+                    cache_hit = bool(rag_cache_hit_types) and all(ht in ("exact", "semantic") for ht in rag_cache_hit_types)
+                    if rag_cache_hit_types and all(ht == "exact" for ht in rag_cache_hit_types):
+                        cache_mode = "exact"
+                    elif rag_cache_hit_types and all(ht == "semantic" for ht in rag_cache_hit_types):
+                        cache_mode = "semantic"
+                    elif any(ht in ("exact", "semantic") for ht in rag_cache_hit_types):
+                        cache_mode = "mixed"
+                    else:
+                        cache_mode = "miss"
                     self._emit_rag_trace(
                         event_type="chunks_fetched",
                         payload={
@@ -6107,6 +6675,8 @@ class HybridBrain:
                             "hit_count": len(accepted_rag_chunks),
                             "duration_ms": rag_dur_ms,
                             "chunks": accepted_rag_chunks[:8],
+                            "cache_hit": cache_hit,
+                            "cache_mode": cache_mode,
                         },
                         tool_ctx=tool_ctx,
                         on_rag_trace=on_rag_trace,
