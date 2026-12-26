@@ -12,8 +12,11 @@ import statistics
 import time
 from typing import Any, Final
 
+from core.instruments import claim_verifier_instrument
 from core.synapses import code_intel_synapse
 from core.tools.workspace import is_reparse_or_junction
+
+_CODE_GEN_MODES: Final[frozenset[str]] = frozenset({"code_gen", "codegen", "claim_verify"})
 
 _MAX_FILE_BYTES: Final[int] = 2_000_000
 _MAX_ROWS: Final[int] = 20_000
@@ -310,14 +313,30 @@ def run_lab_experiment(
     checks: list[dict[str, Any]] | None = None, graph_mode: str = "who_calls", target: str = "",
     venv_package: str = "", venv_symbol: str = "", venv_path: str | Path | None = None,
     max_hops: int = 3, limit: int = 40, db_path: Path | None = None, timeout_s: float = 3.0,
+    code_gen: bool = False, generated_code: str | None = None, claims: list[str] | None = None,
+    claim_topic: str = "", belief_graph: Any = None, belief_db_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run a deterministic, bounded (<5s), workspace-contained empirical micro-experiment with secret redaction."""
     eff_mode, raw_t = str(mode or "").strip().lower(), _to_float(timeout_s)
     eff_timeout = max(0.05, min(4.9, raw_t if raw_t is not None else 3.0))
     t0 = time.monotonic()
     deadline = t0 + eff_timeout
+    verification: dict[str, Any] | None = None
     try:
-        if eff_mode == "regex": res = _run_regex(workspace_root, pattern, flags, path, samples, fuzz_count, seed, deadline)
+        if code_gen or eff_mode in _CODE_GEN_MODES or generated_code is not None or claims is not None:
+            _check_deadline(deadline)
+            verification = claim_verifier_instrument.verify_before_speak(
+                workspace_root, code=generated_code or "", claims=claims, topic=claim_topic,
+                db_path=db_path, belief_graph=belief_graph, belief_db_path=belief_db_path, strict=True,
+            )
+            if not verification.get("verified"):
+                reason = str(redact_secrets(verification.get("reason") or "Claim verification failed"))
+                raise LabContainmentError(
+                    f"Unverified code-gen claim blocked ({verification.get('verdict', 'blocked')}): {reason}"
+                )
+        if eff_mode in _CODE_GEN_MODES:
+            res = {"ok": True, "mode": eff_mode, "generated_code": generated_code or "", "claim_verification": verification}
+        elif eff_mode == "regex": res = _run_regex(workspace_root, pattern, flags, path, samples, fuzz_count, seed, deadline)
         elif eff_mode == "stats": res = _run_stats(workspace_root, path, values, column, bins, fmt, deadline)
         elif eff_mode == "profile": res = _run_profile(workspace_root, path, data, fmt, deadline)
         elif eff_mode == "property":
@@ -331,9 +350,13 @@ def run_lab_experiment(
                 venv_package=venv_package, venv_symbol=venv_symbol, venv_path=venv_path,
                 max_hops=max_hops, limit=limit, deadline=deadline, db_path=db_path,
             )
-        else: res = {"ok": False, "mode": eff_mode, "error": f"Unsupported mode: {eff_mode!r}. Use regex, stats, profile, property, or code_graph."}
+        else: res = {"ok": False, "mode": eff_mode, "error": f"Unsupported mode: {eff_mode!r}. Use regex, stats, profile, property, code_graph, or code_gen."}
     except LabContainmentError: raise
     except (_LabTimeoutError, TimeoutError) as exc: res = {"ok": False, "mode": eff_mode, "timed_out": True, "error": str(exc)}
     except (re.error, ValueError, json.JSONDecodeError, FileNotFoundError, OSError) as exc: res = {"ok": False, "mode": eff_mode, "error": str(exc)}
+    if verification is not None and "claim_verification" not in res:
+        res["claim_verification"] = verification
+    if generated_code is not None and "generated_code" not in res:
+        res["generated_code"] = generated_code
     res["duration_ms"], res["timeout_s"] = int((time.monotonic() - t0) * 1000), eff_timeout
     return redact_secrets(res)
