@@ -133,6 +133,237 @@ MIN_THRESHOLD: Final[float] = 0.20
 MAX_THRESHOLD: Final[float] = 0.95
 MIN_REGIME_DEBOUNCE_S: Final[float] = 12.0
 
+RONOVA_SHADE_IDENTITY: Final[dict[str, str]] = {
+    "shade_id": "death", "name": "Ronova", "title": "Shade of Death",
+    "archetype": "Institutional Enforcer", "accent": "#f43f5e",
+    "sigil_id": "eclipse_eye", "motto": "What breaks under my probe had no right to ship.",
+}
+_RONOVA_DRAMA_ALIASES: Final[dict[str, str]] = {
+    "surgical": "surgical", "low": "surgical", "imperious": "imperious",
+    "medium": "imperious", "final_verdict": "final_verdict", "high": "final_verdict",
+}
+RONOVA_DRAMA_MODIFIERS: Final[dict[str, dict[str, Any]]] = {
+    "surgical": {"intensity": 0.45, "cadence": "razor_verdict", "seal": "Ronova • Eclipse Audit", "machiavellian_maxim": "Dead weight spared today becomes tomorrow's leverage for failure."},
+    "imperious": {"intensity": 0.75, "cadence": "docket_pressure", "seal": "Ronova • Death Verdict", "machiavellian_maxim": "Mercy to decay is sabotage against the host; I cut early so nothing else claims the knife."},
+    "final_verdict": {"intensity": 1.0, "cadence": "constitutional_line", "seal": "Ronova • Final Quietus", "machiavellian_maxim": "What cannot justify its pulse under my probe forfeits its seat on this machine."},
+}
+
+
+def _rt(tag: str, v1: str, v2: str, reasoning: str, reprieve: str) -> dict[str, Any]:
+    return {"title_tag": tag, "verdicts": (v1, v2), "machiavellian_reasoning": reasoning, "undo_reprieve": reprieve}
+
+
+RONOVA_ACTION_TEMPLATES: Final[dict[str, dict[str, Any]]] = {
+    "quarantine_files": _rt("Ronova Cull", "Sealed condemned clutter inside the Eclipse Vault.", "Removed decayed artifacts into reversible burial.", "Leaving dead debris alive invites confusion and weakens control; only the Eclipse Vault holds it hostage pending Undo.", "Ronova grants a stay of execution: {count} file(s) exhumed from the Eclipse Vault. Remember what you chose to spare."),
+    "quarantine_clutter": _rt("Ronova Verdict", "Stale debris and duplicate parasites stand condemned for the Eclipse Vault.", "Docket calls for swift burial of expired clutter before it rots the workspace.", "Unclaimed temp husks consume attention and mask real defects; silence them now with a reversible stay.", "Ronova rescinds burial for {count} condemned file(s) and returns them to disk."),
+    "triage_downloads": _rt("Ronova Order", "Sorted neglected files into disciplined crypts by kind.", "Imposed hierarchy on feral downloads before disorder claimed leverage.", "Chaos favors friction and hides urgent artifacts; compartmentalizing assets restores sovereign command.", "Ronova dismantles the crypt sorting: {count} file(s) returned to their disorderly origins."),
+    "downloads_indexed": _rt("Ronova Ledger", "Cataloged fresh arrivals under the Eclipse Eye.", "Recorded incoming documents into the permanent ledger before they vanish.", "Unindexed knowledge is already half-dead; cataloging secures recall leverage before the trail cools.", "Ronova closes the ledger entry without resurrecting erased lines."),
+    "dirty_repo_checkpoint": _rt("Ronova Shroud", "Bound uncommitted work in a crash-proof shroud.", "Preserved exposed changes before an abrupt fault could harvest them.", "Unbacked momentum hands ruin to chance; a silent shroud keeps git HEAD untouched while denying loss its prize.", "Shroud remains sealed in the checkpoint archive."),
+    "apply_shadow_patch": _rt("Ronova Judgment", "Executed a pytest-verified sentence; only code that survived the probe enters the live tree.", "Severed the defect inside shadow isolation and enthroned the verified survivor.", "Unverified hypotheses deserve oblivion, not production; pre-patch bytes wait in custody for 1-click Undo.", "Ronova reverses the sentence on {target}: pre-patch bytes restored; the original flaw walks free."),
+    "reap_orphan": _rt("Ronova Quietus", "Executed a dead-parent headless orphan lingering past its rightful term.", "Terminated an ownerless worker bleeding memory from the shadows.", "Processes that outlive their master answer to nobody and starve live work; quietus is the only honest audit.", "Quietus on terminated processes cannot be undone; only clean restarts earn a second pulse."),
+    "reap_process": _rt("Ronova Sentence", "Condemned a resource squatter draining host capacity.", "Issued an execution warrant against a process starving live control.", "Every stuck port or bloated daemon taxes sovereign execution; remove the parasite or surrender headroom.", "Process termination is irreversible; confirm guilt before lowering the blade."),
+    "auto_workspace_sync": _rt("Ronova Jurisdiction", "Shifted command jurisdiction to match live focus.", "Realigned active territory before split attention dulled execution.", "Operating in the wrong repository burns turns and invites careless edits; seize the true ground immediately.", "Jurisdiction restored to prior workspace."),
+    "workspace_sync": _rt("Ronova Jurisdiction", "Proposed jurisdiction shift to match sustained focus.", "Consolidated command over the workspace already holding attention.", "A divided context yields weak decisions; crown the active repository so every probe hits the right target.", "Jurisdiction shift rescinded."),
+    "visual_diagnosis": _rt("Ronova Probe", "Pierced the debug spiral under the Eclipse Eye to expose the defect.", "Autopsied the live frame in RAM and isolated the bleeding fault.", "Blind retries bleed time and morale; cold scrutiny ends the spiral in one cut.", "Visual verdict leaves no disk scar to exhume."),
+    "ghost_shift_brief": _rt("Ronova Post-Mortem", "Filed the return autopsy of what died, passed, and survived in your absence.", "Prepared the shadow-shift ledger so you re-enter with total leverage.", "Returning blind forfeits the first move; a ruthless post-mortem puts the decisive next strike in hand.", "Post-mortem dossier acknowledged."),
+    "skill_crystallization": _rt("Ronova Doctrine", "Etched a recurring ritual into permanent doctrine so manual toil dies.", "Codified repeated execution into a blade callable on command.", "Repeating manual steps by hand concedes leverage to entropy; automate the ritual once and bury the chore.", "Doctrine proposal withdrawn."),
+    "automation_suggestion": _rt("Ronova Sentinel", "Deputized an automated enforcer to execute recurring failure on sight.", "Assigned standing watch so repeated friction meets immediate response.", "Recurring faults survive only where vigilance sleeps; bind a trigger and starve them of surprise.", "Standing sentinel order rescinded."),
+    "prune_memories": _rt("Ronova Quietus", "Consigned stale low-salience memories to soft quietus in the Eclipse Archive.", "Culled aged, low-weight recollections clogging active recall.", "An archive bloated with dead trivia blinds its sovereign; purge minor ghosts while keeping resurrection one click away.", "Ronova rescinds quietus: {count} memory record(s) exhumed into active recall. May their revival justify the clutter."),
+    "default": _rt("Ronova Edict", "Executed under the Eclipse Eye with sparse institutional finality.", "Enforced stewardship order to protect host leverage.", "Unexamined drift compounds quietly until it dictates terms; intervene cleanly and record every cut.", "Ronova rescinds edict: {count} item(s) restored from custody."),
+}
+
+
+def _normalize_ronova_drama_level(raw: str, *, allow_auto: bool = False) -> str:
+    clean = str(raw or "").strip().lower()
+    if allow_auto and (not clean or clean == "auto"):
+        return "auto"
+    return _RONOVA_DRAMA_ALIASES.get(clean, "auto" if allow_auto else "imperious")
+
+
+def _ronova_pick_verdict(kind: str, seed: str = "") -> str:
+    tpl = RONOVA_ACTION_TEMPLATES.get(kind) or RONOVA_ACTION_TEMPLATES["default"]
+    verdicts = tpl["verdicts"]
+    digest = hashlib.sha256(f"{kind}:{seed}".encode("utf-8", errors="replace")).digest()
+    return str(verdicts[digest[0] % len(verdicts)])
+
+
+def resolve_ronova_drama_tier(
+    kind: str,
+    *,
+    ring: int = 0,
+    count: int = 1,
+    bytes_reclaimed: int = 0,
+    ram_percent: float = 0.0,
+    vagus_regime: str = "baseline",
+    error_streak: int = 0,
+    drama_override: str = "",
+) -> str:
+    """Resolve deterministic Ronova drama tier from action stakes and context."""
+    override_key = _RONOVA_DRAMA_ALIASES.get(str(drama_override or "").strip().lower())
+    if override_key:
+        return override_key
+    k = str(kind or "").strip().lower()
+    n = max(0, int(count))
+    if (
+        (k in ("reap_process", "reap_orphan") and (float(ram_percent) >= 85.0 or int(ring) == 1))
+        or (k == "prune_memories" and n >= 5)
+        or (k in ("quarantine_files", "quarantine_clutter", "triage_downloads") and (n >= 5 or int(bytes_reclaimed) >= 50 * 1024 * 1024))
+    ):
+        tier = "final_verdict"
+    elif (
+        k in (
+            "quarantine_files",
+            "quarantine_clutter",
+            "triage_downloads",
+            "prune_memories",
+            "reap_orphan",
+            "reap_process",
+            "apply_shadow_patch",
+            "visual_diagnosis",
+            "ghost_shift_brief",
+        )
+        and (n >= 2 or int(ring) == 1 or k in ("apply_shadow_patch", "visual_diagnosis", "reap_orphan", "reap_process"))
+    ):
+        tier = "imperious"
+    else:
+        tier = "surgical"
+    if tier == "surgical" and (
+        str(vagus_regime or "").strip().lower() in ("night_guardian", "surgical_precision")
+        or int(error_streak) >= 3
+    ):
+        tier = "imperious"
+    return tier
+
+
+def format_ronova_undo_dialog(
+    kind: str,
+    *,
+    restored_count: int = 0,
+    target_label: str = "",
+    drama_tier: str = "imperious",
+) -> str:
+    """Build a deterministic Ronova stay-of-execution / resurrection message for undo dialogs."""
+    k = str(kind or "").strip().lower()
+    tpl = RONOVA_ACTION_TEMPLATES.get(k) or RONOVA_ACTION_TEMPLATES["default"]
+    tier = _normalize_ronova_drama_level(drama_tier, allow_auto=False)
+    seal = RONOVA_DRAMA_MODIFIERS[tier]["seal"]
+    body = str(tpl["undo_reprieve"]).format(
+        count=max(0, int(restored_count)),
+        target=str(target_label or "the patched file"),
+    )
+    return f"{body} [{seal}]"
+
+
+def format_ronova_memory_prune_justification(
+    *,
+    count: int,
+    stale_days: float,
+    max_importance: int,
+    tension_pruned: int = 0,
+    sample_categories: Sequence[str] = (),
+    drama_tier: str = "imperious",
+    reversible: bool = True,
+) -> dict[str, str]:
+    """Generate dramatic death-themed Machiavellian reasoning for memory pruning."""
+    tier = _normalize_ronova_drama_level(drama_tier, allow_auto=False)
+    mod = RONOVA_DRAMA_MODIFIERS[tier]
+    n = max(1, int(count))
+    cats = [str(c).strip() for c in sample_categories if str(c or "").strip()]
+    cat_note = f" [{', '.join(cats[:3])}]" if cats else ""
+    tension_note = f" +{int(tension_pruned)} minor tension(s) silenced." if int(tension_pruned) > 0 else ""
+    rev_note = " Reversible via Undo/Restore." if reversible else ""
+    title = f"Ronova Quietus: Cull {n} stale memory record(s)"[:120]
+    justification = (
+        f"Ronova consigned {n} stale low-salience memory record(s) "
+        f"(>{float(stale_days):.0f}d, imp<={int(max_importance)}){cat_note} to soft quietus."
+        f"{tension_note}"
+    )
+    reasoning = (
+        "An archive bloated with dead trivia blinds its sovereign; "
+        f"purge minor ghosts to sharpen recall leverage.{rev_note}"
+    )
+    summary = f"{justification} {reasoning}"
+    if len(summary) > 235:
+        summary = summary[:232].rstrip() + "..."
+    return {
+        "title": title,
+        "summary": summary,
+        "justification": justification,
+        "machiavellian_reasoning": f"{reasoning} {mod['machiavellian_maxim']}",
+        "undo_dialog": format_ronova_undo_dialog("prune_memories", restored_count=n, drama_tier=tier),
+        "drama_tier": tier,
+        "seal": str(mod["seal"]),
+    }
+
+
+def format_ronova_action_flavor(
+    kind: str,
+    *,
+    base_title: str,
+    base_summary: str,
+    ring: int = 0,
+    count: int = 1,
+    bytes_reclaimed: int = 0,
+    ram_percent: float = 0.0,
+    vagus_regime: str = "baseline",
+    error_streak: int = 0,
+    target_label: str = "",
+    undoable: bool = False,
+    seed: str = "",
+    drama_override: str = "",
+) -> dict[str, Any]:
+    """Attach Ronova death-themed Machiavellian flavor while preserving operational tokens."""
+    k = str(kind or "").strip().lower()
+    tpl = RONOVA_ACTION_TEMPLATES.get(k) or RONOVA_ACTION_TEMPLATES["default"]
+    tier = resolve_ronova_drama_tier(
+        k,
+        ring=ring,
+        count=count,
+        bytes_reclaimed=bytes_reclaimed,
+        ram_percent=ram_percent,
+        vagus_regime=vagus_regime,
+        error_streak=error_streak,
+        drama_override=drama_override,
+    )
+    mod = RONOVA_DRAMA_MODIFIERS[tier]
+    tag = str(tpl["title_tag"])
+    clean_title = str(base_title or "").strip()
+    if clean_title.lower().startswith("ronova "):
+        full_title = clean_title[:140]
+    else:
+        full_title = f"{tag}: {clean_title}"[:140]
+
+    verdict = _ronova_pick_verdict(k, seed=seed or clean_title)
+    clean_base = str(base_summary or "").strip()
+    if "ronova" in clean_base.lower():
+        combined_summary = clean_base
+    elif clean_base:
+        combined_summary = f"[{mod['seal']}] {verdict} {clean_base}"
+    else:
+        combined_summary = f"[{mod['seal']}] {verdict}"
+    if len(combined_summary) > 235:
+        combined_summary = combined_summary[:232].rstrip() + "..."
+
+    reasoning = f"{tpl['machiavellian_reasoning']} {mod['machiavellian_maxim']}"
+    undo_dialog = (
+        format_ronova_undo_dialog(k, restored_count=count, target_label=target_label, drama_tier=tier)
+        if undoable
+        else ""
+    )
+    return {
+        **RONOVA_SHADE_IDENTITY,
+        "kind": k,
+        "drama_tier": tier,
+        "drama_intensity": float(mod["intensity"]),
+        "cadence": str(mod["cadence"]),
+        "seal": str(mod["seal"]),
+        "title": full_title,
+        "summary": combined_summary,
+        "justification": verdict,
+        "machiavellian_reasoning": reasoning,
+        "undo_dialog": undo_dialog,
+    }
+
 
 def _write_json_atomic(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -367,6 +598,7 @@ def _default_stats(date_str: str) -> dict[str, Any]:
         "docs_indexed": 0,
         "files_quarantined": 0,
         "files_triaged": 0,
+        "memories_pruned": 0,
         "bytes_reclaimed": 0,
         "processes_reaped": 0,
         "dev_ports_flagged": 0,
@@ -1913,6 +2145,11 @@ class StewardEngine:
         dirty_checkpoint_idle_s: float = 900.0,
         handover_min_idle_s: float = 1800.0,
         stale_temp_age_hours: float = 48.0,
+        ronova_flavor_enabled: bool = True,
+        ronova_drama_level: str = "auto",
+        auto_prune_memories: bool = False,
+        stale_memory_age_days: float = 30.0,
+        prune_memory_max_importance: int = 3,
         proactive_os_enabled: bool = True,
         proactive_interval_s: float = 300.0,
         proactive_min_confidence: float = 0.55,
@@ -1980,6 +2217,11 @@ class StewardEngine:
             "dirty_checkpoint_idle_s": max(60.0, float(dirty_checkpoint_idle_s)),
             "handover_min_idle_s": max(60.0, float(handover_min_idle_s)),
             "stale_temp_age_hours": max(24.0, float(stale_temp_age_hours)),
+            "ronova_flavor_enabled": bool(ronova_flavor_enabled),
+            "ronova_drama_level": _normalize_ronova_drama_level(ronova_drama_level, allow_auto=True),
+            "auto_prune_memories": bool(auto_prune_memories),
+            "stale_memory_age_days": max(1.0, float(stale_memory_age_days)),
+            "prune_memory_max_importance": max(1, min(10, int(prune_memory_max_importance))),
             "proactive_os_enabled": bool(proactive_os_enabled),
             "proactive_interval_s": max(10.0, float(proactive_interval_s)),
             "proactive_min_confidence": max(0.0, min(1.0, float(proactive_min_confidence))),
@@ -2069,6 +2311,16 @@ class StewardEngine:
                 self._config["max_rpm"] = max(1, int(self._config["max_rpm"]))
                 self._config["daily_call_cap"] = max(1, int(self._config["daily_call_cap"]))
                 self._config["stale_temp_age_hours"] = max(24.0, float(self._config["stale_temp_age_hours"]))
+                self._config["ronova_flavor_enabled"] = bool(self._config.get("ronova_flavor_enabled", True))
+                self._config["ronova_drama_level"] = _normalize_ronova_drama_level(
+                    str(self._config.get("ronova_drama_level") or "auto"),
+                    allow_auto=True,
+                )
+                self._config["auto_prune_memories"] = bool(self._config.get("auto_prune_memories", False))
+                self._config["stale_memory_age_days"] = max(1.0, float(self._config.get("stale_memory_age_days", 30.0)))
+                self._config["prune_memory_max_importance"] = max(
+                    1, min(10, int(self._config.get("prune_memory_max_importance", 3)))
+                )
                 self._config["speculative_solver_cooldown_s"] = max(
                     10.0, float(self._config.get("speculative_solver_cooldown_s", 180.0))
                 )
@@ -2164,6 +2416,40 @@ class StewardEngine:
             return Path(raw).resolve(strict=False)
         return Path.cwd().resolve(strict=False)
 
+    def _build_ronova_flavor(
+        self,
+        *,
+        kind: str,
+        title: str,
+        summary: str,
+        ring: int = 0,
+        undoable: bool = False,
+        ronova_context: Mapping[str, Any] | None = None,
+        ronova_flavor: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        if not bool(self._config.get("ronova_flavor_enabled", True)):
+            return None
+        if ronova_flavor is not None:
+            return dict(ronova_flavor)
+        ctx = dict(ronova_context or {})
+        cfg_level = _normalize_ronova_drama_level(str(self._config.get("ronova_drama_level") or "auto"), allow_auto=True)
+        drama_ov = str(ctx.get("drama_override") or ("" if cfg_level == "auto" else cfg_level))
+        return format_ronova_action_flavor(
+            kind,
+            base_title=title,
+            base_summary=summary,
+            ring=ring,
+            count=int(ctx.get("count", 1)),
+            bytes_reclaimed=int(ctx.get("bytes_reclaimed", 0)),
+            ram_percent=float(ctx.get("ram_percent", 0.0)),
+            vagus_regime=str(ctx.get("vagus_regime") or self.current_vagus_regime()),
+            error_streak=int(ctx.get("error_streak", self.recent_error_streak())),
+            target_label=str(ctx.get("target_label") or ""),
+            undoable=bool(ctx.get("undoable", undoable)),
+            seed=str(ctx.get("seed") or title),
+            drama_override=drama_ov,
+        )
+
     def _record_ledger(
         self,
         *,
@@ -2173,18 +2459,40 @@ class StewardEngine:
         summary: str,
         undoable: bool = False,
         metadata: Mapping[str, Any] | None = None,
+        ronova_context: Mapping[str, Any] | None = None,
+        ronova_flavor: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        item = {
+        meta = dict(metadata or {})
+        flavor = self._build_ronova_flavor(
+            kind=kind,
+            title=title,
+            summary=summary,
+            ring=ring,
+            undoable=undoable,
+            ronova_context=ronova_context,
+            ronova_flavor=ronova_flavor,
+        )
+        eff_title = str(flavor["title"] if flavor else title)[:140]
+        eff_summary = str(flavor["summary"] if flavor else summary)[:320]
+        if flavor is not None:
+            meta["ronova"] = dict(flavor)
+        item: dict[str, Any] = {
             "id": f"act_{uuid.uuid4().hex[:8]}",
             "ts": self._now_iso(),
             "ring": int(ring),
             "kind": str(kind),
-            "title": str(title)[:140],
-            "summary": str(summary)[:320],
+            "title": eff_title,
+            "summary": eff_summary,
             "undoable": bool(undoable),
             "undone": False,
-            "metadata": dict(metadata or {}),
+            "metadata": meta,
         }
+        if flavor is not None:
+            item["shade"] = "ronova"
+            item["drama_tier"] = str(flavor["drama_tier"])
+            item["flavor_text"] = str(flavor["justification"])
+            item["machiavellian_reasoning"] = str(flavor["machiavellian_reasoning"])
+            item["undo_dialog"] = str(flavor["undo_dialog"])
         with self._lock:
             self._ledger.append(item)
             self._ledger = self._ledger[-MAX_LEDGER_ITEMS:]
@@ -2202,31 +2510,60 @@ class StewardEngine:
         payload: Mapping[str, Any] | None = None,
         verified_value: float = 0.72,
         flow_depth: float = 0.25,
+        ronova_context: Mapping[str, Any] | None = None,
+        ronova_flavor: Mapping[str, Any] | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Stage a deduplicated Ring-1 proposal and return (proposal, created_new)."""
+        prop_payload = dict(payload or {})
+        flavor = self._build_ronova_flavor(
+            kind=kind,
+            title=title,
+            summary=summary,
+            ring=1,
+            undoable=bool((ronova_context or {}).get("undoable", kind in ("quarantine_clutter", "triage_downloads", "apply_shadow_patch", "prune_memories"))),
+            ronova_context=ronova_context,
+            ronova_flavor=ronova_flavor,
+        )
+        eff_title = str(flavor["title"] if flavor else title)[:140]
+        eff_summary = str(flavor["summary"] if flavor else summary)[:360]
+        if flavor is not None:
+            prop_payload["ronova"] = dict(flavor)
         with self._lock:
             for existing in self._proposals:
                 if existing.get("status") == "pending" and existing.get("dedupe_key") == dedupe_key:
-                    existing["summary"] = str(summary)[:360]
-                    existing["payload"] = dict(payload or {})
+                    existing["title"] = eff_title
+                    existing["summary"] = eff_summary
+                    existing["payload"] = dict(prop_payload)
                     existing["updated_at"] = self._now_iso()
+                    if flavor is not None:
+                        existing["shade"] = "ronova"
+                        existing["drama_tier"] = str(flavor["drama_tier"])
+                        existing["flavor_text"] = str(flavor["justification"])
+                        existing["machiavellian_reasoning"] = str(flavor["machiavellian_reasoning"])
+                        existing["undo_dialog"] = str(flavor["undo_dialog"])
                     self._persist()
                     return dict(existing), False
         gate = self.evaluate_interruption(kind, verified_value=verified_value, flow_depth=flow_depth)
-        prop = {
+        prop: dict[str, Any] = {
             "id": f"prop_{uuid.uuid4().hex[:8]}",
             "ts": self._now_iso(),
             "updated_at": self._now_iso(),
             "kind": str(kind),
             "dedupe_key": str(dedupe_key),
             "status": "pending",
-            "title": str(title)[:140],
-            "summary": str(summary)[:360],
+            "title": eff_title,
+            "summary": eff_summary,
             "evi": gate["evi"],
             "threshold": gate["threshold"],
             "notify": gate["notify"],
-            "payload": dict(payload or {}),
+            "payload": prop_payload,
         }
+        if flavor is not None:
+            prop["shade"] = "ronova"
+            prop["drama_tier"] = str(flavor["drama_tier"])
+            prop["flavor_text"] = str(flavor["justification"])
+            prop["machiavellian_reasoning"] = str(flavor["machiavellian_reasoning"])
+            prop["undo_dialog"] = str(flavor["undo_dialog"])
         with self._lock:
             self._proposals.append(prop)
             self._proposals = self._proposals[-MAX_PROPOSALS:]
@@ -2597,6 +2934,7 @@ class StewardEngine:
             summary=f"Saved crash-insurance snapshot `{cp_id}` in {ws.name} without touching git HEAD or index.",
             undoable=False,
             metadata={"workspace": ws_key, "checkpoint_id": cp_id, "files": existing_files[:20]},
+            ronova_context={"count": len(existing_files), "target_label": ws.name},
         )
         return {"ok": True, "checkpoint_id": cp_id, "files": existing_files, "ledger_entry": entry}
 
@@ -2647,7 +2985,11 @@ class StewardEngine:
             summary=f"Moved {len(moved)} file(s) to reversible quarantine batch `{batch_id}` ({reason}).",
             undoable=True,
             metadata={"batch_id": batch_id, "manifest_path": str(batch_dir / "manifest.json"), "count": len(moved), "bytes": total_bytes},
+            ronova_context={"count": len(moved), "bytes_reclaimed": total_bytes, "target_label": reason, "undoable": True},
         )
+        manifest["ronova"] = entry.get("metadata", {}).get("ronova")
+        manifest["undo_dialog"] = entry.get("undo_dialog", "")
+        _write_json_atomic(batch_dir / "manifest.json", manifest)
         return {"ok": True, "batch_id": batch_id, "moved": moved, "total_bytes": total_bytes, "ledger_entry": entry}
 
     async def scan_downloads_and_temp(
@@ -2736,6 +3078,7 @@ class StewardEngine:
                 summary=", ".join(indexed_now[:6]) + ("..." if len(indexed_now) > 6 else ""),
                 undoable=False,
                 metadata={"dir": str(target_dir), "files": indexed_now[:20]},
+                ronova_context={"count": len(indexed_now), "target_label": target_dir.name},
             )
         else:
             self._persist()
@@ -2743,7 +3086,8 @@ class StewardEngine:
         quarantined: dict[str, Any] | None = None
         proposal: dict[str, Any] | None = None
         if clutter_candidates:
-            total_mb = round(sum(int(c["size_bytes"]) for c in clutter_candidates) / (1024 * 1024), 2)
+            total_bytes = sum(int(c["size_bytes"]) for c in clutter_candidates)
+            total_mb = round(total_bytes / (1024 * 1024), 2)
             if bool(self._config.get("auto_quarantine_temp", False)):
                 quarantined = await asyncio.to_thread(
                     self._quarantine_files,
@@ -2763,6 +3107,7 @@ class StewardEngine:
                     payload={"files": clutter_candidates, "downloads_dir": str(target_dir)},
                     verified_value=0.75,
                     flow_depth=0.25,
+                    ronova_context={"count": len(clutter_candidates), "bytes_reclaimed": total_bytes, "target_label": target_dir.name, "undoable": True},
                 )
 
         return {
@@ -2829,6 +3174,7 @@ class StewardEngine:
                             summary=f"Terminated dead-parent headless worker freeing ~{rss_mb:.0f} MB RAM ({detail}).",
                             undoable=False,
                             metadata={"pid": pid, "name": name, "rss_mb": rss_mb},
+                            ronova_context={"ram_percent": ram_pct, "bytes_reclaimed": int(rss_mb * 1024 * 1024), "target_label": f"{name} (PID {pid})"},
                         )
                 else:
                     prop, _ = self._stage_proposal(
@@ -2839,6 +3185,7 @@ class StewardEngine:
                         payload={"pid": pid, "name": name, "rss_mb": rss_mb, "reason": "dead_parent_orphan"},
                         verified_value=0.82,
                         flow_depth=0.20,
+                        ronova_context={"ram_percent": ram_pct, "target_label": f"{name} (PID {pid})"},
                     )
                     proposals.append(prop)
                 continue
@@ -2854,6 +3201,7 @@ class StewardEngine:
                     payload={"pid": pid, "name": name, "rss_mb": rss_mb, "reason": "high_ram_hog"},
                     verified_value=0.86,
                     flow_depth=0.35,
+                    ronova_context={"ram_percent": ram_pct, "bytes_reclaimed": int(rss_mb * 1024 * 1024), "target_label": f"{name} (PID {pid})"},
                 )
                 proposals.append(prop)
 
@@ -2892,6 +3240,7 @@ class StewardEngine:
                         payload={"pid": l_pid, "name": l_name or "python.exe", "port": l_port, "reason": "stuck_dev_port"},
                         verified_value=0.84,
                         flow_depth=0.22,
+                        ronova_context={"ram_percent": ram_pct, "target_label": f":{l_port}"},
                     )
                     proposals.append(prop)
 
@@ -2978,6 +3327,7 @@ class StewardEngine:
             summary=f"Detected active work in {proc or 'editor'} ('{title[:70]}'); switched Kiri workspace automatically.",
             undoable=False,
             metadata={"workspace": str(matched), "previous_workspace": cur_raw, "process": proc},
+            ronova_context={"target_label": matched.name},
         )
         self._emit("steward.workspace.synced", {"workspace": str(matched), "previous": cur_raw, "process": proc})
         return {"ok": True, "synced": True, "workspace": str(matched), "previous": cur_raw, "ledger_entry": entry}
@@ -3036,7 +3386,11 @@ class StewardEngine:
             summary=f"Sorted {len(moved)} file(s) into Organized/ subfolders (batch `{batch_id}`). Fully reversible via 1-click Undo.",
             undoable=True,
             metadata={"batch_id": batch_id, "manifest_path": str(batch_dir / "manifest.json"), "count": len(moved), "categories": cats},
+            ronova_context={"count": len(moved), "bytes_reclaimed": total_bytes, "target_label": ", ".join(cats[:3]), "undoable": True},
         )
+        manifest["ronova"] = entry.get("metadata", {}).get("ronova")
+        manifest["undo_dialog"] = entry.get("undo_dialog", "")
+        _write_json_atomic(batch_dir / "manifest.json", manifest)
         return {"ok": True, "batch_id": batch_id, "moved": moved, "categories": cats, "ledger_entry": entry}
 
     async def triage_downloads_by_category(
@@ -3099,6 +3453,7 @@ class StewardEngine:
             payload={"moves": plan, "downloads_dir": str(target_dir), "categories": cats},
             verified_value=0.74,
             flow_depth=0.25,
+            ronova_context={"count": len(plan), "bytes_reclaimed": sum(int(p["size_bytes"]) for p in plan), "target_label": ", ".join(cats[:3]), "undoable": True},
         )
         return {"ok": True, "candidate_count": len(plan), "categories": cats, "proposal": prop}
 
@@ -3210,7 +3565,11 @@ class StewardEngine:
                 "target_file": rel_file,
                 "tests_passed": tests_passed,
             },
+            ronova_context={"count": len(tests_passed) or 1, "target_label": rel_file, "undoable": True},
         )
+        manifest["ronova"] = entry.get("metadata", {}).get("ronova")
+        manifest["undo_dialog"] = entry.get("undo_dialog", "")
+        _write_json_atomic(batch_dir / "manifest.json", manifest)
         return {"ok": True, "target_file": rel_file, "checkpoint_id": cp_id, "ledger_entry": entry}
 
     async def _run_shadow_patch_furnace(
@@ -3690,6 +4049,7 @@ class StewardEngine:
                     payload=winner,
                     verified_value=0.93,
                     flow_depth=0.15,
+                    ronova_context={"count": len(tests_passed) or 1, "target_label": str(winner["target_file"]), "undoable": True},
                 )
             self._persist()
             base_out["verified"] = True
@@ -3787,6 +4147,7 @@ class StewardEngine:
                         payload=winner,
                         verified_value=0.92,
                         flow_depth=0.15,
+                        ronova_context={"count": len(tests_passed) or 1, "target_label": str(winner["target_file"]), "undoable": True},
                     )
 
         # Reconstruct unfinished intent (privacy-filtered)
@@ -3869,6 +4230,7 @@ class StewardEngine:
             payload={"workspace": str(ws), "compile_failures": compile_failures, "resume_prompt": self._handover["resume_prompt"]},
             verified_value=0.80,
             flow_depth=0.15,
+            ronova_context={"count": len(compile_failures) or 1, "target_label": ws.name},
         )
         out = {
             "ok": True,
@@ -4005,6 +4367,7 @@ class StewardEngine:
             },
             verified_value=0.86,
             flow_depth=0.30,
+            ronova_context={"target_label": cap_proc or ws.name},
         )
         out = {"ok": True, "diagnosis": diagnosis, "model": vis_res.get("model"), "proposal": prop}
         self._emit("steward.visual_diagnosis.ready", out)
@@ -4313,6 +4676,7 @@ class StewardEngine:
                             "confidence": gprop.confidence,
                             "source": "proactive_os",
                         },
+                        ronova_context={"target_label": Path(target_ws).name or target_ws},
                     )
                     self._emit(
                         "steward.workspace.synced",
@@ -4372,6 +4736,160 @@ class StewardEngine:
         )
         return out
 
+    def _build_memory_prune_flavor(
+        self,
+        *,
+        count: int,
+        stale_days: float,
+        max_importance: int,
+        sample_categories: Sequence[str],
+        ring: int,
+        seed: str,
+        tension_pruned: int = 0,
+    ) -> tuple[dict[str, str], dict[str, Any]]:
+        cfg_level = _normalize_ronova_drama_level(str(self._config.get("ronova_drama_level") or "auto"), allow_auto=True)
+        tier = resolve_ronova_drama_tier(
+            "prune_memories", ring=ring, count=count,
+            vagus_regime=self.current_vagus_regime(), error_streak=self.recent_error_streak(),
+            drama_override="" if cfg_level == "auto" else cfg_level,
+        )
+        pj = format_ronova_memory_prune_justification(
+            count=count, stale_days=stale_days, max_importance=max_importance,
+            tension_pruned=tension_pruned, sample_categories=sample_categories, drama_tier=tier, reversible=True,
+        )
+        fl = format_ronova_action_flavor(
+            "prune_memories", base_title=pj["title"], base_summary=pj["summary"], ring=ring, count=count,
+            vagus_regime=self.current_vagus_regime(), error_streak=self.recent_error_streak(),
+            undoable=True, seed=seed, drama_override=tier,
+        )
+        fl.update({k: pj[k] for k in ("justification", "machiavellian_reasoning", "undo_dialog", "summary")})
+        return pj, fl
+
+    def _execute_memory_prune_sync(
+        self,
+        memory_ids: Sequence[int],
+        *,
+        reason: str,
+        stale_days: float = 30.0,
+        max_importance: int = 3,
+        sample_categories: Sequence[str] = (),
+        ring: int = 0,
+    ) -> dict[str, Any]:
+        mem = self._resolve(self._memory_store, "memory_store", "memory")
+        if mem is None or not hasattr(mem, "forget_memory"):
+            return {"ok": False, "error": "no_memory_store"}
+        now_ts = self._now_dt_provider().timestamp()
+        pruned_ids: list[int] = []
+        cats = [str(c) for c in sample_categories if str(c or "").strip()]
+        for raw_id in memory_ids:
+            try:
+                mid = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            if hasattr(mem, "get_memory") and not cats:
+                try:
+                    rec = mem.get_memory(mid)
+                    if rec is not None and getattr(rec, "category", ""):
+                        cats.append(str(rec.category))
+                except Exception:
+                    pass
+            try:
+                if mem.forget_memory(mid, now=now_ts):
+                    pruned_ids.append(mid)
+            except Exception as exc:
+                logger.debug("Steward failed soft-pruning memory %s: %s", mid, exc)
+        if not pruned_ids:
+            return {"ok": False, "error": "no_memories_pruned"}
+        tension_pruned = 0
+        if hasattr(mem, "prune_minor_unresolved_tensions"):
+            try:
+                t_res = mem.prune_minor_unresolved_tensions(threshold=0.25)
+                if isinstance(t_res, Mapping):
+                    tension_pruned = int(t_res.get("memories_pruned", 0)) + int(t_res.get("open_loops_pruned", 0))
+            except Exception:
+                logger.debug("Steward minor tension prune failed", exc_info=True)
+        pj, fl = self._build_memory_prune_flavor(
+            count=len(pruned_ids), stale_days=stale_days, max_importance=max_importance,
+            sample_categories=cats, ring=ring, seed=f"prune:{','.join(str(i) for i in pruned_ids[:5])}",
+            tension_pruned=tension_pruned,
+        )
+        if hasattr(mem, "log_activity"):
+            try:
+                mem.log_activity("memory_forget", pj["summary"], target_ids=pruned_ids, trigger_source="system", now=now_ts)
+            except Exception:
+                logger.debug("Steward failed logging memory_forget activity", exc_info=True)
+        batch_id = f"mprune_{uuid.uuid4().hex[:8]}"
+        batch_dir = self._quarantine_dir / batch_id
+        batch_dir.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "batch_id": batch_id, "kind": "memory_prune", "created_at": self._now_iso(), "reason": reason,
+            "memory_ids": pruned_ids, "tension_pruned": tension_pruned, "stale_days": float(stale_days),
+            "max_importance": int(max_importance), "ronova": dict(fl), "undo_dialog": pj["undo_dialog"], "undone": False,
+        }
+        _write_json_atomic(batch_dir / "manifest.json", manifest)
+        with self._lock:
+            self._stats["memories_pruned"] = int(self._stats.get("memories_pruned", 0)) + len(pruned_ids)
+        entry = self._record_ledger(
+            ring=ring, kind="prune_memories", title=pj["title"], summary=pj["summary"], undoable=True,
+            metadata={
+                "batch_id": batch_id, "manifest_path": str(batch_dir / "manifest.json"),
+                "undo_kind": "memory_prune", "memory_ids": pruned_ids, "tension_pruned": tension_pruned,
+                "stale_days": float(stale_days), "max_importance": int(max_importance),
+            },
+            ronova_flavor=fl,
+        )
+        return {"ok": True, "batch_id": batch_id, "pruned_ids": pruned_ids, "tension_pruned": tension_pruned, "ronova": dict(fl), "undo_dialog": pj["undo_dialog"], "ledger_entry": entry}
+
+    async def prune_stale_memories(
+        self,
+        *,
+        stale_days: float | None = None,
+        max_importance: int | None = None,
+        max_items: int = 20,
+        force_execute: bool = False,
+    ) -> dict[str, Any]:
+        """Identify stale low-salience memories for Ronova-flavored soft quietus (reversible)."""
+        mem = self._resolve(self._memory_store, "memory_store", "memory")
+        if mem is None or not hasattr(mem, "list_memories") or not hasattr(mem, "forget_memory"):
+            return {"ok": True, "skipped": True, "reason": "no_memory_store"}
+        now_ts = self._now_dt_provider().timestamp()
+        eff_days = max(1.0, float(stale_days if stale_days is not None else self._config.get("stale_memory_age_days", 30.0)))
+        eff_imp = max(1, min(10, int(max_importance if max_importance is not None else self._config.get("prune_memory_max_importance", 3))))
+        min_age_s, cap = eff_days * 86400.0, max(1, int(max_items))
+        candidates: list[Any] = []
+        for rec in (await asyncio.to_thread(mem.list_memories, limit=200)) or ():
+            if bool(getattr(rec, "pinned", False)) or bool(getattr(rec, "is_deleted", False)) or getattr(rec, "valid_to", None) is not None:
+                continue
+            if int(getattr(rec, "importance", 5)) > eff_imp:
+                continue
+            if (now_ts - max(float(getattr(rec, "last_accessed_at", 0.0)), float(getattr(rec, "created_at", 0.0)))) < min_age_s:
+                continue
+            candidates.append(rec)
+            if len(candidates) >= cap:
+                break
+        if not candidates:
+            return {"ok": True, "skipped": True, "reason": "no_stale_memories", "candidate_count": 0}
+        cand_ids = [int(r.id) for r in candidates]
+        sample_cats = sorted({str(getattr(r, "category", "")) for r in candidates if str(getattr(r, "category", "")).strip()})
+        cand_dicts = [{"id": int(r.id), "category": str(getattr(r, "category", "")), "importance": int(getattr(r, "importance", 0)), "content_preview": str(getattr(r, "content", ""))[:100]} for r in candidates]
+        if force_execute or bool(self._config.get("auto_prune_memories", False)):
+            res = await asyncio.to_thread(
+                self._execute_memory_prune_sync, cand_ids, reason="auto_prune_memories",
+                stale_days=eff_days, max_importance=eff_imp, sample_categories=sample_cats, ring=0,
+            )
+            return {"ok": bool(res.get("ok")), "candidate_count": len(candidates), "candidates": cand_dicts, "pruned": res, "ronova": res.get("ronova")}
+        pj, fl = self._build_memory_prune_flavor(
+            count=len(cand_ids), stale_days=eff_days, max_importance=eff_imp,
+            sample_categories=sample_cats, ring=1, seed=f"prop_prune:{','.join(str(i) for i in cand_ids[:5])}",
+        )
+        sig = hashlib.sha256("|".join(str(i) for i in sorted(cand_ids)).encode("utf-8")).hexdigest()[:12]
+        prop, _ = self._stage_proposal(
+            kind="prune_memories", dedupe_key=f"prune_mem:{sig}", title=pj["title"], summary=pj["summary"],
+            payload={"memory_ids": cand_ids, "candidates": cand_dicts, "stale_days": eff_days, "max_importance": eff_imp, "sample_categories": sample_cats},
+            verified_value=0.76, flow_depth=0.25, ronova_flavor=fl,
+        )
+        return {"ok": True, "candidate_count": len(candidates), "candidates": cand_dicts, "proposal": prop, "ronova": prop.get("payload", {}).get("ronova")}
+
     # ------------------------------------------------------------------
     # Proposal Actions, Undo & Configuration
     # ------------------------------------------------------------------
@@ -4393,6 +4911,17 @@ class StewardEngine:
         elif kind == "triage_downloads":
             moves = [m for m in (payload.get("moves") or []) if isinstance(m, Mapping)]
             action_res = await asyncio.to_thread(self._triage_files_sync, moves, reason=f"approved_proposal:{proposal_id}")
+        elif kind == "prune_memories":
+            mem_ids = [int(i) for i in (payload.get("memory_ids") or []) if isinstance(i, int) or str(i).isdigit()]
+            action_res = await asyncio.to_thread(
+                self._execute_memory_prune_sync,
+                mem_ids,
+                reason=f"approved_proposal:{proposal_id}",
+                stale_days=float(payload.get("stale_days", self._config.get("stale_memory_age_days", 30.0))),
+                max_importance=int(payload.get("max_importance", self._config.get("prune_memory_max_importance", 3))),
+                sample_categories=list(payload.get("sample_categories") or ()),
+                ring=1,
+            )
         elif kind == "apply_shadow_patch":
             action_res = await asyncio.to_thread(
                 self._apply_verified_shadow_patch_sync,
@@ -4414,6 +4943,7 @@ class StewardEngine:
                     summary=f"Approved by user ({detail}).",
                     undoable=False,
                     metadata={"pid": pid, "name": name, "proposal_id": proposal_id},
+                    ronova_context={"target_label": f"{name} (PID {pid})", "ram_percent": float(payload.get("ram_percent", 0.0))},
                 )
             action_res = {"ok": ok_kill, "detail": detail, "pid": pid, "name": name}
         elif kind == "skill_crystallization":
@@ -4482,6 +5012,7 @@ class StewardEngine:
                     summary=f"Created validated SKILL.md from repeated workflow ({payload.get('occurrences', 0)}x).",
                     undoable=False,
                     metadata={"proposal_id": proposal_id, "slug": slug, "automation_id": auto_id, "created": bool(c_res.get("created"))},
+                    ronova_context={"target_label": f"/{slug}"},
                 )
                 action_res = {"ok": True, "slug": slug, "created": bool(c_res.get("created")), "automation_id": auto_id, "ledger_entry": entry}
         elif kind == "automation_suggestion":
@@ -4551,6 +5082,7 @@ class StewardEngine:
                     summary=f"Saved proactive {a_trig} automation (#{au_id}).",
                     undoable=False,
                     metadata={"proposal_id": proposal_id, "automation_id": au_id, "trigger_type": a_trig, "created": au_created},
+                    ronova_context={"target_label": a_name[:48]},
                 )
                 action_res = {"ok": True, "automation_id": au_id, "created": au_created, "ledger_entry": entry}
         elif kind == "workspace_sync":
@@ -4572,6 +5104,7 @@ class StewardEngine:
                 summary=f"Approved proactive switch from '{prev_ws or 'unset'}' to '{target_ws}'.",
                 undoable=False,
                 metadata={"proposal_id": proposal_id, "workspace": target_ws, "previous_workspace": prev_ws},
+                ronova_context={"target_label": Path(target_ws).name or target_ws},
             )
             self._emit("steward.workspace.synced", {"workspace": target_ws, "previous": prev_ws, "source": "proactive_os"})
             action_res = {"ok": True, "workspace": target_ws, "previous": prev_ws, "ledger_entry": entry}
@@ -4599,9 +5132,23 @@ class StewardEngine:
             prop["status"] = "dismissed"
             prop["resolved_at"] = self._now_iso()
             self._stats["proposals_dismissed"] = int(self._stats.get("proposals_dismissed", 0)) + 1
+            prop_kind = str(prop.get("kind") or "generic")
         fb = self.record_proposal_feedback(proposal_id, accepted=False)
-        self._emit("steward.proposal.resolved", {"id": proposal_id, "status": "dismissed", "threshold": fb.get("threshold")})
-        return {"ok": True, "proposal": dict(prop), "threshold": fb.get("threshold")}
+        next_tau = float(fb.get("threshold") or DEFAULT_THRESHOLD)
+        ronova_verdict = ""
+        if bool(self._config.get("ronova_flavor_enabled", True)):
+            ronova_verdict = (
+                f"Ronova notes your refusal and raises the interruption threshold for {prop_kind} "
+                f"to {next_tau:.2f}; she will save her blade for higher leverage."
+            )
+            with self._lock:
+                prop["ronova_verdict"] = ronova_verdict
+            self._persist()
+        out: dict[str, Any] = {"ok": True, "proposal": dict(prop), "threshold": fb.get("threshold")}
+        if ronova_verdict:
+            out["ronova_verdict"] = ronova_verdict
+        self._emit("steward.proposal.resolved", {"id": proposal_id, "status": "dismissed", "threshold": fb.get("threshold"), "ronova_verdict": ronova_verdict})
+        return out
 
     async def undo_action(self, action_id: str) -> dict[str, Any]:
         with self._lock:
@@ -4612,13 +5159,77 @@ class StewardEngine:
                 return {"ok": False, "error": "This action is not undoable"}
             if item.get("undone"):
                 return {"ok": False, "error": "Action was already undone"}
-            manifest_path = Path(str((item.get("metadata") or {}).get("manifest_path") or ""))
+            meta = dict(item.get("metadata") or {})
+            item_kind = str(item.get("kind") or "")
+            drama_tier = str(item.get("drama_tier") or "imperious")
+            manifest_path = Path(str(meta.get("manifest_path") or ""))
 
         if not manifest_path.is_file():
             return {"ok": False, "error": f"Quarantine manifest missing: {manifest_path}"}
 
+        manifest = await asyncio.to_thread(lambda: json.loads(manifest_path.read_text(encoding="utf-8")))
+        if meta.get("undo_kind") == "memory_prune" or manifest.get("kind") == "memory_prune":
+            mem = self._resolve(self._memory_store, "memory_store", "memory")
+            if mem is None or not hasattr(mem, "restore_memory"):
+                return {"ok": False, "error": "MemoryStore unavailable for resurrection"}
+            raw_ids = [int(i) for i in (manifest.get("memory_ids") or meta.get("memory_ids") or []) if isinstance(i, int) or str(i).isdigit()]
+
+            def _restore_memories_sync() -> list[int]:
+                restored_ids: list[int] = []
+                for mid in raw_ids:
+                    try:
+                        if mem.restore_memory(mid):
+                            restored_ids.append(mid)
+                    except Exception:
+                        logger.debug("Failed restoring memory %s", mid, exc_info=True)
+                manifest["undone"] = True
+                manifest["undone_at"] = self._now_iso()
+                _write_json_atomic(manifest_path, manifest)
+                return restored_ids
+
+            restored_mids = await asyncio.to_thread(_restore_memories_sync)
+            undo_dialog = format_ronova_undo_dialog(
+                "prune_memories",
+                restored_count=len(restored_mids),
+                drama_tier=drama_tier,
+            )
+            if hasattr(mem, "log_activity") and restored_mids:
+                try:
+                    mem.log_activity(
+                        "memory_restore",
+                        undo_dialog,
+                        target_ids=restored_mids,
+                        trigger_source="system",
+                    )
+                except Exception:
+                    logger.debug("Steward failed logging memory_restore activity", exc_info=True)
+            restored_labels = [f"memory:{m}" for m in restored_mids]
+            with self._lock:
+                item["undone"] = True
+                item["undone_at"] = self._now_iso()
+                item["undo_dialog"] = undo_dialog
+                self._stats["actions_undone"] = int(self._stats.get("actions_undone", 0)) + 1
+            self._persist()
+            self._emit(
+                "steward.action.undone",
+                {
+                    "action_id": action_id,
+                    "restored": restored_labels,
+                    "restored_memory_ids": restored_mids,
+                    "undo_dialog": undo_dialog,
+                    "ronova_verdict": undo_dialog,
+                },
+            )
+            return {
+                "ok": True,
+                "action_id": action_id,
+                "restored": restored_labels,
+                "restored_memory_ids": restored_mids,
+                "undo_dialog": undo_dialog,
+                "ronova_verdict": undo_dialog,
+            }
+
         def _restore_sync() -> list[str]:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             restored: list[str] = []
             for entry in manifest.get("items") or []:
                 q_path = Path(str(entry.get("quarantined_path") or ""))
@@ -4634,13 +5245,35 @@ class StewardEngine:
             return restored
 
         restored_paths = await asyncio.to_thread(_restore_sync)
+        target_lbl = str(meta.get("target_file") or "")
+        undo_dialog = format_ronova_undo_dialog(
+            item_kind,
+            restored_count=len(restored_paths),
+            target_label=target_lbl,
+            drama_tier=drama_tier,
+        )
         with self._lock:
             item["undone"] = True
             item["undone_at"] = self._now_iso()
+            item["undo_dialog"] = undo_dialog
             self._stats["actions_undone"] = int(self._stats.get("actions_undone", 0)) + 1
         self._persist()
-        self._emit("steward.action.undone", {"action_id": action_id, "restored": restored_paths})
-        return {"ok": True, "action_id": action_id, "restored": restored_paths}
+        self._emit(
+            "steward.action.undone",
+            {
+                "action_id": action_id,
+                "restored": restored_paths,
+                "undo_dialog": undo_dialog,
+                "ronova_verdict": undo_dialog,
+            },
+        )
+        return {
+            "ok": True,
+            "action_id": action_id,
+            "restored": restored_paths,
+            "undo_dialog": undo_dialog,
+            "ronova_verdict": undo_dialog,
+        }
 
     def ack_handover(self) -> dict[str, Any]:
         with self._lock:
@@ -4675,6 +5308,10 @@ class StewardEngine:
                 results["downloads_triage"] = await self.triage_downloads_by_category()
             if k in ("all", "system", "pressure"):
                 results["system_pressure"] = await self.inspect_system_pressure()
+            if k in ("memory", "memories", "prune_memories") or (
+                k == "all" and self._resolve(self._memory_store, "memory_store", "memory") is not None
+            ):
+                results["memory_prune"] = await self.prune_stale_memories()
             if k in ("all", "twin"):
                 twin = self._resolve(self._user_twin, "user_twin")
                 if twin is not None and hasattr(twin, "distill_behavioral_profile"):
@@ -4716,9 +5353,22 @@ class StewardEngine:
                 "visual_struggle_enabled",
                 "proactive_os_enabled",
                 "auto_sync_proactive_workspace",
+                "ronova_flavor_enabled",
+                "auto_prune_memories",
             ):
                 if k in kwargs and kwargs[k] is not None:
                     self._config[k] = bool(kwargs[k])
+            if "ronova_drama_level" in kwargs and kwargs["ronova_drama_level"] is not None:
+                self._config["ronova_drama_level"] = _normalize_ronova_drama_level(
+                    str(kwargs["ronova_drama_level"]),
+                    allow_auto=True,
+                )
+            if "stale_memory_age_days" in kwargs and kwargs["stale_memory_age_days"] is not None:
+                self._config["stale_memory_age_days"] = max(1.0, float(kwargs["stale_memory_age_days"]))
+            if "prune_memory_max_importance" in kwargs and kwargs["prune_memory_max_importance"] is not None:
+                self._config["prune_memory_max_importance"] = max(
+                    1, min(10, int(kwargs["prune_memory_max_importance"]))
+                )
             if "speculative_solver_cooldown_s" in kwargs and kwargs["speculative_solver_cooldown_s"] is not None:
                 self._config["speculative_solver_cooldown_s"] = max(10.0, float(kwargs["speculative_solver_cooldown_s"]))
             if "proactive_interval_s" in kwargs and kwargs["proactive_interval_s"] is not None:
@@ -4766,6 +5416,8 @@ class StewardEngine:
                 "daemon_active": bool(self._task is not None and not self._task.done()),
                 "running_sweep": self._running_sweep,
                 "key_lane": "steward",
+                "shade_persona": dict(RONOVA_SHADE_IDENTITY),
+                "ronova_drama_level": str(self._config.get("ronova_drama_level", "auto")),
                 "fast_model": STEWARD_LIGHTNING_MODEL,
                 "deep_model": STEWARD_DEEP_MODEL,
                 "current_regime": self._current_regime,
@@ -4840,7 +5492,7 @@ def register_steward_tools(registry: ToolRegistry, steward: StewardEngine) -> No
             parameters={
                 "type": "object",
                 "properties": {
-                    "kind": {"type": "string", "enum": ["all", "repo", "downloads", "system", "ghost_shift", "speculative_solve", "proactive"]},
+                    "kind": {"type": "string", "enum": ["all", "repo", "downloads", "system", "memory", "ghost_shift", "speculative_solve", "proactive"]},
                     "workspace_path": {"type": "string"},
                     "error_text": {"type": "string"},
                     "force": {"type": "boolean"},
