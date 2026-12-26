@@ -11,6 +11,7 @@ import re
 import shutil
 from typing import Any, Final
 
+from core.tools.code_graph import query_code_graph
 from core.tools.dev_tools import _resolve_workspace_and_manager
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 from core.tools.workspace import (
@@ -683,6 +684,63 @@ async def _handle_code_diagnostics(args: dict[str, Any], ctx: ToolContext) -> To
     )
 
 
+async def _handle_code_graph(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    mode = str(args.get("mode") or "stats").strip().lower()
+    valid_modes = ("who_calls", "callees", "blast_radius", "cochange", "hotspots", "stats")
+    if mode not in valid_modes:
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Invalid mode: {mode!r}."}), summary="invalid code_graph mode", is_dev_tool=True)
+    target = str(args.get("target") or "").strip()
+    if mode in ("who_calls", "callees", "blast_radius", "cochange") and not target:
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"target is required for mode={mode!r}."}), summary="missing target", is_dev_tool=True)
+    max_hops = _clamp_int(args.get("max_hops"), default=3, minimum=1, maximum=6)
+    limit = _clamp_int(args.get("limit"), default=40, minimum=1, maximum=200)
+    max_commits = _clamp_int(args.get("max_commits"), default=200, minimum=10, maximum=1000)
+
+    raw_path = args.get("path")
+    workspace = args.get("workspace")
+    try:
+        if isinstance(raw_path, str) and raw_path.strip():
+            cand = Path(os.path.expandvars(os.path.expanduser(raw_path.strip())))
+            if cand.is_absolute():
+                resolved = cand.resolve(strict=False)
+                if not resolved.exists():
+                    raise FileNotFoundError(f"Path not found: {resolved}")
+                scan_root = resolved.parent if resolved.is_file() else resolved
+                label = str(scan_root)
+            else:
+                mgr, eff_ws = await _resolve_workspace_and_manager(workspace, ctx)
+                alias, _root, resolved = mgr.resolve_safe_path(eff_ws, raw_path.strip(), state=ctx.state, must_exist=True)
+                scan_root = resolved.parent if resolved.is_file() else resolved
+                label = f"{alias}:{raw_path.strip()}"
+        elif isinstance(workspace, str) and workspace.strip():
+            mgr, eff_ws = await _resolve_workspace_and_manager(workspace, ctx)
+            alias, ws_root = mgr.resolve_workspace(eff_ws, state=ctx.state)
+            scan_root, label = ws_root, alias
+        else:
+            root, label = await _resolve_search_root(args, ctx)
+            scan_root = root.parent if root.is_file() else root
+    except (WorkspaceSecurityError, WorkspaceAmbiguityError, FileNotFoundError, ValueError) as exc:
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary=f"code_graph blocked: {exc}", is_dev_tool=True)
+
+    data = await asyncio.to_thread(
+        query_code_graph,
+        scan_root,
+        mode=mode,
+        target=target,
+        max_hops=max_hops,
+        limit=limit,
+        max_commits=max_commits,
+    )
+    data["scan_root"] = str(scan_root)
+    data["target_root"] = label
+    return ToolResult(
+        ok=True,
+        output=json.dumps(data, ensure_ascii=False),
+        summary=f"code_graph ({mode}): {target or label}",
+        is_dev_tool=True,
+    )
+
+
 def register_code_intel_tools(registry: ToolRegistry) -> None:
     """Register ripgrep code search, AST symbol navigation/body extraction, and diagnostics tools."""
     registry.register(
@@ -769,6 +827,41 @@ def register_code_intel_tools(registry: ToolRegistry) -> None:
             },
             tier=ToolTier.READ_ONLY,
             handler=_handle_code_diagnostics,
+            mutating=False,
+            worker_allowed=True,
+            is_dev_tool=True,
+            source="code_intel",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="code_graph",
+            description=(
+                "Persistent SQLite Python AST call graph and git co-change hotspot index with incremental mtime refresh. "
+                "Modes: 'who_calls', 'callees', 'blast_radius', 'cochange', 'hotspots', 'stats'."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["who_calls", "callees", "blast_radius", "cochange", "hotspots", "stats"],
+                        "description": "Graph query mode.",
+                    },
+                    "target": {
+                        "type": ["string", "null"],
+                        "description": "Symbol name or qualname (who_calls/callees), relative file path (cochange), or either (blast_radius).",
+                    },
+                    "path": {"type": ["string", "null"], "description": "Optional repository root directory."},
+                    "workspace": {"type": ["string", "null"], "description": "Optional workspace alias."},
+                    "max_hops": {"type": ["integer", "null"], "description": "Max traversal hops (1..6, default 3)."},
+                    "limit": {"type": ["integer", "null"], "description": "Max rows/results (1..200, default 40)."},
+                    "max_commits": {"type": ["integer", "null"], "description": "Recent git commits to index (10..1000, default 200)."},
+                },
+                "required": ["mode"],
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_code_graph,
             mutating=False,
             worker_allowed=True,
             is_dev_tool=True,
