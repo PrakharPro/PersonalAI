@@ -13,6 +13,7 @@ import time
 from typing import Any, Iterator
 
 from core.bus import Event, Priority
+from core.cognition import compute_escalator
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.router_intel")
@@ -132,11 +133,13 @@ class RoutingTelemetryEngine:
         *,
         bus: Any = None,
         clock: Callable[[], float] = time.time,
+        escalator: compute_escalator.ComputeEscalator | None = None,
     ) -> None:
         self.db_path = Path(db_path) if str(db_path) != ":memory:" else Path(":memory:")
         self._is_memory = str(db_path) == ":memory:"
         self._bus = bus
         self._clock = clock
+        self._escalator = escalator if escalator is not None else compute_escalator.ComputeEscalator()
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self.initialize()
@@ -285,12 +288,47 @@ class RoutingTelemetryEngine:
         self._emit("telemetry.turn.recorded", rec)
         return rec
 
+    def _recent_failure_signals(self, task_kind: str, cutoff: float) -> tuple[int, float, int]:
+        with self._lock:
+            conn = self._connect()
+            rows = conn.execute(
+                """
+                SELECT ok FROM llm_telemetry
+                WHERE created_at >= ? AND task_kind = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT 12
+                """,
+                (cutoff, task_kind),
+            ).fetchall()
+            if not rows:
+                rows = conn.execute(
+                    """
+                    SELECT ok FROM llm_telemetry
+                    WHERE created_at >= ?
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT 12
+                    """,
+                    (cutoff,),
+                ).fetchall()
+        if not rows:
+            return 0, 0.0, 0
+        streak = 0
+        for r in rows:
+            if not bool(r["ok"]):
+                streak += 1
+            else:
+                break
+        failures = sum(1 for r in rows if not bool(r["ok"]))
+        return streak, failures / len(rows), len(rows)
+
     def recommend_route(
         self,
         user_text: str,
         *,
         available_providers: Sequence[str] | None = None,
         lookback_hours: float = 168.0,
+        error_streak: int | None = None,
+        complexity: float | None = None,
     ) -> dict[str, Any]:
         task_kind = classify_task_kind(user_text)
         tier_by_kind = {
@@ -386,10 +424,23 @@ class RoutingTelemetryEngine:
                 f"Highest score ({best_score:.2f}) for {task_kind}: "
                 f"{best_meta['success_rate'] * 100:.0f}% success, {best_meta['avg_ms']:.0f}ms avg latency."
             )
+        hist_streak, hist_fail_rate, hist_samples = self._recent_failure_signals(task_kind, cutoff)
+        eff_streak = max(0, int(error_streak)) if error_streak is not None else hist_streak
+        compute_plan = compute_escalator.select_compute_gear(
+            user_text,
+            task_kind=task_kind,
+            complexity=complexity,
+            error_streak=eff_streak,
+            failure_rate=hist_fail_rate,
+            failure_samples=hist_samples,
+            escalator=self._escalator,
+        )
         return {
             "task_kind": task_kind,
             "recommended_provider": best_prov,
             "recommended_tier": recommended_tier,
+            "compute_gear": compute_plan["gear"],
+            "compute_escalation": compute_plan,
             "reason": reason,
             "stats_used": stats_used,
         }
