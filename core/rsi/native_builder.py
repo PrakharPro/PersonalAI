@@ -11,6 +11,7 @@ import time
 import uuid
 from typing import Any
 
+from core.rsi import builder_verifier_hook
 from core.rsi.agy_session import AgyStepEvent, AgyTurnResult, build_agy_subprocess_env
 from core.rsi.config import (
     is_forbidden_secret_path,
@@ -62,6 +63,7 @@ class NativeWorktreeBuilder:
         turn_timeout_s: float = 600.0,
         rsi_mode: bool = True,
         mode: str = "auto",
+        base_ref: str = "HEAD",
     ) -> None:
         self.cwd = Path(cwd).resolve()
         self.repo_root = Path(repo_root).resolve() if repo_root is not None else self.cwd
@@ -71,6 +73,8 @@ class NativeWorktreeBuilder:
         self.turn_timeout_s = max(5.0, float(turn_timeout_s))
         self.rsi_mode = bool(rsi_mode)
         self.mode = str(mode or "auto").strip().lower()
+        self.base_ref: str = str(base_ref or "HEAD").strip() or "HEAD"
+        self.last_safety_inspection: builder_verifier_hook.PreBuildInspectionResult | None = None
         self.last_exit_code: int | None = 0
         self._turn_history: list[tuple[str, str]] = []
         self._closed = False
@@ -289,7 +293,62 @@ class NativeWorktreeBuilder:
             raise ValueError(f"NativeWorktreeBuilder cwd does not exist: {self.cwd}")
         self._closed = False
 
+    async def build(
+        self,
+        content: str,
+        *,
+        timeout_s: float | None = None,
+        on_step: Callable[[AgyStepEvent], None] | None = None,
+        base_ref: str | None = None,
+    ) -> AgyTurnResult:
+        """Inspect worktree safety before executing a native build turn."""
+        t0 = time.monotonic()
+        inspection = await asyncio.to_thread(
+            builder_verifier_hook.inspect_before_build,
+            self.cwd,
+            base_ref=str(base_ref or self.base_ref),
+            rsi_mode=self.rsi_mode,
+        )
+        self.last_safety_inspection = inspection
+        if not inspection.safety_ok:
+            err_msg = builder_verifier_hook.format_prebuild_rejection(inspection)
+            if on_step is not None:
+                try:
+                    on_step(
+                        AgyStepEvent(
+                            index=1,
+                            summary=err_msg,
+                            step_type="safety_inspection",
+                            tool_name="inspect_worktree_safety_diff",
+                            state="ERROR",
+                            conversation_id=self.conversation_id,
+                            error_message=err_msg,
+                            elapsed_ms=int((time.monotonic() - t0) * 1000),
+                        )
+                    )
+                except Exception:
+                    pass
+            return AgyTurnResult(
+                conversation_id=self.conversation_id,
+                status="error",
+                response="",
+                error=err_msg,
+                duration_seconds=time.monotonic() - t0,
+                step_updates=(err_msg,),
+                tool_error_steps=(err_msg,),
+            )
+        return await self._execute_turn(content, timeout_s=timeout_s, on_step=on_step)
+
     async def send_turn(
+        self,
+        content: str,
+        *,
+        timeout_s: float | None = None,
+        on_step: Callable[[AgyStepEvent], None] | None = None,
+    ) -> AgyTurnResult:
+        return await self.build(content, timeout_s=timeout_s, on_step=on_step)
+
+    async def _execute_turn(
         self,
         content: str,
         *,
