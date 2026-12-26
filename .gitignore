@@ -46,6 +46,8 @@ data/token_budget*.json
 data/celestia_reflexes*.json
 data/*.bak
 data/architect_conveyor.json
+data/athena_*.json
+data/athena_*.jsonl
 data/celestia_*.json
 data/celestia_*.jsonl
 data/governor_state.json
