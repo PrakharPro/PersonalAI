@@ -9,6 +9,7 @@ import io
 import json
 import logging
 import math
+import re
 import time
 import uuid
 from typing import Any, Awaitable, Callable
@@ -119,6 +120,34 @@ async def _default_observe(step: int, target_hwnd: int | None) -> dict[str, Any]
     }
     obs["state_hash"] = _compute_state_hash(obs)
     return obs
+
+
+_DIAG_ERROR_RE = re.compile(
+    r"(?:traceback|error:|exception|failed|assertionerror|syntaxerror|typeerror|"
+    r"valueerror|modulenotfounderror|importerror|keyerror|attributeerror|err_|"
+    r"http\s+[45]\d{2}|exit\s+code|panic:|fatal:)",
+    re.IGNORECASE,
+)
+
+
+def extract_diagnostic_error_signals(ocr_text: str, *, max_signals: int = 6) -> list[str]:
+    """Extract deduplicated error/failure lines from OCR text for read-only diagnostics."""
+    cap = max(1, int(max_signals))
+    signals: list[str] = []
+    seen: set[str] = set()
+    for raw_line in str(ocr_text or "").splitlines():
+        line = " ".join(raw_line.split()).strip()
+        if not line or not _DIAG_ERROR_RE.search(line):
+            continue
+        clipped = line[:180]
+        key = clipped.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        signals.append(clipped)
+        if len(signals) >= cap:
+            break
+    return signals
 
 
 def _find_ocr_target_center(target: str, ocr_words: list[dict[str, Any]]) -> tuple[int, int] | None:
@@ -300,6 +329,100 @@ class ComputerUseAgent:
         if not math.isfinite(delay) or delay < 0.0:
             raise ValueError("post_act_delay_s must be a non-negative finite number")
         self._post_act_delay_s = delay
+
+    async def capture_diagnostic_preview(
+        self,
+        goal: str,
+        *,
+        target_hwnd: int | None = None,
+        observe_fn: ObserveFn | None = None,
+        bus: Any = None,
+        max_elements: int = 25,
+    ) -> dict[str, Any]:
+        """Run a strictly read-only Observe capture with OCR error signals and compact UIA elements."""
+        t0 = time.monotonic()
+
+        def _err(status: str, message: str) -> dict[str, Any]:
+            return {
+                "ok": False, "status": status, "read_only": True, "mutating": False,
+                "actions_executed": 0, "error": message, "window": {}, "state_hash": "",
+                "ocr_excerpt": "", "error_signals": [], "interactive_elements": [],
+                "thumb_b64": "", "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            }
+
+        clean_goal = str(goal or "").strip()
+        if not clean_goal:
+            return _err("error", "goal must not be empty.")
+        if target_hwnd is not None and (isinstance(target_hwnd, bool) or not isinstance(target_hwnd, int) or target_hwnd <= 0):
+            return _err("error", "target_hwnd must be a positive integer.")
+        abort_reason = check_gui_abort()
+        if abort_reason:
+            return _err("aborted", abort_reason)
+        do_observe = observe_fn or _default_observe
+        try:
+            raw_obs = await do_observe(1, target_hwnd)
+        except Exception as exc:
+            return _err("capture_unavailable", f"{type(exc).__name__}: {exc}")
+        if not isinstance(raw_obs, Mapping):
+            return _err("capture_unavailable", "Observe returned invalid state.")
+
+        obs = dict(raw_obs)
+        state_hash = _compute_state_hash(obs)
+        thumb_b64 = _make_thumbnail_b64(obs.get("image_b64"))
+        ocr_excerpt = str(obs.get("ocr_text") or "")[:900]
+        error_signals = extract_diagnostic_error_signals(ocr_excerpt)
+        interactive_elements = [
+            {k: el.get(k) for k in ("som_id", "name", "control_type", "value", "center", "focused") if el.get(k) not in (None, "")}
+            for el in (obs.get("elements") or [])[:max(1, int(max_elements))]
+            if isinstance(el, Mapping)
+        ]
+        window_meta = {
+            "hwnd": obs.get("hwnd") if obs.get("hwnd") is not None else target_hwnd,
+            "process": str(obs.get("process") or ""),
+            "title": str(obs.get("title") or ""),
+            "width": obs.get("width"),
+            "height": obs.get("height"),
+        }
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        if bus is not None and hasattr(bus, "emit_nowait"):
+            try:
+                bus.emit_nowait(Event(
+                    topic="computer_use.diagnostic_capture",
+                    payload={
+                        "goal": clean_goal, "status": "captured", "read_only": True,
+                        "window": window_meta, "state_hash": state_hash,
+                        "error_signal_count": len(error_signals),
+                        "element_count": len(interactive_elements), "elapsed_ms": elapsed_ms,
+                    },
+                    source="computer_use", priority=Priority.NORMAL,
+                ))
+            except Exception:
+                pass
+        return {
+            "ok": True, "status": "captured", "read_only": True, "mutating": False,
+            "actions_executed": 0, "goal": clean_goal, "window": window_meta,
+            "state_hash": state_hash, "ocr_excerpt": ocr_excerpt,
+            "error_signals": error_signals, "interactive_elements": interactive_elements,
+            "thumb_b64": thumb_b64, "elapsed_ms": elapsed_ms,
+        }
+
+    async def trigger_debug_spiral_recovery(
+        self, history: Any, *, now: float, window_s: float = 120.0, min_alternations: int = 14,
+        dev_processes: Any = None, browser_processes: Any = None, target_hwnd: int | None = None,
+        observe_fn: ObserveFn | None = None, bus: Any = None, observe_timeout_s: float = 2.0,
+    ) -> dict[str, Any]:
+        """Delegate debug-spiral recovery capture and planning to the grounded synapse."""
+        from core.synapses.debug_spiral_computer_use_synapse import trigger_debug_spiral_recovery as _run_synapse
+
+        kw: dict[str, Any] = dict(
+            now=now, window_s=window_s, min_alternations=min_alternations, target_hwnd=target_hwnd,
+            agent=self, observe_fn=observe_fn, bus=bus, observe_timeout_s=observe_timeout_s,
+        )
+        if dev_processes is not None:
+            kw["dev_processes"] = dev_processes
+        if browser_processes is not None:
+            kw["browser_processes"] = browser_processes
+        return await _run_synapse(history, **kw)
 
     async def _plan_next_step(
         self,
