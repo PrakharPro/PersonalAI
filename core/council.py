@@ -687,6 +687,213 @@ class CouncilEngine:
         self._emit(eff_bus, "council.finished", {k: v for k, v in result.items() if k != "html_report"}, priority=Priority.HIGH)
         return result
 
+    def stress_test_proposal(
+        self,
+        proposal: Mapping[str, Any],
+        *,
+        mode: str = "adversarial",
+        seats: Sequence[Any] | None = None,
+        repo_root: Path | str | None = None,
+        bus: Any = None,
+    ) -> dict[str, Any]:
+        """Run a deterministic, zero-latency Council counter-argument stress test on a proposal."""
+        t0 = time.monotonic()
+        eff_mode = str(mode or "adversarial").strip().lower()
+        if eff_mode not in VALID_COUNCIL_MODES:
+            eff_mode = "adversarial"
+        eff_bus = bus if bus is not None else self._bus
+        active_seats = self._resolve_seats(self._brain, seats)
+        seat_ids = [s.seat_id for s in active_seats]
+
+        slug = str(proposal.get("slug") or "").strip()
+        title = str(proposal.get("title") or slug or "untitled proposal").strip()
+        problem_statement = str(proposal.get("problem_statement") or "").strip()
+        proposed_architecture = str(proposal.get("proposed_architecture") or "").strip()
+        raw_files = proposal.get("files_in_scope") or ()
+        files_in_scope = [str(f).replace("\\", "/").strip() for f in raw_files if str(f).strip()]
+        raw_criteria = proposal.get("acceptance_criteria") or ()
+        acceptance_criteria = [str(c).strip() for c in raw_criteria if str(c).strip()]
+        try:
+            priority = int(proposal.get("priority", 5))
+        except (TypeError, ValueError):
+            priority = 5
+        try:
+            gap_score = float(proposal.get("gap_score", 0.5))
+        except (TypeError, ValueError):
+            gap_score = 0.5
+        touches_overlay = bool(proposal.get("touches_overlay", False))
+
+        def _is_test_file(rel: str) -> bool:
+            low = rel.lower()
+            return low.startswith("tests/") or "/test_" in low or low.endswith((".test.ts", ".test.tsx"))
+
+        non_test_files = [f for f in files_in_scope if not _is_test_file(f)]
+        has_test_file = len(files_in_scope) > len(non_test_files)
+        findings: list[dict[str, str]] = []
+
+        def _add(seat_id: str, severity: str, category: str, argument: str, mitigation: str) -> None:
+            findings.append({"seat_id": seat_id, "severity": severity, "category": category, "argument": argument, "mitigation": mitigation})
+
+        # Architect seat: file size / monolith risk, architecture spec depth, subsystem fan-out
+        root_path: Path | None = None
+        if repo_root:
+            try:
+                cand_root = Path(repo_root).resolve()
+                if cand_root.is_dir():
+                    root_path = cand_root
+            except OSError:
+                root_path = None
+
+        if root_path is not None:
+            for rel in non_test_files:
+                target = (root_path / rel).resolve()
+                try:
+                    if not target.is_relative_to(root_path) or not target.is_file():
+                        continue
+                    loc = sum(1 for _ in target.open("r", encoding="utf-8", errors="replace"))
+                except OSError:
+                    continue
+                if loc >= 2000:
+                    _add(
+                        "architect",
+                        "high",
+                        "monolith_bloat",
+                        f"Target '{rel}' is a {loc}-LOC monolith; direct appends risk tight coupling and regression.",
+                        f"Extract new logic into a dedicated sibling module and leave a thin hook in '{rel}'.",
+                    )
+                elif loc >= 800:
+                    _add(
+                        "architect",
+                        "medium",
+                        "large_file_growth",
+                        f"Target '{rel}' is already {loc} LOC; verify additions stay lean and cohesive.",
+                        f"Keep changes in '{rel}' minimal or factor helpers into a sibling module.",
+                    )
+
+        if len(proposed_architecture) < 35:
+            _add(
+                "architect",
+                "medium",
+                "underspecified_architecture",
+                "Proposed architecture lacks concrete interface boundaries or ownership details.",
+                "Specify owner module(s), entry-point wiring, and data contracts before execution.",
+            )
+
+        dirs = {"/".join(f.split("/")[:2]) if "/" in f else f for f in non_test_files}
+        if len(dirs) >= 4:
+            _add(
+                "architect",
+                "medium",
+                "high_coupling",
+                f"Scope spans {len(dirs)} distinct directories ({', '.join(sorted(dirs)[:4])}), raising cross-module coupling.",
+                "Narrow scope to the primary owner subsystem or split into staged upgrades.",
+            )
+
+        # Pragmatist seat: overlay boundary, blast radius, tests, acceptance criteria
+        if touches_overlay:
+            _add(
+                "pragmatist",
+                "high",
+                "overlay_budget_risk",
+                "Change touches the PySide6 overlay; risks exceeding the 60 MB RSS budget or violating import restrictions.",
+                "Keep overlay changes minimal and restrict imports to stdlib/PySide6/ui protocol modules.",
+            )
+
+        if len(files_in_scope) == 0:
+            _add(
+                "pragmatist",
+                "high",
+                "unbounded_scope",
+                "No files_in_scope declared; blast radius cannot be bounded prior to execution.",
+                "Enumerate explicit target production and test files before running the upgrade.",
+            )
+        elif len(files_in_scope) > 5:
+            _add(
+                "pragmatist",
+                "medium",
+                "broad_blast_radius",
+                f"Scope lists {len(files_in_scope)} files, increasing merge conflict and rollback surface.",
+                "Trim non-essential files or split the change into smaller sequential tasks.",
+            )
+
+        if files_in_scope and not has_test_file:
+            _add(
+                "pragmatist",
+                "medium",
+                "missing_test_scope",
+                "No test file is included in files_in_scope to lock in regression coverage.",
+                "Add a targeted tests/test_*.py module verifying both nominal and edge-case paths.",
+            )
+
+        if len(acceptance_criteria) < 2:
+            _add(
+                "pragmatist",
+                "medium",
+                "weak_acceptance_criteria",
+                f"Only {len(acceptance_criteria)} acceptance criterion provided; exit verification is too thin.",
+                "Define at least 2 concrete, verifiable acceptance criteria including failure handling.",
+            )
+
+        # Skeptic seat: proportionality for high-confidence upgrades & resilience blind spots
+        if (priority >= 8 or gap_score >= 0.75) and (
+            len(problem_statement) < 30 or len(acceptance_criteria) < 2 or not has_test_file
+        ):
+            _add(
+                "skeptic",
+                "high",
+                "unverified_high_confidence",
+                f"High-priority/confidence proposal (priority={priority}, gap_score={gap_score:.2f}) lacks proportional verification rigor.",
+                "Require explicit failure-mode criteria, a clear problem statement, and dedicated test coverage.",
+            )
+
+        combined_text = f"{problem_statement} {proposed_architecture} {' '.join(acceptance_criteria)}".lower()
+        resilience_terms = ("error", "fallback", "rollback", "regression", "deterministic", "exception", "fail")
+        if not any(term in combined_text for term in resilience_terms):
+            _add(
+                "skeptic",
+                "low",
+                "resilience_blind_spot",
+                "Proposal does not mention error handling, fallback behavior, rollback, or deterministic verification.",
+                "Document how the change degrades gracefully and stays deterministic under unexpected input.",
+            )
+
+        weights = {"high": 0.28, "medium": 0.14, "low": 0.06}
+        raw_risk = sum(weights.get(f["severity"], 0.06) for f in findings)
+        risk_score = round(min(1.0, raw_risk), 3)
+        agreement_score = max(15, min(96, int(round(94 - risk_score * 75))))
+        high_count = sum(1 for f in findings if f["severity"] == "high")
+
+        if risk_score >= 0.70 or high_count >= 2:
+            verdict = "challenged"
+        elif risk_score >= 0.20 or high_count >= 1:
+            verdict = "caution"
+        else:
+            verdict = "cleared"
+
+        confidence_adjustment = round(0.03 - risk_score * 0.35, 3)
+        dissent_and_risks = [f"[{f['seat_id']}:{f['severity']}] {f['argument']}" for f in findings]
+
+        result: dict[str, Any] = {
+            "ok": True,
+            "id": f"council_stress_{uuid.uuid4().hex[:8]}",
+            "slug": slug,
+            "title": title,
+            "mode": eff_mode,
+            "verdict": verdict,
+            "agreement_score": agreement_score,
+            "risk_score": risk_score,
+            "confidence_adjustment": confidence_adjustment,
+            "counter_arguments": findings,
+            "dissent_and_risks": dissent_and_risks,
+            "seats_consulted": seat_ids,
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+            "created_at": time.time(),
+        }
+        self._history.append(result)
+        self._history = self._history[-40:]
+        self._emit(eff_bus, "council.counter_argument.checked", result, priority=Priority.LOW)
+        return result
+
 
 def register_council_tools(registry: ToolRegistry, engine: CouncilEngine | None = None) -> None:
     """Register `council_deliberate(question, mode='consensus')` on `ToolRegistry`."""
