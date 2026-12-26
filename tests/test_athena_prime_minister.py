@@ -454,7 +454,7 @@ def test_athena_rest_routes_directives_and_chamber_chat(tmp_path: Path) -> None:
     r_st = client.get("/api/athena/status")
     assert r_st.status_code == 200
     assert r_st.json()["athena"]["name"] == "Athena"
-    assert r_st.json()["athena"]["max_parallel_per_wave"] == 2
+    assert r_st.json()["athena"]["max_parallel_per_wave"] == 4
 
     r_cfg = client.patch("/api/athena/config", json={"min_review_score": 8.0, "high_watermark": 6})
     assert r_cfg.status_code == 200
@@ -939,5 +939,163 @@ def test_concurrent_worktree_creation_serialized_by_git_worktree_mutex(tmp_path:
     finally:
         for p, br, _sha in created:
             remove_worktree_and_branch(repo, worktree_path=p, branch_name=br, delete_branch=True)
+
+
+def test_athena_4slot_continuous_sliding_pool_backfills_on_run_finish(tmp_path: Path) -> None:
+    from core.bus import Event
+
+    mem = _make_memory(tmp_path)
+    bus = EventBus()
+
+    # Create target files on disk so revalidate_pile_against_head() keeps them open
+    for rel in (
+        "web/src/components/A.tsx",
+        "web/src/components/B.tsx",
+        "core/brain.py",
+        "core/steward.py",
+        "core/indexer.py",
+    ):
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("// stub\n", encoding="utf-8")
+
+    def _seed(fp: str, title: str, prio: int, files: list[str]) -> dict[str, Any]:
+        return mem.upsert_rsi_backlog_item(
+            fingerprint=fp,
+            title=title,
+            problem_statement=title,
+            source="athena_chancellery",
+            priority=prio,
+            suggested_files=files,
+            evidence={
+                "track": "feature",
+                "blueprint": {
+                    "slug": fp,
+                    "title": title,
+                    "problem_statement": title,
+                    "user_value": f"Delivers {title}",
+                    "proposed_architecture": f"Update {', '.join(files)}",
+                    "files_in_scope": files,
+                    "acceptance_criteria": ["Passes"],
+                },
+            },
+        )
+
+    b_fe1 = _seed("fe-one", "FE Panel One", 10, ["web/src/components/A.tsx", "tests/test_fe1.py"])
+    b_fe2 = _seed("fe-two", "FE Panel Two", 9, ["web/src/components/B.tsx", "tests/test_fe2.py"])
+    b_brain1 = _seed("be-brain-1", "Brain Hook One", 9, ["core/brain.py", "tests/test_b1.py"])
+    b_brain2 = _seed("be-brain-2", "Brain Hook Two", 9, ["core/brain.py", "tests/test_b2.py"])
+    b_steward = _seed("be-steward", "Steward Feature", 8, ["core/steward.py", "tests/test_s.py"])
+    b_index = _seed("be-index", "Indexer Feature", 7, ["core/indexer.py", "tests/test_i.py"])
+
+    class _MockMergeQueue:
+        _pending_restart = False
+        _merged_in_batch: list[int] = []
+
+    class _SlidingMockOrchestrator:
+        def __init__(self) -> None:
+            self.config = type("Cfg", (), {"max_concurrent_runs": 5})()
+            self.merge_queue = _MockMergeQueue()
+            self._next_rid = 100
+            self.active: dict[int, dict[str, Any]] = {}
+
+        def active_run_ids(self) -> tuple[int, ...]:
+            return tuple(sorted(self.active.keys()))
+
+        def active_run_count(self) -> int:
+            return len(self.active)
+
+        def active_run_scopes(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "run_id": rid,
+                    "backlog_id": info["backlog_id"],
+                    "files_in_scope": list(info["files_in_scope"]),
+                    "title": info["title"],
+                }
+                for rid, info in self.active.items()
+            ]
+
+        def is_busy(self) -> bool:
+            return bool(self.active)
+
+        async def start_background_run(
+            self,
+            *,
+            precomputed_proposal: RSIProposal | None = None,
+            backlog_id: int | None = None,
+            user_goal: str | None = None,
+            **_kw: Any,
+        ) -> dict[str, Any]:
+            self._next_rid += 1
+            rid = self._next_rid
+            files = tuple(precomputed_proposal.files_in_scope) if precomputed_proposal is not None else ()
+            title = precomputed_proposal.title if precomputed_proposal is not None else str(user_goal or "")
+            self.active[rid] = {"backlog_id": backlog_id, "files_in_scope": files, "title": title}
+            return {"ok": True, "run_id": rid}
+
+    orch = _SlidingMockOrchestrator()
+    pm = AthenaChancelleryDaemon(
+        repo_root=tmp_path,
+        memory=mem,
+        orchestrator=orch,
+        bus=bus,
+        config=AthenaChancelleryConfig(
+            enabled=True,
+            auto_drain=True,
+            auto_summit=False,
+            post_run_topup_delay_s=0.0,
+        ),
+        state_path=tmp_path / "athena_pool.json",
+        summits_path=tmp_path / "summits_pool.jsonl",
+    )
+
+    async def _scenario() -> None:
+        # 1. Fill initial 4 slots: 1 FE (b_fe1) + 3 disjoint BE (b_brain1, b_steward, b_index)
+        r1 = await pm.drain_next_wave(force=False)
+        assert r1["ok"] is True
+        assert r1["active_slots"] == 4
+        assert set(r1["backlog_ids"]) == {b_fe1["id"], b_brain1["id"], b_steward["id"], b_index["id"]}
+
+        # 2. Simulate b_brain1 failing while the other 3 remain active -> immediately backfills b_brain2!
+        brain1_rid = next(rid for rid, info in orch.active.items() if info["backlog_id"] == b_brain1["id"])
+        orch.active.pop(brain1_rid)
+        await pm._on_run_finished(
+            Event(
+                topic="rsi.run.finished",
+                payload={"run_id": brain1_rid, "backlog_id": b_brain1["id"], "status": "failed", "error": "boom"},
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert orch.active_run_count() == 4
+        active_bids = {info["backlog_id"] for info in orch.active.values()}
+        assert b_brain2["id"] in active_bids
+        assert b_fe2["id"] not in active_bids  # FE cap (1) still enforced!
+
+        # 3. Simulate b_fe1 merging while 3 BE runs remain active -> immediately backfills b_fe2!
+        fe1_rid = next(rid for rid, info in orch.active.items() if info["backlog_id"] == b_fe1["id"])
+        orch.active.pop(fe1_rid)
+        await pm._on_run_finished(
+            Event(
+                topic="rsi.run.finished",
+                payload={"run_id": fe1_rid, "backlog_id": b_fe1["id"], "status": "merged"},
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert orch.active_run_count() == 4
+        active_bids2 = {info["backlog_id"] for info in orch.active.values()}
+        assert b_fe2["id"] in active_bids2
+
+        # 4. Hot-swap drain guard: once 4 merges await restart, pause spawning new backfill slots
+        orch.merge_queue._pending_restart = True
+        orch.merge_queue._merged_in_batch = [1, 2, 3, 4]
+        any_rid = next(iter(orch.active.keys()))
+        orch.active.pop(any_rid)
+        r_drain = await pm.drain_next_wave(force=False)
+        assert r_drain["skipped"] is True
+        assert r_drain["reason"] == "draining_for_hotswap"
+
+    asyncio.run(_scenario())
+
 
 

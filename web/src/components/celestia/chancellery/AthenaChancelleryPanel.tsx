@@ -63,8 +63,10 @@ export function AthenaChancelleryPanel({
   }, [data?.darwinian?.athena]);
 
   const active = Boolean(athena?.auto_drain_active);
+  const maxSlots = athena?.max_slots ?? athena?.max_parallel_per_wave ?? 4;
+  const activeSlots = athena?.active_slots ?? athena?.in_progress_count ?? 0;
   const openCount = athena?.open_count ?? data?.darwinian?.open_backlog_count ?? 0;
-  const highWm = athena?.high_watermark ?? 8;
+  const highWm = athena?.high_watermark ?? 10;
   const pileItems = athena?.pile_items || [];
   const recentRsiRuns = data?.darwinian?.recent_rsi_runs || [];
   const recentArena = data?.darwinian?.recent_arena || [];
@@ -132,10 +134,10 @@ export function AthenaChancelleryPanel({
     try {
       const res = await api.athenaDrain();
       if (res.athena) setLocalAthena(res.athena);
-      onNotice("Athena launched a quality-gated 2-wide RSI wave.");
+      onNotice(`Athena filled open sliding pool slots (up to ${maxSlots} parallel).`);
       void refreshOuroboros(true);
     } catch (err) {
-      onNotice(`Wave launch failed: ${err instanceof Error ? err.message : String(err)}`);
+      onNotice(`Slot fill failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -182,7 +184,9 @@ export function AthenaChancelleryPanel({
               athena?.circuit_breaker_tripped
                 ? "BREAKER TRIPPED"
                 : active
-                ? "2-WIDE CHANCELLERY ON"
+                ? activeSlots > 0
+                  ? `${activeSlots}/${maxSlots} SLOTS RUNNING`
+                  : `${maxSlots}-SLOT POOL ON`
                 : "CHANCELLERY PAUSED"
             }
             tone={athena?.circuit_breaker_tripped ? "err" : active ? "ok" : "warn"}
@@ -296,6 +300,26 @@ export function AthenaChancelleryPanel({
               <Gavel className="w-3 h-3 text-[var(--cel-iris)]" />
               {athena?.summit_busy ? "Summit Live..." : "Convene Cabinet"}
             </button>
+            <select
+              aria-label="Max parallel RSI slots"
+              value={maxSlots}
+              disabled={togglingLoop}
+              onChange={(e) => {
+                const next = Number(e.target.value);
+                void patchConfig(
+                  { max_parallel_per_wave: next },
+                  `Athena sliding worker pool set to ${next} parallel slot(s).`
+                );
+              }}
+              className="cel-btn px-2 py-1 text-[11px] font-medium bg-[var(--cel-void)]"
+              title="Maximum concurrent sliding RSI slots (file-disjoint)"
+            >
+              {[1, 2, 3, 4, 5].map((n) => (
+                <option key={n} value={n}>
+                  {n} slot{n === 1 ? "" : "s"}
+                </option>
+              ))}
+            </select>
             <button
               type="button"
               disabled={Boolean(athena?.drainer_busy) || openCount === 0}
@@ -303,7 +327,7 @@ export function AthenaChancelleryPanel({
               className="cel-btn px-2.5 py-1 text-[11px] font-medium"
             >
               <ArrowRight className="w-3 h-3 text-[var(--cel-cyan)]" />
-              Run 2-Wide Wave
+              Fill Slots ({activeSlots}/{maxSlots})
             </button>
             <button
               type="button"
@@ -316,7 +340,9 @@ export function AthenaChancelleryPanel({
                     auto_summit: !active,
                     ...(athena?.circuit_breaker_tripped ? { reset_circuit_breaker: true } : {}),
                   },
-                  active ? "Athena 24/7 Chancellery paused." : "Athena 24/7 Chancellery activated (2-wide quality-gated waves)."
+                  active
+                    ? "Athena 24/7 Chancellery paused."
+                    : `Athena 24/7 Chancellery activated (${maxSlots}-slot continuous sliding pool).`
                 )
               }
               className="cel-btn px-2.5 py-1 text-[11px] font-medium"
