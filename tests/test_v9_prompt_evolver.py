@@ -12,6 +12,7 @@ from core.learning import ExperienceEngine
 from core.prompt_evolver import EVOLVER_DOMAINS, PromptEvolverEngine, register_evolver_tools
 from core.router_intel import RoutingTelemetryEngine
 from core.tools.registry import ToolContext, ToolRegistry
+from core.user_twin import UserTwinEngine
 
 
 @pytest.mark.asyncio
@@ -40,8 +41,9 @@ async def test_prompt_evolver_seeding_evolution_monotonic_guard_rollback_and_too
 
     evolver = PromptEvolverEngine(db_path=tmp_path / "evo.db", bus=bus)
     evolver.initialize()
+    twin = UserTwinEngine(state_path=tmp_path / "twin.json", bus=bus)
     reg = ToolRegistry()
-    register_evolver_tools(reg, evolver)
+    register_evolver_tools(reg, evolver, user_twin=twin)
     ctx = ToolContext(registry=reg, bus=bus)
 
     try:
