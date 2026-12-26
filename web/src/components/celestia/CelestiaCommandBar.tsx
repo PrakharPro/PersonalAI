@@ -127,6 +127,11 @@ export function CelestiaCommandBar() {
     { id: "telemetry", label: "Deck", hint: "Telemetry Deck (Alt+3)" },
   ];
 
+  const isMac =
+    typeof navigator !== "undefined" &&
+    /Mac|iPod|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
+  const paletteKeyLabel = isMac ? "⌘K" : "Ctrl+K";
+
   const handleToggleLeft = () => {
     if (typeof window !== "undefined" && window.innerWidth < 1024) {
       setMobileLeftDrawerOpen(true);
@@ -354,8 +359,9 @@ export function CelestiaCommandBar() {
           <button
             type="button"
             onClick={() => setQuickPaletteOpen(true)}
-            title="Celestia Quick-Switch Palette (Alt+K)"
+            title={`Celestia Quick-Switch Palette (${paletteKeyLabel} · Alt+K)`}
             aria-label="Open Celestia Quick-Switch Palette"
+            aria-keyshortcuts="Control+K Meta+K Alt+K"
             className="h-6 px-2 rounded-[var(--cel-r-control)] border inline-flex items-center gap-1.5 text-[11px] transition hover:bg-[var(--cel-hover)] whitespace-nowrap"
             style={{
               backgroundColor: "var(--cel-deck)",
@@ -368,7 +374,7 @@ export function CelestiaCommandBar() {
               className="font-mono text-[10px]"
               style={{ color: "var(--cel-text-3)" }}
             >
-              Alt+K
+              {paletteKeyLabel}
             </kbd>
           </button>
         </div>

@@ -1,18 +1,7 @@
 import { useEffect } from "react";
 import { useWorkbenchStore } from "../../store";
-import type { CelestiaTab } from "../../types";
+import { resolveCelestiaShortcutAction } from "./celestiaCommandRegistry";
 import { useCelestiaLayoutStore } from "./celestiaLayoutStore";
-
-const MODULE_BY_DIGIT: Record<string, CelestiaTab> = {
-  Digit1: "throne",
-  Digit2: "conclaves",
-  Digit3: "tot",
-  Digit4: "foresight",
-  Digit5: "evolver",
-  Digit6: "arena",
-  Digit7: "ouroboros",
-  Digit8: "parliament",
-};
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -24,96 +13,82 @@ function isEditableTarget(target: EventTarget | null): boolean {
 
 /**
  * Celestia-scoped keyboard shortcuts (active ONLY while CelestiaView is mounted).
- * - Uses e.code (Digit0..Digit7, BracketLeft/Right, KeyK/T/P/C) so shifted symbols and
+ * - Uses e.code (Digit0..Digit8, BracketLeft/Right, KeyK/T/P/C) so shifted symbols and
  *   non-US keyboard layouts never break hotkeys.
+ * - Ctrl/Cmd+K and Alt+K toggle the Celestia Quick-Switch Palette (Ctrl/Cmd+Shift+K is
+ *   reserved for the global Workbench Command Palette).
+ * - Ctrl/Cmd+Shift+1..8 jump directly between Celestia workspace modules.
  * - Guards non-modal shortcuts when typing in editable inputs/textareas/selects.
  * - Explicitly avoids global App.tsx shortcuts and native host hotkeys (Alt+Space, Alt+S).
  */
 export function useCelestiaShortcuts(): void {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const mod = e.ctrlKey || e.metaKey;
       const editable = isEditableTarget(e.target);
+      const inCelestiaDeck =
+        e.target instanceof HTMLElement && Boolean(e.target.closest(".celestia-deck"));
       const layout = useCelestiaLayoutStore.getState();
 
-      // 1. Escape: layered dismiss (works even inside inputs)
-      if (e.key === "Escape") {
-        if (layout.quickPaletteOpen) {
+      const action = resolveCelestiaShortcutAction(e, {
+        editable,
+        quickPaletteOpen: layout.quickPaletteOpen,
+        hasActiveModal: layout.activeModal.kind !== "none",
+        hasMobileDrawer: layout.mobileLeftDrawerOpen || layout.mobileRightDrawerOpen,
+        bottomDrawerOpen: layout.bottomDrawerOpen,
+        inCelestiaDeck,
+      });
+
+      if (!action) return;
+
+      switch (action.type) {
+        case "close_quick_palette":
           e.preventDefault();
           layout.setQuickPaletteOpen(false);
           return;
-        }
-        if (layout.activeModal.kind !== "none") {
+        case "close_modal":
           e.preventDefault();
           layout.setActiveModal({ kind: "none" });
           return;
-        }
-        if (layout.mobileLeftDrawerOpen || layout.mobileRightDrawerOpen) {
+        case "close_mobile_drawers":
           e.preventDefault();
           layout.closeMobileDrawers();
           return;
-        }
-        if (editable && e.target instanceof HTMLElement && e.target.closest(".celestia-deck")) {
-          e.target.blur();
-        }
-        return;
-      }
-
-      // 2. Alt+K: Celestia Quick-Switch Palette (allowed even when focused in an input)
-      if (e.altKey && !mod && !e.shiftKey && e.code === "KeyK") {
-        e.preventDefault();
-        layout.setQuickPaletteOpen(!layout.quickPaletteOpen);
-        return;
-      }
-
-      // All remaining shortcuts are guarded while typing in inputs/textareas/selects
-      if (editable) return;
-
-      // 3. Ctrl/Cmd+Shift+1..7: Jump directly to Celestia module
-      if (mod && e.shiftKey && !e.altKey && MODULE_BY_DIGIT[e.code]) {
-        e.preventDefault();
-        useWorkbenchStore.getState().setCelestiaTab(MODULE_BY_DIGIT[e.code]);
-        return;
-      }
-
-      // 4. Alt-prefixed layout & workspace controls (never Alt+Space or Alt+S)
-      if (e.altKey && !mod && !e.shiftKey) {
-        if (e.code === "Digit1") {
+        case "close_bottom_drawer":
           e.preventDefault();
-          layout.applyPreset("focus");
+          layout.setBottomDrawerOpen(false);
           return;
-        }
-        if (e.code === "Digit2") {
+        case "blur_editable":
+          if (e.target instanceof HTMLElement) e.target.blur();
+          return;
+        case "toggle_quick_palette":
           e.preventDefault();
-          layout.applyPreset("command");
+          layout.setQuickPaletteOpen(!layout.quickPaletteOpen);
           return;
-        }
-        if (e.code === "Digit3") {
+        case "switch_tab":
           e.preventDefault();
-          layout.applyPreset("telemetry");
+          useWorkbenchStore.getState().setCelestiaTab(action.tab);
           return;
-        }
-        if (e.code === "Digit0") {
+        case "apply_preset":
+          e.preventDefault();
+          layout.applyPreset(action.preset);
+          return;
+        case "reset_layout":
           e.preventDefault();
           layout.resetLayout();
           return;
-        }
-        if (e.code === "BracketLeft") {
+        case "cycle_left_dock":
           e.preventDefault();
           layout.cycleLeftDock();
           return;
-        }
-        if (e.code === "BracketRight") {
+        case "toggle_right_inspector":
           e.preventDefault();
           layout.toggleRightInspector();
           return;
-        }
-        if (e.code === "KeyT") {
+        case "toggle_bottom_drawer":
           e.preventDefault();
           layout.toggleBottomDrawer();
           return;
-        }
-        if (e.code === "KeyC") {
+        case "open_chamber": {
           e.preventDefault();
           const wb = useWorkbenchStore.getState();
           const entity = wb.activeChamberEntity || layout.selectedShadeId || "heavenly_principles";
@@ -121,7 +96,7 @@ export function useCelestiaShortcuts(): void {
           layout.openChamberFor(entity, "inspector");
           return;
         }
-        if (e.code === "KeyP") {
+        case "toggle_split": {
           e.preventDefault();
           if (layout.pinnedSplit.kind !== "none") {
             layout.clearSplit();
@@ -142,6 +117,7 @@ export function useCelestiaShortcuts(): void {
               layout.pinSplit({ kind: "chamber", targetId: entity });
             }
           }
+          return;
         }
       }
     };

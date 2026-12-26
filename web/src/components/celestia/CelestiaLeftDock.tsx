@@ -166,7 +166,7 @@ export function CelestiaLeftDock({ compact, width, isMobileDrawer = false }: Cel
           <button
             type="button"
             onClick={() => setQuickPaletteOpen(true)}
-            title="Celestia Quick-Switch Palette (Alt+K)"
+            title="Celestia Quick-Switch Palette (Ctrl+K / Alt+K)"
             aria-label="Quick-Switch Palette"
             className="w-8 h-7 rounded-[var(--cel-r-control)] inline-flex items-center justify-center transition hover:bg-[var(--cel-hover)]"
             style={{ color: "var(--cel-text-3)" }}

@@ -75,6 +75,7 @@ export interface CelestiaLayoutStore extends CelestiaWorkspaceLayoutPrefs {
   isResizing: boolean;
   mobileLeftDrawerOpen: boolean;
   mobileRightDrawerOpen: boolean;
+  selectedTelemetryOpId: string | null;
 
   // Layout actions
   applyPreset: (preset: CelestiaLayoutPreset) => void;
@@ -111,6 +112,8 @@ export interface CelestiaLayoutStore extends CelestiaWorkspaceLayoutPrefs {
   setMobileLeftDrawerOpen: (open: boolean) => void;
   setMobileRightDrawerOpen: (open: boolean) => void;
   closeMobileDrawers: () => void;
+  openTelemetryForOp: (opId: string) => void;
+  clearSelectedTelemetryOp: () => void;
 }
 
 export interface ResizeHandleProps {

@@ -80,6 +80,14 @@ export function CelestiaView() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
+  // Close Quick-Switch Palette on unmount so leaving Celestia never leaves stale open state
+  useEffect(
+    () => () => {
+      useCelestiaLayoutStore.getState().setQuickPaletteOpen(false);
+    },
+    []
+  );
+
   // Hydrate live/recent backend jobs + baseline Pantheon state on mount
   useEffect(() => {
     void resyncCelestiaJobs?.();
@@ -262,7 +270,7 @@ export function CelestiaView() {
 
   return (
     <div
-      className="celestia-deck flex-1 flex flex-col min-h-0 h-full overflow-hidden"
+      className="celestia-deck relative flex-1 flex flex-col min-h-0 h-full overflow-hidden"
       data-celestia-density={density}
       data-celestia-resizing={isResizing ? "true" : undefined}
     >
@@ -295,8 +303,6 @@ export function CelestiaView() {
           data-celestia-region="main-stage"
           className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden"
         >
-          <CelestiaActiveOpsStrip />
-
           <div ref={splitStageRef} className="flex-1 flex min-w-0 min-h-0 overflow-hidden">
             {/* Primary Workstage */}
             <div
@@ -403,8 +409,9 @@ export function CelestiaView() {
         )}
       </div>
 
-      {/* Region E: Bottom Live Telemetry & Operations Drawer */}
+      {/* Region E: Slide-Out Live Telemetry Drawer + Persistent Bottom Active Ops Strip */}
       <CelestiaTelemetryDrawer maxHeight={drawerMaxHeight} />
+      <CelestiaActiveOpsStrip />
 
       {/* Region F: Quick-Switch Palette & Consolidated Tribunal Modals */}
       <CelestiaQuickPalette />
