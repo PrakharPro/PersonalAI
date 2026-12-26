@@ -28,6 +28,11 @@ from core.shade_memory.conversation_tracks import (
     record_sovereign_memory_entry,
     serialize_chamber_conversations,
 )
+from core.shade_memory.memory_tracks import (
+    ShadeMemoryTrack,
+    normalize_shade_memory_track,
+)
+from core.shade_memory.persona_prompts import build_shade_persona_prompt
 from core.token_budget import (
     BudgetDecision,
     ThrottleLevel,
@@ -2184,6 +2189,7 @@ class HeavenlyPrinciples:
                     "summary": "Seated upon the Throne of Celestia.",
                 }
             ],
+            "memory_track": normalize_shade_memory_track(sid, None),
             "stats": {
                 "invocations": 0,
                 "successes": 0,
@@ -2354,6 +2360,7 @@ class HeavenlyPrinciples:
                                     base["bonds"][other_id] = _clamp(inc["bonds"][other_id], -100, 100)
                         if isinstance(inc.get("memories"), list):
                             base["memories"] = [dict(m) for m in inc["memories"] if isinstance(m, dict)][:MAX_MEMORIES_PER_SHADE]
+                        base["memory_track"] = normalize_shade_memory_track(sid, inc.get("memory_track"))
                         if isinstance(inc.get("stats"), dict):
                             for sk, sv in inc["stats"].items():
                                 base["stats"][sk] = int(sv or 0)
@@ -2572,6 +2579,52 @@ class HeavenlyPrinciples:
             ts=_now_iso(),
             max_memories=MAX_MEMORIES_PER_SHADE,
         )
+
+    def get_shade_memory_track(self, shade_id: str) -> ShadeMemoryTrack:
+        canon = self.resolve_shade_alias(shade_id)
+        if not canon:
+            raise ValueError(f"Unknown shade_id: {shade_id!r}")
+        with self._lock:
+            raw = self._shades[canon].get("memory_track")
+            return ShadeMemoryTrack.from_dict(canon, raw if isinstance(raw, Mapping) else None)
+
+    def update_shade_memory_track(
+        self,
+        shade_id: str,
+        track: ShadeMemoryTrack,
+        *,
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        canon = self.resolve_shade_alias(shade_id)
+        if not canon:
+            raise ValueError(f"Unknown shade_id: {shade_id!r}")
+        serialized = normalize_shade_memory_track(canon, track.to_dict())
+        with self._lock:
+            self._shades[canon]["memory_track"] = serialized
+            if persist:
+                self._persist_locked()
+        return serialized
+
+    def get_shade_persona_prompt(
+        self,
+        shade_id: str,
+        context: Mapping[str, Any] | None = None,
+    ) -> str:
+        canon = self.resolve_shade_alias(shade_id)
+        if not canon:
+            raise ValueError(f"Unknown shade_id: {shade_id!r}")
+        with self._lock:
+            sh = self._shades[canon]
+            track = ShadeMemoryTrack.from_dict(
+                canon,
+                sh.get("memory_track") if isinstance(sh.get("memory_track"), Mapping) else None,
+            )
+            prompt_block, chosen_tone = build_shade_persona_prompt(
+                canon, track, shade_state=sh, context=context
+            )
+            track.last_dialogue_tone = chosen_tone
+            sh["memory_track"] = track.to_dict()
+            return prompt_block
 
     def _append_edict_locked(
         self,
@@ -3086,6 +3139,7 @@ class HeavenlyPrinciples:
         requester: str = "user",
         active_rival: str | None = None,
         include_volatile_context: bool = True,
+        conclave_context: Mapping[str, Any] | None = None,
     ) -> str:
         """Build a full, isolated system-role identity prompt for The Heavenly Principles or a Living Shade."""
         canon = self.resolve_entity_id(entity_id) or "heavenly_principles"
@@ -3370,6 +3424,12 @@ class HeavenlyPrinciples:
                 "",
                 "[YOUR PERSONAL MEMORIES]",
                 *(mem_lines or ["- Seated upon the Throne of Celestia."]),
+                "",
+                self.get_shade_persona_prompt(
+                    canon,
+                    context=conclave_context
+                    or {"topic": task, "requester": requester, "active_rival": active_rival},
+                ),
                 "",
                 "[FREE-WILL AGENCY & STANCE PROTOCOL]",
                 f"- Speaking to: {req_label}",
