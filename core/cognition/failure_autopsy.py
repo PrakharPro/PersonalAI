@@ -8,6 +8,8 @@ import threading
 import time
 from typing import Any
 
+from core.synapses import recall_autopsy_hook
+
 _ERROR_TYPE_RE = re.compile(
     r"\b(ModuleNotFoundError|FileNotFoundError|PermissionError|TimeoutError|"
     r"AssertionError|JSONDecodeError|AttributeError|ConnectionError|"
@@ -108,31 +110,7 @@ class FailureSignature:
     normalized_message: str
     trigger_pattern: str
     raw_sample: str
-
-
-def extract_failure_signature(error: Mapping[str, Any] | str) -> FailureSignature:
-    """Normalize a raw tool error record or message into a deterministic FailureSignature."""
-    if isinstance(error, Mapping):
-        tool_name = str(error.get("tool") or error.get("tool_name") or "unknown_tool").strip() or "unknown_tool"
-        raw_msg = str(error.get("error") or error.get("message") or error.get("stderr") or error.get("output") or "").strip()
-        if not raw_msg and isinstance(error.get("args"), Mapping):
-            raw_msg = str(error["args"])
-    else:
-        tool_name = "unknown_tool"
-        raw_msg = str(error or "").strip()
-
-    error_type = _classify_error_type(raw_msg)
-    normalized = _normalize_message(raw_msg) or error_type
-    trigger_pattern = _extract_trigger_pattern(raw_msg, normalized, error_type)
-    digest_src = f"{tool_name.lower()}|{error_type}|{normalized.lower()}"
-    return FailureSignature(
-        signature_id=hashlib.sha1(digest_src.encode("utf-8", errors="replace")).hexdigest()[:12],
-        tool_name=tool_name,
-        error_type=error_type,
-        normalized_message=normalized,
-        trigger_pattern=trigger_pattern,
-        raw_sample=raw_msg[:300],
-    )
+    recall_trace: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -151,6 +129,7 @@ class AvoidanceRule:
     status: str = "active"
     created_at: float = field(default_factory=time.time)
     last_seen_at: float = field(default_factory=time.time)
+    recall_trace: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.token_cost <= 0:
@@ -190,6 +169,7 @@ class AvoidanceRule:
             "status": self.status,
             "created_at": self.created_at,
             "last_seen_at": self.last_seen_at,
+            "recall_trace": self.recall_trace,
         }
 
 
@@ -216,15 +196,58 @@ class FailureAutopsyEngine:
         rent_grace_period: int = 3,
         min_roi: float = 0.1,
         max_active_rules: int = 8,
+        recall_engine: Any = None,
     ) -> None:
         self.rent_grace_period = max(1, int(rent_grace_period))
         self.min_roi = max(0.0, float(min_roi))
         self.max_active_rules = max(1, int(max_active_rules))
+        self._recall_engine = recall_engine
         self._lock = threading.RLock()
         self._rules: dict[str, AvoidanceRule] = {}
 
+    def extract_failure_signature(
+        self,
+        error: Mapping[str, Any] | str,
+        *,
+        recall_engine: Any = None,
+    ) -> FailureSignature:
+        """Normalize a raw tool error into a FailureSignature linked with a temporal recall trace."""
+        if isinstance(error, Mapping):
+            tool_name = str(error.get("tool") or error.get("tool_name") or "unknown_tool").strip() or "unknown_tool"
+            raw_msg = str(error.get("error") or error.get("message") or error.get("stderr") or error.get("output") or "").strip()
+            if not raw_msg and isinstance(error.get("args"), Mapping):
+                raw_msg = str(error["args"])
+        else:
+            tool_name = "unknown_tool"
+            raw_msg = str(error or "").strip()
+
+        error_type = _classify_error_type(raw_msg)
+        normalized = _normalize_message(raw_msg) or error_type
+        trigger_pattern = _extract_trigger_pattern(raw_msg, normalized, error_type)
+        digest_src = f"{tool_name.lower()}|{error_type}|{normalized.lower()}"
+        signature_id = hashlib.sha1(digest_src.encode("utf-8", errors="replace")).hexdigest()[:12]
+        recall_trace = recall_autopsy_hook.attach_recall_to_autopsy(
+            {
+                "signature_id": signature_id,
+                "tool_name": tool_name,
+                "error_type": error_type,
+                "trigger_pattern": trigger_pattern,
+                "normalized_message": normalized,
+            },
+            recall_engine=recall_engine if recall_engine is not None else self._recall_engine,
+        )
+        return FailureSignature(
+            signature_id=signature_id,
+            tool_name=tool_name,
+            error_type=error_type,
+            normalized_message=normalized,
+            trigger_pattern=trigger_pattern,
+            raw_sample=raw_msg[:300],
+            recall_trace=recall_trace,
+        )
+
     def record_failure(self, error: Mapping[str, Any] | str) -> AvoidanceRule:
-        sig = extract_failure_signature(error)
+        sig = self.extract_failure_signature(error)
         rule_id = f"avoid_{sig.signature_id}"
         now = time.time()
         with self._lock:
@@ -232,6 +255,8 @@ class FailureAutopsyEngine:
             if existing is not None:
                 existing.occurrences += 1
                 existing.last_seen_at = now
+                if sig.recall_trace.get("matched_count", 0) > 0:
+                    existing.recall_trace = sig.recall_trace
                 if existing.status == "pruned":
                     existing.status = "active"
                     existing.times_injected = 0
@@ -248,6 +273,7 @@ class FailureAutopsyEngine:
                 occurrences=1,
                 created_at=now,
                 last_seen_at=now,
+                recall_trace=sig.recall_trace,
             )
             self._rules[rule_id] = rule
             return rule
@@ -326,6 +352,15 @@ class FailureAutopsyEngine:
 
 
 _DEFAULT_ENGINE = FailureAutopsyEngine()
+
+
+def extract_failure_signature(
+    error: Mapping[str, Any] | str,
+    *,
+    recall_engine: Any = None,
+) -> FailureSignature:
+    """Normalize a raw tool error record or message into a deterministic FailureSignature."""
+    return _DEFAULT_ENGINE.extract_failure_signature(error, recall_engine=recall_engine)
 
 
 def analyze_and_score_rules(
