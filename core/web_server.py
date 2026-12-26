@@ -8413,6 +8413,35 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
+    async def api_celestia_throne_summonable_shades(request: Request) -> JSONResponse:
+        conclave = _get_shade_conclave(wctx)
+        if conclave is None:
+            return JSONResponse({"ok": False, "error": "ShadeConclaveManager unavailable"}, status_code=503)
+        conclave_id = str(request.query_params.get("conclave_id") or "").strip() or None
+        return JSONResponse(_to_jsonable(conclave.list_summonable_shades(conclave_id=conclave_id)))
+
+    async def api_celestia_throne_summon_ritual(request: Request) -> JSONResponse:
+        conclave = _get_shade_conclave(wctx)
+        if conclave is None:
+            return JSONResponse({"ok": False, "error": "ShadeConclaveManager unavailable"}, status_code=503)
+        body = await _json_body(request)
+        shade_id = str(body.get("shade_id") or "").strip()
+        if not shade_id:
+            return JSONResponse({"ok": False, "error": "shade_id is required"}, status_code=400)
+        conclave_id = str(body.get("conclave_id") or "").strip() or None
+        reason = str(body.get("reason") or "").strip()
+        try:
+            res = conclave.summon_shade(shade_id, conclave_id=conclave_id, reason=reason)
+            res["roster"] = conclave.list_summonable_shades(conclave_id=res["conclave_id"])
+            return JSONResponse(_to_jsonable(res))
+        except LookupError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
+        except ValueError as exc:
+            msg = str(exc)
+            low = msg.lower()
+            code = 409 if any(k in low for k in ("cooldown", "insufficient", "exiled", "already attending")) else 400
+            return JSONResponse({"ok": False, "error": msg}, status_code=code)
+
     async def api_shades_decree(request: Request) -> JSONResponse:
         hp = _get_heavenly_principles(wctx)
         if hp is None:
@@ -9347,6 +9376,10 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/shades/{shade_id}/invoke", api_shades_invoke, methods=["POST"]),
         Route("/api/celestia/shade/{shade_id}/conclaves", api_celestia_shade_conclaves, methods=["GET"]),
         Route("/api/celestia/shade/{shade_id}/influence", api_celestia_shade_influence, methods=["GET"]),
+        Route("/celestia/throne/summonable-shades", api_celestia_throne_summonable_shades, methods=["GET"]),
+        Route("/celestia/throne/summon-ritual", api_celestia_throne_summon_ritual, methods=["POST"]),
+        Route("/api/celestia/throne/summonable-shades", api_celestia_throne_summonable_shades, methods=["GET"]),
+        Route("/api/celestia/throne/summon-ritual", api_celestia_throne_summon_ritual, methods=["POST"]),
         Route("/api/celestia/autonomy/status", api_celestia_autonomy_status, methods=["GET"]),
         Route("/api/celestia/autonomy/config", api_celestia_autonomy_config, methods=["PATCH"]),
         Route("/api/celestia/autonomy/oversight", api_celestia_autonomy_oversight, methods=["POST"]),
