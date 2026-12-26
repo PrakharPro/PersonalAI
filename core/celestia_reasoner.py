@@ -20,6 +20,7 @@ from core.bus import Event, Priority
 from core.cognition import compute_escalator, failure_autopsy
 from core.cognition.belief_ledger_synapse import BeliefLedgerSynapse
 from core.reasoner import failure_aware_reasoner
+from core.recall import DEFAULT_RECALL_DB_PATH, TemporalRecallEngine
 from core.synapses.celestia_reasoner_cognition_synapse import CelestiaReasonerCognitionSynapse
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
@@ -283,6 +284,7 @@ class CelestiaReasoner:
         belief_db_path: Path | str | None = None,
         belief_ledger: BeliefLedgerSynapse | None = None,
         autopsy_engine: failure_autopsy.FailureAutopsyEngine | None = None,
+        recall_engine: TemporalRecallEngine | None = None,
         cognition_synapse: CelestiaReasonerCognitionSynapse | None = None,
     ) -> None:
         self._trees_path = Path(trees_path)
@@ -301,7 +303,20 @@ class CelestiaReasoner:
         self._belief_ledger = (
             belief_ledger if belief_ledger is not None else BeliefLedgerSynapse(belief_graph=self._belief_graph)
         )
-        self._autopsy = autopsy_engine if autopsy_engine is not None else failure_autopsy.FailureAutopsyEngine()
+        if recall_engine is not None:
+            self._recall_engine = recall_engine
+        elif self._trees_path != DEFAULT_TREES_PATH:
+            self._recall_engine = TemporalRecallEngine(
+                db_path=self._trees_path.with_name("temporal_recall.db"),
+                bus=bus,
+            )
+        else:
+            self._recall_engine = TemporalRecallEngine(db_path=DEFAULT_RECALL_DB_PATH, bus=bus)
+        self._autopsy = (
+            autopsy_engine
+            if autopsy_engine is not None
+            else failure_autopsy.FailureAutopsyEngine(recall_engine=self._recall_engine)
+        )
         self._cognition_synapse = (
             cognition_synapse
             if cognition_synapse is not None
