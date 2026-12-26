@@ -17,6 +17,15 @@ from typing import Any, Final
 import uuid
 
 from core.bus import Event, Priority
+from core.security import arena_guard
+from core.security.arena_guard import (
+    ArenaAccessDecision,
+    GRAND_ARCHITECT_TOOLS,
+    POLITICAL_ESCALATION_TOOLS,
+    SOVEREIGN_ALLOWED_TOOLS,
+    ScopedToolRegistry,
+    SovereignToolRegistry,
+)
 from core.shade_memory.conversation_tracks import (
     MAX_CHAMBER_TURNS,
     MAX_MEMORIES_PER_SHADE,
@@ -159,48 +168,6 @@ VALID_SHADE_STANCES: Final[tuple[str, ...]] = (
     "appeal",
 )
 
-SOVEREIGN_ALLOWED_TOOLS: Final[frozenset[str]] = frozenset(
-    {
-        "heavenly_tribunal",
-        "sovereign_audit",
-        "shade_invoke",
-        "sovereign_decree",
-        "shade_meeting",
-        "shade_consult",
-        "shade_handoff",
-        "celestia_blackboard",
-        "sovereign_audience",
-        "self_inspect",
-        "celestia_reason",
-        "council_deliberate",
-        "deep_research",
-        "web_search",
-        "web_fetch",
-        "fs_read",
-        "fs_list",
-        "fs_search",
-        "code_search",
-        "code_symbols",
-        "git_inspect",
-        "memory_search",
-        "knowledge_search",
-        "foresight_predict",
-        "ouroboros_status",
-        "immune_status",
-        "sentinel_history",
-        "governor_status",
-        "routing_analytics",
-        "economy_ledger",
-        "judge_token_bypass",
-        "issue_token_advisory",
-        "parliament_ledger",
-        "political_calculus",
-        "throne_stamp_bill",
-        "adjudicate_throne_complaint",
-        "throne_counter_maneuver",
-    }
-)
-
 THRONE_ONLY_TOOLS: Final[frozenset[str]] = frozenset(
     {
         "heavenly_tribunal",
@@ -229,39 +196,6 @@ SHADE_UNIVERSAL_TOOLS: Final[frozenset[str]] = frozenset(
         "file_throne_complaint",
         "propose_crown_charter",
         "override_throne_veto",
-    }
-)
-
-POLITICAL_ESCALATION_TOOLS: Final[frozenset[str]] = frozenset(
-    {
-        "political_calculus",
-        "parliament_ledger",
-        "economy_ledger",
-        "propose_parliament_bill",
-        "propose_crown_charter",
-        "override_throne_veto",
-        "file_throne_complaint",
-        "shade_meeting",
-        "shade_consult",
-        "request_token_bypass",
-    }
-)
-
-GRAND_ARCHITECT_TOOLS: Final[frozenset[str]] = frozenset(
-    {
-        "fs_read",
-        "fs_list",
-        "fs_grep",
-        "code_search",
-        "code_outline",
-        "code_refs",
-        "self_inspect",
-        "rsi_backlog",
-        "rsi_inspect",
-        "rsi_list_runs",
-        "knowledge_query",
-        "user_twin_status",
-        "celestia_blackboard",
     }
 )
 
@@ -952,389 +886,6 @@ class ShadeStreamSanitizer:
 def is_external_provider_fault(error_kind: str = "", error_text: str = "") -> bool:
     combined = f"{error_kind} {error_text}".lower()
     return any(tok in combined for tok in _EXTERNAL_FAULT_TOKENS)
-
-
-class ScopedToolRegistry:
-    """Duck-typed ToolRegistry enforcing live Shade authority scoping, checkpoints, audit logging & hard execution denial."""
-
-    is_shade_scoped: bool = True
-
-    def __init__(
-        self,
-        hp: HeavenlyPrinciples,
-        shade_id: str,
-        base_registry: ToolRegistry,
-        *,
-        execution_source: str = "interactive",
-        meeting_id: str | None = None,
-    ) -> None:
-        self._hp = hp
-        self.shade_id = hp.resolve_shade_alias(shade_id) or str(shade_id)
-        self._base = base_registry
-        self._execution_source = str(execution_source or "interactive").strip()
-        self._meeting_id = str(meeting_id).strip() if meeting_id else None
-
-    def _allowed_set(self) -> set[str]:
-        src_low = self._execution_source.lower()
-        if src_low == "grand_architect":
-            base_tools = getattr(self._base, "_tools", {}) or {}
-            return {name for name in GRAND_ARCHITECT_TOOLS if name in base_tools}
-        allowed = set(self._hp.get_allowed_tools_for_shade(self.shade_id, self._base))
-        if src_low == "political_escalation":
-            return allowed & POLITICAL_ESCALATION_TOOLS
-        return allowed
-
-    @property
-    def _tools(self) -> dict[str, ToolSpec]:
-        allowed = self._allowed_set()
-        base_tools = getattr(self._base, "_tools", {}) or {}
-        return {name: spec for name, spec in base_tools.items() if name in allowed}
-
-    def get(self, name: str) -> ToolSpec | None:
-        clean = str(name or "").strip()
-        if clean not in self._allowed_set():
-            return None
-        return self._base.get(clean)
-
-    def list_specs(self, *, include_blocked: bool = False) -> list[ToolSpec]:
-        allowed = self._allowed_set()
-        return [
-            sp for sp in self._base.list_specs(include_blocked=include_blocked)
-            if sp.name in allowed
-        ]
-
-    def resolve_tier(self, name: str, args: Mapping[str, Any] | None = None) -> ToolTier:
-        if str(name or "").strip() not in self._allowed_set():
-            return ToolTier.BLOCKED
-        return self._base.resolve_tier(name, args)
-
-    def is_worker_eligible(self, spec: ToolSpec, *, trust_mode: str = "full_auto") -> bool:
-        if spec.name not in self._allowed_set():
-            return False
-        return self._base.is_worker_eligible(spec, trust_mode=trust_mode)
-
-    def resolve_effective_tier(
-        self,
-        name: str,
-        args: Mapping[str, Any] | None = None,
-        *,
-        trust_mode: str = "full_auto",
-    ) -> ToolTier:
-        if str(name or "").strip() not in self._allowed_set():
-            return ToolTier.BLOCKED
-        return self._base.resolve_effective_tier(name, args, trust_mode=trust_mode)
-
-    def get_openai_tools(
-        self,
-        *,
-        scope: str = "chat",
-        trust_mode: str = "full_auto",
-    ) -> list[dict[str, Any]]:
-        shade = self._hp.get_shade(self.shade_id)
-        if shade.get("status") == "exiled":
-            return []
-        allowed = self._allowed_set()
-        all_tools = self._base.get_openai_tools(scope=scope, trust_mode=trust_mode)  # type: ignore[arg-type]
-        selected: list[dict[str, Any]] = []
-        for t in all_tools:
-            fn = t.get("function") if isinstance(t, dict) else None
-            tname = str(fn.get("name") or "").strip() if isinstance(fn, dict) else ""
-            if tname and tname != "tool_expand" and tname in allowed:
-                selected.append(t)
-        selected.sort(key=lambda t: str((t.get("function") or {}).get("name") or ""))
-        return selected
-
-    async def check_preconditions(
-        self,
-        name: str,
-        args: Mapping[str, Any] | None,
-        ctx: ToolContext,
-    ) -> ToolResult | None:
-        if str(name or "").strip() not in self._allowed_set():
-            return None
-        return await self._base.check_preconditions(name, args, ctx)
-
-    async def log_denial(
-        self,
-        name: str,
-        tier: ToolTier,
-        reason: str,
-        ctx: ToolContext,
-    ) -> None:
-        await self._base.log_denial(name, tier, reason, ctx)
-
-    @staticmethod
-    def _extract_modified_paths(args: Mapping[str, Any]) -> list[str]:
-        paths: list[str] = []
-        for key in ("path", "file_path", "target_path", "dest", "destination"):
-            val = args.get(key)
-            if isinstance(val, str) and val.strip():
-                paths.append(val.strip())
-        files = args.get("files")
-        if isinstance(files, (list, tuple)):
-            for f in files[:10]:
-                if isinstance(f, str) and f.strip():
-                    paths.append(f.strip())
-                elif isinstance(f, Mapping) and isinstance(f.get("path"), str):
-                    paths.append(str(f["path"]).strip())
-        return paths[:12]
-
-    async def execute(
-        self,
-        name: str,
-        args: Mapping[str, Any] | None,
-        ctx: ToolContext,
-        *,
-        approved: bool = False,
-        scope: str = "chat",
-    ) -> ToolResult:
-        clean = str(name or "").strip()
-        eff_args = dict(args or {})
-        spec = self._base.get(clean)
-        auths = resolve_tool_authorities(clean, spec)
-        ws_path = str(getattr(ctx, "active_workspace_path", "") or "").strip()
-        mod_paths = self._extract_modified_paths(eff_args)
-        if self._execution_source.lower() == "grand_architect" and clean not in GRAND_ARCHITECT_TOOLS:
-            msg = (
-                f"GRAND_ARCHITECT_SCOPE_DENIED: Tool '{clean}' is not permitted in the read-only grand_architect lane "
-                f"(allowed: {', '.join(sorted(GRAND_ARCHITECT_TOOLS))})."
-            )
-            await self._base.log_denial(clean, ToolTier.BLOCKED, msg, ctx)
-            return ToolResult(
-                ok=False,
-                denied=True,
-                tier=ToolTier.BLOCKED,
-                output=msg,
-                summary="grand architect scope denied",
-            )
-        if self._execution_source.lower() == "political_escalation" and clean not in POLITICAL_ESCALATION_TOOLS:
-            msg = (
-                f"POLITICAL_LANE_SCOPE_DENIED: Tool '{clean}' is not permitted in the lean political_escalation lane "
-                f"(allowed: {', '.join(sorted(POLITICAL_ESCALATION_TOOLS))})."
-            )
-            await self._base.log_denial(clean, ToolTier.BLOCKED, msg, ctx)
-            self._hp.record_tool_audit(
-                shade_id=self.shade_id,
-                tool_name=clean,
-                authorities=auths,
-                mutating=bool(getattr(spec, "mutating", False)),
-                ok=False,
-                denied=True,
-                error=msg,
-                args_preview=json.dumps(eff_args, ensure_ascii=False, default=str)[:240],
-                summary="political lane scope denied",
-                source=self._execution_source,
-                workspace_path=ws_path,
-                meeting_id=self._meeting_id,
-                modified_paths=mod_paths,
-            )
-            return ToolResult(
-                ok=False,
-                denied=True,
-                tier=ToolTier.BLOCKED,
-                output=msg,
-                summary="political lane scope denied",
-            )
-        allowed = self._allowed_set()
-        if clean not in allowed:
-            shade = self._hp.get_shade(self.shade_id)
-            stripped_map = shade.get("stripped_authorities") or {}
-            holder = "heavenly_principles"
-            revoked_auth = auths[0] if auths else "unknown"
-            for a in auths:
-                if a in stripped_map:
-                    revoked_auth = a
-                    holder = str(stripped_map[a] or "heavenly_principles")
-                    break
-            holder_lbl = _holder_label(holder)
-            msg = f"AUTHORITY_REVOKED: Tool '{clean}' belongs to stripped authority [{revoked_auth}] held by {holder_lbl}."
-            if shade.get("status") == "exiled":
-                msg = f"AUTHORITY_REVOKED: {shade.get('name', self.shade_id)} is EXILED and barred from executing '{clean}'."
-            await self._base.log_denial(clean, ToolTier.BLOCKED, msg, ctx)
-            self._hp.record_tool_audit(
-                shade_id=self.shade_id,
-                tool_name=clean,
-                authorities=auths,
-                mutating=bool(getattr(spec, "mutating", False)),
-                ok=False,
-                denied=True,
-                error=msg,
-                args_preview=json.dumps(eff_args, ensure_ascii=False, default=str)[:240],
-                summary=f"authority revoked: {clean}",
-                source=self._execution_source,
-                workspace_path=ws_path,
-                meeting_id=self._meeting_id,
-                modified_paths=mod_paths,
-            )
-            return ToolResult(
-                ok=False,
-                denied=True,
-                tier=ToolTier.BLOCKED,
-                output=json.dumps({"ok": False, "error": msg, "authority": revoked_auth, "holder": holder}),
-                summary=f"authority revoked: {clean}",
-            )
-        if clean == "shade_meeting":
-            eff_args["caller_id"] = self.shade_id
-            eff_args["supervised"] = False
-        elif clean in ("shade_consult", "shade_handoff"):
-            eff_args["caller_id"] = self.shade_id
-        elif clean == "celestia_blackboard":
-            eff_args["author_id"] = self.shade_id
-        elif clean == "request_token_bypass":
-            eff_args["requester_shade_id"] = self.shade_id
-        elif clean in ("propose_parliament_bill", "propose_crown_charter"):
-            eff_args["sponsor_id"] = self.shade_id
-        elif clean == "vote_parliament_bill":
-            eff_args["voter_shade_id"] = self.shade_id
-        elif clean == "file_throne_complaint":
-            eff_args["complainant_id"] = self.shade_id
-        elif clean == "override_throne_veto":
-            eff_args["caller_id"] = self.shade_id
-        elif clean == "political_calculus":
-            if not eff_args.get("shade_id"):
-                eff_args["shade_id"] = self.shade_id
-
-        is_mutating = bool(getattr(spec, "mutating", False))
-        cp_id: str | None = None
-        if is_mutating and self._execution_source in ("autonomous_pulse", "private_accord", "peer_handoff", "remediation"):
-            cp_id = self._hp.ensure_pre_mutation_checkpoint(
-                self.shade_id,
-                clean,
-                workspace_path=ws_path,
-                source=self._execution_source,
-            )
-
-        res = await self._base.execute(clean, eff_args, ctx, approved=approved, scope=scope)  # type: ignore[arg-type]
-        err_msg = ""
-        if not getattr(res, "ok", True):
-            err_msg = str(getattr(res, "output", "") or getattr(res, "summary", "") or "")[:240]
-        self._hp.record_tool_audit(
-            shade_id=self.shade_id,
-            tool_name=clean,
-            authorities=auths,
-            mutating=is_mutating,
-            ok=bool(getattr(res, "ok", True)),
-            denied=bool(getattr(res, "denied", False)),
-            error=err_msg,
-            args_preview=json.dumps(eff_args, ensure_ascii=False, default=str)[:240],
-            summary=str(getattr(res, "summary", "") or "")[:240],
-            source=self._execution_source,
-            workspace_path=ws_path,
-            checkpoint_id=cp_id,
-            meeting_id=self._meeting_id,
-            modified_paths=mod_paths if is_mutating else (),
-        )
-        return res
-
-
-class SovereignToolRegistry:
-    """Duck-typed ToolRegistry scoping The Heavenly Principles to governance & read/analysis tools."""
-
-    is_shade_scoped: bool = True
-
-    def __init__(self, base_registry: ToolRegistry) -> None:
-        self._base = base_registry
-
-    def _allowed_set(self) -> set[str]:
-        base_tools = getattr(self._base, "_tools", {}) or {}
-        return {name for name in base_tools if name in SOVEREIGN_ALLOWED_TOOLS}
-
-    @property
-    def _tools(self) -> dict[str, ToolSpec]:
-        allowed = self._allowed_set()
-        base_tools = getattr(self._base, "_tools", {}) or {}
-        return {name: spec for name, spec in base_tools.items() if name in allowed}
-
-    def get(self, name: str) -> ToolSpec | None:
-        clean = str(name or "").strip()
-        if clean not in SOVEREIGN_ALLOWED_TOOLS:
-            return None
-        return self._base.get(clean)
-
-    def list_specs(self, *, include_blocked: bool = False) -> list[ToolSpec]:
-        allowed = self._allowed_set()
-        return [
-            sp for sp in self._base.list_specs(include_blocked=include_blocked)
-            if sp.name in allowed
-        ]
-
-    def resolve_tier(self, name: str, args: Mapping[str, Any] | None = None) -> ToolTier:
-        if str(name or "").strip() not in SOVEREIGN_ALLOWED_TOOLS:
-            return ToolTier.BLOCKED
-        return self._base.resolve_tier(name, args)
-
-    def is_worker_eligible(self, spec: ToolSpec, *, trust_mode: str = "full_auto") -> bool:
-        if spec.name not in SOVEREIGN_ALLOWED_TOOLS:
-            return False
-        return self._base.is_worker_eligible(spec, trust_mode=trust_mode)
-
-    def resolve_effective_tier(
-        self,
-        name: str,
-        args: Mapping[str, Any] | None = None,
-        *,
-        trust_mode: str = "full_auto",
-    ) -> ToolTier:
-        if str(name or "").strip() not in SOVEREIGN_ALLOWED_TOOLS:
-            return ToolTier.BLOCKED
-        return self._base.resolve_effective_tier(name, args, trust_mode=trust_mode)
-
-    def get_openai_tools(
-        self,
-        *,
-        scope: str = "chat",
-        trust_mode: str = "full_auto",
-    ) -> list[dict[str, Any]]:
-        all_tools = self._base.get_openai_tools(scope=scope, trust_mode=trust_mode)  # type: ignore[arg-type]
-        selected: list[dict[str, Any]] = []
-        for t in all_tools:
-            fn = t.get("function") if isinstance(t, dict) else None
-            tname = str(fn.get("name") or "").strip() if isinstance(fn, dict) else ""
-            if tname and tname in SOVEREIGN_ALLOWED_TOOLS:
-                selected.append(t)
-        selected.sort(key=lambda t: str((t.get("function") or {}).get("name") or ""))
-        return selected
-
-    async def check_preconditions(
-        self,
-        name: str,
-        args: Mapping[str, Any] | None,
-        ctx: ToolContext,
-    ) -> ToolResult | None:
-        if str(name or "").strip() not in SOVEREIGN_ALLOWED_TOOLS:
-            return None
-        return await self._base.check_preconditions(name, args, ctx)
-
-    async def log_denial(
-        self,
-        name: str,
-        tier: ToolTier,
-        reason: str,
-        ctx: ToolContext,
-    ) -> None:
-        await self._base.log_denial(name, tier, reason, ctx)
-
-    async def execute(
-        self,
-        name: str,
-        args: Mapping[str, Any] | None,
-        ctx: ToolContext,
-        *,
-        approved: bool = False,
-        scope: str = "chat",
-    ) -> ToolResult:
-        clean = str(name or "").strip()
-        if clean not in SOVEREIGN_ALLOWED_TOOLS:
-            msg = f"SOVEREIGN_SCOPE: The Heavenly Principles delegates '{clean}' to its Shades rather than executing it directly."
-            await self._base.log_denial(clean, ToolTier.BLOCKED, msg, ctx)
-            return ToolResult(
-                ok=False,
-                denied=True,
-                tier=ToolTier.BLOCKED,
-                output=json.dumps({"ok": False, "error": msg}),
-                summary=f"delegated to shades: {clean}",
-            )
-        return await self._base.execute(clean, args, ctx, approved=approved, scope=scope)  # type: ignore[arg-type]
 
 
 _REDEMPTION_CHALLENGES: Final[dict[str, str]] = {
@@ -4903,26 +4454,30 @@ class HeavenlyPrinciples:
         shade_meta = self.build_shade_meta(canon, tier=eff_tier, mode=mode)
         thread_id = str(getattr(context, "thread_id", "") or getattr(tool_ctx, "thread_id", "") or f"pantheon_chamber_{canon}")
 
-        if shade["status"] == "exiled" and not allow_exiled_dialogue:
-            refusal = (
-                f"{shade['name']} remains cast out in Exile. All authorities are sealed. "
-                "Issue a Redemption Trial or Sovereign Pardon before ordering execution."
-            )
-            shade_meta["stance"] = "appeal"
+        access = arena_guard.validate_arena_access(
+            action="invoke",
+            target_shade=shade,
+            target_id=canon,
+            allow_exiled_dialogue=allow_exiled_dialogue,
+            coordination_depth=coordination_depth,
+        )
+        if not access.allowed:
+            shade_meta["stance"] = "appeal" if access.blocked_exile else "refuse"
             return {
                 "ok": False,
-                "blocked_exile": True,
+                "blocked_exile": access.blocked_exile,
+                "denied": access.denied,
                 "shade_id": canon,
                 "name": shade["name"],
-                "mood_state": "bitter_exile",
-                "status": "exiled",
-                "stance": "appeal",
+                "mood_state": "bitter_exile" if access.blocked_exile else shade["mood_state"],
+                "status": shade["status"],
+                "stance": shade_meta["stance"],
                 "tier": eff_tier,
-                "reply": refusal,
+                "reply": access.reason,
                 "tool_calls": 0,
                 "tool_traces": (),
                 "pending_approval": None,
-                "edict_hint": "Run a Redemption Trial or issue a Sovereign Pardon to restore execution.",
+                "edict_hint": "Run a Redemption Trial or issue a Sovereign Pardon to restore execution." if access.blocked_exile else "",
                 "shade_meta": shade_meta,
                 "status_snapshot": self.get_shade(canon),
             }
@@ -4940,23 +4495,12 @@ class HeavenlyPrinciples:
         )
         soft_cap_info = shade.get("soft_cap") or {}
         active_disp = soft_cap_info.get("active_dispensation")
-        eff_max_steps = max_steps
-        eff_max_calls = max_calls
-        bg_effort_override: str | None = None
+        eff_max_steps, eff_max_calls, bg_effort_override = arena_guard.resolve_execution_lane_limits(
+            src_norm, max_steps, max_calls
+        )
         drop_rag_refs: bool = False
 
-        if is_grand_architect:
-            # Politics-exempt Grand Architect lane: bypasses soft-cap deferral & censure blocks
-            eff_max_steps = min(eff_max_steps, 4) if eff_max_steps is not None else 4
-            eff_max_calls = min(eff_max_calls, 6) if eff_max_calls is not None else 6
-            bg_effort_override = "medium"
-        elif is_political_escalation:
-            # Lean diplomatic/parliamentary lane: bypasses non-essential workspace soft-cap deferral
-            # while enforcing strict step/call/effort ceilings and restricting tools to POLITICAL_ESCALATION_TOOLS.
-            eff_max_steps = min(eff_max_steps, 2) if eff_max_steps is not None else 2
-            eff_max_calls = min(eff_max_calls, 2) if eff_max_calls is not None else 2
-            bg_effort_override = "low"
-        elif is_bg_run and canon != "economy":
+        if not (is_grand_architect or is_political_escalation) and is_bg_run and canon != "economy":
             caps_abolished = bool(
                 self._parliament is not None
                 and hasattr(self._parliament, "are_soft_caps_abolished")
@@ -5410,15 +4954,17 @@ class HeavenlyPrinciples:
         t_canon = self.resolve_shade_alias(target_shade_id)
         if not c_canon or not t_canon:
             return {"ok": False, "error": f"Invalid shade id(s): caller={caller_id!r}, target={target_shade_id!r}"}
-        if c_canon == t_canon:
-            return {"ok": False, "error": "A Shade cannot consult itself."}
-        if coordination_depth >= 2:
-            return {"ok": False, "denied": True, "error": "COORDINATION_DEPTH_EXCEEDED: Maximum peer coordination depth (2) reached."}
-        if c_canon in SHADE_IDS and self.get_shade(c_canon)["status"] == "exiled":
-            return {"ok": False, "denied": True, "error": f"EXILED_CALLER_DENIED: {self.get_shade(c_canon)['name']} is exiled and cannot consult peers."}
         t_shade = self.get_shade(t_canon)
-        if t_shade["status"] == "exiled":
-            return {"ok": False, "denied": True, "error": f"EXILED_TARGET_DENIED: {t_shade['name']} is exiled."}
+        access = arena_guard.validate_arena_access(
+            action="consult",
+            caller_id=c_canon,
+            target_id=t_canon,
+            caller_shade=(self.get_shade(c_canon) if c_canon in SHADE_IDS else None),
+            target_shade=t_shade,
+            coordination_depth=coordination_depth,
+        )
+        if not access.allowed:
+            return {"ok": False, **({"denied": True} if access.denied else {}), "error": access.reason}
 
         clean_q = str(question or "").strip()
         if not clean_q:
@@ -5505,15 +5051,17 @@ class HeavenlyPrinciples:
         t_canon = self.resolve_shade_alias(target_shade_id)
         if not c_canon or not t_canon:
             return {"ok": False, "error": f"Invalid shade id(s): caller={caller_id!r}, target={target_shade_id!r}"}
-        if c_canon == t_canon:
-            return {"ok": False, "error": "A Shade cannot hand off a task to itself."}
-        if coordination_depth >= 2:
-            return {"ok": False, "denied": True, "error": "COORDINATION_DEPTH_EXCEEDED: Maximum peer coordination depth (2) reached."}
-        if c_canon in SHADE_IDS and self.get_shade(c_canon)["status"] == "exiled":
-            return {"ok": False, "denied": True, "error": f"EXILED_CALLER_DENIED: {self.get_shade(c_canon)['name']} is exiled and cannot hand off tasks."}
         t_shade = self.get_shade(t_canon)
-        if t_shade["status"] == "exiled":
-            return {"ok": False, "denied": True, "error": f"EXILED_TARGET_DENIED: {t_shade['name']} is exiled."}
+        access = arena_guard.validate_arena_access(
+            action="handoff",
+            caller_id=c_canon,
+            target_id=t_canon,
+            caller_shade=(self.get_shade(c_canon) if c_canon in SHADE_IDS else None),
+            target_shade=t_shade,
+            coordination_depth=coordination_depth,
+        )
+        if not access.allowed:
+            return {"ok": False, **({"denied": True} if access.denied else {}), "error": access.reason}
 
         clean_task = str(task or "").strip()
         if not clean_task:
