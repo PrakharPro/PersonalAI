@@ -16,7 +16,7 @@ import threading
 from typing import Any, Iterator
 from urllib.parse import urlparse
 
-from core.cognition import memory_consolidation
+from core.rag import rem_recall_synapse
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("kiri.recall")
@@ -475,36 +475,21 @@ class TemporalRecallEngine:
         except Exception as exc:
             logger.debug("Failed to attach TemporalRecallEngine to bus: %s", exc)
 
-    def search(
+    def _fetch_candidates(
         self,
-        query: str,
+        raw_q: str,
         *,
         kind: str | None = None,
-        since_hours: float = 168.0,
-        limit: int = 20,
-        consolidate: bool = True,
-        include_superseded: bool = False,
-        workspace_root: Path | str | None = None,
+        since_hours: float | None = 168.0,
+        candidate_limit: int = 60,
+        now_dt: datetime | None = None,
     ) -> list[dict[str, Any]]:
-        """Full-text FTS5 (AND -> OR -> LIKE fallback) search ranked by relevance + recency."""
-        if query is not None and not isinstance(query, str):
-            raise ValueError("query must be a string.")
-        eff_limit = _validate_positive_int(limit, name="limit", minimum=1, maximum=100)
-        candidate_limit = max(eff_limit * 4, 60)
-        eff_hours = (
-            _validate_finite_float(since_hours, name="since_hours", min_value=0.0, max_value=_MAX_RECALL_HOURS)
-            if since_hours is not None
-            else None
-        )
-        raw_q = (query or "").strip()
-        if not raw_q:
-            return self.get_timeline(kind=kind, since_hours=eff_hours, limit=eff_limit)
-
+        """Fetch raw FTS5 / LIKE candidate snapshots scored by relevance + recency."""
+        eff_now = now_dt if now_dt is not None else _utc_now()
         eff_kind = _normalize_kind(kind) if (kind and str(kind).strip().lower() not in ("", "all")) else None
-        now_dt = _utc_now()
         cutoff_iso: str | None = None
-        if eff_hours is not None and eff_hours > 0:
-            cutoff_iso = _utc_iso(now_dt - timedelta(hours=eff_hours))
+        if since_hours is not None and since_hours > 0:
+            cutoff_iso = _utc_iso(eff_now - timedelta(hours=since_hours))
 
         where_clauses: list[str] = []
         where_params: list[Any] = []
@@ -547,7 +532,7 @@ class TemporalRecallEngine:
                             sid = int(r["id"])
                             if sid in scored_rows:
                                 continue
-                            age_h = max(0.0, (now_dt - _parse_iso(str(r["created_at"]))).total_seconds() / 3600.0)
+                            age_h = max(0.0, (eff_now - _parse_iso(str(r["created_at"]))).total_seconds() / 3600.0)
                             recency = 1.0 / (1.0 + age_h / 24.0)
                             rel = tier_boost * (1.0 / (1.0 + 0.15 * (rank_i - 1)))
                             score = round(0.72 * rel + 0.28 * recency, 5)
@@ -579,7 +564,7 @@ class TemporalRecallEngine:
                         sid = int(r["id"])
                         if sid in scored_rows:
                             continue
-                        age_h = max(0.0, (now_dt - _parse_iso(str(r["created_at"]))).total_seconds() / 3600.0)
+                        age_h = max(0.0, (eff_now - _parse_iso(str(r["created_at"]))).total_seconds() / 3600.0)
                         recency = 1.0 / (1.0 + age_h / 24.0)
                         scored_rows[sid] = (round(0.45 + 0.35 * recency, 5), r)
 
@@ -593,15 +578,95 @@ class TemporalRecallEngine:
             d = self._row_to_snapshot(r)
             d["score"] = score
             candidates.append(d)
+        return candidates
+
+    def retrieve_context(
+        self,
+        query: str,
+        *,
+        kind: str | None = None,
+        since_hours: float = 168.0,
+        limit: int = 20,
+        consolidate: bool = True,
+        include_superseded: bool = False,
+        workspace_root: Path | str | None = None,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Retrieve temporal recall context, surfacing REM-consolidated episodes before final ranking."""
+        if query is not None and not isinstance(query, str):
+            raise ValueError("query must be a string.")
+        eff_limit = _validate_positive_int(limit, name="limit", minimum=1, maximum=100)
+        candidate_limit = max(eff_limit * 4, 60)
+        eff_hours = (
+            _validate_finite_float(since_hours, name="since_hours", min_value=0.0, max_value=_MAX_RECALL_HOURS)
+            if since_hours is not None
+            else None
+        )
+        raw_q = (query or "").strip()
+        if not raw_q:
+            return self.get_timeline(kind=kind, since_hours=eff_hours, limit=eff_limit)
+
+        now_dt = now if now is not None else _utc_now()
+        candidates = self._fetch_candidates(
+            raw_q,
+            kind=kind,
+            since_hours=eff_hours,
+            candidate_limit=candidate_limit,
+            now_dt=now_dt,
+        )
         if consolidate and candidates:
             eff_root = workspace_root if workspace_root is not None else self.workspace_root
-            report = memory_consolidation.consolidate_and_supersede(
+            surfaced = rem_recall_synapse.surface_consolidated_recall(
                 candidates,
+                query=raw_q,
                 workspace_root=eff_root,
                 include_superseded=include_superseded,
+                now=now_dt,
             )
-            return report["records"][:eff_limit]
-        return candidates[:eff_limit]
+            ranked = sorted(
+                surfaced,
+                key=lambda item: (
+                    float(item.get("score") or 0.0),
+                    1 if item.get("rem_consolidated") else 0,
+                    float(item.get("rem_salience") or 0.0),
+                    str(item.get("created_at") or ""),
+                    int(item.get("id") or 0),
+                ),
+                reverse=True,
+            )
+            return ranked[:eff_limit]
+        ranked = sorted(
+            candidates,
+            key=lambda item: (
+                float(item.get("score") or 0.0),
+                str(item.get("created_at") or ""),
+                int(item.get("id") or 0),
+            ),
+            reverse=True,
+        )
+        return ranked[:eff_limit]
+
+    def search(
+        self,
+        query: str,
+        *,
+        kind: str | None = None,
+        since_hours: float = 168.0,
+        limit: int = 20,
+        consolidate: bool = True,
+        include_superseded: bool = False,
+        workspace_root: Path | str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Full-text FTS5 (AND -> OR -> LIKE fallback) search ranked by relevance + recency + REM markers."""
+        return self.retrieve_context(
+            query,
+            kind=kind,
+            since_hours=since_hours,
+            limit=limit,
+            consolidate=consolidate,
+            include_superseded=include_superseded,
+            workspace_root=workspace_root,
+        )
 
     def get_timeline(
         self,
