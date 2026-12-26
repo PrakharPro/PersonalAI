@@ -12,6 +12,7 @@ from typing import Any
 import uuid
 
 from core.bus import Event, Priority
+from core.cognition import plan_fanout_executor
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.planner")
@@ -259,10 +260,18 @@ class GoalPlannerEngine:
         ordered = sorted(self._plans.values(), key=lambda p: p.created_at)
         _write_json_atomic(self._plans_path, [p.to_dict() for p in ordered])
 
-    def _emit_plan_update(self, plan: GoalPlan, *, event_note: str = "") -> None:
+    def _emit_plan_update(
+        self,
+        plan: GoalPlan,
+        *,
+        event_note: str = "",
+        extra: Mapping[str, Any] | None = None,
+    ) -> None:
         if self._bus is None:
             return
-        payload = {"plan": plan.to_dict(), "note": event_note}
+        payload: dict[str, Any] = {"plan": plan.to_dict(), "note": event_note}
+        if extra:
+            payload.update(extra)
         ev = Event(topic="planner.plan.updated", payload=payload, source="planner", priority=Priority.NORMAL)
         if hasattr(self._bus, "emit_nowait"):
             try:
@@ -479,78 +488,109 @@ class GoalPlannerEngine:
             return {"ok": False, "error": f"Unknown plan: {plan_id}"}
 
         runner = task_runner or self._default_task_runner
-        sem = asyncio.Semaphore(max(1, int(max_parallel)))
+        eff_max_parallel = max(1, int(max_parallel))
         plan.status = "running"
         plan.updated_at = time.time()
         self._persist()
         self._emit_plan_update(plan, event_note="started")
 
         replanned_sources: set[str] = set()
+        wave_summaries: list[dict[str, Any]] = []
 
-        async def _run_single_task(milestone: PlanMilestone, task: PlanTask) -> None:
-            async with sem:
-                max_attempts = 1 + max(0, int(task.max_retries))
-                while task.attempts < max_attempts:
-                    task.attempts += 1
-                    task.status = "running"
-                    task.error = ""
-                    plan.updated_at = time.time()
-                    self._persist()
-                    self._emit_plan_update(plan, event_note=f"task:{task.id}:running")
-                    t0 = time.monotonic()
-                    try:
-                        res = await runner(plan.to_dict(), task.to_dict())
-                        ok = bool(res.get("ok", False))
-                        out = str(res.get("output") or "").strip()
-                        err = str(res.get("error") or "").strip()
-                    except Exception as exc:
-                        ok = False
-                        out = ""
-                        err = f"{type(exc).__name__}: {exc}"
-                    task.duration_ms = int((time.monotonic() - t0) * 1000)
-                    if ok:
-                        task.status = "completed"
-                        task.output_preview = out[:400]
-                        task.error = ""
-                        self._refresh_plan_rollups(plan)
-                        plan.updated_at = time.time()
-                        self._persist()
-                        self._emit_plan_update(plan, event_note=f"task:{task.id}:completed")
-                        return
-                    task.error = err or out or "Task failed"
-                    task.output_preview = out[:400]
-
-                # Exhausted retries
-                task.status = "failed"
-                if (
-                    not task.id.startswith("recover_")
-                    and task.id not in replanned_sources
-                    and plan.replan_count < max(0, int(max_replans))
-                ):
-                    replanned_sources.add(task.id)
-                    rec_task = self._replan_on_failure(plan, milestone, task)
-                    if rec_task is not None:
-                        # Mark original failed task as skipped now that recovery replaces it in DAG
-                        task.status = "skipped"
-                        self._emit_plan_update(plan, event_note=f"replan:{task.id}->{rec_task.id}")
-                self._refresh_plan_rollups(plan)
+        async def _run_single_task(milestone: PlanMilestone, task: PlanTask) -> dict[str, Any]:
+            max_attempts = 1 + max(0, int(task.max_retries))
+            while task.attempts < max_attempts:
+                task.attempts += 1
+                task.status = "running"
+                task.error = ""
                 plan.updated_at = time.time()
                 self._persist()
-                self._emit_plan_update(plan, event_note=f"task:{task.id}:{task.status}")
+                self._emit_plan_update(plan, event_note=f"task:{task.id}:running")
+                t0 = time.monotonic()
+                try:
+                    res = await runner(plan.to_dict(), task.to_dict())
+                    ok = bool(res.get("ok", False))
+                    out = str(res.get("output") or "").strip()
+                    err = str(res.get("error") or "").strip()
+                except Exception as exc:
+                    ok = False
+                    out = ""
+                    err = f"{type(exc).__name__}: {exc}"
+                task.duration_ms = int((time.monotonic() - t0) * 1000)
+                if ok:
+                    task.status = "completed"
+                    task.output_preview = out[:400]
+                    task.error = ""
+                    self._refresh_plan_rollups(plan)
+                    plan.updated_at = time.time()
+                    self._persist()
+                    self._emit_plan_update(plan, event_note=f"task:{task.id}:completed")
+                    return {"id": task.id, "ok": True, "status": task.status, "output": task.output_preview, "error": ""}
+                task.error = err or out or "Task failed"
+                task.output_preview = out[:400]
+
+            # Exhausted retries
+            task.status = "failed"
+            if (
+                not task.id.startswith("recover_")
+                and task.id not in replanned_sources
+                and plan.replan_count < max(0, int(max_replans))
+            ):
+                replanned_sources.add(task.id)
+                rec_task = self._replan_on_failure(plan, milestone, task)
+                if rec_task is not None:
+                    # Mark original failed task as skipped now that recovery replaces it in DAG
+                    task.status = "skipped"
+                    self._emit_plan_update(plan, event_note=f"replan:{task.id}->{rec_task.id}")
+            self._refresh_plan_rollups(plan)
+            plan.updated_at = time.time()
+            self._persist()
+            self._emit_plan_update(plan, event_note=f"task:{task.id}:{task.status}")
+            return {
+                "id": task.id,
+                "ok": task.status in ("completed", "skipped"),
+                "status": task.status,
+                "output": task.output_preview,
+                "error": task.error,
+            }
+
+        async def _run_wave_pair(pair: tuple[PlanMilestone, PlanTask]) -> dict[str, Any]:
+            return await _run_single_task(pair[0], pair[1])
 
         while True:
             task_map: dict[str, tuple[PlanMilestone, PlanTask]] = {
                 t.id: (m, t) for m in plan.milestones for t in m.tasks
             }
             done_ids = {tid for tid, (_, t) in task_map.items() if t.status in ("completed", "skipped")}
-            ready: list[tuple[PlanMilestone, PlanTask]] = [
+            pending_pairs: list[tuple[PlanMilestone, PlanTask]] = [
                 (m, t)
                 for m, t in task_map.values()
-                if t.status == "pending" and all(dep in done_ids for dep in t.depends_on)
+                if t.status == "pending"
+                and t.id not in done_ids
+                and all(dep in done_ids for dep in t.depends_on)
             ]
+            if not pending_pairs:
+                break
+            waves = plan_fanout_executor.partition_dependency_waves(
+                pending_pairs,
+                completed_ids=done_ids,
+            )
+            ready = waves[0] if waves else []
             if not ready:
                 break
-            await asyncio.gather(*(_run_single_task(m, t) for m, t in ready))
+            wave_res = await plan_fanout_executor.execute_independent_wave(
+                ready,
+                _run_wave_pair,
+                max_concurrency=eff_max_parallel,
+                completed_ids=done_ids,
+                wave_index=len(wave_summaries),
+            )
+            wave_summaries.append(wave_res)
+            self._emit_plan_update(
+                plan,
+                event_note=f"wave:{len(wave_summaries)}:completed",
+                extra={"wave": wave_res, "merged_summary": wave_res.get("merged_summary", "")},
+            )
 
         # Check milestone acceptance criteria if verifier provided
         if verifier is not None:
@@ -571,8 +611,18 @@ class GoalPlannerEngine:
             plan.status = "failed"
         plan.updated_at = time.time()
         self._persist()
-        self._emit_plan_update(plan, event_note=f"finished:{plan.status}")
-        return {"ok": plan.status == "completed", "plan": plan.to_dict()}
+        merged_summary = "\n".join(w["merged_summary"] for w in wave_summaries if w.get("merged_summary"))
+        self._emit_plan_update(
+            plan,
+            event_note=f"finished:{plan.status}",
+            extra={"waves": wave_summaries, "merged_summary": merged_summary},
+        )
+        return {
+            "ok": plan.status == "completed",
+            "plan": plan.to_dict(),
+            "waves": wave_summaries,
+            "merged_summary": merged_summary,
+        }
 
 
 def register_planner_tools(registry: ToolRegistry, engine: GoalPlannerEngine | None = None) -> None:
@@ -617,7 +667,9 @@ def register_planner_tools(registry: ToolRegistry, engine: GoalPlannerEngine | N
             return ToolResult(ok=p is not None, output=json.dumps({"ok": p is not None, "plan": p}, ensure_ascii=False), summary=f"plan {pid}")
         if action == "execute":
             res = await eng.execute_plan(pid, max_parallel=int(args.get("max_parallel") or 3))
-            return ToolResult(ok=bool(res.get("ok")), output=json.dumps(res, ensure_ascii=False), summary=f"exec {pid}")
+            wave_lines = [ln for ln in str(res.get("merged_summary") or "").splitlines() if ln.strip()]
+            summary = f"exec {pid} ({len(res.get('waves') or [])} waves): {wave_lines[-1]}" if wave_lines else f"exec {pid}"
+            return ToolResult(ok=bool(res.get("ok")), output=json.dumps(res, ensure_ascii=False), summary=summary[:240])
         if action in ("skip", "retry", "complete"):
             tid = str(args.get("task_id") or "").strip()
             res = eng.task_action(pid, tid, action)
