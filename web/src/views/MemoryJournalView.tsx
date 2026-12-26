@@ -505,6 +505,304 @@ export function selectJumpedMemoryEntry<T extends { id: number; category?: strin
 }
 // --- PURE MEMORY JUMP HELPERS END ---
 
+// --- PURE FULL-TEXT FILTER HELPERS START ---
+export interface MemoryDateRange {
+  startDate: string;
+  endDate: string;
+}
+
+export interface NormalizedMemoryDateRange extends MemoryDateRange {
+  inverted: boolean;
+}
+
+export interface HighlightSegment {
+  text: string;
+  matched: boolean;
+}
+
+export interface JournalFilterableEntry {
+  id?: number | string;
+  title?: string;
+  preview?: string;
+  content?: string;
+  summary?: string;
+  context_summary?: string;
+  entry_text?: string;
+  topic?: string;
+  category?: string;
+  action_type?: string;
+  provenance?: string;
+  scope?: string;
+  entity_tags?: ReadonlyArray<string>;
+  highlights?: ReadonlyArray<string>;
+  diary_date?: string;
+  day_key?: string;
+  created_at?: string | number;
+  iso_ts?: string;
+}
+
+export interface JournalFilterOptions {
+  query?: string;
+  startDate?: string;
+  endDate?: string;
+}
+
+const FILTER_DATE_KEY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+function escapeFilterRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function parseSearchTerms(query: string): string[] {
+  const raw = String(query || "").trim();
+  if (!raw) return [];
+  const terms: string[] = [];
+  const seen = new Set<string>();
+  const re = /"([^"]+)"|([^\s"]+)/g;
+  let match: RegExpExecArray | null = re.exec(raw);
+  while (match !== null) {
+    const token = String(match[1] ?? match[2] ?? "").trim().toLowerCase();
+    if (token && !seen.has(token)) {
+      seen.add(token);
+      terms.push(token);
+    }
+    match = re.exec(raw);
+  }
+  return terms;
+}
+
+export function normalizeDateInput(raw: string | undefined | null): string {
+  const text = String(raw ?? "").trim();
+  const match = FILTER_DATE_KEY_RE.exec(text);
+  if (!match) return "";
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return "";
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() !== month - 1 ||
+    dt.getUTCDate() !== day
+  ) {
+    return "";
+  }
+  return text;
+}
+
+function rawToFilterDateKey(raw: string | number | undefined | null): string {
+  if (raw === undefined || raw === null) return "";
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw <= 0) return "";
+    const ms = raw >= 1e12 ? raw : raw * 1000;
+    return new Date(ms).toISOString().slice(0, 10);
+  }
+  const text = String(raw).trim();
+  if (!text) return "";
+  if (FILTER_DATE_KEY_RE.test(text)) {
+    return normalizeDateInput(text);
+  }
+  const numeric = Number(text);
+  if (Number.isFinite(numeric) && numeric > 0) {
+    const ms = numeric >= 1e12 ? numeric : numeric * 1000;
+    return new Date(ms).toISOString().slice(0, 10);
+  }
+  const parsed = Date.parse(text);
+  if (!Number.isFinite(parsed) || parsed <= 0) return "";
+  return new Date(parsed).toISOString().slice(0, 10);
+}
+
+export function extractEntryDateKey(
+  entryOrRaw:
+    | Pick<JournalFilterableEntry, "diary_date" | "day_key" | "iso_ts" | "created_at">
+    | string
+    | number
+    | undefined
+    | null
+): string {
+  if (entryOrRaw === undefined || entryOrRaw === null) return "";
+  if (typeof entryOrRaw === "string" || typeof entryOrRaw === "number") {
+    return rawToFilterDateKey(entryOrRaw);
+  }
+  for (const field of [
+    entryOrRaw.diary_date,
+    entryOrRaw.day_key,
+    entryOrRaw.iso_ts,
+    entryOrRaw.created_at,
+  ]) {
+    const key = rawToFilterDateKey(field);
+    if (key) return key;
+  }
+  return "";
+}
+
+export function normalizeDateRange(
+  startDate?: string | null,
+  endDate?: string | null
+): NormalizedMemoryDateRange {
+  const start = normalizeDateInput(startDate);
+  const end = normalizeDateInput(endDate);
+  return {
+    startDate: start,
+    endDate: end,
+    inverted: Boolean(start && end && start > end),
+  };
+}
+
+export function isDateInRange(
+  rawDate: string | number | undefined | null,
+  startDate?: string | null,
+  endDate?: string | null
+): boolean {
+  const range = normalizeDateRange(startDate, endDate);
+  if (!range.startDate && !range.endDate) return true;
+  if (range.inverted) return false;
+  const dateKey = extractEntryDateKey(rawDate);
+  if (!dateKey) return false;
+  if (range.startDate && dateKey < range.startDate) return false;
+  if (range.endDate && dateKey > range.endDate) return false;
+  return true;
+}
+
+export function filterEntriesByDateRange<T extends JournalFilterableEntry>(
+  entries: ReadonlyArray<T>,
+  startDate?: string | null,
+  endDate?: string | null
+): T[] {
+  const range = normalizeDateRange(startDate, endDate);
+  if (!range.startDate && !range.endDate) return entries.slice();
+  return entries.filter((entry) =>
+    isDateInRange(extractEntryDateKey(entry), range.startDate, range.endDate)
+  );
+}
+
+export function getEntrySearchableFields(entry: JournalFilterableEntry): string[] {
+  const fields: string[] = [];
+  const scalars: Array<unknown> = [
+    entry.title,
+    entry.topic,
+    entry.category,
+    entry.action_type,
+    entry.preview,
+    entry.content,
+    entry.summary,
+    entry.context_summary,
+    entry.entry_text,
+    entry.provenance,
+    entry.scope,
+    entry.diary_date,
+    entry.day_key,
+  ];
+  for (const val of scalars) {
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      if (trimmed) fields.push(trimmed);
+    }
+  }
+  for (const list of [entry.entity_tags, entry.highlights]) {
+    if (Array.isArray(list)) {
+      for (const item of list) {
+        if (typeof item === "string") {
+          const trimmed = item.trim();
+          if (trimmed) fields.push(trimmed);
+        }
+      }
+    }
+  }
+  return fields;
+}
+
+export function matchesFullTextQuery(
+  entry: JournalFilterableEntry,
+  query: string
+): boolean {
+  const terms = parseSearchTerms(query);
+  if (terms.length === 0) return true;
+  const haystack = getEntrySearchableFields(entry).join(" ").toLowerCase();
+  return terms.every((term) => haystack.includes(term));
+}
+
+export function filterJournalEntries<T extends JournalFilterableEntry>(
+  entries: ReadonlyArray<T>,
+  options: JournalFilterOptions
+): T[] {
+  const inRange = filterEntriesByDateRange(entries, options.startDate, options.endDate);
+  const query = options.query || "";
+  if (parseSearchTerms(query).length === 0) return inRange;
+  return inRange.filter((entry) => matchesFullTextQuery(entry, query));
+}
+
+export function splitHighlightSegments(text: string, query: string): HighlightSegment[] {
+  if (!text) return [];
+  const terms = parseSearchTerms(query);
+  if (terms.length === 0) return [{ text, matched: false }];
+  const sorted = terms.slice().sort((a, b) => b.length - a.length);
+  const pattern = new RegExp(sorted.map(escapeFilterRegExp).join("|"), "gi");
+  const segments: HighlightSegment[] = [];
+  let cursor = 0;
+  let match: RegExpExecArray | null = pattern.exec(text);
+  while (match !== null) {
+    const matchedText = match[0];
+    if (matchedText.length === 0) {
+      pattern.lastIndex += 1;
+      match = pattern.exec(text);
+      continue;
+    }
+    const start = match.index;
+    if (start > cursor) {
+      segments.push({ text: text.slice(cursor, start), matched: false });
+    }
+    segments.push({ text: matchedText, matched: true });
+    cursor = start + matchedText.length;
+    match = pattern.exec(text);
+  }
+  if (cursor < text.length) {
+    segments.push({ text: text.slice(cursor), matched: false });
+  }
+  return segments;
+}
+
+export function hasActiveJournalFilters(opts: {
+  query?: string;
+  categoryFilter?: string;
+  dateFilter?: string;
+  startDate?: string;
+  endDate?: string;
+}): boolean {
+  if (parseSearchTerms(opts.query || "").length > 0) return true;
+  if (opts.categoryFilter && opts.categoryFilter !== "all") return true;
+  if (opts.dateFilter && opts.dateFilter !== "all") return true;
+  if (normalizeDateInput(opts.startDate)) return true;
+  if (normalizeDateInput(opts.endDate)) return true;
+  return false;
+}
+// --- PURE FULL-TEXT FILTER HELPERS END ---
+
+function HighlightedText({ text, query }: { text: string; query: string }) {
+  const segments = useMemo(() => splitHighlightSegments(text, query), [text, query]);
+  if (segments.length === 0) return null;
+  if (segments.length === 1 && !segments[0].matched) {
+    return <>{segments[0].text}</>;
+  }
+  return (
+    <>
+      {segments.map((seg, idx) =>
+        seg.matched ? (
+          <mark
+            key={idx}
+            data-highlight-match="true"
+            className="rounded-sm px-0.5 bg-amber-400/30 ring-1 ring-amber-400/40 text-[var(--text-primary)] font-medium"
+          >
+            {seg.text}
+          </mark>
+        ) : (
+          <span key={idx}>{seg.text}</span>
+        )
+      )}
+    </>
+  );
+}
+
 type MemoryTab = "facts" | "loops" | "diary" | "activity" | "knowledge" | "graph" | "recall";
 
 const CATEGORIES = ["facts", "preferences", "goals", "projects", "decisions", "workflows", "habits", "entities"];
@@ -946,7 +1244,11 @@ export function MemoryJournalView() {
   const [query, setQuery] = useState("");
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [dateFilter, setDateFilter] = useState<string>("all");
+  const [dateRangeStart, setDateRangeStart] = useState<string>("");
+  const [dateRangeEnd, setDateRangeEnd] = useState<string>("");
   const [memories, setMemories] = useState<MemoryRecordItem[]>([]);
+  const baseMemoriesRef = useRef<MemoryRecordItem[]>([]);
+  const loadSeqRef = useRef(0);
   const [openLoops, setOpenLoops] = useState<OpenLoopItem[]>([]);
   const [diary, setDiary] = useState<Array<Record<string, unknown>>>([]);
   const [activity, setActivity] = useState<Array<Record<string, unknown>>>([]);
@@ -1040,15 +1342,43 @@ export function MemoryJournalView() {
     }
   };
 
-  const load = async (q = "") => {
+  const load = async (q = "", refreshBase = false) => {
+    const seq = ++loadSeqRef.current;
     try {
+      const trimmed = q.trim();
+      if (!trimmed) {
+        const res = await api.getMemory("");
+        if (seq !== loadSeqRef.current) return;
+        const fetched = res.memories || [];
+        baseMemoriesRef.current = fetched;
+        setMemories(fetched);
+        setOpenLoops(res.open_loops || []);
+        setDiary(res.diary || []);
+        setActivity(res.activity || []);
+        return;
+      }
+      if (refreshBase) {
+        const baseRes = await api.getMemory("");
+        if (seq !== loadSeqRef.current) return;
+        baseMemoriesRef.current = baseRes.memories || [];
+      }
       const res = await api.getMemory(q);
-      setMemories(res.memories || []);
+      if (seq !== loadSeqRef.current) return;
+      const merged = new Map<number, MemoryRecordItem>();
+      for (const item of baseMemoriesRef.current) {
+        merged.set(item.id, item);
+      }
+      for (const item of res.memories || []) {
+        merged.set(item.id, item);
+      }
+      setMemories(Array.from(merged.values()));
       setOpenLoops(res.open_loops || []);
       setDiary(res.diary || []);
       setActivity(res.activity || []);
     } finally {
-      setLoadedQuery(q);
+      if (seq === loadSeqRef.current) {
+        setLoadedQuery(q);
+      }
     }
   };
 
@@ -1139,6 +1469,8 @@ export function MemoryJournalView() {
       if (payload.tab === "facts") {
         setCategoryFilter("all");
         setDateFilter("all");
+        setDateRangeStart("");
+        setDateRangeEnd("");
         if (payload.entryId !== null) {
           setQuery("");
         } else if (payload.query) {
@@ -1182,6 +1514,8 @@ export function MemoryJournalView() {
     if (selection.shouldResetFilters) {
       setCategoryFilter("all");
       setDateFilter("all");
+      setDateRangeStart("");
+      setDateRangeEnd("");
     }
     if (pendingJump.tab === "facts") {
       const target = selection.matched ?? selection.fallbackMemory;
@@ -1203,16 +1537,164 @@ export function MemoryJournalView() {
 
   const dateChips = useMemo(() => collectMemoryDateChips(memories), [memories]);
 
+  const normalizedDateRange = useMemo(
+    () => normalizeDateRange(dateRangeStart, dateRangeEnd),
+    [dateRangeStart, dateRangeEnd]
+  );
+
   const visibleMemories = useMemo(() => {
     const byCat = memories.filter(
       (m) => categoryFilter === "all" || (m.category || "facts") === categoryFilter
     );
-    return filterMemoriesByDate(byCat, dateFilter).sort((a, b) => {
+    const byPresetDate = filterMemoriesByDate(byCat, dateFilter);
+    return filterJournalEntries(byPresetDate, {
+      query,
+      startDate: dateRangeStart,
+      endDate: dateRangeEnd,
+    }).sort((a, b) => {
       const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
       if (pinDiff !== 0) return pinDiff;
       return (toMemoryEpochMs(b.created_at) ?? 0) - (toMemoryEpochMs(a.created_at) ?? 0);
     });
-  }, [memories, categoryFilter, dateFilter]);
+  }, [memories, categoryFilter, dateFilter, query, dateRangeStart, dateRangeEnd]);
+
+  const visibleOpenLoops = useMemo(
+    () =>
+      filterJournalEntries(
+        openLoops as ReadonlyArray<OpenLoopItem & JournalFilterableEntry>,
+        { query, startDate: dateRangeStart, endDate: dateRangeEnd }
+      ),
+    [openLoops, query, dateRangeStart, dateRangeEnd]
+  );
+
+  const visibleDiary = useMemo(
+    () =>
+      filterJournalEntries(
+        diary as ReadonlyArray<Record<string, unknown> & JournalFilterableEntry>,
+        { query, startDate: dateRangeStart, endDate: dateRangeEnd }
+      ),
+    [diary, query, dateRangeStart, dateRangeEnd]
+  );
+
+  const visibleActivity = useMemo(
+    () =>
+      filterJournalEntries(
+        activity as ReadonlyArray<Record<string, unknown> & JournalFilterableEntry>,
+        { query, startDate: dateRangeStart, endDate: dateRangeEnd }
+      ),
+    [activity, query, dateRangeStart, dateRangeEnd]
+  );
+
+  const resetAllFilters = useCallback(() => {
+    setQuery("");
+    setCategoryFilter("all");
+    setDateFilter("all");
+    setDateRangeStart("");
+    setDateRangeEnd("");
+  }, []);
+
+  const filtersActive = useMemo(
+    () =>
+      hasActiveJournalFilters({
+        query,
+        categoryFilter: tab === "facts" ? categoryFilter : "all",
+        dateFilter: tab === "facts" ? dateFilter : "all",
+        startDate: dateRangeStart,
+        endDate: dateRangeEnd,
+      }),
+    [query, tab, categoryFilter, dateFilter, dateRangeStart, dateRangeEnd]
+  );
+
+  const renderDateRangeBar = (shownCount: number, totalCount: number) => (
+    <div
+      role="group"
+      aria-label="Date range picker"
+      data-memory-date-range="true"
+      className="px-3 py-2 rounded-xl bg-[var(--bg-panel)] border border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2"
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[var(--text-muted)]">
+          <Calendar className="w-3.5 h-3.5" />
+          Date range
+        </span>
+        <label className="inline-flex items-center gap-1.5 text-[10.5px] text-[var(--text-secondary)]">
+          <span>From</span>
+          <input
+            type="date"
+            aria-label="Start date"
+            data-date-range-start="true"
+            value={dateRangeStart}
+            max={dateRangeEnd || undefined}
+            onChange={(e) => {
+              const next = e.target.value;
+              setDateRangeStart(next);
+              if (next) setDateFilter("all");
+            }}
+            className="px-2 py-1 rounded-lg bg-[var(--bg-base)] border border-[var(--border-subtle)] text-[11px] font-mono outline-none focus:border-[var(--accent)]"
+          />
+        </label>
+        <label className="inline-flex items-center gap-1.5 text-[10.5px] text-[var(--text-secondary)]">
+          <span>To</span>
+          <input
+            type="date"
+            aria-label="End date"
+            data-date-range-end="true"
+            value={dateRangeEnd}
+            min={dateRangeStart || undefined}
+            onChange={(e) => {
+              const next = e.target.value;
+              setDateRangeEnd(next);
+              if (next) setDateFilter("all");
+            }}
+            className="px-2 py-1 rounded-lg bg-[var(--bg-base)] border border-[var(--border-subtle)] text-[11px] font-mono outline-none focus:border-[var(--accent)]"
+          />
+        </label>
+        {normalizedDateRange.inverted && (
+          <span className="inline-flex items-center gap-1.5 text-[10.5px] text-[var(--warn)]">
+            Start date is after end date
+            <button
+              type="button"
+              onClick={() => {
+                setDateRangeStart(dateRangeEnd);
+                setDateRangeEnd(dateRangeStart);
+              }}
+              className="px-1.5 py-0.5 rounded bg-[var(--warn)]/15 border border-[var(--warn)]/35 hover:bg-[var(--warn)]/25 font-medium"
+            >
+              Swap
+            </button>
+          </span>
+        )}
+        {(dateRangeStart || dateRangeEnd) && (
+          <button
+            type="button"
+            aria-label="Clear date range"
+            onClick={() => {
+              setDateRangeStart("");
+              setDateRangeEnd("");
+            }}
+            className="px-2 py-0.5 rounded-lg bg-[var(--bg-base)] border border-[var(--border-subtle)] text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1"
+          >
+            <X className="w-3 h-3" />
+            Clear range
+          </button>
+        )}
+      </div>
+      <div className="flex items-center gap-2 shrink-0">
+        <span className="text-[10.5px] font-mono text-[var(--text-muted)]">
+          Showing {shownCount} of {totalCount}
+        </span>
+        {filtersActive && (
+          <button
+            type="button"
+            onClick={resetAllFilters}
+            className="px-2 py-0.5 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] text-[10.5px] font-medium hover:opacity-90"
+          >
+            Reset filters
+          </button>
+        )}
+      </div>
+    </div>
+  );
 
   const activeReplayIdx = useMemo(() => {
     if (!drawer.open || !drawer.memory) return -1;
@@ -1240,17 +1722,17 @@ export function MemoryJournalView() {
     if (!newContent.trim()) return;
     await api.createMemory({ category: newCategory, content: newContent.trim(), importance: 7 });
     setNewContent("");
-    await load(query);
+    await load(query, true);
   };
 
   const tabs: Array<{ id: MemoryTab; label: string; count: number }> = [
-    { id: "facts", label: "Facts & Preferences", count: memories.length },
+    { id: "facts", label: "Facts & Preferences", count: visibleMemories.length },
     { id: "recall", label: "Photographic Recall", count: 0 },
     { id: "graph", label: "Graph & Learning", count: 0 },
     { id: "knowledge", label: "Knowledge & Codebase RAG", count: Number(ragStatus.chunks ?? ragStatus.chunk_count ?? 0) },
-    { id: "loops", label: "Open Loops", count: openLoops.length },
-    { id: "diary", label: "Episodic Diary", count: diary.length },
-    { id: "activity", label: "Activity Audit", count: activity.length },
+    { id: "loops", label: "Open Loops", count: visibleOpenLoops.length },
+    { id: "diary", label: "Episodic Diary", count: visibleDiary.length },
+    { id: "activity", label: "Activity Audit", count: visibleActivity.length },
   ];
 
   return (
@@ -1277,16 +1759,31 @@ export function MemoryJournalView() {
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 px-2.5 h-8 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)]">
+        <div className="flex items-center gap-1.5 px-2.5 h-8 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] focus-within:border-[var(--accent)]">
           <Search className="w-3.5 h-3.5 text-[var(--text-muted)]" />
           <input
+            type="text"
+            role="searchbox"
+            aria-label="Search memory journal entries"
+            data-memory-search-input="true"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Live search memory..."
-            className="bg-transparent text-xs outline-none w-48"
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && query) {
+                e.stopPropagation();
+                setQuery("");
+              }
+            }}
+            placeholder='Filter entries (e.g. wal "dark mode")...'
+            className="bg-transparent text-xs outline-none w-56"
           />
           {query && (
-            <button type="button" onClick={() => setQuery("")} className="text-[var(--text-muted)]">
+            <button
+              type="button"
+              aria-label="Clear search query"
+              onClick={() => setQuery("")}
+              className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+            >
               <X className="w-3 h-3" />
             </button>
           )}
@@ -1362,7 +1859,11 @@ export function MemoryJournalView() {
                     key={preset.id}
                     type="button"
                     aria-pressed={dateFilter === preset.id}
-                    onClick={() => setDateFilter(preset.id)}
+                    onClick={() => {
+                      setDateFilter(preset.id);
+                      setDateRangeStart("");
+                      setDateRangeEnd("");
+                    }}
                     className={`px-2.5 py-1 rounded-full text-[11px] font-medium border transition ${
                       dateFilter === preset.id
                         ? "bg-[var(--accent-soft)] border-[var(--accent)]/40 text-[var(--accent)]"
@@ -1377,7 +1878,11 @@ export function MemoryJournalView() {
                     key={chip.key}
                     type="button"
                     aria-pressed={dateFilter === chip.key}
-                    onClick={() => setDateFilter(chip.key)}
+                    onClick={() => {
+                      setDateFilter(chip.key);
+                      setDateRangeStart("");
+                      setDateRangeEnd("");
+                    }}
                     className={`px-2.5 py-1 rounded-full text-[11px] font-mono border transition inline-flex items-center gap-1 ${
                       dateFilter === chip.key
                         ? "bg-[var(--accent-soft)] border-[var(--accent)]/40 text-[var(--accent)]"
@@ -1394,17 +1899,16 @@ export function MemoryJournalView() {
               </span>
             </div>
 
+            {renderDateRangeBar(visibleMemories.length, memories.length)}
+
             <div className="space-y-1.5">
               {visibleMemories.length === 0 ? (
                 <div className="p-8 rounded-xl glass-card text-center space-y-2 text-[var(--text-muted)]">
                   <div>No memories match the active filters.</div>
-                  {(categoryFilter !== "all" || dateFilter !== "all") && (
+                  {filtersActive && (
                     <button
                       type="button"
-                      onClick={() => {
-                        setCategoryFilter("all");
-                        setDateFilter("all");
-                      }}
+                      onClick={resetAllFilters}
                       className="px-3 py-1 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium"
                     >
                       Reset filters
@@ -1443,7 +1947,7 @@ export function MemoryJournalView() {
                     >
                       <div className="flex-1 min-w-0 flex items-center gap-2.5">
                         <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] text-[10px] font-mono capitalize shrink-0">
-                          {m.category || "fact"}
+                          <HighlightedText text={m.category || "fact"} query={query} />
                         </span>
                         {isEditing ? (
                           <input
@@ -1454,7 +1958,7 @@ export function MemoryJournalView() {
                             onKeyDown={(e) => {
                               if (e.key === "Enter") {
                                 setEditingId(null);
-                                void api.updateMemory(m.id, { content: editDraft }).then(() => load(query));
+                                void api.updateMemory(m.id, { content: editDraft }).then(() => load(query, true));
                               } else if (e.key === "Escape") {
                                 setEditingId(null);
                               }
@@ -1462,7 +1966,9 @@ export function MemoryJournalView() {
                             className="flex-1 px-2 py-1 rounded bg-[var(--bg-base)] border border-[var(--accent)] outline-none"
                           />
                         ) : (
-                          <span className="text-[var(--text-primary)] select-text truncate">{m.content}</span>
+                          <span className="text-[var(--text-primary)] select-text truncate">
+                            <HighlightedText text={m.content} query={query} />
+                          </span>
                         )}
                       </div>
 
@@ -1478,7 +1984,7 @@ export function MemoryJournalView() {
                             onClick={(e) => {
                               e.stopPropagation();
                               setEditingId(null);
-                              void api.updateMemory(m.id, { content: editDraft }).then(() => load(query));
+                              void api.updateMemory(m.id, { content: editDraft }).then(() => load(query, true));
                             }}
                             className="p-1 text-[var(--ok)]"
                           >
@@ -1502,7 +2008,7 @@ export function MemoryJournalView() {
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                void api.updateMemory(m.id, { pinned: !isPinned }).then(() => load(query));
+                                void api.updateMemory(m.id, { pinned: !isPinned }).then(() => load(query, true));
                               }}
                               className={`p-1 rounded hover:bg-[var(--bg-hover)] ${isPinned ? "text-[var(--accent)]" : "text-[var(--text-muted)]"}`}
                               title={isPinned ? "Unpin memory" : "Pin memory"}
@@ -1527,7 +2033,7 @@ export function MemoryJournalView() {
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            void api.deleteMemory(m.id).then(() => load(query));
+                            void api.deleteMemory(m.id).then(() => load(query, true));
                           }}
                           className="p-1 rounded hover:bg-[var(--danger)]/15 text-[var(--danger)]"
                           title="Forget memory"
@@ -1546,37 +2052,71 @@ export function MemoryJournalView() {
         {/* OPEN LOOPS */}
         {tab === "loops" && (
           <div className="space-y-2">
-            {openLoops.length === 0 ? (
-              <div className="p-8 text-center text-[var(--text-muted)]">No open loops tracked right now.</div>
-            ) : (
-              openLoops.map((loop) => (
-                <div key={loop.id} className="p-3.5 rounded-xl glass-card flex items-center justify-between gap-3">
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="font-medium text-[var(--text-primary)]">
-                      {loop.topic || loop.summary || loop.content || `Loop #${loop.id}`}
-                    </div>
-                    {loop.summary && loop.topic && (
-                      <div className="text-[11px] text-[var(--text-secondary)]">{loop.summary}</div>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => void api.resolveOpenLoop(loop.id, "resolved").then(() => load(query))}
-                      className="px-2.5 py-1 rounded-lg bg-[var(--ok)]/15 text-[var(--ok)] font-medium inline-flex items-center gap-1 hover:bg-[var(--ok)]/25"
-                    >
-                      <CheckCircle2 className="w-3.5 h-3.5" /> Resolve
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void api.resolveOpenLoop(loop.id, "dismissed").then(() => load(query))}
-                      className="px-2 py-1 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-muted)]"
-                    >
-                      Dismiss
-                    </button>
-                  </div>
+            {renderDateRangeBar(visibleOpenLoops.length, openLoops.length)}
+            {visibleOpenLoops.length === 0 ? (
+              <div className="p-8 rounded-xl glass-card text-center space-y-2 text-[var(--text-muted)]">
+                <div>
+                  {openLoops.length === 0
+                    ? "No open loops tracked right now."
+                    : "No open loops match the active filters."}
                 </div>
-              ))
+                {openLoops.length > 0 && filtersActive && (
+                  <button
+                    type="button"
+                    onClick={resetAllFilters}
+                    className="px-3 py-1 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium"
+                  >
+                    Reset filters
+                  </button>
+                )}
+              </div>
+            ) : (
+              visibleOpenLoops.map((loop) => {
+                const loopWithCtx = loop as OpenLoopItem & { context_summary?: string };
+                const loopTitle =
+                  loop.topic ||
+                  loop.summary ||
+                  loopWithCtx.context_summary ||
+                  loop.content ||
+                  `Loop #${loop.id}`;
+                const loopPreview = loop.topic
+                  ? loop.summary || loopWithCtx.context_summary || loop.content || ""
+                  : "";
+                const loopDateKey = extractEntryDateKey(loop);
+                return (
+                  <div key={loop.id} className="p-3.5 rounded-xl glass-card flex items-center justify-between gap-3">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="font-medium text-[var(--text-primary)]">
+                        <HighlightedText text={loopTitle} query={query} />
+                      </div>
+                      {loopPreview && (
+                        <div className="text-[11px] text-[var(--text-secondary)]">
+                          <HighlightedText text={loopPreview} query={query} />
+                        </div>
+                      )}
+                      {loopDateKey && (
+                        <div className="text-[10px] font-mono text-[var(--text-muted)]">{loopDateKey}</div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void api.resolveOpenLoop(loop.id, "resolved").then(() => load(query, true))}
+                        className="px-2.5 py-1 rounded-lg bg-[var(--ok)]/15 text-[var(--ok)] font-medium inline-flex items-center gap-1 hover:bg-[var(--ok)]/25"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" /> Resolve
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void api.resolveOpenLoop(loop.id, "dismissed").then(() => load(query, true))}
+                        className="px-2 py-1 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-muted)]"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
             )}
           </div>
         )}
@@ -1584,15 +2124,44 @@ export function MemoryJournalView() {
         {/* EPISODIC DIARY */}
         {tab === "diary" && (
           <div className="space-y-2">
-            {diary.length === 0 ? (
-              <div className="p-8 text-center text-[var(--text-muted)]">No diary entries recorded yet.</div>
-            ) : (
-              diary.map((d, i) => (
-                <div key={String(d.id || i)} className="p-4 rounded-xl glass-card space-y-1">
-                  <div className="text-[10.5px] font-mono text-[var(--text-muted)]">{String(d.created_at || d.day_key || "")}</div>
-                  <div className="text-[var(--text-primary)] leading-relaxed select-text">{String(d.summary || d.content || "")}</div>
+            {renderDateRangeBar(visibleDiary.length, diary.length)}
+            {visibleDiary.length === 0 ? (
+              <div className="p-8 rounded-xl glass-card text-center space-y-2 text-[var(--text-muted)]">
+                <div>
+                  {diary.length === 0
+                    ? "No diary entries recorded yet."
+                    : "No diary entries match the active filters."}
                 </div>
-              ))
+                {diary.length > 0 && filtersActive && (
+                  <button
+                    type="button"
+                    onClick={resetAllFilters}
+                    className="px-3 py-1 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium"
+                  >
+                    Reset filters
+                  </button>
+                )}
+              </div>
+            ) : (
+              visibleDiary.map((d, i) => {
+                const dateLabel = String(
+                  d.diary_date ||
+                    d.day_key ||
+                    formatMemoryTimestamp(d.created_at as string | number | undefined) ||
+                    ""
+                );
+                const bodyText = String(d.entry_text || d.summary || d.content || "");
+                return (
+                  <div key={String(d.id || i)} className="p-4 rounded-xl glass-card space-y-1">
+                    <div className="text-[10.5px] font-mono text-[var(--text-muted)]">
+                      <HighlightedText text={dateLabel} query={query} />
+                    </div>
+                    <div className="text-[var(--text-primary)] leading-relaxed select-text">
+                      <HighlightedText text={bodyText} query={query} />
+                    </div>
+                  </div>
+                );
+              })
             )}
           </div>
         )}
@@ -1755,16 +2324,33 @@ export function MemoryJournalView() {
         {/* ACTIVITY AUDIT */}
         {tab === "activity" && (
           <div className="space-y-1.5">
-            {activity.length === 0 ? (
-              <div className="p-8 text-center text-[var(--text-muted)]">No recent activity logged.</div>
+            {renderDateRangeBar(visibleActivity.length, activity.length)}
+            {visibleActivity.length === 0 ? (
+              <div className="p-8 rounded-xl glass-card text-center space-y-2 text-[var(--text-muted)]">
+                <div>
+                  {activity.length === 0
+                    ? "No recent activity logged."
+                    : "No activity entries match the active filters."}
+                </div>
+                {activity.length > 0 && filtersActive && (
+                  <button
+                    type="button"
+                    onClick={resetAllFilters}
+                    className="px-3 py-1 rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-medium"
+                  >
+                    Reset filters
+                  </button>
+                )}
+              </div>
             ) : (
-              activity.map((a, i) => {
+              visibleActivity.map((a, i) => {
                 const targetIds = Array.isArray(a.target_ids) ? a.target_ids : [];
                 const canRestore =
                   String(a.action_type || "").includes("forget") && targetIds.length > 0 && typeof targetIds[0] === "number";
                 const actId = a.id !== undefined && a.id !== null ? String(a.id) : "";
                 const actRowKey = actId ? "activity:" + actId : "";
                 const isJumped = Boolean(actRowKey && highlightedEntryKey === actRowKey);
+                const actDateKey = extractEntryDateKey(a);
                 return (
                   <div
                     key={String(a.id || i)}
@@ -1781,14 +2367,23 @@ export function MemoryJournalView() {
                         : "border-[var(--border-subtle)]"
                     }`}
                   >
-                    <div className="truncate">
-                      <span className="text-[var(--accent)] mr-2">[{String(a.action_type || "")}]</span>
-                      <span className="text-[var(--text-primary)]">{String(a.summary || "")}</span>
+                    <div className="truncate flex items-center gap-2 min-w-0">
+                      <span className="text-[var(--accent)] shrink-0">
+                        [<HighlightedText text={String(a.action_type || "")} query={query} />]
+                      </span>
+                      <span className="text-[var(--text-primary)] truncate">
+                        <HighlightedText text={String(a.summary || "")} query={query} />
+                      </span>
+                      {actDateKey && (
+                        <span className="hidden sm:inline text-[10px] text-[var(--text-muted)] shrink-0">
+                          {actDateKey}
+                        </span>
+                      )}
                     </div>
                     {canRestore && (
                       <button
                         type="button"
-                        onClick={() => void api.restoreMemory(targetIds[0] as number).then(() => load(query))}
+                        onClick={() => void api.restoreMemory(targetIds[0] as number).then(() => load(query, true))}
                         className="px-2 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center gap-1 shrink-0"
                       >
                         <RotateCcw className="w-3 h-3" /> Restore
@@ -1813,6 +2408,8 @@ export function MemoryJournalView() {
         onFilterDate={(dk) => {
           setTab("facts");
           setDateFilter(dk);
+          setDateRangeStart("");
+          setDateRangeEnd("");
         }}
         onPrev={
           activeReplayIdx > 0
