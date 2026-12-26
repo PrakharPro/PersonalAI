@@ -6,11 +6,13 @@ from dataclasses import dataclass
 import html
 import json
 import logging
+from pathlib import Path
 import time
 from typing import Any
 import uuid
 
 from core.bus import Event, Priority
+from core.cognition import claim_verifier
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.council")
@@ -163,6 +165,7 @@ def _render_decision_matrix_html(
     dissent_and_risks: Sequence[str],
     seat_outputs: Sequence[Mapping[str, Any]],
     critique_text: str,
+    claim_verification: Mapping[str, Any] | None = None,
 ) -> str:
     esc = html.escape
     score_color = "#34d399" if agreement_score >= 75 else ("#fbbf24" if agreement_score >= 50 else "#f87171")
@@ -187,6 +190,25 @@ def _render_decision_matrix_html(
 
     agreements_li = "".join(f"<li>{esc(str(a))}</li>" for a in key_agreements) or "<li>No explicit agreements extracted.</li>"
     dissent_li = "".join(f"<li>{esc(str(d))}</li>" for d in dissent_and_risks) or "<li>No major dissent recorded.</li>"
+
+    cv_card = ""
+    if isinstance(claim_verification, Mapping):
+        cv_passed = bool(claim_verification.get("passed", True))
+        cv_falsified = list(claim_verification.get("falsified") or ())
+        cv_badge = "VERIFIED" if cv_passed else f"GATED · {len(cv_falsified)} FALSIFIED"
+        cv_color = "#34d399" if cv_passed else "#f87171"
+        cv_summary = esc(str(claim_verification.get("summary") or ""))
+        cv_items = "".join(
+            f"<li><code>{esc(str(f.get('raw', '')))}</code> — {esc(str(f.get('reason', '')))}</li>"
+            for f in cv_falsified[:8]
+        )
+        cv_list_html = f"<ul style=\"margin-top:8px;\">{cv_items}</ul>" if cv_items else ""
+        cv_card = (
+            f'<div class="card" style="margin-bottom:20px;border-color:{cv_color}55;">'
+            f'<div class="card-head"><h2>Code-Fact Claim Verification</h2>'
+            f'<span class="pill" style="background:{cv_color}22;color:{cv_color};">{esc(cv_badge)}</span></div>'
+            f'<p style="margin:0;font-size:13px;color:#d1d5db;">{cv_summary}</p>{cv_list_html}</div>'
+        )
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -261,6 +283,7 @@ def _render_decision_matrix_html(
     <h2>Consensus Recommendation</h2>
     <div class="prose">{_markdown_to_safe_html(consensus_md)}</div>
   </div>
+  {cv_card}
 
   <div class="grid-2">
     <div class="card">
@@ -539,6 +562,79 @@ class CouncilEngine:
             key_agreements = [f"{so['name']}: {so['proposal'][:140]}" for so in seat_outputs]
             dissent_and_risks = [critique_text[:240]] if critique_text else []
 
+        verify_root = Path(eff_ws) if eff_ws and Path(eff_ws).is_dir() else Path(__file__).resolve().parent.parent
+        claim_report = claim_verifier.verify_draft_claims(consensus_md, verify_root)
+        claim_repair_attempted = False
+        claim_repair_succeeded = False
+        if not claim_report.passed:
+            self._emit(
+                eff_bus,
+                "council.progress",
+                {
+                    "id": delib_id,
+                    "phase": "claim_verification",
+                    "mode": eff_mode,
+                    "passed": False,
+                    "falsified_count": len(claim_report.falsified),
+                    "message": f"Claim verifier flagged {len(claim_report.falsified)} unverified citation(s); attempting repair...",
+                },
+            )
+            falsified_lines = [
+                f"- `{f.raw}` ({f.kind}): {f.reason}" for f in claim_report.falsified[:8]
+            ]
+            if seat_runner is not None or (eff_brain is not None and hasattr(eff_brain, "respond")):
+                claim_repair_attempted = True
+                repair_prompt = (
+                    "[COUNCIL CLAIM REPAIR — FALSIFIED CITATIONS DETECTED]\n"
+                    f"Question: {clean_q}\n\n"
+                    f"Draft consensus_md:\n{consensus_md}\n\n"
+                    "Falsified citations (disk/AST verification failed):\n"
+                    + "\n".join(falsified_lines)
+                    + "\n\nRewrite consensus_md removing or correcting every falsified path, line ref, or symbol. "
+                    'Respond with JSON {"consensus_md": "..."} or corrected Markdown.'
+                )
+                repaired_raw = await self._invoke_seat(
+                    chair_seat,
+                    "claim_repair",
+                    repair_prompt,
+                    brain=eff_brain,
+                    seat_runner=seat_runner,
+                    workspace_path=eff_ws,
+                    delib_id=delib_id,
+                )
+                repaired_md = repaired_raw.strip()
+                if repaired_md:
+                    try:
+                        from core.brain import _parse_json_object
+
+                        parsed_rep = _parse_json_object(repaired_md)
+                        if isinstance(parsed_rep, Mapping) and str(parsed_rep.get("consensus_md") or "").strip():
+                            repaired_md = str(parsed_rep["consensus_md"]).strip()
+                    except Exception:
+                        pass
+                    consensus_md = repaired_md
+                    claim_report = claim_verifier.verify_draft_claims(consensus_md, verify_root)
+                    claim_repair_succeeded = claim_report.passed
+
+            if not claim_report.passed:
+                gate_lines = [
+                    f"> **Claim Verification Gate (Unverified Citations Flagged):** "
+                    f"{len(claim_report.falsified)} cited reference(s) failed disk/AST verification "
+                    f"against `{verify_root.name}` and must be verified before relying on them:"
+                ]
+                for finding in claim_report.falsified[:8]:
+                    gate_lines.append(f"> - `{finding.raw}`: {finding.reason}")
+                    dissent_and_risks.append(f"Claim falsifier: {finding.raw} — {finding.reason}")
+                consensus_md = "\n".join(gate_lines) + "\n\n" + consensus_md
+                agreement_score = max(0, agreement_score - min(30, 10 * len(claim_report.falsified)))
+
+        claim_verification_dict: dict[str, Any] = {
+            **claim_report.to_dict(),
+            "gated": not claim_report.passed,
+            "repair_attempted": claim_repair_attempted,
+            "repair_succeeded": claim_repair_succeeded,
+        }
+
         html_report = _render_decision_matrix_html(
             question=clean_q,
             mode=eff_mode,
@@ -548,6 +644,7 @@ class CouncilEngine:
             dissent_and_risks=dissent_and_risks,
             seat_outputs=seat_outputs,
             critique_text=critique_text,
+            claim_verification=claim_verification_dict,
         )
 
         artifact_payload = {
@@ -579,6 +676,8 @@ class CouncilEngine:
             "dissent_and_risks": dissent_and_risks,
             "seat_outputs": seat_outputs,
             "critique": critique_text,
+            "claim_gated": not claim_report.passed,
+            "claim_verification": claim_verification_dict,
             "html_report": html_report,
             "duration_ms": int((time.monotonic() - t0) * 1000),
             "created_at": time.time(),
@@ -618,10 +717,19 @@ def register_council_tools(registry: ToolRegistry, engine: CouncilEngine | None 
         )
         compact = {k: v for k, v in res.items() if k != "html_report"}
         compact["html_published"] = True
+        cv = res.get("claim_verification") or {}
+        cv_passed = bool(cv.get("passed", True))
+        falsified_n = len(cv.get("falsified") or ())
+        if not cv_passed:
+            compact["action_required"] = (
+                "Falsified code citations detected; do not quote flagged paths or symbols "
+                "from claim_verification.falsified without verifying on disk."
+            )
+        claim_tag = "claims=verified" if cv_passed else f"claims=BLOCKED:{falsified_n}"
         return ToolResult(
             ok=True,
             output=json.dumps(compact, ensure_ascii=False),
-            summary=f"council ({mode}, agreement={res['agreement_score']}%)",
+            summary=f"council ({mode}, agreement={res['agreement_score']}%, {claim_tag})",
         )
 
     registry.register(
