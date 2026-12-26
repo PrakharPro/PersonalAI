@@ -25,6 +25,8 @@ from core.shade_memory.conversation_tracks import (
     format_transcript_tail,
     next_transcript_position,
 )
+from core.shade_memory.memory_tracks import record_conclave_outcome_to_track
+from core.shade_memory.persona_prompts import render_memory_flavored_offline_turn
 from core.shades import (
     HeavenlyPrinciples,
     SHADE_ALIASES,
@@ -2160,6 +2162,7 @@ class ShadeConclaveManager:
         purpose: str = "conclave",
         intervention_note: str = "",
         rejected_names: Sequence[str] = (),
+        attendees: Sequence[str] = (),
     ) -> str:
         s = self._hp.get_shade(speaker_id)
         mood = s["mood_state"]
@@ -2168,43 +2171,63 @@ class ShadeConclaveManager:
         if stripped:
             auth, holder = next(iter(stripped.items()))
             stripped_note = f" (still stinging over [{auth}] held by {self._entity_name(holder)})"
-
-        if intervention_note:
-            return (
-                f"Understood before the Throne ({mood}). Regarding [{intervention_note[:60]}], "
-                f"{s['name']} aligns execution on [{topic[:50]}]{stripped_note}."
-            )
-
-        rej_prefix = f"{', '.join(rejected_names)} declined, predictably. " if (round_num == 1 and rejected_names) else ""
-        if speaker_id == "reason":
-            return (
-                f"{rej_prefix}Premise {round_num}: isolate the invariant governing [{topic[:60]}] "
-                f"before mutating code ({mood}){stripped_note}."
-            )
-        if speaker_id == "space":
-            return (
-                f"{rej_prefix}Round {round_num}: stop debating [{topic[:50]}] in RAM—inspect live diffs, "
-                f"ports, and pytest exit codes ({mood}){stripped_note}."
-            )
-        if speaker_id == "time":
-            return (
-                f"{rej_prefix}Checkpoint note (r{round_num}): I have logged [{topic[:55]}] against prior "
-                f"commit trajectories ({mood}){stripped_note}."
-            )
-        if speaker_id == "life":
-            return (
-                f"{rej_prefix}Round {round_num}: [{topic[:55]}] exposes a reusable pattern—let me forge a "
-                f"focused helper rather than patch by hand ({mood}){stripped_note}."
-            )
-        if speaker_id == "economy":
-            return (
-                f"{rej_prefix}Ledger check (r{round_num}): handle [{topic[:50]}] with direct `fs_read` slices "
-                f"inside your soft cap; petition me if essential scope needs a dispensation ({mood}){stripped_note}."
-            )
-        return (
-            f"{rej_prefix}Probe {round_num}: [{topic[:55]}] survives only if it passes rollback and leak "
-            f"checks; show me proof ({mood}){stripped_note}."
+        track = self._hp.get_shade_memory_track(speaker_id)
+        text, chosen_tone = render_memory_flavored_offline_turn(
+            speaker_id,
+            s["name"],
+            track,
+            topic=topic,
+            round_num=round_num,
+            mood_state=mood,
+            attendees=attendees,
+            rejected_names=rejected_names,
+            intervention_note=intervention_note,
+            stripped_note=stripped_note,
+            entity_name_fn=self._entity_name,
         )
+        track.last_dialogue_tone = chosen_tone
+        self._hp.update_shade_memory_track(speaker_id, track, persist=False)
+        return text
+
+    def _record_conclave_memory_tracks(self, record: Mapping[str, Any]) -> None:
+        attendees = [a for a in (record.get("attendees") or []) if a in SHADE_IDS]
+        if not attendees:
+            return
+        stances: dict[str, str] = {}
+        for t in record.get("transcript") or []:
+            spk = str(t.get("speaker_id") or "")
+            if spk in SHADE_IDS and t.get("stance"):
+                stances[spk] = str(t["stance"])
+        accord = record.get("accord")
+        acc_summary = str(accord.get("summary") or "") if isinstance(accord, Mapping) else ""
+        bond_deltas = record.get("bond_deltas") or ()
+        meeting_id = str(record.get("id") or "")
+        topic = str(record.get("topic") or "")
+        status = str(record.get("status") or "completed")
+        ts = _now_iso()
+        with self._hp._lock:
+            for sid in attendees:
+                track = self._hp.get_shade_memory_track(sid)
+                updated, events = record_conclave_outcome_to_track(
+                    track,
+                    meeting_id=meeting_id,
+                    topic=topic,
+                    outcome_status=status,
+                    accord_summary=acc_summary,
+                    bond_deltas=bond_deltas,
+                    stances=stances,
+                    ts=ts,
+                )
+                self._hp._shades[sid]["memory_track"] = updated.to_dict()
+                for ev in events:
+                    self._hp._record_memory_locked(
+                        self._hp._shades[sid],
+                        kind=ev["kind"],
+                        summary=ev["summary"],
+                        weight=ev["weight"],
+                        actors=ev["actors"],
+                    )
+            self._hp._persist_locked()
 
     def _build_throne_debate_brief(
         self,
@@ -2455,6 +2478,14 @@ class ShadeConclaveManager:
                 speaker_id,
                 task=topic,
                 requester=caller_id,
+                conclave_context=None
+                if is_hp
+                else {
+                    "topic": topic,
+                    "attendees": list(attendees),
+                    "round_num": round_num,
+                    "purpose": purpose,
+                },
             )
             throne_brief = self._build_throne_debate_brief(attendees, topic) if is_hp else ""
             prompt = build_conclave_turn_prompt(
@@ -2543,6 +2574,7 @@ class ShadeConclaveManager:
                             purpose=purpose,
                             intervention_note=intervention_note,
                             rejected_names=rejected_names,
+                            attendees=attendees,
                         )
                     )
                 else:
@@ -2578,6 +2610,7 @@ class ShadeConclaveManager:
                         purpose=purpose,
                         intervention_note=intervention_note,
                         rejected_names=rejected_names,
+                        attendees=attendees,
                     )
                 )
             except Exception:
@@ -2598,6 +2631,7 @@ class ShadeConclaveManager:
                         purpose=purpose,
                         intervention_note=intervention_note,
                         rejected_names=rejected_names,
+                        attendees=attendees,
                     )
                 )
         else:
@@ -2618,6 +2652,7 @@ class ShadeConclaveManager:
                     purpose=purpose,
                     intervention_note=intervention_note,
                     rejected_names=rejected_names,
+                    attendees=attendees,
                 )
             )
             if callable(on_turn_delta) and text:
@@ -3342,6 +3377,10 @@ class ShadeConclaveManager:
 
             record["ts_end"] = _now_iso()
             record["duration_ms"] = int((time.monotonic() - t0_mono) * 1000)
+            try:
+                self._record_conclave_memory_tracks(record)
+            except Exception:
+                logger.debug("Failed updating shade memory tracks for %s", meeting_id, exc_info=True)
             self._append_revision(record)
             try:
                 shade_att = [a for a in (record.get("attendees") or []) if a in SHADE_IDS]
