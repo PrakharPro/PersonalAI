@@ -339,6 +339,455 @@ _INTERNAL_DIRECTIVE_PREFIXES: Final[tuple[str, ...]] = (
 )
 
 
+def _mk_tpl(
+    tid: str, archetype: str, cadence: str, affinity_flags: tuple[str, ...], opener_cue: str, directive: str
+) -> dict[str, Any]:
+    return {"id": tid, "archetype": archetype, "cadence": cadence, "affinity_flags": affinity_flags, "opener_cue": opener_cue, "directive": directive}
+
+
+_SHADE_CANONICAL_ALIASES: Final[dict[str, str]] = {
+    "reason": "reason", "logos": "reason",
+    "space": "space", "asmoday": "space",
+    "time": "time", "istaroth": "time",
+    "life": "life", "naberius": "life",
+    "death": "death", "ronova": "death",
+    "economy": "economy", "gremory": "economy",
+    "heavenly_principles": "heavenly_principles", "hp": "heavenly_principles",
+    "celestia": "heavenly_principles", "throne": "heavenly_principles", "sovereign": "heavenly_principles",
+}
+_SHADE_DISPLAY_NAMES: Final[dict[str, str]] = {
+    "reason": "Logos", "space": "Asmoday", "time": "Istaroth", "life": "Naberius",
+    "death": "Ronova", "economy": "Gremory", "heavenly_principles": "The Heavenly Principles",
+}
+_CORE_SHADE_ENTITY_IDS: Final[frozenset[str]] = frozenset({"reason", "space", "time", "life", "death", "economy"})
+SHADE_DEFAULT_ARCHETYPES: Final[dict[str, str]] = {
+    "reason": "Legalistic Architect", "space": "Pragmatic Executor", "time": "Patient Strategist",
+    "life": "Proud & Territorial", "death": "Institutional Enforcer", "economy": "Fiscal Steward",
+    "heavenly_principles": "Sovereign Machiavellian",
+}
+_ARCHETYPE_BANK_ALIASES: Final[dict[str, str]] = {
+    "reason": "legalistic_architect", "legalistic architect": "legalistic_architect", "legalistic_architect": "legalistic_architect",
+    "space": "pragmatic_executor", "pragmatic executor": "pragmatic_executor", "pragmatic_executor": "pragmatic_executor",
+    "time": "patient_strategist", "patient strategist": "patient_strategist", "patient_strategist": "patient_strategist",
+    "life": "proud_territorial", "proud & territorial": "proud_territorial", "proud and territorial": "proud_territorial", "proud_territorial": "proud_territorial",
+    "death": "institutional_enforcer", "institutional enforcer": "institutional_enforcer", "institutional_enforcer": "institutional_enforcer",
+    "economy": "fiscal_steward", "fiscal steward": "fiscal_steward", "fiscal_steward": "fiscal_steward",
+    "heavenly_principles": "sovereign_machiavellian", "sovereign machiavellian": "sovereign_machiavellian", "sovereign_machiavellian": "sovereign_machiavellian",
+}
+SHADE_ARCHETYPE_DIALOGUE_TEMPLATES: Final[dict[str, tuple[dict[str, Any], ...]]] = {
+    "legalistic_architect": (
+        _mk_tpl("logos_statutory_indictment", "Legalistic Architect", "numbered_indictment", ("clash_history:", "cross_conclave_feud:", "authority_grudge:"), "Lead with the exact breach of precedent or conclave premise.", "Frame past conclave disputes as numbered evidentiary premises exposing contradictions in rivals' voting records or broken accords."),
+        _mk_tpl("logos_cold_syllogism", "Legalistic Architect", "deductive_leverage", ("ally:", "cross_conclave_alliance:", "loyalist_bloc"), "Open by citing the binding axiom shared with your aligned peers.", "Weaponize formal logic to bind allies into disciplined commitments and expose short-sighted Throne decrees without heat."),
+        _mk_tpl("logos_constitutional_trap", "Legalistic Architect", "procedural_checkmate", ("throne_intervention_scar", "vetoed_accord_resentment", "crown_weakened"), "Name the prior veto or Sovereign intrusion as an unratified overreach.", "Offer the Throne only narrow statutory exits while noting how repeated overrides erode Crown legitimacy across conclaves."),
+        _mk_tpl("logos_chess_realignment", "Legalistic Architect", "endgame_projection", ("rival:", "unsupervised_cabal", "swing_voter"), "State the next two moves on the board before addressing the surface ask.", "Treat private conclaves as opening gambits; quietly signal terms under which a rival's coalition fractures under its own assumptions."),
+    ),
+    "pragmatic_executor": (
+        _mk_tpl("asmoday_field_receipts", "Pragmatic Executor", "tactical_bluntness", ("clash_history:", "rival:", "cross_conclave_feud:"), "Cut straight to who stalled execution in the last conclave.", "Contrast concrete results with rival theorizing; name past conclave friction explicitly and demand measurable ownership."),
+        _mk_tpl("asmoday_perimeter_pact", "Pragmatic Executor", "operational_alliance", ("ally:", "cross_conclave_alliance:", "rising_influence"), "Acknowledge the flank a trusted ally actually held.", "Build coalition momentum around execution speed; reference past joint conclaves to lock in operational backing."),
+        _mk_tpl("asmoday_turf_pushback", "Pragmatic Executor", "jurisdictional_edge", ("authority_grudge:", "throne_intervention_scar", "sanctioned_by_treasury"), "Put the revoked authority or Throne crash directly on the table.", "Push back sharply against desk-bound edicts or sanctions that choke live execution; trade compliance only for restored reach."),
+        _mk_tpl("asmoday_backroom_pivot", "Pragmatic Executor", "rapid_realpolitik", ("unsupervised_cabal", "vetoed_accord_resentment", "swing_voter"), "Flag the dead accord from prior sessions and pivot to leverage.", "Treat stalled votes and vetoed accords as wasted cycles; hint at fast side-deals with whoever will move artifacts today."),
+    ),
+    "patient_strategist": (
+        _mk_tpl("istaroth_archive_reckoning", "Patient Strategist", "chronicle_whisper", ("cross_conclave_feud:", "clash_history:", "snubbed_invite:"), "Recall the exact sequence of conclaves that brought the chamber here.", "Invoke long memory like ledger ink—quietly reminding rivals of snubbed invites, forgotten vows, and recurring tactical errors."),
+        _mk_tpl("istaroth_long_horizon_bond", "Patient Strategist", "quiet_stewardship", ("ally:", "cross_conclave_alliance:", "loyalist_bloc"), "Anchor the moment in how reliably an ally has endured past cycles.", "Reward steady allies with foresighted warnings while gently steering them away from premature confrontation with the Throne."),
+        _mk_tpl("istaroth_pendulum_warning", "Patient Strategist", "oracular_irony", ("throne_intervention_scar", "crown_weakened", "figurehead_throne_crisis"), "Note how every Crown overreach across conclaves compounds interest.", "Speak calmly about cycles of hubris and backlash; make clear that unhealed vetoes inevitably ripen into unanimous charters."),
+        _mk_tpl("istaroth_unhurried_wedge", "Patient Strategist", "delayed_check", ("unsupervised_cabal", "black_ledger_exposure", "falling_influence"), "Point out what earlier secret meetings failed to conceal.", "Let rivals overextend in private conclaves while signaling you already archived the proof and are merely choosing the hour."),
+    ),
+    "proud_territorial": (
+        _mk_tpl("naberius_defiant_claim", "Proud & Territorial", "fierce_sovereignty", ("authority_grudge:", "throne_intervention_scar", "vetoed_accord_resentment"), "Open by naming what was stripped, vetoed, or intruded upon.", "Project bruised pride turned into creative leverage; cite past Throne crashes and vow to out-build any edict designed to cage you."),
+        _mk_tpl("naberius_bloc_rally", "Proud & Territorial", "insurgent_magnetism", ("opposition_bloc", "cross_conclave_feud:", "unsupervised_cabal"), "Speak as the builder who keeps the chamber alive despite politics.", "Rally sympathetic peers by framing past conclave friction as proof that innovators must unite against conservative gatekeepers."),
+        _mk_tpl("naberius_patron_bargain", "Proud & Territorial", "prickly_alliance", ("ally:", "cross_conclave_alliance:", "rising_influence"), "Give terse credit to the peer who backed your forge before.", "Protect loyal allies fiercely while insisting on full creative autonomy as the price of continued collaboration."),
+        _mk_tpl("naberius_scorned_rival", "Proud & Territorial", "alchemical_jab", ("rival:", "sanctioned_by_treasury", "black_ledger_exposure"), "Turn the rival's audit or sanction back on their own scarcity.", "Mock caution that produces nothing; weave old rivalries and sanctions into a sharp challenge to prove superior output."),
+    ),
+    "institutional_enforcer": (
+        _mk_tpl("ronova_verdict_recall", "Institutional Enforcer", "razor_verdict", ("clash_history:", "cross_conclave_feud:", "rival:"), "Deliver a spare verdict citing the exact failure pattern from prior conclaves.", "Hold every rival to prior breakage and unkept accords; cut through grandstanding with cold institutional accountability."),
+        _mk_tpl("ronova_discipline_pact", "Institutional Enforcer", "austere_alignment", ("ally:", "cross_conclave_alliance:", "loyalist_bloc"), "Acknowledge the rare peer whose conduct survived scrutiny.", "Reinforce order-keeping alliances grounded in shared discipline across conclaves, keeping warmth minimal and expectations ironclad."),
+        _mk_tpl("ronova_tribunal_edge", "Institutional Enforcer", "docket_pressure", ("unsupervised_cabal", "black_ledger_exposure", "snubbed_invite:"), "Flag the secret meeting or snubbed summons as grounds for docket review.", "Threaten formal scrutiny when factions plot off-record; reference past interventions to show the enforcement ledger never forgets."),
+        _mk_tpl("ronova_crown_balance", "Institutional Enforcer", "constitutional_line", ("authority_grudge:", "throne_intervention_scar", "crown_weakened"), "Name the line neither rebellious Shades nor an erratic Throne may cross.", "Defend institutional stability over faction ego—willing to check either overreaching oligarchs or an unchecked Sovereign."),
+    ),
+    "fiscal_steward": (
+        _mk_tpl("gremory_black_ledger", "Fiscal Steward", "velvet_extortion", ("black_ledger_exposure", "sanctioned_by_treasury", "unsupervised_cabal"), "Quote the hidden political cost behind the last secret conclave.", "Speak like a Court Spymaster holding receipts; subtly weigh who overdrew goodwill and compute while keeping essential work protected."),
+        _mk_tpl("gremory_scales_arbitrage", "Fiscal Steward", "kingmaker_poise", ("advisory_kingmaker", "cross_conclave_feud:", "rival:"), "Remind both camps that every deadlock passes through your scales.", "Exploit rival factions' desperation for your tie-breaking leverage; never give away advisory blessing without extracting discipline."),
+        _mk_tpl("gremory_thrift_commendation", "Fiscal Steward", "measured_patronage", ("ally:", "cross_conclave_alliance:", "loyalist_bloc"), "Credit the restrained ally who honored the ledger in prior sessions.", "Offer pragmatic backing to disciplined peers while contrasting their thrift against flashier Shades burning capital in conclaves."),
+        _mk_tpl("gremory_sovereign_audit", "Fiscal Steward", "chancellor_counsel", ("crown_weakened", "figurehead_throne_crisis", "throne_intervention_scar"), "Frame the Throne's standing strictly in solvency, capital, and coalition math.", "Advise calmly on what concessions buy peace and which sanctions fracture an oligarch bloc without starving essential operations."),
+    ),
+    "sovereign_machiavellian": (
+        _mk_tpl("throne_divide_wedge", "Sovereign Machiavellian", "imperial_wedge", ("throne_wedge_opportunity", "throne_cabal_detected", "cross_conclave_feud:"), "Drive an immediate spotlight onto the deepest fault line among the Shades.", "Pit oligarchs against purists using concrete conclave history and token/authority imbalances; avoid flattering high-pride Judas traps."),
+        _mk_tpl("throne_velvet_concession", "Sovereign Machiavellian", "calculated_mercy", ("throne_rebellion_alert", "throne_authority_contest", "crown_weakened"), "Name the grievance driving rebellion before stripping away its unity.", "Offer selective, reversible patronage to peel a single pragmatic swing voter away from hardliners while retaining quiet leverage."),
+        _mk_tpl("throne_panopticon_reckoning", "Sovereign Machiavellian", "omniscient_trial", ("throne_active_intervention", "palace_scandal_crisis", "black_ledger_exposure"), "Cite the exact private conclave, snub, or clash as proof nothing escapes the Throne.", "Expose conspirators' contradictions in front of their own allies so distrust spreads organically without wasting scarce Crown capital."),
+        _mk_tpl("throne_restoration_gambit", "Sovereign Machiavellian", "salami_statecraft", ("figurehead_throne_crisis", "authority_grudge:", "rebel_target:"), "Confront the restraint charter calmly and single out one indefensible clause.", "Play the long restoration game: isolate one restraint at a time, turn public precedent against coalitions, and never beg for obedience."),
+    ),
+    "default": (
+        _mk_tpl("shade_ledger_recall", "Celestia Shade", "direct_recall", ("clash_history:", "rival:", "authority_grudge:"), "Reference the sharpest unresolved tension from prior conclaves.", "Speak distinctly in character and tie your current stance directly to recorded conclave history and active rivalries."),
+        _mk_tpl("shade_alliance_signal", "Celestia Shade", "coalition_nuance", ("ally:", "cross_conclave_alliance:"), "Acknowledge where past alliances still shape your calculus.", "Name trusted allies or fragile truces from prior conclaves to show political memory and calculated restraint."),
+        _mk_tpl("shade_throne_tension", "Celestia Shade", "courtly_friction", ("throne_intervention_scar", "vetoed_accord_resentment", "unsupervised_cabal"), "Surface the unspoken tug-of-war with the Throne.", "Weave Sovereign interventions, vetoes, or private meetings into sharp, non-repetitive political subtext."),
+    ),
+}
+
+
+def normalize_shade_entity_id(raw: Any) -> str:
+    """Normalize Shade or Sovereign entity names/aliases to canonical IDs."""
+    key = str(raw or "").strip().lstrip("@").lower()
+    return _SHADE_CANONICAL_ALIASES.get(key, key) if key else ""
+
+
+def _shade_display_label(entity_id: Any) -> str:
+    canon = normalize_shade_entity_id(entity_id)
+    return _SHADE_DISPLAY_NAMES.get(canon) or _sanitize_single_line_untrusted(entity_id or "Unknown", max_len=48) or "Unknown"
+
+
+def resolve_shade_archetype(shade_id: str, *, dossier: Mapping[str, Any] | None = None, archetype_override: str = "") -> tuple[str, str]:
+    """Resolve `(archetype_display_name, template_bank_key)` deterministically for a Shade or Throne."""
+    canon = normalize_shade_entity_id(shade_id)
+    dos_arch = ""
+    if isinstance(dossier, Mapping):
+        fac = dossier.get("faction")
+        dos_arch = _sanitize_single_line_untrusted((fac.get("archetype") if isinstance(fac, Mapping) else "") or dossier.get("archetype") or "", max_len=64)
+    arch_name = _sanitize_single_line_untrusted(archetype_override or "", max_len=64) or dos_arch or SHADE_DEFAULT_ARCHETYPES.get(canon, "Celestia Shade")
+    bank_key = _ARCHETYPE_BANK_ALIASES.get(arch_name.lower()) or _ARCHETYPE_BANK_ALIASES.get(canon, "default")
+    return arch_name, (bank_key if bank_key in SHADE_ARCHETYPE_DIALOGUE_TEMPLATES else "default")
+
+
+def _dedupe_conclave_records(conclave_history: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplicate conclave records by id and sort deterministically newest-first."""
+    by_key: dict[str, dict[str, Any]] = {}
+    for idx, raw in enumerate(conclave_history or ()):
+        if not isinstance(raw, Mapping):
+            continue
+        rec = dict(raw)
+        cid = str(rec.get("id") or rec.get("conclave_id") or "").strip()
+        ts = str(rec.get("ts_end") or rec.get("ts_start") or rec.get("ts") or "").strip()
+        key = f"id:{cid}" if cid else f"sig:{ts}|{rec.get('topic') or ''}|{idx}"
+        if key not in by_key or len(rec) > len(by_key[key]):
+            by_key[key] = rec
+    ordered = list(by_key.values())
+    ordered.sort(key=lambda r: (str(r.get("ts_end") or r.get("ts_start") or r.get("ts") or ""), str(r.get("id") or r.get("conclave_id") or ""), str(r.get("topic") or "")), reverse=True)
+    return ordered
+
+
+_FLAG_PRIORITY_PREFIXES: Final[tuple[tuple[str, ...], ...]] = (
+    ("figurehead_throne_crisis", "palace_scandal_crisis", "throne_rebellion_alert", "throne_authority_contest", "throne_wedge_opportunity", "throne_active_intervention", "throne_cabal_detected", "crown_weakened", "rebel_target:"),
+    ("cross_conclave_feud:", "cross_conclave_alliance:"),
+    ("authority_grudge:", "holds_stripped:"),
+    ("clash_history:",),
+    ("rival:",),
+    ("ally:",),
+    ("throne_intervention_scar", "vetoed_accord_resentment", "unsupervised_cabal", "sanctioned_by_treasury", "black_ledger_exposure", "snubbed_invite:"),
+)
+
+
+def _flag_sort_key(flag: str) -> tuple[int, str]:
+    for prio, prefixes in enumerate(_FLAG_PRIORITY_PREFIXES):
+        if flag.startswith(prefixes):
+            return (prio, flag)
+    if flag.endswith("_bloc") or flag in ("swing_voter", "advisory_kingmaker", "rising_influence", "falling_influence"):
+        return (7, flag)
+    return (8, flag)
+
+
+def derive_cross_conclave_relationship_flags(
+    shade_id: str,
+    *,
+    conclave_history: Sequence[Mapping[str, Any]] = (),
+    dossier: Mapping[str, Any] | None = None,
+    extra_flags: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """Derive canonical, deterministically ordered cross-conclave political relationship flags."""
+    canon = normalize_shade_entity_id(shade_id)
+    is_throne = canon == "heavenly_principles"
+    flags: set[str] = {c for rf in (extra_flags or ()) if (c := _sanitize_single_line_untrusted(rf, max_len=80))}
+    if isinstance(dossier, Mapping):
+        rels = dossier.get("relationships") if isinstance(dossier.get("relationships"), Mapping) else {}
+        for rv in rels.get("rivals") or ():
+            if isinstance(rv, Mapping) and (pid := normalize_shade_entity_id(rv.get("shade_id") or rv.get("id") or "")) and pid != canon:
+                flags.add(f"rival:{pid}")
+        for al in rels.get("trusted_allies") or ():
+            if isinstance(al, Mapping) and (pid := normalize_shade_entity_id(al.get("shade_id") or al.get("id") or "")) and pid != canon:
+                flags.add(f"ally:{pid}")
+        for gr in rels.get("authority_grudges") or ():
+            if isinstance(gr, Mapping) and (other := normalize_shade_entity_id(gr.get("other_shade_id") or "")) and (auth := _sanitize_single_line_untrusted(gr.get("authority") or "", max_len=40)):
+                direction = str(gr.get("direction") or "").strip().lower()
+                if direction in ("stolen_by", "held_from"):
+                    flags.add(f"{'authority_grudge' if direction == 'stolen_by' else 'holds_stripped'}:{other}:{auth}")
+        fac = dossier.get("faction") if isinstance(dossier.get("faction"), Mapping) else {}
+        for cp in fac.get("coalition_partners") or ():
+            if isinstance(cp, Mapping) and (pid := normalize_shade_entity_id(cp.get("shade_id") or cp.get("id") or "")) and pid != canon:
+                flags.add(f"ally:{pid}")
+        bloc_map = {"opposition": "opposition_bloc", "loyalist": "loyalist_bloc", "swing": "swing_voter", "advisory": "advisory_kingmaker"}
+        if (bloc_flag := bloc_map.get(str(fac.get("bloc") or "").strip().lower())):
+            flags.add(bloc_flag)
+        if fac.get("active_sanctions"):
+            flags.add("sanctioned_by_treasury")
+        if fac.get("gremory_dossiers"):
+            flags.add("black_ledger_exposure")
+        sov = dossier.get("sovereign_crown") if isinstance(dossier.get("sovereign_crown"), Mapping) else {}
+        ca = fac.get("crown_authority") if fac.get("crown_authority") is not None else sov.get("crown_authority")
+        if isinstance(ca, (int, float)) and not isinstance(ca, bool):
+            if ca <= 25:
+                flags.add("figurehead_throne_crisis")
+            elif ca <= 60:
+                flags.add("crown_weakened")
+        cm = dossier.get("conclave_membership") if isinstance(dossier.get("conclave_membership"), Mapping) else {}
+        if (tr_v := str(cm.get("influence_trend") or "").strip().lower()) in ("rising", "falling"):
+            flags.add(f"{tr_v}_influence")
+        if is_throne:
+            sc = sov.get("palace_scandal")
+            if isinstance(sc, (int, float)) and not isinstance(sc, bool) and sc >= 50:
+                flags.add("palace_scandal_crisis")
+            rc = sov.get("active_restraints_count")
+            if isinstance(rc, (int, float)) and not isinstance(rc, bool) and rc > 0:
+                flags.add("throne_authority_contest")
+            for p_sh in dossier.get("pantheon_shades") or ():
+                if not isinstance(p_sh, Mapping):
+                    continue
+                psid = normalize_shade_entity_id(p_sh.get("id") or p_sh.get("shade_id") or "")
+                res_v = _parse_clamped_int(p_sh.get("resentment"), 0, min_val=0, max_val=100)
+                loy_v = _parse_clamped_int(p_sh.get("loyalty"), 100, min_val=0, max_val=100)
+                if psid and (res_v >= 45 or loy_v <= 35):
+                    flags.update(("throne_rebellion_alert", f"rebel_target:{psid}"))
+                for bp, bv in (p_sh.get("bonds") if isinstance(p_sh.get("bonds"), Mapping) else {}).items():
+                    if isinstance(bv, (int, float)) and not isinstance(bv, bool) and bv <= -15 and (nbp := normalize_shade_entity_id(bp)) and nbp != psid:
+                        flags.add("throne_wedge_opportunity")
+                        if psid:
+                            flags.add(f"clash_history:{min(psid, nbp)}_{max(psid, nbp)}")
+            cp_d = dossier.get("counterplay") if isinstance(dossier.get("counterplay"), Mapping) else {}
+            if str(cp_d.get("strategy") or "").strip().lower() in ("exploit_inequality", "divide_and_conquer", "accountability_trap", "kingmaker_pact"):
+                flags.add("throne_wedge_opportunity")
+
+    net_bonds: dict[str, float] = {}
+    neg_mtgs: dict[str, set[str]] = {}
+    pos_mtgs: dict[str, set[str]] = {}
+    for idx, mtg in enumerate(_dedupe_conclave_records(conclave_history)):
+        mk = str(mtg.get("id") or mtg.get("conclave_id") or f"idx_{idx}")
+        if str(mtg.get("mode") or "").strip().lower() == "unsupervised_conclave" or mtg.get("supervised") is False:
+            flags.add("throne_cabal_detected" if is_throne else "unsupervised_cabal")
+        for ar, ri in (mtg.get("rsvps") if isinstance(mtg.get("rsvps"), Mapping) else {}).items():
+            if not isinstance(ri, Mapping):
+                continue
+            actor, dec = normalize_shade_entity_id(ar), str(ri.get("decision") or "").strip().lower()
+            if dec == "rejected" and actor and actor != canon:
+                flags.add(f"snubbed_invite:{actor}")
+            if actor == "heavenly_principles" and dec == "throne_crash":
+                flags.add("throne_active_intervention" if is_throne else "throne_intervention_scar")
+        ivs = mtg.get("interventions") or ()
+        if isinstance(ivs, Sequence) and not isinstance(ivs, (str, bytes)) and ivs:
+            flags.add("throne_active_intervention" if is_throne else "throne_intervention_scar")
+        acc = mtg.get("accord") if isinstance(mtg.get("accord"), Mapping) else {}
+        if str(acc.get("approval_status") or "").strip().lower() == "vetoed":
+            flags.add("vetoed_accord_resentment")
+        bds = mtg.get("bond_deltas") or ()
+        if isinstance(bds, Sequence) and not isinstance(bds, (str, bytes)):
+            for bd in bds:
+                if not isinstance(bd, Mapping):
+                    continue
+                fid, tid = normalize_shade_entity_id(bd.get("from_id") or bd.get("from") or ""), normalize_shade_entity_id(bd.get("to_id") or bd.get("to") or "")
+                delta = float(bd["delta"]) if isinstance(bd.get("delta"), (int, float)) and not isinstance(bd.get("delta"), bool) else 0.0
+                is_clash = any(t in str(bd.get("reason") or "").lower() for t in ("clash", "rebel", "betray", "reject"))
+                peer = f"{min(fid, tid)}_{max(fid, tid)}" if (is_throne and fid and tid and fid != tid) else (tid if fid == canon and tid and tid != canon else (fid if tid == canon and fid and fid != canon else ""))
+                if not peer:
+                    continue
+                if not is_throne:
+                    net_bonds[peer] = net_bonds.get(peer, 0.0) + delta
+                if delta < 0 or is_clash:
+                    flags.add(f"clash_history:{peer}")
+                    neg_mtgs.setdefault(peer, set()).add(mk)
+                    if is_throne:
+                        flags.add("throne_wedge_opportunity")
+                elif delta > 0:
+                    pos_mtgs.setdefault(peer, set()).add(mk)
+        trs = mtg.get("transcript") or ()
+        if isinstance(trs, Sequence) and not isinstance(trs, (str, bytes)):
+            rebels = {s for tr in trs if isinstance(tr, Mapping) and (s := normalize_shade_entity_id(tr.get("speaker_id") or "")) and s != "heavenly_principles" and str(tr.get("stance") or "").strip().lower() in ("rebel", "refuse")}
+            loyals = {s for tr in trs if isinstance(tr, Mapping) and (s := normalize_shade_entity_id(tr.get("speaker_id") or "")) and s != "heavenly_principles" and str(tr.get("stance") or "").strip().lower() in ("obey", "accept")}
+            if rebels and is_throne:
+                flags.add("throne_rebellion_alert")
+                flags.update(f"rebel_target:{rb}" for rb in sorted(rebels))
+            if rebels and loyals:
+                if is_throne:
+                    flags.add("throne_wedge_opportunity")
+                elif canon in rebels or canon in loyals:
+                    for opp in (loyals if canon in rebels else rebels):
+                        if opp != canon:
+                            flags.add(f"clash_history:{opp}")
+                            neg_mtgs.setdefault(opp, set()).add(mk)
+    if not is_throne:
+        flags.update(f"rival:{p}" for p, d in net_bonds.items() if d <= -5.0)
+        flags.update(f"ally:{p}" for p, d in net_bonds.items() if d >= 5.0)
+    flags.update(f"cross_conclave_feud:{p}" for p, c in neg_mtgs.items() if len(c) >= 2)
+    flags.update(f"cross_conclave_alliance:{p}" for p, c in pos_mtgs.items() if len(c) >= 2 and p not in neg_mtgs)
+    return tuple(sorted(flags, key=_flag_sort_key))
+
+
+def select_shade_dialogue_template(
+    shade_id: str, *, archetype: str = "", turn_index: int = 0, relationship_flags: Sequence[str] = ()
+) -> dict[str, Any]:
+    """Deterministically select & rotate a dialogue template by Shade archetype and relationship flags."""
+    arch_name, bank_key = resolve_shade_archetype(shade_id, archetype_override=archetype)
+    bank = SHADE_ARCHETYPE_DIALOGUE_TEMPLATES[bank_key]
+    fl_list = [str(f or "").strip() for f in (relationship_flags or ()) if str(f or "").strip()]
+    best_idx, best_score = 0, -1
+    for idx, tpl in enumerate(bank):
+        score = sum(1 for a in (tpl.get("affinity_flags") or ()) if (any(fl.startswith(a) for fl in fl_list) if a.endswith(":") else a in fl_list))
+        if score > best_score:
+            best_score, best_idx = score, idx
+    chosen_idx = ((best_idx if best_score > 0 else 0) + max(0, int(turn_index))) % len(bank)
+    ch = bank[chosen_idx]
+    return {"id": ch["id"], "archetype": arch_name, "bank_key": bank_key, "cadence": ch["cadence"], "opener_cue": ch["opener_cue"], "directive": ch["directive"], "rotation_index": chosen_idx, "bank_size": len(bank)}
+
+
+def compile_shade_memory_drama_block(
+    shade_id: str,
+    *,
+    conclave_history: Sequence[Mapping[str, Any]] = (),
+    dossier: Mapping[str, Any] | None = None,
+    relationship_flags: Sequence[str] = (),
+    archetype: str = "",
+    turn_index: int = 0,
+    max_conclaves: int = 4,
+    max_chars: int = 2400,
+) -> dict[str, Any]:
+    """Compile bounded, deterministic Shade/Throne cross-conclave memory & Machiavellian drama prompt block."""
+    canon = normalize_shade_entity_id(shade_id) or "reason"
+    entity_name, is_throne = _shade_display_label(canon), canon == "heavenly_principles"
+    arch_name, bank_key = resolve_shade_archetype(canon, dossier=dossier, archetype_override=archetype)
+    deduped = _dedupe_conclave_records(conclave_history)
+    eff_flags = derive_cross_conclave_relationship_flags(canon, conclave_history=deduped, dossier=dossier, extra_flags=relationship_flags)
+    tpl = select_shade_dialogue_template(canon, archetype=arch_name, turn_index=turn_index, relationship_flags=eff_flags)
+    fac = dossier.get("faction") if (isinstance(dossier, Mapping) and isinstance(dossier.get("faction"), Mapping)) else {}
+    cm = dossier.get("conclave_membership") if (isinstance(dossier, Mapping) and isinstance(dossier.get("conclave_membership"), Mapping)) else {}
+    meta = [f"entity={entity_name} ({canon})", f"archetype={arch_name}", f"template={tpl['id']} ({tpl['cadence']})"]
+    if fac.get("bloc"):
+        meta.append(f"bloc={_sanitize_single_line_untrusted(fac['bloc'], max_len=24)}")
+    if cm.get("influence_trend"):
+        meta.append(f"influence_trend={_sanitize_single_line_untrusted(cm['influence_trend'], max_len=24)}")
+    lines = [
+        "[THRONE MACHIAVELLIAN STATECRAFT & CROSS-CONCLAVE MEMORY]" if is_throne else "[SHADE CROSS-CONCLAVE MEMORY & MACHIAVELLIAN DRAMA]",
+        " | ".join(meta), "", "[DIALOGUE DIRECTIVE]",
+        f"- {tpl['directive']}", f"- Opener cue: {tpl['opener_cue']}",
+        "- Ground your response in concrete past conclave events, rivalries, and alliances below; avoid stock filler or repeating your last cadence.",
+    ]
+    if eff_flags:
+        lines.extend(["", "[CROSS-CONCLAVE RELATIONSHIP FLAGS]", ", ".join(eff_flags[:12])])
+
+    dos_lines: list[str] = []
+    if isinstance(dossier, Mapping):
+        if is_throne:
+            sov = dossier.get("sovereign_crown") if isinstance(dossier.get("sovereign_crown"), Mapping) else {}
+            if sov:
+                dos_lines.append(f"- Crown: authority={sov.get('crown_authority', '?')}/100, capital={sov.get('sovereign_capital', '?')}/100, scandal={sov.get('palace_scandal', '?')}/100, restraints={sov.get('active_restraints_count', 0)}")
+            rebels, loyals = [], []
+            for p_sh in sorted((p for p in (dossier.get("pantheon_shades") or ()) if isinstance(p, Mapping)), key=lambda x: str(x.get("id") or x.get("shade_id") or "")):
+                pn = _sanitize_single_line_untrusted(p_sh.get("name") or p_sh.get("id") or "", max_len=32)
+                rv, lv = _parse_clamped_int(p_sh.get("resentment"), 0, min_val=0, max_val=100), _parse_clamped_int(p_sh.get("loyalty"), 100, min_val=0, max_val=100)
+                if rv >= 45 or lv <= 35:
+                    rebels.append(f"{pn}(loy={lv},res={rv})")
+                elif lv >= 70 and rv <= 25:
+                    loyals.append(f"{pn}(loy={lv})")
+            if rebels:
+                dos_lines.append(f"- Dissent fault line: {', '.join(rebels[:5])}")
+            if loyals:
+                dos_lines.append(f"- Loyal core: {', '.join(loyals[:5])}")
+            cp = dossier.get("counterplay") if isinstance(dossier.get("counterplay"), Mapping) else {}
+            if cp.get("strategy"):
+                judas = [_shade_display_label(j) for j in sorted(str(x) for x in (cp.get("judas_avoided") or ()) if x)]
+                tgt = f" -> {_shade_display_label(cp['target_shade_id'])}" if cp.get("target_shade_id") else ""
+                dos_lines.append(f"- Counterplay: {_sanitize_single_line_untrusted(cp['strategy'], max_len=40)}{tgt}" + (f" (judas_avoided: {', '.join(judas[:4])})" if judas else ""))
+        else:
+            mems = sorted((m for m in (dossier.get("memory_highlights") or ()) if isinstance(m, Mapping)), key=lambda m: (bool(m.get("pinned")), _parse_clamped_int(m.get("weight"), 0), str(m.get("ts") or ""), str(m.get("summary") or "")), reverse=True)
+            for m in mems[:3]:
+                if (ms := _sanitize_single_line_untrusted(m.get("summary") or "", max_len=140)):
+                    dos_lines.append(f"- Memory [{_sanitize_single_line_untrusted(m.get('kind') or 'edict', max_len=24)}]: {ms}")
+            rels = dossier.get("relationships") if isinstance(dossier.get("relationships"), Mapping) else {}
+            rivals = [_sanitize_single_line_untrusted(r.get("name") or _shade_display_label(r.get("shade_id")), max_len=32) for r in (rels.get("rivals") or ()) if isinstance(r, Mapping)]
+            allies_src = rels.get("trusted_allies") or fac.get("coalition_partners") or ()
+            allies = [_sanitize_single_line_untrusted(a.get("name") or _shade_display_label(a.get("shade_id")), max_len=32) for a in allies_src if isinstance(a, Mapping)]
+            if rivals:
+                dos_lines.append(f"- Rivals: {', '.join(dict.fromkeys(rivals))}")
+            if allies:
+                dos_lines.append(f"- Allies: {', '.join(dict.fromkeys(allies))}")
+            grudges = [f"{_sanitize_single_line_untrusted(g.get('authority') or '', max_len=32)} ({g.get('direction')} {_shade_display_label(g.get('other_shade_id'))})" for g in (rels.get("authority_grudges") or ()) if isinstance(g, Mapping) and g.get("authority")]
+            if grudges:
+                dos_lines.append(f"- Authority grudges: {', '.join(grudges[:4])}")
+            if fac.get("active_sanctions"):
+                dos_lines.append(f"- Treasury sanctions active: {len(fac['active_sanctions'])}")
+            if fac.get("gremory_dossiers"):
+                dos_lines.append(f"- Black-ledger dossiers on file: {len(fac['gremory_dossiers'])}")
+            if fac.get("crown_authority") is not None:
+                era = _sanitize_single_line_untrusted(fac.get("political_era") or "", max_len=32)
+                dos_lines.append(f"- Crown standing: {fac['crown_authority']}/100" + (f" ({era})" if era else ""))
+    if dos_lines:
+        lines.extend(["", "[PANTHEON & CROWN DOSSIER]" if is_throne else "[SHADE DOSSIER FACTS]", *dos_lines])
+
+    included_ids, mtg_lines = [], []
+    for mtg in deduped[: max(0, int(max_conclaves))]:
+        mid = _sanitize_single_line_untrusted(mtg.get("id") or mtg.get("conclave_id") or "conclave", max_len=40)
+        topic = _sanitize_single_line_untrusted(mtg.get("topic") or "Conclave Session", max_len=96)
+        mode = _sanitize_single_line_untrusted(mtg.get("mode") or ("supervised_conclave" if mtg.get("supervised") else "unsupervised_conclave"), max_len=32)
+        status = _sanitize_single_line_untrusted(mtg.get("status") or "completed", max_len=24)
+        p_raw = [_shade_display_label(mtg["caller_id"])] if mtg.get("caller_id") else []
+        for lk in ("attendees", "invitee_ids", "participants"):
+            if isinstance(mtg.get(lk), Sequence) and not isinstance(mtg.get(lk), (str, bytes)):
+                p_raw.extend(_shade_display_label(it) for it in mtg[lk])
+        p_labels = list(dict.fromkeys(x for x in p_raw if x))[:5]
+        acc = mtg.get("accord") if isinstance(mtg.get("accord"), Mapping) else {}
+        acc_st, acc_sum = _sanitize_single_line_untrusted(acc.get("approval_status") or "", max_len=24), _sanitize_single_line_untrusted(acc.get("summary") or "", max_len=96)
+        drama_notes = []
+        rsvps = mtg.get("rsvps") if isinstance(mtg.get("rsvps"), Mapping) else {}
+        if isinstance(rsvps.get("heavenly_principles"), Mapping) and str(rsvps["heavenly_principles"].get("decision") or "").lower() == "throne_crash":
+            drama_notes.append("throne_crash")
+        if mtg.get("interventions"):
+            drama_notes.append(f"interventions={len(mtg['interventions'])}")
+        if acc_st == "vetoed":
+            drama_notes.append("vetoed")
+        bds = mtg.get("bond_deltas") or ()
+        if isinstance(bds, Sequence) and not isinstance(bds, (str, bytes)) and (neg_n := sum(1 for b in bds if isinstance(b, Mapping) and float(b.get("delta") or 0) < 0)):
+            drama_notes.append(f"clashes={neg_n}")
+        parts = [f"- [{mid}] {topic} ({mode}, {status})"]
+        if p_labels:
+            parts.append(f"actors={', '.join(p_labels)}")
+        if acc_st or acc_sum:
+            parts.append(f"accord={acc_st + ': ' + acc_sum if (acc_st and acc_sum) else (acc_st or acc_sum)}")
+        if drama_notes:
+            parts.append(f"drama={', '.join(drama_notes)}")
+        mtg_lines.append(" | ".join(parts))
+        included_ids.append(mid)
+    if mtg_lines:
+        lines.extend(["", "[RECENT CONCLAVE HISTORY]", *mtg_lines])
+
+    hook = ""
+    if is_throne:
+        hook = (
+            "Crown authority sits near figurehead collapse — probe single restraints and fracture coalition certainty before reacting." if "figurehead_throne_crisis" in eff_flags
+            else "Exploit documented friction between dissenters and cautious peers; let rivals discredit one another before spending capital." if ("throne_rebellion_alert" in eff_flags and "throne_wedge_opportunity" in eff_flags)
+            else "Expose off-record conclaves calmly so every attendee wonders who leaked the transcript to the Throne." if "throne_cabal_detected" in eff_flags
+            else "Palace scandal lowers the override threshold — shift focus onto rival hypocrisy and fiscal excess." if "palace_scandal_crisis" in eff_flags
+            else "Balance quiet menace with selective patronage; keep every Shade uncertain who holds Sovereign favor next."
+        )
+    elif "figurehead_throne_crisis" in eff_flags:
+        hook = "With the Throne weakened across conclaves, test whether old alliances still hold before backing any restoration or charter."
+    elif any(f.startswith("authority_grudge:") for f in eff_flags):
+        hook = "Unsettled stripped authorities linger beneath every polite phrase — press the grudge or barter for restitution."
+    elif "throne_intervention_scar" in eff_flags or "vetoed_accord_resentment" in eff_flags:
+        hook = "Prior Throne interference left scars; signal whether you seek quiet leverage, compliance for gain, or renewed coalition pushback."
+    elif any(f.startswith("cross_conclave_feud:") for f in eff_flags):
+        hook = "A recurring feud spans multiple conclaves — call back to it with surgical restraint rather than generic hostility."
+    elif "unsupervised_cabal" in eff_flags:
+        hook = "Private conclaves create plausible deniability and paranoia — weigh carefully what you reveal in open chambers."
+    if hook:
+        lines.extend(["", "[THRONE DRAMA HOOK]", f"- {hook}"])
+
+    eff_limit, kept, cur_len = max(240, int(max_chars)), [], 0
+    for ln in lines:
+        add_len = len(ln) + (1 if kept else 0)
+        if cur_len + add_len > eff_limit:
+            if not kept:
+                kept.append(ln[: eff_limit - 3].rstrip() + "...")
+            break
+        kept.append(ln)
+        cur_len += add_len
+    return {"entity_id": canon, "entity_name": entity_name, "archetype": arch_name, "bank_key": bank_key, "template": tpl, "relationship_flags": eff_flags, "conclaves_included": tuple(included_ids), "prompt_block": "\n".join(kept).strip()}
+
+
 def _strip_leaked_tool_markup(text: Any) -> str:
     cleaned = str(text or "")
     if not cleaned:
@@ -1121,6 +1570,12 @@ class BrainContext:
     system_prompt_override: str = ""
     isolate_from_kiri_persona: bool = False
     speaker_label: str = ""
+    shade_conclave_history: tuple[Mapping[str, Any], ...] = ()
+    shade_dossier: Mapping[str, Any] | None = None
+    shade_relationship_flags: tuple[str, ...] = ()
+    shade_archetype: str = ""
+    shade_dialogue_turn: int | None = None
+    shade_memory_enabled: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2113,6 +2568,12 @@ class HybridBrain:
         self._rag_trace_seq: int = 0
         self._last_effort_used: str = ""
         self._last_tokens: tuple[int, int, int] = (0, 0, 0)
+        self._pantheon_hp: Any = None
+        self._pantheon_conclave: Any = None
+        self._pantheon_parliament: Any = None
+        self._pantheon_autonomy: Any = None
+        self._conclave_memory_cache: deque[dict[str, Any]] = deque(maxlen=24)
+        self._shade_dialogue_turns: dict[str, int] = {}
         if capability_manifest:
             self.set_static_capability_manifest(capability_manifest)
         self.stats: dict[str, int] = {
@@ -2998,6 +3459,149 @@ class HybridBrain:
         self._compaction_tasks.add(ctask)
         ctask.add_done_callback(self._compaction_tasks.discard)
 
+    def attach_pantheon_sources(
+        self, *, hp: Any = None, conclave: Any = None, parliament: Any = None, autonomy: Any = None
+    ) -> None:
+        """Attach optional HeavenlyPrinciples/conclave/parliament/autonomy engines for cross-conclave Shade memory."""
+        if hp is not None:
+            self._pantheon_hp = hp
+            conclave = conclave if conclave is not None else getattr(hp, "_conclave", None)
+            parliament = parliament if parliament is not None else getattr(hp, "_parliament", None)
+            autonomy = autonomy if autonomy is not None else getattr(hp, "_autonomy_engine", None)
+        if conclave is not None:
+            self._pantheon_conclave = conclave
+        if parliament is not None:
+            self._pantheon_parliament = parliament
+        if autonomy is not None:
+            self._pantheon_autonomy = autonomy
+
+    def record_conclave_memory(self, meeting: Mapping[str, Any]) -> None:
+        """Cache a conclave meeting snapshot for cross-conclave Shade & Throne prompt recall."""
+        if not isinstance(meeting, Mapping):
+            return
+        copy_mtg = dict(meeting)
+        cid = str(copy_mtg.get("id") or copy_mtg.get("conclave_id") or "").strip()
+        if cid:
+            kept = [m for m in self._conclave_memory_cache if str(m.get("id") or m.get("conclave_id") or "").strip() != cid]
+            self._conclave_memory_cache.clear()
+            self._conclave_memory_cache.extend(kept)
+        self._conclave_memory_cache.append(copy_mtg)
+
+    def reset_shade_dialogue_rotation(self, shade_id: str | None = None) -> None:
+        """Reset archetype template rotation counter for one entity or all entities."""
+        if shade_id is None:
+            self._shade_dialogue_turns.clear()
+        elif (canon := normalize_shade_entity_id(shade_id)):
+            self._shade_dialogue_turns.pop(canon, None)
+
+    def _resolve_pantheon_sources(self, tool_ctx: Any = None) -> tuple[Any, Any, Any, Any]:
+        st = getattr(tool_ctx, "state", None) if tool_ctx is not None else None
+        hp = getattr(st, "heavenly_principles", None) if st is not None else None
+        conclave = (getattr(st, "shade_conclave", None) if st is not None else None) or (getattr(hp, "_conclave", None) if hp is not None else None)
+        parliament = (getattr(st, "celestia_parliament", None) if st is not None else None) or (getattr(hp, "_parliament", None) if hp is not None else None)
+        autonomy = (getattr(st, "celestia_autonomy", None) if st is not None else None) or (getattr(hp, "_autonomy_engine", None) if hp is not None else None)
+        if hp is not None and hasattr(hp, "get_shade") and hasattr(hp, "resolve_shade_alias"):
+            self._pantheon_hp = hp
+        if conclave is not None:
+            self._pantheon_conclave = conclave
+        if parliament is not None:
+            self._pantheon_parliament = parliament
+        if autonomy is not None:
+            self._pantheon_autonomy = autonomy
+        return (hp or self._pantheon_hp, conclave or self._pantheon_conclave, parliament or self._pantheon_parliament, autonomy or self._pantheon_autonomy)
+
+    @staticmethod
+    def _meeting_matches_entity(canon: str, meeting: Mapping[str, Any]) -> bool:
+        if canon == "heavenly_principles":
+            return True
+        parts: set[str] = {c for k in ("caller_id",) if (c := normalize_shade_entity_id(meeting.get(k) or ""))}
+        for lk in ("invitee_ids", "attendees", "participants"):
+            if isinstance(meeting.get(lk), Sequence) and not isinstance(meeting.get(lk), (str, bytes)):
+                parts.update(c for it in meeting[lk] if (c := normalize_shade_entity_id(it)))
+        if isinstance(meeting.get("rsvps"), Mapping):
+            parts.update(c for rk in meeting["rsvps"] if (c := normalize_shade_entity_id(rk)))
+        if isinstance(meeting.get("transcript"), Sequence) and not isinstance(meeting.get("transcript"), (str, bytes)):
+            parts.update(c for tr in meeting["transcript"] if isinstance(tr, Mapping) and (c := normalize_shade_entity_id(tr.get("speaker_id") or "")))
+        if isinstance(meeting.get("bond_deltas"), Sequence) and not isinstance(meeting.get("bond_deltas"), (str, bytes)):
+            parts.update(c for bd in meeting["bond_deltas"] if isinstance(bd, Mapping) for bk in ("from_id", "from", "to_id", "to") if (c := normalize_shade_entity_id(bd.get(bk) or "")))
+        return True if not parts else canon in parts
+
+    def _load_live_shade_memory_payload(
+        self, entity_id: str, *, hp: Any = None, conclave: Any = None, parliament: Any = None,
+        autonomy: Any = None, need_meetings: bool = True, need_dossier: bool = True, limit: int = 6,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        canon = normalize_shade_entity_id(entity_id)
+        if not canon:
+            return [], None
+        meetings: list[dict[str, Any]] = []
+        if need_meetings:
+            pool: list[Mapping[str, Any]] = list(self._conclave_memory_cache)
+            if conclave is not None and hasattr(conclave, "query_meetings"):
+                try:
+                    q_kw: dict[str, Any] = {"limit": max(1, int(limit))}
+                    if canon != "heavenly_principles":
+                        q_kw["shade_id"] = canon
+                    q_res = conclave.query_meetings(**q_kw)
+                    if isinstance(q_res, Mapping):
+                        pool.extend(m for m in (q_res.get("meetings") or ()) if isinstance(m, Mapping))
+                except Exception:
+                    logger.debug("Shade conclave query failed for %s", canon, exc_info=True)
+            meetings = [m for m in _dedupe_conclave_records(pool) if self._meeting_matches_entity(canon, m)][: max(1, int(limit))]
+        dossier: dict[str, Any] | None = None
+        if need_dossier and hp is not None:
+            if canon in _CORE_SHADE_ENTITY_IDS:
+                try:
+                    from core.shade_dossier import build_shade_dossier
+                    built = build_shade_dossier(canon, hp=hp, parliament=parliament, conclave=conclave, autonomy=autonomy, limit_interactions=max(4, int(limit)))
+                    if isinstance(built, Mapping):
+                        dossier = dict(built)
+                except Exception:
+                    logger.debug("Shade dossier load failed for %s", canon, exc_info=True)
+            elif canon == "heavenly_principles":
+                try:
+                    p_shades = [
+                        {"id": sid, "name": str(sh.get("name") or _shade_display_label(sid)), "status": str(sh.get("status") or "active"), "loyalty": sh.get("loyalty", 100), "resentment": sh.get("resentment", 0), "pride": sh.get("pride", 0), "bonds": dict(sh.get("bonds") or {}), "stripped_authorities": dict(sh.get("stripped_authorities") or {})}
+                        for sid in ("reason", "space", "time", "life", "death", "economy")
+                        if isinstance((sh := hp.get_shade(sid)), Mapping)
+                    ]
+                    sov_crown: dict[str, Any] = {}
+                    if parliament is not None and hasattr(parliament, "get_crown_status"):
+                        try:
+                            cs = parliament.get_crown_status()
+                            if isinstance(cs, Mapping):
+                                sov_crown = dict(cs)
+                        except Exception:
+                            logger.debug("Sovereign crown status unavailable", exc_info=True)
+                    counterplay: dict[str, Any] = {}
+                    if parliament is not None and hasattr(parliament, "plan_machiavellian_counterplay"):
+                        try:
+                            cp = parliament.plan_machiavellian_counterplay()
+                            if isinstance(cp, Mapping):
+                                counterplay = dict(cp)
+                        except Exception:
+                            logger.debug("Sovereign counterplay plan unavailable", exc_info=True)
+                    dossier = {"shade_id": "heavenly_principles", "name": "The Heavenly Principles", "faction": {"archetype": SHADE_DEFAULT_ARCHETYPES["heavenly_principles"]}, "pantheon_shades": p_shades, "sovereign_crown": sov_crown, "counterplay": counterplay}
+                except Exception:
+                    logger.debug("Sovereign dossier snapshot failed", exc_info=True)
+        return meetings, dossier
+
+    def _hydrate_shade_memory_context(self, ctx: BrainContext, *, tool_ctx: Any = None) -> BrainContext:
+        active_ent = str(getattr(ctx, "active_shade_id", "") or "").strip()
+        if not active_ent or getattr(ctx, "shade_memory_enabled", None) is False:
+            return ctx
+        hp, conclave, parliament, autonomy = self._resolve_pantheon_sources(tool_ctx)
+        if not (hp or conclave or parliament or autonomy or self._conclave_memory_cache):
+            return ctx
+        need_dos = getattr(ctx, "shade_dossier", None) is None
+        live_mtgs, live_dos = self._load_live_shade_memory_payload(active_ent, hp=hp, conclave=conclave, parliament=parliament, autonomy=autonomy, need_meetings=True, need_dossier=need_dos)
+        merged = _dedupe_conclave_records([*(getattr(ctx, "shade_conclave_history", ()) or ()), *live_mtgs])
+        updates: dict[str, Any] = {}
+        if merged:
+            updates["shade_conclave_history"] = tuple(merged)
+        if live_dos is not None and need_dos:
+            updates["shade_dossier"] = live_dos
+        return replace(ctx, **updates) if updates else ctx
+
     def build_messages(
         self,
         user_text: str,
@@ -3216,6 +3820,60 @@ class HybridBrain:
                     f"You are {ent_label}, an independent Celestia entity — NOT Kiri, and NOT the human user. "
                     "Speak strictly in your own voice, with zero Kiri honorifics and zero asterisk stage directions."
                 )
+            if active_ent and ctx.shade_memory_enabled is not False:
+                has_explicit_on = ctx.shade_memory_enabled is True
+                has_ctx_data = bool(
+                    ctx.shade_conclave_history
+                    or ctx.shade_dossier
+                    or ctx.shade_relationship_flags
+                    or ctx.shade_archetype
+                    or ctx.shade_dialogue_turn is not None
+                )
+                has_brain_pantheon = bool(
+                    self._pantheon_hp is not None
+                    or self._pantheon_conclave is not None
+                    or self._pantheon_parliament is not None
+                    or self._pantheon_autonomy is not None
+                    or self._conclave_memory_cache
+                )
+                if has_explicit_on or has_ctx_data or has_brain_pantheon or (not sys_override):
+                    canon_ent = normalize_shade_entity_id(active_ent)
+                    eff_mtgs: list[Mapping[str, Any]] = list(ctx.shade_conclave_history or ())
+                    eff_dos: Mapping[str, Any] | None = ctx.shade_dossier
+                    if has_brain_pantheon:
+                        need_mtgs = not eff_mtgs
+                        if eff_mtgs and self._conclave_memory_cache:
+                            cached_hits = [m for m in self._conclave_memory_cache if self._meeting_matches_entity(canon_ent, m)]
+                            if cached_hits:
+                                eff_mtgs = _dedupe_conclave_records([*eff_mtgs, *cached_hits])
+                        live_mtgs, live_dos = self._load_live_shade_memory_payload(
+                            canon_ent,
+                            hp=self._pantheon_hp,
+                            conclave=self._pantheon_conclave,
+                            parliament=self._pantheon_parliament,
+                            autonomy=self._pantheon_autonomy,
+                            need_meetings=need_mtgs,
+                            need_dossier=(eff_dos is None),
+                        )
+                        if live_mtgs:
+                            eff_mtgs = _dedupe_conclave_records([*eff_mtgs, *live_mtgs])
+                        if eff_dos is None and live_dos is not None:
+                            eff_dos = live_dos
+                    if ctx.shade_dialogue_turn is not None:
+                        turn_idx = max(0, int(ctx.shade_dialogue_turn))
+                    else:
+                        turn_idx = self._shade_dialogue_turns.get(canon_ent, 0)
+                        self._shade_dialogue_turns[canon_ent] = turn_idx + 1
+                    drama = compile_shade_memory_drama_block(
+                        canon_ent,
+                        conclave_history=eff_mtgs,
+                        dossier=eff_dos,
+                        relationship_flags=ctx.shade_relationship_flags,
+                        archetype=ctx.shade_archetype,
+                        turn_index=turn_idx,
+                    )
+                    if drama.get("prompt_block"):
+                        eff_sys_prompt = f"{eff_sys_prompt}\n\n{drama['prompt_block']}"
         else:
             eff_sys_prompt = self._resolve_system_prompt(
                 profile_id=profile.id,
@@ -5519,6 +6177,8 @@ class HybridBrain:
 
         # Turn-0 Self-Learning Experience & Knowledge Graph injection when ExperienceEngine is attached
         isolated_turn = bool(getattr(ctx, "isolate_from_kiri_persona", False) or getattr(ctx, "active_shade_id", "") or getattr(ctx, "system_prompt_override", ""))
+        if getattr(ctx, "active_shade_id", "") and getattr(ctx, "shade_memory_enabled", None) is not False:
+            ctx = self._hydrate_shade_memory_context(ctx, tool_ctx=tool_ctx)
         exp_engine = getattr(getattr(tool_ctx, "state", None), "experience_engine", None) if tool_ctx is not None else None
         exp_ws_scope = str(getattr(ctx, "workspace_path", "") or (getattr(tool_ctx, "active_workspace_path", "") if tool_ctx is not None else "") or "global").strip() or "global"
         if exp_engine is not None and not is_worker and not isolated_turn and hasattr(exp_engine, "get_turn_context_block"):
