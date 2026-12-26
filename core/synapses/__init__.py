@@ -1,1 +1,1 @@
-"""Cross-lobe synapse bridges connecting Desktop Friend subsystems."""
+"""Event-driven cognitive synapses bridging Kiri / Desktop Friend subsystems."""

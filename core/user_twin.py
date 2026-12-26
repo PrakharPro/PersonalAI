@@ -17,6 +17,7 @@ from typing import Any, Final
 import uuid
 
 from core.bus import Event, Priority
+from core.synapses.user_twin_tool_forge_synapse import UserTwinToolForgeSynapse
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.user_twin")
@@ -149,6 +150,7 @@ class UserTwinEngine:
         state: Any = None,
         brain: Any = None,
         prompt_evolver: Any = None,
+        tool_forge: Any = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._state_path = Path(state_path)
@@ -156,6 +158,8 @@ class UserTwinEngine:
         self._state = state
         self._brain = brain
         self._prompt_evolver = prompt_evolver
+        self._tool_forge = tool_forge
+        self._forge_synapse = UserTwinToolForgeSynapse()
         self._clock = clock
         self._lock = threading.RLock()
 
@@ -171,6 +175,7 @@ class UserTwinEngine:
             "sycophancy_vetoes": 0,
             "distillations_run": 0,
             "steward_feedback_observed": 0,
+            "forged_tools_generated": 0,
         }
         self._recent_runtime_error_ts: float = 0.0
         self._unsubs: list[Callable[[], None]] = []
@@ -202,6 +207,13 @@ class UserTwinEngine:
                 if val is not None:
                     return val
         return None
+
+    def _resolve_tool_forge(self) -> tuple[Any, Any]:
+        forge = self._resolve(self._tool_forge, "tool_forge")
+        reg = getattr(forge, "registry", None) if forge is not None else None
+        if reg is None and self._state is not None:
+            reg = getattr(self._state, "tool_registry", None)
+        return forge, reg
 
     def _emit(self, topic: str, payload: dict[str, Any]) -> None:
         if self._bus is None or not hasattr(self._bus, "emit_nowait"):
@@ -316,7 +328,22 @@ class UserTwinEngine:
 
         self._persist()
         self._emit("user_twin.rule.upserted", saved)
-        return {"ok": True, "rule": saved}
+        result: dict[str, Any] = {"ok": True, "rule": saved}
+        forge, reg = self._resolve_tool_forge()
+        if forge is not None:
+            genesis = self._forge_synapse.maybe_forge_from_rule(
+                saved,
+                tool_forge=forge,
+                registry=reg,
+                bus=self._bus,
+                is_unsafe_fn=is_sycophantic_or_unsafe_rule,
+            )
+            if genesis.get("forged"):
+                with self._lock:
+                    self._stats["forged_tools_generated"] = int(self._stats.get("forged_tools_generated", 0)) + 1
+                self._persist()
+                result["forged_tool"] = genesis.get("tool")
+        return result
 
     def get_turn_directive(self, domain: str = "general", *, max_rules: int = 4) -> str:
         """Compile a tight (<= 90-token) Turn-0 personal taste & blind-spot block."""
@@ -427,6 +454,21 @@ class UserTwinEngine:
             self._recent_turns.append(entry)
             self._stats["turns_observed"] = int(self._stats.get("turns_observed", 0)) + 1
         self._persist()
+        if tool_traces:
+            forge, reg = self._resolve_tool_forge()
+            genesis = self._forge_synapse.observe_tool_sequence(
+                tool_traces,
+                domain=str(domain or "general"),
+                tool_forge=forge,
+                registry=reg,
+                bus=self._bus,
+                is_unsafe_fn=is_sycophantic_or_unsafe_rule,
+            )
+            if genesis.get("forged"):
+                with self._lock:
+                    self._stats["forged_tools_generated"] = int(self._stats.get("forged_tools_generated", 0)) + 1
+                self._persist()
+                entry["forged_tool"] = genesis.get("tool")
         return entry
 
     async def observe_user_turn(

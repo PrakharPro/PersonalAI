@@ -184,8 +184,22 @@ class ToolForge:
     def forged_dir(self) -> Path:
         return self._forged_dir
 
+    @property
+    def registry(self) -> ToolRegistry | None:
+        return self._registry
+
     def bind_registry(self, registry: ToolRegistry) -> None:
         self._registry = registry
+
+    def ensure_registered(self, registry: ToolRegistry | None = None) -> ToolForge:
+        """Ensure forge_tool is registered via ToolRegistry.get(name) -> ToolSpec | None and register_forge_tools()."""
+        target = registry or self._registry
+        if target is not None:
+            if target.get("forge_tool") is None:
+                register_forge_tools(target, self)
+            else:
+                self.bind_registry(target)
+        return self
 
     def bind_bus(self, bus: Any) -> None:
         self._bus = bus
