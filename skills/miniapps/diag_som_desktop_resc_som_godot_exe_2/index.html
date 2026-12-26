@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>SoM Desktop Rescue (Toggle navigation sidebar)</title>
+<style>
+:root{--bg:#090A0F;--panel:#12141F;--border:rgba(255,255,255,.1);--text:#F3F4F6;--muted:#9CA3AF;--accent:#10B981;}
+*{box-sizing:border-box}body{margin:0;padding:18px;background:var(--bg);color:var(--text);font-family:'Segoe UI',Inter,sans-serif}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:14px;margin-bottom:12px}
+.hdr,.row,.cmd-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:space-between}
+.row{justify-content:flex-start;margin-top:10px}.chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.badge{font-size:11px;font-weight:700;padding:4px 10px;border-radius:999px;background:#11322B;color:#34D399;letter-spacing:.08em}
+.chip{font-size:12px;padding:3px 9px;border-radius:8px;background:rgba(255,255,255,.06);color:#E5E7EB}
+.btn{padding:7px 12px;border-radius:8px;border:1px solid var(--border);background:#1B1F30;color:#fff;cursor:pointer;font-weight:600;font-size:12px}
+.btn.primary{background:var(--accent);border-color:var(--accent)}.muted{font-size:12px;color:var(--muted)}
+.cmd-row{padding:8px;border-radius:8px;background:#0B0D14;margin-top:8px;flex-wrap:nowrap}
+code{font-family:Consolas,monospace;font-size:12px;color:#E5E7EB;word-break:break-all}
+textarea{width:100%;background:#0B0D14;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px;font-family:Consolas,monospace;font-size:12.5px}
+ul{list-style:none;margin:8px 0 0;padding:0;font-size:12px;color:var(--muted)}li{padding:5px 0;border-bottom:1px solid var(--border)}
+</style><script data-kiri-state-shim="1">
+(function(){
+  if (window.kiriAppState) return;
+  const SLUG = "diag_som_desktop_resc_som_godot_exe_2";
+  const LS_KEY = 'kiri_miniapp_state_' + SLUG;
+  window.kiriAppState = {
+    slug: SLUG,
+    async load() {
+      try {
+        const r = await fetch('/api/apps/' + encodeURIComponent(SLUG) + '/state');
+        if (r.ok) { const j = await r.json(); return (j && typeof j.state === 'object') ? j.state : {}; }
+      } catch (_) {}
+      try { return JSON.parse(localStorage.getItem(LS_KEY) || '{}'); } catch (_) { return {}; }
+    },
+    async save(data) {
+      const obj = (data && typeof data === 'object') ? data : {};
+      try { localStorage.setItem(LS_KEY, JSON.stringify(obj)); } catch (_) {}
+      try {
+        const r = await fetch('/api/apps/' + encodeURIComponent(SLUG) + '/state', {
+          method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ state: obj })
+        });
+        return r.ok;
+      } catch (_) { return false; }
+    }
+  };
+})();
+</script>
+</head><body>
+<div class="card">
+  <div class="hdr"><div><div class="muted">som_desktop_rescue</div><h2 style="margin:2px 0 0;font-size:18px">SoM Desktop Rescue (Toggle navigation sidebar)</h2></div><span class="badge">SURGICAL</span></div>
+  <p style="margin:10px 0 0;font-size:13px;color:#D1D5DB">[Ronova • Eclipse Audit] Issued a 1-click Ring-1 strike against the verified UI control. Grounded SoM #2 (Button) at (30, 24) in &#x27;Godot Engine - Shader Editor&#x27;.</p>
+  <div class="chips"><span class="chip">Occurrences: 1</span><span class="chip">Process: godot.exe</span></div>
+  <div class="row"><button id="approve-btn" class="btn primary" onclick="approveRescue()">Approve Ring-1 Rescue (prop_a85b063e)</button><span id="approve-st" class="muted"></span><label class="muted"><input type="checkbox" id="resolved-chk" onchange="saveState()"> Mark resolved</label></div>
+</div>
+<div class="card"><div style="font-size:12px;font-weight:700;color:#34D399">Diagnostic Commands</div><div class="cmd-row"><div><div class="muted">Find godot.exe</div><code id="cmd-0">tasklist /FI &quot;IMAGENAME eq godot.exe&quot;</code></div><button class="btn" onclick="copyCmd(0,this)">Copy</button></div><div class="cmd-row"><div><div class="muted">Git status</div><code id="cmd-1">git status --short</code></div><button class="btn" onclick="copyCmd(1,this)">Copy</button></div><div class="cmd-row"><div><div class="muted">Git diff stat</div><code id="cmd-2">git diff --stat</code></div><button class="btn" onclick="copyCmd(2,this)">Copy</button></div></div>
+<div class="card"><div style="font-size:12px;font-weight:700;color:#A5B4FC">Incident Timeline</div><ul id="history-list"></ul></div>
+<div class="card"><div style="font-size:12px;font-weight:700;color:#A5B4FC;margin-bottom:6px">Operator Triage Notes</div>
+  <textarea id="notes" rows="4" placeholder="Record findings..." oninput="scheduleSave()"></textarea><div id="save-st" class="muted" style="margin-top:6px">Synced</div></div>
+<script>
+const SLUG="diag_som_desktop_resc_som_godot_exe_2",PROPOSAL_ID="prop_a85b063e";let appState={notes:'',resolved:false,history:[]},saveT=null;
+function esc(s){return String(s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
+function copyCmd(i,b){const t=(document.getElementById('cmd-'+i)||{}).textContent||'';if(navigator.clipboard&&t)navigator.clipboard.writeText(t).catch(()=>{});b.textContent='Copied';setTimeout(()=>b.textContent='Copy',1200);}
+async function approveRescue(){const s=document.getElementById('approve-st');if(!PROPOSAL_ID||!s)return;s.textContent='Approving...';try{const r=await fetch('/api/steward/proposals/'+encodeURIComponent(PROPOSAL_ID)+'/approve',{method:'POST'});s.textContent=r.ok?'Approved':'Failed ('+r.status+')';}catch(e){s.textContent='Error: '+String(e);}}
+function renderHistory(){const r=Array.isArray(appState.history)?appState.history.slice().reverse():[];document.getElementById('history-list').innerHTML=r.length?r.map(h=>'<li>'+esc(h.ts||'')+' — '+esc(h.summary||h.title||SLUG)+'</li>').join(''):'<li>No history recorded.</li>';}
+async function saveState(){appState.notes=document.getElementById('notes').value;appState.resolved=Boolean(document.getElementById('resolved-chk').checked);if(window.kiriAppState){await window.kiriAppState.save(appState);document.getElementById('save-st').textContent='Saved';}}
+function scheduleSave(){document.getElementById('save-st').textContent='Saving...';clearTimeout(saveT);saveT=setTimeout(saveState,300);}
+(async()=>{if(window.kiriAppState){const l=await window.kiriAppState.load();if(l&&typeof l==='object')appState=Object.assign(appState,l);}document.getElementById('notes').value=appState.notes||'';document.getElementById('resolved-chk').checked=Boolean(appState.resolved);renderHistory();})();
+</script></body></html>
